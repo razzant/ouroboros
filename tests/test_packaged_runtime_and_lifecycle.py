@@ -779,7 +779,7 @@ def test_provider_outage_root_terminal_notifies_owner_chat(tmp_path):
         },
     )
     assert not [t for _c, t in sent if "provider outage" in t]
-    assert [t for _c, t in sent if t == "Subagent failed."]
+    assert [t for _c, t in sent if t == "Subagent stopped."]
 
 
 def test_every_host_authored_progress_frame_declares_itself():

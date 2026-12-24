@@ -190,8 +190,13 @@ def test_a_part_is_dated_and_ordered_by_its_rooms_own_rows_not_by_its_block(tmp_
     expected = [main_part, alpha_part, parts["legacy-b00-r777"], parts[f"legacy-b01-r{alpha}"], quiet,
                 parts[f"legacy-b01-r{beta}"], made.outer, made.gap_page]
     assert [line.rsplit(" ", 1)[1] for line in story.split("\n") if line.startswith("### ")] == expected
-    assert [ident for step, ident, _whole, _short in memory_floor.floor_elements(snapshot) if step == "F5"] == expected
     assert [mi.record_period(store, store.get(record), units).first for record in expected] == [0, 2, 4, 6, 6, 8, 10, 12]
+    # On a tight window they step down by each room's NEWEST row, the longest untouched first: Transport's (row 4) before
+    # Alpha's and Main's (both end at row 5), Main's quiet block by its last position; equal ones in the order of writing.
+    aged = [parts["legacy-b00-r777"], alpha_part, main_part, parts[f"legacy-b01-r{alpha}"], parts[f"legacy-b01-r{beta}"],
+            quiet, made.outer, made.gap_page]
+    assert [ident for step, ident, _whole, _short in memory_floor.floor_elements(snapshot) if step == "F5"] == aged
+    assert [mi.record_period(store, store.get(record), units).last for record in aged] == [4, 5, 5, 7, 9, 9, 11, 16]
     # memory_read dates the part as the view does, in its room listing and alone.
     dated = "folds 1 records, 2026-09-01T00:02:00+00:00–2026-09-01T00:05:00+00:00;"
     listed = _memory_read(tmp_path, room_id=alpha)
@@ -204,7 +209,7 @@ def test_a_part_is_dated_and_ordered_by_its_rooms_own_rows_not_by_its_block(tmp_
     assert _dated(mv.render_story(later), both) == "2026-09-01 00:00Z → 2026-09-02 00:03Z (partly block period)"
     assert mi.record_period(store, store.get(both), units) == mi.Period(
         {"start": "2026-09-01T00:00:00+00:00", "end": "2026-09-02T00:03:00+00:00", "incomplete": False}, 0, "mixed",
-        ("block", "rows"))
+        ("block", "rows"), 9)
     room = mv.render_room(later)
     assert f"#### part {main_part} — 2026-09-01 00:00Z → 2026-09-01 00:05Z — under part {both}" in room
     assert f"#### part {quiet} — 2026-09-02 00:00Z → 2026-09-02 00:03Z (block period) — under part {both}" in room

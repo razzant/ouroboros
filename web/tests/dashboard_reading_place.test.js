@@ -59,8 +59,8 @@ test('Activity retains a surviving queue row’s painted chip when a preceding t
     await draw(['survivor'], true);
     assert.equal(chip(), keptChip);
     assert.equal(chip().lastChild, words);
-    assert.equal(words.data, 'Failed');
-    assert.match(chip().getAttribute('aria-label'), /Failed/);
+    assert.equal(words.data, 'Stopped');
+    assert.match(chip().getAttribute('aria-label'), /Stopped/);
 });
 
 test('Costs retains a route’s row, text and control across another route’s edit and Clear', async (t) => {

@@ -17,7 +17,12 @@ const logEventsSource = readFileSync(new URL('../modules/log_events.js', import.
 // [name, event, expected phase, expected category]
 const TABLE = [
     // genuine failures with typed facts
-    ['failed task_done', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'tool_failure' }, 'error', 'errors'],
+    // A task cut off reads Stopped, calm, and stays a failure of the log; a person's Stop is none.
+    ['cut-off task_done', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'tool_failure' }, 'cancelled', 'errors'],
+    ['rejected task_done', { type: 'task_done', task_id: 't', status: 'completed', outcome_axes: { review: { status: 'fail' } } }, 'error', 'errors'],
+    ['delivered task_done whose files were lost', { type: 'task_done', task_id: 't', status: 'completed', artifact_status: 'failed' }, 'warn', 'errors'],
+    ['task_done of a pressed Wrap up', { type: 'task_done', task_id: 't', status: 'failed', reason_code: 'owner_requested_finalization',
+        outcome_axes: { execution: { status: 'failed' } }, cancel_origin: { source: 'http_graceful', stop_policy: 'finalize_then_cancel' } }, 'cancelled', 'tasks'],
     ['live tool failure', { type: 'tool_call_finished', tool: 'run_command', is_error: true }, 'error', 'errors'],
     ['tool timeout', { type: 'tool_call_timeout', tool: 'delegate_wait', timeout_sec: 30 }, 'timeout', 'errors'],
     ['LLM call failure (live)', { type: 'llm_round_error', error: 'boom' }, 'error', 'errors'],
@@ -45,13 +50,23 @@ const TABLE = [
     ['unknown quiet event', { type: 'future_scheduler_tick' }, 'info', 'system'],
 ];
 
-test('Logs category is derived from the typed phase of the same projection', () => {
+test('Logs category is derived from the typed failure of the same projection, never from a colour', () => {
     for (const [name, evt, phase, category] of TABLE) {
         const view = summarizeLogEvent(evt);
         assert.equal(view.phase, phase, `${name}: phase`);
         assert.equal(categorizeLogEvent(evt, view), category, `${name}: category (with view)`);
         assert.equal(categorizeLogEvent(evt), category, `${name}: category (self-summarized)`);
     }
+});
+
+test('a failed task\'s row opens with its cause; a review beside it follows, and a clean ending gives none', () => {
+    const review_projection = { panels: [{ panel_id: 'p1', surface: 'commit_review', aggregate_signal: 'PASS', actors: [] }] };
+    const lines = (facts) => summarizeLogEvent({ type: 'task_done', task_id: 't', review_projection, ...facts }).body.split('\n');
+    const cut = lines({ status: 'failed', reason_code: 'provider_unavailable' });
+    assert.equal(cut[0], 'The task could not get a usable model answer, so it could not finish');
+    assert.match(cut[1], /^Review panel p1: commit_review/);
+    assert.equal(lines({ status: 'completed', artifact_status: 'failed' })[0], 'Some result files are missing or could not be preserved.');
+    assert.match(lines({ status: 'completed' })[0], /^Review panel p1/);
 });
 
 test('a replayed tools.jsonl row reads the same failure facts as the live frame', () => {
@@ -89,6 +104,17 @@ test('the name-substring remainder is disclosed: unknown names with no typed fac
     assert.equal(logEventsSource.match(/t\.includes\('error'\) \|\| t\.includes\('crash'\) \|\| t\.includes\('fail'\)/g).length, 1);
     // The extension-frame `message` body is rendered, not dropped.
     assert.equal(summarizeLogEvent({ type: 'extension_ws', level: 'error', message: 'handler raised' }).body, 'handler raised');
+});
+
+test('a helper\'s ending in Logs says its card\'s word: cut off or never started is stopped, a rejected result failed', () => {
+    const helper = (extra) => summarizeLogEvent({ type: 'send_message', is_progress: true, delegation_role: 'subagent',
+        subagent_task_id: 'kid', subagent_role: 'reader', ...extra }).headline;
+    const failed = { subagent_event: 'failed', status: 'failed' };
+    assert.equal(helper({ ...failed, reason_code: 'subagent_executor_unavailable' }), 'reader — stopped');
+    assert.equal(helper({ ...failed, outcome_axes: { objective: { status: 'fail', source: 'task_acceptance_review' } } }), 'reader — failed');
+    assert.equal(helper({ subagent_event: 'completed', status: 'completed', outcome_axes: { review: { status: 'fail' } } }), 'reader — failed');
+    assert.equal(helper({ subagent_event: 'cancelled', status: 'cancelled' }), 'reader — stopped');
+    assert.equal(helper({ subagent_event: 'completed', status: 'completed' }), 'reader — completed');
 });
 
 test('a delegated harness run is not labelled as a subagent in the fan-out row (#318)', () => {

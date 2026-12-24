@@ -176,8 +176,10 @@ def test_deep_reopen_delay_retry_and_live_arrival(direct_server_with_data, brows
 @pytest.mark.parametrize("browser_engine", ["chromium", "webkit"])
 def test_terminal_publication_timing_and_answer_copy(direct_server_with_data, browser_engine, tmp_path, monkeypatch):
     from tests.test_terminal_occurrence import published_terminal_fixture
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
     from playwright.sync_api import sync_playwright
 
+    CUT_OFF = TASK_CAUSE_PHRASES['cause_unrecorded']
     root = direct_server_with_data['data_dir']
     direct_server_with_data['stop_server']()
     published_terminal_fixture(root, monkeypatch)
@@ -193,7 +195,7 @@ def test_terminal_publication_timing_and_answer_copy(direct_server_with_data, br
                 assert rows.locator('.message').all_inner_texts() == ['NEW_TASK_ANSWER', 'OLD_TASK_ANSWER', 'LEGACY_TASK_ANSWER']
                 # One compact limitation beside each non-clean final; the clean one stays unadorned.
                 assert [row.locator('.project-answer-limitation').all_inner_texts() for row in rows.all()] == [
-                    [], ['Failed'], ['Failed']]
+                    [], [CUT_OFF], [CUT_OFF]]  # failed records that name no cause
                 # One compact time line (owner 17.10, Q7 A): the row's own time also says when its task ended, both
                 # facts only when their minutes differ; the full instants are its title and spoken text, no second note.
                 times = rows.locator(':scope > .msg-time').evaluate_all("""ns => ns.map(n => [

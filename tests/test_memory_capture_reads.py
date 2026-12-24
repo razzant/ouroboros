@@ -329,7 +329,8 @@ def test_legacy_rows_are_the_rooms_rows_the_room_reader_returns(tmp_path):
             entries = mi._room_entries(root, store, room, bounds)
             stamps = [row.get("ts") for _address, row, _pos in entries]
             by_room[record_id] = (frozenset(address["row_sha256"] for address, _row, _pos in entries),
-                                  mi.source_time_span(stamps) if stamps else None, entries[0][2] if entries else -1)
+                                  mi.source_time_span(stamps) if stamps else None,
+                                  (entries[0][2], entries[-1][2]) if entries else ())
         assert mi._legacy_row_sets(root, ranges, facts) == by_room
 
 

@@ -88,7 +88,8 @@ export function cancelCauseClauses(origin, record = {}) {
 
 // [command, ending] of a record of the owner-stop rail; twin of owner_stop.owner_stop_ending. The
 // command is the typed stop its terminal carries (cancel_origin.stop_policy); the ending is 'stop'
-// for Stop now and for a Wrap up without a final answer, 'summary' otherwise (older records too).
+// for Stop now and for a request to finish that got no final answer (an outage's too), 'summary' for its answer (older
+// records too).
 export function ownerStopEnding(record = {}) {
     const policy = String(record.cancel_origin?.stop_policy || '');
     const command = policy === 'immediate' ? 'stop_now' : policy === 'finalize_then_cancel' ? 'wrap_up' : '';
@@ -96,7 +97,7 @@ export function ownerStopEnding(record = {}) {
     if (reason === 'provider_unavailable' && command === 'stop_now'
         && record.cancel_origin?.control_reason === 'owner_stopped_direct_chat_turn') return [command, 'stop'];
     if (reason !== 'owner_requested_finalization') return ['', ''];
-    const unanswered = command === 'wrap_up' && String(record.outcome_axes?.execution?.status || '') === 'failed';
+    const unanswered = ['failed', 'infra_failed'].includes(String(record.outcome_axes?.execution?.status || ''));
     return [command, command === 'stop_now' || unanswered ? 'stop' : 'summary'];
 }
 

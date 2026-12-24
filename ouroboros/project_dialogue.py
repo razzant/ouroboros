@@ -19,6 +19,7 @@ from ouroboros.answer_facts import (
     press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
     unavailable_submission, unrecorded_entry_input,
 )
+from ouroboros.outcome_ending import DISPLAY_PHASE, FELL_SHORT, outcome_ending, recorded_phase
 from ouroboros.owner_source import same_answer_submission
 from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and writers use this public surface
     AGENT_RECEIPT_ID_PREFIX, ROUTING_DESTINATION_FIELDS, ROUTING_RECEIPT_FIELDS,
@@ -692,6 +693,7 @@ def routing_option_label(option: Any) -> str:
     return "Project" if option.get("project_id") and not option.get("task_id") else "Task"
 
 
+# Failed is a result that was checked and not accepted; Stopped, work that ended before one (``outcome_ending``).
 OUTCOME_PHASE_HEADLINE = {"working": "Working", "done": "Done", "warn": "Done with warnings",
                           "error": "Failed", "cancelled": "Stopped"}
 # A run that chose to finish without a message (catalog code task.headline.quiet).
@@ -785,6 +787,14 @@ TASK_CAUSE_PHRASES = {
     "subagent_inputs_unprepared": "No start sent: input files not prepared; nothing was spent",
     "delegate_tools_invisible": "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     "delegate_visibility_unverified": "This subagent could not start because its tools could not be checked; it spent nothing",
+    # Work the host refused or lost before admitting it (task_admission, workspace_preparation, control_delegation, queue).
+    "request_lost_with_server": "This subagent could not start because the server ended before admitting it; it is not retried by itself",
+    "preparation_interrupted_by_restart": "This subagent could not start because the server stopped while its working folder was being prepared; it is not retried by itself",
+    "preparation_interrupted_by_generation_exit": "This subagent could not start because the preparation of its working folder was interrupted; it is not retried by itself",
+    "root_owner_paused": "This subagent could not start because its work is paused; that work takes no new subagents until it is resumed",
+    "delegation_rights_may_fan_out": "This subagent could not start because its parent may have only one",
+    "project_routing_fence_changed": "This work could not start because its Project changed while it was being prepared",
+    "consciousness_task_limit": "This task could not start because the limit on tasks Ouroboros runs on its own initiative was reached",
     # #869: the provider-death rail's terminal words; the amount of retained text is
     # said by the notice, this clause only names why the task ended.
     "provider_unavailable": "The task could not get a usable model answer, so it could not finish",
@@ -831,6 +841,8 @@ TASK_CAUSE_PHRASES = {
     "worker_crash_budget_pausing": "The worker process died while a continuation was being saved; no exact continuation was available",
     "orphaned_running_after_worker_restart": "The workers restarted while the task was running, and it recorded no ending",
     "interrupted_retry_lost": "The task was interrupted, and its retry was lost when the workers restarted",
+    # A messenger turn whose process ended unseen (task_status.PRESENCE_ATTEMPT_LOST): a restart never replays it.
+    "presence_attempt_lost": "The turn was cut off. Whether its last words or actions took effect is unknown, and it will not run again by itself.",
     # Recovery finalized a dead attempt from its already registered answer instead of a retry
     # (working_checkpoint.adopt_registered_answer): the answer stands, the packaging does not.
     "finalization_incomplete": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
@@ -844,6 +856,8 @@ TASK_CAUSE_PHRASES = {
     "answer_delivery_unconfirmed": "Sending this exact answer to the task's room is not confirmed.",
     # Presentation only, not a producer's reason code; the exact code remains in details.
     "reason_undescribed": "The recorded reason has no description yet.",
+    # A cut-off work whose record names no cause: Stopped never stands alone unless a person stopped it.
+    "cause_unrecorded": "The task was cut off before it could finish, and no cause was recorded.",
 }
 
 def _cause_phrase(code: str, undescribed: Optional[List[str]] = None) -> str:
@@ -882,53 +896,10 @@ def terminal_delivery_clause(delivery: dict) -> str:
 
 
 def outcome_phase(result: Dict[str, Any], event: Dict[str, Any]) -> str:
-    """The host mirror of the browser's terminality gate and severity fold.
-
-    Durable host rows read exactly what ``log_events.js`` paints, over
-    NORMALIZED axes; web/tests/fixtures/outcome_phase_parity.json pins both.
-    """
-    from ouroboros.outcomes import (REASON_OWNER_REQUESTED_FINALIZATION, current_custody_debt, normalize_outcome_axes,
-                                    objective_warned)
-    from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
-    from ouroboros.task_status import FINAL_STATUSES
-    from ouroboros.working_checkpoint import delivered_answer_cause
-    from supervisor.owner_stop import owner_stop_ending
-
-    record = {**event, **{key: value for key, value in result.items() if value not in (None, "")}}
-    sources = [s.get("outcome_axes") for s in (event, result) if isinstance(s.get("outcome_axes"), dict)]
-    record["outcome_axes"] = {k: v for source in sources for k, v in source.items() if isinstance(v, dict)}
-    axes = normalize_outcome_axes(record)
-    axis = {k: str(v.get("status") or "").lower() for k, v in axes.items() if isinstance(v, dict)}
-    status = str(record.get("task_terminal_status") or record.get("status") or "").strip().lower()
-    checkpoint = record.get("root_phase_checkpoint")
-    synthesis = checkpoint.get("post_task_synthesis") if isinstance(checkpoint, dict) else ""
-    if not (status in {"done", "cancel_requested"} or (status in FINAL_STATUSES and not (
-            status == "completed" and post_task_synthesis_is_open(synthesis)))):
-        return "working"
-    lifecycle = axis.get("lifecycle") or status
-    command, ending = owner_stop_ending(record)  # Stop now is Stopped whatever it kept
-    if lifecycle in {"cancelled", "cancel_requested"} or command == "stop_now":
-        return "cancelled"
-    unanswered = ending == "stop"  # a Wrap up without an answer: its own failure is the stop
-    author_stopped = (axes.get("objective", {}).get("source"), axes.get("objective", {}).get("reason")) == ("task_completion", "author_stop")
-    author_finished = axis.get("objective") == "pass" and (axes.get("objective") or {}).get("source") == "author_acceptance"
-    delivered = bool(delivered_answer_cause(record))  # only the lifecycle and infrastructure legs yield to it
-    if (((lifecycle == "failed" and not delivered or axis.get("execution") == "failed") and not unanswered)
-            or axis.get("execution") == "infra_failed" and not delivered
-            or (axis.get("objective") == "fail" and not author_stopped) or (axis.get("review") == "fail" and not author_finished)
-            or {axis.get("artifacts"), str(record.get("artifact_status") or "").lower()} & {"failed", "missing"}):
-        return "error"
-    if unanswered or author_stopped:
-        return "cancelled"
-    if str(record.get("reason_code") or "") == REASON_OWNER_REQUESTED_FINALIZATION:
-        return "done"
-    debt = current_custody_debt(result, event)  # the current list, never a stamp (#1583)
-    if (lifecycle == "rejected_duplicate" or objective_warned(axes.get("objective"), debt)
-            or axis.get("execution") in {"degraded", "best_effort"}
-            or axis.get("objective") in {"degraded", "best_effort"}
-            or axis.get("review") == "degraded" or (author_finished and axis.get("review") in {"fail", "awaiting"})):
-        return "warn"  # an author's acceptance without the reviewers' approval is always flagged (owner, 8 Nov 2026)
-    return "done"
+    """The phase every owner surface paints a record with: its ending (``outcome_ending``), whose stop and cut share
+    ``cancelled`` (Stopped)."""
+    ending = outcome_ending(result, event)
+    return DISPLAY_PHASE.get(ending, ending)
 
 
 def completion_status_label(result: Dict[str, Any], event: Dict[str, Any]) -> str:
@@ -1055,7 +1026,7 @@ def resolve_legacy_continuation_narrative(
 
 
 def historical_terminal_projection(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Small immutable lifecycle observation, never revived review/cost truth."""
+    """Small immutable lifecycle observation, never revived review/cost truth; its word is read by today's rule."""
     from ouroboros.task_status import SETTLED_STATUSES
 
     if (entry.get("type") != "task_summary"
@@ -1065,7 +1036,7 @@ def historical_terminal_projection(entry: Dict[str, Any]) -> Optional[Dict[str, 
             or not entry.get("task_id") or entry.get("status") not in SETTLED_STATUSES
             or entry.get("outcome_phase") not in {"done", "warn", "error", "cancelled"}):
         return None
-    projection = {"status": entry["status"], "phase": entry["outcome_phase"],
+    projection = {"status": entry["status"], "phase": recorded_phase(entry),
                   "ts": str(entry.get("ts") or ""), "provenance": entry["outcome_authority"]}
     if isinstance(entry.get("model_execution"), dict):
         projection["model_execution"] = dict(entry["model_execution"])
@@ -1248,45 +1219,49 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     raw_reason = _code_text(result.get("reason_code") or event.get("reason_code"))
     record = {**event, **result}
     origin = result.get("cancel_origin") or event.get("cancel_origin")
-    phase = outcome_phase(result, event)
+    ending = outcome_ending(result, event)
     from supervisor.owner_stop import owner_stop_ending
     stopped = owner_stop_ending({"reason_code": raw_reason, "cancel_origin": origin,
                                  "outcome_axes": {"execution": execution}})[1] == "stop"
     # An old custody stamp can hide the cause; current debt is a separate fact (#1583).
     reason = unstamped_execution_reason if raw_reason == WARN_DELEGATED_CUSTODY_UNRECONCILED else raw_reason
     custody = WARN_DELEGATED_CUSTODY_UNRECONCILED if current_custody_debt(result, event) else ""
-    earlier = execution.get("earlier_stop") if phase == "cancelled" else None
+    earlier = execution.get("earlier_stop") if ending == "stop" else None
     if ((reason in {REASON_FINAL_MESSAGE, ""} and typed != WARN_DELEGATED_CUSTODY_UNRECONCILED)
-            or (typed == "cancelled" and reason == earlier)):
+            or (typed == "cancelled" and reason == earlier)
+            # A pre-start control's code says which control it was; its typed cause, why (``task_finalization.typed_cause``).
+            or (reason in {"cancelled", "finalize_requested"} and review.get("trigger") == "before_task_start")):
         reason = typed or reason
     author_stop = completion.get("action") == "stop" and execution.get("status") != "cancelled" and not origin
     review_cause = (cause if status and (status != ACCEPTANCE_ACCEPTED or cause in TASK_CAUSE_PHRASES)
-                    and (phase in {"done", "warn"} or recorded_author_stop(decision)
-                         or ((phase == "error" or (phase == "cancelled" and author_stop))
+                    and (ending in {"done", "warn"} or recorded_author_stop(decision)
+                         or ((ending in FELL_SHORT or (ending == "stop" and author_stop))
                              and status != ACCEPTANCE_ACCEPTED and not custody
                              and reason in {REASON_FINAL_MESSAGE, ""})) else "")
     # Author-accepted completion is not reviewer approval: its sentence explains its warning in every view (owner,
     # 8 Nov 2026); only an earlier version's approval stays a details-view fact.
     if not include_review_details and review_cause == "previous_revision_accepted":
         review_cause = ""
-    held = phase == "error" and str(objective.get("source") or "").startswith("plan_review_")
+    held = ending == "error" and str(objective.get("source") or "").startswith("plan_review_")
+    asked = raw_reason == REASON_OWNER_REQUESTED_FINALIZATION  # its answer carries its own marker; a stop names its origin
+    review_cause = "" if asked and not stopped else review_cause
     if reason == "foreign_install_root" and (result.get("reason_detail") or event.get("reason_detail")):
         clause = str(result.get("reason_detail") or event["reason_detail"])
-    elif raw_reason == REASON_OWNER_REQUESTED_FINALIZATION and not stopped:
-        clause = review_cause = ""  # a Wrap up's answer carries its own marker
-    elif (phase == "cancelled" or stopped) and isinstance(origin, dict) and origin:
+    elif (ending == "stop" or stopped) and isinstance(origin, dict) and origin:
         # The recorded cause and the relation the record PROVES (#1061).
         from supervisor.cancel_publication import cancel_cause_clauses
 
         clause = _join_cause_clauses(cancel_cause_clauses(origin, result, event))
+    elif asked:
+        clause = ""
     elif held:
         # A task HELD by a blocking plan review states the objective's own reason.
         clause = _cause_phrase(str(objective.get("reason") or ""), undescribed)
-    elif (reason in {REASON_FINAL_MESSAGE, ""} or (phase == "cancelled" and reason == "cancelled")
+    elif (reason in {REASON_FINAL_MESSAGE, ""} or (ending == "stop" and reason == "cancelled")
           or (author_stop and reason == "plan_review_advisory")):
         # A stop is the primary cause; the plan clause its exit stamped stands among the limitations below.
         clause = (TASK_CAUSE_PHRASES["author_stop"] if author_stop
-                  else TASK_CAUSE_PHRASES["plan_review_awaiting"] if plan_review_awaiting(event, result) and phase == "done" else "")
+                  else TASK_CAUSE_PHRASES["plan_review_awaiting"] if plan_review_awaiting(event, result) and ending == "done" else "")
         first_attempt = "" if not isinstance((first_terminal := execution.get("actor_first_terminal")), dict) or first_terminal.get("reason") != "initial_execution_display_only" else _cause_phrase(first_attempt_clause_key(reason, execution), undescribed)
     else:
         # A healed debt is never restored here: naming the code again would
@@ -1299,7 +1274,7 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
                                          else delivered_answer_cause(record, reason) or resource_refusal_cause(record, reason), execution)
         if key == "resource_refusal_no_resend" and record.get("card_quota_refusal") is True:
             key = "subscription_window_exhausted"
-        incident = provider_incident_line(result) if phase == "error" and reason in {"provider_unavailable", "context_capacity"} else ""
+        incident = provider_incident_line(result) if ending in FELL_SHORT and reason in {"provider_unavailable", "context_capacity"} else ""
         clause = (" ".join(strip_markdown(str(detail)).split()) if detail
                   else incident or _cause_phrase(key, undescribed))
         first_attempt = _cause_phrase(first_attempt_clause_key(reason, execution), undescribed)
@@ -1312,7 +1287,7 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted",
                 *FINISH_DELIVERY, *(DETAIL_ONLY_WARNINGS if not include_review_details else ())}
     context = [f"Earlier recorded stop: {_cause_phrase(earlier, undescribed)}"] if isinstance(earlier, str) and earlier else []
-    if phase == "cancelled" and execution.get("cancel_policy_reason") == "evolution_disabled_in_light_mode":
+    if ending == "stop" and execution.get("cancel_policy_reason") == "evolution_disabled_in_light_mode":
         context.insert(0, TASK_CAUSE_PHRASES["evolution_disabled_in_light_mode"])
     # The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     named = {WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW: residual_tool_errors_phrase(execution), WARN_VERIFICATION_RED: red_check_phrase(objective)}
@@ -1339,6 +1314,7 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
                                 *_incident_cause_clauses(decision, reason),
                                 *_terminal_limitations(result, event, reason, held=held, stopped=author_stop),
                                 TASK_CAUSE_PHRASES.get(custody, custody) if custody else ""])
+    line = line or (TASK_CAUSE_PHRASES["cause_unrecorded"] if ending == "cut" else "")
     return line if not line or line.endswith((".", "!", "?", "…", ")")) else line + "."
 
 
@@ -1509,7 +1485,9 @@ def project_completion_delivery_outcome(
         verdict, shown, cause = said(), said(**person), said(**person, undescribed=undescribed)  # details keep the codes
         detail = " ".join(part for part in (verdict, excerpt) if part)
         from ouroboros.terminal_time import terminal_time_fact
+        from ouroboros.owner_continue import continuation_offer
         from ouroboros.project_completion_facts import completion_facts
+        offer = continuation_offer(result, tid)  # what the row can offer now; a history read states it afresh
         event = {
             "type": "send_message", "chat_id": 1, "task_id": tid,
             "text": (f"{snapshot['target_label']} · {completion_status_label(result, task_done_event)}"
@@ -1525,6 +1503,7 @@ def project_completion_delivery_outcome(
                 "terminal_time": terminal_time_fact(result),
                 "completion_notice": {**completion_notice({**task_done_event, **result, "terminal_delivery": delivery}),
                                       "salvage": excerpt, "cause": cause, "undescribed": undescribed},
+                **({"continuation_offer": offer} if offer.get("eligible") or offer.get("successor_task_id") else {}),
                 **({"completion_reason": shown or OUTCOME_PHASE_HEADLINE[outcome_phase(result, task_done_event)]}
                    if shown or outcome_phase(result, task_done_event) != "done" else {}),
                 **mirrored_answer(result, outcome_phase(result, task_done_event)),

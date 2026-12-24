@@ -77,14 +77,14 @@ def test_a_task_that_finished_over_an_awaited_plan_ask_is_not_degraded(tmp_path,
     assert completion_status_label(record, {}) == "Done"
     assert _completion_verdict(record, {}) == AWAITED_SENTENCE == TASK_CAUSE_PHRASES["plan_review_awaiting"]
     assert _completion_verdict({**record, "reason_code": ""}, {}) == AWAITED_SENTENCE  # a row with no reason code
-    # The fact is the cause sentence of a CLEAN card only: an amber or red card owes its colour to something else.
+    # The fact is the cause sentence of a CLEAN card only: a warned card owes its word to something else.
     warned = {**record, "outcome_axes": {**record["outcome_axes"], "objective": {
         "status": "not_evaluated", "warning": "residual_tool_errors_without_review"}}}
     assert completion_status_label(warned, {}) == "Done with warnings"
     assert _completion_verdict(warned, {}) == TASK_CAUSE_PHRASES["residual_tool_errors_without_review"]
-    failed = {**record, "outcome_axes": {**record["outcome_axes"], "artifacts": {"status": "missing"}}}
-    assert completion_status_label(failed, {}) == "Failed"
-    assert _completion_verdict(failed, {}) == TASK_CAUSE_PHRASES["artifacts_unavailable"]
+    lost = {**record, "outcome_axes": {**record["outcome_axes"], "artifacts": {"status": "missing"}}}
+    assert completion_status_label(lost, {}) == "Done with warnings"
+    assert _completion_verdict(lost, {}) == TASK_CAUSE_PHRASES["artifacts_unavailable"]
 
 
 def test_an_open_objection_at_delivery_keeps_the_advisory_degradation_and_its_sentence(tmp_path, monkeypatch):

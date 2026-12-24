@@ -1066,7 +1066,7 @@ def test_main_rows_say_each_census_state_with_its_own_tone_and_controls(room_ui)
         # A Pause still settling: neutral ink. Its press declared nobody (this transport records no author), so its
         # line names nobody either; the word never carries a who.
         "rw-pausing": ("Pausing…", "", "held"),
-        "rw-failfin": ("Failed", "Finalizing…", "failed"),
+        "rw-failfin": ("Stopped", "Finalizing…", "stopped"),
         "rw-unknown": ("Activity unconfirmed", "", "unknown"),
         "rw-queued": ("Queued", "", "queued"),
         "rw-ask": ("Waiting for your answer", "", "wait"),
@@ -1092,7 +1092,7 @@ def test_main_rows_say_each_census_state_with_its_own_tone_and_controls(room_ui)
     assert by["rw-queued"]["name"].startswith("Task"), by["rw-queued"]
     # One mark per row, its work's shape; an outcome's dot beside its word; the owner's amber dot where a question waits.
     assert [by[key]["mark"] for key in ("rw-live", "rw-pausing", "rw-queued", "rw-access", "rw-unknown", "rw-failfin",
-            "rw-ask")] == ["moving ink", "moving ink", "still ink", "still ink", "ring ink", "dot failed", "dot owner"], by
+            "rw-ask")] == ["moving ink", "moving ink", "still ink", "still ink", "ring ink", "dot neutral", "dot owner"], by
     for task_id in ("rw-live", "rw-unknown", "rw-queued", "rw-ask"):
         assert by[task_id]["more"] and by[task_id]["moreId"] == task_id, by[task_id]
 

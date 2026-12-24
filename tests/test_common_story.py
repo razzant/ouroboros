@@ -544,13 +544,13 @@ def test_every_role_reads_the_same_account_and_its_own_detail(tmp_path):
 
 # --- G. the floor ----------------------------------------------------------------------------------
 
-def test_the_floor_keeps_selected_accounts_whole_and_addresses_only_pages(tmp_path):
+def test_the_floor_takes_a_selected_account_to_its_first_sentence_and_addresses_only_pages(tmp_path):
     rooms, alpha, beta, a1, b1, h1 = _rooms(tmp_path)
-    store = ChronicleStore(tmp_path)
-    g = store.publish_account(room_id="1", text=G_TEXT, sources=[a1, b1], author=shared.MIND).record["id"]
+    store, rest = ChronicleStore(tmp_path), "Each time the count came first."
+    g = store.publish_account(room_id="1", text=f"{G_TEXT} {rest}", sources=[a1, b1], author=shared.MIND).record["id"]
     assert store.select_account(g, replaces=[a1, "legacy-b01-r1"], author=shared.MIND, reason="through G").ok
     snapshot = _snapshot(tmp_path)
-    elements = mf.floor_elements(snapshot)
+    elements, table = mf.floor_elements(snapshot), mf._elements(snapshot)
     f5 = [ident for step, ident, *_rest in elements if step == "F5"]
     assert g not in f5 and a1 not in f5 and b1 in f5 and set(f5) <= {b1, h1}  # a told record is already an address: not degradable
     f3 = {ident: whole for step, ident, whole, _short in elements if step == "F3"}
@@ -561,7 +561,10 @@ def test_the_floor_keeps_selected_accounts_whole_and_addresses_only_pages(tmp_pa
     full = mv.render_story(snapshot)
     represented = "2 story records told through this account (including nested selections); 2026-09-02 00:00Z → 2026-09-03 00:03Z (includes block periods)"
     assert "Main was quiet." not in full and represented in full
-    # Even an old selected F5 address cannot collapse the protected account.
+    lead = mv.render_story(snapshot, table.level({("F5l", g)} & set(table.listed)))  # the walk's one shorter form of it (owner, 22.12.2026)
+    assert G_TEXT in lead and rest in full and rest not in lead
+    assert represented in lead and f"account; memory_read(node_id='{g}'); selection " in lead and lead.count("### My account across rooms") == 1
+    # Even an old selected F5 address cannot collapse it to an address.
     assert mv.render_story(snapshot, mv.FloorLevel((("F5", (g,)),))) == full
     level = mv.FloorLevel((("F5", (b1,)),))
     short = mv.render_story(snapshot, level)

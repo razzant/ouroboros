@@ -846,7 +846,7 @@ test('a recovered tool error on replay keeps a block that names the error', asyn
 // or cancelled (a sticky flag written from two places, live and on replay).
 // The predicate needs no such writer: a terminal outcome other than Done is
 // itself a reason to exist, so the honest chip survives every source.
-test('a zero-tool turn that ended failed keeps its block live and after a reload', async () => {
+test('a zero-tool turn that was cut off keeps its block live and after a reload', async () => {
     const failed = { ...final, task_terminal_status: 'failed',
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed' } } };
     const phaseOf = (card) => card?.querySelector('[data-live-phase]')?.dataset?.phase;
@@ -856,11 +856,11 @@ test('a zero-tool turn that ended failed keeps its block live and after a reload
         f.emit('chat', failed);
         f.log({ ...failed, type: 'task_done', status: 'failed' });
         assert.ok(f.card(), 'a terminal outcome other than Done is its own reason to exist');
-        assert.equal(phaseOf(f.card()), 'error');
+        assert.equal(phaseOf(f.card()), 'cancelled');
         assert.equal(f.card().querySelector('[data-live-title]').textContent, '', 'a failed greeting keeps no title placeholder');
         assert.equal(f.card().querySelector('[data-turn-into-project]'), null, 'and offers no conversion: it did no work');
         assert.equal(f.rows().length, 1, 'only the terminal note, which the predicate never counts as content');
-        assert.match(f.rows()[0].innerHTML, />Failed</);
+        assert.match(f.rows()[0].innerHTML, />Stopped</);
     } finally { f.close(); }
     const g = fixture([
         { role: 'user', text: 'run it', ts: TS, chat_id: 1 },
@@ -871,7 +871,7 @@ test('a zero-tool turn that ended failed keeps its block live and after a reload
     try {
         await g.instance.refreshHistory({ revision: 1 });
         assert.ok(g.card(), 'presence is the same on reload, with no replay-only force branch');
-        assert.equal(phaseOf(g.card()), 'error');
+        assert.equal(phaseOf(g.card()), 'cancelled');
         assert.equal(g.card().querySelector('[data-turn-into-project]'), null);
     } finally { g.close(); }
 });

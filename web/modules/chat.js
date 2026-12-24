@@ -35,7 +35,7 @@ import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
 import { acceptLiveFrame, applyCardEnding, attemptOf, childFailureLine, childLifecycleWriter, SUBAGENT_LIFECYCLE_EVENTS, reconcileFailedChildDetail, cardDetailReader, cardMetricFacts, closingLine, foldCardMetrics, grantStop, hydrateOpenSettledChild, hydrateRevealedCard, hydrateRevealedChildren, lateEnding, markBusy, newerSince, noteCardGap, noteCardLane, noteHandoverAttempt, outlivesStop, owesToolProof, readCardDetail, readLineFull, readMissingCardDetail, refreshSettledCardDetail, releaseStop, replayedTerminalRecords, revokeStop, scopeQualifies, syncClosingSentence, syncSettledItems, terminalChildFrame } from './settled_card.js';
-import { createQuietCards, noteOrigin, paintOrigin, resayOrigin } from './task_origin.js';
+import { createQuietCards, noteOrigin, noteQuiet, paintOrigin, quietFacts, resayOrigin } from './task_origin.js';
 import { createChatReadingPosition } from './chat_reading_position.js';
 import { createRowSleep } from './chat_row_sleep.js';
 import { onRefit } from './text_fit.js';
@@ -61,6 +61,7 @@ import {
     taskDoneIsTerminal,
     taskTerminalSummary,
     taskTerminalPhase,
+    toldNobody,
 } from './log_events.js';
 import { admissionRefusalRow, cardExecutorChip, keepStickyExecutorChip } from './executor_card_facts.js';
 import {
@@ -144,6 +145,8 @@ import {
     formatMsgTime,
     getOrCreateChatSessionId,
     isForegroundLiveCard,
+    noteObservedEnding,
+    observedCauseOf,
     isReplayEvidenceRow,
     isTerminalTaskPhase,
     bindLiveCardTimeline,
@@ -767,7 +770,8 @@ export function createChatInstance({
     // or its sole head (owner 01.11, A); a held cause stays.
     function syncCardHeadline(record) {
         const title = cardTitle(record);
-        const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title) : record.collapsedActivity;
+        const line = record.finished && !record.isSubagent && record.wakeSummary ? closingLine(record, title)
+            : observedCauseOf(record) || record.collapsedActivity;
         if (record.titleEl.textContent !== title) { record.titleEl.textContent = title; portals.relabel(record); }
         paintOrigin(record);  // the name may already say the place
         const failure = childFailureLine(record);
@@ -894,13 +898,14 @@ export function createChatInstance({
             const anchored = markReviewAnchor(record);
             if (record.cancelPendingPolicy) return anchored;
             const view = taskTerminalSummary({ ...fact, task_phase: 'finalizing' });
-            record.observedOutcome = portals.summary(record, fact, view).observedOutcome || record.observedOutcome;
+            noteObservedEnding(record, portals.summary(record, fact, view));
             record.finalizingHold = true;
             const desired = desiredLiveCardPhase(record);
             const phased = setLiveCardPhase(
                 record, desired.phase, desired.text, desired.className, desired.secondary,
             );
-            return Boolean(anchored || phased);
+            const said = syncCardHeadline(record);
+            return Boolean(anchored || phased || said);
         });
     }
 
@@ -1614,7 +1619,7 @@ export function createChatInstance({
         if (summary.continueRequester) record.continueRequester = summary.continueRequester;
 
         // Only task facts own the outcome chip under a hold; failed tools are diagnostics.
-        if (summary.observedOutcome && !record.finished) record.observedOutcome = summary.observedOutcome;
+        noteObservedEnding(record, summary);
         const desiredPhase = desiredLiveCardPhase(record, closedPhase || (record.finished ? summary.phase || 'done' : ''));
         setLiveCardPhase(record, desiredPhase.phase, desiredPhase.text, desiredPhase.className,
             desiredPhase.secondary);
@@ -1710,7 +1715,7 @@ export function createChatInstance({
         const wasFinished = record.finished;
         record.finished = true;
         record.finalizingHold = false;
-        const presentation = taskPresentation(phase || 'done', record.quietEffective ?? record.historicalTerminal?.quiet_effective);
+        const presentation = taskPresentation(phase || 'done', toldNobody(record));
         setLiveCardPhase(record, presentation.phase, presentation.headline);
         syncCardHeadline(record); renderLiveCardMeta(record);
         settleLiveCard(record, wasFinished);
@@ -1734,7 +1739,7 @@ export function createChatInstance({
         const finalizing = msg?.task_phase === 'finalizing' || msg?.outcome_final === false;
         // `currentOutcome` marks the host's composed selected ending: the count it carries is a record.
         changed = noteToolMetrics(taskId, msg, rawTs, { recorded: currentOutcome }) || changed;
-        msg = { quiet_effective: record.quietEffective ?? record.historicalTerminal?.quiet_effective, ...msg };
+        msg = { ...quietFacts(record), ...msg };
         const view = portals.summary(record, msg, taskTerminalSummary(msg));
         changed = noteTaskDetails(record, msg) || changed;
         if (finalizing && !record.finished) record.finalizingHold = true;
@@ -2219,7 +2224,7 @@ export function createChatInstance({
                     _historyRow = detail;
                     applyCardEnding(record, stamp, readOrder);
                     if (knownChild(tid)) { routeSubagentTerminalToCard(tid, detail, false, phase); continue; }
-                    record.quietEffective = detail.quiet_effective ?? record.quietEffective;
+                    noteQuiet(record, detail);
                     insertCardIfNeeded(tid);
                     if (rich) appendTaskSummaryToLiveCard(detail, { currentOutcome: true, drawn });
                     else { applySuggestedName(detail, tid);

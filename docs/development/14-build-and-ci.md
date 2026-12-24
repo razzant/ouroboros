@@ -8,7 +8,7 @@ The commit gate stays reproducible and candidate-independent; ARCHITECTURE §8 o
 
 ### Pytest marker lanes
 
-Default local pytest excludes seven costly/environment-dependent lanes in `pyproject.toml` `addopts` (mirrored by `LANE_EXCLUSION_EXPR`); CI opts in (job graph/matrix: ARCHITECTURE §8 "CI topology"):
+Default local pytest excludes seven costly/environment-dependent lanes in `pyproject.toml` `addopts` (mirrored by `LANE_EXCLUSION_EXPR`); CI opts in (ARCHITECTURE §8 "CI topology"):
 
 - `integration`: live provider checks; split manual/tag jobs by `credential_required`, never waive mixed exits, require `provider_release_floor.py` canaries before official tags. Keyless `tests/system_e2e/` lanes: ARCHITECTURE §8.
 - `browser` / `ui_browser` / `ui_browser_docker`: Playwright (agent browser / host UI / `ouroboros-web:test`); marker owns collection. Opted-in public config smoke requires daemon and image; older smoke can skip. Strict `PageErrors` (`tests/ui_console_errors.py`) unless declared; `portable_detail`: build/portable checks; manual/tag `ui-smoke`: full `ui_browser` (see below). No paid keys.
@@ -19,7 +19,7 @@ Never combine `skill_smoke` or `size_ratchet` with `serial` (`and not <lane>` ma
 
 ### Retiring and merging tests
 
-For any test module/class, answer: what stays true; who can break it on a supported install and see what; where its home lives; cost vs protection. Verdicts: `keep`, `extend <home>`, `merge into <home>` (named survivor, one falsifying negative per failure mode), `delete: obsolete (<what ended it>)`, `delete: review owns (<item>)`, `rewrite onto <seam>`. Retire classes via re-runnable `devtools/test_census.py` rules + sampled independent reads, logging rule and manifest in PR evidence (never in-tree ledgers). Never delete or trim tests in current-cycle post-merge-red, `FLAKY` or `ACCEPTED` records (folding keeps every case and real process); real-child tests never move onto in-process doubles. Review: CHECKLISTS Body item 11(d).
+Per test module/class: invariant, who can break it on a supported install, visible effect, home, cost vs protection. Verdicts: `keep`, `extend <home>`, `rewrite onto <seam>`, `merge into <home>` (name survivor; check gate selection on covered module changes; run transfers before removal; one falsifying negative per failure mode), `delete: obsolete (<what ended it>)`, `delete: review owns (<item>)`. Retire classes via re-runnable `devtools/test_census.py` rules + independent sample reads; rule and manifest in PR evidence, never in-tree ledgers. Never trim or delete current-cycle post-merge-red, `FLAKY` or `ACCEPTED` tests; folds keep every case and real process. Never move real-child tests to in-process doubles. Review: CHECKLISTS Body 11(d).
 
 ### Parallel CI and the `serial` marker
 

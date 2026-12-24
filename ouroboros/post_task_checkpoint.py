@@ -313,7 +313,7 @@ _ENDING_FIELDS = (
     "terminal_salvage_path", UNREGISTERED_FINAL_DELIVERY,
     "trace_summary", "trace_refs", "model_execution", "completion_observations", "tool_calls", "resource_limit",
     "child_status", "wake_summary", "wake_summary_own", "suggested_name", "model_coined_name", "own_time_title", "wake_silent", "fold_read", "read_spans",
-    "owner_message_sent", "main_message_sent", "main_message_sent_latest",
+    "owner_message_sent", "main_message_sent", "main_message_sent_latest", "spoke_elsewhere",
     "_result_text_present", "cancel_origin", "schedule_name", "review_overrides", "finalization_recovery",
     "body_adoptions",
     *_TERMINAL_ACCOUNTING_SCRUB_FIELDS,

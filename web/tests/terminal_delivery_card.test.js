@@ -122,12 +122,12 @@ test('only the reworded registry sentence asks to refresh a generated translatio
     }
 });
 
-test('a failed or cancelled task keeps its own headline and adds the delivery clause after its cause', () => {
+test('a cut-off or cancelled task keeps its own headline and adds the delivery clause after its cause', () => {
     const failed = card({ state: 'unknown' }, {
         status: 'failed', reason_code: 'idle_timeout',
         outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'idle_timeout' } },
     });
-    assert.equal(taskTerminalPhase(failed), 'error');
+    assert.equal(taskTerminalPhase(failed), 'cancelled');
     assert.equal(taskReasonDetail(failed), `The task made no progress for too long · ${UNKNOWN}`);
     const cancelled = card({ state: 'exhausted', preserved_path: '/c.txt' }, {
         status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' } },
@@ -150,13 +150,13 @@ test('a recovered attempt finalized from its registered answer states that cause
     });
     assert.equal(taskReasonDetail(row),
         "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.");
-    assert.equal(taskTerminalPhase(row), 'error');
+    assert.equal(taskTerminalPhase(row), 'cancelled');
     // The model's own final answer, delivered: the same record reads Done and says what was not stored.
     const delivered = { ...row, terminal_origin: 'model_final', finalization_recovery: { cause: 'app_stop', answer: 'delivered' } };
     assert.equal(taskTerminalPhase(delivered), 'done');
     assert.equal(taskReasonDetail(delivered),
         'The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.');
     for (const kept of [{ terminal_origin: 'host_salvage' }, { finalization_recovery: { answer: 'owed' } }]) {
-        assert.equal(taskTerminalPhase({ ...delivered, ...kept }), 'error');
+        assert.equal(taskTerminalPhase({ ...delivered, ...kept }), 'cancelled');
     }
 });

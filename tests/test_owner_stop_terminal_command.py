@@ -20,7 +20,7 @@ import pytest
 import ouroboros.agent_task_pipeline as pipeline
 from ouroboros import cancel_intents
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION as OWNER_STOP
-from ouroboros.project_dialogue import _completion_verdict, completion_status_label, outcome_phase
+from ouroboros.project_dialogue import TASK_CAUSE_PHRASES, _completion_verdict, completion_status_label, outcome_phase
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor.owner_stop import owner_stop_ending, owner_stop_origin
 from tests._dialogue import healthy_main_fixture  # noqa: F401 -- the "healthy_main" fixture
@@ -37,6 +37,8 @@ def _press(root, task_id, button, *, hardened=False):
         return cancel_intents.request_cancel(
             root, task_id, source="http_single", requested_stop_policy="immediate",
             observation={"request_origin": {"kind": "http_client", "source": "http_single"}})
+    if button == "agent":  # no button: Ouroboros's own cancel_task (tools/join_ledger.py)
+        return cancel_intents.request_cancel(root, task_id, source="agent_tool", reason="no longer needed")
     intent = cancel_intents.request_cancel(
         root, task_id, source="http_graceful", requested_by="owner", reason="owner requested finalize-then-stop",
         requested_stop_policy="finalize_then_cancel")
@@ -124,6 +126,15 @@ def test_stop_now_reads_stopped_whatever_the_turn_kept(root, monkeypatch, answer
     assert _completion_verdict(stored, done) == "Stopped from the app (Stop now)"
 
 
+@pytest.mark.parametrize("button, who", [
+    ("stop_now", "by my human"), ("wrap_up", "by my human"), ("agent", "cancelled by agent_tool")])
+def test_the_mind_hears_who_stopped_a_turn_never_the_code_its_every_stop_shares(root, monkeypatch, button, who):
+    from ouroboros.outcome_ending import stopped_by
+
+    _intent, stored, _final, _done = _end_turn(root, monkeypatch, f"who-{button}", button=button, answer=False)
+    assert stored["reason_code"] == OWNER_STOP and stopped_by(stored) == who
+
+
 def test_wrap_up_reads_done_over_its_answer_and_stopped_without_one(root, monkeypatch):
     _intent, answered, final, done = _end_turn(root, monkeypatch, "wrap-answer", button="wrap_up", answer=True)
     assert answered["status"] == "completed"
@@ -158,16 +169,16 @@ def test_result_reader_names_the_control_without_claiming_cancellation(root, mon
     assert result_signature(root, "reader") == signature
 
 
-def test_an_independent_failure_beside_a_wrap_up_still_reads_failed(root, monkeypatch):
+def test_lost_files_beside_a_wrap_up_warn_over_its_answer_and_never_hide_the_stop_without_one(root, monkeypatch):
     _intent, stored, _final, done = _end_turn(root, monkeypatch, "wrap-files", button="wrap_up", answer=True)
     # A failed capture as the workspace finalizer records it: bundle, status and axis together.
     broken = {**stored, "artifact_status": "failed", "artifact_bundle": {**stored["artifact_bundle"], "status": "failed"},
               "outcome_axes": {**stored["outcome_axes"], "artifacts": {"status": "failed"}}}
-    assert completion_status_label(broken, done) == "Failed"
+    assert completion_status_label(broken, done) == "Done with warnings"
     assert _completion_verdict(broken, done) == "Some result files are missing or could not be preserved."
     unanswered = {**broken, "status": "failed", "outcome_axes": {**broken["outcome_axes"], "execution": {
         "status": "failed", "reason_code": OWNER_STOP}}}
-    assert completion_status_label(unanswered, {}) == "Failed"
+    assert completion_status_label(unanswered, {}) == "Stopped"
     assert _completion_verdict(unanswered, {}) == (
         "Stopped from the app (Wrap up) · Some result files are missing or could not be preserved.")
 
@@ -357,15 +368,20 @@ def test_answer_provenance_never_overrides_an_independent_execution_failure(pref
     assert outcome["outcome_axes"]["execution"]["status"] == status
     record = {"status": "failed", "cancel_origin": {"source": "http_graceful", "stop_policy": "finalize_then_cancel"},
               **outcome}
-    assert completion_status_label(record, {}) == "Failed"
+    assert completion_status_label(record, {}) == "Stopped"
+    # An outage under a Wrap up left no answer to call its summary; any other reason is off that rail.
+    assert owner_stop_ending(record) == (("wrap_up", "stop") if reason == OWNER_STOP else ("", ""))
+    # Which of the two it was is the cause's: the person's button, or what broke under it.
+    assert _completion_verdict(record, {}) == ("Stopped from the app (Wrap up)" if reason == OWNER_STOP
+                                              else f"{TASK_CAUSE_PHRASES[reason]}.")
 
 
-@pytest.mark.parametrize("answer, word", [(True, "Done"), (False, "Failed")])
+@pytest.mark.parametrize("answer, word", [(True, "Done"), (False, "Stopped")])
 def test_without_a_recorded_stop_the_turn_keeps_its_earlier_reading(root, monkeypatch, answer, word):
     # A headless finalize_now or an unreadable intent: no button is invented.
     _intent, stored, final, done = _end_turn(root, monkeypatch, f"untyped-{answer}", button=None, answer=answer)
     assert "cancel_origin" not in stored and "cancel_origin" not in final["progress_meta"]
-    assert owner_stop_ending(stored) == ("", "summary")
+    assert owner_stop_ending(stored) == ("", "summary" if answer else "stop")
     assert completion_status_label(stored, done) == word
 
 
@@ -451,7 +467,7 @@ def test_the_census_and_the_work_row_read_the_same_stop(root, monkeypatch):
     _intent, empty, _final, _done = _end_turn(root, monkeypatch, "census", button="wrap_up", answer=False)
     # A Wrap up without an answer whose post-task work still runs: the row says Stopped, not Failed.
     assert work_status.shown_outcome(empty) == "cancelled"
-    assert work_status.shown_outcome({**empty, "cancel_origin": None}) == "failed"
-    assert work_status.shown_outcome({"status": "failed", "outcome_axes": {"lifecycle": {"status": "failed"}}}) == "failed"
+    assert work_status.shown_outcome({**empty, "cancel_origin": None}) == "cancelled", "an older stop names no button"
+    assert work_status.shown_outcome({"status": "failed", "outcome_axes": {"lifecycle": {"status": "failed"}}}) == "cancelled"
     # The run-liveness reader keeps reading the stored lifecycle.
     assert work_status._outcome(empty) == "failed"
