@@ -92,6 +92,23 @@ def gui_environment(tmp_path, monkeypatch):
     return caller, dict(os.environ)
 
 
+@pytest.mark.parametrize(('env', 'exceptions'), [
+    ({'http_proxy': 'http://proxy.invalid:3128', 'no_proxy': 'localhost'}, 'localhost,127.0.0.1,::1'),
+    ({'HTTPS_PROXY': 'http://proxy.invalid:3128', 'NO_PROXY': 'intranet.invalid'},
+     'intranet.invalid,localhost,127.0.0.1,::1'),
+    ({'http_proxy': 'http://proxy.invalid:3128', 'no_proxy': '*'}, '*'),
+    ({}, None),
+])
+def test_the_window_reaches_its_own_server_past_the_environments_proxy(tmp_path, monkeypatch, env, exceptions):
+    """WebKitGTK reads these variables itself: with ``no_proxy=localhost`` alone 2.50.4 asked the proxy for 127.0.0.1 and
+    showed its error, with the address named it showed the page. A start without the shipped GTK is prepared the same."""
+    monkeypatch.setattr(os, 'environ', dict(env))
+    media.prepare_linux_bundle(tmp_path)
+    assert os.environ.get('no_proxy') == exceptions
+    assert {key: os.environ[key] for key in env if key.lower() != 'no_proxy'} == {
+        key: value for key, value in env.items() if key.lower() != 'no_proxy'}
+
+
 def assert_host(actual, caller):
     for key in media.LINUX_DESKTOP_KEYS:
         assert (key in actual, actual.get(key)) == (key in caller, caller.get(key)), key

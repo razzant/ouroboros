@@ -160,6 +160,18 @@ def attach_media_permissions(window, origin):
     return window
 
 
+def _window_past_the_proxy() -> None:
+    """WebKitGTK asks the environment's proxy for 127.0.0.1 too, so behind one the window of a healthy server stays
+    empty. This computer's names join the environment's own exceptions; the server and its children inherit them, which
+    on Linux hides no other proxy settings (``loopback_http`` says where it would)."""
+    from urllib.request import getproxies_environment
+
+    exceptions = [part.strip() for part in (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").split(",")]
+    if set(getproxies_environment()) - {"no"} and "*" not in exceptions:
+        names = dict.fromkeys([*filter(None, exceptions), "localhost", "127.0.0.1", "::1"])
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(names)
+
+
 def prepare_linux_bundle(bundle_dir) -> None:
     """Restore the shipped GTK resource paths after frozen GI runtime hooks.
 
@@ -171,6 +183,7 @@ def prepare_linux_bundle(bundle_dir) -> None:
     import os
     from pathlib import Path
 
+    _window_past_the_proxy()
     root = Path(bundle_dir) / "linux-gtk"
     if not (root / "manifest.json").is_file():
         return
