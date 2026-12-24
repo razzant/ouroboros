@@ -326,7 +326,7 @@ def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any
     write_text_atomic(path, json_dumps_utf8(payload, ensure_ascii=False, indent=2) + "\n")
     _keep_preflight_head(drive_root, *_places_head(drive_root, payload, previous))  # first: a rotation never archives the seed
     _rotate_index_if_needed(drive_root)
-    append_jsonl(index_path(drive_root), index_row(drive_root, payload))
+    append_jsonl(index_path(drive_root), index_row(drive_root, payload), ensure_record_boundary=True)
 
 
 def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:

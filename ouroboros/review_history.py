@@ -214,6 +214,8 @@ _TASK_RECORDS_HELD = 16
 
 
 _SEGMENT_TASKS: dict = {}  # an archived index segment (path, mtime, size) -> (the tasks its rows name, its parse gaps)
+# A damaged index row names nobody: it can hide only a record no other row names, and it stays until the index rotates.
+DAMAGED_ROWS = frozenset({"malformed_jsonl", "unreadable_bytes", "invalid_jsonl_row"})
 
 
 def _tasks_named(path: Any, gaps: set) -> frozenset:

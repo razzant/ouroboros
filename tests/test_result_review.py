@@ -2037,7 +2037,8 @@ def test_a_review_whose_row_went_to_the_archive_is_still_this_results_review(tmp
 @pytest.mark.parametrize("mode, plain", [("auto", "not_requested"), ("required", "no_production")])
 def test_review_records_that_cannot_be_read_are_said_so_and_hold_nothing(tmp_path, monkeypatch, mode, plain):
     """An archive nobody can list, or a segment nobody can open, may hide this result's review: the delivery looks
-    twice, says so and goes. The next one, on a folder that reads again, says the plain reason."""
+    twice, its decision says so and it goes, its ending untouched. The next one, on a folder that reads again, says
+    the plain reason."""
     from ouroboros.outcomes import _review_axis
     from ouroboros.tools.review_result import result_review_at_delivery
 
@@ -2054,13 +2055,19 @@ def test_review_records_that_cannot_be_read_are_said_so_and_hold_nothing(tmp_pat
     with monkeypatch.context() as broken:
         broken.setattr(review_ledger, "_index_segments",
                        lambda _root, gaps=None: looks.append(1) or gaps.add("unlistable_archive") or [])
-        assert decided() == ({"mode": mode, "trigger": "records_unread", "reason": "unlistable_archive"}, "degraded")
+        assert decided() == ({"mode": mode, "trigger": "records_unread",
+                              "reason": "review records read in part: unlistable_archive"}, "skipped")
     assert len(looks) == 2
     with monkeypatch.context() as broken:
         broken.setattr(type(segment), "stat", lambda path, _stat=type(segment).stat, **kwargs: (_ for _ in ()).throw(
             PermissionError(13, "denied")) if path == segment else _stat(path, **kwargs))
-        assert decided() == ({"mode": mode, "trigger": "records_unread", "reason": "unreadable_segment"}, "degraded")
+        assert decided() == ({"mode": mode, "trigger": "records_unread",
+                              "reason": "review records read in part: unreadable_segment"}, "skipped")
     assert decided() == ({"mode": mode, "trigger": plain}, "skipped")
+    # A damaged row stays for months and names nobody: every later answer keeps its plain reason, the row beside it.
+    with review_ledger.index_path(review_ledger.ledger_root(ctx)).open("a", encoding="utf-8") as index:
+        index.write('{"record_id": "rl-torn", "task_')
+    assert decided() == ({"mode": mode, "trigger": plain, "reason": "review records read in part: malformed_jsonl"}, "skipped")
 
 
 @pytest.mark.parametrize("late, warning", [("PASS", ""), ("PASS", "receipt_absent"), ("FAIL", "receipt_absent")])

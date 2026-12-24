@@ -542,6 +542,20 @@ def _ctx_on_child(root, child):
     return SimpleNamespace(drive_root=child, budget_drive_root=root, task_metadata={})
 
 
+def test_an_index_line_cut_short_costs_only_itself(tmp_path):
+    """A disk that filled up inside one append leaves a line with no end; the record written next keeps its own row."""
+    def written():
+        return rl.write_record(tmp_path, rl.ReviewLedgerRecord(
+            record_id=rl.new_record_id(), state="settled", task_id="task-1", surface="result",
+            verdict={"aggregate": "PASS"}))["record_id"]
+
+    first = written()
+    with rl.index_path(tmp_path).open("a", encoding="utf-8") as index:
+        index.write('{"record_id": "rl-cut", "task_')
+    second = written()
+    assert [row["record_id"] for row in rl.recent_records(tmp_path, "task-1")] == [second, first]
+
+
 def test_sources_are_retained_before_the_index_row_and_survive_rotation_and_child_gc(tmp_path, monkeypatch):
     root, child = tmp_path / "canonical", tmp_path / "child"
     root.mkdir()
