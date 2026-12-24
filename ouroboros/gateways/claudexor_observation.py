@@ -18,7 +18,7 @@ remembered like the event stream's catalog answer. Without the contract, or when
 is missing (a 404 on the route is the engine's answer about the ROUTE, never about a run),
 ``wait_attention`` reads each run's detail once, as the old pollers did, and hands those
 details back so a consumer keeps today's behaviour without a second code path. No probe reads
-a timeout as "unsupported": a hole leaves support unknown and this beat reads as before.
+a timeout as "unsupported": it leaves support unknown and is raised, typed, to the consumer.
 
 Tokens are the engine's; a consumer echoes a row's token as ``seen`` only after it fetched
 what the attention was about (pending rows, terminal detail), so an unfetched question can
@@ -493,12 +493,12 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
     zero wait) is asked once per exact engine identity. Only a RECEIVED answer is
     remembered: 200 with the ``not_found`` row (supported), a 400 or a 200 of another shape
     (the route rejects or predates the acknowledgement), a 404 (the route is gone). Anything
-    else the probe meets — a hole (our bound expiring, a transport failure, the engine's busy,
-    stopping or retryable 503) or any other refusal of it — leaves support unknown: nothing is
-    remembered, this beat reads details as before (the old read says what the refusal is) and
-    the next beat asks again. An unhandshaken transport, or a double without the seam, is ``False``
-    without a request; the catalog read is the one shared with the event stream's question
-    (``claudexor_run_events.route_listed``), and a hole on it propagates typed.
+    else the probe meets leaves support unknown, nothing is remembered and the next beat asks
+    again: a received refusal (the engine's busy, stopping or retryable 503 among them) reads
+    details as before this beat (the old read says what the refusal is); silence (our bound
+    expiring, a transport failure) propagates typed, like a hole on the catalog read, which is the
+    one shared with the event stream's question (``claudexor_run_events.route_listed``). An
+    unhandshaken transport, or a double without the seam, is ``False`` without a request.
     """
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.gateways.claudexor_run_events import engine_identity, route_listed
@@ -520,14 +520,14 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
         except ClaudexorUnavailable as exc:
             status = int(getattr(exc, "status_code", 0) or 0)
             if status not in (400, 404):
-                return False  # unknown: nothing remembered, today's reads this beat, asked again next beat
+                return _unlearned(exc)  # nothing remembered, asked again next beat
             body = None
             if status == 400:
                 try:
                     body = gateway.wait_run_attention(probe, wait_ms=0, timeout_sec=timeout_sec)
                 except ClaudexorUnavailable as again:
                     if int(getattr(again, "status_code", 0) or 0) not in (400, 404):
-                        return False  # unknown, as above
+                        return _unlearned(again)
             # received: the route rejects the acknowledgement, or is gone, unless the old ask passed
             supported = body is not None and _accepts_acknowledgement(body)
         else:
@@ -537,6 +537,14 @@ def wait_many_supported(gateway: Any, *, timeout_sec: Optional[float]) -> bool:
         if supported:
             _SUPPORT[key + ("blocking",)] = blocking
     return supported
+
+
+def _unlearned(exc: BaseException) -> bool:
+    """A probe that told nothing about the route: a received refusal is "not supported this beat"; one that nothing
+    answered propagates as the catalog's hole does, so that a silent engine is not taken for one without the wait."""
+    if getattr(exc, "observation_timeout", False) and not getattr(exc, "observation_answered", False):
+        raise exc
+    return False
 
 
 def reports_blocking(gateway: Any) -> bool:

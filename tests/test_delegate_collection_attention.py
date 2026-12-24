@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import Future
+from contextlib import suppress
 
 import pytest
 
@@ -12,7 +14,7 @@ from ouroboros import delegate_custody_current as current
 from ouroboros.delegate_feed import _TICK_SEC
 from ouroboros.gateways import claudexor_observation as obs
 from ouroboros.gateways import claudexor_run_events as run_events
-from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 from tests.test_delegate_body_collection import started, terminal
 
 TOKEN_A = "a" * 43
@@ -116,9 +118,8 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(body.BodyRuntime, "tick", park)
     instance = body.start_body_runtime(tmp_path, gateway_factory=Engine)
     assert entered.wait(3)
-    # Support is learned from the engine's catalog by the first read of any run
-    # (``test_support_is_learned_by_the_first_read``); these tests start past that point.
-    instance._compact_wait = True
+    # These tests start past the first look; ``step.newborn`` puts a new body's own state back.
+    born, instance._compact_wait = instance._compact_wait, True
 
     def step():
         tick(instance)
@@ -132,6 +133,7 @@ def runtime(tmp_path, monkeypatch):
             job.exception(timeout=5)
 
     step.tick = lambda: tick(instance)
+    step.newborn = lambda: setattr(instance, "_compact_wait", born)
     try:
         yield instance, step
     finally:
@@ -424,6 +426,95 @@ def test_an_engine_whose_route_rejects_the_acknowledgement_keeps_todays_beat_of_
     assert Engine.probes == [0], "probed once, remembered for this engine identity"
     step()
     assert len(Engine.detail_reads) == 4 and Engine.probes == [0]
+
+
+def _held(tmp_path, count):
+    """``count`` running runs, each with a detail the engine would serve by its address."""
+    ids = [started(tmp_path, rid=f"run-{i}", tid=f"task-{i}").run_id for i in range(count)]
+    Engine.details.update({rid: {"summary": {"runId": rid, **RUNNING}, "lastSeq": 1, "pendingInteractions": []}
+                           for rid in ids})
+    return ids
+
+
+def test_a_new_body_asks_once_for_all_its_runs_and_reads_none_by_address(tmp_path, runtime, monkeypatch):
+    """Before anybody asked, one shared pass finds out whether the engine serves the wait; a read per run, each on
+    a connection of its own, kept a slow engine from answering a restarted body at all."""
+    instance, step = runtime
+    step.newborn()
+    ids = _held(tmp_path, 20)
+    bounds, asked = [], Engine.wait_run_attention
+    monkeypatch.setattr(Engine, "wait_run_attention", lambda self, targets, **kw: (
+        bounds.append(kw["timeout_sec"]), asked(self, targets, **kw))[1])
+    Engine.wakes += [_wake("timeout", [_summary()] * 20)] * 2
+    step()
+    assert Engine.detail_reads == [] and Engine.probes == [0], "one question for all, not one per run"
+    assert sorted(row["runId"] for row in Engine.requests[0]["targets"]) == sorted(ids) and len(Engine.requests) == 1
+    assert all(instance.observation(rid)["run_state"] == "running" for rid in ids)
+    assert Engine.requests[0]["wait_ms"] == 0 and set(bounds) == {_READ_TIMEOUT_SEC}, "as a run's own first read had it"
+    step()
+    assert Engine.requests.pop()["wait_ms"] == _TICK_SEC * 1000 and bounds[-1] == SHORT_POLL_TIMEOUT_SEC, "then it holds"
+    # A run asked for while such a pass is out gets its present state beside it, at once.
+    step.newborn()
+    late = started(tmp_path, rid="run-late", tid="task-late")
+    instance.reads[instance._WATCH] = Future()  # the pass still out
+    assert instance.ensure_runs([(late.run_id, late.invocation_id)], task_id=late.task_id)
+    Engine.wakes.append(_wake("timeout", [_summary()]))
+    step.tick()
+    instance.reads[instance._PRIME].result(timeout=5)
+    instance.reads.pop(instance._WATCH)
+    assert Engine.requests[1] == {"targets": [{"runId": "run-late"}], "wait_ms": 0}
+    assert instance.observation("run-late")["run_state"] == "running" and Engine.detail_reads == []
+
+
+@pytest.mark.parametrize("engine", ["not-listed", "unrepaired", "unread-catalog"])
+def test_a_new_body_reads_each_run_from_its_second_look_on_where_the_engine_has_no_wait(tmp_path, runtime, monkeypatch,
+                                                                                       engine):
+    instance, step = runtime
+    step.newborn()
+    ids = _held(tmp_path, 3)
+    if engine == "not-listed":
+        monkeypatch.setattr(Engine, "routes", [{"method": "GET", "path": "/v2/runs/:id"}])
+    elif engine == "unrepaired":
+        Engine.repaired = False
+    else:  # an answer that is no catalog: it says nothing of the wait, and the runs are not kept waiting for it
+        Engine.catalog += [ClaudexorUnavailable("malformed_response", "not a list", status_code=200) for _ in range(9)]
+    step()
+    assert Engine.requests == [] and Engine.detail_reads == []
+    for look in (1, 2):
+        step()
+        assert sorted(Engine.detail_reads) == sorted(ids * look), "one beat later at most, then every beat"
+    assert all(instance.observation(rid)["run_state"] == "running" for rid in ids)
+
+
+@pytest.mark.parametrize("silent", ["connection", "catalog", "probe"])
+def test_an_engine_that_does_not_answer_a_new_body_is_asked_once_per_beat(tmp_path, runtime, silent):
+    instance, step = runtime
+    step.newborn()
+    ids = _held(tmp_path, 20)
+    hole = ClaudexorUnavailable("daemon_unreachable", "read bound expired", observation_timeout=True,
+                                observation_reason="observation_read_timeout")
+    asked = []
+
+    def ask(*_args, **_kwargs):
+        asked.append(silent)
+        raise hole
+
+    if silent == "connection":
+        instance.gateway_factory = ask
+    elif silent == "catalog":
+        Engine.catalog += [hole] * 3
+    else:
+        Engine.probe_answer = hole
+    for beat in (1, 2, 3):
+        with suppress(ClaudexorUnavailable):  # the pass that got no client fails as a job
+            step()
+        assert Engine.detail_reads == [] and Engine.requests == [], "silence is no answer about the wait"
+        assert {"connection": len(asked), "catalog": 3 - len(Engine.catalog), "probe": len(Engine.probes)}[silent] == beat
+    assert all(instance.observation(rid)["answered"] is False for rid in ids), "each run knows it went unanswered"
+    instance.gateway_factory, Engine.probe_answer = Engine, None  # it answers again
+    Engine.wakes.append(_wake("timeout", [_summary()] * 20))
+    step()
+    assert Engine.detail_reads == [] and all(instance.observation(rid)["run_state"] == "running" for rid in ids)
 
 
 def test_support_is_learned_by_the_first_read_then_the_pass_takes_over(tmp_path, runtime):

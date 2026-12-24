@@ -924,9 +924,9 @@ class BodyRuntime:
         # writes at that listing (``_held``).
         self._held_entries: dict[str, _Held] = {}
         self._listed: tuple | None = None
-        # Whether the observed engine serves the compact wait, learned from its catalog on the
-        # first read; until then (and on engines without it) every held run is read as before.
-        self._compact_wait = False
+        # Whether the observed engine serves the compact wait; None until it was asked. The shared pass asks for
+        # all (``_watch``): only a known no reads every held run by its address, each on a connection of its own.
+        self._compact_wait = None
         self._observing = None
         self._connecting = None
         self._work = EngineClients()  # a work engine's runs are observed through their own engine
@@ -1190,11 +1190,14 @@ class BodyRuntime:
         The hold is the observer's own tick window, not the engine's: closing the client does
         not wake a receive blocked in a hold on every platform (Linux ``close(2)`` leaves the
         blocked thread to the socket's own end), so a pass ends within the tick plus the
-        transport bound (``SHORT_POLL_TIMEOUT_SEC``), never the engine's window.
+        transport bound (``SHORT_POLL_TIMEOUT_SEC``), never the engine's window. While nobody has asked whether the
+        engine has the wait, the pass asks: for the present state at once, within an ordinary read's bound (a slow
+        engine answers no short one), as each run's own first read had it.
         """
         from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.gateways import claudexor_observation as observation
-        from ouroboros.gateways.claudexor import SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
+        from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
+        hold, bound = (hold, SHORT_POLL_TIMEOUT_SEC) if self._compact_wait is not None else (False, _READ_TIMEOUT_SEC)
         gateway = self._observer_gateway(entries)
         entries = [entry for entry in entries if not self._observation_refusal(entry, gateway)]
         if not entries:
@@ -1202,18 +1205,18 @@ class BodyRuntime:
         with self.lock:
             targets = [(entry.run_id, self.seen.get(entry.run_id)) for entry in entries]
         try:
-            supported = observation.wait_many_supported(gateway, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+            supported = observation.wait_many_supported(gateway, timeout_sec=bound)
         except ClaudexorUnavailable as exc:
-            # Only the catalog read escapes the question (its probe keeps its own outcomes): it says nothing about
-            # the wait route. A hole leaves the runs unanswered as below; any other failed read (an unread catalog
-            # among them) is "not supported this beat", as ``_observe`` reads it: nothing remembered, asked again.
+            # A catalog that was not read, or a probe nothing answered: it says nothing about the wait route. A hole
+            # leaves the runs unanswered as below, asked again by the next pass; any other failed read (an unread
+            # catalog among them) is "not supported this beat", as ``_observe`` reads it: nothing remembered.
             if observation.is_observation_hole(exc):
                 self._unanswered(entries, exc, gateway)
                 return
             supported = False
         try:
             wake = observation.wait_attention(gateway, targets, wait_sec=_TICK_SEC if hold else 0.0,
-                                              timeout_sec=SHORT_POLL_TIMEOUT_SEC) if supported else None
+                                              timeout_sec=bound) if supported else None
         except ClaudexorUnavailable as exc:
             if not observation.is_observation_hole(exc):
                 # A refusal of the pass itself, or an answer outside the contract (never a hole or
@@ -1382,7 +1385,7 @@ class BodyRuntime:
             for rid in list(self.collection_failures):
                 if rid not in self.collections and not collection_pending(held[rid].entry if rid in held else None):
                     self.collection_failures.pop(rid, None)
-            watch, ready, compact = [], None, self._compact_wait
+            watch, ready, compact = [], None, self._compact_wait is not False
         self.feed.refresh(held)  # who hears a run speak: one look at the queue, outside this body's lock
         self.feed.place(self, held)  # my human's frames the receipt could not send, once the engine answers
         for run in held.values():

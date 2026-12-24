@@ -264,6 +264,8 @@ def test_fresh_body_reconstructs_pending_owner_frame_retry(world, monkeypatch, o
     details = {entry.run_id: [{"summary": {"runId": entry.run_id, "state": "running"}, "lastSeq": 1}]}
     with _body(world, _engine(details=details, routes=())) as (runtime, tick):
         assert frames.pending_frames(ctx, entry.run_id)
+        tick()  # a new body asks for the shared wait first; this engine lists none, so the next look reads the run
+        assert _until(lambda: runtime._compact_wait is False)
         tick()
         assert _until(lambda: runtime.observation(entry.run_id).get("answered"))
         tick()

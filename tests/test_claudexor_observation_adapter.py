@@ -182,13 +182,23 @@ def test_a_received_refusal_of_the_acknowledgement_is_unsupported_and_remembered
     assert len(gateway.probes) == 1 and gateway.catalog_reads == 1, "a received answer is remembered"
 
 
+@pytest.mark.parametrize("opt_in", [False, True], ids=["old-ask", "opt-in"])
+def test_a_probe_nothing_answered_propagates_like_the_catalogs_hole_and_is_asked_again(opt_in):
+    silence = ClaudexorUnavailable("daemon_unreachable", "read bound expired", observation_timeout=True,
+                                   observation_reason="observation_read_timeout")
+    gateway = FakeGateway(sha="sha-silent", **({"opt_in": silence} if opt_in else {"probe": silence}))
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        obs.wait_many_supported(gateway, timeout_sec=1)
+    assert caught.value is silence and obs._SUPPORT == {}, "silence is neither yes nor no"
+    gateway.opt_in, gateway.probe = OPT_IN_REJECTED, ACCEPTED
+    assert obs.wait_many_supported(gateway, timeout_sec=1) is True and gateway.catalog_reads == 1
+
+
 @pytest.mark.parametrize("hole", [
-    ClaudexorUnavailable("daemon_unreachable", "read bound expired", observation_timeout=True,
-                         observation_reason="observation_read_timeout"),
     ClaudexorUnavailable("daemon_busy", "local RPC timed out", status_code=503),
     ClaudexorUnavailable("daemon_stopping", "no new product request was admitted", status_code=503),
 ])
-def test_a_hole_on_the_probe_leaves_support_unknown_and_is_asked_again(hole):
+def test_a_busy_answer_to_the_probe_leaves_support_unknown_and_is_asked_again(hole):
     gateway = FakeGateway(sha="sha-hole", probe=hole)
     assert obs.wait_many_supported(gateway, timeout_sec=1) is False, "this beat reads as before"
     assert obs._SUPPORT == {}, "nothing is remembered of a hole"
