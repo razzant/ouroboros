@@ -1,6 +1,7 @@
 """Tell another work: model-authored note plus selected host-held owner quotes."""
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 
@@ -30,6 +31,15 @@ def _hand_arrival(ctx, target: str, selector) -> str:
                             str(getattr(ctx, "task_id", "") or ""))
 
 
+def _quote_instead(ctx, arrival) -> str:
+    """The road to a work of another conversation, with the opening message's address when it is my human's."""
+    from ouroboros.owner_citation import opening_address
+
+    theirs = opening_address(ctx) if arrival is True else []
+    return (" arrival serves works of this conversation alone. Your human's own words go to any other work with quote"
+            + (f"={json.dumps(theirs)}" if theirs else " and the message's row address") + "; anybody else's, in your note.")
+
+
 def _door_check(ctx, event: dict) -> tuple[str, str]:
     """``(how the answer names the target, why it can take no note or "")``, from the target's own record read once.
 
@@ -56,6 +66,7 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
 
 
 def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, summary: str = "", arrival: bool | str = False) -> str:
+    from ouroboros.owner_citation import quotable_at
     from ouroboros.owner_relay import quote_rows
     from ouroboros.dialogue_provenance import presence_caller_binding
     from ouroboros.note_signature import note_sender
@@ -85,11 +96,12 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
             holder = refusal.partition(":")[2]  # this call wrote nothing; what an earlier one did stays with that holder
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE", meta={"reason_code": refusal},
                 text=f"TELL_REJECTED: {target}: {refusal}. "
-                     + (f"This call wrote nothing; the message stays with {holder}." if holder else "Nothing was delivered.")))
+                     + (f"This call wrote nothing; the message stays with {holder}." if holder else "Nothing was delivered.")
+                     + (_quote_instead(ctx, arrival) if refusal == "arrival_target_not_listed" else "")))
         handed = f"The message was handed to {target} exactly as captured; a durable write, not proof it was read."
         if not isinstance(note, str) or not note.strip():
             return handed
-    quotes, error = quote_rows(ctx, [] if quote is None else quote)
+    quotes, error = quote_rows(ctx, [] if quote is None else quote, opened=quotable_at)
     if error or not target or not isinstance(note, str) or (not note.strip() and not quotes):
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", meta={"reason_code": "QUOTE_NOT_HELD" if error else "argument_invalid"},
             text=error or "TOOL_ARG_ERROR: tell_task needs a task_id and a note or held owner quote."))

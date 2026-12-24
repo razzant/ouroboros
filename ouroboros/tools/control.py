@@ -491,8 +491,8 @@ def get_tools() -> List[ToolEntry]:
         *_project_tool_entries(),
         ToolEntry("tell_task", {
             "name": "tell_task",
-            "description": "Send a note to another work, with optional exact owner quotes selected from "
-                           "your held owner_quote_handles. The note is yours; quoted words remain the owner's. "
+            "description": "Send a note to another work, with optional exact owner quotes. "
+                           "The note is yours; quoted words remain the owner's. "
                            "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
                            "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
@@ -504,10 +504,10 @@ def get_tools() -> List[ToolEntry]:
                 "summary": {"type": "string", "default": "",
                             "description": "One plain sentence for the owner, in the owner's language: what this note tells that work."},
                 "quote": {"type": "array", "items": {"type": "string"}, "default": [],
-                          "description": "Owner row addresses held by this turn; exact words and attachments travel together."},
+                          "description": "Row addresses of owner messages (owner_quote_handles, or any you may read), to any work; exact words and attachments travel together."},
                 "arrival": {"type": ["boolean", "string"], "default": False,
-                            "description": "Place focus only: forward the exact message as it arrived (your human's own words stay theirs, any other is context). true selects the opening "
-                                           "message; a string, a later source_event_id delivered here from this conversation. One receiving work. "
+                            "description": "Place focus only, to one work of this conversation: the exact message as it arrived (your human's own words stay theirs, any other is "
+                                           "context). true selects the opening message; a string, a later source_event_id delivered here. "
                                            "Not with quote; note stays your own, separately."},
             }, "required": ["task_id"]},
         }, _tell_task),

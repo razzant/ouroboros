@@ -1,0 +1,199 @@
+"""My human's own words, said in a place, reach a work of another room exactly and as theirs (``tell_task``'s quote by
+address, ``owner_citation.quotable_at``). Nothing is passed on by itself: a turn names one work and the messages.
+
+Every writer and message comes through its own real door (``tests/_note_writers.py``)."""
+from __future__ import annotations
+
+import json
+import queue as stdqueue
+from pathlib import Path
+
+import pytest
+
+from ouroboros import places
+from ouroboros.loop_round_limits import _drain_incoming_messages
+from ouroboros.owner_citation import event_address, opening_address
+from ouroboros.presence_bindings import conversation_key
+from ouroboros.tools.control_relay import _tell_task
+from tests import _note_writers as door
+from tests._note_writers import KATE, MINE
+from tests._swarm_host import host  # noqa: F401 -- the real queue, pool and admission of one supervisor
+from tests.test_owner_citation import _pressed, _said
+from tests.test_sent_acts import desk  # noqa: F401 -- one supervisor, its late bus and its mailboxes
+
+GROUP = conversation_key("telegram", "bot-1", "-100", "")
+
+
+@pytest.fixture(autouse=True)
+def _doors(monkeypatch):
+    door.quiet(monkeypatch)
+
+
+def _turn(desk, actor=MINE, **said):  # noqa: F811
+    """A place's turn as its loop begins it: the words that opened it are recorded before the first model call."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+
+    turn = door.place_turn(desk, actor, **said)
+    _initialize_owner_directives(turn, [{"role": "user", "content": "The frame."}])
+    return turn
+
+
+def _address(root, sid="e-1"):
+    return event_address(root, {"conversation_key": GROUP, "source_event_id": sid})
+
+
+def _heard(desk, ctx):  # noqa: F811
+    """What the work reads at its next checkpoint, once the supervisor delivered."""
+    desk.catch_up()
+    messages = []
+    _drain_incoming_messages(messages, stdqueue.Queue(), desk.root, ctx.task_id, None, set(), owner_ctx=ctx)
+    return "\n".join(str(row["content"]) for row in messages)
+
+
+def _orders(ctx):
+    return [row["content"] for row in getattr(ctx, "_owner_directives", None) or [] if row.get("source") == "owner_mailbox"]
+
+
+def test_a_place_turn_passes_my_humans_message_to_a_work_of_another_room_as_their_order(desk, monkeypatch):  # noqa: F811
+    """What the turn itself received needs no search of the whole store, whose first one builds that store's indexes."""
+    from supervisor import queue
+
+    monkeypatch.setattr("ouroboros.place_arrivals._address_indexes", lambda _root: pytest.fail("no index for a message just heard"))
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    fence = {"root_task_id": site.task_id, "status": "active", "owner_message_generation": 3}
+    monkeypatch.setitem(queue.ACCEPTANCE_FENCES, site.task_id, fence)
+    turn = _turn(desk)
+    [address] = opening_address(turn)
+    assert desk.mail(site.task_id) == [], "nothing is passed on by itself"
+
+    assert "Queued for" in _tell_task(turn, site.task_id, "He writes this in the group.", quote=[address])
+    text = _heard(desk, site)
+    assert "[Owner words quoted verbatim; " in text and f"; Admin · group; handle {address}]\nhello" in text
+    assert _orders(site) == ["hello"] and fence["owner_message_generation"] == 4
+    assert "opened by my human's confirmed account" in text, "the note beside it stays a note"
+    assert site._open_relays == {}, "an answer filed in the group's record would reach nobody there"
+
+
+def test_the_turn_sees_the_address_of_the_message_that_opened_it_and_nobody_elses(desk, monkeypatch):  # noqa: F811
+    """Shown with the turn's facts, without the opener's own checks: its first reading of a store builds indexes, and no
+    context waits for that. They run when an act names the address."""
+    from types import SimpleNamespace
+
+    from ouroboros.context import build_runtime_section
+
+    door.place(desk.root)
+    monkeypatch.setattr("ouroboros.place_arrivals._address_indexes", lambda _root: pytest.fail("a context builds no index"))
+    env = SimpleNamespace(drive_root=desk.root, repo_dir=desk.root, budget_drive_root=None)
+    for actor, sid in ((MINE, "e-1"), (KATE, "e-2")):
+        turn = door.place_turn(desk, actor, sid=sid)
+        facts = json.loads(build_runtime_section(env, desk.running[turn.task_id]["task"], ctx=turn).split("\n\n", 1)[1])
+        assert facts["owner_quote_handles"] == ([_address(desk.root, sid)] if actor is MINE else [])
+        assert getattr(turn, "_held_owner_messages", {}) == {}, "shown is not held: it carries nothing by itself"
+
+
+@pytest.mark.parametrize("said, why", [
+    ({"actor": KATE}, "not my human's own message"),
+    ({"actor": MINE, "forward_origin": {"sender_user_name": "Andrew"}}, "not my human's own message"),
+    ({"actor": MINE, "text": ""}, "holds no words, only a file"),
+])
+def test_what_is_not_my_humans_own_words_is_refused_with_the_reason(desk, said, why):  # noqa: F811
+    door.place(desk.root)
+    site, turn = door.started(desk, door.owner_turn(desk), "Site"), _turn(desk, said.pop("actor"), **said)
+    assert opening_address(turn) == []
+    refused = _tell_task(turn, site.task_id, "Please wait.", quote=[_address(desk.root)])
+    assert refused.startswith("QUOTE_NOT_HELD: row:") and why in refused, refused
+    assert "neither one of owner_quote_handles" in _tell_task(turn, site.task_id, "", quote=["what he said"])
+    desk.catch_up()
+    assert desk.mail(site.task_id) == [] and _orders(site) == []
+
+
+def test_a_message_edited_since_is_refused_and_a_withdrawn_account_stops_words_on_their_way(desk):  # noqa: F811
+    """Main passes on what was written in the group: as it stands now, and only while the account is confirmed as theirs."""
+    made = door.place(desk.root)
+    door.heard(desk.root, MINE, text="Deploy it")
+    door.heard(desk.root, MINE, sid="e-1b", text="Do not deploy", message_id="e-1", edited_at="2026-12-25T00:10:00+00:00")
+    main = door.owner_turn(desk)
+    site = door.started(desk, main, "Site")
+    refused = _tell_task(main, site.task_id, "Go.", quote=[_address(desk.root)])
+    assert "changed or deleted later, by row:" in refused, refused
+
+    assert "Queued for" in _tell_task(main, site.task_id, "He changed his mind.", quote=[_address(desk.root, "e-1b")])
+    desk.catch_up()
+    places.edit_place(desk.root, made.place_id, "revoke_owner_account", author="owner", platform_actor_id="11", account_id="bot-1")
+    text = _heard(desk, site)
+    assert "Owner words quoted verbatim" not in text and _orders(site) == [] and "He changed his mind." in text
+
+
+def test_what_the_message_answers_and_its_photo_go_with_it_and_survive_an_interruption(desk, tmp_path):  # noqa: F811
+    """"Take this one" is nothing without the message it answers and the picture under it. The answered words stay their
+    author's, the room is named, and one copy of the file serves every quote."""
+    from ouroboros.chat_uploads import uploads_dir
+    from ouroboros.owner_continue import declared_inputs, owner_sources
+
+    door.place(desk.root)
+    photo = tmp_path / "logo.txt"
+    photo.write_text("the new logo", encoding="utf-8")
+    first, second = (door.started(desk, door.owner_turn(desk), name) for name in ("Site", "Shop"))
+    turn = _turn(desk, text="Take this one", files=[photo], attachments=[
+        {"name": "logo.txt"}, {"name": "clip.mov", "status": "too_large"}],
+        reply_to_message={"message_id": 7, "from": {"first_name": "Kate"}, "text": "Which logo?"})
+    [address] = opening_address(turn)
+    for work in (first, second):
+        assert "Queued for" in _tell_task(turn, work.task_id, "", quote=[address])
+        text = _heard(desk, work)
+        room = address.partition("@")[0].removeprefix("row:")
+        assert f"handle {address}]\nTake this one" in text and _orders(work) == ["Take this one"]
+        assert "Which logo?" in text and "Kate" in text and f"platform message 7 in room {room}" in text, text
+        assert "logo.txt" in text and "clip.mov" in text, "a file that never came is named"
+        [row] = work._held_owner_messages.values()
+        copy = desk.root / "task_results/artifacts" / work.task_id / "attachments" / row["attachments"][0]["upload"]
+        assert copy.read_text(encoding="utf-8") == "the new logo"
+    assert len([path for path in uploads_dir(desk.root).iterdir() if path.name.endswith("logo.txt")]) == 1
+
+    record = {"origin_message_text": "Do it", "origin_message_ref": {}, "owner_mailbox": {"rows": [], "read_complete": True}}
+    kept = owner_sources(desk.root, record, first.task_id)
+    [later] = kept["later"]
+    assert later["content"] == "Take this one" and later["reply_to"]["text"] == "Which logo?" and "Kate" in later["reply_to"]["author"]
+    staged = [item for item in declared_inputs(first.task_id, record, kept) if item["status"] == "staged"]
+    assert [Path(item["abs_path"]).read_text(encoding="utf-8") for item in staged] == ["the new logo"]
+
+
+def test_an_answer_goes_back_only_to_a_room_my_human_reads(desk):  # noqa: F811
+    """One note may quote the group and Main. The words from Main keep their way back; the group has none."""
+    door.place(desk.root)
+    main = _said(desk.root, "Start with the header", client_message_id="m-9")
+    site, turn = door.started(desk, door.owner_turn(desk), "Site"), _turn(desk)
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=[*opening_address(turn), main])
+    text = _heard(desk, site)
+    assert _orders(site) == ["hello", "Start with the header"] and "hello" in text
+    [back] = site._open_relays.values()
+    assert back["source"]["chat_id"] == 1 and [quote["source"]["address"] for quote in back["quotes"]] == [main]
+
+
+def test_an_answer_to_a_question_card_stays_with_the_work_that_received_it(desk):  # noqa: F811
+    """A held answer may let a returned call through without a new reading (``safety_records.owner_card_matches``); a link
+    to somebody else's card must not."""
+    site, turn = door.started(desk, door.owner_turn(desk), "Site"), door.owner_turn(desk)
+    refused = _tell_task(turn, site.task_id, "He agreed.", quote=[_pressed(desk.root)])
+    assert "answers a question card" in refused, refused
+    desk.catch_up()
+    assert desk.mail(site.task_id) == []
+
+
+def test_handing_the_message_to_a_work_of_another_room_names_the_quote_instead(desk):  # noqa: F811
+    """``arrival`` serves the conversation's own works. A mind that tries it here learns the road that does work."""
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    for sid, actor in (("e-1", MINE), ("e-2", KATE)):
+        turn = _turn(desk, actor, sid=sid)
+        refused = _tell_task(turn, site.task_id, arrival=True)
+        assert "arrival_target_not_listed" in refused and "Nothing was delivered" in refused
+        assert (f'quote=["{_address(desk.root, sid)}"]' in refused) is (actor is MINE), refused
+
+
+def test_a_message_that_arrived_late_shows_when_it_was_written(desk):  # noqa: F811
+    door.place(desk.root)
+    site, turn = door.started(desk, door.owner_turn(desk), "Site"), _turn(desk, sent_at_epoch=1766600000)
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=opening_address(turn))
+    assert "[Owner words quoted verbatim; 2025-12-24T18:13:20+00:00; Admin · group;" in _heard(desk, site)

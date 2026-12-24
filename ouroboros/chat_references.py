@@ -232,6 +232,8 @@ def corpus_reply_target(root: Any, reference: Any, *, held: Any = None) -> Dict[
     candidate = reference or held
     if isinstance(candidate, Mapping) and peer_reply.is_key(candidate.get("address")):
         return peer_reply.target(root, peer_reply.carry(candidate, held))
+    if not reference and isinstance(held, Mapping):  # what a place's message answers has no row here: the kept fact alone
+        return accepted_work_card(held) or dict(held)
     return accepted_work_card(candidate) or reply_target(root, reference)
 
 

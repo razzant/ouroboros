@@ -276,7 +276,7 @@ def retain_owner_message(ctx, row=None, *, client_message_id="", source_ref=None
     return None
 
 
-def quote_rows(ctx, handles) -> tuple[list, str]:
+def quote_rows(ctx, handles, *, opened=None) -> tuple[list, str]:
     if handles == []:
         return [], ""  # An unquoted note reads no owner source or account snapshot.
     from ouroboros.delegated_owner_projection import _reply_bodies
@@ -286,8 +286,9 @@ def quote_rows(ctx, handles) -> tuple[list, str]:
     accounts = partial(owner_place_accounts, snapshots={})
     current = {handle: row for handle, row in held_owner_messages(ctx).items()
                if quotable_owner_row(row, row.get("_owner_source_root") or root, accounts=accounts)}
+    handles, refusal = opened(ctx, handles, current) if opened and isinstance(handles, list) else (handles, "")
     if not isinstance(handles, list) or any(not isinstance(h, str) or h not in current for h in handles):
-        return [], "QUOTE_NOT_HELD: choose only held owner handles: " + json.dumps(list(current), ensure_ascii=False)
+        return [], refusal or "QUOTE_NOT_HELD: choose only held owner handles: " + json.dumps(list(current), ensure_ascii=False)
     from ouroboros.chat_references import has_source
     selected, captured, targets = list(dict.fromkeys(handles)), {}, {}
     if any(isinstance(reply := current[h].get("reply_to"), dict) and not has_source(current[h].get("_owner_reply_target"))
@@ -330,6 +331,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
     from ouroboros import peer_letter_reply as peer_reply
+    from ouroboros.owner_citation import sent_time
     from ouroboros.projects_registry import list_reserved_projects
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
@@ -337,7 +339,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     if chat_id not in labels and row_provenance(row) == "place":
         labels[chat_id] = RoomLabelResolver(root).label(row).partition(" [chat_id=")[0]
     quote = {"text": owner_text(row), "attachments": copy.deepcopy(row.get("attachments") or []),
-             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": str(row.get("ts") or ""),
+             "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": sent_time(row) or str(row.get("ts") or ""),
                         "address": address or owner_row_address(row),
                         "client_message_id": str(row.get("client_message_id") or "")},
              "owner_row": copy.deepcopy(_uncarried(row))}
@@ -750,10 +752,12 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         relays = getattr(ctx, "_open_relays", None)
         if not isinstance(relays, dict):
             ctx._open_relays = relays = {}
-        room = (relay.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID
-        # A bare note from a place or a skill's call opens no way back: nobody there reads a message to my human.
-        if entry["_relay_delivery"] and (_relay_quotes(relay) or HIDDEN_CHAT_ID <= int(room) <= OWNER_ROOMS[1]):
-            relays[relay["relay_id"]] = copy.deepcopy(entry["_relay_delivery"])
+        # Only my human's own rooms are a way back: nobody in a place or a skill's call reads a message to them.
+        theirs = {at for at, part in enumerate([*_relay_quotes(relay), relay]) if HIDDEN_CHAT_ID <= int(
+            (part.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID) <= OWNER_ROOMS[1]}
+        back = entry["_relay_delivery"] if addressed else retained_relay(entry, delivered & theirs)
+        if back and (theirs or addressed):
+            relays[relay["relay_id"]] = copy.deepcopy(back)
         else:
             relays.pop(relay["relay_id"], None)
         persist_held_state(ctx)
@@ -1084,7 +1088,7 @@ def select_return(ctx, relay_id: str) -> tuple[dict, str]:
         return relays[relay_id], ""
     if not relay_id and len(relays) == 1:
         return next(iter(relays.values())), ""
-    return {}, "RELAY_RETURN_UNRESOLVED: a work's note is answered with tell_task; open relay ids: " + json.dumps(list(relays), ensure_ascii=False)
+    return {}, "RELAY_RETURN_UNRESOLVED: a work's note is answered with tell_task; my human's words from a place, in this work's own room; open relay ids: " + json.dumps(list(relays), ensure_ascii=False)
 
 
 def quoted_receipt_sources(root, relay: dict) -> dict:
