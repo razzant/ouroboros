@@ -50,7 +50,9 @@ def test_no_tool_name_or_path_is_exempt_from_the_measured_first_show(tmp_path, m
     a head+tail view with its exact ranges, and no claim that the rest can be read
     when its exact copy was not saved."""
     from ouroboros import artifacts
-    from ouroboros.tool_result_delivery import FULL_SOURCE_MARKER, FULL_SOURCE_UNAVAILABLE, RESULT_VIEW_MARKER
+    from ouroboros.tool_result_delivery import (
+        FULL_SOURCE_MARKER, FULL_SOURCE_UNAVAILABLE, PAGE_CUT_NOTICE, RESULT_VIEW_MARKER)
+    from ouroboros.tools.tool_result import ToolResult
     from tests._tool_result_delivery_shared import first_show
 
     def unsaved(*_args, **_kwargs):
@@ -74,6 +76,12 @@ def test_no_tool_name_or_path_is_exempt_from_the_measured_first_show(tmp_path, m
             assert abs(head - (len(big) - tail)) <= 1 and big[tail:] in view, tool  # an even head and tail
             assert RESULT_VIEW_MARKER in view and f"omitted {head}\u2013{tail}" in view, tool
             assert (FULL_SOURCE_MARKER in view, FULL_SOURCE_UNAVAILABLE in view) == (saved, not saved), tool
+    # A file page carries its reader's typed view: cut, it says first that it is partial, whichever file it is.
+    page = ToolResult("ok", "OK", big, meta={"read_view": {"opened_root": "repo", "target": "prompts/SYSTEM.md"}})
+    args = {"path": "prompts/SYSTEM.md"}
+    assert first_show(tmp_path, "read_file", big, args, window=200_000, typed=page)["result"] == big
+    view = first_show(tmp_path, "read_file", big, args, window=8_000, reserve=1_000, typed=page)["result"]
+    assert view.startswith(PAGE_CUT_NOTICE) and "\n... (truncated from 70005 chars" in view
 
 
 def test_data_read_cold_start_returns_sentinel(tmp_path):
