@@ -1057,7 +1057,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
                 manifest["native_capture_sources"] = sources
                 manifest_path = artifact_dir / "workspace_patch.json"
                 atomic_write_json(manifest_path, manifest, trailing_newline=True)
-                patch_artifacts = [(_file_artifact("workspace_patch_manifest", manifest_path)
+                patch_artifacts = [({**row, **_file_artifact("workspace_patch_manifest", manifest_path)}
                                     if row["kind"] == "workspace_patch_manifest" else row) for row in patch_artifacts]
             artifacts.extend(patch_artifacts)
             artifact_status = str(manifest.get("status") or ARTIFACT_STATUS_READY_WITH_CHANGES)

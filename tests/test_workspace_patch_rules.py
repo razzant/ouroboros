@@ -208,21 +208,25 @@ def test_an_environment_stays_when_git_already_holds_or_ignores_its_marker(tmp_p
     assert {row["path"] for row in manifest["untracked_excluded"]} == set(installed)
 
 
-def test_every_skipped_file_is_named_and_a_store_is_one_line_with_its_count(tmp_path):
+def test_every_skipped_file_is_named_and_what_tools_leave_is_one_row_with_its_count(tmp_path):
     from ouroboros.headless import write_workspace_patch_artifacts
     from ouroboros.workspace_patch_rules import format_patch_exclusions
 
     repo = _genesis_repo(tmp_path / "repo")
-    _files(repo, "src/feature.py", ".env", *(f"node_modules/pkg{i:02}/index.js" for i in range(12)),
-           *(f"scratch{i}.tmp" for i in range(9)))
+    _files(repo, "src/feature.py", *(f"part{i:02}.env" for i in range(60)),
+           *(f"node_modules/pkg{i:02}/index.js" for i in range(12)), *(f"out/part{i}.tmp" for i in range(9)),
+           "src/__pycache__/m.pyc", "tests/__pycache__/m.pyc", ".DS_Store")
     rows, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task={})
     said = format_patch_exclusions(manifest)
-    assert "22 file(s) EXCLUDED" in said and ".env (dotenv secret)" in said
-    assert all(f"scratch{i}.tmp" in said for i in range(9)) and "more (see" not in said
-    assert "node_modules/ (12 files: " in said and "pkg00" not in said
+    assert "84 file(s) EXCLUDED" in said and "more (see" not in said
+    assert all(f"part{i:02}.env (dotenv secret)" in said for i in range(60))
+    for kind in ("node_modules/ (12 files: env/cache directory)", "**/*.tmp (9 files: junk artifact)",
+                 "**/__pycache__/ (2 files: env/cache directory)", ".DS_Store (1 file: junk artifact)"):
+        assert kind in said, kind
     [row] = [row for row in rows if row["kind"] == "workspace_patch_manifest"]
-    assert row["left_out_total"] == 11 and {"path": ".env", "reason": "dotenv secret"} in row["left_out"]
-    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory segment: node_modules"} in row["left_out"]
+    assert (len(row["left_out"]), row["left_out_total"]) == (54, 64)  # fifty of the files, every kind
+    assert {"path": "part00.env", "reason": "dotenv secret"} in row["left_out"]
+    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory"} in row["left_out"]
 
 
 def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
@@ -235,8 +239,7 @@ def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
     assert old["exclude_rules_version"] == 4
     said = format_patch_exclusions(old)
     for name in (".env (dotenv secret)", ".envoy.yaml (dotenv secret)", "app.env.ts (dotenv secret)",
-                 "notes.tmp (junk artifact: notes.tmp)", "env/ (1 file: top-level env/cache directory: env)",
-                 "node_modules/ (12 files: "):
+                 "notes.tmp (1 file: junk artifact)", "env/ (1 file: env/cache directory)", "node_modules/ (12 files: "):
         assert name in said, name
     assert sum(row.get("files", 1) for row in left_out_rows(old)) == 17
 

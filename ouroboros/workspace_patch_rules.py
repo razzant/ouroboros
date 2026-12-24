@@ -72,6 +72,7 @@ _LOCKFILE_MANIFESTS = {
 # capture by their owner (``subagent_integration_delegated.run_named_evidence``).
 NAMED_EVIDENCE_EXCLUSION = "named evidence, see the host's retention record"
 _TOP_LEVEL_STORE, _NESTED_STORE = "top-level env/cache directory: ", "env/cache directory segment: "
+_JUNK = "junk artifact: "
 _ENVIRONMENT_MARKS = ("pyvenv.cfg", "conda-meta/history")  # what venv, virtualenv and uv, and conda write into one
 
 
@@ -140,7 +141,7 @@ def _patch_exclude_reason(rel: str, environments: Iterable[str] = ()) -> str:
     posix = str(rel).replace("\\", "/")
     name = pathlib.PurePosixPath(posix).name
     if not posix.endswith("/") and (name in _JUNK_NAMES or name.endswith(_JUNK_SUFFIXES)):
-        return f"junk artifact: {posix}"
+        return _JUNK + posix
     return ""
 
 
@@ -432,10 +433,11 @@ def saved_file_paths(manifest):
 
 
 def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
-    """What this capture left out by its rules, as a reader needs it named: each file with its reason, then each
-    folder a tool keeps for itself once, with the number of files in it. From the reasons the capture recorded,
+    """What this capture left out by its rules, as a reader needs it named: each file with its reason, then what tools
+    leave behind (their own folders, temporary and system files) one row for each kind with its number of files
+    (``files``), named by its place or, found in several, by its pattern. From the reasons the capture recorded,
     whichever version wrote them: nothing is decided again. ``held``: files that came as their own results."""
-    held, files, folders = set(held), [], {}
+    held, files, kinds = set(held), [], {}
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in (manifest or {}).get(key) or ():
             path, reason = (item.get("path"), item.get("reason") or "") if isinstance(item, dict) else (item, "")
@@ -444,13 +446,21 @@ def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
                 continue
             store = next((reason[len(prefix):] for prefix in (_TOP_LEVEL_STORE, _NESTED_STORE)
                           if reason.startswith(prefix)), "")
-            at = f"/{path}".find(f"/{store}/") if store else -1
-            if at < 0:
-                files.append({"path": path, "reason": reason})
+            if store:
+                at = f"/{path}".find(f"/{store}/")
+                kind, place, why = f"{store}/", path if at < 0 else path[:at + len(store)] + "/", "env/cache directory"
+            elif reason.startswith(_JUNK):
+                name = path.rsplit("/", 1)[-1]
+                kind = name if name in _JUNK_NAMES else "*" + (pathlib.PurePosixPath(name).suffix or name)
+                place, why = path, "junk artifact"
             else:
-                row = folders.setdefault(path[:at + len(store)] + "/", {"files": 0, "reason": reason})
-                row["files"] += 1
-    return files + [{"path": path, **row} for path, row in folders.items()]
+                files.append({"path": path, "reason": reason})
+                continue
+            row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": why})
+            row["places"].add(place)
+            row["files"] += 1
+    return files + [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else f"**/{kind}",
+                     "files": row["files"], "reason": row["reason"]} for kind, row in kinds.items()]
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:

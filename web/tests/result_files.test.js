@@ -273,18 +273,22 @@ test('the typed capture gap keeps earlier rows out of the ordinary limit even wi
     assert.doesNotMatch(render(record.items[0].resultArtifacts), /could not be linked|missing\.zip/);
 });
 
-test('what the saved patch left out is named in the Files row, a store folder once with its count', () => {
+test('a file left out of the result is named in the Files row, what tools leave behind is not', () => {
     const record = { groupId: TASK, items: [] };
     const manifest = { kind: 'workspace_patch_manifest', name: 'workspace_patch.json', size: 10, status: 'ready',
-        left_out: [{ path: '.env', reason: 'dotenv secret' }, { path: 'a<b>.tmp', reason: 'junk artifact: a<b>.tmp' },
-            { path: 'node_modules/', files: 10234, reason: 'env/cache directory segment: node_modules' }], left_out_total: 5 };
+        left_out: [...Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: 'why' })),
+            { path: '**/__pycache__/', files: 40, reason: 'env/cache directory' }], left_out_total: 13 };
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
     const html = render(record.items[0].resultArtifacts);
-    assert.match(html, /Not included in the result: \.env, a&lt;b&gt;\.tmp, node_modules\/ \(10,234 files\), … 2 more<\/span>/);
-    assert.match(html, /title="[^"]*\.env: dotenv secret/);
+    assert.match(html, /Not included in the result: a&lt;b&gt;\.env, big1\.bin, .*big7\.bin, … 4 more<\/span>/);
+    assert.match(html, /title="[^"]*big8\.bin: why/);
+    assert.doesNotMatch(html, /__pycache__/);
+    const caches = [{ ...manifest, left_out: manifest.left_out.slice(-1), left_out_total: 1 }];
+    assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: caches }), true);
+    assert.doesNotMatch(render(record.items[0].resultArtifacts), /Not included/);
     // A result that left nothing out, or was written before the fact was kept, says nothing of it.
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: undefined }] }), true);
-    assert.doesNotMatch(render(record.items[0].resultArtifacts), /Left out/);
+    assert.doesNotMatch(render(record.items[0].resultArtifacts), /Not included/);
 });
 
 const SAVED = { name: 'work-saved-at-wrap-up-task-files.md', request_id: 'ci_1' };

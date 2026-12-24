@@ -59,7 +59,7 @@ from ouroboros.workspace_patch_rules import (
 # imports this (headless is the lower-level module).
 SCRATCH_MANIFEST_NAME = ".scratch_manifest.json"
 _GIT_UNBORN_HEAD = "(unborn)"
-_LEFT_OUT_SHOWN = 50  # names one stored result row carries of its manifest's skipped files and folders
+_LEFT_OUT_SHOWN = 50  # skipped files one stored result row names, beside every kind of folder or junk with its count
 _PATCH_FILE_REFERENCE_BYTES = 50 * 1024 * 1024
 
 
@@ -108,7 +108,8 @@ def write_workspace_patch_artifacts(
         return {"kind": "workspace_patch_manifest", "name": manifest_path.name, "path": str(manifest_path),
                 **stream_artifact_file(manifest_path), "workspace_root": str(root),
                 # The row a card, a parent and a client read names what stayed out; the manifest holds every file.
-                **({"left_out": left_out[:_LEFT_OUT_SHOWN], "left_out_total": len(left_out)} if left_out else {})}
+                **({"left_out": [row for index, row in enumerate(left_out) if index < _LEFT_OUT_SHOWN or "files" in row],
+                    "left_out_total": len(left_out)} if left_out else {})}
 
     errors: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []
