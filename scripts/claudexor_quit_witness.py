@@ -800,6 +800,7 @@ def _liveness(row):
     read or was never measured, so it can be neither signalled nor called gone."""
     from ouroboros.platform_layer import pid_is_alive, process_start_time
     from ouroboros.process_containment import pid_is_zombie
+    from ouroboros.process_identity import same_birth
 
     if row["root"] and engine_alive({"roots": [row]}):
         return "alive"
@@ -811,9 +812,10 @@ def _liveness(row):
     live = process_start_time(row["pid"])
     if not live or not births:
         return "unknown"
-    if live in births:
+    told = {same_birth(live, birth) for birth in births}
+    if live in births or True in told:
         return "unknown" if row["root"] else "alive"  # a root of this birth whose command no longer proves it
-    return "gone"  # the PID now names another process
+    return "gone" if False in told else "unknown"  # another process, or a date an older release wrote
 
 
 def _rows(identity):
