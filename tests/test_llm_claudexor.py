@@ -1370,11 +1370,21 @@ def test_caller_control_interrupts_pending_operation_without_false_success(setup
                     model_poll_control=lambda: "deadline_exceeded" if gateway.accepted_operations else None)
     assert raised.value.control_reason == "deadline_exceeded"
     assert gateway.cancels == [("op-0", "host_cancelled")]
-    assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks
+    assert ledger(root)[-1]["state"] == "unresolved" and not gateway.acks and gateway.closed == 1
 
 
-def test_control_after_response_preserves_cas_and_never_returns_success(setup):
+OVERLOADED = dict(result(outcome="failed", problem={
+    "code": "provider_failed", "message": "Codex model request was refused (HTTP 503).", "retryable": True,
+    "context": {"httpStatus": 503, "vendorCode": "server_is_overloaded", "failure": {"cause": "overload"}},
+}), message=None, usage=None)
+
+
+@pytest.mark.parametrize("answer", [result(), OVERLOADED], ids=["completed", "refused"])
+def test_control_after_response_preserves_cas_and_never_returns_success(setup, monkeypatch, answer):
+    from ouroboros.route_inspection import inspect_route
+
     root, gateway, client = setup
+    gateway.results = [answer]
     received = False
     original = gateway.get_model_result
 
@@ -1388,10 +1398,13 @@ def test_control_after_response_preserves_cas_and_never_returns_success(setup):
         client.chat([{"role": "user", "content": "hi"}], MODEL,
                     model_poll_control=lambda: "owner_cancelled" if received else None)
     assert raised.value.control_reason == "owner_cancelled"
-    assert retained(root) == result() and not gateway.acks
-    assert raised.value.model_result == result()
+    assert retained(root) == answer and not gateway.acks and gateway.closed == 1
+    assert raised.value.model_result == answer
     assert raised.value.usage["claudexor"]["result_custody"]["retained_manifest_ref"]
     assert ledger(root)[-1]["state"] == "settled"
+    monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)
+    stats = inspect_route(drive_root=root, route=MODEL)["empirical"]
+    assert (stats["accepted_calls"], stats["failed_calls"]) == ((0, 1) if answer is OVERLOADED else (1, 0))
 
 
 def test_exact_response_bytes_are_retained_before_ack(setup):
@@ -1519,13 +1532,17 @@ def test_a_failed_operation_route_names_the_model_it_requested(setup, monkeypatc
     assert bool(ce._read(root).get("main_windows")) is (served is None)
 
 
-def test_caller_control_before_create_proves_no_dispatch(setup):
+@pytest.mark.parametrize("uploaded", [False, True])
+def test_caller_control_before_create_proves_no_dispatch(setup, uploaded):
+    """The control stands from the start, or arrives while the request is being uploaded."""
     root, gateway, client = setup
     with pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-        client.chat([], MODEL, model_poll_control=lambda: "owner_cancelled")
-    assert not gateway.uploads and not gateway.creates
+        client.chat([], MODEL,
+                    model_poll_control=lambda: "owner_cancelled" if gateway.uploads or not uploaded else None)
+    assert len(gateway.uploads) == gateway.closed == uploaded and not gateway.creates
     assert raised.value.physical_attempt_capture.state == "released"
     assert [row["state"] for row in ledger(root)] == ["released"]
+    assert ua.usage_projection(root)["integrity_degraded"] is False
 
 
 @pytest.mark.parametrize("phase", ["upload", "result", "ack"])
@@ -1533,10 +1550,7 @@ def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkey
     root, gateway, client = setup
     entered, release, closed = Future(), threading.Event(), Future()
     if phase == "result":  # the caller leaves while the terminal result of a finished operation is being read
-        gateway.results = [dict(result(outcome="failed", problem={
-            "code": "provider_failed", "message": "Codex model request was refused (HTTP 503).", "retryable": True,
-            "context": {"httpStatus": 503, "vendorCode": "server_is_overloaded", "failure": {"cause": "overload"}},
-        }), message=None, usage=None)]
+        gateway.results = [OVERLOADED]
     name = {"upload": "upload_model_request", "result": "get_model_result", "ack": "acknowledge_model_result"}[phase]
     original = getattr(gateway, name)
     original_close = gateway.close
@@ -1578,7 +1592,7 @@ def test_async_cancellation_preserves_io_ownership_outside_polling(setup, monkey
         from ouroboros.route_inspection import inspect_route
 
         row, = ledger(root)
-        assert retained(root) == gateway.results[0] and not gateway.acks
+        assert retained(root) == OVERLOADED and not gateway.acks
         assert row["state"] == "unresolved" and row.get("cost_usd") is None
         assert row.get("model_response") == {"outcome": "failed", "cause": "overload", "status": 503}
         monkeypatch.setattr(transport, "metadata_gateway", lambda *a, **kw: None)

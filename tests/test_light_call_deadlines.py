@@ -968,6 +968,7 @@ def test_an_accepted_verdict_extraction_outlives_its_own_window(call_env, monkey
 
 @pytest.mark.parametrize(("bound", "cancelled_at", "asynchronous"), [
     pytest.param("caller_deadline_ts", [190], False, id='callers_own_deadline-sync'),
+    pytest.param("caller_dispatch_deadline_ts", [], False, id='helper_send_window-sync'),
     pytest.param("caller_dispatch_deadline_ts", [], True, id='helper_send_window-async'),
 ])
 def test_only_a_callers_own_deadline_ends_the_wait_for_an_accepted_operation(call_env, monkeypatch, bound,

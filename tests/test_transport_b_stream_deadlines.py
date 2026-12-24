@@ -1490,9 +1490,14 @@ def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, asynchronous
     assert not thread.is_alive()
 
 
-def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated, monkeypatch):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated, monkeypatch, asynchronous):
+    """An ordinary call leaves its sent request at the owner's Pause; an asynchronous one is cancelled and joins it."""
     import threading
     import requests
+    from ouroboros import owner_pause
+    from ouroboros._usage_wait import receiver_abandonable
+    from ouroboros.task_results import write_task_result
     entered, release = threading.Event(), threading.Event()
     events, expected = native_events()
     response = WireResponse(sse(*events, done=False))
@@ -1505,8 +1510,9 @@ def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated
     monkeypatch.setattr(requests, "post", lambda *a, **kw: response)
     client = LLMClient()
     monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target("anthropic"))
-    async def call():
-        pending = asyncio.create_task(client.chat_async(messages=MESSAGES, model="anthropic::fixture", stream=True))
+    asked = dict(messages=MESSAGES, model="anthropic::fixture", stream=True)
+    async def cancelled():
+        pending = asyncio.create_task(client.chat_async(**asked))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             pending.cancel()
@@ -1520,5 +1526,19 @@ def test_native_async_cancellation_keeps_worker_until_physical_terminal(isolated
             assert _capture_on_chain(caught.value).state == "settled"
         finally:
             release.set()
-    asyncio.run(call())
+    async def paused():
+        with receiver_abandonable():
+            pending = asyncio.create_task(asyncio.to_thread(client.chat, **asked))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            owner_pause.install_fence(isolated, "stream-task", request_id="pause")
+            with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
+                await pending
+            assert_unsettled(isolated)
+            assert not response.closed
+        finally:
+            release.set()
+        await asyncio.wrap_future(caught.value.model_sender_future)
+    write_task_result(isolated, "stream-task", "running", root_task_id="stream-task")
+    asyncio.run(cancelled() if asynchronous else paused())
     assert response.closed and rows(isolated)[-1]["state"] == "settled"
