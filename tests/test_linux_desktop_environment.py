@@ -93,9 +93,10 @@ def gui_environment(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(('env', 'exceptions'), [
-    ({'http_proxy': 'http://proxy.invalid:3128', 'no_proxy': 'localhost'}, 'localhost,127.0.0.1,::1'),
-    ({'HTTPS_PROXY': 'http://proxy.invalid:3128', 'NO_PROXY': 'intranet.invalid'},
-     'intranet.invalid,localhost,127.0.0.1,::1'),
+    ({'http_proxy': 'http://proxy.invalid:3128', 'no_proxy': 'localhost'}, 'localhost,127.0.0.1'),
+    ({'HTTPS_PROXY': 'http://proxy.invalid:3128', 'NO_PROXY': 'intranet.invalid'}, 'intranet.invalid,localhost,127.0.0.1'),
+    ({'http_proxy': 'http://proxy.invalid:3128', 'no_proxy': 'localhost', 'NO_PROXY': 'intranet.invalid'},
+     'localhost,intranet.invalid,127.0.0.1'),
     ({'http_proxy': 'http://proxy.invalid:3128', 'no_proxy': '*'}, '*'),
     ({}, None),
 ])
@@ -104,7 +105,8 @@ def test_the_window_reaches_its_own_server_past_the_environments_proxy(tmp_path,
     showed its error, with the address named it showed the page. A start without the shipped GTK is prepared the same."""
     monkeypatch.setattr(os, 'environ', dict(env))
     media.prepare_linux_bundle(tmp_path)
-    assert os.environ.get('no_proxy') == exceptions
+    assert os.environ.get('no_proxy') == exceptions and os.environ.get('NO_PROXY') == (
+        None if exceptions == '*' else exceptions)
     assert {key: os.environ[key] for key in env if key.lower() != 'no_proxy'} == {
         key: value for key, value in env.items() if key.lower() != 'no_proxy'}
 
