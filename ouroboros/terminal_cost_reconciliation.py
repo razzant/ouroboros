@@ -162,7 +162,9 @@ def _publish_unresolved(root, observations, *, subject=ATTEMPTS, faults=None, ke
     keeps its previous reason, so a skipped or partial pass proves no recovery. The
     observed map is replaced every pass and holds only current ids. A reason
     absent from the previous map logs one representative traceback from
-    ``faults``; an unchanged pass logs nothing at any level. Publication is
+    ``faults``, which it empties: a kept exception holds its pass's own frame, that
+    frame holds ``faults``, and every body the pass has read would wait in memory for
+    a full collection. An unchanged pass logs nothing at any level. Publication is
     separate: an incomplete pass never publishes, and a failed write retries
     on the next pass with one warning per failure kind, so neither an
     unwritable log nor a stable error repeats a stack. Outstanding custody
@@ -186,6 +188,8 @@ def _publish_unresolved(root, observations, *, subject=ATTEMPTS, faults=None, ke
         count = sum(1 for value in current.values() if value == reason)
         log.warning("Terminal maintenance %s: %d unresolved with %s (e.g. %s)", subject, count, reason, example,
                     exc_info=exc)
+    if faults:
+        faults.clear()
     if not complete:
         return
     ids = tuple(sorted(current))
@@ -410,7 +414,7 @@ def _refresh_costs(root: pathlib.Path, reads) -> None:
         if (resting and all(state["observed"].get(tid) == reason for tid, reason in failures.items())
                 and not any(tid in state["observed"] and tid not in failures for tid in ids.values())
                 and state["fault"] is None and state["published"] is not None):
-            return
+            return faults.clear()  # as ``_publish_unresolved`` does
         kept = pending | state.get("absent_owners", set()) if resting else pending
     _publish_unresolved(root, failures, subject=COST_PROJECTIONS, faults=faults, keep=kept)
     if not resting and not ids and rest.readable and not rest.marks:

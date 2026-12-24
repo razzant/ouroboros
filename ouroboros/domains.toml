@@ -219,6 +219,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_context_report.py" = "D18"
 "ouroboros/launcher_appearance.py" = "D18"
 "ouroboros/launcher_readiness.py" = "D18"
+"ouroboros/loopback_http.py" = "D18"  # this computer's own addresses and the opener that asks no proxy for them
 "ouroboros/launcher_window_chrome.py" = "D18"
 "ouroboros/launcher_page_zoom.py" = "D18"
 "ouroboros/launcher_context_menu.py" = "D18"
