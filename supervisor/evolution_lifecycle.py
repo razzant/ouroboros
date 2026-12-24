@@ -170,6 +170,7 @@ def enqueue_evolution_task_if_needed() -> None:
     damaged = False
     try:
         campaign = read_json_strict(_evolution_campaign_path()) or {}
+        _CAMPAIGN_UNREAD["said"] = ""
     except JsonDamaged:  # it says nothing any more, and a new campaign is not written over it
         campaign, damaged = {}, True
     except OSError as exc:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again

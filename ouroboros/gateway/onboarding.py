@@ -361,7 +361,7 @@ def verified_harness_discoveries(
     wanted = [h for h in PRESET_HARNESSES if h in routable]
     if not wanted:
         if (snapshot.get("reads") or {}).get("accounts") != "ok":  # nobody was counted: not "no account"
-            return (), PresetFailure("daemon_unavailable", "The agent engine is running, but its accounts were not read just now.")
+            return (), PresetFailure("daemon_unavailable", "The agent engine is running, but its accounts were not read just now. Try again in a moment.")
         detail = "; ".join(f"{harness}: {reason}" for harness, reason in sorted(refused.items()))
         return (), PresetFailure(
             "no_verified_account",
