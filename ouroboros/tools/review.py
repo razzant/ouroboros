@@ -1065,8 +1065,8 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
                                     if row.get("status") != "responded") or ", ".join(errored_models)
         blocked_msg = (
             f"⚠️ REVIEW_BLOCKED: Only {quorum['responded']} of {quorum['assigned']} review "
-            f"models responded successfully (minimum {quorum['required']} required). "
-            f"Unavailable/failed:\n{unavailable_str}\n"
+            f"models gave a readable verdict (minimum {quorum['required']} required). "
+            f"The others:\n{unavailable_str}\n"
             "No retry recommendation is inferred from these failures."
         )
         _handle_review_block_or_warning(ctx, blocked_msg, "Review quorum was not met; an explicit author decision is required. ")
@@ -1090,7 +1090,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     if all_non_responded:
         errored_note = (
             f"\n\nNote: {len(all_non_responded)} of {models_total or len(triad_raw)} review models "
-            f"were unavailable or failed to parse ({', '.join(all_non_responded)}). "
+            f"gave no readable verdict ({', '.join(all_non_responded)}). "
             + (f"Target is {models_total} working reviewers." if models_total else "None of them is counted.")
         )
 

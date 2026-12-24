@@ -435,7 +435,7 @@ class TestReviewEnforcementModes:
         assert result is None
         assert any(
             isinstance(w, str) and (
-                "only 1 of 3 review models responded successfully" in w.lower()
+                "only 1 of 3 review models gave a readable verdict" in w.lower()
                 or "review enforcement=advisory" in w.lower())
             for w in ctx._review_advisory
         )

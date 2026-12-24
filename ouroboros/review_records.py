@@ -527,6 +527,14 @@ class ReviewActorRecord:
 
 
 
+def unvoted_words(usage: Any) -> str:
+    """What a reviewer whose two answers were read without one verdict said (``paired_output``): its final answer, then
+    its earlier report; "" for any other seat."""
+    paired = (usage if isinstance(usage, dict) else {}).get("paired_output") or {}
+    final, earlier = (str((paired.get(key) or {}).get("text") or "") for key in ("final", "earlier"))
+    return "\n\n".join(said for said in (final, f"Its earlier report:\n\n{earlier}" if earlier else "") if said)
+
+
 def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
     """A short reason a failed seat's durable row keeps before its raw evidence can be pruned.
 
@@ -551,7 +559,8 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
         fallback_code, explanation = defaults[status]
         code = code or fallback_code
         uncounted = next((a for a in (row.get("answers") or {}).values() if isinstance(a, dict) and a.get("error")), {})
-        words = str(row.get("error") or uncounted.get("error") or row.get("reason") or row.get("raw_text") or "").strip()
+        words = str(row.get("error") or uncounted.get("error") or row.get("reason") or row.get("raw_text")
+                    or unvoted_words(row.get("usage"))).strip()
         if kept := uncounted.get("discarded"):
             words = f"{words}: {kept[0].get('reason') or ''}"
         if not cause and words:

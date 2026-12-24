@@ -66,6 +66,14 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     handback = _findings_text(ctx, record)
     assert REFUSAL in handback and "Reviewer seat seat answered, but no verdict could be read from its answer" in handback
 
+    # A session whose final answer and earlier report gave no one verdict kept both texts: they are its saved answer too.
+    pair = {"final": {"text": "Tests: 14 passed."}, "earlier": {"text": "The lock is never released."}, "votes": False}
+    raw = {**raw, "raw_text": "", "usage": {"paired_output": pair}, "outcome": {}, "answers": {}}
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([raw], surface="result"), drive_root=tmp_path))
+    [seat] = uncounted_answers(tmp_path, record)
+    assert seat["words"] == "Tests: 14 passed.\n\nIts earlier report:\n\nThe lock is never released."
+    assert [source["role"] for source in _card(record)["sources"]] == ["response"]
+
     saved = {"outcome_id": "op:seat", "operation_id": "op", "slot_id": "seat", "parts": ["result"], "transport": "success",
              "parse": "valid", "status": "responded", "verdict": "PASS", "findings": [], "additional": False,
              "answers": {"result": {"status": "responded", "verdict": "PASS", "findings": [], "critical": 0, "coverage": "n/a"}},
