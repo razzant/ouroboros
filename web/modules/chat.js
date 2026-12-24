@@ -361,7 +361,7 @@ export function createChatInstance({
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const held = createHeldAdmission({ feed: messagesDiv, chatId, thread: m => isMyThread(m), stored: durableChatMediaUrl, census: refreshHeaderControlState,
-        showsQuestion: chatDecision.showsQuestion, routingSend, foreign: foreignProfile, outcome: (m, user) => ownerSends.outcome(m, user),
+        showsQuestion: chatDecision.showsQuestion, learnQuestion: chatDecision.applyQuizStateFrame, routingSend, foreign: foreignProfile, outcome: (m, user) => ownerSends.outcome(m, user),
         row: (m, seen) => portals.rememberHeldBinding(m, seen),
         log: (m, seen) => m.data.type === 'owner_continue_admitted' ? portals.keepsContinue(m.data, seen)
             : isMain && m.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(m.data.task_id)) || isMyLogThread(m) });

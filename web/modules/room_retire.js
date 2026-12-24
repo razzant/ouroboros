@@ -633,7 +633,7 @@ function compactMedia(frame) {
  * durableChatMediaUrl) can lose those bytes under pressure and still draw the same media. The host's echo of
  * the room's own sent row, or its refusal, is settled at once (`receipt`: `outcome`, chat_send_receipts.js).
  * A Project away (`pending.admits`) keeps only rows yet to be written and their save receipts through this same routing. */
-export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuestion, row = () => {}, routingSend = () => false,
+export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuestion, learnQuestion = () => {}, row = () => {}, routingSend = () => false,
     stored = () => '', foreign = () => false, outcome = () => false, census }) {
     let owed = false, afterCensus = null;
     const takeOwed = () => { const was = owed; owed = false; return was; };
@@ -664,7 +664,8 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
             const id = String(msg?.card?.card_id || '');
             return !pendingOnly && Boolean(id) && (seen.cards?.has(id) || [...feed.querySelectorAll('[data-card-id]')].some(n => n.dataset.cardId === id));
         }
-        case 'quiz_state': return !pendingOnly && (seen.questions?.has(question(msg)) || showsQuestion(msg) || (owed = true, false));
+        // Of a question no card shows yet its state is learned at once, as on screen: a page on its way may bring it as it was.
+        case 'quiz_state': return !pendingOnly && (seen.questions?.has(question(msg)) || showsQuestion(msg) || (learnQuestion(feed, msg), owed = true, false));
         case 'log': return Boolean(msg?.data) && !isChatProgressCompanion(msg.data) && log(msg, seen);
         case 'message_annotation': {
             if (pendingOnly || !isRoutingAck(msg)) return false;

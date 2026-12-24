@@ -2244,6 +2244,24 @@ for (const hidden of [true, false]) test(`Main: a host notice corrected before i
     assert.equal(bubbles().filter(node => node.innerHTML.includes('Same reply')).length, 2);
 });
 
+// The page a room opens with may read a question before it is settled elsewhere and arrive after the news of it. A
+// hidden window hears that news too, though no card is mounted yet to take it.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) for (const order of ['before', 'after'])
+test(`${room}: a question closed elsewhere in a hidden window, ${order} its page lands, is shown closed`, async (t) => {
+    const { r, host, card } = quizRoom(t, chatId);
+    const opening = r.hold('newest');
+    await until(() => r.reads.length === 1);
+    r.setHidden(true);
+    const close = () => r.rawWs.emit('quiz_state', { type: 'quiz_state', task_id: 't-q', quiz_id: 'q-1', state: 'closed', closed_reason: 'Not needed.' });
+    if (order === 'before') close();
+    opening(); await quiet();
+    if (order === 'after') close();
+    r.setHidden(false);
+    await until(card);
+    assert.equal(card().dataset.state, 'closed');
+    assert.equal(host.detailReads, 0, 'no question is read for it');
+});
+
 // Carbon, RC2: a hidden window kept the host's echo of the owner's own send undrawn, and a close (or its bound) then
 // dropped it; the reconnect's newest page no longer held that row, so the saved send said "Not confirmed as saved" and
 // offered Send again. The echo settles the send the moment it comes; the row itself is drawn on return.
