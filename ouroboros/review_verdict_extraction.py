@@ -590,4 +590,4 @@ def _extract_verdict_via_light_model(
     usage = dict(usage or {})
     usage["model"] = named
     return (_extracted_position(body, shape, parts, output_schema) if paired
-            else _single_reading(body, parts, severity_policy)), usage
+            else _single_reading(body, _assigned_parts(shape, parts), severity_policy)), usage

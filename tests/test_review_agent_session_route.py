@@ -259,7 +259,8 @@ def test_narrative_clean_verdict_survives_via_light_extraction(tmp_path, fake_ro
     """D19's whole point: a session that says 'no issues found' in prose now
     yields a recognised CLEAN verdict — via the light model, not via loosening
     the constitutional predicate. What anybody opens as its answer is its own
-    story, on the live read and when the saved receipt is collected again."""
+    story with Light's reading after it, on the live read and when the saved
+    receipt is collected again."""
     story = ("I read the staged diff and the touched files. Everything is consistent; "
              "I found no issues worth reporting.")
     fake_route.manifest_capabilities = {}
@@ -268,7 +269,8 @@ def test_narrative_clean_verdict_survives_via_light_extraction(tmp_path, fake_ro
     request = _agent_request(policy={"parts": ["result"], "output_shape": "array"})
     result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
     actor = result.actors[0]
-    assert (actor["raw_text"], actor["outcome"]["verdict"], actor["quorum_contribution"]) == (story, "PASS", True)
+    shown = f"{story}\n\nThe Light model read it as:\n\n```json\n[]\n```"
+    assert (actor["raw_text"], actor["outcome"]["verdict"], actor["quorum_contribution"]) == (shown, "PASS", True)
     assert actor["usage"]["verdict_method"] == "light_model_extraction"
     # Exactly one session launch and exactly one extraction call.
     assert len(fake_route.instances[0].start_requests) == 1
@@ -286,7 +288,7 @@ def test_narrative_clean_verdict_survives_via_light_extraction(tmp_path, fake_ro
     from ouroboros.review_operation import recover_review_producer
 
     again = recover_review_producer(tmp_path, request, _agent_slot(), actor)
-    assert (again.raw_text, again.outcome) == (story, actor["outcome"])
+    assert (again.raw_text, again.outcome) == (shown, actor["outcome"])
 
 
 def test_narrative_findings_pass_through_strict_untouched(tmp_path, fake_route):

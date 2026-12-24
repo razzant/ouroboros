@@ -118,7 +118,7 @@ def _uncounted(ledger: Any, record_id: str) -> Dict[str, tuple]:
         record = (load_record(ledger, record_id) if ledger and record_id else None) or {}
     except (OSError, ValueError) as exc:
         return {"": ("The review record could not be read, so what its reviewers wrote is unknown.", str(exc))}
-    return {str(row.get("seat_id") or ""): (row["said"], row["words"]) for row in uncounted_answers(ledger, record)}
+    return {str(row.get("seat_id") or ""): (row["said"], row["words"]) for row in uncounted_answers(lambda: ledger, record)}
 
 
 def render_skill_review_block(
@@ -203,13 +203,12 @@ def render_skill_review_block(
                 f"Advisory pre-review contract warning: {advisory_result.get('contract_warning')}"
             )
     from ouroboros.helper_receipt import service_gap_fact, service_gaps
+    from ouroboros.review_projection import light_reading_said
 
     for actor in raw_actor_records:  # a seat's failed host preparation, by its bare code: beside its verdict, never one
         if said := service_gaps(service_gap_fact(actor).get("service_gap")):  # a saved odd value says nothing
             lines.append(f"Reviewer seat {actor.get('slot_id') or '?'}: {said[0]}")
-    if read := ", ".join(str(a.get("slot_id") or "?") for a in raw_actor_records if isinstance(a, dict) and a.get("read_by_light")
-                         and a.get("status") != "parse_failure"):
-        lines.append(f"Verdict read by the Light model from the reviewer's own story, not given in the asked form: {read}.")
+    lines += light_reading_said(a for a in raw_actor_records if isinstance(a, dict))
     if error and not _field("pending"):
         lines.append(f"Error: {error}")
     lines.append("")

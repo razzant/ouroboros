@@ -338,9 +338,15 @@ def _ledger_seat_provider(seat: dict, model: str, executions: List[Dict[str, str
 
 
 def read_by_light(seat: Dict[str, Any]) -> Dict[str, bool]:
-    """``{"read_by_light": True}`` of a seat whose verdict is the Light model's reading of a story, not the reviewer's own
-    form; nothing for any other seat."""
+    """``{"read_by_light": True}`` of a seat whose verdict is the Light model's reading of the reviewer's story, not the
+    reviewer's own form; nothing for any other seat."""
     return {"read_by_light": True} if (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction" else {}
+
+
+def light_reading_said(seats: Any) -> List[str]:
+    """The one line an author reads about those seats (``read_by_light``), or none."""
+    names = ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get("read_by_light"))
+    return [f"Verdict read by the Light model from the reviewer's own story: {names}."] if names else []
 
 
 def _ledger_seat_actor(seat: Dict[str, Any], record: Dict[str, Any]) -> Dict[str, Any]:
@@ -414,8 +420,8 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     ``verdict`` is the record's own word for the seat (``verdict.per_row``: PASS, FAIL, ``pending``,
     ``unanswered``, ``NOT_DISPATCHED``), never reduced again here; ``critical`` counts the criticals of the parts
     the seat was asked; ``model`` is the observed one, "" while execution is unknown, beside the requested one
-    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted; so is a verdict
-    the Light model read from a story (``read_by_light``). A seat whose
+    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted. A verdict the
+    Light model read from a story is marked too (``read_by_light``). A seat whose
     host preparation failed carries its bare ``service_gap`` beside its verdict, never as one."""
     from ouroboros.helper_receipt import service_gap_fact
 

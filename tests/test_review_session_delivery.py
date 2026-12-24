@@ -212,7 +212,7 @@ def test_truncated_primary_output_is_resolved_from_the_full_artifact(tmp_path, f
     actor = result.actors[0]
     assert fake_route.instances[0].artifact_gets == [("run-1", "primary.md")]
     assert actor["status"] == "ok"
-    assert empty_array_is_verified_clean(actor["raw_text"])
+    assert actor["raw_text"].startswith(full) and actor["outcome"]["verdict"] == "PASS"
 
 
 def test_unresolvable_truncated_output_refuses_instead_of_judging_a_preview(tmp_path, fake_route):

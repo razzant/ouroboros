@@ -12,7 +12,7 @@ import hashlib
 import json
 import logging
 from dataclasses import asdict
-from typing import Any, List, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional
 
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
@@ -745,8 +745,8 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
 def unvoted_output(actor, message):
     """#3813: the one owner of which masked words of its own a seat carries to its room, from the message its
     durable producer receipt kept and never written back into that receipt. A seat whose verdict the Light model read
-    from a story keeps that story as its answer: the saved outcome is what votes, and a person who opens the answer
-    reads the reviewer, not Light's rendering. A seat that voted nothing carries a stopped run's partial output
+    from a story keeps that story as its answer, Light's reading (the receipt's ``content``) after it: the saved outcome
+    is what votes, and whoever opens the answer can compare the two. A seat that voted nothing carries a stopped run's partial output
     (``stopped_partial``), or both texts of a pair read without a combined verdict (``paired_output``: its final and
     its earlier answer, each masked whole or as its named gap, whatever method left it without one). While the
     earlier answer is still owed, the pair shows nothing yet; a final blocker's pair (``paired_final_blocker``) rides
@@ -760,8 +760,9 @@ def unvoted_output(actor, message):
         from ouroboros.review_records import unvoted_words
 
         story = str(message.get("session_transcript") or message.get("native_transcript") or "")
-        actor.raw_text = redact_projection(unvoted_words({"paired_output": {
-            "final": {"text": story}, "earlier": earlier if attested else {}}})).value or actor.raw_text
+        if told := unvoted_words({"paired_output": {"final": {"text": story}, "earlier": earlier if attested else {}}}):
+            actor.raw_text = redact_projection(
+                f"{told}\n\nThe Light model read it as:\n\n```json\n{message.get('content') or ''}\n```").value
     unvoted_pair = actor.status == "empty" or (usage.get("verdict_method") == "paired_final_blocker"
                                                and actor.status not in {"error", "not_dispatched"})
     if unvoted_pair and attested and not usage.get("earlier_answer_read_pending"):
@@ -853,10 +854,11 @@ def uncounted_said(seat: Any, words: str) -> str:
             else f"Reviewer seat {seat} returned an empty answer; there is nothing in it to count or to read.")
 
 
-def uncounted_answers(root: Any, record: Mapping[str, Any], seats: Any = None) -> List[dict]:
+def uncounted_answers(root: Callable[[], Any], record: Mapping[str, Any], seats: Any = None) -> List[dict]:
     """What the settled seats (of ``seats``) wrote that no verdict counts, each its row with one sentence (``said``)
     and the seat's own ``words``: a whole answer without a readable verdict, as the record retained it (or the named
-    gap), or the rows it stated beside its verdict that the gate could not read. The author weighs them."""
+    gap), or the rows it stated beside its verdict that the gate could not read. The author weighs them. ``root``
+    names the data root and is asked only when a saved text is read."""
     from ouroboros.review_ledger import read_source, seat_text_source
 
     found = []
@@ -874,7 +876,7 @@ def uncounted_answers(root: Any, record: Mapping[str, Any], seats: Any = None) -
         source = seat_text_source(row) or {}
         try:
             words = ("" if source.get("status") == "empty" else "(no text of its answer was saved)" if not source
-                     else read_source(root, str(record.get("task_id") or ""), source).decode("utf-8", "replace"))
+                     else read_source(root(), str(record.get("task_id") or ""), source).decode("utf-8", "replace"))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             words = f"(its saved answer could not be read: {exc})"
         found.append({**row, "said": uncounted_said(seat, words), "words": words})
