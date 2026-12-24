@@ -17,8 +17,6 @@ import stat
 from contextlib import ExitStack
 from typing import Any, Callable, Iterable, List
 
-from ouroboros.credential_shapes import ENV_EXAMPLE_SUFFIXES, is_env_file_name
-
 # Version 3: generated output directories are no longer excluded by NAME. The
 # project's own `.gitignore` (honoured through `--exclude-standard`), the 5 MiB
 # per-file cap below, git's own binary verdict and the credential-name check
@@ -228,6 +226,9 @@ def _sensitive_untracked_reason(rel: str) -> str:
 
     if mode_has_unrestricted_agency(get_runtime_mode()):
         return ""
+    # Asked here only: no root read decision may reach that module (``tests/test_credential_shapes.py``).
+    from ouroboros.credential_shapes import ENV_EXAMPLE_SUFFIXES, is_env_file_name
+
     name = pathlib.PurePosixPath(str(rel).replace("\\", "/")).name
     if is_env_file_name(name) and not name.lower().endswith(ENV_EXAMPLE_SUFFIXES):
         return "dotenv secret"
