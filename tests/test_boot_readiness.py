@@ -10,6 +10,7 @@ through an explicit event, not by blocking HTTP.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import threading
@@ -827,6 +828,7 @@ def test_the_initialization_notice_says_why_the_message_was_not_saved(monkeypatc
         assert reply["chat_id"] == 3 and "still being prepared" in reply["content"]
         assert reply["notice"]["code"] == "boot_pending" and "line" not in reply["notice"]
         state.get_supervisor_error = lambda: "Supervisor init failed: boot dependency refused"
+        BOOT.step_ended("supervisor", error=state.get_supervisor_error())  # as the server records it: failed, not held
         text, said = boot_notice(state)
         assert text.startswith("⚠️ Startup failed") and "boot dependency refused" in text
         assert said["notice"]["values"] == {"error": "Supervisor init failed: boot dependency refused"}
@@ -1186,9 +1188,10 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     with TestClient(srv.app) as client:
         boot = _health(client)["boot"]
         cause = {"damaged": "Expecting property name", "emptied": "it is empty"}.get(
-            left, "Permission denied" if os.name == "nt" else "Is a directory")
+            left, os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR))
         assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
-        assert ("delete it" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
+        assert ("delete the file" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
+        assert ("no network password" in boot["error"]) is (left == "emptied"), "and what goes with it is said there"
         assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
         assert client.get("/api/state").json()["supervisor_ready"] is False
         assert client.get("/api/onboarding").status_code == 204

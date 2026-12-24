@@ -346,6 +346,11 @@ test('Main: the header paints the phase from the snapshot and forgets it on disc
         await chat.settle();
         assert.equal(failure.querySelector('.rw-failure-lead').textContent, reason);
         assert.equal(failure.querySelector('.ui-disclosure').hidden, true, 'said once');
+        // Any other failed start keeps its own line, also where a step says the whole error word for word: a Restart may help.
+        chat.snapshot({ supervisor_ready: false, boot: { ...FAILED, steps: [{ name: 'supervisor', state: 'failed', error: FAILED.error }] } });
+        await chat.settle();
+        assert.notEqual(failure.querySelector('.rw-failure-lead').textContent, FAILED.error);
+        assert.equal(failure.querySelector('.ui-disclosure').hidden, false, 'its cause stands behind Details');
         chat.snapshot({ supervisor_ready: true, boot: { ...CHAT_READY, phase: 'ready', tasks_ready: true } });
         assert.equal(chat.status(), 'Online');
         assert.equal(globalThis.document.byId.get('chat-status').title, '');

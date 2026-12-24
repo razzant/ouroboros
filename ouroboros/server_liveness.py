@@ -1087,12 +1087,15 @@ BOOT_NOTICE_TEMPLATES = {
 }
 
 
+HELD_STEPS = ("reset", "settings")  # what ``server_boot.hold_boot`` holds a start for until its owner acts
+
+
 def held_reason(app_state: Any = None) -> str:
-    """Why this start is held for its owner (an interrupted Reset, settings nobody could read), ``""`` where it is not: its
-    failed step says the start's own reason, and that sentence tells what to do before a restart can help."""
+    """Why this start is held for its owner (an interrupted Reset, settings nobody could read), ``""`` where it is not: a
+    sentence that tells what to do before a restart can help. Any other failed start is one a restart may help."""
     document = boot_document(None, app_state, jobs=False)
     held = document["phase"] == "failed" and any(
-        step["state"] == "failed" and step["error"] == document["error"] for step in document["steps"])
+        step["name"] in HELD_STEPS and step["state"] == "failed" for step in document["steps"])
     return document["error"] if held else ""
 
 

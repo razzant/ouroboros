@@ -287,14 +287,18 @@ def start_settings(reader) -> tuple[dict, str]:
             return skill_settings(reader, strict=True), ""
         except SettingsDocumentUnknown as exc:
             cause = exc.__cause__ or exc
+    without_a_copy = ""
     if isinstance(cause, OSError):  # the file may be whole: nobody is told to replace it
         why, help_with = cause.strerror or str(cause), "Make sure Ouroboros can read that file"
-    elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):  # what a power loss leaves: nothing in it to lose
-        why, help_with = "it is empty", "Restore a copy of it in the data folder, or delete it to set Ouroboros up again"
+    elif not str(getattr(cause, "doc", "?")).strip("\0 \r\n\t"):  # what a power loss leaves
+        why, help_with = "it is empty", "Restore a copy of it in the data folder"
+        # the only way on for whoever has none; what goes with the file is said where they decide
+        without_a_copy = (" Without a copy, delete the file and restart: Ouroboros then starts as new, with default limits and "
+                          "no network password.")
     else:
         why, help_with = str(cause), "Repair it or restore a copy of it in the data folder"
-    said = (f"Ouroboros could not read settings.json ({why}), so it did not start to work: your limits, model and rules are "
-            f"in that file. {help_with}, then restart Ouroboros.")
+    said = (f"Ouroboros could not read settings.json ({why}), so it did not start to work: your limits, model and rules belong "
+            f"in that file. {help_with}, then restart Ouroboros.{without_a_copy}")
     log.error("%s (%s)", said, config.SETTINGS_PATH)
     return skill_settings(reader), said
 

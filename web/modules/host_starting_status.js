@@ -103,11 +103,11 @@ export function startFailureCause({ badge, ready, latest }) {
     return view?.kind === 'failed' ? view.title : null;
 }
 
-/** Whether the start is held for its owner (settings nobody could read, an interrupted Reset): its failed step says the
- * start's own reason word for word, and that sentence tells what to do before a Restart can help. */
+/** Whether the start is held for its owner (an interrupted Reset, settings nobody could read; server_liveness.HELD_STEPS):
+ * its reason is a sentence that tells what to do before a Restart can help. Any other failed start is one it may help. */
 export function startHeld(boot) {
     return boot?.phase === 'failed' && (Array.isArray(boot.steps) ? boot.steps : [])
-        .some((step) => step?.state === 'failed' && step.error === boot.error);
+        .some((step) => ['reset', 'settings'].includes(step?.name) && step.state === 'failed');
 }
 
 /**
