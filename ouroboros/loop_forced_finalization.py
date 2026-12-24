@@ -1003,6 +1003,10 @@ def _dispatch_forced_work_replies(
         commit_forced_work_replies(tools, llm_trace)
 
 
+UNREAD_WORDS = ("⚠️ UNREAD WORDS (host): newer words or files of the owner reached this work after this answer was written. "
+                "The answer has not read them.")
+
+
 def _publish_stale_forced_candidate(
     ctx: _RoundLimitContext,
     llm_trace: Dict[str, Any],
@@ -1044,10 +1048,14 @@ def _publish_stale_forced_candidate(
     _loop()._publish_delivery_candidate(tools, candidate, llm_trace)
     ctx.delivery_candidate = candidate
     published = llm_trace["delivery_candidate"]
-    detail = ("The preserved answer is tied to an earlier completion observation." if published["evidence_current"] else
-              "The current task evidence differs from the record for the preserved answer."
-              if complete and fingerprint != stale_candidate.evidence_fingerprint else
-              "The host could no longer read or verify all of the current task evidence.")
+    detail = " ".join(part for part in (
+        "" if published["owner_source_current"] else
+        "Newer words or files of the owner came after the preserved answer, and it has not read them.",
+        "" if published["evidence_current"] else
+        "The current task evidence differs from the record for the preserved answer."
+        if complete and fingerprint != stale_candidate.evidence_fingerprint else
+        "The host could no longer read or verify all of the current task evidence.") if part) or (
+        "The preserved answer is tied to an earlier completion observation.")
     set_terminal_host_notice(ctx.accumulated_usage, suffix,
         f"\n\n⚠️ STALE-EVIDENCE NOTICE — RESUME REQUIRED (host): {detail} The preserved answer has not been "
         "regenerated or accepted against the current evidence and does not claim to incorporate it. "
@@ -1105,9 +1113,7 @@ def _forced_fallback_result(
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         if candidate.overtaken:  # a row carried to this work moves no hash: its answer goes, and says so
-            set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice,
-                "⚠️ UNREAD WORDS (host): newer words or files of the owner reached this work after this answer was "
-                "written. The answer has not read them.")
+            set_terminal_host_notice(ctx.accumulated_usage, suffix, provider_notice, UNREAD_WORDS)
         composed = (
             candidate.model_text or candidate.full_text if provider_terminal else
             candidate.full_text
@@ -1324,6 +1330,8 @@ def _forced_final_answer(
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     _close_forced_intake(ctx)
+    if fallback_host_words is None and (kept := _loop()._live_delivery_candidate(ctx)) is not None:
+        fallback_text = kept.full_text  # a call that gives nothing hands over the complete answer kept so far, stale or not
     reprice = False
     tools_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
     if not _prompt_prepared:
@@ -1521,6 +1529,9 @@ def _forced_final_answer(
         with finalization_child_scope():
             candidate = (_publish_model_forced_candidate(ctx, llm_trace, extracted, reason_code,
                          degraded_reason=control_degraded, retained_only=retained) if keep_reply else None)
+            if late == "carried" and candidate is not None:  # a row read into the transcript during this very call, the last
+                candidate.overtaken = True
+                _loop()._publish_delivery_candidate(ctx.tools, candidate, llm_trace)
             if retained and candidate is None:
                 if request is not None:
                     llm_trace["forced_completion_request"].update(status="refused", reason="stale_evidence")
@@ -1539,7 +1550,8 @@ def _forced_final_answer(
                 cut = forced_response_cut(response_meta) if isinstance(request, dict) else ""
                 set_terminal_host_notice(ctx.accumulated_usage, plan_suffix, _loop()._forced_orphan_note(ctx), (
                     f"The provider cut this reply at its output limit ({cut}) after its completion request; anything "
-                    "the model meant to add after that request is not here.") if cut else "")
+                    "the model meant to add after that request is not here.") if cut else "",
+                    UNREAD_WORDS if candidate is not None and candidate.overtaken else "")
                 if isinstance(getattr(tools_ctx, "_presence_forced_pending", None), dict):
                     tools_ctx._presence_forced_declaration = tools_ctx._presence_forced_pending
             carry_forced_selection(tools_ctx, request, candidate, retained=retained)

@@ -672,7 +672,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
                                emit_progress=None) -> bool:
     """Resolve one staged author act after the full batch, using its original observation."""
     from ouroboros.tool_capabilities import completion_observation_calls
-    from ouroboros.loop_messages import OWNER_REPLY_OWED_REFUSAL, owner_reply_owed, owner_source_sha256
+    from ouroboros.loop_messages import OWNER_REPLY_OWED_REFUSAL, owner_reply_owed
     tool_ctx = tools._ctx
     request = getattr(tool_ctx, "_completion_request", None)
     if not isinstance(request, dict) or (request.get("reply_later") and content is None):
@@ -701,8 +701,6 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         # A legacy failed sibling may have contradicted the request or failed argument validation.
         error = ("completion_conflict_unknown: whether a failed completion request of this batch contradicted "
                  "this one is UNKNOWN (not recorded); select again after reading the completed batch")
-    if observation.get("owner_source_sha256") != owner_source_sha256(tool_ctx):  # a reply_later's words came between
-        error = "owner_input_changed: consider the new owner input before selecting completion"
     unseen = completion_observation_calls(calls)
     riding = riding_sends(tool_ctx, calls)  # a queued send into the turn's own conversation rides with its finish
     tool_ctx._completion_riding_send, unseen = bool(riding), [call for call in unseen if call not in riding]

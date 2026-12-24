@@ -470,7 +470,8 @@ def test_observation_precedes_model_response_and_siblings(turn, monkeypatch):
     text, _, trace = run([response, finish('Now considered')])
     assert text == 'Now considered' and len(calls) == 2
     assert seen['owner_source_sha256'] != owner_source_sha256(registry._ctx)
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_input_changed')
+    # The answer is kept with its text and held for one round: nothing is refused.
+    assert 'completion_refusals' not in trace and 'Completion held: new words for this work' in str(calls[1])
 
 
 def test_stop_with_completed_error_sibling_preserves_error_without_more_work(turn):

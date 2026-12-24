@@ -406,7 +406,7 @@ class OuroborosAgent:
             if not ack:
                 if request["action"] == "begin":
                     # An unanswered begin may still apply late. FIFO puts this release of its
-                    # own token after both sends; it never seals, and no review was admitted on it.
+                    # own token after both sends; it never seals.
                     try:
                         self._event_queue.put({**event, "action": "end", "outcome": "revision",
                                                "req": uuid.uuid4().hex, "ts": utc_now_iso()})

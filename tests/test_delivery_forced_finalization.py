@@ -1359,6 +1359,38 @@ def test_second_forced_owner_arrival_returns_exact_resume_fallback(tmp_path, mon
     )
 
 
+@pytest.mark.parametrize("rail", ["round_limit", "grace", "owner_stop", "owner_stop_window", "budget", "tools"])
+def test_an_ending_whose_call_gives_nothing_hands_over_the_answer_that_newer_words_overtook(tmp_path, monkeypatch, rail):
+    """My human wrote after the answer was complete, and the work ends: its last call gives nothing, or there is no time
+    for one. The complete answer goes out in place of the host's own line, and says what it has not read or seen."""
+    from ouroboros import loop_round_limits
+    from ouroboros.loop_messages import owner_source_sha256
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=queue.Queue())
+    registry._ctx._owner_directives = [{"source": "initial_user", "content": "Write the report."}]
+    kept = loop._replace_delivery_candidate(registry, ctx, trace, "The complete report.", control="candidate")
+    registry._ctx._acceptance_ack_source_sha256 = kept.owner_source_sha256 = owner_source_sha256(registry._ctx)
+    if rail == "tools":  # work after the answer, no new words
+        trace["tool_calls"].append({"tool": "write_file", "args": {"path": "a.md"}, "result": "ok", "is_error": False})
+    else:
+        registry._ctx._owner_directives.append({"source": "owner_mailbox", "content": "Leave the prices out."})
+    assert loop._current_delivery_candidate(ctx, trace) is None, "the answer is not current: that is the scene"
+    monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **_kwargs: (None, 0.0))
+    if rail == "owner_stop_window":
+        monkeypatch.setattr(loop_round_limits, "_owner_stop_window_elapsed", lambda _ctx: True)
+    ends = {"grace": lambda: loop_round_limits._handle_forced_finalization(ctx, "deadline"),
+            "owner_stop": lambda: loop_round_limits._handle_forced_finalization(ctx, REASON_OWNER_REQUESTED_FINALIZATION),
+            "budget": lambda: loop._forced_final_answer(ctx, prompt="[BUDGET LIMIT]", fallback_text="Budget exhausted.",
+                                                        reason_code="budget_exhausted")}
+    ends["owner_stop_window"] = ends["owner_stop"]
+    text, usage, out = ends.get(rail, lambda: loop_round_limits._handle_round_limit(ctx))()
+    assert text == "The complete report."
+    notice = usage["terminal_host_notice"]
+    assert ("has not read them" in notice, "current task evidence differs" in notice) == (rail != "tools", rail == "tools")
+    assert out["delivery_candidate"]["owner_source_current"] is (rail == "tools")
+
+
 def test_forced_owner_refresh_does_not_resend_unknown_provider_outcome(tmp_path, monkeypatch):
     incoming = queue.Queue()
     loop, registry, ctx, _trace = _forced_test_context(tmp_path, incoming=incoming)

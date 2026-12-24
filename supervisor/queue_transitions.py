@@ -4,7 +4,7 @@ Each cluster here is a queue-owned transition or read-side view of a task's
 ADMISSION or QUIESCENCE state, driven entirely through the queue module:
 
 - the acceptance FENCE (open/inspect/seal a root so no new subtask is admitted
-  while its acceptance review runs),
+  once its author ends the work),
 - explicit BUDGET resume of a zero-dispatch task and its root latch (the
   exact mid-run continuation's single-use GRANT and its revocation live in
   ``supervisor/budget_resume.py`` and are re-exported here),
