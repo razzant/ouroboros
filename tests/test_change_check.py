@@ -76,6 +76,7 @@ def _ask(cli, capsys, *args) -> tuple:
 
 
 FLOOR, LEAF, READ = "tests/test_floor.py::test_floor", "tests/test_leaf.py::test_leaf", "tests/test_leaf.py::test_read"
+BESIDE = ("--extra-test", "tests/test_group.py", "--test-reason", "no import leads to it")  # as the workflow asks for the censuses
 
 
 def test_a_check_ends_with_what_the_change_broke_and_what_was_red_before_it(cli, tmp_path, capsys):
@@ -164,7 +165,7 @@ def test_a_repeat_that_ends_badly_leaves_the_check_unfinished(cli, monkeypatch, 
 
 def test_named_tests_run_alone_and_an_unknown_name_runs_nothing(cli, capsys):
     (cli.REPO / "leaf.py").write_text("value = 2\n", encoding="utf-8")
-    code, reds, said = _ask(cli, capsys, "--base", "HEAD", LEAF)
+    code, reds, said = _ask(cli, capsys, *BESIDE, "--base", "HEAD", LEAF)
     assert code == 1 and reds["broken"] == [LEAF] and FLOOR not in said and "; 1 Python tests ran, only the named ones." in said
     code, reds, said = _ask(cli, capsys, "--base", "HEAD", "tests/test_group.py::TestGroup", "tests/test_leaf.py::test_gone")
     assert code == 1 and reds["broken"] == ["tests/test_group.py::TestGroup::test_in_it"]
@@ -184,8 +185,7 @@ def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys):
 def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests_and_those_asked_beside_them(cli, monkeypatch, capsys):
     monkeypatch.setattr(test_selection, "_CUTOVER", {"leaf.py"})
     (cli.REPO / "leaf.py").write_text("value = 2\n", encoding="utf-8")
-    beside = ("--extra-test", "tests/test_group.py", "--test-reason", "no import leads to it")  # as the workflow asks
-    code, reds, said = _ask(cli, capsys, "--defer-full", *beside, "--base", "HEAD")
+    code, reds, said = _ask(cli, capsys, "--defer-full", *BESIDE, "--base", "HEAD")
     assert code == 1 and {LEAF, "tests/test_group.py::TestGroup::test_in_it"} <= set(reds["broken"]) and "must not collect" not in said
     assert "NOT RUN HERE: the whole suite" in said and "leaf.py: body cutover/recovery changed" in said
 
@@ -258,19 +258,20 @@ def test_every_leg_asks_whose_a_red_is_against_the_same_base():
 
 
 def test_the_censuses_no_import_leads_to_run_beside_the_affected_tests_on_one_system(tmp_path):
+    """The step's own shell, with a stand-in that says what ``python`` was asked."""
     if (bash := shutil.which("bash")) is None:
         pytest.skip("workflow shell unavailable on this host")
     (run,) = [step["run"] for step in STEPS["check"].values() if "--defer-full" in step.get("run", "")]
+    named = ["tests/test_a.py", "tests/test_b.py::test_c[x*]"]
 
     def asked(system):
-        env = {**os.environ, "RUNNER_OS": system, "RUNNER_TEMP": str(tmp_path), "BASE": "a1b2", "TESTS": ""}
-        said = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", "python() { printf '%s\\n' \"$@\"; }\n" + run],
+        env = {**os.environ, "RUNNER_OS": system, "RUNNER_TEMP": str(tmp_path / "a b"), "BASE": "a1b2", "TESTS": " ".join(named)}
+        return subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", "python() { printf '%s\\n' \"$@\"; }\n" + run],
                               env=env, capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout.splitlines()
-        assert said[:3] == ["scripts/run_tests.py", "--whose", "--defer-full"] and said[said.index("--base") + 1] == "a1b2"
-        return said[3:said.index("--base")]
 
-    _why, reason, *beside = asked("Linux")
-    assert _why == "--test-reason" and reason and beside[::2] == ["--extra-test"] * 3
-    assert beside[1::2] == [f"tests/test_{name}.py" for name in ("module_handle_extraction", "code_shape_facts", "persistence_inventory")]
-    assert all((ROOT / name).is_file() for name in beside[1::2])  # a missing one would stop every check
-    assert asked("Windows") == []
+    start, end = ["scripts/run_tests.py", "--whose", "--defer-full"], ["--base", "a1b2", "--evidence-dir", f"{tmp_path / 'a b'}/change-check", *named]
+    censuses = [f"tests/test_{name}.py" for name in ("module_handle_extraction", "code_shape_facts", "persistence_inventory")]
+    linux = asked("Linux")
+    assert linux == [*start, "--test-reason", linux[4], *(word for name in censuses for word in ("--extra-test", name)), *end] and linux[4]
+    assert all((ROOT / name).is_file() for name in censuses)  # a missing one would stop the check before any test
+    assert asked("Windows") == [*start, *end]
