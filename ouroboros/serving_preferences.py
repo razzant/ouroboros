@@ -88,9 +88,10 @@ def _stat_sig(st: os.stat_result) -> Tuple[int, int, int, int]:
 
 
 def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Dict[str, Dict[str, Any]]:
-    """The saved rows, none only where nothing is saved. A store that cannot be read, or is not one this version
-    knows, raises ``RouteOptionsError`` (``UNREADABLE``): a writer (``bypass_memo``) stops on it, a reader goes on with
-    what this process last read there. A row this version cannot use stays in the store and is served to nobody."""
+    """The saved rows, none only where nothing is saved; an unchanged file is not read again. A store that cannot be
+    read, or is not one this version knows, raises ``RouteOptionsError`` (``UNREADABLE``), also where this process read
+    an earlier one: somebody changed it, and nobody knows to what. A row this version cannot use stays in the store and
+    is served to nobody."""
     key = str(path.resolve(strict=False))
     cached = None if bypass_memo else _MEMO.get(key)
     try:
@@ -105,27 +106,31 @@ def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Di
         _MEMO.pop(key, None)
         return {}
     except OSError as exc:
-        log.warning("Provider preferences not read%s: %s", "" if cached is None else "; the last ones read hold", exc)
-        if cached is not None:
-            return copy.deepcopy(cached[1])
+        log.warning("Provider preferences not read: %s", exc)
         raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS) from exc
     _MEMO[key] = (sig, copy.deepcopy(raw["routes"]))
     return raw["routes"]
 
 
 def _usable(entry: Any) -> bool:
-    return isinstance(entry, dict) and isinstance(entry.get("options"), dict)
+    """Whether this version can keep to every option of the row: a newer version's, or a hand edit, may say more."""
+    options = entry.get("options") if isinstance(entry, dict) else None
+    try:
+        return isinstance(options, dict) and validate_openrouter_route_options(options) is not None
+    except RouteOptionsError:
+        return False
+
+
+def _owners(entry: Any) -> bool:
+    """My human's word, or a row nobody can tell whose it is."""
+    return not isinstance(entry, dict) or entry.get("by") == "owner_words"
 
 
 def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]) -> None:
-    # Enforce bounded cap: evict oldest updated_at entries if over MAX_SERVING_PREFERENCES.
-    if len(entries) > MAX_SERVING_PREFERENCES:
-        ordered = sorted(
-            entries.items(),
-            key=lambda item: str(item[1].get("updated_at") or "") if _usable(item[1]) else "",
-            reverse=True,
-        )[:MAX_SERVING_PREFERENCES]
-        entries = dict(ordered)
+    if len(entries) > MAX_SERVING_PREFERENCES:  # the oldest go first, of those I saved and can read
+        kept = lambda entry: _owners(entry) or not _usable(entry)  # noqa: E731
+        entries = dict(sorted(entries.items(), reverse=True, key=lambda item: (
+            kept(item[1]), "" if kept(item[1]) else str(item[1].get("updated_at") or "")))[:MAX_SERVING_PREFERENCES])
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": SCHEMA_VERSION, "routes": entries}
     atomic_write_json(path, payload, trailing_newline=True, fsync=True)  # a power loss must not empty it: unread, it holds the route
@@ -160,10 +165,11 @@ def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[
     path = preferences_path(drive_root)
     with _LOCK:
         entries = _read_store_unlocked(path)
-    entry = entries.get(route_key)
-    if entry is not None and not _usable(entry):
+    if route_key not in entries:
+        return None
+    if not _usable(entries[route_key]):
         raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS)
-    return {"route": route_key, **copy.deepcopy(entry)} if entry else None
+    return {"route": route_key, **copy.deepcopy(entries[route_key])}
 
 
 def save_serving_preference(
@@ -210,12 +216,7 @@ def save_serving_preference(
     with _LOCK, json_update_lock(path):
         entries = _read_store_unlocked(path, bypass_memo=True)
         previous = entries.get(route_key)
-        if (
-            enforce_owner_protection
-            and isinstance(previous, dict)
-            and previous.get("by") == "owner_words"
-            and by_norm != "owner_words"
-        ):
+        if enforce_owner_protection and route_key in entries and _owners(previous) and by_norm != "owner_words":
             raise RouteOptionsError(
                 "owner_words_protected",
                 f"Standing preference on '{route_key}' was set from owner_words; "
@@ -281,7 +282,7 @@ def clear_serving_preference(
                 raise
             entries = None
         if not route_key:
-            if not allow_owner_clear and any(not _usable(e) or e.get("by") == "owner_words" for e in entries.values()):
+            if not allow_owner_clear and any(map(_owners, entries.values())):
                 raise RouteOptionsError(
                     "owner_words_protected",
                     "Cannot clear owner_words standing preferences without owner authority.",
@@ -291,26 +292,22 @@ def clear_serving_preference(
                 _write_store_unlocked(path, {})
             _PINNED_REFUSALS.clear()
             return {"cleared": True, "route": "*", "removed_count": removed_count}
-        existing = entries.get(route_key)
-        if (
-            not allow_owner_clear
-            and isinstance(existing, dict)
-            and existing.get("by") == "owner_words"
-        ):
+        cleared = route_key in entries
+        if cleared and not allow_owner_clear and _owners(entries[route_key]):
             raise RouteOptionsError(
                 "owner_words_protected",
                 f"Standing preference on '{route_key}' was set from owner_words; "
                 "cite owner_words to replace or clear it, or let your human clear it in Costs -> Provider preferences.",
             )
         removed = entries.pop(route_key, None)
-        if removed is not None:
+        if cleared:
             _write_store_unlocked(path, entries)
         for key in [k for k in _PINNED_REFUSALS if k[0] == route_key]:
             _PINNED_REFUSALS.pop(key, None)
         return {
-            "cleared": removed is not None,
+            "cleared": cleared,
             "route": route_key,
-            **({"previous": copy.deepcopy(removed)} if removed is not None else {}),
+            **({"previous": copy.deepcopy(removed)} if cleared else {}),
         }
 
 
@@ -778,3 +775,13 @@ def restore_work_route_checkpoint(ctx: Any, route: Mapping[str, Any]) -> Dict[st
         ctx.work_route_options = restore_work_route_options(
             route.get("work_route_options"), {key: route.get(key) for key in _LEGACY_WORK_KEYS})
     return {key: value for key, value in route.items() if key != "work_route_options" and key not in _LEGACY_WORK_KEYS}
+
+
+def route_preferences_view(drive_root: Any = None) -> Dict[str, Any]:
+    """What Costs shows of the store: its rows or, beside an empty list, why they cannot be read. Nothing goes through
+    OpenRouter then, and that card is where my human starts them anew."""
+    try:
+        return {"route_preferences": list_serving_preferences_view(drive_root=drive_root)}
+    except Exception as exc:
+        log.debug("Provider preferences unreadable for Costs", exc_info=True)
+        return {"route_preferences": [], "route_preferences_error": str(exc)}

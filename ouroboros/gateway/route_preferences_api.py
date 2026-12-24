@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
-from typing import Any, Dict, List
+from typing import Any, List
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -73,7 +73,7 @@ def make_route_observation_endpoint(data_dir: pathlib.Path):
 def make_route_preferences_delete_endpoint(data_dir: pathlib.Path):
     def _clear(route: str) -> JSONResponse:
         from ouroboros.openrouter_routing import RouteOptionsError
-        from ouroboros.serving_preferences import UNREADABLE, clear_serving_preference, list_serving_preferences_view
+        from ouroboros.serving_preferences import UNREADABLE, clear_serving_preference, route_preferences_view
 
         try:
             outcome = clear_serving_preference(route, drive_root=data_dir)
@@ -84,7 +84,6 @@ def make_route_preferences_delete_endpoint(data_dir: pathlib.Path):
             log.exception("Failed to clear standing route preference")
             return JSONResponse({"error": str(exc), "error_code": "route_preferences_clear_failed"}, status_code=500)
 
-        remaining: List[Dict[str, Any]] = list_serving_preferences_view(drive_root=data_dir)
         try:
             from ouroboros.gateway.ws import broadcast_ws_sync
 
@@ -95,7 +94,7 @@ def make_route_preferences_delete_endpoint(data_dir: pathlib.Path):
             "ok": True,
             "cleared": bool(outcome.get("cleared")),
             "route": str(outcome.get("route") or route or "*"),
-            "route_preferences": remaining,
+            **route_preferences_view(data_dir),
             "note": "Cleared Ouroboros's saved provider preference; your Settings remain unchanged.",
         })
 

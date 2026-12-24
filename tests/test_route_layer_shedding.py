@@ -475,13 +475,13 @@ def unread(request, isolated_root):
     """My human's words for one route are saved, and a process that has not read them yet cannot."""
     sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
     path, real = sp.preferences_path(isolated_root), Path.read_text
-    whole = path.read_text(encoding="utf-8")
+    whole, spoiled = path.read_text(encoding="utf-8"), path.stat().st_ino
     spoil = pytest.MonkeyPatch()
     if request.param in ("damaged", "emptied"):
         path.write_text(whole[:-4] if request.param == "damaged" else "", encoding="utf-8")
     elif request.param == "not read":
         spoil.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
-                      if self == path else real(self, *a, **k))
+                      if self == path and path.stat().st_ino == spoiled else real(self, *a, **k))
     else:
         path.write_text(whole.replace('"schema_version":1', '"schema_version":2'), encoding="utf-8")
     sp._MEMO.clear()
@@ -519,12 +519,29 @@ def test_a_request_whose_saved_preferences_were_not_read_does_not_leave(unread, 
     assert len(sent) == 1
 
 
-def test_a_running_process_goes_on_with_the_preferences_it_last_read(isolated_root):
-    sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
-    sp.preferences_path(isolated_root).write_text("{", encoding="utf-8")
-    assert llm_routing.openrouter_chat_routing(_openrouter_target(SAID), [], drive_root=isolated_root)["zdr"] is True
-    with pytest.raises(sp.RouteOptionsError):  # a new process is refused now, and the page must say so and offer to clear
-        sp.list_serving_preferences_view(drive_root=isolated_root)
+def test_a_running_process_does_not_go_by_a_choice_it_sees_replaced(isolated_root, monkeypatch):
+    """Unchanged, the file is not opened again. Changed and not read, an earlier permission is no answer: my human may
+    have just forbidden it. The next read that succeeds serves the new choice."""
+    from ouroboros.llm_attempt import RoutingRefusal
+    from ouroboros.llm_route_options import sent_openrouter_routing
+
+    path, opened = sp.preferences_path(isolated_root), Path.read_text
+    say = lambda zdr: sp.save_serving_preference(SAID, {"zdr": zdr}, by="owner_words", owner_words="my words",  # noqa: E731
+                                                 drive_root=isolated_root)
+    send = lambda: sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)  # noqa: E731
+    say(False)
+    remembered = dict(sp._MEMO)
+    say(True)
+    sp._MEMO.update(remembered)  # as another process holds it, that read the store before the change
+    with monkeypatch.context() as refused:
+        refused.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                        if self == path else opened(self, *a, **k))
+        with pytest.raises(RoutingRefusal):
+            send()
+    assert send()["zdr"] is True
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: pytest.fail("an unchanged file was opened again")
+                        if self == path else opened(self, *a, **k))
+    assert send()["zdr"] is True
 
 
 def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can_start_them_anew(unread):
@@ -554,23 +571,31 @@ def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can
     assert json.loads(unread.path.read_bytes()) == {"schema_version": 1, "routes": {}}
 
 
-def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isolated_root):
-    """What a later version may write under the same schema: this one serves the rest and carries that row along."""
+@pytest.mark.parametrize("later", [
+    {"by": "owner_words", "rule": "something new"}, {"by": "owner_words", "options": {"zdr": True, "region": "eu"}},
+    {"by": "owner_words", "options": {"zdr": "yes"}}, None])
+def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isolated_root, monkeypatch, later):
+    """What a later version may write under the same schema, or a hand edit: this one serves the rest and carries that
+    row along. An option it does not know is a wish it cannot keep, so the route does not go out without it."""
     from ouroboros.llm_attempt import RoutingRefusal
     from ouroboros.llm_route_options import sent_openrouter_routing
 
     path = sp.preferences_path(isolated_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    later = {"by": "owner_words", "rule": "something new"}
     path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: later}}), encoding="utf-8")
-    sp.save_serving_preference("openrouter::a/b", {"ignore": ["Baidu"]}, by="mind", drive_root=isolated_root)
-    assert json.loads(path.read_bytes())["routes"][SAID] == later
+    monkeypatch.setattr(sp, "MAX_SERVING_PREFERENCES", 2)
+    for model in ("old/one", "a/b"):
+        sp.save_serving_preference(f"openrouter::{model}", {"ignore": ["Baidu"]}, by="mind", drive_root=isolated_root)
+    assert json.loads(path.read_bytes())["routes"][SAID] == later, "a full store drops my own oldest row, never this one"
+    with pytest.raises(sp.RouteOptionsError) as whose:
+        sp.save_serving_preference(SAID, {"zdr": False}, by="mind", enforce_owner_protection=True, drive_root=isolated_root)
+    assert whose.value.code == "owner_words_protected"
     listed = sp.list_serving_preferences_view(drive_root=isolated_root)
     assert [(row["route"], row.get("unusable")) for row in listed] == [("openrouter::a/b", None), (SAID, True)]
     with pytest.raises(RoutingRefusal):
         sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root)
     other = {**_openrouter_target("openrouter::a/b"), "resolved_model": "a/b"}
     assert sent_openrouter_routing(other, [], drive_root=isolated_root)["ignore"] == ["Baidu"]
-    sp.clear_serving_preference(SAID, drive_root=isolated_root)  # the page's Clear of that one row
+    assert sp.clear_serving_preference(SAID, drive_root=isolated_root)["cleared"] is True  # the page's Clear of that one row
     assert sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root) is not None
     assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]
