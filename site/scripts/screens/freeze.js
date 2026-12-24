@@ -33,11 +33,11 @@ async () => {
 
   /** A picture as a data: address, no larger than `most` pixels; a drawing (SVG) stays as it is. */
   async function picture(url, most = 4096) {
-    const blob = await fetch(url).then((response) => (response.ok ? response.blob() : null)).catch(() => null);
-    if (!blob) return "";
+    const blob = await taking.read(url).then((response) => (response.ok ? response.blob() : null)).catch(() => null);
+    if (!blob) { taking.lost.add(url); return ""; }
     if (blob.type.startsWith("image/svg")) return `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(await blob.text())))}`;
     const image = await createImageBitmap(blob).catch(() => null);
-    if (!image) return "";
+    if (!image) { taking.lost.add(url); return ""; }
     const scale = Math.min(1, most / Math.max(image.width, image.height)), canvas = document.createElement("canvas");
     canvas.width = Math.round(image.width * scale);
     canvas.height = Math.round(image.height * scale);
@@ -134,5 +134,5 @@ async () => {
   }
 
   const attributes = (element) => Object.fromEntries([...element.attributes].map(({ name, value }) => [name, value]));
-  return { w: innerWidth, h: innerHeight, html: attributes(root), bodyAttrs: attributes(page), body: copy.innerHTML, rules };
+  return { w: innerWidth, h: innerHeight, html: attributes(root), bodyAttrs: attributes(page), body: copy.innerHTML, rules, lost: [...taking.lost] };
 }

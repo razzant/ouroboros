@@ -44,7 +44,7 @@
   window.WebSocket = class extends EventTarget {
     static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
     readyState = 0;
-    constructor(url) { super(); this.url = url; sockets.push(this); setTimeout(() => (online ? this.become(1, "open") : this.close()), 1); }
+    constructor(url) { super(); this.url = url; sockets.push(this); setTimeout(() => { if (!online) this.close(); else if (!this.readyState) this.become(1, "open"); }, 1); }
     become(state, name) { this.readyState = state; const event = new Event(name); this[`on${name}`]?.(event); this.dispatchEvent(event); }
     send() {}
     close() { if (this.readyState < 3) this.become(3, "close"); }
@@ -53,7 +53,14 @@
   // ---- what the tool asks for
   let moved = 0;
   new MutationObserver(() => { moved += 1; }).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-  const calm = async () => { do await new Promise((done) => sleep(done, 0)); while (asked); };
+  /** What the page has asked is answered and what it does at once is done. */
+  async function calm() {
+    const since = Real.now();
+    do {
+      await new Promise((done) => sleep(done, 0));
+      if (Real.now() - since > 20000) throw new Error("an answer does not come");
+    } while (asked);
+  }
   const drawn = () => new Promise((done) => frame(() => frame(done)));
   /** Let so much time pass: every timer in its turn, and everything it has asked for answered before the next one. */
   async function pass(time) {
@@ -68,20 +75,24 @@
     }
     now = until;
   }
+  const lost = new Set(); // pictures that cannot be read, also those the page then hides
+  window.addEventListener("error", ({ target }) => { if (target?.tagName === "IMG") lost.add(target.currentSrc || target.src); }, true);
   window.taking = {
-    pass,
+    pass, lost,
     /** Let time pass until nothing changes any more; false if the page does not come to rest. */
     async rest() {
       for (let spent = 0; spent < 20000; spent += 500) {
         const before = moved;
         await pass(500);
+        const set = timers;
         for (const moving of document.getAnimations()) if (Number.isFinite(moving.effect?.getComputedTiming().endTime)) moving.finish();
         await drawn(); // what watches sizes and what is in sight speaks only when a frame is drawn
         await calm();
-        if (before === moved) return true;
+        if (before === moved && set === timers) return true;
       }
       return false;
     },
     offline() { online = false; for (const socket of sockets) socket.close(); },
+    read: ask, // for the tool's own questions: no lost connection stops them
   };
 }

@@ -58,8 +58,8 @@ A part's recipes stand in `site/guide/screens/<part>.json`. Everything in them i
 | `state` | What the interface reads as `/api/state` |
 | `answers` | Any other answer of the server by its path, or by `POST /its/path` when the page sends something; `null` is an empty one, `{"file": name}` a file of this folder |
 | `kept` | What the browser itself remembers (`localStorage`) |
-| `like` | The screen of the same part this one starts from: what it does not say itself is taken from there |
-| `theme`, `size`, `devices`, `focus` | Only if not light, not the usual window, not both devices, or if the field typed in must stay active |
+| `like` | The screen of the same part this one starts from, not itself like another: what it does not say itself is taken from there |
+| `theme`, `size`, `devices`, `focus` | Only if not light (`"dark"`), not the usual window (`{"desk": [1120, 1244]}`), not both devices (`["desk"]` or `["phone"]`), or if the field typed in must stay active (`true`) |
 | `open`, `ready` | Another address to open, and what shows that it is ready: the setup wizard |
 
 `world.json` holds what all parts share, a part what its screens share; a screen's own value wins over its part's, a part's over the world's. After a change in `world.json` take all parts. `{"ru": ..., "en": ...}` is a value that differs between the languages, `{version}` the version of the front end, `{next}` the one after it.
@@ -72,6 +72,6 @@ A part's recipes stand in `site/guide/screens/<part>.json`. Everything in them i
 | `["nav"]`, `["room", id]` | Open the list of pages, which a phone hides; open a project by its id |
 | `["top", where]`, `["end"]` | Scroll a thing to the top of its column; the chat to its last message |
 | `["offline"]`, `["run", script]` | Cut the connection; do what no control does |
-| `["wait", seconds]` | Rarely needed: the tool waits by itself until the page comes to rest. For what the browser does on its own, such as drawing a picture |
+| `["wait", seconds]` | Let time pass. Rarely needed: the tool waits by itself until the page comes to rest |
 
-When a control has moved or changed its name, or the interface asks for something the recipes do not answer, the command names the screen and the step or the address: correct the recipe, then the lessons that name the control and the steps in `visuals.js` that point at it (`text:Its words` there too). A new screen is a new recipe, and its name in `visuals.js` (a lesson's `v` has one entry for each of its steps); a new part is a new file, without a hyphen in its name; a screen that the recipes no longer have goes when its part is taken. The four screens of the part `extra` (a live call and the Memory Atlas skill) have no recipe and stay as they are.
+When a control has moved or changed its name, or the interface asks for something the recipes do not answer, the command names the screen and the step or the address: correct the recipe, then the lessons that name the control and the steps in `visuals.js` that point at it (`text:Its words` there too). A new screen is a new recipe, and its name in `visuals.js`: a lesson's `v` has one entry for each of its steps, and no screen may stay unused; a new part is a new file named in small letters; a screen that the recipes no longer have goes when its part is taken, a part without a file when all are. The four screens of the part `extra` (a live call and the Memory Atlas skill) have no recipe and stay as they are.

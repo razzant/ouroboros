@@ -27,9 +27,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from playwright.sync_api import Error, TimeoutError, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import recipes  # noqa: E402
 import store  # noqa: E402
 
-RECIPES = store.SITE / "guide" / "screens"
 WEB = store.SITE.parent / "web"
 STILL, TELEGRAM, FREEZE = ((Path(__file__).resolve().parent / name).read_text(encoding="utf-8") for name in ("still.js", "telegram.js", "freeze.js"))
 ORIGIN = "http://guide.localhost"
@@ -52,20 +52,6 @@ SPOT = """(control, block) => {
 }"""
 
 
-def said(value: object, lang: str, names: dict[str, str]) -> object:
-    """A recipe in one language: {"ru": ..., "en": ...} becomes its side, {version} and {next} what they stand for."""
-    if isinstance(value, dict) and value.keys() == {"ru", "en"}:
-        value = value[lang]
-    if isinstance(value, dict):
-        return {key: said(item, lang, names) for key, item in value.items()}
-    if isinstance(value, list):
-        return [said(item, lang, names) for item in value]
-    if isinstance(value, str):
-        for name, word in names.items():
-            value = value.replace(f"{{{name}}}", word)
-    return value
-
-
 def versions() -> dict[str, str]:
     """The version of the front end and the one that would come after it."""
     version = (WEB.parent / "VERSION").read_text(encoding="utf-8").strip().split("-")[0]
@@ -82,14 +68,9 @@ def moment(at: str) -> str:
 class Install:
     """The invented installation behind one page."""
 
-    def __init__(self, *layers: dict) -> None:
-        self.state = {key: value for layer in layers for key, value in layer.get("state", {}).items()}
-        self.answers = {key: value for layer in layers for key, value in layer.get("answers", {}).items()}
-        self.rooms = {key: value for layer in layers for key, value in layer.get("rooms", {}).items()}
-        self.talk = {key: value for layer in layers for key, value in layer.get("talk", {}).items()}
-        self.kept = {key: value for layer in layers for key, value in layer.get("kept", {}).items()}
+    def __init__(self, recipe: dict) -> None:
+        self.state, self.answers, self.rooms, self.talk = (recipe.get(key, {}) for key in ("state", "answers", "rooms", "talk"))
         self.begun = False
-        self.given = 0
         self.unanswered: set[str] = set()
 
     def room(self, chat: str) -> dict:
@@ -138,7 +119,7 @@ class Install:
         if found is None:
             return 204, "text/plain", b""
         if isinstance(found, dict) and found.keys() == {"file"}:
-            return self.file(RECIPES, found["file"])
+            return self.file(recipes.FOLDER, found["file"])
         if key == "/api/claudexor/status" and query.get("view") == ["quota"]:  # this view leaves the catalogue unread
             found = {**found, "view": "quota", "reads": {**found["reads"], "catalog": "not_read"}}
         return 200, "application/json", json.dumps(found, ensure_ascii=False).encode()
@@ -177,7 +158,6 @@ class Handler(BaseHTTPRequestHandler):
             install.unanswered.add(f"{urlsplit(self.path).path}: {error!r}")
             found = 500, "text/plain", b""
         status, kind, body = found
-        install.given += 1
         self.send_response(status)
         self.send_header("Content-Type", f"{kind}; charset=utf-8" if kind.startswith("text/") else kind)
         self.send_header("Content-Length", str(len(body)))
@@ -195,22 +175,25 @@ class Handler(BaseHTTPRequestHandler):
 class Page:
     """One open page of the product and the few things a recipe can ask of it."""
 
-    def __init__(self, context, install: Install, device: str, screen: dict) -> None:
-        self.install, self.phone, self.faults = install, device == "phone", []
-        theme, self.focus = screen.get("theme", "light"), screen.get("focus", False)
-        width, height = screen.get("size", {}).get(device) or DEVICES[device]["viewport"].values()
+    def __init__(self, context, install: Install, device: str, recipe: dict) -> None:
+        self.install, self.phone, self.faults, self.asked, self.loading = install, device == "phone", [], 0, set()
+        theme, self.focus = recipe.get("theme", "light"), recipe.get("focus", False)
+        width, height = recipe.get("size", {}).get(device) or DEVICES[device]["viewport"].values()
         self.page = context.new_page()
         context.new_cdp_session(self.page).send("Storage.clearDataForOrigin", {"origin": ORIGIN, "storageTypes": "all"})  # what the page before has left
         self.page.set_default_timeout(5000)
         self.page.set_default_navigation_timeout(60000)
         self.page.on("pageerror", lambda error: self.faults.append(str(error).split("\n")[0]))
+        self.page.on("request", self.begins)
+        self.page.on("requestfinished", self.ends)
+        self.page.on("requestfailed", self.ends)
         self.page.set_viewport_size({"width": width, "height": height})
         self.page.emulate_media(color_scheme="dark" if theme == "dark" else "light", reduced_motion="reduce")
-        facts = {"now": f"{DAY}T08:20:00Z", "kept": {"ouroboros.theme": theme, **install.kept}}
+        facts = {"now": f"{DAY}T08:20:00Z", "kept": {"ouroboros.theme": theme, **recipe.get("kept", {})}}
         self.page.add_init_script(f"({STILL})({json.dumps(facts)});" + (TELEGRAM if self.phone else ""))
-        self.page.goto(ORIGIN + screen.get("open", "/"), wait_until="domcontentloaded")
+        self.page.goto(ORIGIN + recipe.get("open", "/"), wait_until="domcontentloaded")
         self.settle()
-        self.find(screen.get("ready", "#chat-input")).wait_for()
+        self.find(recipe.get("ready", "#chat-input")).wait_for()
         self.remember()
 
     def remember(self) -> None:
@@ -224,13 +207,26 @@ class Page:
         self.page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
         self.settle()
 
+    def begins(self, request) -> None:
+        self.asked += 1
+        self.loading.add(request)
+
+    def ends(self, request) -> None:
+        self.loading.discard(request)
+
     def settle(self) -> None:
-        """Until nothing happens on the page any more and it has asked for nothing more, a module of a skill for instance."""
+        """Until the page comes to rest and has asked for nothing more meanwhile, be it a picture or a module of a skill."""
         for _ in range(40):
-            given = self.install.given
+            asked = self.asked
             if not self.page.evaluate("() => taking.rest()"):
                 break
-            if given == self.install.given:
+            for _ in range(2000):
+                if not self.loading:
+                    break
+                self.page.wait_for_timeout(10)
+            if self.loading:
+                raise Error(f"{next(iter(self.loading)).url} does not arrive")
+            if asked == self.asked:
                 return
         raise Error("the page does not come to rest")
 
@@ -312,7 +308,7 @@ class Page:
         """Files for the composer: {"name", "file": one of the recipes' folder} or {"name", "size"} where only the size shows."""
         self.page.locator('#page-chat input[type="file"]').first.set_input_files([
             {"name": file["name"], "mimeType": KINDS.guess_type(file["name"])[0] or "application/octet-stream",
-             "buffer": (RECIPES / file["file"]).read_bytes() if "file" in file else bytes(file["size"])} for file in files])
+             "buffer": (recipes.FOLDER / file["file"]).read_bytes() if "file" in file else bytes(file["size"])} for file in files])
 
     def do_key(self, keys: str) -> None:
         self.page.keyboard.press(keys)
@@ -329,7 +325,8 @@ class Page:
         self.page.evaluate(script)
 
     def do_wait(self, seconds: float) -> None:
-        """For what the browser does beside the page's own clock, such as drawing a picture."""
+        """On the page's clock, and really: a picture is drawn beside that clock."""
+        self.page.evaluate("(time) => taking.pass(time)", 1000 * seconds)
         self.page.wait_for_timeout(1000 * seconds)
 
     def do_offline(self) -> None:
@@ -356,38 +353,23 @@ def sheet(rules: dict[str, dict]) -> list[str]:
     return texts
 
 
-def recipes(wanted: list[str]) -> tuple[dict[str, dict], set[str]]:
-    """{part: recipe} with only the asked screens in it, each after the one it is like, and the parts of which only some were asked."""
-    parts = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted(RECIPES.glob("*.json")) if path.stem != "world"}
-    unknown = set(wanted) - parts.keys() - {f"{part}/{name}" for part, recipe in parts.items() for name in recipe["screens"]}
-    if unknown:
-        raise SystemExit(f"no such part or screen: {', '.join(sorted(unknown))}")
-    found = {}
-    for part, recipe in parts.items():
-        screens = {name: (recipe["screens"].get(screen.get("like"), {}), screen) for name, screen in recipe["screens"].items()
-                   if not wanted or part in wanted or f"{part}/{name}" in wanted}
-        if screens:
-            found[part] = {**recipe, "screens": screens}
-    return found, {part for part, recipe in found.items() if recipe["screens"].keys() != parts[part]["screens"].keys()}
-
-
-def take(server: Server, context, options, world: dict, part: str, recipe: dict, device: str, lang: str) -> tuple[dict, list[str]]:
+def take(server: Server, context, options, part: str, screens: dict, device: str, lang: str) -> tuple[dict, list[str]]:
     """The asked screens of a part on one device in one language, {name: screen}, and what went wrong."""
     taken, wrong = {}, []
-    names = versions()
-    for name, screens in recipe["screens"].items():
-        layers = [said(layer, lang, names) for layer in (world, recipe, *screens)]
-        screen = {key: value for layer in layers for key, value in layer.items()}
-        if device not in screen.get("devices", DEVICES):
+    for name, recipe in screens.items():
+        if device not in recipe["devices"]:
             continue
-        label, install, page, step = f"{part}/{name} {device} {lang}", Install(*layers), None, "opening"
-        server.install = install
+        label, install, step = f"{part}/{name} {device} {lang}", None, "reading the recipe"
         try:
-            page = Page(context, install, device, screen)
-            for step in screen.get("do", []):
+            recipe = recipes.said(recipe, lang, versions())
+            server.install = install = Install(recipe)
+            step = "opening"
+            page = Page(context, install, device, recipe)
+            for step in recipe["do"]:
                 page.do(step)
             step = "taking the picture"
             taken[name] = page.freeze()
+            wrong += [f"{label}: the picture {url} cannot be read" for url in taken[name].pop("lost")]
             if options.look:
                 page.page.screenshot(path=options.look / f"{part}-{name}-{device}-{lang}.png")
             wrong += [f"{label}: page error: {fault}" for fault in page.faults[:2]]
@@ -396,11 +378,11 @@ def take(server: Server, context, options, world: dict, part: str, recipe: dict,
         finally:
             for open_page in context.pages:
                 open_page.close()
-        wrong += [f"{label}: no answer for {what}" for what in sorted(install.unanswered)]
+        wrong += [f"{label}: no answer for {what}" for what in sorted(install.unanswered if install else ())]
     return taken, wrong
 
 
-def work(jobs: list, done: list, options, world: dict) -> None:
+def work(jobs: list, done: list, options) -> None:
     """One browser that takes one part after another until none is left."""
     server = Server()
     with sync_playwright() as playwright:
@@ -411,13 +393,16 @@ def work(jobs: list, done: list, options, world: dict) -> None:
                     for device, shape in DEVICES.items()}
         while True:
             try:
-                part, recipe, device, lang = jobs.pop()
+                part, screens, device, lang = jobs.pop()
             except IndexError:
                 break
-            done.append((part, device, lang, *take(server, contexts[device], options, world, part, recipe, device, lang)))
+            done.append((part, device, lang, *take(server, contexts[device], options, part, screens, device, lang)))
             print(f"  {part} {device} {lang}", flush=True)
         browser.close()
     server.shutdown()
+
+
+EMPTY = {"css": {}, "scenes": {"any": {}, "en": {}, "ru": {}}}
 
 
 def build(taken: dict) -> dict:
@@ -448,24 +433,32 @@ def main() -> int:
     options = parser.parse_args()
     if options.look:
         options.look.mkdir(parents=True, exist_ok=True)
-    world = json.loads((RECIPES / "world.json").read_text(encoding="utf-8"))
-    chosen, tried = recipes(options.wanted)
-    jobs = [(part, recipe, device, lang) for part, recipe in chosen.items() for device in DEVICES for lang in ("en", "ru")]
+    known, wanted = recipes.read(), set(options.wanted)
+    unknown = wanted - known.keys() - {f"{part}/{name}" for part, screens in known.items() for name in screens}
+    if unknown:
+        raise SystemExit(f"no such part or screen: {', '.join(sorted(unknown))}")
+    whole = {part: screens for part, screens in known.items() if not wanted or part in wanted}
+    tried = {part: {name: recipe for name, recipe in screens.items() if f"{part}/{name}" in wanted} for part, screens in known.items() if part not in whole}
+    chosen = {**whole, **{part: screens for part, screens in tried.items() if screens}}
+    jobs = [(part, screens, device, lang) for part, screens in sorted(chosen.items()) for device in DEVICES for lang in ("en", "ru")]
     done: list = []
     with ThreadPoolExecutor(options.jobs) as pool:
-        for worker in [pool.submit(work, jobs, done, options, world) for _ in range(min(options.jobs, len(jobs)))]:
+        for worker in [pool.submit(work, jobs, done, options) for _ in range(min(options.jobs, len(jobs)))]:
             worker.result()
     wrong = {part: sorted(line for its, _, _, _, lines in done for line in lines if its == part) for part in chosen}
     files, rules, as_read = store.read()
-    for part, device in sorted({(part, device) for part, device, _, taken, _ in done if taken and not wrong[part]}):
-        if part in tried:
-            print(f"{part}-{device}: tried only, a part is written whole")
-            continue
-        name, new = f"{part}-{device}", build({lang: taken for its, on, lang, taken, _ in done if (its, on) == (part, device)})
-        print(f"{name}: changed: {', '.join(changes(files.get(name, {'css': {}, 'scenes': {}}), new)) or 'none'}")
-        files[name] = new
-    if not options.dry:
-        print("files written:", ", ".join(store.write(files, rules, as_read)) or "none")
+    for name, part, device in ((f"{part}-{device}", part, device) for part in sorted(whole) for device in DEVICES if not wrong[part]):
+        old, new = files.pop(name, EMPTY), build({lang: taken for its, on, lang, taken, _ in done if (its, on) == (part, device)})
+        print(f"{name}: changed: {', '.join(changes(old, new)) or 'none'}")
+        if new != EMPTY:
+            files[name] = new
+    for name in [name for name in files if not wanted and name.split("-")[0] not in {*known, recipes.BY_HAND}]:
+        print(f"{name}: has no recipe any more")
+        del files[name]
+    for part in sorted(chosen.keys() - whole.keys()):
+        print(f"{part}: tried only, a part is written whole")
+    if whole and not options.dry:
+        print("files changed:", ", ".join(store.write(files, rules, as_read)) or "none")
     if any(wrong.values()):
         print("\nWRONG, and these parts keep their old pictures:", *[line for lines in wrong.values() for line in lines], sep="\n")
         return 1

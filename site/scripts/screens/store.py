@@ -114,9 +114,7 @@ def read() -> tuple[dict[str, dict], list[str], dict[str, str]]:
 
 
 def write(files: dict[str, dict], pool: list[str], as_read: dict[str, str]) -> list[str]:
-    """Write what changed and return the names of those files. A rule keeps its place in the list while it is in use."""
-    if _texts() != as_read:
-        raise SystemExit("Another run has written pictures meanwhile. Nothing was written: run this one again.")
+    """Write what changed, remove what is gone, and return the names of those files. A rule keeps its place in the list while it is in use."""
     used = {rule for file in files.values() for rules in file["css"].values() for rule in rules}
     pool = [rule if rule in used else "" for rule in pool]
     place = {rule: number for number, rule in enumerate(pool) if rule}
@@ -144,10 +142,18 @@ def write(files: dict[str, dict], pool: list[str], as_read: dict[str, str]) -> l
     while pool and not pool[-1]:
         pool.pop()
     texts["styles"], index["styles"] = _compact(pool), {}
+    if _texts() != as_read:
+        raise SystemExit("Another run has written pictures meanwhile. Nothing was written: run this one again.")
     changed = [name for name, text in texts.items() if as_read.get(name) != text]
     for name in changed:
         (SCENES / f"{name}.json").write_text(texts[name], encoding="utf-8")
+    gone = sorted(as_read.keys() - texts.keys())
+    for name in gone:
+        (SCENES / f"{name}.json").unlink()
     lines = [f'  {json.dumps(name)}: {json.dumps({"v": hashlib.sha256(texts[name].encode()).hexdigest()[:8], **index[name]})}'
              for name in sorted(texts)]
-    INDEX.write_text("{\n" + ",\n".join(lines) + "\n}\n", encoding="utf-8")
-    return changed
+    listed = "{\n" + ",\n".join(lines) + "\n}\n"
+    if INDEX.read_text(encoding="utf-8") != listed:
+        INDEX.write_text(listed, encoding="utf-8")
+        gone.append(INDEX.name)
+    return changed + gone
