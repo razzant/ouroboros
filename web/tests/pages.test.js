@@ -108,14 +108,9 @@ test('the rail is the registry\'s: the sections at its top, the system rows at i
     assert.doesNotMatch(readFileSync(new URL('../modules/pages.js', import.meta.url), 'utf8'), /measureNavTools|ResizeObserver|MutationObserver|createRange/);
 });
 
-// mountNavRail runs on the shared DOM double, whose html builder stands in for the engine's insertAdjacentHTML.
+// mountNavRail runs on the shared DOM double.
 function railDocument(markup) {
     const { doc } = domDouble({ parseHtml: true });
-    const proto = Object.getPrototypeOf(doc.createElement('div'));
-    proto.insertAdjacentHTML ??= function insertAdjacentHTML(where, html) {
-        assert.equal(where, 'beforeend');
-        appendHtml(this, html);
-    };
     const sidebar = appendHtml(doc.createElement('nav'), markup);
     doc.body.append(sidebar);
     return sidebar;

@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 from ouroboros import store, store_hot_facts, task_store
 from ouroboros.gateway import tasks
 from ouroboros.task_results import write_task_result
+from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests._store_shared import seed_result
 
 
@@ -263,3 +264,61 @@ def test_a_list_row_drops_the_schedule_text_copy_and_leaves_the_document_whole(t
         assert response.status_code == 200, response.text
         detail = response.json()
     assert detail["governing_schedule_text"] == detail["metadata"]["governing_schedule_text"] == text
+
+
+def test_a_letter_reply_is_shallow_in_the_task_list_and_whole_in_the_record_and_detail(
+        tmp_path, monkeypatch, healthy_main):
+    """The task list keeps a shallow reference; the turn and its session child keep all words in detail."""
+    from ouroboros import peer_letter_reply as peer
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.reply_source import captured_selection
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools import control
+    from ouroboros.utils import utc_now_iso
+    from tests._helper_owner_words_shared import _root, _schedule, _session_row, _settings
+    from tests._peer_letter_reply import _row, _selection
+    from tests._shared import saved_settings, write_queue_document
+
+    TAIL = "synthetic-letter-tail"
+    WORDS = "Synthetic answer, first line.\n" + "More synthetic words.\n" * 200 + TAIL
+    card = _row(tmp_path, state="done", reply="given", answer=WORDS)
+    delivered = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1)
+    assert peer.captured(delivered)["words"] == WORDS
+    # The turn that answers it keeps the accepted reference in its metadata.
+    seed_result(tmp_path, "reply-turn", {"status": "completed", "ts": "2026-12-21T10:12:00+00:00",
+                                         "metadata": {"reply_reference": delivered}})
+    # A session child of work holding that Reply, as a real schedule records it and as its start copies it on.
+    owner = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-12-21T10:12:00+00:00",
+             "text": "Check that.", "client_message_id": "reply-answer", "reply_to": stored_reply(delivered)}
+    owner["_owner_reply_target"] = captured_selection(tmp_path, owner, delivered)
+    ctx = _root(tmp_path, metadata={}, owner_said=False)
+    ctx._held_owner_messages = {owner_row_address(owner): owner}
+    # A session child also needs what ``root_context`` gives its parent: an active route and saved settings.
+    ctx.active_model, ctx.active_effort, ctx.active_use_local = "openai::parent", "xhigh", False
+    settings = _settings(_session_row())
+    monkeypatch.setattr(control, "load_settings", lambda: settings)
+    saved_settings(monkeypatch, tmp_path, **settings)
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    event, stored, payload = _schedule(ctx, subagent_id="session-builder")
+    child, views = event["task_id"], stored["work_order_reply_views"]
+    [(address, view)] = views.items()
+    assert address == delivered["address"] and view[peer.CAPTURE]["words"] == WORDS
+    seed_result(tmp_path, child, {**stored, "metadata": payload["metadata"]})
+    write_queue_document(tmp_path / "state/queue_snapshot.json", {
+        "ts": utc_now_iso(), "pending": [{"id": child, "task": payload}], "running": []})
+
+    with client_for(tmp_path) as client:
+        listed = client.get("/api/tasks")
+        turn = client.get("/api/tasks/reply-turn").json()
+        detail = client.get(f"/api/tasks/{child}").json()
+
+    assert listed.status_code == 200 and TAIL not in listed.text
+    rows = {row["task_id"]: row for row in listed.json()["tasks"]}
+    assert rows["reply-turn"]["metadata"]["reply_reference"] == stored_reply(delivered)
+    assert rows[child]["work_order_reply_views"] == {address: stored_reply(view)}
+    assert rows[child]["metadata"]["work_order_reply_views"] == {address: stored_reply(view)}
+    assert [row["id"] for row in listed.json()["queue"]["pending"]] == [child]
+    assert turn["metadata"]["reply_reference"] == delivered
+    assert load_task_result(tmp_path, "reply-turn")["metadata"]["reply_reference"] == delivered
+    assert detail["work_order_reply_views"] == detail["metadata"]["work_order_reply_views"] == views

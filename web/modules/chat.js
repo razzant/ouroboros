@@ -1915,8 +1915,10 @@ export function createChatInstance({
         return updated;
     }
 
+    const drawLetter = row => letterRow(row, messagesDiv, addMessage, liveCardRecords, replies, roomVisit);
     function updateLiveCardFromLogEvent(evt) {
         if (!evt) return false;
+        if (drawLetter(evt)) return true;
         const eventType = evt.type || evt.event || '';
         const progress = eventType === 'send_message' && evt.is_progress === true;
         if (evt.system_type === 'task_checkpoint' || (progress && evt.card_row)) {
@@ -2162,7 +2164,7 @@ export function createChatInstance({
                         addStoredRow(msg, taskId, { evidenceRef: cardRowEvidenceRef(msg) });
                         continue;
                     }
-                    if (letterRow(msg, messagesDiv, addMessage, liveCardRecords)) continue;
+                    if (drawLetter(msg)) continue;
                     if (msg.is_progress) {
                         // Progress-only/failed tasks still anchor at their first event.
                         insertCardIfNeeded(taskId);
@@ -2438,9 +2440,8 @@ export function createChatInstance({
             forceStick: true, reply,
             attachments: views,
         });
-        // Only the host's saved echo proves acceptance: every message's frame stays (a bare slash command is a
-        // command); a queued one is the socket queue's until it is written.
-        if (views.length || frame.reply_excerpt || !text.startsWith('/')) unconfirmed.track({ ...frame, client_message_id: result.clientMessageId },
+        // Keep letter Replies until saved, even when their text looks like a command.
+        if (views.length || frame.reply_excerpt || frame.reply_to?.letter_part || !text.startsWith('/')) unconfirmed.track({ ...frame, client_message_id: result.clientMessageId },
             { views, reply, ts: sentTs, queued: result?.status === 'queued' });
         // Chat sends carry their minted client_message_id.
         const pendingId = result?.clientMessageId || '';
@@ -3051,7 +3052,7 @@ export function createChatInstance({
                 return settled(Boolean(portals.row(msg, msg.content, { taskId: explicitTaskId })));
             }
             learnSubagentLineage(msg);
-            if (letterRow(msg, messagesDiv, addMessage, liveCardRecords)) return settled(true);
+            if (drawLetter(msg)) return settled(true);
             if (msg.is_progress) {
                 showTaskIncidentToast(msg);
                 if (SUBAGENT_LIFECYCLE_EVENTS.has(String(msg.subagent_event || '').toLowerCase())) reread();  // members
