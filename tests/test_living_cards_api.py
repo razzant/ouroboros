@@ -9,6 +9,7 @@ as the owner's own message in the card's chat.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from ouroboros.card_store import load_card, store_app_bytes, write_card
+from ouroboros.card_store import load_card, pinned_cards, store_app_bytes, write_card
 from ouroboros.gateway.cards import PINNED_CARDS_SKILL, card_routes
 from tests._dialogue import isolated_retry  # noqa: F401 - isolate the held publication and its drain
 
@@ -120,6 +121,21 @@ def test_only_component_cards_can_be_kept_and_pins_are_bounded(tmp_path, client,
     full = client.post(f"/api/cards/{second['card_id']}/pin")
     assert full.status_code == 409 and full.json()["reason_code"] == "pins_full"
     assert client.post(f"/api/cards/{first['card_id']}/pin").status_code == 200  # re-keeping refreshes, never counts twice
+
+
+def test_a_list_of_pins_that_was_not_read_keeps_them_and_a_damaged_one_never_locks_the_page(tmp_path, client, monkeypatch):
+    first, second = _component_card(tmp_path), _component_card(tmp_path)
+    assert client.post(f"/api/cards/{first['card_id']}/pin").status_code == 200
+    pins, real = tmp_path / "state" / "pinned_cards.json", Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == pins else real(self, *a, **k))
+        refused = client.post(f"/api/cards/{second['card_id']}/pin")
+    assert refused.status_code == 503 and refused.json()["reason_code"] == "pin_write_failed"
+    assert [row["card_id"] for row in pinned_cards(tmp_path)] == [first["card_id"]]
+    pins.write_text('{"pins": [', encoding="utf-8")
+    assert client.post(f"/api/cards/{second['card_id']}/pin").status_code == 200
+    assert [row["card_id"] for row in pinned_cards(tmp_path)] == [second["card_id"]]
 
 
 # --- presses (POST /api/decisions, card: family) -----------------------------------------------

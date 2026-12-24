@@ -708,15 +708,19 @@ def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoG
         return outcome
     if not requested_keys and not requested_permissions:
         return outcome
-    save_skill_grants(
-        drive_root,
-        skill.name,
-        requested_keys,
-        content_hash=skill.content_hash,
-        requested_keys=requested_keys,
-        granted_permissions=requested_permissions,
-        requested_permissions=requested_permissions,
-    )
+    try:
+        save_skill_grants(
+            drive_root,
+            skill.name,
+            requested_keys,
+            content_hash=skill.content_hash,
+            requested_keys=requested_keys,
+            granted_permissions=requested_permissions,
+            requested_permissions=requested_permissions,
+        )
+    except OSError:  # nothing is granted: what admitted these files stands, and the page asks for the rest
+        log.warning("The grants of %s could not be saved", skill.name, exc_info=True)
+        return outcome
     return AutoGrantOutcome(
         granted=True,
         requested_keys=requested_keys,
