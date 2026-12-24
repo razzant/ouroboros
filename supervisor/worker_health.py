@@ -275,17 +275,13 @@ def _dead_job_is_current(job: dict) -> bool:
 
 
 def _ending_left_the_dead_slot(job: dict) -> bool:
-    """Called under queue lock for a job that is not current. The worker died after it had sent its result, and that
-    ending took the captured row while this job waited; it leaves a reaping slot to the reaper. The job goes on as a
-    dead worker without a task: nothing of the ended one is judged again, only the slot is replaced."""
+    """Called under queue lock for a job that is not current. The worker died after it had sent its result or its
+    park, and that took the captured row while this job waited; it leaves a reaping slot to the reaper. The work is not
+    judged again: what the dead process itself still held is given back, and its slot replaced."""
     w, task_id = job["worker"], job["task_id"]
-    if (str(_pool().DRIVE_ROOT) != job["drive_root"] or _pool().WORKERS.get(job["worker_id"]) is not w
-            or not isinstance(job["meta"], dict) or not task_id or str(w.busy_task_id or "") != task_id
-            or task_id in _pool().RUNNING or w.proc.is_alive()):
-        return False
-    w.busy_task_id = None
-    job.update(task_id="", meta=None)
-    return True
+    return (str(_pool().DRIVE_ROOT) == job["drive_root"] and _pool().WORKERS.get(job["worker_id"]) is w
+            and isinstance(job["meta"], dict) and bool(task_id) and str(w.busy_task_id or task_id) == task_id
+            and task_id not in _pool().RUNNING and not w.proc.is_alive())
 
 
 def recover_confirmed_dead_worker(job: dict) -> None:
@@ -307,10 +303,11 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     )
 
     with _queue_lock:
-        if not _dead_job_is_current(job) and not _ending_left_the_dead_slot(job):
+        ended = not _dead_job_is_current(job)
+        if ended and not _ending_left_the_dead_slot(job):
             return
         w = job["worker"]
-        task_id = job["task_id"] if w.busy_task_id else ""  # a released reservation was never a Presence carrier
+        task_id = job["task_id"] if ended or w.busy_task_id else ""  # a released reservation was never a Presence carrier
     task = job["task"]
     root = pathlib.Path(job["drive_root"])
     retry_prepared = "_prepared_scheduled_crash_retry" in job
@@ -328,7 +325,7 @@ def recover_confirmed_dead_worker(job: dict) -> None:
             close_author_intake(root, task_id)
         except Exception:
             log.debug("author intake of %s not closed after its carrier died", task_id, exc_info=True)
-    if task_id and task:
+    if task_id and task and not ended:
         if not retry_prepared:
             try:
                 from ouroboros.tools.services import archive_task_service_logs
@@ -347,7 +344,7 @@ def recover_confirmed_dead_worker(job: dict) -> None:
             ended = not _dead_job_is_current(job)
             if ended and not _ending_left_the_dead_slot(job):
                 return
-            if not retry_prepared:
+            if not ended and not retry_prepared:
                 _retire_dead_model_consumers(job)
         if ended:
             pass  # its own ending settled it meanwhile
@@ -369,6 +366,14 @@ def recover_confirmed_dead_worker(job: dict) -> None:
 
             with nullcontext() if conversation_row(job["meta"]) else defer_packed_parts():
                 _recover_crashed_task_without_terminal(job, queue, current=current)
+    if ended:
+        if task.get("_presence_turn"):  # its park answers the Host waiter and leaves the place to the carrier's own end;
+            from ouroboros.presence_carrier import settle_ended_turn  # a resumed turn waits until the slot lets it go
+
+            settle_ended_turn(task_id)
+        with _queue_lock:
+            _retire_dead_model_consumers(job)
+            w.busy_task_id = None
     if not job.get("skip_respawn"):
         with _queue_lock:
             owned = (_pool().WORKERS.get(job["worker_id"]) is w

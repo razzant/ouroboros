@@ -160,11 +160,12 @@ def test_an_ended_task_gives_its_worker_back_while_the_store_is_held(terminal_ho
 
 
 @pytest.mark.parametrize("window", ["before the job", "while the job reads the files"])
-@pytest.mark.parametrize("slot", ["dead", "alive", "replaced", "running again"])
+@pytest.mark.parametrize("slot", ["dead", "dead, let go by a pause", "alive", "replaced", "running again"])
 def test_a_worker_that_died_after_its_result_is_replaced_though_its_row_has_gone(terminal_host, monkeypatch, window, slot):
     """The process ends right after it sent its result. The health look reserves its dead slot, and the ending takes the
-    row before the reaper comes to the job, or while the job prepares the files. The slot is then replaced, once, and the
-    ending is told once. A living process, another worker in the slot and a row of the same id stay as they are."""
+    row before the reaper comes to the job, or while the job prepares the files. The slot is then replaced, once, what
+    the dead process held is given back, and the ending is told once. A pause that took the row also lets the slot go.
+    A living process, another worker in the slot and a row of the same id stay as they are."""
     host = terminal_host
     task = {"id": "host-terminal", "type": "task", "chat_id": 0, "_attempt": 1}
     write_task_result(host.root, task["id"], "completed", result="kept", artifact_status="ready", _terminal_observed=True)
@@ -178,7 +179,9 @@ def test_a_worker_that_died_after_its_result_is_replaced_though_its_row_has_gone
         events_task_done._handle_task_done({"type": "task_done", "task_id": task["id"], "worker_id": 0, "chat_id": 0,
                                             "status": "completed", "_files_prepared_attempt": 1}, host.ctx)
         assert not host.ctx.RUNNING and host.worker.reaping and host.worker.busy_task_id == task["id"]
-        if slot == "alive":
+        if slot == "dead, let go by a pause":
+            host.worker.busy_task_id = None
+        elif slot == "alive":
             host.worker.proc.is_alive = lambda: True
         elif slot == "replaced":
             host.ctx.WORKERS[0] = SimpleNamespace(wid=0, proc=host.worker.proc, busy_task_id=None, reaping=False)
@@ -196,6 +199,11 @@ def test_a_worker_that_died_after_its_result_is_replaced_though_its_row_has_gone
             return prepared
 
         monkeypatch.setattr(headless, "prepare_terminal_task_files", read)
+    given_back = []
+    monkeypatch.setattr(worker_health, "owe_worker_exit", lambda worker, root=None: given_back.append(worker))
     worker_health.recover_confirmed_dead_worker(job)
-    assert host.respawned == ([0] if slot == "dead" else [])
+    dead = slot.startswith("dead")
+    assert host.respawned == ([0] if dead else []) and given_back == ([host.worker] if dead else [])
+    assert host.worker.busy_task_id == (None if dead else task["id"])
+    assert set(host.ctx.RUNNING) == ({task["id"]} if slot == "running again" else set())
     assert [row["status"] for row in host.pushed if row.get("type") == "task_done"] == ["completed"]
