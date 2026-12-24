@@ -1186,14 +1186,16 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     from ouroboros.review_history_view import resolve_observed_review_notes
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
     named = list(replace_note_ids or ())
-    if named:
-        notes = {}  # each note by inspect's unit id and by the id its own fold's receipt gave, which no later fold moves
-        for unit in context_units(observed["messages"], scope="dialogue"):
-            if unit_kind(observed["messages"], unit) == "capsule":
-                receipt_id = (_note_meta(observed["messages"][unit.start]) or {}).get("unit_id")
-                notes.update({unit.unit_id: unit.unit_id, **({receipt_id: unit.unit_id} if receipt_id else {})})
+    if named or any(unit_id.startswith("view:") for unit_id in keep_unit_ids or ()):
+        # Each note by inspect's unit id and by the view:... id its own fold's receipt gave, which no later fold moves (a
+        # restored note keeps its source's unit id there: that name stays the source's).
+        own = {unit.unit_id: str((_note_meta(observed["messages"][unit.start]) or {}).get("unit_id") or "")
+               for unit in context_units(observed["messages"], scope="dialogue")
+               if unit_kind(observed["messages"], unit) == "capsule"}
+        notes = {**{given: unit_id for unit_id, given in own.items() if given.startswith("view:")}, **{key: key for key in own}}
         unknown = [unit_id for unit_id in named if unit_id not in notes]
         named = list(dict.fromkeys(notes.get(unit_id, unit_id) for unit_id in named))
+        keep_unit_ids = None if keep_unit_ids is None else [notes.get(unit_id, unit_id) for unit_id in keep_unit_ids]
         conflict = sorted(set(named) & set(keep_unit_ids or ()))
         if conflict or unknown:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
@@ -1202,7 +1204,8 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
                 f"these are not: {unknown}.") + " Current context is unchanged."))
     if keep_last_n is not None and keep_unit_ids is not None and fold_last_n is None:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
-            "keep_last_n and keep_unit_ids both say what stays raw; use one. Current context is unchanged.")))
+            "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] keeps no step); use one. "
+            "Current context is unchanged.")))
     if fold_last_n is not None and (isinstance(fold_last_n, bool) or not isinstance(fold_last_n, int)
                                     or fold_last_n < 1 or keep_unit_ids is not None or keep_last_n is not None):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
