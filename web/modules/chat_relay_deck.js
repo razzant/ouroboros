@@ -124,12 +124,15 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         // A Main work writing where the reader is also in Main: the board's phrase, never `Main → Main`.
         const name = fromMain ? (inMain ? tr('chat.relay.another_main_work', 'Another Main work') : 'Main')
             : saved || tr('chat.relay.another_work', 'Another work');
+        // Who opened the turn the writer comes from: `you` is the host's word alone, a name somebody chose stands quoted.
+        const label = String(sender?.opener?.label || '').trim();
+        const opener = sender?.opener?.owner === true ? tr('places.account.you', 'you') : label && `“${label}”`;
         const time = formatTime(row?.ts) || null;
         return {
             quoted, chatId: Number(sender?.chat_id),
             words: String(row?.text ?? bubble.querySelector(':scope > .message')?.textContent ?? '').trim(),
             summary: String(relay.summary || '').trim(),
-            name, kind: fromMain ? 'main' : 'project', time: time?.short || '', when: time?.full || '',
+            name, opener, kind: fromMain ? 'main' : 'project', time: time?.short || '', when: time?.full || '',
             // The work the note was written for, as the host stamped it (new rows; an old row says `this work`).
             targetId: String(target?.task_id || ''), targetTitle: String(target?.title || '').trim(),
             room: `${fromMain ? MAIN_CHAT : Number(sender?.chat_id) || ''}|${saved}`,
@@ -177,8 +180,9 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         const act = control('chat-relay-act btn btn-default btn-sm', '');
         act.hidden = true;
         side.append(time, act);
-        head.append(from, extra, dest, side);
-        bubble.__relayNote.head = { from, extra, to, time, act };
+        const opener = note.opener ? node('span', 'chat-relay-opener', `· ${note.opener}`) : null;
+        head.append(from, ...(opener ? [opener] : []), extra, dest, side);
+        bubble.__relayNote.head = { from, opener, extra, to, time, act };
         // Only a host-resolved Project gets a reference. A missing/failed lookup stays an honest plain name.
         // Cache per room feed, and cancel pending reads when that feed is disposed.
         if (Number.isInteger(note.chatId) && note.chatId > 1) {
@@ -232,6 +236,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         const quoted = closed ? run.slice(0, -1).filter((el) => el.__relayNote.note.quoted).length : 0;
         const span = closed ? range(run) : '';
         const extraRooms = closed ? new Set(run.map((el) => el.__relayNote.note.room)).size - 1 : 0;
+        const openers = closed ? new Set(run.map((el) => el.__relayNote.note.opener)).size : 1;
         const works = closed && inMain ? worksOf(run) : null;
         // The keyboard's place inside the deck: its control, a group's head or anything in a card that is about to tuck.
         const active = globalThis.document?.activeElement;
@@ -242,7 +247,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             const front = i === n - 1;
             el.__relayRun = run;
             if (deck) el.__relayOpen = open;  // a note split off on its own keeps its deck's intent for a later join
-            const key = [n, i, deck && open ? 1 : 0, el.dataset.raw, quoted, span, extraRooms,
+            const key = [n, i, deck && open ? 1 : 0, el.dataset.raw, quoted, span, extraRooms, openers,
                 works ? `${works.works}/${works.shared}` : ''].join('|');
             if (el.__relayPainted === key) return;
             el.__relayPainted = key;
@@ -259,6 +264,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             // addressed, the time range.
             const stack = closed && front;
             head.extra.hidden = !(stack && extraRooms);
+            if (head.opener) head.opener.hidden = stack && openers > 1;  // never one note's opener as the stack's
             if (stack && extraRooms) {
                 head.extra.textContent = extraRooms === 1 ? tr('chat.relay.more_rooms_one', 'and 1 more room')
                     : fmt('and {n} more rooms', { n: extraRooms });
