@@ -22,7 +22,7 @@ A place connected in the app or by my tool `configure_presence` starts Silent, b
 
 During setup my human can connect a built-in skill on a card. Once they approve it, the host calls the connector one time with the code and the options entered on that card (`onboarding_connections`). Each event, and also the connector's status, reports my name in a place (`identity`). `places.json` does not store this name, so the format of the file and the names shown stay unchanged. My human's list of recent wakes names the account for a turn in a place, if the connector gave it (`as`).
 
-**Whose words are my human's.** Only my human can confirm an account as their own. The page suggests only people, and the account under which I write counts as theirs only if the connector reports it as a person's (`kind: user`). A confirmation counts only for the same connector and connected account, in all the places they serve. If neither the confirmation nor its place names a connected account, it counts for all accounts of that connector and provider. There is one exception: my human's own Telegram bot and the separate bot of the connector `telegram-bot` (§4) never share a confirmation. It is read at each use, so withdrawing it works at once (`places.counted_owner_accounts`, `places.owner_event_now`). My own post under that account through an outside tool server is excluded from their words only if the server declares the tool as writing and its result names the one message posted (`own_sends.py`); otherwise it reads as theirs. A sender whom the provider reports as unverified is never taken for them, even with the right address. A program that its connector marks as one (`origin: machine`) is an agent: its words are never my human's, and it is not suggested as an account to confirm (`place_arrivals.account_candidates`).
+**Whose words are my human's.** Only my human can confirm an account as their own. The page suggests only people, and the account under which I write counts as theirs only if the connector reports it as a person's (`kind: user`). A confirmation counts only for the same connector and connected account, in all the places they serve. If neither the confirmation nor its place names a connected account, it counts for all accounts of that connector and provider. There is one exception: my human's own Telegram bot and the separate bot of the connector `telegram-bot` (§4) never share a confirmation. A confirmation is read at each use, so withdrawing it works at once (`places.counted_owner_accounts`, `places.owner_event_now`). My own post under that account through an outside tool server is excluded from their words only if the server declares the tool as writing and its result names the one message posted (`own_sends.py`); otherwise it reads as theirs. A sender whom the provider reports as unverified is never taken for them, even with the right address. A program that its connector marks as one (`origin: machine`) is an agent: its words are never my human's, and it is not suggested as an account to confirm (`place_arrivals.account_candidates`).
 
 **Why a place is quiet.** `PlaceSummary.quiet` tells the page the reason. It is only for display and is computed at each read (`place_projection.py`). Its view of money may lag. Until the server's clock runs, that is, the loop that starts my schedules and wakes (§5), it cannot say whether **Consciousness** is on, the switch that lets me run without being asked (§6). What decides is read at the moment itself: when an event comes in, the Host Service (§12) reads the saved switch and checks for a Panic, and it also respects a stop of Consciousness that so far only the running server knows. The worker, too, reads the switch and checks for a Panic when a turn begins.
 
@@ -88,7 +88,9 @@ Only a subscription can confirm that a request had not started. A route with an 
 | `work_ref` | the work that the connector asks about |
 | `task_id` | the task that produced the words |
 | `output_ref` | the words themselves; a repeat is recognised by it, never by equal text or by the work that was asked about |
-| `child_work_ref` | another work that the first one started | A reference that an older record does not have stays empty and is never guessed.
+| `child_work_ref` | another work that the first one started |
+
+A reference that an older record does not have stays empty and is never guessed.
 
 ### Waiting without blocking the conversation
 
@@ -100,7 +102,7 @@ When the wait is over, the turn takes back first the conversation and then a slo
 
 During a wait these things hold:
 - A Stop ends it without another request to a model. The rounds it has used and the money it has spent still count.
-- A question whose time runs out is not consent.
+- Silence on a question until its time runs out is not consent.
 - A final result that is already saved closes the wait. An attempt whose outcome is unknown stays unconfirmed.
 - The notice that a wait has ended goes to the room where the question was asked.
 - A verdict of reviewers sends nothing to the place, and words that were already given to the connector are not sent again.
@@ -146,7 +148,7 @@ A turn ends as `message`, `silent` or `deferred`. `deferred` means that work was
 
 From a place I can write to my human privately in Main with `send_user_message(destination="main")` and ask with `escalate`; without that destination a message stays in this place's own room in the app. The host ties both to the event they came from (`presence_owner_contact.py`). A repeat under my own key (`request_id`) keeps the first words, and changing a field or whether I wait is refused. Without a key, a work tied to an event merges only exact repeats. A private message answers only the words of my human that had already reached this work. Later ones still need an answer before the turn may end in silence. Only a root that is tied to an event of a place speaks to my human in this way. One without such a tie asks in its own room, and a helper reports to the task that started it. A reply that arrives as the turn ends either reaches the turn or is treated as late.
 
-If the reply comes after the turn has ended, or if I cite a reply in `start_task(destination="owner")`, ordinary work starts in Main or a Project with my human's exact words and their source; a late reply also names the work that asked and, if that work had started another, that one too. Even after a Continue, a turn of that place may read and stop the work that was started, through a saved link (`presence_binding_relation`), but its final words do not go to the place.
+If the reply comes after the turn has ended, or if I cite a reply in `start_task(destination="owner")`, ordinary work starts in Main or a Project with my human's exact words and their source; a late reply also names the work that asked and, if that work had started another, that one too. Even after a Continue, a turn of that place may read and stop the work that was started, through a saved link (`presence_binding_relation`), but the final words of that work do not go to the place.
 
 A Silent place allows such private messages. A Paused place starts no new turn, but a private message that is already owed is still delivered.
 
