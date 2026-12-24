@@ -198,7 +198,7 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
     for named in (corner, "docs/api"):
         refused = start(named)
         assert refused.code == "TOOL_ARG_ERROR" and not registry._ctx.pending_events, refused
-        assert f"{corner} lies inside the Git worktree {root}, so no child was scheduled" in refused.text
+        assert f"{corner} lies inside the Git worktree {root}, so no writing child can take it and none was scheduled" in refused.text
         assert f"{key}={root}" in refused.text and "with the subfolder named in its objective" in refused.text
     assert start(root).status == "ok"
     if surface == "external_workspace":

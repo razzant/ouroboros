@@ -761,8 +761,8 @@ def writer_folder_refusal(ctx: Any, folder: Any, *, copy: bool) -> str:
         inspect_workspace_root(folder, system_repo_dir=serving_repo_dir_for(ctx), drive_root=custody_root(ctx))
     except Exception as exc:  # noqa: BLE001 -- only the one definite geometry answers here; admission meets the rest
         if git_root := getattr(exc, "git_root", ""):
-            return (f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {folder} lies inside the Git worktree {git_root}, so no child "
-                    f"was scheduled{child_source_hint(exc, operation='copy' if copy else 'in_place')}")
+            return (f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {folder} lies inside the Git worktree {git_root}, so no writing "
+                    f"child can take it and none was scheduled{child_source_hint(exc, operation='copy' if copy else 'in_place')}")
     return ""
 
 
