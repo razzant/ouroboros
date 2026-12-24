@@ -72,7 +72,7 @@ def test_words_that_overtook_an_answer_are_not_counted_as_read_and_hold_it(case)
     tool_ctx._execution_trace = trace
     drain_before_completion(tools, ctx, pending_candidate=False)
     assert "Actually add X." in str(ctx.messages) and read not in str(ctx.messages)
-    assert owner_source_sha256(tool_ctx) != read, "the final compares this source before it delivers"
+    assert owner_source_sha256(tool_ctx) != read and tool_ctx._completion_selected is None, "nothing chosen before stands"
     assert _select(tools, ctx, trace, answer="The complete report with X.")
     assert tool_ctx._acceptance_ack_source_sha256 == owner_source_sha256(tool_ctx) != read
 

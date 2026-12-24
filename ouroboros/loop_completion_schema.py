@@ -299,8 +299,8 @@ def hold_selection_for_context(tools: Any, ctx: Any, *, origin: str, words: tupl
     _void_selection(tools._ctx, ctx.messages)
     arrived = "new words for this work" if words else "context"
     kept = getattr(getattr(tools._ctx, "_delivery_candidate", None), "content_sha256", "")
-    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held, nothing was sent: {arrived} arrived "
-                                  "after this answer was prepared (shown above)."
+    _append_or_merge_user_message(ctx.messages, f"[SYSTEM NOTICE] Completion held: {arrived} arrived after this answer "
+                                  "was prepared (shown above). The answer was not sent."
                                   + (f" It is kept as answer_sha256={kept}." if kept and not arm else ""), slot=tools._ctx)
     if arm:
         _arm_delivery_control(tools, ctx, ctx.llm_trace, control="owner_revision_required" if words else "awaiting_control")

@@ -263,7 +263,8 @@ def test_latch_final_answer_marker_goes_stale_once_its_rounds_tool_calls_complet
 def test_new_words_for_the_work_void_the_latched_final_answer(tmp_path, arrival, stands):
     """An explicit FINAL ANSWER line stays the machine-readable result while its question stands. My human's or the
     parent's new words change the question without any tool call, so the drain that delivers them voids the latch for
-    every reader; what only informs this work (a row that went elsewhere, a peer's note) leaves it."""
+    every reader, marks the kept answer as overtaken and drops a choice to finish it over a running review; what only
+    informs this work (a row that went elsewhere, a peer's note) leaves all three."""
     from ouroboros.outcomes import selected_final_answer
     from ouroboros.owner_mailbox import write_owner_message, write_task_message
     from tests.test_helper_owner_words_flow import _carried_mail, _late_row
@@ -271,6 +272,7 @@ def test_new_words_for_the_work_void_the_latched_final_answer(tmp_path, arrival,
 
     helper = _helper(tmp_path)
     helper._final_marker_nudged = True  # the one reminder of the line was spent on the older question
+    helper._delivery_candidate, helper._acceptance_pending_review_choice = SimpleNamespace(overtaken=False), "finish"
     helper._execution_trace = trace = {"tool_calls": []}
     _latch_final_answer_marker(trace, "The total is 42.\nFINAL ANSWER: 42")
     if arrival == "my_human":
@@ -285,7 +287,8 @@ def test_new_words_for_the_work_void_the_latched_final_answer(tmp_path, arrival,
     _drain_incoming_messages(messages, queue.Queue(), tmp_path, "helper", None, set(), owner_ctx=helper)
     assert bool(messages) is (arrival != "nothing")
     assert selected_final_answer("Without the tax it is 40.", trace) == ("42" if stands else "")
-    assert helper._final_marker_nudged is stands
+    assert helper._final_marker_nudged is stands and helper._delivery_candidate.overtaken is not stands
+    assert helper._acceptance_pending_review_choice == ("finish" if stands else "")
 
 
 def test_server_web_allowed_respects_task_resource_contract():

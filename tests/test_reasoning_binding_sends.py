@@ -155,7 +155,6 @@ def test_forced_owner_refresh_rechecks_reasoning_after_real_image_delivery(
     monkeypatch.setattr(forced, "_forced_physical_context", measure)
     monkeypatch.setattr(loop, "_delivery_evidence_state", lambda *_a, **_kw: None)
     monkeypatch.setattr(loop, "_finalize_forced_services", lambda *_a, **_kw: None)
-    monkeypatch.setattr(forced, "_forced_subject_prompt", lambda *_a, **_kw: "")
     monkeypatch.setattr(loop, "call_llm_with_retry", chat)
     with pytest.raises(_ReachedSecondForcedSend):
         forced._forced_final_answer(ctx, prompt="Give the final answer.", fallback_text="fallback",

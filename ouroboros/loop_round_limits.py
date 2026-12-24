@@ -942,12 +942,12 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext, reply: Any = None) ->
 def _handle_owner_stop_finalization(
     ctx: _RoundLimitContext, control_text: str,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """Owner-requested finalization: zero or one tool-less model turn; one where words it has not read hold the answer."""
+    """Owner-requested finalization: zero or one tool-less model turn; one where newer words overtook the kept answer."""
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     fallback = "⚠️ The owner requested finalize-then-stop; no final answer could be produced inside the grace window."
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
-    if candidate is not None and candidate.finalization_control != "owner_revision_required" or _owner_stop_window_elapsed(ctx):
+    if candidate is not None and not candidate.overtaken or _owner_stop_window_elapsed(ctx):
         _loop()._finalize_forced_services(ctx, llm_trace)
         ctx.accumulated_usage.update(execution_status="failed", reason_code=REASON_OWNER_REQUESTED_FINALIZATION)
         return _loop()._forced_fallback_result(

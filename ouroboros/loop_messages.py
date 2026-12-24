@@ -604,10 +604,13 @@ def void_final_answer_latch(llm_trace: Any) -> None:
 
 
 def void_unread_answers(ctx: Any) -> None:
-    """A drain showed new words for this work, or my human's files decided now: neither its recovered draft nor its
-    latched FINAL ANSWER has read them, and the next prose without the line may be reminded of it again."""
-    ctx._recovered_tool_draft, ctx._final_marker_nudged = None, False
+    """A drain showed new words for this work, or my human's files decided now: neither its recovered draft, its latched
+    FINAL ANSWER nor its kept answer has read them. The next prose without the line may be reminded of it again, and a
+    choice to finish over a running review was made for the older answer alone."""
+    ctx._recovered_tool_draft, ctx._final_marker_nudged, ctx._acceptance_pending_review_choice = None, False, ""
     void_final_answer_latch(getattr(ctx, "_execution_trace", None))
+    if (kept := getattr(ctx, "_delivery_candidate", None)) is not None:
+        kept.overtaken = True
 
 
 def _visible_round_text(content: Any, *, strip: bool = True) -> str:

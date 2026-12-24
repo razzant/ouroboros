@@ -123,6 +123,8 @@ def _stale_forced(tmp_path, monkeypatch, body, *, stop=False, evidence=None, lit
         write_confirmed_disposition_fixture(tmp_path, child_id="relay-child", disposition="integrated", rationale="Read it.")
     stale = loop._replace_delivery_candidate(registry, ctx, trace, "Pre-Reply draft.", control="candidate")
     old_revision = stale.evidence_revision
+    if evidence == "after_a_restart":  # mail recovered after a restart moves the shared clock and nothing else
+        registry._ctx._delivery_evidence_revision += 1
     for rid, source, source_addr, mine in ((r1, row, addr, True), (rtell, row_tell, addr_tell, False)):
         write_relay(tmp_path, tid, relay_id=rid, note="" if mine else "teller note", chat_id=1,
                     teller_task_id="" if mine else "teller", quotes=[owner_quote(tmp_path, source, address=source_addr)],
@@ -198,7 +200,8 @@ def test_a_stale_selection_alone_foreign_ids_and_a_direct_stop_send_nothing(tmp_
         assert "forced_work_replies" not in out
 
 
-@pytest.mark.parametrize("evidence", ["same", "changed", "decision_gap", "capture_failure", "recovers", "recovers_changed"])
+@pytest.mark.parametrize("evidence", ["same", "after_a_restart", "changed", "decision_gap", "capture_failure", "recovers",
+                                      "recovers_changed"])
 def test_a_kept_answer_chosen_after_a_late_reply_stands_only_on_a_complete_material_match(tmp_path, monkeypatch, evidence):
     """The author read the late Reply and kept the earlier final. Its words are read either way; what can still make it
     old is the material it was prepared on. Only a complete match sends it as current, with the keyed answer."""
@@ -207,7 +210,7 @@ def test_a_kept_answer_chosen_after_a_late_reply_stands_only_on_a_complete_mater
     assert text == "Pre-Reply draft." and "task_completion" not in out
     assert out["delivery_candidate"]["acceptance_binding"]["authoritative"] is False
     assert out["delivery_candidate"]["owner_source_current"] is True
-    if evidence in {"same", "recovers"}:
+    if evidence in {"same", "recovers", "after_a_restart"}:
         assert out["forced_completion_request"]["status"] == "selected" and usage["terminal_origin"] == "model_final"
         assert sent == [(address, ANSWER)] and rid not in ctx._open_relays
         assert out["forced_work_replies"][0]["delivery_state"] == "owed" and usage["owner_message_sent"] is True

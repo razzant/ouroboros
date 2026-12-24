@@ -154,10 +154,11 @@ def test_prepared_wrapup_refreshes_the_owner_observation_before_repricing(tmp_pa
     prompt = forced._prepare_forced_prompt(ctx, "Budget final", trace)
     initial_messages = copy.deepcopy(ctx.messages)
     loop._append_or_merge_user_message(initial_messages, prompt)
-    prepared, priced, sent = object(), [], []
+    prepared, priced, sent, marks = object(), [], [], []
 
     def price(_ctx, messages, **kwargs):
         priced.append(copy.deepcopy(messages))
+        marks.append((registry._ctx._completion_observation["owner_source_sha256"], owner_source_sha256(registry._ctx)))
         return prepared, messages
 
     def answer(_ctx, **kwargs):
@@ -174,6 +175,6 @@ def test_prepared_wrapup_refreshes_the_owner_observation_before_repricing(tmp_pa
     text, _usage, _result = forced._forced_final_answer(
         ctx, prompt=prompt, fallback_text=candidate.full_text, reason_code="budget_exhausted",
         _prompt_prepared=True, _initial_messages=initial_messages, _admitted_request=prepared)
-    assert len(priced) == int(late) and len(sent) == 1
+    assert len(priced) == int(late) and len(sent) == 1 and all(frozen == now for frozen, now in marks), marks
     assert text == candidate.full_text
     assert registry._ctx._acceptance_ack_source_sha256 == owner_source_sha256(registry._ctx)

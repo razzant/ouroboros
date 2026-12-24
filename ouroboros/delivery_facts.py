@@ -125,8 +125,7 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     evidence = _loop()._delivery_evidence_state(tools, ctx, trace) if by_hash else None
     if by_hash and prior.finalization_control != evidence_notice_control(*evidence):
         candidate = prior  # selection names the old answer, including its old evidence
-        if prior.evidence_fingerprint and prior.evidence_fingerprint == evidence[1]:
-            prior.evidence_revision = evidence[0]  # only the clock moved: for words this request has read, no fact
+        prior.chosen_again(*evidence)
         candidate.finalization_control = "selected"
         tool_ctx._delivery_control_required = False
     else:  # full bytes, or a repeated selection after the changed evidence was shown
