@@ -252,16 +252,29 @@ def _authority_refusal(exc: Any) -> Dict[str, Any]:
 
 
 def spent_work_refusal(drive: pathlib.Path, task_id: str) -> Dict[str, Any]:
-    """The first question of a fresh start, before it prepares anything: ``BudgetExceeded`` leaves for a work whose own
-    limit is spent, so the caller rests as on its next model call; an unreadable ledger is the refusal returned here.
-    A replay, a lookup and an adoption start nothing new and do not ask."""
-    from ouroboros.usage_admission import refuse_spent_work
-    from ouroboros.usage_ledger import BillingAuthorityUnavailable
+    """The first question of a fresh start, before it prepares anything: what a reservation asks for every model call
+    of the tree, since a subscription session reserves no money and nothing else asked it. ``BudgetExceeded`` leaves
+    for a work whose own limit is spent, so the caller rests as on its next model call. The installation's total pays
+    for no subscription and is not read. A ledger that cannot be read is the refusal returned here, never room. A
+    replay, a lookup and an adoption start nothing new and do not ask."""
+    from ouroboros import usage_accounting as ua, usage_store
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.usage_admission import authority_unavailable, raise_work_refusal
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable, UsageAccountingError
+
+    def ask() -> None:
+        _request, scope = ua._merge_scope(ua.AttemptRequest(model="", provider="", task_id=task_id, drive_root=drive))
+        with usage_store.read(ua._drive_root(scope.drive_root)) as view:
+            raise_work_refusal(view, scope, stash=False)
 
     try:
-        refuse_spent_work(drive, task_id)
+        retry_presend(ask, check=False)
+    except ua.BudgetExceeded:
+        raise
     except BillingAuthorityUnavailable as exc:
         return _authority_refusal(exc)
+    except UsageAccountingError as exc:
+        return _authority_refusal(authority_unavailable("unreadable", task_id, f"read_failed:{type(exc).__name__}"))
     return {}
 
 

@@ -378,28 +378,6 @@ def raise_work_refusal(view: Any, scope: Any, *, dispatch: bool = False, stash: 
     return root_limit, group_limit
 
 
-def refuse_spent_work(drive_root: Any, task_id: str) -> None:
-    """Ask for a fresh delegated session what a reservation asks for every model call of the tree: ``BudgetExceeded``
-    once the root or the whole work reached its limit. A subscription session reserves no money, so nothing asked it.
-    Nothing is written. The installation's total budget pays for no subscription and is not read here. A ledger that
-    cannot be read is an unreadable authority, never room."""
-    from ouroboros import usage_accounting as ua
-    from ouroboros import usage_store
-    from ouroboros._usage_wait import retry_presend
-
-    def ask() -> None:
-        _request, scope = ua._merge_scope(ua.AttemptRequest(model="", provider="", task_id=task_id, drive_root=drive_root))
-        with usage_store.read(ua._drive_root(scope.drive_root)) as view:
-            raise_work_refusal(view, scope, stash=False)
-
-    try:
-        retry_presend(ask, check=False)
-    except (ua.BudgetExceeded, BillingAuthorityUnavailable):
-        raise
-    except UsageAccountingError as exc:
-        raise authority_unavailable("unreadable", task_id, f"read_failed:{type(exc).__name__}") from exc
-
-
 @dataclass(frozen=True)
 class CreditCostPolicy:
     """Two independently authored stops, neither a grant nor a spend observation."""

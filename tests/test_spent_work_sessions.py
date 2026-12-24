@@ -1,4 +1,4 @@
-"""A work whose own limit is spent sends out no new delegated session (``usage_admission.refuse_spent_work``).
+"""A work whose own limit is spent sends out no new delegated session (``delegate_start_claims.spent_work_refusal``).
 
 A session on a subscription reserves no money, so the limit that stops every model call of the work never saw it: a
 helper of a spent work still went out for hours, and its own next model call then paused it with the answer unread.
