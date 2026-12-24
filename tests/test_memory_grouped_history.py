@@ -394,7 +394,7 @@ def test_legacy_telegram_mirror_credits_only_whole_words_and_an_exact_read(root,
     reading.note_view(ctx, messages=[{"role": "system", "content": pointer}])
     store = ChronicleStore(root)
     result, covers, facts, _, _ = publish_covered_page(root, store, shared.MIND, "1", "The words shown whole.",
-                                                       {"to": _addr(last)}, reader=ctx)
+                                                       {"to": _addr(last)}, reader=ctx, told=[_addr(first)])
     assert result.ok and covers["rows"] == [chat_chain.source_row_id(row) for row in (first, last)]
     assert facts["left_open"][UNREAD_LEFT]["count"] == 1
     token = _ACTIVE_CALL.set({"tool_call_id": "read-mirror"})
@@ -405,7 +405,7 @@ def test_legacy_telegram_mirror_credits_only_whole_words_and_an_exact_read(root,
     assert mirrored["text"] in exact
     reading.note_view(ctx, messages=[{"role": "tool", "tool_call_id": "read-mirror", "content": exact}])
     result, covers, _, _, _ = publish_covered_page(root, store, shared.MIND, "1", "The words read by address.",
-                                                   {"from": address, "to": address}, reader=ctx)
+                                                   {"from": address, "to": address}, reader=ctx, told=[address])
     assert result.ok and covers["rows"] == [chat_chain.source_row_id(mirrored)]
 
 

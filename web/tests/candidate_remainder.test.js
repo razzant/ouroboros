@@ -8,9 +8,9 @@ import { applyPayload, CODE_PREFIX, currentPayload, setMissTransport, withPassiv
 
 const id = 'candidate-task';
 const fact = (state = 'known', count = 2) => ({ state, count, surfaces: [{ root: '/saved/candidate', commit: 'abc123', paths: count ? ['src/one.py', 'src/two.py'] : [] }] });
-const detail = (remainder) => ({ task_id: id, status: 'completed', outcome_final: true, outcome_axes: {
+const detail = (remainder, objective = {}) => ({ task_id: id, status: 'completed', outcome_final: true, outcome_axes: {
     lifecycle: { status: 'completed' }, execution: { status: 'ok', mutation_attribution: { uncommitted_remainder: remainder } },
-    objective: { status: 'pass' }, review: { status: 'not_requested' },
+    objective: { status: 'pass', ...objective }, review: { status: 'not_requested' },
 } });
 
 test('one short fact, zero omitted, unknown not zero, no outcome mutation', () => {
@@ -194,7 +194,7 @@ for (const replay of [false, true]) test(`real chat card ${replay ? 'cold replay
     const requests = [];
     const rows = [
         { task_id: id, chat_id: 1, role: 'system', is_progress: true, content: 'Saving the candidate', ts: '2026-10-25T12:00:00Z' },
-        { ...detail(fact()), chat_id: 1, role: 'system', system_type: 'task_summary', content: 'Finished.',
+        { ...detail(fact(), { warnings: ['receipt_absent'] }), chat_id: 1, role: 'system', system_type: 'task_summary', content: 'Finished.',
             task_terminal_status: 'completed', ts: '2026-10-25T12:01:00Z', terminal_time: { source: 'unknown' } },
     ];
     const { prior, mount } = installDom(async (url) => {
@@ -215,7 +215,8 @@ for (const replay of [false, true]) test(`real chat card ${replay ? 'cold replay
         assert.equal(card.dataset.finished, '1');
         assert.equal(card.querySelector('[data-live-phase]').textContent, 'Done');
         const activity = card.querySelector('[data-live-activity]');
-        assert.match(activity.textContent, /2 uncommitted files remain in the saved candidate/);
+        // The short fact is the line's; what asks nothing of a person is said in Details alone, in either language.
+        assert.equal(activity.textContent, '2 uncommitted files remain in the saved candidate.');
         const disclosure = card.querySelector('[data-live-disclosure]');
         if (card.dataset.expanded !== '1') disclosure.listeners.get('click')[0]({ detail: 0 });
         assert.equal(disclosure.getAttribute('aria-expanded'), 'true');
@@ -226,7 +227,7 @@ for (const replay of [false, true]) test(`real chat card ${replay ? 'cold replay
         const title = terminal.querySelector('.chat-live-line-title');
         const time = terminal.querySelector('.chat-live-line-time'), timeText = time?.textContent;
         const body = () => terminal.querySelector('.chat-live-line-body');
-        assert.match(body().textContent, /2 uncommitted files remain in the saved candidate\.\s+Task end time not recorded/);
+        assert.match(body().textContent, /No confirmed check run .* · 2 uncommitted files remain in the saved candidate\.\s+Task end time not recorded/);
         const chip = card.querySelector('[data-live-phase]'), expanded = card.dataset.expanded;
         const readCount = requests.length;
         applyPayload({ language: 'ru', entries: { 'code:task.headline.done': { text: 'Готово' },
@@ -244,8 +245,8 @@ for (const replay of [false, true]) test(`real chat card ${replay ? 'cold replay
         assert.equal(title.textContent, chip.textContent);
         assert.equal(terminal.querySelector('.chat-live-line-time'), time);
         assert.equal(time?.textContent, timeText);
-        assert.match(activity.textContent, /осталось файлов: 2\./);
-        assert.match(body().textContent, /осталось файлов: 2\.\s+Task end time not recorded/);
+        assert.equal(activity.textContent, 'В сохранённой копии осталось файлов: 2.');
+        assert.match(body().textContent, /No confirmed check run .* · В сохранённой копии осталось файлов: 2\.\s+Task end time not recorded/);
         assert.ok(timeline.children.some(node => node.querySelector('.chat-live-line-title')?.textContent === 'Saving the candidate'));
         applyPayload({ language: 'en' });
         assert.equal(title.textContent, 'Done');

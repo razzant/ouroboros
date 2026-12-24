@@ -122,9 +122,25 @@ def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
     return lines
 
 
+def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """My human's whole quotes that stay beside a record from what it took out of view, never copied: its
+    ``metadata.told.kept`` (``memory_coverage.owner_words``) names each by record and place. An account's are on the
+    selection that shows it, for a telling over it too: that choice may be later than the telling's own list."""
+    if record.get("kind") == "account":
+        chosen = store.interpret([record], sources=False)[0]["selection"] or {}
+        record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
+    told = (record.get("metadata") or {}).get("told") or {}
+    refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref.get("kind") == "account"
+                                     for quote in kept_quotes(store, store.get(ref["id"]) or {}))]
+    found = {chat_chain.address_text(quote["address"]): {**quote, "speaker": "human", "kept": [ident, n]}  # Light's may be an object
+             for ident, n in refs for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}  # none on a journal gap
+    own = {(chat_chain.address_text(quote["address"]), quote["text"]) for quote in record.get("quotes") or ()}
+    return [quote for address, quote in found.items() if address not in told.get("named", ()) and (address, quote["text"]) not in own]
+
+
 def quote_line(quote: Mapping[str, Any]) -> str:
-    """A verified quote under a page's, part's or account's words: who spoke, the row's address, the words."""
-    return f"- quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
+    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where, the words."""
+    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
 
 
 def page_quotes(entry, gone=(), *, short=False):
@@ -159,9 +175,10 @@ def story_quote_rows(snapshot):
 
         rows = {f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True,
                                              "place": [said_at(q), entry.get("floor_order", (0, 0))[1], n]}
-                for entry in snapshot.story if entry.get("kind") != "legacy" and not keeps_lead(entry)
-                and not entry.get("told_by")  # an account's quotes, and those of my telling across conversations, stay
-                for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"}
+                for entry in snapshot.story if entry.get("kind") != "legacy" and not entry.get("told_by")
+                for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"
+                # What an account or my telling across conversations quotes itself stays; what it only kept yields.
+                and (q.get("kept") or not keeps_lead(entry))}
         snapshot.__dict__["_story_quotes"] = dict(sorted(rows.items(), key=lambda item: item[1]["place"]))
     return snapshot.__dict__["_story_quotes"]
 
@@ -205,10 +222,10 @@ def change_lines(entry: Mapping[str, Any], *, short: bool = False) -> List[str]:
         f"memory_read(node_id='{entry['id']}') names each"] if accepted else ())]
 
 
-def account_lines(entry: Mapping[str, Any]) -> List[str]:
-    """My words and kept quotes, a bounded composition pointer, then my changes of what it tells and of its sources."""
+def account_lines(entry: Mapping[str, Any], gone=()) -> List[str]:
+    """My words and quotes, a bounded composition pointer, then my changes of what it tells and of its sources."""
     count = len(entry.get("sources") or ())
-    return [indented(entry["text"]), *map(quote_line, entry.get("quotes") or ()),
+    return [indented(entry["text"]), *page_quote_lines(entry, gone),
             f"- written {entry.get('written') or 'date not recorded'} by me ({entry.get('signer')}) from {count} "
             f"source{'' if count == 1 else 's'}; their rows span the period above, not every event in it",
             f"- exact composition, source versions and selections: memory_read(node_id='{entry['id']}'); "
@@ -272,7 +289,7 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
                         **({"own_chars": len(str(record.get("text") or ""))} if record.get("corrections") else {}),
                         **{key: rule for key, rule in (record.get("metadata") or {}).items() if key == "lead_rule"},
                         "signer": draft_signer(record.get("author")), "stamp": "", "fixes": [],
-                        "quotes": list(record.get("quotes") or ()),
+                        "quotes": [*(record.get("quotes") or ()), *kept_quotes(store, record)],
                         "written": _date(record.get("ts")), "sources": sources, "replaces": list(selection.get("replaces") or ()),
                         "selection": selection.get("id"), "selection_sequence": selection["sequence"],
                         "sequence": record["sequence"]})

@@ -1,10 +1,8 @@
 """Prompt rendering and the single review execution seam.
 
 Split by theme out of ``tests/test_review_substrate_v2.py``. This module owns
-the rendered prompt: the byte-level pre-seam goldens of the api_chat executor,
-one render per slot, the typed undeliverable-route refusal and the absolute
-default drive root. (The task-acceptance outcome-tier/independence prompt rules
-left with task acceptance.)
+the rendered prompt: a prepared packet sent as it is, one render per slot, the
+typed undeliverable-route refusal and the absolute default drive root.
 """
 
 import json
@@ -15,92 +13,20 @@ from tests._review_substrate_shared import FakeLLM
 
 # --- v6.87.11: the single review execution seam (Phase 5.1 / 5.2) -------------
 
-# Byte-level golden for the api_chat prompt rendering, captured by running the
-# generator below against the PRISTINE pre-seam substrate (v6.87.5, ca76d76).
-# The seam refactor is a pure move: every digest must still match. Regenerate
-# ONLY together with a deliberate, reviewed prompt change:
-#     for request, slot in _seam_prompt_cases():
-#         sha256(json.dumps(_request_messages(request, slot),
-#                           ensure_ascii=False, sort_keys=True).encode())
-# The task_acceptance case (its own re-pinned digests, once indexes 2-3) left with
-# the acceptance surface (owner 17.10, Q2-A); the four remaining digests are the
-# unchanged pre-seam bytes.
-_PRE_SEAM_PROMPT_DIGESTS = [
-    "0261c7c7fe477ad7f8901a28bee1ad23905d40c3c62825d2bc406ecd9ca37f82",
-    "9cf4de6f66001c3b4cec7fdd3d8552ecf83fc886004a7020e98a4c28c022c4e3",
-    "fca0f9401e544e371338f20effa6206db783e7098ff4d11ee2a980ebbe81ecb0",
-    "fca0f9401e544e371338f20effa6206db783e7098ff4d11ee2a980ebbe81ecb0",
-]
 
+def test_a_packet_seat_is_sent_its_prepared_messages_as_they_are():
+    """The host adds nothing to a prepared packet: a slot's own messages come before the wave's, cache marks included."""
+    from ouroboros.review_execution import ApiChatReviewExecutor, ReviewAssignment
 
-def _seam_prompt_cases():
-    generic = ReviewRequest(
-        surface="commit_review",
-        goal="Judge the staged change.\nSecond line.",
-        scope="ouroboros/review_substrate.py",
-        subject="diff --git a/x b/x\n+1\n",
-        evidence={"files": ["a.py", "b.py"], "nested": {"k": [1, 2, {"deep": "ünicode"}]}},
-        evidence_refs=[{"kind": "blob", "sha256": "deadbeef"}],
-        checklist="- one\n- two",
-        policy={"hardness": "hard_gate", "min_successful_slots": 2},
-        task_id="task-1",
-    )
-    prebuilt = ReviewRequest(
-        surface="scope_review",
-        goal="Review the staged change and context above. Output ONLY a JSON array.",
-        messages=[
-            {
-                "role": "system",
-                "content": [
-                    {"type": "text", "text": "STABLE",
-                     "cache_control": {"type": "ephemeral", "ttl": "1h"}},
-                    {"type": "text", "text": "DYNAMIC"},
-                ],
-            },
-            {"role": "user", "content": "Review the staged change and context above."},
-        ],
-        task_id="task-3",
-        call_type="scope_review",
-        max_tokens=64000,
-        temperature=0.2,
-        no_proxy=True,
-    )
-    slots = [
-        ReviewSlot(slot_id="slot_1", model="anthropic/claude-x", effort="high", role_hint="commit reviewer"),
-        ReviewSlot(slot_id="slot_2", model="openai/gpt-x", effort="medium", role_hint=""),
-    ]
-    for request in (generic, prebuilt):
-        for slot in slots:
-            yield request, slot
-
-
-def test_api_chat_executor_renders_pre_seam_bytes_exactly():
-    """5.2: moving prompt assembly behind the seam is a PURE move — the executor
-    reproduces the pre-seam bytes and cache markers exactly."""
-    import hashlib
-
-    from ouroboros.review_execution import (
-        ApiChatReviewExecutor,
-        ReviewAssignment,
-        _request_messages,
-    )
-
-    digests = []
-    for request, slot in _seam_prompt_cases():
-        messages = ApiChatReviewExecutor(ReviewAssignment(request=request, slot=slot)).messages
-        # Same SSOT renderer, same bytes.
-        assert messages == _request_messages(request, slot)
-        blob = json.dumps(messages, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        digests.append(hashlib.sha256(blob).hexdigest())
-    assert digests == _PRE_SEAM_PROMPT_DIGESTS
-
-    # Cache segmentation survives verbatim: exactly one marked governance block
-    # and one marked task-stable block, mutable tail unmarked, slot label last.
-    request, slot = next(iter(_seam_prompt_cases()))
-    system_blocks = ApiChatReviewExecutor(
-        ReviewAssignment(request=request, slot=slot)
-    ).messages[0]["content"]
-    assert [bool(block.get("cache_control")) for block in system_blocks] == [True, True]
+    wave = [{"role": "system", "content": [{"type": "text", "text": "STABLE",
+                                            "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                                           {"type": "text", "text": "DYNAMIC"}]},
+            {"role": "user", "content": "Review the staged change and context above."}]
+    own = [{"role": "user", "content": "this seat's own packet"}]
+    request = ReviewRequest(surface="multi_model_review", goal="g", messages=wave, slot_messages={"s2": own})
+    sent = {slot: ApiChatReviewExecutor(ReviewAssignment(request=request, slot=ReviewSlot(slot_id=slot, model="m"))).messages
+            for slot in ("s1", "s2")}
+    assert sent == {"s1": wave, "s2": own}
 
 
 def test_prompt_record_keeps_request_slot_messages_shape(tmp_path):

@@ -630,12 +630,12 @@ def _open_tunnel(row: dict, require_attach: Callable[[], None]) -> dict:
 
 def _alive(published: dict) -> bool:
     """Whether the forward ``published`` names is still the installation's own: the published pid is a live custody
-    row of its connection's tunnel purpose, by its measured birth and command (``process_custody``). No socket is
+    row of its connection's tunnel purpose, proven by its birth (``process_custody``). No socket is
     opened, so a status read touches no host, and a port another local process took after the forward died is never
     mistaken for the tunnel (its next handshake would hand that process the engine's token). The process that spawned
     it answers from its own child, whose pid no other process can hold until it is reaped: no measurement is needed."""
     from ouroboros import config
-    from ouroboros.process_custody import process_stop_snapshot
+    from ouroboros.process_custody import process_fingerprint_matches, process_stop_snapshot
 
     with _LOCK:
         held = _HELD.get(str(published.get("connection") or ""))
@@ -646,7 +646,7 @@ def _alive(published: dict) -> bool:
         rows = process_stop_snapshot(pathlib.Path(config.DATA_DIR), {tunnel_purpose(str(published.get("connection")))})
     except (OSError, ValueError):  # an unreadable ledger proves no tunnel
         return False
-    return pid > 0 and any(int(row.get("pid") or 0) == pid for row in rows)
+    return pid > 0 and any(row["pid"] == pid and process_fingerprint_matches(row, require_measured=True) for row in rows)
 
 
 def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, Any]] = None,

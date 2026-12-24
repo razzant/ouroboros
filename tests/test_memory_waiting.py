@@ -508,8 +508,9 @@ def test_overheard_excludes_my_humans_or_my_participation_in_open_and_sealed_row
         row.update(direction="out", type="presence_delivery", task_id="answer01")
     ds.append(tmp_path, "chat", row)
     if sealed:
+        address = chat_chain.format_address(chat_chain.row_address(row))
         result = json.loads(_chronicle_write(read_everything(_ctx(tmp_path, "root0001")), kind="page", room_id=str(row["chat_id"]),
-            text="The earlier exchange.", covers={"to": chat_chain.format_address(chat_chain.row_address(row))}))
+            text="The earlier exchange.", covers={"to": address}, told=[address] if prior == "owner" else None))
         assert result["ok"], result
     ds.append(tmp_path, "chat", _event_row("harbor", "one", 2, "Ann", text="Still waiting for consideration."))
     group = _event_group(view(tmp_path))

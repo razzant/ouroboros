@@ -1,0 +1,68 @@
+{
+  "answers": {
+    "/api/reset": {},
+    "/api/ui/contributions": {
+      "contributions": [
+        {
+          "key": "browser_speech:stt",
+          "skill": "browser_speech",
+          "skill_label": "Browser speech",
+          "label": "Browser speech",
+          "provides": "stt",
+          "runtime": "server",
+          "route_url": "/api/extensions/browser_speech/stt",
+          "formats": ["audio/webm", "audio/mp4"],
+          "destination": "host",
+          "revision": "1"
+        },
+        {
+          "key": "device_voice:tts",
+          "skill": "device_voice",
+          "skill_label": "Device voice",
+          "label": "This device",
+          "provides": "tts",
+          "runtime": "client",
+          "destination": "device",
+          "revision": "1"
+        },
+        {
+          "key": "live_conversation:call",
+          "skill": "live_conversation",
+          "skill_label": "Calls (beta)",
+          "label": "Live Conversation",
+          "kind": "live_conversation",
+          "provides": "conversation",
+          "placement": "providers",
+          "revision": "1"
+        }
+      ],
+      "offers": {},
+      "preferences": {"voice": {"stt": "browser_speech:stt", "tts": "device_voice:tts", "tts_voice": "samantha"}},
+      "voice": {},
+      "icons": [],
+      "problems": {}
+    }
+  },
+  "screens": {
+    "about": {
+      "state": {
+        "bg_consciousness_state": {
+          "enabled": true,
+          "level": "act",
+          "status": "waiting",
+          "detail": "Waiting",
+          "position": "Also on its own and in places",
+          "position_short": "Also on its own"
+        },
+        "accounting": {"available": true}
+      },
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"computer\"]"],
+        ["tap", "#page-settings [data-setting-row=\"computer:about\"]"],
+        ["tap", "text:More: reset all data"]
+      ]
+    }
+  }
+}

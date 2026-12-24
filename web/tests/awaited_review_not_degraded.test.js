@@ -131,11 +131,11 @@ test('a late PASS repaints the finished card with the current outcome its reload
     assert.deepEqual(summarizeChatLiveEvent(event), live, 'a replayed event paints the same outcome again');
 });
 
-test('an independent receipt_absent stays through a late PASS as a detail: Done and its own cause', () => {
+test('an independent receipt_absent stays through a late PASS as a detail: Done, said in Details and on no line', () => {
     const outcome = lateOutcome(['receipt_absent']);
     const live = summarizeChatLiveEvent(lateEvent(outcome));
     assert.deepEqual([live.phase, live.headline, live.body, live.activityPreview],
-        ['done', 'Done', TASK_CAUSE_PHRASES.receipt_absent, TASK_CAUSE_PHRASES.receipt_absent]);
+        ['done', 'Done', TASK_CAUSE_PHRASES.receipt_absent, undefined]);
     assert.equal(taskPresentation(taskTerminalPhase(outcome)).phase, outcome.outcome_phase, 'host phase twin');
 });
 

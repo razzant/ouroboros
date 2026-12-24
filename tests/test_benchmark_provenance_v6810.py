@@ -253,7 +253,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "option_index_required": (False, "gateway/task_decision.py quiz-answer HTTP 400 validation; an owner-UI refusal, never a trial rail"),
     "action_invalid": (False, "gateway/task_decision.py rejects an unknown owner decision action (HTTP 400); no task transition"),
     "close_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for closure (HTTP 400); no task transition"),
-    "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text or exceeds 2000 characters (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
+    "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
     "quiz_close_failed": (False, "gateway/task_decision.py closure ingress failed (HTTP 503); question delivery may remain owed, but no task attempt was truncated"),
     "dismiss_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for the owner's removal of an unknown delivery (HTTP 400); no task transition"),
     "quiz_dismiss_failed": (False, "gateway/task_decision.py removal ingress failed (HTTP 503); the answer and its unknown delivery stay as recorded, no task attempt was truncated"),
@@ -314,10 +314,6 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "decision_family_not_served": (False, "gateway/task_decision.py ingress refusal (501)"),
     "malformed_decision_id": (False, "gateway/task_decision.py ingress refusal (400)"),
     "comment_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
-    "comment_too_long": (
-        False,
-        "gateway/task_decision.py verbatim-comment refusal (400) — refuses instead of truncating",
-    ),
     "option_index_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
     # #4247 (a question answered with a file, and the bridge's rejoin after an unknown outcome): HTTP replies on the
     # owner-answer ingress; the asking task keeps waiting or running as it was, so no trial ends with any of them.

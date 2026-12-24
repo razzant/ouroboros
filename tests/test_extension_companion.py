@@ -3781,7 +3781,8 @@ def test_windows_companion_start_does_not_request_console_process_group(tmp_path
     monkeypatch.setattr("ouroboros.extension_companion.close_job", lambda _job: None)
 
     def fake_popen(command, **kwargs):
-        captured.update(kwargs)
+        if command[0] != "ps":  # the custody record asks ps about the pid, in this process's own environment
+            captured.update(kwargs)
         return FakeProcess()
 
     monkeypatch.setattr("ouroboros.extension_companion.subprocess.Popen", fake_popen)

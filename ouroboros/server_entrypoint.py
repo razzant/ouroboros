@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import errno
 import gc
@@ -179,14 +179,28 @@ def unisolated_test_root(root: pathlib.Path) -> bool:
             and same_location(root, pathlib.Path.home() / "Ouroboros" / "data"))
 
 
+def root_is_served_by(data_dir: pathlib.Path, pid: int) -> bool:
+    """Whether ``pid`` is the server that holds this data root now: the kernel says its lock is held, and the holder's
+    stamp names that PID. A free lock, taken here for an instant and given back, or an unreadable one is no."""
+    from ouroboros.platform_layer import file_lock_exclusive_nb, file_unlock
+
+    with suppress(OSError), open(pathlib.Path(data_dir) / "state" / SERVER_LOCK_NAME, "rb+", buffering=0) as lock:
+        try:
+            file_lock_exclusive_nb(lock.fileno())
+            file_unlock(lock.fileno())
+        except OSError as exc:
+            return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and lock.read(64).strip() == b"pid=%d" % pid
+    return False
+
+
 def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, reset_launch: ResetLaunch | None = None) -> bool:
     """Hold this process's exclusive admission to ``data_dir`` until the process exits.
 
     One kernel lock on the fixed ``<data>/state/server.lock`` (``flock`` / ``LockFileEx``)
     is the authority: whatever repository, PID file, port or process record a second
-    server uses, it cannot hold the same data root at once. The file's existence, PID
-    stamp and age prove nothing, so the inode is never unlinked or replaced and no stale
-    fallback exists. The descriptor is not inherited across exec/spawn, a forked child
+    server uses, it cannot hold the same data root at once. Without the lock the file's
+    existence, PID stamp and age prove nothing, so the inode is never unlinked or replaced
+    and no stale fallback exists. The descriptor is not inherited across exec/spawn, a forked child
     closes its copy without unlocking the shared description, and listener or lifespan
     teardown keeps it: the restart cleanup that follows still owns the root. The call
     that admits returns True; repeating it for the same root is a no-op (False). A
@@ -228,7 +242,7 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
                 raise ServerAdmissionRefused(
                     f"kernel file locks are unavailable at {lock_path} (errno {exc.errno}): admission "
                     "cannot be proven, so this server does not start on that data directory") from exc
-        try:  # informational only; the kernel hold is the admission
+        try:  # names the holder beside the held lock (``root_is_served_by``); the kernel hold is the admission
             os.ftruncate(fd, 0)
             os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
         except OSError:

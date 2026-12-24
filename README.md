@@ -371,7 +371,7 @@ ouroboros schedule add --name status-report --cron "*/5 * * * *" --until "<futur
 ouroboros schedule list
 ```
 
-External workspaces may be ordinary folders or separate Git worktrees, outside Ouroboros's repository and data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it verifies this installation's recorded IPv4 loopback server. This includes `localhost` at the recorded port, selected via `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. A source `run --start` that just launched a server it cannot verify refuses relative paths before sending the task. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
+External workspaces may be ordinary folders or separate Git worktrees, outside Ouroboros's repository and data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it verifies this installation's recorded IPv4 loopback server. This includes `localhost` at the recorded port, selected via `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. A source `run --start` that just launched a server it cannot verify refuses relative paths before sending the task. A relative name in `--prompt-file`, `--patch-out` or `--result-json-out` means the folder you run the command in, for packaged runs too; the command of an app older than 7.14.0 asks for absolute paths there. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
 
 ##### Talk in a terminal
 
@@ -567,7 +567,7 @@ The full component map, data flow, API surface, storage layout, safety boundary,
 | `/panic` | Stop the runtime and its managed processes immediately. |
 | `/restart` | Restart without automatically resuming the active owner task. |
 | `/status` | Show workers, task queue, and budget state. |
-| `/evolve on\|off` | Start or stop autonomous evolution. |
+| `/evolve on\|off` | Start or stop autonomous evolution (`/evolve pause` stops it too). |
 | `/review` | Queue a deep constitutional and architectural self-review. |
 | `/bg start\|stop\|status` | Control background consciousness. |
 
