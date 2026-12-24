@@ -246,7 +246,7 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
                 raise ServerAdmissionRefused(
                     f"kernel file locks are unavailable at {lock_path} (errno {exc.errno}): admission "
                     "cannot be proven, so this server does not start on that data directory") from exc
-        try:  # informational only; the kernel hold is the admission
+        try:  # names the holder beside the held lock (``root_is_served_by``); the kernel hold is the admission
             os.ftruncate(fd, 0)
             os.write(fd, f"pid={os.getpid()}\n".encode("ascii"))
         except OSError:
