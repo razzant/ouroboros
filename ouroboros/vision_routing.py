@@ -1158,8 +1158,9 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     ``(message, cost)``. Auto and Inline only: Caption and Off never send pixels.
     Left out are the images not known to pass on this route, or all of them: when each is
     known, when a 404 speaks for the route (no endpoint of it takes such a request any more),
-    and when a number of images it never answered since may be the reason, not the newest one,
-    which the mind has just opened to see. What is left out is task memory,
+    after a server error, which speaks of no image, and when a number of images it never
+    answered since may be the reason, not the newest one, which the mind has just opened
+    to see. What is left out is task memory,
     ephemeral while the retry runs: the projection replaces only it (Auto: a caption from
     a route that did not refuse it, else a marker; Inline: a marker) and quotes the
     provider. The retry re-measures the fit and
@@ -1179,8 +1180,8 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
     route, images, answered = image_route_key(*binding), refusal.pop("digests"), usage.get(ANSWERED_IMAGES_KEY) or {}
-    known = () if refusal["status"] == 404 else answered.get(route) or ()
-    if refusal["status"] < 500 and any(
+    known = () if refusal["status"] == 404 or refusal["status"] >= 500 else answered.get(route) or ()
+    if known and any(
             item.get("new") and item["status"] < 500 and len(known) < item["images"]
             for item in (usage.get(REFUSED_IMAGES_KEY) or {}).get(route, {}).values()):
         known = ()  # an earlier refusal here had more images than this route has answered with since

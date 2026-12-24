@@ -533,21 +533,19 @@ def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(
     assert vr.refusal_check(ctx.accumulated_usage, [DIGEST_A], alone=True)(MAIN)
 
 
-@pytest.mark.parametrize("known,seen", [((IMAGE_A, IMAGE_C), set()), ((IMAGE_A,), {DIGEST_A})],
-                         ids=["all-known", "one-new"])
-def test_a_spent_server_failure_is_answered_without_an_image_and_blames_none(root, monkeypatch, known, seen):
+@pytest.mark.parametrize("known", [(IMAGE_A, IMAGE_C), (IMAGE_A,)], ids=["all-known", "one-new"])
+def test_a_spent_server_failure_is_answered_without_any_image_and_blames_none(root, monkeypatch, known):
     """A server whose image part broke while its text part lives (a local one started again without its projector)
-    still answers. Which image it was, or whether any, nobody knows, and the words say so."""
+    still answers this very round. Which image it was, or whether any, nobody knows, and the words say so."""
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", CAPTIONER)
     progress: list = []
     provider, ctx = _answered_with(root, *known, progress=progress)
-    provider.answer = _refuse_images(lambda: _ProviderError(503, "upstream overloaded", "server_error"), only=DIGEST_C)
+    provider.answer = _refuse_images(lambda: _ProviderError(503, "upstream overloaded", "server_error"))
     ctx.messages = _messages(IMAGE_A, IMAGE_C)
     both = {DIGEST_A, DIGEST_C}
-    assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx) == both - seen
-    assert provider.sent == [both] * (len(provider.sent) - 1) + [seen]
-    words = f"not known to be the cause; {'this one' if seen else 'none of them'} was new since its last answer (HTTP 503"
-    assert provider.texts[-1].count(words) == len(both - seen)
+    assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx) == both
+    assert provider.sent == [both] * (len(provider.sent) - 1) + [frozenset()]
+    assert provider.texts[-1].count("not known to be the cause (HTTP 503") == 2
     assert "not known to be the cause (HTTP 503" in progress[0]
 
 
