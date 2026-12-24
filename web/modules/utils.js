@@ -232,24 +232,25 @@ export function savedTerminalRowNote(row) {
 
 /**
  * A `<textarea>` hands a text back with every line break as \n and nothing else changed (HTML "API value"; measured in
- * Chromium, WebKit and Firefox: a NUL and control signs come back as they were). So the breaks are put back: `kept` is
- * the exact text before this change, `shown` what the field holds after it, the same text with one stretch replaced. A
- * break outside that stretch stays what it was (an Excel table has \r\n rows and bare \n inside its cells); a new one
- * takes the break before it, else the one after it, else the first of `original`, the text as it was read. Everything
- * undone, the field shows that text again, and it is that text again.
+ * Chromium, WebKit and Firefox: a NUL and control signs come back as they were). So the breaks are put back: `original`
+ * is the text as it was read, `kept` the exact text before this change, `shown` what the field holds after it, the same
+ * text with one stretch replaced. Nearly every file has one kind of break, and every break is that one. In a file that
+ * mixes them (an Excel table has \r\n rows and bare \n inside its cells) a break outside the stretch stays what it was;
+ * a new one takes the break before it, else the one after it. Everything undone, the text is the original again.
  */
 export function keepLineBreaks(kept, shown, original = kept) {
-    const plainOf = (text) => text.replace(/\r\n?/g, '\n');
+    const breaksOf = (text) => text.match(/\r\n|\r|\n/g) || [], plainOf = (text) => text.replace(/\r\n?/g, '\n');
+    const read = breaksOf(original), first = read[0] ?? '\n';
+    if (read.every((one) => one === first)) return shown.replace(/\n/g, first);
     if (shown === plainOf(original)) return original;
-    const breaks = kept.match(/\r\n|\r|\n/g) || [];
-    const plain = plainOf(kept);
+    const breaks = breaksOf(kept), plain = plainOf(kept);
     const count = (text) => text.split('\n').length - 1;
     const all = count(shown), room = Math.min(plain.length, shown.length);
     let head = 0, tail = 0;
     while (head < room && plain[head] === shown[head]) head += 1;
     while (tail < room - head && plain.at(-1 - tail) === shown.at(-1 - tail)) tail += 1;
     const before = count(shown.slice(0, head)), after = count(shown.slice(shown.length - tail));
-    const near = breaks[before - 1] ?? breaks[breaks.length - after] ?? original.match(/\r\n?|\n/)?.[0] ?? '\n';
+    const near = breaks[before - 1] ?? breaks[breaks.length - after] ?? first;
     let at = 0, last = '';
     return shown.replace(/\n/g, (_, where) => {
         const own = all === breaks.length || at < before ? breaks[at]

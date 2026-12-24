@@ -79,8 +79,8 @@ def _get_file_browser_root(request: Request) -> pathlib.Path:
             "when the server is accessed over network."
         )
     if not root_dir.is_dir():  # an unplugged disk: another folder in its place would answer to the same paths
-        raise ValueError(f"The Files folder is not available: {root_dir}. Connect it and refresh, or change "
-                         "OUROBOROS_FILE_BROWSER_DEFAULT.")
+        raise ValueError(f"The Files folder is not available: {root_dir}. Connect it and press Refresh, or change "
+                         "OUROBOROS_FILE_BROWSER_DEFAULT (settings.json or the environment).")
     return root_dir
 
 
@@ -690,7 +690,7 @@ async def api_files_delete(request: Request) -> JSONResponse:
         if not target.exists():
             return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
         if payload.get("type") not in (None, "dir" if target.is_dir() else "file"):  # agreed to one file, never a tree
-            return json_error("This entry changed since the folder was listed. Refresh and try again.", status=409)
+            return json_error("Nothing was deleted. This entry changed since the folder was listed; press Refresh.", status=409)
 
         rel = _relative_path(root_dir, target)
         if target.is_symlink():

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createLayerStack } from '../modules/layers.js';
 import { filesPageTemplate } from '../modules/files.js';
-import { factText, markNote, say, sizeLine } from '../modules/files_say.js';
+import { factText, markNote, requestFailed, say, sizeLine } from '../modules/files_say.js';
 import { SHELL_ICONS } from '../modules/page_icons.js';
 import { escapeHtmlAttr, keepLineBreaks } from '../modules/utils.js';
 import { Stub } from './helpers/settings_dom.js';
@@ -356,6 +356,34 @@ test('a Files dialog takes its tone from its caller, never from its words', asyn
     await context.deleteSelectedEntry();
     assert.deepEqual(asked.map((options) => options.danger), [true, false, true]);
     assert.doesNotMatch(source, /danger:\s*\/[^/]+\/i?\.test\(/, 'no tone guessed from a label');
+});
+
+test('files dropped together: a taken name leaves the others their turn, and what did not land is named with its reason', async () => {
+    const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
+    const drop = async (...names) => {
+        const said = [], done = [], tried = [];
+        const context = vm.createContext({
+            say, requestFailed, viewRequest: 0, draftRevision: 0, state: { path: 'Reports' }, canLeaveEditor: async () => true,
+            showStatus: (what, tone = 'muted', params = {}) => said.push([factText(typeof what === 'string' ? say(what, params) : what), tone]),
+            finishFileOperation: async (_view, { message, path }) => done.push([factText(message), path]),
+            putNew: async (folder, file) => {
+                tried.push(file.name);
+                if (file.name.startsWith('taken')) throw Object.assign(new Error('raw'), { status: 409, body: { code: 'path_already_exists', name: file.name } });
+                return { path: `${folder}/${file.name}` };
+            },
+        });
+        vm.runInContext(source.match(/    async function uploadFiles\([\s\S]+?\n    \}/)[0], context);
+        const thrown = await context.uploadFiles(names.map((name) => ({ name }))).then(() => null, (error) => error);
+        return { said: said.at(-1), done, tried, thrown };
+    };
+    assert.deepEqual(await drop('a', 'taken 1', 'b', 'taken 2'), {
+        tried: ['a', 'taken 1', 'b', 'taken 2'], done: [['Upload complete: a, b in Reports.', 'Reports/b']], thrown: null,
+        said: ['Uploaded 2 of 4. Not uploaded: taken 1, taken 2. Request failed: File already exists: taken 1', 'error'],
+    });
+    const none = await drop('taken 1', 'taken 2');
+    assert.deepEqual([none.done, none.said[0]], [[], 'Uploaded 0 of 2. Not uploaded: taken 1, taken 2. Request failed: File already exists: taken 1']);
+    const alone = await drop('taken 1');
+    assert.deepEqual([alone.thrown?.status, alone.done], [409, []], 'one file alone fails as it always did');
 });
 
 test('Delete names the row pressed, letter for letter, and the kind its question named', async () => {

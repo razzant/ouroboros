@@ -654,8 +654,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const filename = path.split('/').filter(Boolean).pop() || 'download';
         const result = await downloadViaHostBridge(url, filename, { openExternal });
         if (!result.native) return;
-        if (openExternal) showStatus('Opened {name} externally.', 'success', { name: filename });
-        else showStatus('{name} saved to {path}.', 'success', { name: filename, path: result.path || say('Downloads') });  // the host's real path as it came
+        const saved = { name: filename, path: result.path || say('Downloads') };  // the host's real path as it came
+        if (openExternal) showStatus('Opened a copy of {name}, saved to {path}. Changes made there stay in that copy.', 'success', saved);
+        else showStatus('{name} saved to {path}.', 'success', saved);
     }
 
     async function createDirectory() {
@@ -758,26 +759,29 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
         const uploadPath = state.path || '.';
         const view = { request: viewRequest, revision: draftRevision };
-        const names = [];
-        let uploaded = null, failed = null;
+        const landed = [], left = [];
+        let uploaded = null, why = null;
 
-        for (const file of files) {
+        for (const file of files) {  // one that cannot land, a taken name, leaves the others their turn
             showStatus('Uploading {name} into {path}…', 'muted', { name: file.name, path: uploadPath });
             try {
                 uploaded = await putNew(uploadPath, file);
-                names.push(file.name);
+                landed.push(file.name);
             } catch (error) {
-                failed = error;
-                break;
+                left.push(file.name);
+                why ??= error;
             }
         }
 
-        // What landed before a failure is in the folder: its list says so, then the failure says itself.
-        if (names.length) await finishFileOperation(view, {
+        // What landed is in the folder: its list says so first, then what did not and the first reason.
+        if (landed.length) await finishFileOperation(view, {
             directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: say('Upload complete: {names} in {path}.', { names: names.join(', '), path: uploadPath }),
+            message: say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
         });
-        if (failed) throw failed;
+        if (!left.length) return;
+        if (files.length > 1) showStatus([say('Uploaded {done} of {all}. Not uploaded: {names}.', { done: landed.length, all: files.length, names: left.join(', ') }),
+            requestFailed(why, 'File already exists: {name}')], 'error');
+        else throw why;
     }
 
     async function saveCurrentFile() {

@@ -210,7 +210,8 @@ MARKED = "Отчёт <b>x {name} {detail} $& $1.txt"
 LEAKS = ("Отчёт", "<b>", "$&", "$1")  # in no key and no context a page reports: a report names a template, never a name
 SENTINEL = "ПЕРЕПИСАНО ОВЕРЛЕЕМ"
 # Words of Files an install in Russian knows. Left out on purpose: "File already exists: {name}",
-# "Uploading {name} into {path}…" and "Opened {name} externally." (templates its memory lacks).
+# "Uploading {name} into {path}…" and COPY_OPENED (templates its memory lacks).
+COPY_OPENED = "Opened a copy of {name}, saved to {path}. Changes made there stay in that copy."
 RU = {
     "Request failed: {detail}": "Запрос не выполнен: {detail}",
     "Path already exists: {name}": "Путь уже существует: {name}",
@@ -394,7 +395,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             page.locator("#files-download").click()
             expect(page.locator("#files-preview-status")).to_contain_text("saved to /Downloads/sample.txt")
             page.locator("#files-open-external").click()
-            expect(page.locator("#files-preview-status")).to_contain_text("Opened sample.txt externally")
+            expect(page.locator("#files-preview-status")).to_have_text(COPY_OPENED.format(name="sample.txt", path="/Downloads/sample.txt"))
             _same_draft(page, "Draft before save\nKeep this text.", [2, 8])
             assert page.evaluate("window.downloadCalls.map(call => call[2])") == [False, True]
 
@@ -814,9 +815,9 @@ def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_h
     page.locator("#files-download").click()
     expect(status).to_have_text("sample.txt сохранён в Загрузки.")
     page.locator("#files-open-external").click()
-    expect(status).to_have_text("Opened sample.txt externally.")
+    expect(status).to_have_text(COPY_OPENED.format(name="sample.txt", path="Загрузки"))
     asked = _asked_for(_reported(page, posted), leaks=LEAKS + ("Мои файлы", "sample copy"))
-    assert asked["Opened {name} externally."] == {"source": "Opened {name} externally.", "params": ["name"]}
+    assert asked[COPY_OPENED] == {"source": COPY_OPENED, "params": ["name", "path"]}
 
 
 def test_files_refresh_says_the_mounted_note_and_mobile_back_preserves_the_folder_name(files_ui):
