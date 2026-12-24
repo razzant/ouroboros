@@ -997,16 +997,16 @@ def _with_transport(label: str, row: Mapping[str, Any]) -> str:
 
 
 def _ouroboros_author(row: Mapping[str, Any], **extra: str) -> dict[str, Any]:
-    """My own outward row, under the work that sent it (its task, else its delivery's ``transport.origin``); private
-    Presence contact names its audience in the label every header prints. An arrival from my own account has no
-    recorded sending work (its ``task_id`` is the turn it woke) and never reaches here."""
+    """My own outward row, under the work that sent it (its task, else its delivery's ``transport.origin``) and, for a
+    turn of my consciousness, that focus; private Presence contact names its audience in the label every header prints.
+    An arrival from my own account has no recorded sending work (its ``task_id`` is the turn it woke) and never reaches
+    here."""
     work = _text(row.get("task_id")) or _text(_mapping(_mapping(row.get("transport")).get("origin")).get("task_id"))
-    label = _with_transport("Ouroboros" + (f" (task {work})" if work else ""), row) + (
+    focus = {"focus": "consciousness"} if _text(row.get("initiator")) == "consciousness" else {}
+    under = ", ".join([*focus.values(), *([f"task {work}"] if work else [])])
+    label = _with_transport("Ouroboros" + (f" ({under})" if under else ""), row) + (
         ", privately to the owner" if private_contact(row) else "")
-    author: dict[str, Any] = {"kind": "ouroboros", "label": label, **extra}
-    if _text(row.get("initiator")) == "consciousness":
-        author["focus"] = "consciousness"
-    return author
+    return {"kind": "ouroboros", "label": label, **focus, **extra}
 
 
 def _child_author(task_id: Any, parent: Any, root: Any, role: Any = "", **extra: str) -> dict[str, Any]:

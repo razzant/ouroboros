@@ -161,8 +161,8 @@ def chat_history_page_text(text: str) -> str:
 
 
 def _chat_history_renderer(root: pathlib.Path | None) -> Callable[[Mapping[str, Any]], str]:
-    """The row's text a search reads and a page shows (a signed Project notice behind its issuer and exact address),
-    its renderer resolved once for a whole read."""
+    """The row's text a search reads (a signed Project notice behind its issuer and exact address, which its page
+    heading says), its renderer resolved once for a whole read."""
     from ouroboros.dialogue_provenance import dialogue_text, row_author
     from ouroboros.host_notice import project_notice_skill
 
@@ -662,7 +662,7 @@ class Memory:
             # (v6.32.0, BIBLE P1), A2A aside; a room's focus is the passive context's alone (``memory_view.render_room``).
             # A search's token binds every match before the cut (``_chat_history_snapshot_id``): its rendered text in
             # stored order, then its coordinate in reading order.
-            fingerprint, card_text, seqs = hashlib.sha256(), {}, {} if search else None
+            fingerprint, card_text, seqs = hashlib.sha256(), {}, {}
 
             def on_match(entry: Mapping[str, Any], text: str) -> None:
                 data = text.encode("utf-8", "surrogatepass")
@@ -689,11 +689,10 @@ class Memory:
                 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
                 entries = in_reading_order(entries, rooms_read_by_time(self.drive_root, entries))
 
-            if seqs is not None:
-                for row in entries:
-                    fingerprint.update(b"%d\n" % seqs[id(row)])
+            for row in entries if search else ():
+                fingerprint.update(b"%d\n" % seqs[id(row)])
             current_snapshot = _chat_history_snapshot_id(
-                coverage, filters, search, matches_sha256=fingerprint.hexdigest() if seqs is not None else "")
+                coverage, filters, search, matches_sha256=fingerprint.hexdigest() if search else "")
             requested_snapshot = str(snapshot or "").strip().lower()
             snapshot_stable = bool(coverage.get("snapshot_stable"))
             if requested_snapshot and (
@@ -742,8 +741,10 @@ class Memory:
                         + pagination_note + gap_note
                     )
                 return "(no messages matching query)." + pagination_note
-            lines = [self._format_chat_line(e, compact=False, root=self.drive_root, raw_text=card_text.get(id(e)))
-                     for e in entries]
+            from ouroboros.dialogue_recall import signed_rows  # the words reader's own heading over whole rows
+
+            lines, notes = signed_rows(self.drive_root, [(seqs[id(row)], row) for row in entries], card_text)
+            gap_note += "".join(f" Note: {note}." for note in notes)
             if gaps:
                 header = (
                     f"Showing {len(entries)} of {total} observed messages; "
@@ -774,7 +775,7 @@ class Memory:
         every row instead (and ``skip`` is the caller's to apply). ``stamp_matches``, ``predicate``'s own date check
         (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
         A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
-        ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row (not on ``newest``).
+        ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row.
         Question recovery supplies its own ``upper`` and proves consolidation coverage separately on a miss.
         """
         from ouroboros import chat_chain, dialogue_store as ds
@@ -783,7 +784,7 @@ class Memory:
             upper = ds.stream_end(self.drive_root, "chat")
         imported = ds.range_coverage(self.drive_root, "chat", upper=upper)
         shown: set = set()  # what a Project read through the appearance index may lack (``room_appearances.read_gaps``)
-        tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip)
+        tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip, coordinates=coordinates)
                 if newest > 0 and exclude_a2a and predicate is None and room_id is None else None)
         if tail is None:
             # An unfinished import can still insert below the frozen end while index pages are being read.
@@ -910,43 +911,6 @@ class Memory:
                              "archives_bounded": bool(coverage.get("archives_bounded")) and len(calls) < int(want)})
         coverage["quota_met"] = int(coverage.get("matched") or 0) >= int(want)
         return shown, coverage
-
-    @staticmethod
-    def _format_chat_line(
-        e: Dict[str, Any], *, compact: bool, include_room_label: bool = False,
-        room_resolver: Any = None, root: pathlib.Path | None = None, raw_text: str | None = None,
-    ) -> str:
-        room_prefix = ""
-        if include_room_label:
-            if room_resolver is None:
-                from ouroboros.dialogue_provenance import RoomLabelResolver
-
-                room_resolver = RoomLabelResolver()
-            room_prefix = f"[room={room_resolver.label(e)}] "
-
-        dir_raw = str(e.get("direction", "")).lower()
-        ts_full = str(e.get("ts", ""))
-        ts = (ts_full[11:16] if len(ts_full) >= 16 else "") if compact else ts_full[:16]
-        if raw_text is None:
-            raw_text = _chat_history_renderer(root)(e)
-        if dir_raw in ("out", "outgoing"):
-            from ouroboros.dialogue_provenance import dialogue_provenance
-
-            provenance = dialogue_provenance(e) if e.get("transport") else ""
-            if provenance:
-                raw_text = f"[{provenance}] {raw_text}"
-            return f"→ {ts} {room_prefix}{raw_text}" if compact else f"→ [{ts}] {room_prefix}{raw_text}"
-        if dir_raw == "system":
-            entry_type = str(e.get("type", "")).strip() or "system"
-            if isinstance(e.get("transport"), dict) and e["transport"].get("delivery"):
-                from ouroboros.dialogue_provenance import dialogue_provenance
-
-                raw_text = f"[{dialogue_provenance(e)}] {raw_text}"
-            return f"📋 {ts} {room_prefix}[{entry_type}] {raw_text}" if compact else f"📋 [{ts}] {room_prefix}[{entry_type}] {raw_text}"
-        from ouroboros.dialogue_provenance import dialogue_author
-
-        username = dialogue_author(e)
-        return f"← {ts} {room_prefix}[{username}] {raw_text}" if compact else f"← [{ts}] {room_prefix}[{username}] {raw_text}"
 
     def recent_activity_sections(
         self, task_id: str, *, own_drive: Optional["Memory"] = None,

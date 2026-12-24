@@ -56,7 +56,6 @@ RECHECK_BOUND = 50_000
 EXCERPT_CHARS = 240  # the shown part of one field around its first match; the row's reader holds it whole
 ORDERS = ("newest", "oldest")
 VOICES = ("owner",)
-API_DOOR_NOTE = "API door, sender not recorded"
 OWNER_ACCOUNTS_UNREAD = "owner accounts unreadable: no place row is labelled as my human's"
 SPEAKER_WORDS = {"owner": "my human", "host": "host"}  # the mind's labels for those field speakers
 _CHUNK = 500  # SQL variables one statement names
@@ -64,7 +63,7 @@ _CHUNK = 500  # SQL variables one statement names
 WORDS_DESCRIPTION = (
     "Each item is one alternative (any may match): word prefixes that must all occur, in any order, in one field "
     "of one row (its text, a card's question, an option, the comment); a quoted part is an exact word or phrase. "
-    "search instead finds a literal piece of the rendered row (an id, a label, part of a word, text written "
+    "search instead finds a literal piece of the row's own text (an id, part of a word, text written "
     "without spaces).")
 
 
@@ -486,24 +485,30 @@ class Showing:
         return known
 
 
-def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineage: Mapping[str, Any]
-             ) -> Tuple[Dict[int, Dict[str, Any]], str]:
+def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineage: Mapping[str, Any],
+             note: str = "") -> Tuple[Dict[int, Dict[str, Any]], str]:
     """Each page row's author as ``memory_read(rows=true)`` names it: the lineage epoch with the row's stream
-    position, looked up once for the page."""
+    position, looked up once for the page. An outgoing row that no lineage field names is mine only by that epoch:
+    where it (``note``: ``_lineage``'s) or the position was not read, the row stays without an author, never mine."""
     from ouroboros import dialogue_positions as dp
-    from ouroboros.dialogue_provenance import row_author
+    from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR
+    from ouroboros.dialogue_provenance import _LINEAGE_FIELDS, row_author, warm_lineage
 
     gap, positions = "", {}
     if lineage.get("lineage_epoch") is not None:
         try:
             positions = {seq: found.pos for seq, found in dp.ordinals_of(root, "chat", [s for s, _r in pairs]).items()}
         except Exception as exc:
-            gap = f"lineage_positions_unknown ({type(exc).__name__}): rows before the lineage epoch are named without it"
+            gap = f"lineage_positions_unknown ({type(exc).__name__}): which rows stand before the lineage epoch was not read"
+    warm_lineage(lineage, [(row, positions.get(seq)) for seq, row in pairs])  # old rows' tasks in one read
     plain = {key: value for key, value in lineage.items() if key == "owner_accounts"}
     out = {}
     for seq, row in pairs:
         pos = positions.get(seq)
         out[seq] = row_author(row, pos=pos, **lineage) if pos is not None else row_author(row, **plain)
+        if (note or gap) and out[seq]["kind"] == "ouroboros" and row.get("direction") != "in" and not any(
+                str(row.get(key) or "").strip() for key in _LINEAGE_FIELDS):
+            out[seq] = {"kind": "unattributed", "label": LINEAGE_UNREAD_AUTHOR}
     return out, gap
 
 
@@ -513,7 +518,7 @@ def label_authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]]
     ``memory_read(rows=true)`` names them): the places' owner accounts, the lineage epoch and each row's stream
     position. ``(authors by seq, notes)``; the notes say what could not be read."""
     lineage, note = _lineage(root)
-    authors, gap = _authors(root, pairs, lineage)
+    authors, gap = _authors(root, pairs, lineage, note)
     unread = [] if "owner_accounts" in lineage else [OWNER_ACCOUNTS_UNREAD]
     return authors, unread + [item for item in (note, gap) if item]
 
@@ -537,8 +542,7 @@ def _lineage(root: pathlib.Path) -> Tuple[Dict[str, Any], str]:
         return keywords, ""
     db = store._current()
     if db is None:
-        return keywords, ("lineage epoch not read on this path (no current read-only chronicle index): rows from "
-                          "before it are named as their fields say")
+        return keywords, "lineage epoch not read on this path (no current read-only chronicle index)"
     try:
         receipt = ChronicleStore._state(db, "activation") or {}
     finally:
@@ -589,8 +593,8 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
 
     Keys: ``refused`` (a snapshot sentence, else ``None``); ``hits`` (each: ``row``, ``seq``, ``sha256``,
     ``address`` (the 12-digit form), ``written_chat``, ``rooms`` (showing now), ``reader_room``, ``reader``,
-    ``author``, ``api_door``, ``reply_to``, ``reply_unresolved``, ``matched``, ``fields`` (each ``name``,
-    ``text``, ``speaker`` (``author|asker|owner|closer|host``), ``label``), ``seals`` (``[(room, page)]``));
+    ``author``, ``reply_to``, ``reply_unresolved``, ``matched``, ``fields`` (each ``name``, ``text``,
+    ``speaker`` (``author|asker|owner|closer|host``), ``label``), ``seals`` (``[(room, page)]``));
     ``total`` (exact, else ``None``) and ``observed``; ``offset``, ``more``; ``gaps``, ``notes``, ``seal_gap``;
     ``snapshot`` (this page's token, ``None`` when the capture did not stabilize) and ``unstable`` (why not:
     ``edit``, ``rooms_unreadable``, ``import`` or ``import_failed``); ``path``.
@@ -689,7 +693,7 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
         gaps.append(UNSTABLE_GAP)
     page = hits_all[offset:offset + count]
     rooms_of = {seq: showing.rooms(row) for seq, row in page}
-    authors, lineage_gap = _authors(root, [(first_copies.get(seq, seq), row) for seq, row in page], lineage)
+    authors, lineage_gap = _authors(root, [(first_copies.get(seq, seq), row) for seq, row in page], lineage, lineage_note)
     if lineage_gap:
         notes.append(lineage_gap)
     wanted = [(chat, source_row_id(row)) for seq, row in page
@@ -703,13 +707,11 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
         reader_room = room if room is not None else (written if written in rooms else (rooms[0] if rooms else None))
         author = authors[first_copies.get(seq, seq)]
         reply = row.get("reply_to") if isinstance(row.get("reply_to"), Mapping) else {}
-        surface = row.get("client_surface") if isinstance(row.get("client_surface"), Mapping) else {}
         fields = fields_of(row)
         sha = source_row_id(row)
         hits.append({
             "row": row, "seq": seq, "sha256": sha, "address": address, "written_chat": written, "rooms": rooms,
             "reader_room": reader_room, "reader": _reader(reader_room, row, address), "author": author,
-            "api_door": surface.get("channel") == "api_command",
             "reply_to": str(reply.get("address") or ""), "reply_unresolved": bool(reply.get("unresolved")),
             "matched": judged.get(id(row), []),
             "fields": [{"name": field.name, "text": field.text, "speaker": field.speaker,
@@ -722,22 +724,57 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
     return result
 
 
-def _line(root: pathlib.Path, hit: Mapping[str, Any], query: WordQuery, rooms: Any) -> str:
+def row_speaker(row: Mapping[str, Any], author: Mapping[str, Any]) -> str:
+    """Who a history row is by (``author``: ``label_authors``' answer), a host row with its type, then the route,
+    delivery and door the row records, each said once. One line for ``chat_history`` and the outward ``/api/recall``."""
     from ouroboros.dialogue_provenance import dialogue_provenance
+
+    who = str(author.get("label") or "author not recorded")
+    if author.get("kind") == "host" and author.get("type"):  # before the route its label can end with
+        who = f"host ({author['type']}){who.removeprefix('host')}"
+    provenance = dialogue_provenance(row)
+    return who + (f" [{provenance}]" if provenance and provenance not in who else "")
+
+
+def row_signature(row: Mapping[str, Any], author: Mapping[str, Any], rooms: List[int], labels: Any) -> str:
+    """``<address, with the row's time> · <rooms> · <who>``: the one heading of a history row, in every mode of ``chat_history``.
+    ``rooms`` is where ``Showing`` shows the row now, ``labels`` a ``RoomLabelResolver``."""
+    from ouroboros.chat_chain import format_address, row_address
+
+    address = row_address(dict(row))
+    where = ", ".join(labels.label({"chat_id": chat}) for chat in rooms) or "no confirmed room"
+    if rooms and address["chat_id"] not in rooms:
+        where += f" (written in chat {address['chat_id']})"
+    when = "" if row.get("ts") else " · time not recorded"  # else the address says it, whole
+    first = str(version.get("address") or "") if isinstance(version := row.get("version_of"), Mapping) else ""
+    return f"{format_address(address)} · {where}{when} · {row_speaker(row, author)}" + (f" · later version of {first}" if first else "")
+
+
+def signed_rows(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], matched_text: Mapping[int, str]
+                ) -> Tuple[List[str], List[str]]:
+    """The ``(seq, row)`` pairs of a whole page (``chat_history`` without ``words``): each under the heading a words
+    read prints, its text beneath it and indented, so that no line quoted inside a text can pass for a row's heading.
+    ``matched_text`` holds by ``id`` a row's text as the search already read it. ``(entries, notes)``: the notes say
+    what could not be read about authors and rooms."""
+    from ouroboros.dialogue_provenance import RoomLabelResolver, dialogue_text
+
+    authors, notes = label_authors(root, pairs)
+    showing, labels = Showing(root, [row for _seq, row in pairs]), RoomLabelResolver(root)
+    rooms = {seq: showing.rooms(row) for seq, row in pairs}
+    labels.warm({chat for chats in rooms.values() for chat in chats})
+    entries = []
+    for seq, row in pairs:
+        text = matched_text.get(id(row))
+        body = dialogue_text(row, root=root) if text is None else text
+        entries.append(row_signature(row, authors[seq], rooms[seq], labels)
+                       + ("\n  " + body.replace("\n", "\n  ") if body else ""))
+    return entries, notes + ([showing.gap] if showing.gap else [])
+
+
+def _line(hit: Mapping[str, Any], query: WordQuery, rooms: Any) -> str:
     from ouroboros.peer_letter_reply import locator
 
-    row = hit["row"]
-    where = ", ".join(rooms.label({"chat_id": chat}) for chat in hit["rooms"]) or "no confirmed room"
-    if hit["rooms"] and hit["written_chat"] not in hit["rooms"]:
-        where += f" (written in chat {hit['written_chat']})"
-    who = str(hit["author"].get("label") or "author not recorded")
-    provenance = dialogue_provenance(row)
-    if provenance and provenance not in who:
-        who += f" [{provenance}]"
-    if hit["api_door"]:
-        who += f"; {API_DOOR_NOTE}"
-    head = f"{hit['address']} · {where} · {row.get('ts') or 'time not recorded'} · {who} · matched " + \
-        ", ".join(hit["matched"])
+    head = row_signature(hit["row"], hit["author"], hit["rooms"], rooms) + " · matched " + ", ".join(hit["matched"])
     if hit["reply_to"]:
         head += f" · replies to {locator({}, hit['reply_to'])}" + (" (not resolved)" if hit["reply_unresolved"] else "")
     for chat, page in hit["seals"]:
@@ -786,7 +823,7 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
     header += f" Read by {found['path']}."
     if hits:
         rooms = RoomLabelResolver(root)
-        header += "\n\n" + "\n".join(_line(root, hit, query, rooms) for hit in hits)
+        header += "\n\n" + "\n".join(_line(hit, query, rooms) for hit in hits)
     elif not found["observed"]:
         header += ("\n\n(no rows whose words match)" if found["total"] == 0 else
                    "\n\n(no matching rows in the readable part; absence is not established)")

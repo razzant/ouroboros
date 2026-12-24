@@ -179,15 +179,13 @@ def _author(root: Any, row: Dict[str, Any], seq: Any) -> str:
     author = row_author(row)  # "ouroboros" from its fields alone is only that reader's last rule, after the epoch's
     if author["kind"] != "ouroboros" or any(str(row.get(key) or "").strip() for key in _LINEAGE_FIELDS):
         return author["label"]  # its own fields name it, whatever the lineage epoch says
-    from ouroboros.dialogue_recall import OWNER_ACCOUNTS_UNREAD, label_authors
+    from ouroboros.dialogue_recall import label_authors
 
     try:
-        named, notes = label_authors(Path(root), [(seq, row)]) if type(seq) is int else ({}, ())
+        named, _notes = label_authors(Path(root), [(seq, row)]) if type(seq) is int else ({}, ())
     except Exception:  # an unread lineage stays that fact, never a failed read of the Reply
-        named, notes = {}, ()
-    if seq in named and all(note == OWNER_ACCOUNTS_UNREAD for note in notes):
-        return named[seq]["label"]
-    return LINEAGE_UNREAD_AUTHOR
+        named = {}
+    return named[seq]["label"] if seq in named else LINEAGE_UNREAD_AUTHOR
 
 
 def _proof(digest: str, text: str, chars: int) -> dict:

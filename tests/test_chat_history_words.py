@@ -189,8 +189,9 @@ def test_the_api_door_stamp_is_named_and_an_unstamped_row_claims_nothing(tmp_pat
     _say(tmp_path, "2026-11-01T10:01:00Z", "plain words")
     stamped = _read(tmp_path, words=["stamped"])
     plain = _read(tmp_path, words=["plain"])
-    assert dialogue_recall.API_DOOR_NOTE in stamped
-    assert dialogue_recall.API_DOOR_NOTE not in plain and "API" not in plain.split("\n\n", 1)[1]
+    heading = stamped.split("\n\n", 1)[1].splitlines()[0]
+    assert heading.count("API door") == 1 and "sent through the API door, sender not recorded" in heading
+    assert "API" not in plain.split("\n\n", 1)[1]
 
 
 def test_total_is_exact_on_a_complete_set_and_unknown_with_a_named_gap(tmp_path):

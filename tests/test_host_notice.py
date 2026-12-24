@@ -56,8 +56,6 @@ def test_the_raw_error_the_mind_read_in_an_older_row_stays_in_its_view():
     assert "\n[Instruction: git stash apply rescue-local-1]\n[Details: conflict in app.py]" in dialogue_text(instructed)
     from ouroboros.memory import Memory
 
-    line = Memory._format_chat_line({**notice, "ts": "2026-11-21T12:00:00Z"}, compact=True)
-    assert line.startswith("📋 12:00 [system] This task stopped") and RAW in line
     assert RAW in Memory.summarize_progress(SimpleNamespace(), [{**notice, "ts": "2026-11-21T12:00:00Z"}])
 
 

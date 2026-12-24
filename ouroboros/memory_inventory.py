@@ -115,17 +115,12 @@ _TRANSPORT_NESTED = {
                      "chat_type", "channel_type", "is_im", "is_mpim", "is_private", "visibility",  # who reads it
                      "workspace_name"),
 }
-# Bumped when ``row_meta``'s facts change (5: a transport keeps only what its readers read; 6: and the author
-# fact's; 7: the sending work, the conversation's name and audience, a finish's sentence and its fold, a project
-# closure notice's delivery; 8: provider id; 9: forwarded authorship and connector-facts digest; 10: the row's
-# ``kind`` stamp; 11: whole-row identity for a bound opening, including an answered card; 12: actor origin): a prefix of another
-# version is another source, read live until the maintenance job ``memory_tail`` refills it.
-# 13: an agent's note keeps its size and comparison facts on its literal body (``agent_note_text``), never the
-# neutral receipt fact, and is no owner source (``declared_author``).
-# 14: standalone host System rows keep ``role`` and ``card_row`` for lane placement.
+# Bumped when ``row_meta``'s facts change: a prefix of another version is another source, read live until the
+# maintenance job ``memory_tail`` refills it. 13: an agent's note keeps its size and comparison facts on its literal
+# body (``agent_note_text``), never the neutral receipt fact, and is no owner source (``declared_author``).
 # 15: a gist row's ``finish_attempt`` and ``wake_summary_own`` (``memory_view_work.gists``); a reply's author never.
-# 16: keep Main reply and schedule-report placement, the actor of a quiz close, and the exact ordinal suffix.
-_META_VERSION = 16
+# 17: the API door a row came through and the first row a later version names, both said in its heading.
+_META_VERSION = 17
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 
@@ -169,6 +164,11 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
                         "secret_outcome": {key: outcome[key] for key in ("event", "pluginName", "fields") if key in outcome}}
     elif row.get("type") == "quiz_closed" and quiz.get("closed_actor") in ("owner", "model"):
         meta["quiz"] = {"closed_actor": quiz["closed_actor"]}
+    # ``dialogue_provenance`` and ``memory_row_header`` say these from the facts alone, as from the whole row.
+    if isinstance(surface := row.get("client_surface"), dict) and surface.get("channel") == "api_command":
+        meta["client_surface"] = {"channel": "api_command"}
+    if isinstance(first := row.get("version_of"), dict) and first.get("address"):
+        meta["version_of"] = {"address": first["address"]}
     if isinstance(ref := row.get("reply_to"), dict):  # ``room_membership.reply_target_room`` reads these, a
         meta["reply_to"] = {key: ref[key] for key in _REPLY_FIELDS if key in ref}  # saved target by its address
     if str(row.get("direction") or "") == "in" or row.get("type") == "quiz_answer":
