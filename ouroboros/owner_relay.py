@@ -391,6 +391,20 @@ def relay_envelope(relay_id: str, quotes: list, *, chat_id: int, summary: str = 
     return {"relay_id": relay_id, **first, "quotes": visible, **({"summary": summary} if summary else {})}
 
 
+def _source_label(root, chat_id: int) -> str:
+    """The room a note without owner quotes came from, for its card: Main, else that Project's name. A registry
+    that cannot be read names no Project ("Project"): presentation never refuses the owner's words."""
+    if int(chat_id) == 1:
+        return "Main"
+    from ouroboros.projects_registry import list_reserved_projects
+    try:
+        return next((str(p.get("name") or "Project") for p in list_reserved_projects(root) if p.get("chat_id") == chat_id),
+                    "Main")
+    except Exception:
+        logging.getLogger(__name__).debug("Relay source label of chat %s unreadable", chat_id, exc_info=True)
+        return "Project"
+
+
 class RelayWriteUnconfirmed(OSError):
     """No append receipt; a negative read-back alone rules out a deliverable row."""
     row_visible: bool | None = None
@@ -412,13 +426,12 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
     """Dedupe and append under the mail lock; the caller revalidates a finish for a new or possibly readable quote.
     ``host_carried`` (``went_to``: "" for an addressed row) marks carriage to a member of its tree (``carry_to_members``):
     held and shown there, in no corpus, with no receipt and no return."""
-    from ouroboros.note_signature import note_room_label
     from ouroboros.owner_mailbox import _holds, _mailbox_path, iter_mail_records
     from ouroboros.task_custody import task_mail_lock
     from ouroboros.utils import append_jsonl, utc_now_iso
     path = _mailbox_path(Path(root), task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    label = {} if quotes else {"label": note_room_label(canonical_root or root, chat_id)}
+    label = {} if quotes else {"label": _source_label(canonical_root or root, chat_id)}
     quote_roots = {str(q["owner_row"].get("_owner_source_root") or "") for q in quotes}
     source_root = (quote_roots.pop() if len(quote_roots) == 1 else "") or str(canonical_root or root)
     entry = {"kind": KIND_RELAY, "msg_id": f"relay:{relay_id}:{task_id}", "ts": utc_now_iso(),
@@ -651,6 +664,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
+    from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.note_signature import note_head
     from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
@@ -735,7 +749,9 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         relays = getattr(ctx, "_open_relays", None)
         if not isinstance(relays, dict):
             ctx._open_relays = relays = {}
-        if entry["_relay_delivery"]:
+        room = (relay.get("source") or {}).get("chat_id") or 0
+        # A bare note from a place or a skill's call opens no way back: nobody there reads a message to my human.
+        if entry["_relay_delivery"] and (_relay_quotes(relay) or OWNER_ROOMS[0] <= int(room) <= OWNER_ROOMS[1]):
             relays[relay["relay_id"]] = copy.deepcopy(entry["_relay_delivery"])
         else:
             relays.pop(relay["relay_id"], None)
