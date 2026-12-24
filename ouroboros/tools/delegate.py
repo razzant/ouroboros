@@ -401,6 +401,15 @@ def _start_target(ctx, drive, actor, ceiling, payload_auth, token, mode, canonic
     return authority, preparation, record, refusal
 
 
+def _fresh_start_refusal(ctx: ToolContext, drive: Any, bound: MaxSecondsBound) -> Optional[ToolResult]:
+    """What stops a fresh start before it prepares anything: a time bound out of range, the work's own spent limit."""
+    if bound.refusal_code:
+        return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
+    if unread := spent_work_refusal(drive, str(ctx.task_id or "")):
+        return _fail("delegate_start", unread.pop("reason"), unread.pop("detail"), **unread)
+    return None
+
+
 def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = None,
                     retry_of: Optional[str] = None, root: Optional[str] = None,
                     bucket: Optional[str] = None, skill_name: Optional[str] = None,
@@ -423,11 +432,9 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
     if argument_refusal:
         return _replace_tool_result(argument_refusal, meta_updates={"operation_outcome": "completed_no_effect"})
     recovering, seconds_basis, bound_at = bool(retry_token), "", None  # a retry's first bound stays in its permission
-    if not recovering and (bound := bounded_max_seconds(ctx, max_seconds)).refusal_code:
-        return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
-    drive = custody.custody_root(ctx)
-    if not recovering and (unread := spent_work_refusal(drive, str(ctx.task_id or ""))):
-        return _fail("delegate_start", unread.pop("reason"), unread.pop("detail"), **unread)
+    drive, bound = custody.custody_root(ctx), None if recovering else bounded_max_seconds(ctx, max_seconds)
+    if bound and (refusal := _fresh_start_refusal(ctx, drive, bound)):
+        return refusal
     owned_project_id, project_persistent, readonly_root, registration_resolution = "", False, "", None
     invocation_id = snapshot_id = baseline_sha = target_root = authority_source = key = ""
     binding_fingerprint, held, beside, service, request_body = "", None, {}, None, None
