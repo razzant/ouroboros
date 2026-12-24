@@ -127,6 +127,20 @@ def subscription_ui():
                       "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_WEBSEARCH_MODEL")}},
     }
 
+    def read_settings():
+        """What a settings GET answers: the document with the read token of the roster in it, by the server's own rule
+        (a roster write without one is not sent), and '' for a roster that was never saved. A scenario that serves a
+        gateway's whole answer keeps that answer's token."""
+        from ouroboros.configured_subagents import SUBAGENTS_SETTING
+        from ouroboros.gateway.owner_settings import setting_tokens
+
+        meta = settings.get("_meta") or {}
+        tokens = meta.get("tokens") or {}
+        if SUBAGENTS_SETTING in tokens:
+            return settings
+        return {SUBAGENTS_SETTING: "", **settings,
+                "_meta": {**meta, "tokens": {**tokens, **setting_tokens(settings, (SUBAGENTS_SETTING,))}}}
+
     class Handler(SimpleHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -271,7 +285,7 @@ def subscription_ui():
                         "window": window_projection(WindowRecord("fixture", reserve=65536,
                             total=WindowLimit(window, "total", "user_setting") if window else None))}
             else:
-                body = settings
+                body = read_settings()
         elif path == "/api/review-pool":
             body = backend.get("review_pool", {"pool": [], "excluded": [], "last_executions": {},
                                                "row_costs": {}, "config_error": "", "migration": None})
@@ -425,7 +439,7 @@ def role_ui(subscription_ui):
             if retained := meta.get("retained_tier"):
                 saved[tiers] = retained.get("chosen", [])
             meta["role_options_saved"] = saved
-            result = settings
+            return route.fallback()  # the shared read, with the token of the roster it answers
         route.fulfill(content_type="application/json", body=json.dumps(result))
 
     ui["page"].route("**/api/settings", settings_route)

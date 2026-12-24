@@ -665,9 +665,9 @@ def test_an_ordinary_pending_start_lists_no_roster_row(tmp_path, monkeypatch):
 
 def test_an_answered_continue_with_its_predecessors_run_open_keeps_its_doors_and_says_its_own_outcome(
         tmp_path, monkeypatch):
-    """The earlier episode failed with a run nobody has settled; its Continue was admitted and answered.
+    """The earlier episode was cut off with a run nobody has settled; its Continue was admitted and answered.
     The work's episode is that answered Continue, so its card is the one the owner reads, and the word is that
-    episode's own, never the failed one's. The open run keeps the Pause and the single Stop its custody owner
+    episode's own, never the cut-off one's. The open run keeps the Pause and the single Stop its custody owner
     holds."""
     from ouroboros.gateway import work_projection
     from ouroboros.owner_continue import binding_sha
@@ -676,7 +676,7 @@ def test_an_answered_continue_with_its_predecessors_run_open_keeps_its_doors_and
 
     _tail_tree(tmp_path, monkeypatch, root_status="failed", chat_id=41)
     [before] = _snapshot(tmp_path)[1]["works"]
-    assert (before["episode"], before["outcome"]) == ({"task_id": "root-1", "live": False}, "failed")
+    assert (before["episode"], before["outcome"]) == ({"task_id": "root-1", "live": False}, "cancelled")
 
     binding = {"verb": "continue", "predecessor_task_id": "root-1", "successor_task_id": "root-1-c",
                "action_nonce": "nonce-1234"}
