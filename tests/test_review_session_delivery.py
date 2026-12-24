@@ -366,6 +366,50 @@ def test_registration_outlives_the_author_for_an_owed_read(tmp_path, registered_
     assert engine.removals == ["proj-new"] and len(ledger_rows(tmp_path)) == 1
 
 
+@pytest.mark.parametrize("reply", ["own", "foreign", "unidentified", "cancelled"])
+def test_one_shot_releases_only_a_proven_absence_while_the_seat_is_pending(tmp_path, registered_review, reply):
+    from ouroboros import review_ledger
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_operation import _collect_pending_row
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+    from tests._terminal_answer_pair import B_PATH, meta
+
+    engine, terminal = registered_review, registered_review.get_run
+
+    def read(rid, **kw):
+        if not engine.cancels:
+            return {"lastSeq": 2, "summary": {"state": "running", "id": rid, "waitingOnUser": True}}
+        if reply == "cancelled":
+            return terminal(rid, **kw)
+        error = ClaudexorUnavailable("http_404", "no such run", status_code=404)
+        if reply != "unidentified":
+            error.problem = {"context": {"storeId": engine.store_identity if reply == "own" else "other"}}
+        raise error
+
+    engine.get_run = read
+    engine.detail["summary"]["state"] = "cancelled"
+    engine.detail["primaryOutput"] = meta(B_PATH, engine.final, engine.final[:8])
+    request, slot, actor = _review_once(tmp_path, review_request_task_id(None))
+    record = review_ledger.build_wave_record({"triad_raw": [actor]}, surface="change").to_dict()
+    [seat] = record["rows"]
+    assert record["state"] == "pending" and seat["operation_state"] == "in_flight"
+    assert not actor["quorum_contribution"] and engine.cancels and not engine.removals
+    retire_review_registrations(tmp_path, {**record, "rows": [{**seat, "operation_id": "other"}]})
+    assert not engine.removals
+    retire_review_registrations(tmp_path, record)
+    retire_review_registrations(tmp_path, record)
+    row = custody.replay(tmp_path)["run-1"]
+    assert engine.removals == (["proj-new"] if reply == "own" else [])
+    assert row.project_owned == (reply != "own") and not row.collection_attempt.get("review_read_finished")
+    assert row.settled == (reply in ("own", "cancelled")) and row.ledger_recorded == (reply == "cancelled")
+    if reply == "cancelled":
+        recovered, fact = _collect_pending_row(tmp_path, request, slot, actor, None, {})
+        assert fact == "collected" and not recovered.quorum_contribution
+        assert recovered.usage["partial_output"]["text"] == engine.final and not engine.removals
+    assert len(engine.start_requests) == 1
+
+
 def test_one_shot_cannot_trade_an_owed_stopped_answer_for_cleanup(tmp_path, registered_review, caplog):
     from ouroboros.review_session_custody import reread_stopped_output
     from ouroboros.tools.review_multi_model import review_request_task_id

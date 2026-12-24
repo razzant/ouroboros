@@ -428,10 +428,8 @@ def test_settled_review_sharers_keep_the_creator_until_their_reads_end(tmp_path,
     assert gateway.removed == ['project'] and len(loads) <= 2
 
 
-def test_last_reader_missed_the_lock_after_the_first_saw_it_pending(tmp_path, monkeypatch):
-    from ouroboros import delegate_registration_policy as policy
+def _one_shot_readers(tmp_path, monkeypatch):
     from ouroboros.tools.review_multi_model import review_request_task_id
-    from scripts.contributor_session_evidence import retire_review_registrations
 
     task, gateway = review_request_task_id(None), Gateway()
     monkeypatch.setattr('ouroboros.claudexor_daemon.read_owned_gateway', lambda: gateway)
@@ -443,10 +441,85 @@ def test_last_reader_missed_the_lock_after_the_first_saw_it_pending(tmp_path, mo
         row = custody.RunCustody(task_id=task, run_id=token, invocation_id=token, project_id='project', source='review_substrate',
                                 route_id='route', project_owned=not readers, ledger_root=str(tmp_path), **owner_facts())
         assert custody.record_started(tmp_path, row)
-        settle(tmp_path, gateway, row)
         readers.append(row)
         seats.append({'status': 'responded', 'operation_state': 'settled', 'operation_id': op, 'seat_id': token,
                       'outcome': {'usage_ref': {'delegated_run_id': token}}})
+    return gateway, readers, seats
+
+
+@pytest.mark.parametrize('missing', [0, 1], ids=['creator', 'adopter'])
+def test_one_shot_absence_does_not_finish_the_other_read(tmp_path, monkeypatch, missing):
+    from ouroboros.delegate_registration_policy import record_review_read
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    gateway, readers, seats = _one_shot_readers(tmp_path, monkeypatch)
+    other = readers[1 - missing]
+    settle(tmp_path, gateway, other)
+    error = ClaudexorUnavailable('http_404', 'no such run', status_code=404)
+    error.problem = {'context': {'storeId': STORE}}
+    custody.close_absent_run(tmp_path, gateway, readers[missing], 'get_run_absent', absence=error)
+    seats[missing].update(status='pending', operation_state='in_flight')
+    record = {'task_id': '', 'state': 'pending', 'rows': seats}
+    retire_review_registrations(tmp_path, record)
+    assert not gateway.removed
+    assert record_review_read(tmp_path, other.task_id, other.run_id, other.invocation_id)
+    retire_review_registrations(tmp_path, {**record, 'rows': seats[1:]})  # no creator in this panel
+    assert not gateway.removed
+    retire_review_registrations(tmp_path, record)
+    assert gateway.removed == ['project']
+
+
+@pytest.mark.parametrize('absent', [True, False], ids=['absent', 'read-missed-lock'])
+def test_one_shot_retries_for_an_adopter_after_the_creators_start_was_refused(tmp_path, monkeypatch, absent):
+    from ouroboros.delegate_custody_current import registration_snapshot
+    from ouroboros.delegate_custody_usage import project_preparation, project_retirement_lock
+    from ouroboros.delegate_registration_policy import finish_review_read
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.review_session_custody import retire_orphaned_review_registration
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    task, gateway = review_request_task_id(None), Gateway()
+    monkeypatch.setattr('ouroboros.claudexor_daemon.read_owned_gateway', lambda: gateway)
+    for token in ('creator', 'adopter'):
+        assert custody.record_start_requested(tmp_path, task_id=task, project_id='project', invocation_id=token,
+            daemon_store_id=STORE, operation_id='op-' + token, slot_id=token, source='review_substrate',
+            project_owned=token == 'creator', request={'prompt': 'Read'})
+    row = custody.RunCustody(task_id=task, run_id='run', invocation_id='adopter', project_id='project',
+                             source='review_substrate', route_id='route', daemon_store_id=STORE)
+    with project_preparation(tmp_path, row.project_id, row, row.invocation_id):
+        assert custody.record_started(tmp_path, row)
+        assert not retire_orphaned_review_registration(custody, gateway, tmp_path, row.project_id,
+            definite_refusal=True, reason='refused', invocation_id='creator', task_id=task, slot_id='creator',
+            resolution=owner_facts()['project_resolution'])
+        if absent:
+            error = ClaudexorUnavailable('http_404', 'no such run', status_code=404)
+            error.problem = {'context': {'storeId': STORE}}
+            custody.close_absent_run(tmp_path, gateway, row, 'get_run_absent', absence=error)
+        else:
+            settle(tmp_path, gateway, row)
+    if not absent:
+        with project_retirement_lock(tmp_path, row.project_id, engine=row):
+            finish_review_read(tmp_path, gateway, row, {'settled': True})
+    assert registration_snapshot(tmp_path, row.project_id, row)[2]['invocation_id'] == 'creator'
+    adopter = {'seat_id': 'adopter', 'operation_id': 'op-adopter', 'operation_state': 'in_flight' if absent else 'settled',
+               'outcome': {'usage_ref': {'delegated_run_id': row.run_id}}}
+    creator = {'seat_id': 'creator', 'operation_id': 'op-creator', 'operation_state': 'not_dispatched'}
+    record = {'task_id': '', 'state': 'pending' if absent else 'settled', 'rows': [creator, adopter]}
+    retire_review_registrations(tmp_path, {**record, 'rows': [{**creator, 'operation_id': 'other'}, adopter]})
+    assert not gateway.removed
+    retire_review_registrations(tmp_path, record)
+    assert gateway.removed == ['project'] and registration_snapshot(tmp_path, row.project_id, row)[2] is None
+
+
+def test_last_reader_missed_the_lock_after_the_first_saw_it_pending(tmp_path, monkeypatch):
+    from ouroboros import delegate_registration_policy as policy
+    from scripts.contributor_session_evidence import retire_review_registrations
+
+    gateway, readers, seats = _one_shot_readers(tmp_path, monkeypatch)
+    for row in readers:
+        settle(tmp_path, gateway, row)
     observe = policy.registration_use
 
     def competing_read(*args, **kwargs):

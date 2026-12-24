@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import pathlib
 import re
 
@@ -14,35 +15,78 @@ def _object(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _same_seat(seat, start):
+    return (seat.get("operation_id") and seat["operation_id"] == start.get("operation_id")
+            and seat.get("seat_id") and seat["seat_id"] == start.get("slot_id"))
+
+
+def _panel_created_before_refusal(drive, row, seats):
+    """A refused creator has no run. Its exact duty and start can still bind it to this panel."""
+    from ouroboros.delegate_custody_current import registration_snapshot
+    from ouroboros.delegate_invocation import invocation_state
+
+    _, _, duty = registration_snapshot(drive, row.project_id, row, include_runs=False)
+    if not duty or duty.get("task_id") != row.task_id:
+        return False
+    start = invocation_state(drive, duty.get("invocation_id")) or {}
+    if not start:
+        logging.getLogger(__name__).warning("Review %s: creator start unavailable; registration kept", row.run_id)
+        return False
+    return (start.get("state") == "failed_definite" and start.get("task_id") == row.task_id
+            and any(_same_seat(seat, start) for seat in seats))
+
+
 def retire_review_registrations(drive, record):
-    """The wrapper has no periodic duty. Retry only its settled panel's completed uses before
-    taking receipts. No live-task census: every unread sharer still holds, even on a reused drive."""
+    """Retry this panel's own registrations after preparation closes. A store-confirmed
+    absence ends a use even when the seat stays in flight. It never completes a read."""
     from contextlib import closing
-    import logging
 
     from ouroboros import delegate_custody as custody
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_custody_current import run
-    from ouroboros.execution_domain import run_gateway
+    from ouroboros.delegate_registration_policy import review_read_pending
+    from ouroboros.execution_domain import registration_engine, run_gateway
     from ouroboros.tools.review_multi_model import review_request_task_id
 
-    if not record or record.get("state") != "settled" or record.get("task_id"):
+    if not record or record.get("state") not in ("pending", "settled") or record.get("task_id"):
         return
-    for seat in record.get("rows") or []:
+    seats = record.get("rows") or []
+    candidates, absent = {}, set()
+    for seat in seats:
         try:
             run_id = ((seat.get("outcome") or {}).get("usage_ref") or {}).get("delegated_run_id")
-            if not run_id or seat.get("operation_state") not in ("settled", "late_settled"):
+            state = seat.get("operation_state")
+            if not run_id or state not in ("settled", "late_settled", "in_flight"):
                 continue
             row = run(drive, run_id)
-            if not (row and row.review_owned and row.settled and row.project_owned and row.project_id
+            if not (row and row.review_owned and row.settled and row.project_id
+                    and not row.project_persistent and not row.registration_outcome
                     and row.task_id == review_request_task_id(None) and row.invocation_id
-                    and seat.get("operation_id") and seat["operation_id"] == row.request_event.get("operation_id")
-                    and seat.get("seat_id") and seat["seat_id"] == row.request_event.get("slot_id")):
+                    and row.invocation_id == row.request_event.get("invocation_id")
+                    and _same_seat(seat, row.request_event)):
                 continue
-            if row.collection_attempt.get("review_read_finished") != row.invocation_id:
-                # Even a settled failure can still owe its stopped output. This command has no duty runner.
-                logging.getLogger(__name__).warning("Review %s: no completed read; registration kept", run_id)
+            key = registration_engine(row), row.project_id
+            if not row.terminal_state:  # CLOSED_ABSENT, not a cancellation with a terminal to collect
+                if not row.daemon_store_id or row.ledger_recorded:
+                    continue
+                absent.add(key)
+            elif state == "in_flight":
                 continue
+            if row.project_owned or key not in candidates:  # an adopter can finish last; prefer the creator
+                candidates[key] = row
+        except Exception:
+            logging.getLogger(__name__).warning("Review registration lookup deferred", exc_info=True)
+
+    for key, row in candidates.items():
+        try:
+            if record["state"] != "settled" and key not in absent:
+                continue
+            if not row.project_owned and not _panel_created_before_refusal(drive, row, seats):
+                continue
+            if review_read_pending(row):
+                logging.getLogger(__name__).warning("Review %s: no completed read; registration kept", row.run_id)
+                continue
+            # No live-task census: the locked recheck still protects every unread sharer.
             with closing(run_gateway(row, read_owned_gateway)) as gateway:
                 custody.retire_project(drive, gateway, row)
         except Exception:
