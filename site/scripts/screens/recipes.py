@@ -29,6 +29,10 @@ def read(folder: Path = FOLDER) -> dict[str, dict[str, dict]]:
             for layer in (world, shared, base, screen):
                 for key, value in layer.items():
                     whole[key] = {**whole.get(key, {}), **value} if key in SHARED else value
+            if whole.keys() - KEYS:
+                raise ValueError(f"{part}/{name} has a key the tool does not know: {', '.join(sorted(whole.keys() - KEYS))}")
+            if not whole["devices"] or set(whole["devices"]) - set(DEVICES):
+                raise ValueError(f"{part}/{name}: devices are {' and '.join(DEVICES)}, not {whole['devices']}")
             found[part][name] = whole
     return found
 

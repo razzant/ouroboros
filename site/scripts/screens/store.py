@@ -9,9 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 SITE = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(SITE.parent))
+from ouroboros.platform_layer import file_lock_exclusive  # noqa: E402
+
 SCENES = SITE / "public" / "guide" / "scenes"
 INDEX = SITE / "src" / "guide" / "scenes.index.json"
 SETS = ("any", "en", "ru")
@@ -142,18 +146,20 @@ def write(files: dict[str, dict], pool: list[str], as_read: dict[str, str]) -> l
     while pool and not pool[-1]:
         pool.pop()
     texts["styles"], index["styles"] = _compact(pool), {}
-    if _texts() != as_read:
-        raise SystemExit("Another run has written pictures meanwhile. Nothing was written: run this one again.")
-    changed = [name for name, text in texts.items() if as_read.get(name) != text]
-    for name in changed:
-        (SCENES / f"{name}.json").write_text(texts[name], encoding="utf-8")
-    gone = sorted(as_read.keys() - texts.keys())
-    for name in gone:
-        (SCENES / f"{name}.json").unlink()
-    lines = [f'  {json.dumps(name)}: {json.dumps({"v": hashlib.sha256(texts[name].encode()).hexdigest()[:8], **index[name]})}'
-             for name in sorted(texts)]
-    listed = "{\n" + ",\n".join(lines) + "\n}\n"
-    if INDEX.read_text(encoding="utf-8") != listed:
-        INDEX.write_text(listed, encoding="utf-8")
-        gone.append(INDEX.name)
-    return changed + gone
+    with open(__file__, "rb") as held:  # one run at a time compares and writes; closing lets the next one in
+        file_lock_exclusive(held.fileno())
+        if _texts() != as_read:
+            raise SystemExit("Another run has written pictures meanwhile. Nothing was written: run this one again.")
+        changed = [name for name, text in texts.items() if as_read.get(name) != text]
+        for name in changed:
+            (SCENES / f"{name}.json").write_text(texts[name], encoding="utf-8")
+        gone = sorted(as_read.keys() - texts.keys())
+        for name in gone:
+            (SCENES / f"{name}.json").unlink()
+        lines = [f'  {json.dumps(name)}: {json.dumps({"v": hashlib.sha256(texts[name].encode()).hexdigest()[:8], **index[name]})}'
+                 for name in sorted(texts)]
+        listed = "{\n" + ",\n".join(lines) + "\n}\n"
+        if INDEX.read_text(encoding="utf-8") != listed:
+            INDEX.write_text(listed, encoding="utf-8")
+            gone.append(INDEX.name)
+        return changed + gone

@@ -433,7 +433,10 @@ def main() -> int:
     options = parser.parse_args()
     if options.look:
         options.look.mkdir(parents=True, exist_ok=True)
-    known, wanted = recipes.read(), set(options.wanted)
+    try:
+        known, wanted = recipes.read(), set(options.wanted)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
     unknown = wanted - known.keys() - {f"{part}/{name}" for part, screens in known.items() for name in screens}
     if unknown:
         raise SystemExit(f"no such part or screen: {', '.join(sorted(unknown))}")

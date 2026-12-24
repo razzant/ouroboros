@@ -130,7 +130,6 @@ def test_every_screen_has_a_whole_recipe():
     code = ast.parse((SITE / "scripts" / "screens" / "take.py").read_text(encoding="utf-8"))
     steps = {node.name: node.args for node in ast.walk(code) if isinstance(node, ast.FunctionDef) and node.name.startswith("do_")}
     for part, name, recipe in ((part, name, recipe) for part, screens in known.items() for name, recipe in screens.items()):
-        assert recipe.keys() <= tool.KEYS, (part, name, "has a key the tool does not know")
         for step in recipe["do"]:
             asks = steps.get(f"do_{step[0]}")
             assert asks and (asks.vararg or len(asks.args) == len(step)), (part, name, step, "is no step of the tool, or has a word too few or too many")
