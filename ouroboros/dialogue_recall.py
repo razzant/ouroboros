@@ -40,6 +40,7 @@ import logging
 import os
 import pathlib
 import re
+import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -485,31 +486,23 @@ class Showing:
         return known
 
 
-def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineage: Mapping[str, Any],
-             note: str = "") -> Tuple[Dict[int, Dict[str, Any]], str]:
+def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineage: Mapping[str, Any]
+             ) -> Tuple[Dict[int, Dict[str, Any]], str]:
     """Each page row's author as ``memory_read(rows=true)`` names it: the lineage epoch with the row's stream
-    position, looked up once for the page. An outgoing row that no lineage field names is mine only by that epoch:
-    where it (``note``: ``_lineage``'s) or the position was not read, the row stays without an author, never mine."""
+    position, looked up once for the page. A position that could not be read counts as one before the epoch, so the
+    row's own task record says whose an outgoing row without lineage is, never its lack of fields."""
     from ouroboros import dialogue_positions as dp
-    from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR
-    from ouroboros.dialogue_provenance import _LINEAGE_FIELDS, row_author, warm_lineage
+    from ouroboros.dialogue_provenance import row_author, warm_lineage
 
     gap, positions = "", {}
     if lineage.get("lineage_epoch") is not None:
         try:
             positions = {seq: found.pos for seq, found in dp.ordinals_of(root, "chat", [s for s, _r in pairs]).items()}
         except Exception as exc:
-            gap = f"lineage_positions_unknown ({type(exc).__name__}): which rows stand before the lineage epoch was not read"
-    warm_lineage(lineage, [(row, positions.get(seq)) for seq, row in pairs])  # old rows' tasks in one read
-    plain = {key: value for key, value in lineage.items() if key == "owner_accounts"}
-    out = {}
-    for seq, row in pairs:
-        pos = positions.get(seq)
-        out[seq] = row_author(row, pos=pos, **lineage) if pos is not None else row_author(row, **plain)
-        if (note or gap) and out[seq]["kind"] == "ouroboros" and row.get("direction") != "in" and not any(
-                str(row.get(key) or "").strip() for key in _LINEAGE_FIELDS):
-            out[seq] = {"kind": "unattributed", "label": LINEAGE_UNREAD_AUTHOR}
-    return out, gap
+            gap = f"lineage_positions_unknown ({type(exc).__name__}): rows without lineage are named by their task's record"
+    placed = [(row, positions.get(seq, -1)) for seq, row in pairs]
+    warm_lineage(lineage, placed)  # those tasks in one read
+    return {seq: row_author(row, pos=pos, **lineage) for (seq, _row), (row, pos) in zip(pairs, placed)}, gap
 
 
 def label_authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]]
@@ -518,7 +511,7 @@ def label_authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]]
     ``memory_read(rows=true)`` names them): the places' owner accounts, the lineage epoch and each row's stream
     position. ``(authors by seq, notes)``; the notes say what could not be read."""
     lineage, note = _lineage(root)
-    authors, gap = _authors(root, pairs, lineage, note)
+    authors, gap = _authors(root, pairs, lineage)
     unread = [] if "owner_accounts" in lineage else [OWNER_ACCOUNTS_UNREAD]
     return authors, unread + [item for item in (note, gap) if item]
 
@@ -526,7 +519,8 @@ def label_authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]]
 def _lineage(root: pathlib.Path) -> Tuple[Dict[str, Any], str]:
     """``row_author`` keywords as ``chronicle_import.row_lineage`` gives them (the places' owner accounts, the
     activation receipt's lineage epoch and the task lookup), the receipt read on the lock-free index path only:
-    this reader never catches the chronicle index up. ``(keywords, note)``."""
+    this reader never catches the chronicle index up. Where that epoch is not read, every row counts as one before
+    it (``_authors``). ``(keywords, note)``."""
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.dialogue_provenance import task_lineage_lookup
 
@@ -542,7 +536,9 @@ def _lineage(root: pathlib.Path) -> Tuple[Dict[str, Any], str]:
         return keywords, ""
     db = store._current()
     if db is None:
-        return keywords, "lineage epoch not read on this path (no current read-only chronicle index)"
+        return {**keywords, "lineage_epoch": {"pos": sys.maxsize}, "lineage_lookup": task_lineage_lookup(root)}, (
+            "lineage epoch not read on this path (no current read-only chronicle index): rows without lineage are "
+            "named by their task's record")
     try:
         receipt = ChronicleStore._state(db, "activation") or {}
     finally:
@@ -693,7 +689,7 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
         gaps.append(UNSTABLE_GAP)
     page = hits_all[offset:offset + count]
     rooms_of = {seq: showing.rooms(row) for seq, row in page}
-    authors, lineage_gap = _authors(root, [(first_copies.get(seq, seq), row) for seq, row in page], lineage, lineage_note)
+    authors, lineage_gap = _authors(root, [(first_copies.get(seq, seq), row) for seq, row in page], lineage)
     if lineage_gap:
         notes.append(lineage_gap)
     wanted = [(chat, source_row_id(row)) for seq, row in page

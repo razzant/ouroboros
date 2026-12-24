@@ -87,17 +87,21 @@ def test_the_plain_page_signs_every_row_as_the_words_search_does(tmp_path):
 
 
 @pytest.mark.parametrize("unread", ["epoch", "positions"])
-def test_an_old_outgoing_row_is_nobodys_where_its_lineage_cannot_be_read(tmp_path, monkeypatch, unread):
-    """A row from before authorship was recorded is mine, a helper's or unknown by the epoch at its position alone. Where
-    either was not read, every mode of the history says that, and signs nothing as my own words."""
+def test_where_the_lineage_epoch_is_unread_each_task_record_says_whose_an_outgoing_row_is(tmp_path, monkeypatch, unread):
+    """A helper's report from before authorship was recorded looks like my own reply in every field but its task. Where
+    the epoch that tells such rows apart, or a row's place before it, cannot be read, every mode of the history asks the
+    task's record; it never signs a helper's report as my words, nor leaves my own replies without their author."""
     from ouroboros import dialogue_positions, dialogue_store
-    from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.dialogue_recall import words_history
     from ouroboros.dialogue_words import parse
+    from ouroboros.task_results import write_task_result
 
-    for minute, fields in enumerate(({"direction": "out"}, {"direction": "out", "task_id": "kid", "subagent_task_id": "kid",
-                                                            "parent_task_id": "root"}, {"direction": "in", "source": "web"})):
+    write_task_result(tmp_path, "root0001", "completed", result="Done.")
+    write_task_result(tmp_path, "kid00001", "completed", result="Tests pass.", parent_task_id="root0001",
+                      root_task_id="root0001", delegation_role="subagent")
+    for minute, fields in enumerate(({"direction": "out", "task_id": "kid00001"}, {"direction": "out"},
+                                     {"direction": "in", "source": "web"}, {"direction": "out", "task_id": "root0001"})):
         dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "ts": f"2026-08-01T00:0{minute}:00Z", "text": "Tests pass.", **fields})
     assert ChronicleStore(tmp_path).ensure_activated()["metadata"]["lineage_epoch"]["pos"]
 
@@ -108,8 +112,8 @@ def test_an_old_outgoing_row_is_nobodys_where_its_lineage_cannot_be_read(tmp_pat
         monkeypatch.setattr(ChronicleStore, "_current", lambda *_args, **_kwargs: None)
     else:
         monkeypatch.setattr(dialogue_positions, "ordinals_of", fail)
-    memory = Memory(tmp_path)
+    memory, whose = Memory(tmp_path), ("child kid00001 of root0001", "outgoing, author not recorded", "User", "Ouroboros (task root0001)")
     for page in (memory.chat_history(count=5), words_history(memory, parse(["tests"]), room=None, filters={}, order="oldest")):
         heads = [line for line in page.splitlines() if line.startswith("row:1@")]
-        assert [who in head for who, head in zip((LINEAGE_UNREAD_AUTHOR, "child kid of root", "User"), heads)] == [True] * 3, page
-        assert "Ouroboros" not in "".join(heads) and "lineage" in page.split("\n\n", 1)[0]
+        assert [name in head for name, head in zip(whose, heads)] == [True] * 4, page
+        assert "named by their task's record" in page.split("\n\n", 1)[0]
