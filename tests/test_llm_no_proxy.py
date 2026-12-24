@@ -408,7 +408,7 @@ def test_plan_review_slots_use_no_proxy(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_review_query_model_uses_no_proxy():
-    """_query_model in review.py must call chat_async with no_proxy=True.
+    """_query_model in review.py must call chat with no_proxy=True.
 
     _query_model signature: (llm_client, model, messages, semaphore)
     where messages is already a list of {role, content} dicts.
@@ -419,7 +419,7 @@ def test_review_query_model_uses_no_proxy():
     captured_kwargs = []
 
     class FakeLLMClient:
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             captured_kwargs.append(kwargs)
             return {"content": "PASS"}, {
                 "prompt_tokens": 50,
@@ -441,7 +441,7 @@ def test_review_query_model_uses_no_proxy():
         )
     )
 
-    assert len(captured_kwargs) == 1, "chat_async should be called once"
+    assert len(captured_kwargs) == 1, "chat should be called once"
     assert captured_kwargs[0].get("no_proxy") is True, (
         f"Expected no_proxy=True in review._query_model, got {captured_kwargs[0].get('no_proxy')}"
     )
