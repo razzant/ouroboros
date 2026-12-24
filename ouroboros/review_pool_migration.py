@@ -6,7 +6,7 @@ lanes effectively EXECUTED becomes rows of the subagent catalog
 (``OUROBOROS_SUBAGENTS``) marked ``review_eligible`` — the review pool. The
 migration runs at the settings read seam (``config.normalize_settings_raw``) on
 every read until the owner's next save persists the migrated document; it is a
-pure function of the document, so each read repeats it with the same result.
+pure function of the document (and GigaChat's launch token), so each read repeats it with the same result.
 
 FROZEN READERS. The lane parsers below are copies of the readers
 ``reviewer_slot_config`` carried (``parse_reviewer_slots``, ``_parse_slot``,

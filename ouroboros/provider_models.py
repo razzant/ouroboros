@@ -485,7 +485,7 @@ def provider_has_credentials(provider: str) -> bool:
 
 
 def provider_has_credentials_in_settings(provider: str, settings: dict) -> bool:
-    """Mapping-based twin used by pure config/default compilers (no ambient env)."""
+    """Mapping-based twin used by pure config/default compilers (no ambient env but GigaChat's launch token)."""
     kind = provider if provider in ROUTE_KINDS or provider == "local" else "openrouter"
     return _route_has_credentials(RouteParts(kind, "", ""), settings or {})
 
@@ -816,6 +816,7 @@ _ANTHROPIC_MODEL_ALIASES = {
     "claude-opus-4.8": "claude-opus-4-8",
     "claude-sonnet-4.6": "claude-sonnet-4-6",
     "claude-opus-5.5": "claude-opus-5-5",
+    "claude-sonnet-5.5": "claude-sonnet-5-5",
 }
 
 
@@ -855,8 +856,9 @@ def migrate_model_value(provider: str, value: str) -> str:
             return f"deepseek::{text[len('deepseek/'):]}"
         return text
     if provider == "zai":
-        if text.startswith("zai/"):
-            return f"zai::{text[len('zai/'):]}"
+        for vendor in ("zai/", "z-ai/"):  # OpenRouter lists this vendor as ``z-ai``
+            if text.startswith(vendor):
+                return f"zai::{text[len(vendor):]}"
         return text
     return text
 
@@ -890,17 +892,18 @@ def direct_only_kinds(settings: Mapping[str, Any] | None = None, *, kinds: set[s
 
 
 def exclusive_direct_kind(settings: Mapping[str, Any] | None = None) -> str:
-    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept.
+    """The one direct-only kind, else ''. The legacy pair (``OPENAI_BASE_URL`` with ``OPENAI_API_KEY``) leaves none even
+    with the compatible connection switched off: its key belongs to that address. The address alone decides nothing.
 
     A profiled compatible key (``compatible_profiles``) never counts here:
     adding one beside a direct provider, and choosing it for a role, leaves that provider's proposals for the other
     roles as they were. Every other compatible key counts as it always did."""
-    if legacy_openai_base(settings):
-        return ""
     from ouroboros.provider_connections import configured_connections, find_row, settings_view
     from ouroboros.compatible_profiles import profile_of
 
-    _read, rows = settings_view(settings)
+    read, rows = settings_view(settings)
+    if all(str(read(key, "") or "").strip() for key in _LEGACY_COMPATIBLE_KEYS):
+        return ""
     kinds = {kind for kind, name in configured_connections(settings)
              if not (name and profile_of(find_row(rows, kind, name)))}
     direct = direct_only_kinds(settings, kinds=kinds)

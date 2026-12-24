@@ -134,8 +134,10 @@ def _profile_refusal(route: RouteParts, rows: tuple[dict, ...]) -> str:
     return ""
 
 
-def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> bool:
-    """Whether the connection carries its credential/endpoint, enabled or not."""
+def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...], *, launch: bool = True) -> bool:
+    """Whether the connection carries its credential/endpoint, enabled or not. The built-in GigaChat also has the token
+    its client takes from this process's launch (``credential_refusal``: the one rule both ask), which is no setting:
+    ``launch=False`` asks what ``read`` alone holds."""
     if _profile_refusal(route, rows):
         return False
     if route.connection:
@@ -144,7 +146,11 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
     if route.kind == "openai-compatible":  # the built-in pair keeps the legacy OPENAI_* derivation
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
-    return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+    if _ready(route.kind, lambda field: read(spec.flat_key(field), "")):
+        return True
+    from ouroboros.credential_refusal import gigachat_auth_ready
+
+    return launch and route.kind == "gigachat" and gigachat_auth_ready({})
 
 
 def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
@@ -216,8 +222,8 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
                      launched: Iterable[str] = ()) -> list[dict]:
     """``GET /api/settings`` ``_meta.connections``: every connection as the picker shows it.
 
-    ``source`` says where its credential is read from now: the saved document,
-    the environment (a key the document leaves unset), or nowhere yet. A compatible
+    ``source`` says where its credential is read from now: the saved document, the environment (a key the
+    document leaves unset, GigaChat's launch token), or nowhere yet. A compatible
     endpoint that refused prompt-cache hints and was learned without them carries
     ``cache_hints: {refused, learned_at}`` (``request_wire_contract.endpoint_cache_hint_refusal``);
     a private one carries ``unidentified``: its ``/v1`` admission at the endpoint it has (``consent``, ``prior``
@@ -234,7 +240,7 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
         row = find_row(rows, route.kind, name or BUILTIN_CONNECTION) or {}
         configured = _has_credential(route, read, rows)
         in_document = (find_row(saved_rows, route.kind, name) is not None if name
-                       else _has_credential(route, saved_read, saved_rows))
+                       else _has_credential(route, saved_read, saved_rows, launch=False))
         label = _text(row.get("label")) if name else ""
         out.append({
             "kind": route.kind, "name": name, "label": label, "builtin": not name, "enabled": _enabled(row),

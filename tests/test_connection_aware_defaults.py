@@ -743,10 +743,12 @@ def _router(name=""):
     (_doc(BYOK, LAB, OUROBOROS_MODEL=LAB_MAIN["OUROBOROS_MODEL"]), _router("byok")),
     (_doc({"kind": "deepseek", "name": "default", "enabled": False}, **TWO_DIRECT),
      (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
-    # One direct kind beside the legacy URL keeps the shipped ids it always had (``exclusive_direct_kind``).
-    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL}, _router()),
+    # The legacy address without its key is nobody's access: the one direct kind, named or not, proposes its own ids.
+    ({"ANTHROPIC_API_KEY": "k-a", "OPENAI_BASE_URL": STRAY_URL},
+     (ANTHROPIC_DIRECT_DEFAULTS["light"], ANTHROPIC_DIRECT_DEFAULTS["fallback"])),
+    (_doc(WORK, OPENAI_BASE_URL=STRAY_URL), ("openai@work::gpt-5.6-luna", "openai@work::gpt-5.6-sol")),
 ], ids=["router", "named-router", "compatible-beside-router", "named-compatible-beside-named-router",
-        "second-kind-off", "one-kind-beside-url"])
+        "second-kind-off", "one-kind-beside-url", "one-named-kind-beside-url"])
 def test_a_router_or_one_direct_kind_keeps_its_proposals(tmp_path, monkeypatch, document, expected):
     _clear_provider_and_slot_env(monkeypatch)
     body = settings_read(tmp_path, monkeypatch, document)

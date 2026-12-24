@@ -387,9 +387,10 @@ def apply_runtime_provider_defaults(settings: dict) -> tuple[dict, bool, list[st
 
     The retired Heavy key's shipped defaults are cleared, and with exactly one direct
     provider whose built-in key serves a saved id is respelled onto that provider's prefix
-    (``migrate_model_value``: the same model, ``openai/x`` -> ``openai::x``); a provider reached
-    only through named connections names no key such a respelling could pay with, so its saved
-    ids stay as written. Unauthored slots already hold their
+    (``migrate_model_value``: the same model, ``openai/x`` -> ``openai::x``), each entry of the
+    Fallbacks chain on its own: its place owns an account pin and a tier, so order and repeats
+    stay. A provider reached only through named connections names no key such a respelling could
+    pay with, so its saved ids stay as written. Unauthored slots already hold their
     ``provider_slot_proposals`` (the loader); a saved value — blank, former default or a
     route without access — stays as written, honestly unavailable when unreachable."""
     from ouroboros.provider_models import proposal_connection
@@ -399,10 +400,10 @@ def apply_runtime_provider_defaults(settings: dict) -> tuple[dict, bool, list[st
     provider = _exclusive_direct_remote_provider(normalized)
     if provider and proposal_connection(provider, normalized) == "":
         for key in _ALL_MODEL_SLOT_KEYS:
-            raw_current = _setting_text(normalized, key)
-            current = migrate_model_value(provider, raw_current)
-            if current != raw_current:
-                normalized[key] = current
+            saved = _parse_model_list(_setting_text(normalized, key))
+            spelled = [migrate_model_value(provider, model) for model in saved]
+            if spelled != saved:
+                normalized[key] = _serialize_model_list(spelled)
                 changed_keys.append(key)
     return normalized, bool(changed_keys), changed_keys
 

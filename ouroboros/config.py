@@ -906,8 +906,8 @@ def normalize_settings_raw(raw: dict) -> dict:
     them, and the purge runs BEFORE the slot rename so a retired spelling is never promoted into a
     live key. Unknown keys pass through untouched — ``settings.json`` is the owner's document.
 
-    Pure — it reads no file, persists no document, and consults no environment, so a reader
-    can apply it and a read stays a read. It is the seam BECAUSE it was previously inline in
+    Pure — it reads no file, persists no document, and consults no environment but GigaChat's launch token (access, no
+    setting), so a reader can apply it and a read stays a read. It is the seam BECAUSE it was previously inline in
     ``load_settings``: the owner endpoints' reader merged defaults over the raw document
     instead, and then wrote that document back, turning a wrong read into a lost setting.
     The ONE disclosed effect is the retirement notice below: dropping a key the owner

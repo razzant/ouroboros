@@ -51,6 +51,20 @@ def test_has_startup_ready_provider_accepts_any_remote_key_or_local_routing():
     assert not has_startup_ready_provider({"LOCAL_MODEL_SOURCE": "Qwen/Qwen2.5-7B-Instruct-GGUF"})
 
 
+def test_a_gigachat_launch_token_alone_starts_the_built_in_connection(monkeypatch):
+    """A headless GigaChat holds nothing but the token its client sends with: that is access, so the install starts and
+    every role nobody chose runs there. A blank token and a built-in connection switched off are none."""
+    built_in_off = {"OUROBOROS_CONNECTIONS": [{"kind": "gigachat", "name": "default", "enabled": False}]}
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "launch-token")
+    assert has_startup_ready_provider({}) and not has_startup_ready_provider(built_in_off)
+    loaded = _loaded({})
+    assert [loaded[key] for key in _SLOTS] == ["gigachat::GigaChat-2-Max"] * 3
+    assert "launch-token" not in json.dumps(loaded)
+    for blank in ("", "  "):
+        monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", blank)
+        assert not has_startup_ready_provider({})
+
+
 def test_consciousness_local_lane_autostarts_but_is_not_startup_ready():
     settings = {
         "LOCAL_MODEL_SOURCE": "Qwen/Qwen2.5-7B-Instruct-GGUF",
@@ -165,6 +179,36 @@ def test_apply_runtime_provider_defaults_respells_saved_openai_values_onto_the_d
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
     assert normalized["OUROBOROS_MODEL_LIGHT"] == "openai::gpt-4.1"
     assert normalized["OUROBOROS_MODEL_FALLBACKS"] == "openai::gpt-4.1"
+
+
+_OPENAI_ONLY, _ANTHROPIC_ONLY = {"OPENAI_API_KEY": "sk-openai"}, {"ANTHROPIC_API_KEY": "sk-ant"}
+
+
+@pytest.mark.parametrize("access, saved, spelled", [
+    (_OPENAI_ONLY, "openai/a,openai/b", "openai::a,openai::b"),
+    (_OPENAI_ONLY, "anthropic/claude-opus-4.6,openai/b", "anthropic/claude-opus-4.6,openai::b"),
+    (_OPENAI_ONLY, "openai/a, google/gemini-z ,openai/a,openai::c", "openai::a,google/gemini-z,openai::a,openai::c"),
+    (_ANTHROPIC_ONLY, "anthropic/claude-opus-4.7,anthropic::claude-sonnet-5.5",
+     "anthropic::claude-opus-4-7,anthropic::claude-sonnet-5-5"),
+    ({"ZAI_API_KEY": "zai-key"}, "zai::glm-5.3,z-ai/glm-5.3-flash", "zai::glm-5.3,zai::glm-5.3-flash"),
+], ids=["every-entry", "another-vendor-first", "repeats-and-another-vendor", "anthropic-ids", "the-routers-name-for-zai"])
+def test_a_saved_fallback_chain_moves_onto_the_one_key_entry_by_entry(access, saved, spelled):
+    """Each entry the one direct key can run is respelled onto it; another vendor's, a repeat and the order stay, since
+    an entry's place owns its account pin and tier. A second normalization finds nothing to change."""
+    normalized, _changed, changed_keys = apply_runtime_provider_defaults({**access, "OUROBOROS_MODEL_FALLBACKS": saved})
+    assert (normalized["OUROBOROS_MODEL_FALLBACKS"], changed_keys) == (spelled, ["OUROBOROS_MODEL_FALLBACKS"])
+    assert apply_runtime_provider_defaults(normalized) == (normalized, False, [])
+
+
+@pytest.mark.parametrize("access, saved", [
+    (_OPENAI_ONLY, " google/x , anthropic/y "),
+    (_OPENAI_ONLY, ""),
+    ({**_OPENAI_ONLY, "OPENROUTER_API_KEY": "sk-or"}, "openai/a,openai/b"),
+    ({"OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "work", "api_key": "row-key"}]}, "openai/a,openai/b"),
+], ids=["other-vendors-only", "saved-blank", "the-router-serves-them", "only-a-named-key"])
+def test_a_chain_with_nothing_to_move_keeps_its_bytes(access, saved):
+    settings = {**access, "OUROBOROS_MODEL_FALLBACKS": saved}
+    assert apply_runtime_provider_defaults(settings) == (settings, False, [])
 
 
 def test_apply_runtime_provider_defaults_clears_shipped_opus47_heavy_with_openrouter():
