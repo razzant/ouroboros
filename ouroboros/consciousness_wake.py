@@ -479,7 +479,8 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     status = str(row.get("status") or result.get("status") or "settled")
     cost = result.get("accounted_upper_bound_usd", result.get("cost_usd"))
     cost_text = f", ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
-    title = _clip_preview(result.get("description") or result.get("text") or row.get("text"), 100)
+    title = _clip_preview(result.get("title") or result.get("suggested_name") or result.get("description")
+                          or result.get("text") or row.get("text"), 100)  # its name first: many share one opening
     project = str(row.get("project_id") or result.get("project_id") or "")
     where = f" in project {projects.get(project, project)}" if project else ""
     summary = f": {result['wake_summary']}" if result.get("wake_summary") else ""

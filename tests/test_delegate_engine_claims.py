@@ -865,6 +865,9 @@ def test_assignment_claim_pending_or_accepted_cannot_reopen_first_start(tmp_path
     assert receipt["invocation_state"] == fate and len(engine.creates) == 1, receipt
     again = json.loads(registry.execute_result("delegate_start", {}).text)
     assert again["reason"] == "replacement_requires_settlement", again
+    # A continuation without words is no replacement: its own source decides, as its field says.
+    continued = json.loads(registry.execute_result("delegate_start", {"continue_from": "run-elsewhere"}).text)
+    assert continued["status"] != "started" and continued["reason"] != "replacement_requires_settlement", continued
     assert read_identity(tmp_path, task_id)["invocation_id"] == old and len(engine.creates) == 1
 
 
