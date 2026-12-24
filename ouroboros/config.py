@@ -12,13 +12,15 @@ import os
 import pathlib
 import re
 import sys
-import time
 from typing import Any, Callable, Mapping, Optional, Sequence  # noqa: F401
 
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,
 )
-from ouroboros.platform_layer import pid_lock_acquire as _compat_pid_lock_acquire, pid_lock_release as _compat_pid_lock_release
+from ouroboros.platform_layer import (
+    acquire_exclusive_file_lock, pid_lock_acquire as _compat_pid_lock_acquire,
+    pid_lock_release as _compat_pid_lock_release, release_exclusive_file_lock,
+)
 from ouroboros.provider_models import compute_direct_review_models_fallback, fallback_candidate_targets, local_only_review_route_env, migrate_model_value, resolve_model_target, review_model_uses_local as review_model_uses_local  # noqa: F401
 from ouroboros.secret_masking import strip_masked_secrets
 from ouroboros.runtime_mode_policy import runtime_mode_at_least
@@ -762,38 +764,15 @@ def _acquire_settings_lock(timeout: float = 2.0) -> Optional[int]:
     # "atomic" a claim the code does not keep. Only READS may proceed unlocked. Under the
     # integrity pin every read is verified and every writer refuses, so nothing is taken
     # (or created) beside a pinned file this process does not own.
-    if _settings_integrity.expected_settings_sha256():
-        return None
-    start = time.time()
     lock_path = _settings_lock_path()
-    while time.time() - start < timeout:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            return fd
-        except FileExistsError:
-            try:
-                if time.time() - lock_path.stat().st_mtime > 10:
-                    lock_path.unlink()
-                    continue
-            except Exception:
-                pass
-            time.sleep(0.01)
-        except Exception:
-            break
-    return None
+    if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK):
+        return None  # nor in a folder that takes no new file: every try would be refused until the timeout
+    # ``stale_sec`` judges only a lock with no owner written in it: an earlier version's, which held its for as long.
+    return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
 
 
 def _release_settings_lock(fd: Optional[int]) -> None:
-    if fd is None:  # never acquired; a concurrent writer's lock must stay
-        return
-    try:
-        os.close(fd)
-    except Exception:
-        pass
-    try:
-        _settings_lock_path().unlink()
-    except Exception:
-        pass
+    release_exclusive_file_lock(_settings_lock_path(), fd)
 
 
 # Closed choices a read normalizes so all consumers see the enum: a text outside the set reads the key's default.

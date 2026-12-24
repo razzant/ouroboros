@@ -20,6 +20,9 @@ import contextlib
 import json
 import os
 import pathlib
+import subprocess
+import sys
+import time
 
 import pytest
 from starlette.applications import Starlette
@@ -59,8 +62,8 @@ def _clean_subagent_env(monkeypatch):
 
 @contextlib.contextmanager
 def _foreign_lock(settings_path: pathlib.Path):
-    """Hold the settings lock the way another PROCESS would: a real O_EXCL fd,
-    released exactly as ``_release_settings_lock`` does (close + unlink)."""
+    """Hold the settings lock the way a process of an earlier version does: an empty O_EXCL file, closed and
+    unlinked at its release."""
     lock_path = pathlib.Path(str(settings_path) + ".lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     try:
@@ -696,6 +699,63 @@ def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
     _owner_write_settings({"TOTAL_BUDGET": 10.0}, boundary=landed)
     assert landed.committed is True
     assert json.loads(isolated_settings.read_text(encoding="utf-8"))["TOTAL_BUDGET"] == 10.0
+
+
+def _age(lock_path, seconds):
+    then = time.time() - seconds
+    os.utime(lock_path, (then, then))
+
+
+@pytest.mark.parametrize(("left_by", "age", "free"), [
+    ("a writer still at it", 3600, False),
+    ("a writer that ended without letting go", 0, True),
+    ("an earlier version", 5, False),  # an empty file names no owner to ask: its own ten seconds stand
+    ("an earlier version", 11, True),
+])
+def test_the_settings_lock_is_free_when_its_holder_ends_never_because_it_is_old(isolated_settings, left_by, age, free):
+    from ouroboros import config as cfg
+
+    lock_path, held = cfg._settings_lock_path(), None
+    if left_by == "an earlier version":
+        lock_path.touch()
+    elif left_by == "a writer still at it":
+        held = cfg._acquire_settings_lock()
+    else:
+        subprocess.run([sys.executable, "-c", "import os, pathlib, sys\n"
+                        "from ouroboros.platform_layer import acquire_exclusive_file_lock as take\n"
+                        "assert take(pathlib.Path(sys.argv[1]), owner_aware_stale=True) is not None\n"
+                        "os._exit(0)", str(lock_path)], check=True, timeout=60)
+    _age(lock_path, age)
+    taken = cfg._acquire_settings_lock(timeout=0.2)
+    assert (taken is not None) is free
+    cfg._release_settings_lock(taken)
+    cfg._release_settings_lock(held)
+    assert lock_path.exists() is (left_by == "an earlier version" and not free), "each holder removes its own, nothing else"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not delete a lock file somebody holds open")
+def test_a_late_release_never_removes_the_next_holders_lock(isolated_settings):
+    from ouroboros import config as cfg
+
+    late = cfg._acquire_settings_lock()
+    cfg._settings_lock_path().unlink()  # as an earlier version's waiter does after ten seconds
+    current = cfg._acquire_settings_lock()
+    cfg._release_settings_lock(late)
+    assert cfg._acquire_settings_lock(timeout=0.05) is None, "a third writer entered beside the current one"
+    cfg._release_settings_lock(current)
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder closed to this user")
+def test_a_settings_folder_closed_to_writing_answers_at_once(isolated_settings):
+    """A read-only mount: reads go on without the lock and must not wait for it at every task start."""
+    from ouroboros import config as cfg
+
+    isolated_settings.parent.chmod(0o555)
+    try:
+        started = time.monotonic()
+        assert cfg._acquire_settings_lock(timeout=30) is None and time.monotonic() - started < 10
+    finally:
+        isolated_settings.parent.chmod(0o755)
 
 
 def test_generic_settings_post_reports_a_contended_lock_as_unsaved(monkeypatch,
