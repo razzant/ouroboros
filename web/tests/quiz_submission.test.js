@@ -210,20 +210,21 @@ test('the feedback follows the answer it describes: Forget first and quiet, the 
 });
 
 test('unconfirmed attempt survives reload, reads before explicit retry, and replays identical payload despite attempted edits', async () => {
+    const words = `  first\nwords  ${'and every step after them. '.repeat(200)}`;  // an only copy, longer than the old limit
     const storage = store();
     let fx = fixture({ storage, fetchImpl: async () => { throw new Error('lost response'); }, fetchDetail: async () => detail() });
-    let card = fx.decision.buildQuizCard(WS_MSG); edit(card, '  first\nwords  '); choose(card); await turn();
+    let card = fx.decision.buildQuizCard(WS_MSG); edit(card, words); choose(card); await turn();
     const original = sent(fx)[0]; fx.restore();
     let reads = 0;
     fx = fixture({ storage, fetchDetail: async () => { reads++; return detail(); } });
     try {
         card = fx.decision.buildQuizCard(WS_MSG); await turn();
         assert.equal(fx.calls.length, 0, 'reload only reads; never resends'); assert.equal(reads, 1);
-        assert.equal(field(card).value, '  first\nwords  ');
+        assert.equal(field(card).value, words);
         edit(card, 'replacement must not be sent');
         card.querySelectorAll('.chat-quiz-option')[0].click(); await turn();
         assert.equal(fx.calls.length, 0);
-        assert.equal(field(card).value, '  first\nwords  ');
+        assert.equal(field(card).value, words);
         card.querySelector('.chat-quiz-retry').click(); await turn();
         assert.equal(reads, 2, 'the retry gets a new canonical read');
         assert.deepEqual(sent(fx)[0], original);
