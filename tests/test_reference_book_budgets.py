@@ -193,20 +193,19 @@ def test_book_growth_verdict(base, tip, mode, passes, said):
 
 @pytest.mark.size_ratchet
 def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
-    """A clean checkout and ``git archive`` of its commit assemble the same text, letter for letter, though the second is
-    read beside one more server of another install (POSIX hosts ask ``pgrep`` and ``ps``; one such pid is 7 bytes).
-    Where they part, a fact of this computer entered the measure, and the growth above would be blamed on a change."""
-    committed = not _git(REPO, "status", "--porcelain").stdout.strip()  # uncommitted work is not in HEAD
-    here = first_request_texts(REPO) if committed else None
+    """A checkout and ``git archive`` of its commit assemble the same text, letter for letter, though the second is read
+    beside one more server of another install (POSIX hosts ask ``pgrep`` and ``ps``; one such pid is 7 bytes). Where they
+    part, a fact of this computer entered the measure, and the growth above would be blamed on a change."""
+    first = first_request_texts(REPO)
     for program, answer in (("pgrep", "99999"), ("ps", "99999 python3 /elsewhere/ouroboros/server.py")):
         (tmp_path / program).write_text(f"#!/bin/sh\necho '{answer}'\n", encoding="utf-8")
         (tmp_path / program).chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path), os.environ["PATH"]]))
-    archived = first_request_texts(REPO, "HEAD")
+    changed = _git(REPO, "status", "--porcelain").stdout.strip()  # uncommitted work is not in HEAD: the checkout again
+    second = first_request_texts.__wrapped__(REPO, "" if changed else "HEAD")
     for mode in ("low", "max", "nano"):  # the whole request, never a fallback view of it
-        assert all(part in archived[mode] for part in ("# BIBLE.md", "## Body map", "## Connections", '"tools": [{'))
-        if here:
-            assert here[mode] == archived[mode], f"{mode}: read as two requests: {first_difference(here[mode], archived[mode])}"
+        assert all(part in first[mode] for part in ("# BIBLE.md", "## Body map", "## Connections", '"tools": [{'))
+        assert first[mode] == second[mode], f"{mode}: read as two requests: {first_difference(first[mode], second[mode])}"
 
 
 def test_a_revision_without_the_assembler_is_absent_and_a_broken_one_is_unmeasured(tmp_path):

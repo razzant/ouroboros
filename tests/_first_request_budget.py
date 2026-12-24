@@ -77,8 +77,7 @@ def measure(tmp_root):
     os.environ["TZ"] = "UTC"
 
     # What this computer says at the moment of the reading is not the change's. No program answers here (git, pgrep, ps),
-    # and the readings that need none stand still, the clock first, before a module takes it by name. A base older than
-    # such a fact does not state it.
+    # and the readings that need none stand still, the clock first, before a module takes it by name.
     def no_program(self, args, *_a, **_kw):
         raise FileNotFoundError(2, "a measured request asks no program", str(args)[:80])
     subprocess.Popen.__init__ = no_program
@@ -87,9 +86,11 @@ def measure(tmp_root):
                                  ("stay_awake", "on_mains", lambda: True),
                                  ("context_runtime_facts", "disk_view", lambda *_a, **_kw: disk)):
         try:
-            setattr(importlib.import_module(f"ouroboros.{name}"), reading, still)
-        except ImportError:
-            pass
+            module = importlib.import_module(f"ouroboros.{name}")
+        except ImportError:  # a base from before this fact does not state it
+            continue
+        getattr(module, reading)  # renamed since: an error, never a pin that holds nothing
+        setattr(module, reading, still)
 
     from ouroboros import context, context_fit, llm_messages, loop, loop_messages, send_clock
     from ouroboros.context_measurement import measure_main_fit
