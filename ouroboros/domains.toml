@@ -72,7 +72,8 @@ D20 = "Presence"
 # `module_map` lookup (a seat with tools) and for the addresses the host names where
 # the body is read or changed (`body_candidate.read_contact`, the diff pulse's
 # ownership rows); `scripts/check_domains.py` requires a row per domain and existing
-# files. `--write` leaves it untouched. A path with no row gets no address.
+# files. `--write` leaves it untouched. A row that names one module replaces its domain's row; a folder's
+# row never does. A path with no row gets no address.
 D01 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md", "docs/VIDEO_GENERATION.md"]
 D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
