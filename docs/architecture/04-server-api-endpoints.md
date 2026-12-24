@@ -10,7 +10,7 @@ Every request to my server passes one gate before a handler sees it, `NetworkAut
 
 **Does it carry the key of a linked Ouroboros?** Another installation of Ouroboros can be linked to mine and send me messages, called letters (§12.1). Its key in `X-Ouroboros-Link` opens the routes under `/api/letters` and nothing else, and a one-time invitation opens only `POST /api/peer-links/introduce`. On this server the key and the invitation count only in a direct connection from this computer; with any other address or a proxy's header the answer is 403. A linked installation on another computer connects to a separate listener, the letters door, which serves only these routes and `POST /api/letters/channel`, which exists only there and so has no row below (§12.1, `PEER_DOOR_ENDPOINTS`).
 
-**Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). So a browser on this same computer is asked if it uses the computer's network address. The other way round, a visitor who comes through a program on this computer looks local and would not be asked. So a proxy on this computer has to send `X-Forwarded-For`, which makes the gate ask, and the Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, or if the environment has none and the settings file cannot be read, anyone who reaches the port is let in. A browser signs in once and keeps a signed cookie. A program may send the password with each request instead. A request with neither gets 401, and a WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Four things stay open without a password: `/api/health`, the sign-in page with its files, the script for widget frames, and `/auth/mcp-client.json`, by which a remote MCP server recognises me when my human signs in there (CLIENT_CONTRACT §3).
+**Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). So a browser on this same computer is asked if it uses the computer's network address. The other way round, a visitor who comes through a program on this computer looks local and would not be asked. So a proxy on this computer has to send `X-Forwarded-For`, which makes the gate ask, and the Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, or if the environment has none and the settings file cannot be read, anyone who reaches the port is let in. A browser signs in once and keeps a signed cookie. A program may send the password with each request instead. A request with neither gets 401, and a WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Four things stay open without a password: `/api/health`, the sign-in page with its files, the script for widget frames, and `/auth/mcp-client.json`, by which the service that signs me in to an MCP server recognises my client (CLIENT_CONTRACT §3).
 
 A widget's frame has no session. It reads through a **lease**, an address containing a token that opens only the files, or only the skill's own routes, for which it was issued (CLIENT_CONTRACT §11). The gate answers these reads itself and asks none of the three questions, not even the one about foreign pages, because the token in the address is all they need.
 
@@ -299,22 +299,22 @@ These routes prepare a Windows computer to be reached from others (§12.1, CLIEN
 | POST | `/api/command` | Runs a command such as `/restart`, or puts a program's note into a room under the program's own name (`author` with `text`). Any other words in `cmd` count as my human's own message in Main. All but Panic are queued, so 200 means accepted and not done. Panic is never queued: `persisted: true` says that it is saved for the next start as well, and after a 503 `panic_unconfirmed` I stop all the same, so it is never sent again. |
 ### Routes: Projects and conversations
 
-A Project is a room with its own folder and works (§3.1), and every conversation is read by its chat number. The handlers are in `ouroboros/gateway/projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py` and `recall.py`.
+A Project is a room with its own works and usually its own folder (§3.1), and every conversation is read by its chat number., and every conversation is read by its chat number. The handlers are in `ouroboros/gateway/projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py` and `recall.py`.
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/projects` | Lists Projects or finds one. A registry that cannot be read is an error and never an empty list (CLIENT_CONTRACT §6). |
-| POST | `/api/projects` | Creates a Project: with a new folder, a folder on this computer or a cloned repository |
-| POST | `/api/projects/from-task` | Turns a work into a Project, or returns the one it already has |
+| GET | `/api/projects` | Lists up to 200 Projects, or all of them with `all=1`, or finds one. A registry that cannot be read is an error and never an empty list, but a single unreadable row is only left out. So only `complete: true`, which `all=1` adds, proves that a Project does not exist (CLIENT_CONTRACT §6). |
+| POST | `/api/projects` | Creates a Project with a new folder, an existing folder on this computer, a cloned repository or no folder; if nothing is chosen, its first work makes one. If an active Project already has the name, nothing is created: the answer is that Project, or 409 if a folder or repository was given. |
+| POST | `/api/projects/from-task` | Turns a work into a Project, or returns the one it already has, which a `name` in the request then renames. Without a `name` a model may be asked once for a title; if none comes, the work stays in Main (409). |
 | POST | `/api/projects/{project_id}/update` | Changes the name, the pin or whether the room is closed |
-| POST | `/api/projects/{project_id}/delete` | Starts deleting a Project: no new work is admitted, running work is stopped, and the room is marked deleted. The conversation, the folder and my memory stay. |
+| POST | `/api/projects/{project_id}/delete` | Starts deleting a Project: no new work is admitted, running work is stopped, and the room is marked deleted. The conversation, the folder and my memory stay, but the Project cannot be brought back. |
 | GET | `/api/projects/{project_id}/folder` | Inspects the folder of one Project now, with Git inside its execution environment when the folder is mapped there. It is too expensive to poll for display (DEPLOYMENT "Execution domain"). |
-| POST | `/api/projects/{project_id}/folder` | Points the Project at another folder; no file is moved |
+| POST | `/api/projects/{project_id}/folder` | Gives an existing folder to a Project that has none or whose folder is missing or unusable, or records that it keeps none. A folder that works cannot be changed here (409). No file is moved, and work already admitted keeps its folder. |
 | GET | `/api/fs/dirs` | Lists the server's folders and says which are Git repositories, so that a page can choose a folder for a Project even from another device (CLIENT_CONTRACT §6) |
 | GET | `/api/chat/history` | The saved rows of one room, a page at a time |
-| GET | `/api/chat/receipts` | For messages that were shown before they were saved: which are saved now, and at which address (`gateway/chat_receipts.py`, `ChatReceiptsResponse`, CLIENT_CONTRACT §5) |
-| GET | `/api/chat/archive` | Older rooms as they were saved, for the time in which Main's history cannot be read because the registry of Projects is unreadable |
-| GET | `/api/chat/search` | Saved messages of one room that may contain the words, newest first; the page decides which really match |
+| GET | `/api/chat/receipts` | For messages that were shown before they were saved: which are saved now, and at which address (`gateway/chat_receipts.py`, `ChatReceiptsResponse`, CLIENT_CONTRACT §5). A message missing from the answer may still be waiting; it is not proved lost. |
+| GET | `/api/chat/archive` | Saved messages of Main or of another room, only to read, for the time in which Main's history cannot be read because the registry of Projects is unreadable. It shows only what the records surely place in that room, so most of my replies are missing. At other times it answers `not_needed`. |
+| GET | `/api/chat/search` | Saved messages of one room that may contain the words, newest first; the page decides which really match. One answer covers only a stretch of the room, so an empty one with `has_more` is not the end of the search. |
 | GET | `/api/recall` | Lets a program on this computer find old conversations by words, in every room, without waking me. Only a direct connection from this computer is served, whatever the network password (CLIENT_CONTRACT §5). |
 
 ### Routes: files and uploads
@@ -327,17 +327,17 @@ The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py`
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/files/list` | One folder |
-| GET | `/api/files/read` | A text file for the editor |
+| GET | `/api/files/list` | One folder, up to 500 entries. If `truncated` is true, there may be more; `filter` looks through all the names. |
+| GET | `/api/files/read` | The text of a file, for the editor. If `truncated` is true, it is only the beginning, and what is not UTF-8 is replaced by signs; saving such a text back would damage the file. |
 | GET | `/api/files/content` | A file to display, such as a picture |
 | GET | `/api/files/download` | A file to save. With `upload` it returns a file sent into a chat instead, whatever the root is. |
 | POST | `/api/files/upload` | Uploads a file into a folder; a name that is taken gives 409 |
 | POST | `/api/files/mkdir` | Makes a folder |
-| POST | `/api/files/write` | Saves a text file; a new one only with `create` |
+| POST | `/api/files/write` | Saves a text file whole over what stands there now, even if that has changed since it was read. A file that does not exist is made only with `create`. |
 | POST | `/api/files/delete` | Deletes a file, or a folder with everything in it, for good |
 | POST | `/api/files/transfer` | Copies or moves a file or folder, as `mode` says; a name that is taken at the destination gives 409 |
 | POST | `/api/chat/upload` | Takes a file that a message is about to carry |
-| DELETE | `/api/chat/upload` | Deletes such a file before a message has claimed it. A file that a message has claimed gives 409, one that is not there 404. |
+| DELETE | `/api/chat/upload` | Deletes such a file while it still waits for its message. A file that no longer waits is kept and gives 409. After a restart that is every file stored before it, so 409 does not prove that a message was sent. A file that is not there gives 404. |
 
 ### Routes: updates, money, disk and logs
 
@@ -373,21 +373,21 @@ Reading never changes the installation. The update status and the count of stora
 
 ### Routes: the local model and MCP servers
 
-An MCP server is a program that offers me tools. Reading its state, listing its tools and signing in to it are separate calls, because a server can accept a sign-in and still fail to list its tools. The handlers are in `ouroboros/gateway/models.py` and `mcp.py`.
+An MCP server is a program that offers me tools. An MCP server is a program that offers me tools. Reading its state, listing its tools and signing in to it each have a result of their own, because a server can accept a sign-in and still fail to list its tools. A 200 says only that my server carried out the request; `ok` in the answer says whether the MCP server did its part. The handlers are in `ouroboros/gateway/models.py` and `mcp.py`. The handlers are in `ouroboros/gateway/models.py` and `mcp.py`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/local-model/status` | The state of the local model |
-| POST | `/api/local-model/start` | Starts the local model. The request stays open while a model is downloaded. |
+| POST | `/api/local-model/start` | Starts the local model. The request stays open while a model is downloaded, and its answer says only that the model is starting; the status then says `ready` or `error`. Dropping the request does not stop the start. |
 | POST | `/api/local-model/stop` | Stops the local model, and cancels an installation of its program that is still running |
-| POST | `/api/local-model/test` | Asks the local model for two short answers |
-| POST | `/api/local-model/install-runtime` | Installs the program it needs, `llama-cpp-python`. If none is installed, it installs the version my checks run against (`VERIFIED_RUNTIME_VERSION`, `local_model_launch`). If one is installed, it upgrades to the newest, which none of my checks has covered, so Settings asks my human first. |
-| GET | `/api/mcp/status` | Passive. Each server and what is known about it |
-| POST | `/api/mcp/refresh` | Asks one server or all for their tools and offers me the result |
+| POST | `/api/local-model/test` | Checks with two short requests whether the local model answers and whether it can call a tool. A failed check is also a 200, with `success: false`. |
+| POST | `/api/local-model/install-runtime` | Starts to install the program it needs, `llama-cpp-python`, and answers at once; the status says how it ended. If none is installed, it takes the version my checks run against (`VERIFIED_RUNTIME_VERSION`, `local_model_launch`). If one is installed, it upgrades to the newest, which my checks may not know yet. Settings asks my human before that; the route itself does not ask. |
+| GET | `/api/mcp/status` | Each server and what is known about it. The call contacts no server, but if the saved settings have changed, it takes them over first. |
+| POST | `/api/mcp/refresh` | Asks one server or all for their tools and offers me the result. If a server does not answer, I keep the tools it listed last; only `ok`, `complete` and `published` together say that the list is fresh and whole. |
 | POST | `/api/mcp/sign-in` | One step of a sign-in: begin, complete or sign out. After a completed sign-in it also lists the tools; if that fails, the sign-in still holds and `listing` says why. |
-| POST | `/api/mcp/test` | Tries a saved server or an unsaved draft and offers me nothing. A saved server that asks for a sign-in is remembered as such. |
+| POST | `/api/mcp/test` | Tries a saved server or an unsaved draft and offers me nothing. If the server is a program on this computer, the test starts it, so only a trusted draft may be tested. A saved server that asks for a sign-in is remembered as such. |
 | POST | `/api/mcp/import/preview` | Turns the pasted configuration of another program into drafts. Saves nothing. |
-| GET | `/auth/mcp-client.json` | The public document that identifies my client to an MCP server during a sign-in. It exists only while `OUROBOROS_MCP_PUBLIC_BASE` names my public address (§7); otherwise 404. |
+| GET | `/auth/mcp-client.json` | The public document by which the service that signs me in to an MCP server recognises my client. It exists only while `OUROBOROS_MCP_PUBLIC_BASE` names my public address (§7); otherwise 404. |
 
 ### Routes for skills: the Host Service
 
