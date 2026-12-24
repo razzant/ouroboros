@@ -119,7 +119,7 @@ def password_in_force(heard: str | None = None) -> str | None:
 
 # Said on the sign-in page and at the start of a server that has neither its settings nor an earlier answer.
 SIGN_IN_CLOSED = ("Ouroboros could not read its settings, so nobody can sign in from the network. Repair or restore "
-                  "settings.json in its data folder, or start it with OUROBOROS_NETWORK_PASSWORD set.")
+                  "settings.json in its data folder, or start Ouroboros with OUROBOROS_NETWORK_PASSWORD set.")
 
 
 class _SettingsReader:
@@ -431,7 +431,7 @@ body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify
 .gate h1 { margin: 0 0 8px; font-size: var(--type-page, 24px); font-weight: 600; line-height: var(--line-title); }
 .gate p { margin: 0 0 16px; color: var(--text-secondary); font-size: var(--type-body); line-height: var(--line-body); }
 .gate label { color: var(--text-primary); font-size: var(--type-body); }
-.gate .btn { width: 100%; margin-top: 16px; }
+.gate .btn { width: 100%; margin-top: 16px; text-decoration: none; }
 .gate .gate-error { margin: 12px 0 0; color: var(--status-error-fg); }
 """
 
