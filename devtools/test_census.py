@@ -67,7 +67,7 @@ DYNAMIC_PRODUCT = re.compile(r"^(ouroboros|supervisor|server|launcher|devtools|s
 MACHINERY_IMPORT = re.compile(
     r"^(ouroboros\.(preflight_\w+|safe_test_supervisor|test_environment|test_evidence|test_parallelism|"
     r"test_selection|size_ratchet_manifest|tools\.skill_preflight|tools\.preflight_review)|"
-    r"scripts\.(run_tests|safe_test|ci_retry|browser_ci_scope|cleanup_test_pollution|regenerate_size_ratchet|"
+    r"scripts\.(run_tests|safe_test|ci_retry|cleanup_test_pollution|regenerate_size_ratchet|"
     r"release_proof)|tests\.(ci_evidence|ci_verdicts|ci_accepted|default_lane|browser_lane|group_run|conftest))$")
 MACHINERY_FILE = re.compile(
     r"test_(preflight|ci_|safe_test|run_tests|test_selection|test_parallelism|test_environment|test_evidence|"
