@@ -329,19 +329,18 @@ def _book_sources(book) -> tuple:
     return () if book is None or book.legacy else tuple(book.chapters)
 
 
-def _top_sections(source) -> tuple:
-    """The chapter's own top-level sections, heading plus complete subtree.
-
-    A chapter keeps its relocated body at the heading level that body already
-    had, so the monolith's ``##`` entries sit at ``###`` in a split chapter and
-    at ``##`` in one authored after the split: the shallowest level below the
-    chapter's H1 selects the same sections in both shapes. A chapter with no
-    subsections contributes none and stays addressable through the navigation."""
-    levels = [heading.level for heading in source.headings if heading.level > 1]
-    if not levels:
-        return ()
-    top = min(levels)
-    return tuple(heading for heading in source.headings if heading.level == top)
+def _sections(source) -> list:
+    """``(start_byte, title, text, above)`` of each headed section: its own text up to the next heading, its title after
+    the titles above it, and the starts of the sections above it that say something before their first subheading."""
+    out, above, heads = [], [], [heading for heading in source.headings if heading.level > 1]
+    for heading, following in zip(heads, [*heads[1:], None]):
+        above = [item for item in above if item[0].level < heading.level]
+        start, end = heading.span.start_byte, following.span.start_byte if following else len(source.raw)
+        text = source.raw[start:end].decode("utf-8").strip()
+        out.append((start, " › ".join(item.title for item in (*(up for up, _says in above), heading)), text,
+                    tuple(up.span.start_byte for up, says in above if says)))
+        above.append((heading, "\n" in text))
+    return out
 
 
 def _opening_units(source) -> list:
@@ -368,9 +367,10 @@ def _opening_units(source) -> list:
     return [(offset, text.strip(), is_code) for offset, text, is_code in units if text.strip()]
 
 
-def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[list, bool]:
-    """Tier 3's matched units in the order the share considers them, ``(order, "<chapter>#<title>", text, reason)``:
-    each chapter's top-level sections and opening blocks whose text names a touched file. A listing (the module
+def _book_units(chapters, names, *, resident_selectable: bool) -> tuple[list, bool]:
+    """The matched units of a book in the order the share considers them, ``(order, "<chapter>#<title>", text, reason)``:
+    the smallest headed sections and the opening blocks whose text names a touched file, each section after the words
+    that open the sections it stands in, because a part of a rule is read with what introduces it. A listing (the module
     directory) gives only its lines that name one, and comes after the authored prose: by count alone its lines would
     displace the sections that explain those files. An opening the packet navigation carries anyway (the chapter's
     preamble) is skipped unless ``resident_selectable``; the flag returned says a skipped one named a touched file."""
@@ -378,15 +378,16 @@ def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[
 
     any_name = re.compile("|".join(pattern.pattern for group in names for pattern in group))
     units, skipped_resident = [], False
-    for chapter in chapters:
+    for chapter in chapters if names else ():
         if chapter.source_path == BODY_INVARIANTS_CHAPTER:  # tier 1, whole
             continue
-        found = [(start, f"opening block {number}", text, is_code)
+        sections = {start: (title, text, above) for start, title, text, above in _sections(chapter)}
+        found = [(start, f"opening block {number}", text, is_code, ())
                  for number, (start, text, is_code) in enumerate(_opening_units(chapter), 1)]
-        found += [(heading.span.start_byte, heading.title, chapter.text_at(heading.section), False)
-                  for heading in _top_sections(chapter)]
+        found += [(start, title, text, False, above) for start, (title, text, above) in sections.items()]
         resident = chapter.text_at(_preamble(chapter)).strip()
-        for start, title, body, is_code in found:
+        matched: dict = {}  # start: [is_listing, rank, title, text, reason]
+        for start, title, body, is_code, above in found:
             if not is_code and body.strip() == resident and not resident_selectable:
                 skipped_resident = skipped_resident or bool(_mentions(body, names)[0])
                 continue
@@ -395,8 +396,14 @@ def _architecture_units(chapters, names, *, resident_selectable: bool) -> tuple[
                 title += " (excerpt: its lines naming a touched file)"
             files, mentions = _mentions(body, names)
             if files:
-                units.append(((is_code, -files * 1000 - mentions, chapter.source_path, start),
-                              f"{chapter.source_path}#{title}", body, f"mentions {files} touched file(s), {mentions} time(s)"))
+                rank = -files * 1000 - mentions
+                own = [is_code, rank, title, body, f"mentions {files} touched file(s), {mentions} time(s)"]
+                matched[start] = own if start not in matched else [is_code, min(rank, matched[start][1]), *own[2:]]
+                for up in above:  # not yet read: a parent stands before its parts
+                    matched.setdefault(up, [False, rank, *sections[up][:2], "opens the section a matched one stands in"])
+                    matched[up][1] = min(matched[up][1], rank)
+        units += [((listing, rank, chapter.source_path, start), f"{chapter.source_path}#{title}", text, reason)
+                  for start, (listing, rank, title, text, reason) in matched.items()]
     return sorted(units), skipped_resident
 
 
@@ -821,22 +828,22 @@ def governance_context(
                      else dev_problem or "no chaptered membership: navigation only"))
 
     candidates: list[tuple[tuple, str, str, str]] = []  # (order, path, title, reason)
-    for chapter in dev_chapters:
-        path = chapter.source_path
-        files, mentions = _mentions(chapter.text, names)
+    dev_units, dev_skipped = _book_units([chapter for chapter in dev_chapters if chapter.source_path != REVIEW_PROTOCOL_CHAPTER],
+                                         names, resident_selectable=resident_openings_selectable)
+    candidates += [((2, *order), address, address, reason) for order, address, _text, reason in dev_units]
+    in_parts = {address.split("#", 1)[0] for _order, address, _text, _reason in dev_units}
+    for path in (chapter.source_path for chapter in dev_chapters):
         if path == REVIEW_PROTOCOL_CHAPTER:
             candidates.append(((0, 0, path), path, path, "the review protocol this reviewer executes"))
-        elif files:
-            candidates.append(((2, -files * 1000 - mentions, path), path, path,
-                               f"mentions {files} touched file(s), {mentions} time(s)"))
         else:
-            rows.append(_row(path, 2, "navigation", len(chapter.text),
-                             "no touched file mentioned"))
+            rows.append(_row(path, 2, "navigation", 0, "its sections that name a touched file are selected below"
+                             if path in in_parts else "no touched file mentioned"))
 
     web_touched = any(path.startswith("web/") for path in touched)
     has_words = review_words is not None and bool(review_words.changes or review_words.gaps)
     design_text = load_governance_doc(root, DESIGN_PATH, on_missing="explicit")
     chapter_text = {chapter.source_path: chapter.text for chapter in dev_chapters}
+    chapter_text.update((address, text) for _order, address, text, _reason in dev_units)
     chapter_text[DESIGN_PATH] = design_text
     design_missing = design_text.startswith("[⚠️ OMISSION") or not design_text.strip()
     bible_path, principles_path = _DESIGN_BIBLE_PATH, _DESIGN_PRINCIPLES_PATH
@@ -899,8 +906,8 @@ def governance_context(
                      else arch_problem or "no chaptered membership: navigation only"))
     rows.extend(_row(chapter.source_path, 3, "navigation", len(chapter.text), "the map is never inlined whole; "
                      "chapter navigation above") for chapter in arch_chapters if chapter.source_path != BODY_INVARIANTS_CHAPTER)
-    units, skipped_resident = (_architecture_units(arch_chapters, names, resident_selectable=resident_openings_selectable)
-                               if packet and names else ([], False))
+    units, skipped_resident = _book_units(arch_chapters if packet else (), names, resident_selectable=resident_openings_selectable)
+    skipped_resident = skipped_resident or (packet and dev_skipped)
     chapter_text.update((chapter.source_path, chapter.text) for chapter in arch_chapters)  # a section's document
     for _order, path, body, reason in units:
         _admit(path, path, body, 3, reason)
