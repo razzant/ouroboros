@@ -95,8 +95,8 @@ _LISTED_REFUSAL = re.compile(
 _CONTRAST = re.compile(r"\s*,\s*(?:but|though|whereas)\s+" + _ENUM_ITEM.pattern + _LISTED_REFUSAL.pattern)
 _LIST_SEPARATOR = re.compile(r"\s*[,|]\s*")
 _LIST_CONJUNCTION = re.compile(r"\s*(?:,\s*)?\b(?:or|and)\b\s*")
-# A name beside a hyphen is a piece of a longer one (``grok-4-fast-reasoning``, ``reasoning-7b``), never a field.
-_PATH = re.compile(r"(?<![\w-])[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*(?![\w-])")
+# A word beside a hyphen or after a colon is a piece of a longer name (``grok-4-fast-reasoning``), never a field.
+_PATH = re.compile(r"(?<![\w:-])[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*(?![\w-])")
 _SEGMENT_END = re.compile(r"[;,\n]|\.\s")
 _RANK_QUALIFIER = re.compile(r"\s+or\s+(?:higher|lower)\b[\s.)\]}]*\Z")
 _MAX_LISTED = 64  # values one clause can list; a longer list reads as unfinished

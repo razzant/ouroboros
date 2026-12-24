@@ -930,16 +930,16 @@ def _optional_field_drops(payload, evidence, refused, value_implicated, *, carri
     tokens = _error_tokens(low)
     for field in candidates:
         aliases = {field, field.replace(".", "_"), field.split(".")[-1]}
-        if field == "reasoning":
-            aliases.add("reasoning.effort")  # Responses names the tier, not its enclosing object.
+        if field in ("reasoning", NESTED_REASONING_FIELD):  # a server behind a router names its own field for it
+            aliases |= {"reasoning.effort", "reasoning_effort", "include_reasoning"}
         if refused:
             implicated = refused in aliases
         elif field in {"stream", "stream_options", "prompt_cache_key"} or carrierless:
             implicated = field in tokens or (field != "stream" and field.replace("_", ".") != field
                                              and field.replace("_", ".") in low)
         else:
-            # A name beside a hyphen is a piece of a longer one (``grok-4-fast-reasoning``), never a field.
-            implicated = (any(re.search(rf"(?<!-){re.escape(alias)}(?!-)", low) for alias in aliases)
+            # A whole word only: ``grok-4-fast-reasoning`` or ``claude-3.7-sonnet:thinking`` names a model, not a field.
+            implicated = (any(re.search(rf"(?<![\w:-]){re.escape(alias)}(?![\w-])", low) for alias in aliases)
                           or (field == "reasoning_effort" and thinking_refused))
         if not (implicated and _field_is_present(payload, field)):
             continue

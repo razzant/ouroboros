@@ -142,6 +142,9 @@ def test_sampling_stays_where_endpoints_accept_it_and_other_refusals_are_untouch
 @pytest.mark.parametrize(("status", "message", "dropped"), [
     (404, "No endpoints found for x-ai/grok-4-fast-reasoning.", False),
     (400, "Image input is not supported by x-ai/grok-4-fast-reasoning", False),
+    (404, "No endpoints found for example/plus-2025:reasoning.", False),
+    (404, "model my_reasoning_v2 not found, try pulling it first", False),
+    (400, "include_reasoning is not supported with this model", True),
     (400, "x-ai/grok-4-fast-reasoning: parameter reasoning is not supported", True),
     (400, "reasoning_effort is not supported by x-ai/grok-4-fast-reasoning", True),  # the upstream's own name for it
 ])
