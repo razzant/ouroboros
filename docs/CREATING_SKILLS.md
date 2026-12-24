@@ -1384,8 +1384,9 @@ the same connector and provider holds the confirmation (one confirmation per bot
 in every place that holds it removes it.
 This says whose credential writes or reads, independently of who sent an incoming message. Never return your own
 sends as incoming events: from the owner's confirmed account they would read as the owner's words. A post Ouroboros
-makes as that account through another tool (an MCP server signed in as the owner) does come back through you: the
-host knows it by the event's `conversation_id` and `message.message_id`, so report the provider's own ids there
+makes as that account through another tool (an MCP server signed in as the owner) or another connector does come back
+through you: the host knows it by `conversation_id` and `message.message_id` (another connector's by its delivery
+receipt, only where the message is opened by its address), so report the provider's own ids in events and receipts
 (the Slack `ts`, the Telegram `message_id`). Where the
 provider lets you tell them apart (GitHub does), do report the account's other activity (its edits, merges and posts
 made by other tools acting as it): the host settles an event whose actor is `sends_as.id`, not reported
@@ -1518,9 +1519,11 @@ Use the connector's ordinary content-hash-bound skill token for:
   exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
   and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
   An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
-  `previous_source_event_id` names the event that holds the words), a deletion says `event_kind: "message_deleted"` (an
-  empty text alone is a change of state). An app's post for their account carries `provider_facts.posted_via_app`:
-  by its address Safety is shown it as an app's and no order can cite it; the turn it reached still hears it as theirs.
+  `previous_source_event_id` names the earlier event); `event_kind: "edit"` identifies a revision and
+  `"message_deleted"` a deletion. An app's post carries `provider_facts.posted_via_app`: Safety sees this
+  qualification by address even through a preview that omits it, and no order can cite it. The turn hears the account.
+  Slack Bridge before 1.11.1 called the app marker `provider_facts.actor_is_bot`. At an address, `actor.is_bot` or
+  `from_bot` without an app marker identifies a program; an app marker never overrides `actor.is_bot: true`.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
@@ -1959,7 +1962,12 @@ The Host establishes source identity, and a task reference grants no authority.
 Reports stay in chat history, where the room view names them as delivery facts.
 
 Report physical parts separately. Preserve resolved DM IDs, actual chunk or
-fallback text, captions and provider message IDs in the receipt snapshot.
+fallback text, captions and provider message IDs (`message.message_id`, or
+`provider_message_id`) in the receipt snapshot. A receipt of a reaction or another
+operation says `message.kind: "operation"`, else the message it names reads as yours. An operation replacing
+words (`replacement_text` or `replacement_caption`) concerns a revision, not the original post; keep
+`target_message_id` and the provider-confirmed `edited_at` when available. Speech reported beside a
+reaction needs its new message ID distinct from `reaction.target.message_id`.
 For email, `accepted` means SMTP acceptance; include actual accepted/refused
 recipients and Message-ID/References, without claiming inbox arrival or reading.
 Only confirmed sent/accepted content becomes outgoing speech; failure and

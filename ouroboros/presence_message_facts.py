@@ -295,7 +295,8 @@ def rewrites(message: Any, *, dated: bool = True) -> bool:
     ``edited_at`` (``dated``: alone, it is also a message first heard after its edit). Every other event without words
     (assigned, closed, reacted to) leaves them."""
     facts = _mapping(message)
-    return dated and bool(facts.get("edited_at")) or not REWRITES.isdisjoint(str(facts.get(key) or "") for key in ("subtype", "event_kind"))
+    return (dated and bool(facts.get("edited_at")) or facts.get("event_kind") == "edit"
+            or any(facts.get(key) in REWRITES for key in ("subtype", "event_kind") if isinstance(facts.get(key), str)))
 
 
 def deletes(message: Any) -> bool:
@@ -330,16 +331,23 @@ def place_revision_note(row: Mapping[str, Any]) -> str:
 
 
 def sent_by_program(row: Any) -> bool:
-    """Whether the connector names a program as this place row's author: a bot, or a channel's automatic forward."""
+    """Whether the connector names a program as this place row's author: a bot, a channel's automatic forward, or the event's
+    own fact ``from_bot``. A connector also falls back to that fact for an app's post by an account whose kind it does not
+    know; such a row says so itself (``posted_via_app``) and stays that account's, told as an app's."""
+    from ouroboros.places import FACT_FROM_BOT
+
     transport = _mapping(_mapping(row).get("transport"))
-    return bool(_mapping(transport.get("message")).get("is_automatic_forward") or _mapping(transport.get("actor")).get("is_bot"))
+    return bool(_mapping(transport.get("message")).get("is_automatic_forward") or _mapping(transport.get("actor")).get("is_bot")
+                or FACT_FROM_BOT in (transport.get("facts") or ()) and not posted_via_app(row))
 
 
 def posted_via_app(row: Any) -> bool:
     """Whether an app posted this place row's message for its account. That names the client, never who wrote it: a person
     may have written through it, or a program did. A turn still hears such a post as its account's words (CREATING_SKILLS)."""
-    message = _mapping(_mapping(_mapping(row).get("transport")).get("message"))
-    return bool(_mapping(message.get("provider_facts")).get("posted_via_app"))
+    transport = _mapping(_mapping(row).get("transport"))
+    provider = _mapping(_mapping(transport.get("message")).get("provider_facts"))
+    # Before Slack Bridge 1.11.1 this was the app marker's name, not the users.info result (actor.is_bot).
+    return bool(provider.get("posted_via_app") or str(transport.get("provider")).casefold() == "slack" and provider.get("actor_is_bot"))
 
 
 def _message_facts(message: Mapping[str, Any]) -> dict[str, Any]:
