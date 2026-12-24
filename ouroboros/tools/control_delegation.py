@@ -715,11 +715,11 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
     task_id = str(getattr(ctx, "task_id", "") or "").strip()
     try:
         data_dir = canonical_data_root(ctx)
-        work_id, shared = _kept_shared_tree(data_dir, str(root_task_id or "").strip() or task_id)
+        work_id, shared, why_not = _kept_shared_tree(data_dir, str(root_task_id or "").strip() or task_id)
     except Exception as exc:
         return _coop_error(f"could not read this work's shared folder address ({type(exc).__name__}: {exc})")
-    if shared.startswith("⚠️"):
-        return shared
+    if why_not:
+        return _coop_error(why_not)
     if not shared:
         if admit and (refusal := admit("")):
             return refusal
@@ -748,8 +748,8 @@ def _coop_error(why: str) -> str:
     return f"⚠️ COOP_WORKSPACE_ERROR: {why}; pass write_root explicitly or schedule read-only children."
 
 
-def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
-    """``(work id, its shared tree)``: "" before one is minted, a ``⚠️`` error when the kept one is not there.
+def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str, str]:
+    """``(work id, its shared tree, why it cannot be used)``: no tree and no reason before one is minted.
 
     A Continue is a new root of the same work and names the first one (``continuation.work_id``). A missing tree is
     named and never replaced: an empty folder in its place would look like the work's own. Work that shared a tree
@@ -780,17 +780,16 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
                 if grant.get("surface") == "external_workspace" and minted.fullmatch(root.name):
                     granted[str(root)] = True
         if len(granted) > 1:
-            return work_id, _coop_error("earlier helpers of this work built in more than one shared folder: "
-                                        + ", ".join(granted))
+            return work_id, "", "earlier helpers of this work built in more than one shared folder: " + ", ".join(granted)
         if not granted:
             if work_id not in episodes:  # the walk back ended before the first one
                 raise LookupError(f"not every earlier episode of work {work_id!r} could be read")
-            return work_id, ""
+            return work_id, "", ""
         shared = _keep_shared_tree(data_dir, work_id, *granted) if work_id in episodes else next(iter(granted))
     if not genesis_head(shared):
-        return work_id, _coop_error(f"this work's shared folder {shared} is missing or is no longer a Git repository, "
-                                    "and nothing was created in its place")
-    return work_id, shared
+        return work_id, "", (f"this work's shared folder {shared} is missing or is no longer a Git repository, "
+                             "and nothing was created in its place")
+    return work_id, shared, ""
 
 
 def _keep_shared_tree(data_dir: Any, work_id: str, path: str) -> str:
