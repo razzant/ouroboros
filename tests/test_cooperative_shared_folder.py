@@ -1,0 +1,143 @@
+"""A work's cooperative helpers build in ONE folder, and its address is kept on the work's first record.
+
+It used to live in the memory of the process that planned the first wave: a second wave planned by another worker
+(after a cold sleep, a restart, or under a Continue) silently went into a new empty folder beside the first one's files.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from ouroboros.task_results import write_task_result
+from ouroboros.task_store import read_document
+from ouroboros.tools.control_delegation import SHARED_WORKSPACE, ensure_cooperative_shared_root as shared_root
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests._shared import configure_test_subagent
+
+FIRST = "5f0c1d2e3a4b"  # the work's first root
+OLD = Path(__file__).parent / "fixtures" / "cooperative_wave_before_kept_address.json"
+
+
+@pytest.fixture
+def place(tmp_path, monkeypatch):
+    import ouroboros.safety as safety
+
+    monkeypatch.setattr(safety, "check_safety", lambda *_args, **_kwargs: (True, ""))
+    for name, value in (("PROJECTS_ROOT", "projects"), ("WORKTREE_ROOT", "copies")):
+        monkeypatch.setenv(f"OUROBOROS_SUBAGENT_{name}", str(tmp_path / value))
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    for name in ("repo", "data"):
+        (tmp_path / name).mkdir()
+    write_task_result(tmp_path / "data", FIRST, "running", root_task_id=FIRST)
+    return tmp_path
+
+
+def _worker(place, root_id, task_id=""):
+    """A worker's own context for this root (or for a flat helper of it): nothing of another worker's memory."""
+    return ToolContext(repo_dir=place / "repo", drive_root=place / "data", task_id=task_id or root_id,
+                       task_metadata={"root_task_id": root_id})
+
+
+def _continue(place, root_id):
+    write_task_result(place / "data", root_id, "running", root_task_id=root_id,
+                      metadata={"continuation": {"predecessor_task_id": FIRST, "work_id": FIRST}})
+
+
+def _folders(place):
+    return sorted(path.name for path in (place / "projects").glob("*"))
+
+
+def test_a_later_wave_finds_the_first_waves_files_through_the_published_tool(place, monkeypatch):
+    actor = configure_test_subagent(monkeypatch)
+
+    def wave(root_id):
+        registry = ToolRegistry(repo_dir=place / "repo", drive_root=place / "data")
+        registry.set_context(_worker(place, root_id))
+        result = registry.execute_result("schedule_subagent", {
+            "subagent_id": actor, "objective": "Build the page", "expected_output": "The page",
+            "write_surface": "external_workspace"})
+        assert result.status == "ok", result.text
+        return Path(registry._ctx.pending_events[-1]["task_constraint"]["write_root"])
+
+    built = wave(FIRST)
+    (built / "index.html").write_text("first wave", encoding="utf-8")
+    assert (wave(FIRST) / "index.html").read_text(encoding="utf-8") == "first wave"
+    _continue(place, "continued-root")
+    assert wave("continued-root") == built and _folders(place) == [built.name]
+    write_task_result(place / "data", FIRST + "-other", "running", root_task_id=FIRST + "-other")
+    assert wave(FIRST + "-other") != built, "another work with the same first letters builds in its own folder"
+
+
+def test_two_workers_at_once_keep_one_folder_and_remove_the_unused_one(place, monkeypatch):
+    from ouroboros import genesis_project
+
+    mint, rival = genesis_project.provision_genesis_project, []
+
+    def overtaken(**kwargs):
+        ours = mint(**kwargs)
+        if not rival:  # while ours is not kept yet, a flat helper of the same work schedules its own
+            rival.append("")
+            rival[0] = shared_root(_worker(place, FIRST, "helper"), FIRST)
+        return ours
+
+    monkeypatch.setattr(genesis_project, "provision_genesis_project", overtaken)
+    assert shared_root(_worker(place, FIRST), FIRST) == rival[0]
+    assert _folders(place) == [Path(rival[0]).name]
+
+
+def test_a_missing_folder_is_named_and_nothing_empty_takes_its_place(place):
+    built = shared_root(_worker(place, FIRST), FIRST)
+    shutil.move(built, place / "moved")
+    refused = shared_root(_worker(place, FIRST), FIRST)
+    assert refused.startswith("⚠️ COOP_WORKSPACE_ERROR") and built in refused and "write_root" in refused
+    assert _folders(place) == []
+    shutil.move(place / "moved", built)
+    assert shared_root(_worker(place, FIRST), FIRST) == built
+
+
+def test_an_unreadable_record_mints_no_second_folder(place, monkeypatch):
+    from ouroboros import task_store
+
+    built = shared_root(_worker(place, FIRST), FIRST)
+
+    def broken(*_args):
+        raise OSError("fixture: the store cannot be read")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(task_store, "read_document", broken)
+        refused = shared_root(_worker(place, FIRST), FIRST)
+    assert refused.startswith("⚠️ COOP_WORKSPACE_ERROR") and "cannot be read" in refused
+    assert _folders(place) == [Path(built).name]
+
+
+@pytest.mark.parametrize("found", [1, 2])
+def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, found):
+    """The two rows as the version before this one stored them: only the helper's own grant names the folder."""
+    saved = json.loads(OLD.read_text(encoding="utf-8"))
+    old = json.loads(json.dumps(saved).replace(saved["tmp"], str(place)))
+    helper, folder = old["helper"], Path(old["write_root"])
+    write_task_result(place / "data", FIRST, "running", **{k: v for k, v in old["root"].items()
+                                                         if k not in ("task_id", "status")})
+    second = folder.with_name(folder.name + "_1")
+    for number, root in enumerate([folder, second][:found]):
+        root.mkdir(parents=True)
+        for args in (["init", "--quiet"], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
+                                           "--quiet", "--allow-empty", "-m", "genesis: empty project"]):
+            subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+        row = {**helper, "task_constraint": {**helper["task_constraint"], "write_root": str(root)}}
+        write_task_result(place / "data", f"helper-{number}", "completed",
+                          **{k: v for k, v in row.items() if k not in ("task_id", "status")})
+    assert SHARED_WORKSPACE not in read_document(place / "data", FIRST)
+    _continue(place, "continued-root")
+    answer = shared_root(_worker(place, "continued-root"), "continued-root")
+    if found == 1:
+        assert answer == str(folder) == read_document(place / "data", FIRST)[SHARED_WORKSPACE]
+    else:  # the bug had already split this work: which folder goes on is the mind's choice
+        assert answer.startswith("⚠️ COOP_WORKSPACE_ERROR") and str(folder) in answer and str(second) in answer
+    assert _folders(place) == [folder.name, second.name][:found]
