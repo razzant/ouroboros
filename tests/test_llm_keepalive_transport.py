@@ -2,7 +2,7 @@
 of one call, web-search OpenAI) are built on the shared keepalive transport
 factory; unsupported platforms fall back to the safe minimum; proxy-routed
 installs keep env-proxy mounts, for every send and for what is read about its
-server, whoever asks, and a forked child never looks a proxy up."""
+server, whoever asks, and a child forked on macOS never asks the system."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from ouroboros.config import (
     TCP_KEEPALIVE_PROBE_COUNT,
 )
 from ouroboros.llm import LLMClient
+from tests._proxies import PROCESSES, behind_a_proxy
 
 
 def _target():
@@ -49,29 +50,6 @@ def _clear_proxy_env(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("urllib.request.getproxies", lambda: {})
-
-
-def _behind_a_proxy(monkeypatch, proxy="http://proxy.invalid:3128", *, forked=False, exceptions="",
-                    schemes=("http", "https"), system=False):
-    """An installation with a proxy for ``schemes`` and ``exceptions`` (names, by commas): the environment's variables,
-    or the ``system``'s own settings, whose exceptions httpx does not read. ``forked``: a child its spawner tells not to
-    look a proxy up (``utils.transport_no_proxy``: on macOS that kills it), so there every lookup fails the test."""
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-        monkeypatch.delenv(name, raising=False)
-        monkeypatch.delenv(name.lower(), raising=False)
-    monkeypatch.setenv("OUROBOROS_TRANSPORT_NO_PROXY", str(int(forked)))
-    lookups = ("urllib.request.getproxies", "httpx._utils.getproxies", "urllib.request.proxy_bypass")
-    if forked:
-        for lookup in lookups:
-            monkeypatch.setattr(lookup, lambda *_a: pytest.fail("a forked child asked the system for its proxies"))
-    elif system:
-        for lookup in lookups[:2]:
-            monkeypatch.setattr(lookup, lambda: dict.fromkeys(schemes, proxy))
-        monkeypatch.setattr(lookups[2], lambda host: host in exceptions.split(","))
-    else:
-        monkeypatch.setenv("NO_PROXY", exceptions)
-        for scheme in schemes:
-            monkeypatch.setenv(f"{scheme}_PROXY".upper(), proxy)
 
 
 def _way(client, url):
@@ -826,7 +804,7 @@ def test_a_client_of_one_call_reaches_an_origin_only_the_proxy_can(monkeypatch):
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
-            _behind_a_proxy(monkeypatch, f"http://127.0.0.1:{proxy.server_port}")
+            behind_a_proxy(monkeypatch, f"http://127.0.0.1:{proxy.server_port}")
             resolve = socket.getaddrinfo
 
             def only_the_proxy(host, *args, **kwargs):
@@ -899,7 +877,7 @@ def test_recovery_of_loopback_model_not_listed_in_no_proxy(monkeypatch, tmp_path
     from ouroboros.llm_probe import upstream_transport_reachable
     from tests._ollama import TARGET
 
-    _behind_a_proxy(monkeypatch, exceptions="127.0.0.1")
+    behind_a_proxy(monkeypatch, exceptions="127.0.0.1")
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "capability-evidence")
     target = {**TARGET, "base_url": "http://127.0.0.2:11434/v1"}
     seen = []
@@ -925,7 +903,7 @@ def test_recovery_asks_through_the_tunnel_and_never_takes_a_plaintext_proxys_wor
 
     from ouroboros.llm_probe import upstream_transport_reachable
 
-    _behind_a_proxy(monkeypatch)
+    behind_a_proxy(monkeypatch)
     asked = []
 
     def reply(transport, request):  # keep the real client's mounts; replace only the network exchange
@@ -943,20 +921,18 @@ def test_recovery_asks_through_the_tunnel_and_never_takes_a_plaintext_proxys_wor
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("process", ["environments_proxy", "systems_proxy", "forked"])
-def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch, process, asynchronous):
+@PROCESSES
+def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch, forked, system, asynchronous):
     """One rule for a send and for what is read about its server (``net_transport.reaches_directly``), whoever asks: the
     client of one call that reviews and pictures take, the Ollama lane's, the readers' and the queue go where Main's
     cached client goes. That is through the installation's proxy, and directly to this computer and to an exception,
     whether ``NO_PROXY`` names it or the system's own list; a send to an own server there can be cut. A child that may
-    not look a proxy up goes directly everywhere and asks for none."""
+    not ask the system takes the proxy that its environment names; where only the system has one it goes directly."""
     import asyncio
 
     from ouroboros import llm_ollama, model_concurrency
 
-    forked = process == "forked"
-    _behind_a_proxy(monkeypatch, forked=forked, system=process == "systems_proxy",
-                    exceptions="192.168.1.60,gateway.invalid")
+    behind_a_proxy(monkeypatch, forked=forked, system=system, exceptions="192.168.1.60,gateway.invalid")
     router, plain = LLMClient(api_key="fixture-key"), httpx.AsyncClient if asynchronous else httpx.Client
     build = net_transport.make_no_proxy_async_client if asynchronous else net_transport.make_no_proxy_client
 
@@ -972,7 +948,7 @@ def test_every_client_of_a_provider_goes_the_way_of_mains_cached_one(monkeypatch
         ("http://127.0.0.1:11434/v1", True, True),
     ):
         target = _target() | {"base_url": base_url} | ({"provider": "openai-compatible"} if own else {})
-        direct = excepted or forked
+        direct = excepted or (forked and system)
         expected = ("" if direct else "proxy.invalid", own and direct)
         assert net_transport.reaches_directly(target) is direct, base_url
         cached = (router._get_async_remote_client if asynchronous else router._get_remote_client)(target)
@@ -995,7 +971,7 @@ def test_the_queue_agrees_with_the_mount_httpx_makes_for_this_server(monkeypatch
     model reached directly: it keeps its queue and its sends can be cut."""
     from ouroboros import model_concurrency
 
-    _behind_a_proxy(monkeypatch, exceptions=exceptions, schemes=schemes)
+    behind_a_proxy(monkeypatch, exceptions=exceptions, schemes=schemes)
     target = {**_target(), "provider": "openai-compatible", "base_url": "http://192.168.1.50:11434/v1",
               "ollama_record": {"protocol": "ollama", "local_model": True}}
     with httpx.Client() as ordinary:
@@ -1007,13 +983,13 @@ def test_the_queue_agrees_with_the_mount_httpx_makes_for_this_server(monkeypatch
 
 
 def test_the_web_search_client_asks_the_same_rule(monkeypatch):
-    """The search leg's client goes where Main's goes, and a child that may not look a proxy up asks for none."""
-    for forked in (False, True):
+    """The search leg's client goes where Main's goes, and a child that may not ask the system does not."""
+    for forked, system in ((False, False), (True, False), (True, True)):
         with monkeypatch.context() as scene:
-            _behind_a_proxy(scene, forked=forked, exceptions="search.invalid")
+            behind_a_proxy(scene, forked=forked, system=system, exceptions="search.invalid")
             for base_url, excepted in (("https://openrouter.ai/api/v1", False), ("https://search.invalid/v1", True)):
                 sdk = net_transport.web_search_openai_client(api_key="k", base_url=base_url)
-                assert _way(sdk._client, base_url)[0] == ("" if forked or excepted else "proxy.invalid")
+                assert _way(sdk._client, base_url)[0] == ("" if excepted or system else "proxy.invalid")
                 sdk.close()
 
 
@@ -1092,7 +1068,7 @@ def test_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_pa
 
     if route == "proxied":
         with _model_server(routes, seen) as port:
-            _behind_a_proxy(monkeypatch, f"http://127.0.0.1:{port}", exceptions="localhost")
+            behind_a_proxy(monkeypatch, f"http://127.0.0.1:{port}", exceptions="localhost")
             base_url = "http://model.internal/v1"
             assert window(base_url, "listed") == (64000, sw.SOURCE_SERVER_METADATA)
             assert window(base_url, "qwen-stand") == (80_000, sw.SOURCE_SERVER_METADATA)
@@ -1102,7 +1078,7 @@ def test_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_pa
 
     ca, cert, key = throwaway_ca(tmp_path / "ca")
     other, _cert, _key = throwaway_ca(tmp_path / "other", "ouroboros other test ca")
-    _behind_a_proxy(monkeypatch, "http://127.0.0.1:9")  # never taken: a loopback server is read directly
+    behind_a_proxy(monkeypatch, "http://127.0.0.1:9")  # never taken: a loopback server is read directly
     with _model_server(routes, seen, tls=(cert, key)) as port:
         base_url = f"https://127.0.0.1:{port}/v1"
         monkeypatch.setenv("SSL_CERT_FILE", str(ca))
@@ -1117,8 +1093,8 @@ def test_metadata_reads_return_the_window_on_the_sends_route(monkeypatch, tmp_pa
 def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tmp_path, forked):
     """A provider behind a certificate that ``SSL_CERT_FILE`` and ``REQUESTS_CA_BUNDLE`` name (a company's own
     authority) answers a review and a picture as it answers Main, sync and async, on the compatible, Ollama and
-    Anthropic lanes, and the readers beside them; a child that may not look a proxy up trusts it too. Another authority
-    there refuses all of them. The server is on this computer: a configured proxy is taken by none of them."""
+    Anthropic lanes, and the readers beside them; a child that may not ask the system for a proxy trusts it too. Another
+    authority there refuses all of them. The server is on this computer: a configured proxy is taken by none of them."""
     import asyncio
 
     import requests
@@ -1127,7 +1103,7 @@ def test_every_send_trusts_the_certificate_the_environment_names(monkeypatch, tm
     from tests._throwaway_ca import throwaway_ca
 
     monkeypatch.delenv("OUROBOROS_EXTRA_CA_BUNDLE", raising=False)
-    _behind_a_proxy(monkeypatch, "http://127.0.0.1:9", forked=forked)
+    behind_a_proxy(monkeypatch, "http://127.0.0.1:9", forked=forked)
     ca, cert, key = throwaway_ca(tmp_path / "ca")
     other, _cert, _key = throwaway_ca(tmp_path / "other", "ouroboros other test ca")
     chat = {"id": "c", "object": "chat.completion", "created": 0, "model": "m", "choices": [

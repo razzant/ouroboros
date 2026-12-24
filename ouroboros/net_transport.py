@@ -545,8 +545,8 @@ def local_http_client(async_client: bool = False, *, follow_redirects: bool = Tr
 
 def reaches_directly(target: Mapping[str, Any]) -> bool:
     """Whether a send from this process, or a read about its server, reaches ``target`` through no proxy, whoever asks:
-    at a loopback address; where this process has no proxy it may use (``env_proxies_configured``) or none for the
-    address's scheme; and at an exception, ``NO_PROXY``'s or the system's own list, which httpx itself does not read.
+    at a loopback address; where no proxy is configured (``env_proxies_configured``) or none for the address's scheme;
+    and at an exception, ``NO_PROXY``'s or the system's own list, which httpx itself does not read.
     Only such a client of the person's own server records its connections, so only there can a send be
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
     from ouroboros.transport_custody import is_loopback_base_url
@@ -578,8 +578,8 @@ def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, fo
 
 
 def env_proxies_configured() -> bool:
-    """True when any proxy httpx would honor is configured and this process may look it up. A forked child on macOS may
-    not: that lookup kills it (``utils.transport_no_proxy``, the spawner's word).
+    """True when any proxy httpx would honor is configured. A child forked on macOS reads the environment alone: asking
+    the system kills it (``utils.transport_no_proxy``, the spawner's word).
 
     Mirrors httpx (``get_environment_proxies`` builds its mounts from
     ``urllib.request.getproxies()``): that includes not only the
@@ -594,9 +594,7 @@ def env_proxies_configured() -> bool:
 
     from ouroboros.utils import transport_no_proxy
 
-    if transport_no_proxy():
-        return False
-    proxies = urllib.request.getproxies()
+    proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
     return any(scheme in ("http", "https", "all") for scheme in proxies)
 
 
@@ -903,8 +901,8 @@ def model_read_get(url: str, **request: Any) -> Any:
 
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
     """An OpenAI client of one call, closed by its caller after it, on the way ``reaches_directly`` names; a direct one
-    sends to the person's own model on a ``cuttable_transport``. Every send of a process that may not look a proxy up
-    takes this client (``utils.transport_no_proxy``).
+    sends to the person's own model on a ``cuttable_transport``. Every send of a child forked on macOS takes this
+    client (``utils.transport_no_proxy``).
 
     ``timeout`` is the caller's explicit per-call bound (an ``httpx.Timeout``
     or a float); no default is applied here.
@@ -927,7 +925,10 @@ def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any
 
 
 def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Async variant of :func:`make_no_proxy_client`."""
+    """Async variant of :func:`make_no_proxy_client`.
+
+    ``timeout`` is the caller's explicit per-call bound, as above.
+    """
     import httpx
 
     http_client = httpx.AsyncClient(

@@ -859,7 +859,7 @@
       "spec": {
         "env": {
           "ANTHROPIC_API_KEY": "anthropic-fixture-key",
-          "OUROBOROS_TRANSPORT_NO_PROXY": "1"
+          "OUROBOROS_PROXY_LOOKUP_FORBIDDEN": "1"
         },
         "transport": [
           {

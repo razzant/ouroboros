@@ -1140,7 +1140,7 @@ def test_native_sse_private_receipt_and_json_parity(isolated, monkeypatch, forke
         return response
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests.Session, "post", post)
-    monkeypatch.setenv("OUROBOROS_TRANSPORT_NO_PROXY", str(int(forked)))
+    monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", str(int(forked)))
     client = LLMClient()
     msg, usage = client._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", stream=True)
     json_msg, json_usage = client._normalize_anthropic_response(expected, target("anthropic"),
@@ -1384,7 +1384,7 @@ def test_native_recovery_rereads_execution_deadline(isolated, monkeypatch, forke
         return SimpleNamespace(status_code=200, json=lambda: native_events()[1])
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.setattr(requests.Session, "post", post)
-    monkeypatch.setenv("OUROBOROS_TRANSPORT_NO_PROXY", str(int(forked)))
+    monkeypatch.setenv("OUROBOROS_PROXY_LOOKUP_FORBIDDEN", str(int(forked)))
     with model_wait.execution_deadline_scope(110):
         LLMClient()._chat_anthropic(target("anthropic"), MESSAGES, TOOLS, "high", 1024, "auto", temperature=0.2)
     assert [kw["timeout"] for kw in seen] == [10, 7]

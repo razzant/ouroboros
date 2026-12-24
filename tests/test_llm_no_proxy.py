@@ -1,7 +1,7 @@
 """``no_proxy`` asks for a client of one call; the process, never that word, chooses the way to the provider.
 
 Covers:
-- the Anthropic lane takes the installation's proxy whoever asks, and a forked child sends past it without a lookup
+- the Anthropic lane takes the installation's proxy whoever asks, and a child forked on macOS never asks the system
 - the lane gets the caller's timeout from ``chat`` and ``chat_async``
 - ``chat_async``'s client of one call for another provider follows the same process fact
 - plan_review, review.py, review_multi_model.py ask for a client of one call
@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from tests._proxies import PROCESSES, PROXY, behind_a_proxy
 
 
 @pytest.fixture(autouse=True)
@@ -30,39 +32,22 @@ def _isolated_request_capabilities(monkeypatch, tmp_path):
     monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", False)
 
 
-PROXY = "http://proxy.invalid:3128"
-
-
-def _behind_a_proxy(monkeypatch, *, forked):
-    """An installation whose environment names a proxy, and the spawner's word for this process: a child forked on macOS
-    may not look the system's proxies up (that lookup kills it)."""
-    for name in ("NO_PROXY", "no_proxy"):
-        monkeypatch.delenv(name, raising=False)
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        monkeypatch.setenv(name, PROXY)
-    monkeypatch.setenv("OUROBOROS_TRANSPORT_NO_PROXY", str(int(forked)))
-    if forked:
-        for lookup in ("urllib.request.getproxies", "urllib.request.proxy_bypass", "httpx._utils.getproxies",
-                       "requests.utils.getproxies", "requests.utils.proxy_bypass"):
-            monkeypatch.setattr(lookup, lambda *_a: pytest.fail("a forked child asked the system for its proxies"))
-
-
 # ---------------------------------------------------------------------------
 # Test: the Anthropic lane's way to the provider is the process's
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("no_proxy", [False, True], ids=["main", "review"])
-@pytest.mark.parametrize("forked", [False, True], ids=["server_policy", "forked"])
-def test_the_anthropic_lane_takes_the_installations_proxy_whoever_asks(monkeypatch, forked, no_proxy):
-    """Behind a proxy a review's or a picture's send reaches Anthropic through it, as Main's does. A forked child sends
-    directly, and its send asks nobody for a proxy."""
+@PROCESSES
+def test_the_anthropic_lane_takes_the_installations_proxy_whoever_asks(monkeypatch, forked, system, no_proxy):
+    """Behind a proxy a review's or a picture's send reaches Anthropic through it, as Main's does. A child that may not
+    ask the system does not: it takes the environment's proxy, and sends directly where only the system has one."""
     import json
 
     import requests
 
     from ouroboros.llm import LLMClient
 
-    _behind_a_proxy(monkeypatch, forked=forked)
+    behind_a_proxy(monkeypatch, forked=forked, system=system)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     ways = []
 
@@ -79,7 +64,7 @@ def test_the_anthropic_lane_takes_the_installations_proxy_whoever_asks(monkeypat
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
     message, _usage = LLMClient().chat([{"role": "user", "content": "hello"}], "anthropic::claude-opus-4-5",
                                        max_tokens=1024, no_proxy=no_proxy)
-    assert message["content"] == "Hi" and ways == [None if forked else PROXY]
+    assert message["content"] == "Hi" and ways == [None if forked and system else PROXY]
 
 
 def test_chat_anthropic_uses_requests_post():
@@ -221,13 +206,13 @@ def test_the_anthropic_lane_gets_the_callers_timeout(asynchronous):
 # Test: chat_async's client of one call for a non-Anthropic provider
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("forked", [False, True], ids=["server_policy", "forked"])
-def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked):
+@PROCESSES
+def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked, system):
     """chat_async(no_proxy=True) for a non-Anthropic model sends by its own httpx.AsyncClient, closed after the call:
-    through the installation's proxy, and directly in a forked child."""
+    through the installation's proxy, and directly where only the system has one and the child may not ask it."""
     from ouroboros.llm import LLMClient
 
-    _behind_a_proxy(monkeypatch, forked=forked)
+    behind_a_proxy(monkeypatch, forked=forked, system=system)
     client = LLMClient(api_key="test-or-key")
     built = []
 
@@ -256,8 +241,9 @@ def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked):
                                       no_proxy=True))
 
     [http] = built
-    assert http.closed and http.kwargs["trust_env"] is not forked
-    if forked:
+    direct = forked and system
+    assert http.closed and http.kwargs["trust_env"] is not direct
+    if direct:
         assert http.kwargs["mounts"] == {}
     else:
         assert "transport" not in http.kwargs, "an explicit transport would disable httpx's own proxy mounts"

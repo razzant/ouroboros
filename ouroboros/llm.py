@@ -374,8 +374,8 @@ class LLMClient(
                     bind_projected_originals(messages, model, {}), tools, max_tokens, tool_choice, **local_kwargs,
                 )
             else:
-                # The spawner's transport policy (``utils.transport_no_proxy``): a child forked on macOS must not look
-                # the system's proxies up, as the live catalogue and tariff reads beside a cached client would.
+                # The spawner's transport policy (``utils.transport_no_proxy``): a child forked on macOS sends by a
+                # client of one call, whoever asks.
                 no_proxy = no_proxy or transport_no_proxy()
                 target = self._resolve_remote_target(model)
                 # An original reaches the resolved address or none, never a redirect's.

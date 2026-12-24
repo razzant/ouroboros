@@ -2,7 +2,7 @@
 wake's preparation as the carrier's first step (A6).
 
 Transport: the spawner states the proxy policy to every child; all but one forked on macOS keep
-the server's. Presence post-task: the Host's waiting request is an admission fact on the task.
+the server's, and that one reads the environment alone. Presence post-task: the Host's waiting request is an admission fact on the task.
 Detach: the verb's "already in background" is the carrier's lane, never the process; a detach
 transfers its exact bound runs like any cold sleep. Wakes: the clock admits with the facts only its
 process holds; the carrier observes, renders and binds, and the accepted boundary returns with the terminal.
@@ -25,7 +25,7 @@ def test_transport_policy_is_the_spawners_fact_not_the_process_predicate(monkeyp
     monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "0")
     assert utils.transport_no_proxy() is False  # a spawned carrier keeps the server's policy
     monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")
-    assert utils.transport_no_proxy() is True  # a forked child avoids OS proxy lookup
+    assert utils.transport_no_proxy() is True  # a child forked on macOS avoids OS proxy lookup
 
 
 class _FakeProcess:
@@ -110,7 +110,10 @@ def _policy_entry(*args, **kwargs):
 
     class PolicyAgent:
         def handle_task(self, task):
-            args[2].put(("transport_policy", utils.transport_no_proxy(), utils.in_worker_process()))
+            from urllib.request import getproxies_environment
+
+            args[2].put(("transport_policy", utils.transport_no_proxy(), utils.in_worker_process(),
+                         sorted(getproxies_environment())))
             errors = []
             snapshot = subagent_runtime.apply_task_start_settings_or_disclose(
                 task["id"], lambda kind, **_facts: errors.append(kind))
@@ -122,10 +125,12 @@ def _policy_entry(*args, **kwargs):
     worker_main(*args, **kwargs)
 
 
-@pytest.mark.parametrize("method", ["spawn", "forkserver"])
-def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path, monkeypatch, method):
+@pytest.mark.parametrize("method, forbidden", [("spawn", False), ("forkserver", False), ("spawn", True)])
+def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path, monkeypatch, method, forbidden):
     """Trap 1 in the child itself: a carrier started by the default start methods (spawn on macOS/Windows,
-    forkserver on Linux) keeps the server's proxy policy. #5229: the same child also recovers a shadowed
+    forkserver on Linux) keeps the server's proxy policy. Python asks the system for proxies only where the environment
+    names nothing (``urllib.request.getproxies``): the word that keeps the policy must not count there, and a child
+    told not to ask must find something named, whichever library looks. #5229: the same child also recovers a shadowed
     launch setting on its next task after Undo."""
     import multiprocessing
     import os
@@ -139,9 +144,11 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
 
     if method not in multiprocessing.get_all_start_methods():
         pytest.skip(f"{method} is not available on this platform")
-    monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
-    monkeypatch.delenv(utils.WORKER_PROCESS_ENV, raising=False)
-    assert utils.transport_no_proxy() is False  # the server's own policy
+    for name in (utils.TRANSPORT_NO_PROXY_ENV, utils.WORKER_PROCESS_ENV, "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    if forbidden:
+        monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")
+    assert utils.transport_no_proxy() is forbidden  # the server's own policy
     document = tmp_path / "settings.json"
     document.write_text('{"MINIMAX_REGION": "global_en"}', encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_PATH", document)
@@ -170,7 +177,9 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
     try:
         incoming.put({"id": "policy-probe", "type": "task"})
         deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
-        assert read_report("transport_policy", deadline) == ("transport_policy", False, True)
+        _tag, told, in_worker, named = read_report("transport_policy", deadline)
+        assert (told, in_worker) == (forbidden, True)
+        assert "no" in named if forbidden else not any(name.startswith("ouroboros") for name in named)
         assert read_report("task_region", deadline) == ("task_region", "policy-probe", "global_en", [])
         document.write_text("{}", encoding="utf-8")  # the document after Undo removed the saved choice
         incoming.put({"id": "after-undo", "type": "task"})

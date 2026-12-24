@@ -609,8 +609,7 @@ class _ProviderRoutingMixin:
                     kwargs,
                     target,
                 )
-                # No live tariff read, as no live catalogue above: a child forked on macOS sends only here, and either
-                # would look a proxy up. An ordinary process that asks for this client goes without them too.
+                # No live tariff read, as no live catalogue above: ``no_proxy`` asks for all three.
                 result = self._normalize_remote_response(
                     _reply_dict(resp, target),
                     target,

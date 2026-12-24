@@ -256,9 +256,9 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
     try:
         parent.setblocking(False)
         # The transport policy is the spawner's explicit fact, stated to EVERY child: a child forked on macOS
-        # avoids OS proxy lookup (the fork-safety rule; elsewhere the lookup reads the environment alone); any
+        # takes the environment's proxies alone, as every lookup does elsewhere (the fork-safety rule); any
         # other keeps the server's own policy, so a carried conversation reaches the model as the server would.
-        # An unstated child falls back to the legacy worker default (no proxy) in ``transport_no_proxy``.
+        # An unstated child falls back to the legacy worker default (not to ask) in ``transport_no_proxy``.
         from ouroboros import platform_layer
         from ouroboros.utils import transport_no_proxy
         from ouroboros.settings_integrity import worker_launch_inputs
@@ -429,7 +429,9 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     # states it to every child). An entry called without it keeps the legacy worker default.
     _os.environ["OUROBOROS_IN_WORKER"] = "1"
     if transport_no_proxy is not None:
-        _os.environ["OUROBOROS_TRANSPORT_NO_PROXY"] = "1" if transport_no_proxy else "0"
+        _os.environ["OUROBOROS_PROXY_LOOKUP_FORBIDDEN"] = "1" if transport_no_proxy else "0"
+    if transport_no_proxy:  # no library here asks the system: Python does so only where the environment names nothing
+        _os.environ["NO_PROXY"] = _os.environ.get("NO_PROXY") or "localhost"
     write_bytecode_to_prefix_only(drive_root)  # before the agent's import graph
     # The birth's own receipt on ``worker_ready``: wall and thread CPU of its steps (``import``,
     # ``reload_all``, ``make_agent``) and the work they counted (``context_timing``).

@@ -857,9 +857,9 @@ def test_old_version_on_an_address_without_ps_needs_program_evidence(install_htt
 
 
 def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatch):
-    """``_client_options``: at a loopback address, with no proxy configured or in a process that may not look one up,
-    every request opens its own connection, recorded where it opens (``net_transport.cuttable_transport``), sync and
-    async; a private address behind a configured proxy keeps the default transport, whose environment mounts reach it."""
+    """``_client_options``: at a loopback address or with no proxy configured every request opens its own connection,
+    recorded where it opens (``net_transport.cuttable_transport``), sync and async; a private address behind a
+    configured proxy keeps the default transport, whose environment mounts reach it."""
     from ouroboros import llm_ollama, net_transport
 
     loopback, lan = dict(TARGET), {**TARGET, "base_url": "http://192.168.1.30:11434"}
@@ -875,8 +875,6 @@ def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatc
     assert "transport" in llm_ollama._client_options(loopback, 5.0)
     proxied = llm_ollama._client_options(lan, 5.0)
     assert "transport" not in proxied and proxied["trust_env"] is True
-    monkeypatch.setenv("OUROBOROS_TRANSPORT_NO_PROXY", "1")  # what the spawner states to a child forked on macOS
-    assert "transport" in llm_ollama._client_options(lan, 5.0)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
