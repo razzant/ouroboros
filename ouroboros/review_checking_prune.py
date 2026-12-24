@@ -157,7 +157,7 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
     ``("", "")`` when neither does. ``run_open`` while one of them may still end or be found. ``run_fate_unknown``, dated
     by the oldest, once the engine was asked about each and cannot say what became of it
     (``delegate_custody_reconcile.look_up_ended_review_starts``, a run closed as absent): such a copy stays too, counted
-    apart, for neither its age nor another pass releases it, only a later answer of the engine."""
+    apart, for neither its age nor another "not found" releases it, only a start bound or proven unsent after all."""
     from ouroboros.delegate_custody import TERMINAL_STATES
 
     unended = [run for run in runs if run.terminal_state not in TERMINAL_STATES]
@@ -172,9 +172,10 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
 
 def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Mapping[str, Any], snapshot: Any = None) -> tuple:
     """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
-    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion: a read that found
-    a run dates it by the finding, so it proves the copy of its own start alone, never the next turn's in that folder.
-    Their recorded start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
+    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A read that found
+    a run dates it by the finding: it counts when this copy's own start asked for it, or a start made after the copy was
+    (one handed on in place), never the earlier turn's whose folder this copy took. Their recorded start/cap bound
+    continuation; no new deadline is invented for unbounded or unknown timing."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
@@ -182,10 +183,10 @@ def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Ma
     starts, runs = _working_in(current.task_snapshot(data_root, task_id) if snapshot is None else snapshot, area)
     if starts or not all(entry.terminal_state in TERMINAL_STATES for entry in runs):
         return False, True
-    turn = str(marker.get("operation_id") or "")
-    own = [entry for entry in runs if _started_after(entry.started_ts, marker.get("created_at"))
+    made, turn = marker.get("created_at"), str(marker.get("holder_operation_id") or marker.get("operation_id") or "")
+    own = [entry for entry in runs if _started_after(entry.started_ts, made)
            and (getattr(entry, "window_started_at", None) is None or not turn
-                or entry.request_event.get("operation_id") in (None, "", turn))]
+                or entry.request_event.get("operation_id") in (None, "", turn) or _started_after(entry.request_event.get("ts"), made))]
     ends = []
     for entry in own:
         start, cap = parse_deadline_ts(entry.window_origin), int(getattr(entry, "max_seconds", 0) or 0)

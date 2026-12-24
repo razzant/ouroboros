@@ -194,10 +194,13 @@ def test_a_turn_prepared_before_the_pass_keeps_its_copy(tmp_path, monkeypatch):
     assert (area / "turn-2.log").read_bytes() == LOG
 
 
-@pytest.mark.parametrize("found, goes", [("turn-1", False), ("turn-2", True)])
-def test_a_run_found_late_proves_only_the_copy_of_its_own_turn(tmp_path, monkeypatch, found, goes):
+@pytest.mark.parametrize("found, asked, goes", [("turn-1", "2026-01-01T00:00:00+00:00", False), ("turn-1", "", True),
+                                                ("turn-2", "2026-01-01T00:00:00+00:00", True)],
+                         ids=["the_turn_before", "a_copy_handed_on_in_place", "its_own_start"])
+def test_a_run_found_late_proves_only_the_copy_it_worked_in(tmp_path, monkeypatch, found, asked, goes):
     """A read that finds the run of a lost start dates it by the finding (#5843). Turn 1's says nothing about the copy
-    turn 2 took in the same folder before its own start was recorded; turn 2's own run ends that copy."""
+    turn 2 took in the same folder before its own start was recorded; turn 2's own run ends that copy, and so does
+    turn 1's where the copy itself passed to turn 2, for that run was asked for after the copy was made."""
     root, source = _frozen(tmp_path)
     area = _thread(root, source, "turn-1")
     _work(area)
@@ -206,7 +209,22 @@ def test_a_run_found_late_proves_only_the_copy_of_its_own_turn(tmp_path, monkeyp
     (area / "turn-2.log").write_bytes(LOG)
     _custody(monkeypatch, settled=[area])
     for run in current.task_snapshot(root, TASK)["runs"].values():
-        run.window_started_at, run.request_event = "", {"operation_id": found}
+        run.window_started_at, run.request_event = "", {"operation_id": found, "ts": asked or utc_now_iso()}
+    rp.prune_review_checkouts(root, set())
+    assert area.exists() is not goes
+
+
+@pytest.mark.parametrize("found, goes", [("op-before", False), ("op-holder", True)])
+def test_a_one_shot_copy_handed_to_a_continuation_goes_by_its_holders_run(tmp_path, monkeypatch, found, goes):
+    """Such a copy keeps the operation it was made for and names its holder apart. Made again after both starts were asked
+    for, it is ended by the holder's run, found late, and not by the one it was handed on from."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-before")
+    rc.terminal_seat_evidence(root, TASK, "op-before", {"summary": {"id": "run", "state": "interrupted"}}, hold=True)
+    review_continuation.transfer_checking_copy(root, TASK, "op-before", "op-holder")
+    _custody(monkeypatch, settled=[area])
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.window_started_at, run.request_event = "", {"operation_id": found, "ts": "2026-01-01T00:00:00+00:00"}
     rp.prune_review_checkouts(root, set())
     assert area.exists() is not goes
 

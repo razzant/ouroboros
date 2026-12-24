@@ -1560,6 +1560,8 @@ def test_a_review_that_a_continue_of_its_task_may_still_send_is_not_over(tmp_pat
     on, nothing is asked, so no early "not found" stands for a start sent after it."""
     from ouroboros.owner_continue import binding_sha
     from ouroboros.task_results import write_task_result
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
     from tests.test_review_checkout_retirement import _alive_controller
 
     engine = Engine(tmp_path)
@@ -1567,13 +1569,15 @@ def test_a_review_that_a_continue_of_its_task_may_still_send_is_not_over(tmp_pat
     binding = {"predecessor_task_id": "t-ended", "successor_task_id": "t-next"}
     write_task_result(tmp_path, "t-ended", "completed", continued_by={
         "successor_task_id": "t-next", "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"})
+    write_queue_document(tmp_path / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
     write_task_result(tmp_path, "t-next", "running")
     assert _look(tmp_path, monkeypatch, engine, live={"t-next"}) == [] and engine.lookups == []
-    write_task_result(tmp_path, "t-next", "completed", review_operations={
+    failed = {"result_status": "infra_failed", "reason_code": "provider_failure"}  # over, as its copies' proof reads it
+    write_task_result(tmp_path, "t-next", "running", **failed, review_operations={
         "op": {"state": "dispatched", "controller": _alive_controller()}})
     assert _look(tmp_path, monkeypatch, engine) == [] and engine.lookups == []
     engine.accept("left", LEFT, state="succeeded")
-    write_task_result(tmp_path, "t-next", "completed", review_operations={})
+    write_task_result(tmp_path, "t-next", "running", **failed, review_operations={})
     bound, = _look(tmp_path, monkeypatch, engine)
     assert bound["action"] == "accepted_start_bound"
 

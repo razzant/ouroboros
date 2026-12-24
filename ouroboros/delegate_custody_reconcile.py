@@ -432,7 +432,7 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
     start is closed only by its own claim, which the engine refused or which its dead sender never saved
     (``settle_saved``). An answer that leaves it unknown (``_engine_cannot_say``) is kept on its row
     (``START_LOOKED_UP``) with the store and engine release that gave it, and that start is asked for again only once
-    another store or release serves: a request body can be tens of megabytes, and the heaviest go last. ``admitted()``
+    another store or release serves: a request body can be tens of megabytes; an engine's heaviest go last. ``admitted()``
     is asked before each start. Returns the starts that no longer wait: bound (here or by another reader) or closed."""
     from ouroboros.delegate_invocation import snapshot
     from ouroboros.execution_domain import engine_factory, engine_groups
@@ -465,7 +465,7 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
                     read = _observe_pending_invocation(drive_root, gateway, record, settle=True)
                     if read["action"] != "invocation_retained":
                         outcomes.append(read)
-                    elif _engine_cannot_say(read, serving["store_id"]):
+                    elif gateway.store_identity == serving["store_id"] and _engine_cannot_say(read, serving["store_id"]):
                         held, _runs = snapshot(drive_root, [record["invocation_id"]])[record["invocation_id"]]  # no body
                         _custody().emit(drive_root, _custody().START_LOOKED_UP, {
                             "run_id": "", "invocation_id": record["invocation_id"], "task_id": task_id, **serving,
