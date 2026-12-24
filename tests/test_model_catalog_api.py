@@ -1553,7 +1553,7 @@ def test_a_model_list_of_this_computer_is_read_past_the_proxy_that_the_others_ne
         return resolve("127.0.0.1" if name in here else host, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    for name in ("ALL_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+    for name in ("HTTP_PROXY", "ALL_PROXY", "HTTPS_PROXY", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.lower(), raising=False)
     monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_port}")
