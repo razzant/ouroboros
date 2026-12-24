@@ -443,6 +443,28 @@ def openai_family_route(target: Dict[str, Any]) -> bool:
     return openai_family_model(str(target.get("usage_model") or target.get("resolved_model") or ""))
 
 
+def gemini_family_route(target: Dict[str, Any]) -> bool:
+    """The send-copy predicate for Google's Gemini on OpenRouter, whose implicit cache serves another request reliably
+    only up to the end of a completed turn (a user row and the answer after it). Its copy therefore ends the stable
+    system text with one the host writes (``llm_messages.close_declared_system_prefix``).
+
+    Dated external fact (paid probes 2026-12-23, ``google/gemini-4-hydrogen``, flex and standard): a later work's first
+    request read 0 of 35 times from the cache with the changing context inside the system message, 1 of 154 with it in
+    a user row after that message (one session or many, marked or not; 2 of 8 at 440K tokens), 59 of 59 behind a closing
+    turn; at 440K tokens on flex 291K came from the cache and the request cost 0.122 USD instead of 0.330. Gemini 3.8,
+    3.6, 3.1 and 2.5 cost the same either way while they cache by our marks, and 3.8 and 3.6 read the closed start
+    without marks. Gemini 4 Neon, Carbon and Helium were refused on the probe's account and rest on Google's pages,
+    which describe one implicit cache for them all.
+    Entries end by idle time (flex: a 17K start within two minutes; one of 440K was read again after three). Google's
+    pages (read 2026-12-23) bill Gemini 4 cache writes at 1.25 of the input rate from 2027-01-12, reads at 0.05 as now.
+    Before narrowing or widening, re-probe two works' first requests a minute apart. If stale: a false positive adds the
+    two host rows and moves the changing context's rest to a notice for nothing; a false negative risks a cold first
+    request in every work.
+    """
+    return (str(target.get("provider") or "").strip().lower() == "openrouter"
+            and str(target.get("resolved_model") or "").strip().lstrip("~").lower().startswith("google/gemini-"))
+
+
 def _route_normalizes_cache_breakpoints(target: Dict[str, Any]) -> bool:
     """Whether the send-time finalizer may normalize cache breakpoints: direct Anthropic,
     OpenRouter ``anthropic/`` and the generic compatible lane, which sends this family's
@@ -889,9 +911,13 @@ def _attempt_request(
 
 def _joined_turns(target: Dict[str, Any], payload: Dict[str, Any], clock_free: Any) -> Optional[list]:
     """The rows of this copy no transcript row stands in whole, where a strict template's copy joined turns or put a
-    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn: the
-    sealed manifest locates no row there (``context_assembly_trace.verified_contributions``)."""
-    fact = (target.get("wire_layout") or {}).get("alternating_turns")
+    bridge (``wire_layout``'s ``alternating_turns``) and where its clock line joined or follows the last turn, or the
+    host's closing turn before its notice (``closed_stable_prefix``): the sealed manifest locates no row there
+    (``context_assembly_trace.verified_contributions``)."""
+    layout = target.get("wire_layout") or {}
+    if layout.get("closed_stable_prefix"):
+        return list(range(1, layout["notice"]["message"]))
+    fact = layout.get("alternating_turns")
     rows, free = payload.get("messages"), (clock_free or {}).get("messages") if isinstance(clock_free, dict) else None
     if not isinstance(fact, dict) or not isinstance(rows, list):
         return None

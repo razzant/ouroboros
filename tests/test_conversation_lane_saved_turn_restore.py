@@ -949,7 +949,8 @@ def test_a_panic_holds_a_main_turn_for_an_explicit_resume(tmp_path, monkeypatch,
     monkeypatch.setattr("ouroboros.server_control._restart_stop_requested", True)
     if panic_flag:
         (tmp_path / "state" / "panic_stop.flag").write_text("panic", encoding="utf-8")
-    system.control._respawn_workers_after_failed_update()
+    assert system.control._respawn_workers_after_failed_update() is False
+    assert system.workers.repo_writer_gate_held() and not system.workers.WORKERS, "Panic opens no gate and starts no pool"
     system.workers.assign_tasks()
     assert not _launched(system)
     [held] = system.workers.PENDING

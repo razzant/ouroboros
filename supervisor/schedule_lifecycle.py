@@ -181,7 +181,7 @@ def _collapse_description_copies(record):
 # ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``), considered only
 # when the objective/context actually changes. ``watch`` is the host's bound read (``tools.followup_trigger``).
 _PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus",
-                           "watch"})
+                           "watch", "keep_awake"})
 # Who supplied each text field of a task template, and when: the host's record, beside the text it describes.
 TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
 
@@ -240,8 +240,8 @@ def _patched_definition(current, patch):
     for key, value in patch.items():
         if key in ("owner_corpus", "watch"):
             continue  # joined below, once the new assignment and trigger are known
-        if key != "trigger" and not isinstance(value, str):
-            raise ScheduleRefused("invalid_template", f"{key} must be a string")
+        if key != "trigger" and not isinstance(value, bool if key == "keep_awake" else str):
+            raise ScheduleRefused("invalid_template", f"{key} must be a {'boolean' if key == 'keep_awake' else 'string'}")
         if key == "objective":
             if not value.strip():
                 raise ScheduleRefused("invalid_template", "objective must not be empty")
@@ -771,6 +771,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             settle_watch(None, incoming, host_watch)
             stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
                                   started_root=relation_kind(incoming) == "independent")
+            incoming.setdefault("keep_awake", None)  # the choice was there; unsaid, the kind of the hour decides
         incoming["task"] = normalize_template(incoming)
         # An empty HTTP template defaults to text except when editing a task follow-up,
         # where only the locked row can tell a retime from a changed fallback.

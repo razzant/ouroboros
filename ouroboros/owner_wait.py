@@ -253,7 +253,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
                                  if (value := getattr(ctx, key, None)) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
         **capture_schema_choices(ctx),
-        "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
+        "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []), "owner_evidence": list(getattr(ctx, "_owner_evidence", None) or ()),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
         "held_dependencies_seen": dict(getattr(ctx, "_held_dependencies_seen", None) or {}),
         "held_dependencies_order": dict(getattr(ctx, "_held_dependencies_order", None) or {}),
@@ -1271,7 +1271,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     restore_read_coverage(str(ctx.task_id), state.get("read_coverage"))
     ctx._pending_task_wait = dict(state.get("pending_task_wait") or {}) or None  # a legacy state owes none
     ctx._wait_attention_cursors = cursors_json(state.get("wait_attention_cursors"))
-    ctx._owner_directives = state["owner_directives"]
+    ctx._owner_directives, ctx._owner_evidence = state["owner_directives"], list(state.get("owner_evidence") or ())
     ctx._open_relays = dict(state.get("open_relays") or {})
     restore_held_rows(ctx, state)
     # The works a reply may name survive only this same task's continuation: a successor (a different task id, e.g.
@@ -1537,9 +1537,9 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     ctx.owner_wait_resume = None
     plan, mode = rebind_restored_route(tools, state, messages)
     messages.append({"role": "user", "content": (
-        "[SYSTEM NOTICE]\nThis task continued from its saved owner wait after a planned restart. "
+        "[SYSTEM NOTICE]\nThis task continued from its saved owner wait in a new process. "
         "Prior tool results remain recorded; do not repeat completed effects. "
-        "The restart ended the previous browser process and task-local services; "
+        "The previous browser process and task-local services ended or are out of reach; "
         "their recorded results remain evidence, not proof they are still running.")})
     left = getattr(ctx, "_left_review_wait", None)
     if isinstance(left, dict) and left.get("done") and not left.get("noticed") and left.get("notice"):

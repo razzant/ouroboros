@@ -136,7 +136,7 @@ def test_memory_line_names_where_unfolded_pages_pile_up_what_is_addressed_and_th
     assert " (5 pages no part or account holds yet, " in line  # a page an account tells is not unfolded
     assert ", most in Main " in line and line.index("Main ") < line.index("Project B ") < line.index("GitHub C ")
     assert "Room D" not in line  # the three rooms holding most of them
-    assert ("; shown only by address: 3 other conversations as their lines, 1 count line of my other conversations "
+    assert ("; reduced forms: 3 other conversations as their lines, 1 count line of my other conversations "
             "(the window's last rung), 2 task fact lines;") in line
     assert line.endswith("; marks in view 3")
 

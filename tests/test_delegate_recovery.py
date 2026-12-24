@@ -10,6 +10,7 @@ from tests.test_planned_delegate_assignment import composed as composed, prepare
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines
 from tests._run_wait_shared import wake_now
+from tests.test_launcher_generation_custody import Latch
 
 
 
@@ -568,6 +569,35 @@ def test_restored_handoff_grounds_prior_physical_runs_in_local_custody(tmp_path,
     assert not stub_delegate_engines
 
 
+@pytest.mark.parametrize("server", ["the one that prepared it", "the same one, its owner's Restart pressed", "the next one"])
+def test_a_planned_handoff_needs_no_exit_only_while_the_server_that_prepared_it_still_runs(tmp_path, monkeypatch, server):
+    """An update refused after its pool ended gives the attempt back in the same process: the exit its handoff names
+    did not happen, and nothing else can run that attempt here. An owner's Restart pressed since (an inline executor's
+    thread may still run through its stop) and a crash prove no exit: that server, and the next, refuse the handoff."""
+    from ouroboros import delegate_restart_records as records, server_restart
+
+    _custody, recovery, task, *_ = _pending_handoff(tmp_path, "nanny")
+    task["_working_recovery"] = {}
+    row = recovery._read(tmp_path, "nanny")
+    recovery._write(tmp_path, {**row, "cause": recovery.CAUSE_PLANNED_SELF_RESTART, "restart_transaction_id": "tx"})
+    records.publish(tmp_path, {"schema": 1, "transaction_id": "tx", "status": "prepared", "expected_exit_code": 42,
+                               "generation": recovery._PROCESS_GENERATION, "supervisor_pid": row["supervisor_pid"],
+                               "prepared_at": "2026-08-25T00:00:00+00:00", "task_ids": ["nanny"], "return_ids": []},
+                    previous={})
+    if server == "the next one":
+        monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "next-generation")
+    elif server != "the one that prepared it":
+        monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
+        monkeypatch.setattr(server_restart, "_OWNER_STOP_BEGAN", SimpleNamespace(is_set=lambda: True))
+    ctx = SimpleNamespace(task_id="nanny", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
+    receipt = recovery.adopt_handoff(ctx, task)
+    if server != "the one that prepared it":
+        assert (receipt["status"], receipt["reason"]) == ("recovery_required", "restart_normal_exit_unproven")
+        assert recovery._read(tmp_path, "nanny")["status"] == "vetoed"
+    else:
+        assert receipt["status"] == "adopted" and recovery._read(tmp_path, "nanny")["status"] == "adopted"
+
+
 # A bad OLD holder (foreign binding, unreadable fate) no longer decides the fate of a valid sleeping
 # sibling: holders are proven and preserved one by one (tests/test_delegate_plural_recovery.py).
 @pytest.mark.parametrize("fate", ["refused", "bound_settled", "refused_running"])
@@ -816,6 +846,7 @@ def test_launcher_exit_42_returns_work_only_to_the_start_it_lends_to(composed, m
             launcher._headless_signal_handler(None, None)  # use the latch without delivering a real signal
 
         monkeypatch.setattr(launcher.time, "sleep", between_generations)
+        monkeypatch.setattr(launcher, "_shutdown_event", Latch())
         monkeypatch.setattr(launcher._quit, "requested", type(launcher._shutdown_event)())
         launcher.agent_lifecycle_loop(1)
         assert starts == [None]

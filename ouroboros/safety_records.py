@@ -15,9 +15,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from functools import cached_property
 from typing import Any, Dict, Mapping, Optional
 
 from ouroboros._outcome_tool_errors import SAFETY_OVERRIDE_FACT  # a leaf: the fact a work's outcome reads
+from ouroboros.owner_citation import SHOWN, shown_rows
 from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE as UNWRITABLE
 from ouroboros.safety_evidence import (
     CARD_FORM_MAIL, CARRIED_WORDS, MAIL_UNKINDED, OPENING_CARD_FORM, SOURCE_AUTHORS, UNATTRIBUTED, closure_notice,
@@ -167,18 +169,17 @@ def subject_digest(tool_name, arguments) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-
-
 class OwnerView:
     """My human's rows as one reading's bundle was built from them (``safety._build_check_prompt``): the work's
     metadata (the field it inherited), its corpus and the rows held for it, each copied one level when the bundle is
     assembled, so a row arriving while the reading runs is not among the rows it read. Place confirmation is read
-    once per source root within this view; other attributes read the live context."""
+    once per source root within this view, the rows this work or the checked call (``arguments``) shows are opened
+    once; other attributes read the live context."""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, arguments=None):
         metadata, directives = getattr(ctx, "task_metadata", None), getattr(ctx, "_owner_directives", None)
         held = getattr(ctx, "_held_owner_messages", None)
-        self._ctx = ctx
+        self._ctx, self._arguments = ctx, arguments
         self.task_metadata = ({key: list(value) if isinstance(value, list) else value for key, value in metadata.items()}
                               if isinstance(metadata, dict) else metadata)
         self._owner_directives = ([dict(row) if isinstance(row, Mapping) else row for row in directives]
@@ -187,6 +188,10 @@ class OwnerView:
                                      if isinstance(held, Mapping) else held)
         self._post_answer_context = post_answer_context(ctx)
         self._safety_place_account_snapshots = {}
+
+    @cached_property
+    def shown_owner_rows(self):
+        return shown_rows(self._ctx, self._arguments)
 
     def __getattr__(self, name):
         if name.startswith("__") or name == "_ctx":
@@ -204,14 +209,15 @@ def owner_rows_with_ids(ctx):
     """My human's rows in this work as the Supervisor's bundle lists them (from ``ctx`` when it is a reading's
     ``OwnerView``, else from the context now), each paired with short digests of the identities
     ``owner_words.safety_owner_ids`` names, never their words. A host notice that a question closed unanswered
-    (``closure_notice``) is no row of theirs here: it earns no reading and releases nothing."""
-    from ouroboros.answer_facts import AFTER_ANSWER
+    (``closure_notice``) is no row of theirs here: it earns no reading and releases nothing. A row the work shows
+    (``SHOWN``) earns one; it answers no card and retires none."""
     from ouroboros.owner_words import safety_owner_ids
 
     view = ctx if isinstance(ctx, OwnerView) else OwnerView(ctx)
     return ([(row, {subject_digest("owner_words", ident)[:12] for ident in ids})
              for row, ids in safety_owner_ids(view, with_rows=True) if not closure_notice(row)]
-            + [(row, {subject_digest(AFTER_ANSWER, row["row_sha256"])[:12]}) for row in post_answer_context(view)])
+            + [(row, {subject_digest(row["source"], row["row_sha256"])[:12]})
+               for row in (*post_answer_context(view), *view.shown_owner_rows) if row.get("row_sha256")])
 
 
 def owner_seen(kept, listed=()):
@@ -353,7 +359,7 @@ def _superseded_matches(matches, rows, prior_seen):
     if not matches:
         return set()
     matched = {id(row) for row, _ in matches}
-    others = [row for row, ids in rows or () if id(row) not in matched and not (ids & prior_seen)]
+    others = [row for row, ids in rows or () if id(row) not in matched and row["source"] != SHOWN and not (ids & prior_seen)]
     stale: set[str] = set()
     for row, ids in matches:
         if ids & prior_seen or not all(_older(other, row) for other in others):
@@ -1128,8 +1134,8 @@ def safety_check_wait(ctx: Optional[Any], tool_name: str):
 # The mind's return when the Supervisor returns or holds a call (``safety._assess_call``), so a context that lost
 # my human's sources can compare the call with them. A returned call is released by a decision, never by bytes
 # re-presented: the identical call from a later model call.
-LATER_WORD = ("A verified owner message or card answer new to this check in this work (including a relayed quote, "
-              "not speech in a call) can earn one reread")
+LATER_WORD = ("A verified owner message or card answer new to this check in this work (including a relayed quote, or one "
+              "said elsewhere that call_tool's owner_evidence shows by its row address; not speech in a call) can earn one reread")
 MIND_DECIDES = ("After checking the sources named above, you decide: drop the call, change it for a new reading, "
                 f"or act by issuing the identical call in a later step. {LATER_WORD}. Otherwise the repeat may "
                 "run immediately; never use it as a probe.")
@@ -1347,6 +1353,8 @@ def _owner_source_kind(row: Mapping[str, Any]) -> tuple[str, str]:
     from ouroboros.safety_evidence import OPENING_CARD_INPUT, trusted_mail_kind
 
     source, author = row.get("source"), str(row.get("author") or "")
+    if said := row.get("said_as"):  # a row of theirs this work shows (``owner_citation.shown_rows``)
+        return "owner press" if said == OWNER_PRESS else "owner message", "said elsewhere, shown by this work"
     if source == AFTER_ANSWER:
         return "owner context after answer", "said in the source room while waiting; not a new permission"
     carried, kind = author == CARRIED_WORDS, trusted_mail_kind(row.get("mail_kind"), source=source)

@@ -148,6 +148,62 @@ def test_history_names_entries_as_given_while_status_and_diff_take_worktree_spel
     assert "note.txt" in status.text.split("VCS target:")[0], status.text
 
 
+def test_file_reads_the_same_bytes_at_a_commit_a_tag_and_a_tree(world):
+    """The program itself hands out tree ids (a staged candidate, a review's receipt): a file reads at one as at a commit.
+    A blob holds no paths, history still needs a commit, and the path policy answers before any of them is read."""
+    registry, ctx, _, project = world
+    git(project, "tag", "-a", "v1", "-m", "release")
+    commit, tree = git(project, "rev-parse", "HEAD"), git(project, "rev-parse", "HEAD^{tree}")
+    (project / "note.txt").write_text("staged\n", encoding="utf-8", newline="\n")
+    git(project, "add", "note.txt")
+    staged = git(project, "write-tree")  # no commit holds it
+
+    def read(ref, action="file"):
+        return registry.execute_result("vcs_read", {"action": action, "path": "note.txt", "ref": ref})
+
+    assert len({read(ref).text for ref in (commit, "v1", tree)}) == 1
+    assert read(tree).status == "ok" and read(tree).text.startswith("first\n")
+    assert read(staged).status == "ok" and read(staged).text.startswith("staged\n")
+    for refused in (read(git(project, "rev-parse", "HEAD:note.txt")), read(tree, "blame"), read(tree, "log")):
+        assert refused.code == "GIT_ERROR" and "did not resolve to a " in refused.text, refused.text
+    ctx.task_metadata = {"task_contract": {"resource_policy": {"protected_artifacts": [
+        {"id": "note", "role": "black_box_reference", "paths": ["./note.txt"], "allow": ["execute"]}]}}}
+    for ref in (commit, tree):
+        blocked = read(ref)
+        assert blocked.code == "RESOURCE_POLICY_BLOCKED" and "first" not in blocked.text, blocked.text
+
+
+def test_a_protected_folder_is_not_read_through_its_own_tree(world, monkeypatch):
+    """Under the folder's own tree ``legacy.txt`` names no protected path. So a task that protects paths reads a file at a
+    commit only, and any other revision is refused before a byte is read; where none are protected any tree id reads."""
+    from ouroboros.tools import vcs_read
+
+    registry, ctx, _, project = world
+    (project / "private").mkdir()
+    (project / "private" / "legacy.txt").write_text("PROTECTED HISTORY\n", encoding="utf-8", newline="\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "history")
+    git(project, "tag", "-a", "v1", "-m", "release")
+    folder, root = git(project, "rev-parse", "HEAD:private"), git(project, "rev-parse", "HEAD^{tree}")
+    opened, run = [], vcs_read._run_read_git
+    monkeypatch.setattr(vcs_read, "_run_read_git", lambda repo, args, **kw: opened.append(args[0]) or run(repo, args, **kw))
+
+    def read(ref, path):
+        return registry.execute_result("vcs_read", {"action": "file", "path": path, "ref": ref})
+
+    assert read(folder, "legacy.txt").text.startswith("PROTECTED HISTORY\n") and read(root, "note.txt").status == "ok"
+    ctx.task_metadata = {"task_contract": {"resource_policy": {"protected_artifacts": [
+        {"id": "private", "role": "black_box_reference", "paths": ["./private"], "allow": ["execute"]}]}}}
+    opened.clear()
+    assert read("HEAD", "private/legacy.txt").code == "RESOURCE_POLICY_BLOCKED"
+    for ref, path in ((folder, "legacy.txt"), ("HEAD:private", "legacy.txt"), (root, "note.txt")):
+        refused = read(ref, path)
+        assert refused.code == "GIT_ERROR" and "did not resolve to a commit" in refused.text, (ref, refused.text)
+    assert "cat-file" not in opened
+    for ref in ("HEAD", "v1", git(project, "rev-parse", "HEAD")):
+        assert read(ref, "note.txt").text.startswith("first\n")
+
+
 def test_docker_backend_paths_map_to_the_workspace_for_every_action(world):
     registry, ctx, _, project = world
     (project / "note.txt").write_text("changed\n")

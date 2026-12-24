@@ -51,7 +51,7 @@ from ouroboros.memory_view_account import (account_entries, account_lines, accou
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status_runs, retold_runs
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
-from ouroboros.memory_view_parts import story_block_chars, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
 from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
@@ -844,7 +844,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                            if not tellings.folded_here(record, units.get(record["id"]), spec.story)
                            and record["id"] not in whole and record["id"] not in told]
         own = {} if spec.story else {e["id"]: {**e, "part": None} for e in _story_pages(store, label, units, room)
-                                      if e["room_id"] == room and e["kind"] != "account"}  # floor_order retains period age
+                                      if e["room_id"] == room and e["kind"] != "account"}
         facts["under_parts"] = [own.get(record["id"]) or {"id": record["id"], "kind": record["kind"], "part": record["folded_into"],
                                  "period": _period((p := memory_inventory.record_period(store, record, units)).span, p.note()),
                                  "text": str(record.get("current_text") or ""), "revision": record["revision"],
@@ -1067,14 +1067,16 @@ def _fix_lines(entry: Mapping[str, Any]) -> List[str]:
 
 def _page_label(entry: Mapping[str, Any]) -> str:
     """The page's first sentence, without a length cut or an invented summary, its signed corrections beside it
-    (``_own_words``, ``_fix_lines``), and its reader."""
+    (``_own_words``, ``_fix_lines``), and its reader. What goes no lower (``tellings.keeps_lead``) keeps the helper who
+    drafted it and an ending of that work that is no plain success."""
     words, corrections = _own_words(entry)
     said = "\n\n".join(text for text in (first_sentence(words), corrections) if text)
-    attribution = (f" (draft by {entry.get('signer') or 'Light'}, not yet accepted)"
-                   if entry.get('status') == 'draft' else '')
+    signer, status = entry.get('signer') or 'Light', entry.get('status')
+    attribution = (f" (draft by {signer}, not yet accepted)" if status == 'draft' else f" (drafted by a helper ({signer}), accepted by me)"
+                   if status == 'accepted' and tellings.keeps_lead(entry) else '')
     missing = " (record opening, no lead)" if "lead_rule" not in entry else ""
     return "\n".join([_page_pointer(entry) + attribution + missing, _indented(said), *_fix_lines(entry),
-                      *change_lines(entry), *tellings.change_lines(entry)])
+                      *change_lines(entry, short=True), *tellings.ending_lines(entry)])
 
 
 def _page_short(entry, gone=(), *, lead=False):
@@ -1115,6 +1117,12 @@ def _retold(item: Mapping[str, Any], short: bool = False) -> str:
     if short:
         return f"{head} — {len(item['text'])} chars — memory_read(node_id='{item['id']}')"
     return "\n".join([f"{head}\n{_indented(item['text'])}", *(_page_lines(item)[3:] if "stamp" in item else ())])
+
+
+def room_record_form(item: Mapping[str, Any], retold: Any) -> str:
+    """The form a record of this room's page takes under F4 (``retold``), as ``_retold`` draws it."""
+    return ("address" if item.get("standing") else
+            story_record_form(item, () if tellings.keeps_lead(item) else retold, retold))
 
 
 def _repeat_tag(item: Mapping[str, Any]) -> str:
@@ -1260,13 +1268,7 @@ def _story_runs(snapshot, gone, put):
         put(("unavailable",), lambda: [f"## My story — unavailable now ({snapshot.store_status.get('reason')})\n\n"
             f"The old memory files are untouched: read_file(root='runtime_data', path='{LEGACY_FILE}')."], "unavailable")
         return
-    told, pointers, accounts, pages = {}, [], [], []
-    for entry in snapshot.story:
-        if teller := entry.get("told_by"):
-            told.setdefault(teller, []).append(entry)
-        else:
-            kind = entry.get("kind")
-            (pointers if kind == "legacy" else accounts if kind == "account" else pages).append(entry)
+    told, pointers, accounts, pages, _standing = standing_story(snapshot)
     status = snapshot.legacy_blocks
     put(("story heading",), lambda: ["## My story", "", _STORY_INTRO, *tellings.order_lines(status)])
     shown, leads, quotes = (set(gone.get(step, ())) for step in ("F5", "F5l", "F7"))
@@ -1280,23 +1282,17 @@ def _story_runs(snapshot, gone, put):
     aggregate = [entry for entry in pages if entry['id'] in shown] if gone.get('F5a') else []
     # A selected form changes this entry alone, without regrouping unrelated entries or changing their headers.
     for entry in pages:
-        ident, form = entry["id"], story_record_form(entry, shown, leads)
-        grouped = bool(aggregate and form == "address")
+        form = story_record_form(entry, shown, leads)
         if aggregate and entry is aggregate[0]:
             name = tellings.counted(aggregate)
             put(("older", len(aggregate), id(entry), id(aggregate[-1]), name),
                 lambda: ["", f"### My older {name}, by address", _story_line(aggregate)], "story_records", aggregate, "count")
-        if grouped:
-            put(("story quotes", id(entry)), lambda omit=quotes: page_quote_lines(entry, omit, short=True),
-                "story_quotes", [entry], "counted_record_quotes", quotes=quotes)
-        else:
+        if not aggregate or form != "address":
             put(("story record", id(entry), form), lambda omit=quotes, quote_sink=None: story_record_lines(
                 entry, form, omit, _page_lines, _page_short, quote_sink=quote_sink), "story_record", [entry], form, quotes=quotes)
-        has_told = entry["kind"] != "telling" and ident in told  # a telling's own line counts
-        if grouped and has_told:
-            put(("teller", id(entry)), lambda: [f"Account {ident}; memory_read(node_id='{ident}')"], "teller", [entry], "address")
-        put(("told records", id(entry) if has_told else None), lambda: told_lines(ident, told) if has_told else [],
-            "told_records", [entry], "count")
+        elif entry.get("quotes"):  # the count above names it; my human's words on it stay
+            put(("story quotes", id(entry)), lambda omit=quotes: page_quote_lines(entry, omit, short=True),
+                "story_quotes", [entry], "counted_record_quotes", quotes=quotes)
     put(("page status",), lambda: ["", _pages_line(status)], "story_status")
     if status.get("accounts"):
         put(("account status",), lambda: [accounts_line(status)], "account_status")
@@ -1405,8 +1401,8 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         put(("under",), lambda: ["", "### Pages under my parts" if all(i["part"] for i in room["under_parts"])
                                  else "### Pages of this room"])
         for n, item in enumerate(room["under_parts"]):
-            short = item["id"] in retold or item.get("standing", False)
-            put(("under", n, short), lambda: [_retold(item, short)], "room_record", [item], "address" if short else "whole")
+            form = room_record_form(item, retold)
+            put(("under", n, form), lambda: [_retold(item, form != "whole")], "room_record", [item], form)
     if room.get("told"):
         put(("told",), lambda: ["", tellings.told_heading(room["told"])])
         for n, item in enumerate(room["told"]):

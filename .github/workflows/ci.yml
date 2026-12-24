@@ -146,7 +146,7 @@ jobs:
         if: ${{ !cancelled() }}
         id: setup_pnpm
         with:
-          version: 11.9.0
+          version: 11.29.1
           run_install: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: ${{ !cancelled() }}

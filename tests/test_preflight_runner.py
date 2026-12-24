@@ -4103,16 +4103,17 @@ def test_resolve_preflight_timeout_env_override(monkeypatch):
     suite has no total budget unless its caller names one: the override never puts a deadline on it."""
     from types import SimpleNamespace
 
-    from ouroboros.preflight_runner import _full_tier, _resolve_preflight_timeout
+    from ouroboros.preflight_runner import _resolve_preflight_timeout, _unbounded
 
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", raising=False)
-    assert _resolve_preflight_timeout(300) == 300 == _resolve_preflight_timeout(300, full=True)
-    assert _resolve_preflight_timeout() is None is _resolve_preflight_timeout(full=True)
-    assert [_full_tier(None, None), _full_tier(None, ["tests/test_a.py"]), _full_tier(SimpleNamespace(tier="full"), None),
-            _full_tier(SimpleNamespace(tier="selected"), None)] == [True, False, True, False]
+    assert _resolve_preflight_timeout(300) == 300 == _resolve_preflight_timeout(300, unbounded=True)
+    assert _resolve_preflight_timeout() is None is _resolve_preflight_timeout(unbounded=True)
+    assert [_unbounded(None, None), _unbounded(None, ["tests/test_a.py"]), _unbounded(SimpleNamespace(tier="full"), None),
+            _unbounded(SimpleNamespace(tier="selected"), None), _unbounded(SimpleNamespace(tier="selected", official=True), None)
+            ] == [True, False, True, False, True]  # a limit an update's resolution outgrows would refuse it on every try
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "450")
     assert _resolve_preflight_timeout(300) == 450 == _resolve_preflight_timeout()
-    assert _resolve_preflight_timeout(full=True) is None and _resolve_preflight_timeout(300, full=True) == 300
+    assert _resolve_preflight_timeout(unbounded=True) is None and _resolve_preflight_timeout(300, unbounded=True) == 300
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "not-an-int")
     assert _resolve_preflight_timeout(300) == 300
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", "0")

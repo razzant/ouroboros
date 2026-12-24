@@ -172,10 +172,10 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   curve, `--ease-sheet`, for `--motion-open` (340 ms, coming in), `--motion-close`
   (280 ms, going out) or `--motion-fade` (180 ms: a menu, the work list, a section's page
   arriving beside its list, a strip's fill travelling to the new choice; what leaves eases
-  in); it moves by position, opacity and a small scale, never blur. Four folds change a
-  height: the capsule row, the reply strip and a record's box on that curve, and a stack of notes
-  between works, whose height lands at once inside the reading write while its cards glide by position
-  and opacity on that curve; its ledges are part of the card's own box. The handover between rooms
+  in); it moves by position, opacity and a small scale, never blur. Five folds change a
+  height: the capsule row, the reply strip and a record's box on that curve, a stack of notes between
+  works and a work's earlier message in Main at once, inside the reading write, while the rows glide
+  on that curve (a stack's ledges are part of its card's own box). The handover between rooms
   keeps its own beat (`web/modules/shell_motion.js`); the expensive write of a change
   waits for its motion's end (`web/modules/motion.js`).
 - Where it lives: the values are `web/ui.css` tokens, dark in `:root` and light in
@@ -2110,6 +2110,16 @@ Unavailable canonical refresh retains text, references and drafts but disables a
 
 **One message in two rooms.** Main is the owner's own conversation. Routine progress stays on the card and focus line, even in Main. A Project room holds its work's whole conversation. What its work says in Main, or answers in the room a note came from, also stands there at its time: the same words, address, Reply and Copy, never a copy or a link, and one notification (owner 28.10, A). Presence's private contact stands there too, never in its place; work a place started answers in its Project too, with its Done row, while the place hears only its own reply (owner 31.10). Host refusals and move receipts stay where issued.
 
+**A work's earlier message in Main.** Once the same work (with the Continues the page knows) has said something newer
+below it and the owner has written in Main since, a message stands as one line in its place: its time, the Project's dot
+and name (else the place's, else Ouroboros), its first words, a caret; two rows in a narrow column, lines close together,
+no plate. It is the same row, with its address and menus. A press opens it there with its own controls; its caret, Escape
+or a press outside folds it as it folds a group of notes, and only one stands open. A quote, a row link, search, an unread
+opening and a return to the reading place open it before landing. History brings it as a line; what grows old while the
+owner is there waits until none of it shows and the feed rests, and while they hold or answer it. A work's newest word,
+endings, questions, files, pictures and Ouroboros's own messages stay whole, and so does everything below the owner's last
+message (a program's letter is not theirs) and in every other room. A line earns no read (`web/modules/earlier_words.js`).
+
 **Work portal.** Work keeps its Main card at the request’s place after a Project move
 (Turn into project, the mind's move, a binding); start/transfer rows name the destination, no second entry. Its portal: status chip and quiet fact, title,
 latest line (two lines, cut on a word), the meta line (tool calls · money ·
@@ -2130,7 +2140,7 @@ Each episode keeps its name, time, outcome and sentence; only the current one ow
 Expanded ordinary cards disclose earlier Files, timeline, Reviews, children
 in collapsible original-content sections, never duplicate cards.
 
-**Project completion mirror.** Eligible managed/transferred model-authored finals reach Main as host-stamped Markdown in Ouroboros's voice; ordinary Project-native replies stay local. Long answers keep a seven-line footprint whose last two lines fade on the shared edge (a clipped fold), the same in every state (folded, while the width moves, with a limitation under it), so no line is cut through its letters; Project, time and actions stay put. Short answers have no fade. Complete text stays selectable; folded text has no keyboard stops. Its Project reference lands on that answer's own row there, found by its delivery identity (`project_row_address`; an older copy, by the whole answer it kept), never by nearness or words; unknown, it lands on the work the answer ended and says so once, above that room's composer. An ending without an authored answer lands on its work, or says there once that the work could not be shown. The Project holds the complete answer and delivered documents; Main has no expansion or Files inventory. A nonclean final has one compact, wrapping limitation from the recorded outcome/review; a clean final has no status caption. Copy and Reply quote the answer alone. Ordinary document readers, quiz materials and task-card Files stay on their existing surfaces; retained availability is not delivery or owner receipt. Full reviews, logs and progress stay in their sources. Durable rows/wire frames keep System metadata and text; Reply uses the persisted visible answer without changing its address. Telegram status replies reference the work instead. Endings without an authored answer keep System voice: Main shows the work's name and true outcome, its cause, accessible recorded details and any labelled preserved output. The Project is named once by its reference; Copy, canonical history and Telegram retain full context. Older rows without these typed facts keep their stored text. A quiet scheduled run (it finished without a message) keeps its internal result and its ordinary card in its own room (`Done · no message` after a clean outcome, its own outcome word otherwise), titled by its schedule's name with its cause, else the run's own sentence, as the line under it; it creates no Main completion summary and sends no finish notification, while a host notice it carries stays visible. One logical identity joins retries/history and keeps one-ending-one-notification; external transport stays at-least-once.
+**Project completion mirror.** Eligible managed/transferred model-authored finals reach Main as host-stamped Markdown in Ouroboros's voice; ordinary Project-native replies stay local. Long answers keep a seven-line footprint whose last two lines fade on the shared edge (a clipped fold), the same in every state (folded, while the width moves, with a limitation under it), so no line is cut through its letters; Project, time and actions stay put. Short answers have no fade. Complete text stays selectable; folded text has no keyboard stops. Its Project reference lands on that answer's own row there, found by its delivery identity (`project_row_address`; an older copy, by the whole answer it kept), never by nearness or words; unknown, it lands on the work the answer ended and says so once, above that room's composer. An ending without an authored answer lands on its work, or says there once that the work could not be shown. The Project holds the complete answer and delivered documents; Main has no expansion or Files inventory. A nonclean final has one compact, wrapping limitation from the recorded outcome/review; a clean final has no status caption. Copy and Reply quote the answer alone. Ordinary document readers, quiz materials and task-card Files stay on their existing surfaces; retained availability is not delivery or owner receipt. Full reviews, logs and progress stay in their sources. Durable rows/wire frames keep System metadata and text; Reply uses the persisted visible answer without changing its address. Telegram status replies reference the work instead. Endings without an authored answer keep System voice: Main shows the work's name and true outcome, its cause, accessible recorded details and any labelled preserved output. The Project is named once by its reference; Copy, canonical history and Telegram retain full context. Older rows without these typed facts keep their stored text. A quiet scheduled run (it finished without a message) keeps its internal result and its ordinary card in its own room (`Done · no message` after a clean outcome, which leaves none in Main: "Conversation activity block"; its own outcome word otherwise), titled by its schedule's name with its cause, else the run's own sentence, as the line under it; it creates no Main completion summary and sends no finish notification, while a host notice it carries stays visible. One logical identity joins retries/history and keeps one-ending-one-notification; external transport stays at-least-once.
 
 History with no current execution or known outcome keeps its expandable content under `Outcome unavailable`, without a task chip, typing or Stop. Before complete live-source reconciliation, it is `Activity unconfirmed`. Positive current activity restores only its proven controls. A delivery warning may coexist with a preserved result-review PASS. Root and API-child Details label an observed solve `Last solve response`, naming `initial request` only when that call's route changed; a session child attributes solve metadata to its coordinator (`Coordinator`, `Last coordinator solve response`, or `Coordinator model execution` when unobserved), never the delegated run. `Model handover` shows which routes were involved, whether a successor reply was recorded, and what the successor did: an accepted answer choice or a successful tool call other than schema discovery. An incomplete handover establishes no act. After one reminder, the successor can explicitly select the complete answer or its offered hash. An accepted choice clears the handover warning alone; other failures stay visible. Restoring the same task ID can recover a proved choice; a new task ID must select for itself. Files, Continue and `Model handover` follow one settled stored detail: the census read serves the card, a reveal joins it, an incomplete read is topped up once, and a failed review read keeps its ordinary Retry. An exact row jump opens what it lands in; folded children stay unread, retranslation is local.
 
@@ -2339,7 +2349,7 @@ The closed front card speaks for the stack: the time range (a shared day said on
 N more rooms` when several rooms wrote, and the capsule `N notes` with the time as one
 right-hand unit that wraps whole. Pressing the capsule or the face fans the stack
 downward into a column in time order; in a Project, `Show less` on the first card folds it. In Main the
-column has one quiet head (`N notes` or `N updates`, the time range and shared caret): the head or an unclaimed
+column has one quiet head (`N notes`, the time range and shared caret): the head or an unclaimed
 Escape folds it. A plain press outside folds it after the target acts (one gesture with a group it opens), holding its navigation's landing or the row pressed; one that leaves Main folds it where it lies, as Escape
 does for a group the keyboard left out of sight. A quote's or a row
 link's jump folds nothing until the next plain press: its row lands in sight, in a group or past one. A drawn open
@@ -2357,17 +2367,7 @@ ledges settle under the front card, while in Main every row in sight glides on o
 (reversals and pictures on their way included, held while pressed): tucking cards slide under the front card as pictures riding the feed's scroll, fading on arrival, and the closed
 card's picture rides under the opening one, so no gap opens between rows; a new note slides 24 px in from the side its room
 lies on (Main from the left, a Project arriving in Main from the right); reduced motion
-fades and lets nothing travel. In Main, clean completed background work cards (external
-place turns, own-clock wake-ups, and scheduled runs with no material warnings or
-review flags — even when that run posted its own unstacked message bubble to Main;
-detail-only `Details` warnings stay in the card without holding folding, and
-convertible Main root cards never fold) join the same chronological stack beside relay
-notes (`chat_relay_deck.js`): a stack with background cards reads `N updates` (or `N+ updates`
-when the topmost stack touches the loaded history edge; relay-only stacks stay `N notes`),
-keeps the blue `Your words in N earlier notes` mark on the closed front card whenever a
-tucked note holds owner words, preserves open Details/Reviews/focus without auto-tucking,
-and keeps open cards as containers whose own controls act (`Details`, `Reviews N`, row menu).
-The capsules are real buttons with the touch hit area, the
+fades and lets nothing travel. The capsules are real buttons with the touch hit area, the
 face is not a second tab stop, focus follows the stack's one control only when it had it,
 the ledges are hidden from assistive technology, and a column fanned at the bottom of a
 room that does not fit scrolls its first card under the header, folding returning to the
@@ -2784,6 +2784,14 @@ review group; a content row (including a saved schedule report reached via `Deta
 a terminal outcome other than Done. A bare completion note is not content: a turn without activity
 that finishes Done leaves no block, live, on reload or on reconnect.
 
+Main keeps no card of work no conversation began (Ouroboros's own wake, a turn a place
+called, a schedule's run) that told nobody anything and ended clean: history brings none.
+One its reader saw end, or came to by a door, a quote, a link, search or Back, stands at
+its place until none of it shows and the feed rests, and a return to Main shows none. A
+late warning, a hold or an open review brings it back by itself; a card that holds an
+earlier attempt always stands, what broke with what came of it. Every other room keeps
+its cards (`web/modules/task_origin.js`).
+
 Narration leads; routine execution evidence stays compact; exceptions keep their
 explanation and controls. The block's title, collapsed activity line and
 timeline carry the turn's own narration (progress frames the model authored,
@@ -2975,28 +2983,32 @@ inside a block that exists for other reasons but is never content the block
 stands on, and the evidence row of a turn whose calls were all addressing calls,
 without error, is a receipt row too (live from the stamped frames, on reload
 from `routing_tool_calls`). So a turn that only addressed work («turn this into
-a project») draws no block, live or on reload: the annotation on the owner
+a project») draws no block: the annotation on the owner
 message and the managed root's own card are its whole record (owner decision
 11.09). Successful local completion acts get the same receipt semantics through
 the host's `completion_control` fact and `completion_tool_calls` aggregate,
-keeping their actual call count without manufacturing work; failed completion
-calls keep their error. A failed addressing call is an error row and therefore
-content, as is any recorded tool error. A REFUSED addressing act is told where
+keeping their actual call count without manufacturing work. A failed completion
+or addressing call is an error row and therefore content, as is any recorded
+tool error. A REFUSED addressing act is told where
 the work lives and never in Ouroboros's voice (owner 16.09): the receipt line
 states the cause in the owner's words. A call refused before it was sent stays
 the error row inside the block, its result carrying the typed reason; a start or
 note refused after it was queued comes back to the work that sent it; once that
 is over, to a turn in its room if it was my human's own and ended normally, else
-to the unread mail in its result. The cause (and repair where the producer holds
-one) comes along, so the model narrates; no
-host bubble interrupts a narrating turn. When the host itself issued the act (a
-skill-card repair, a picker click), or a refused steer of my human's words
+to the unread mail in its result. The cause (and any repair the producer holds)
+comes along, so the model narrates; no host bubble interrupts it. When the host
+itself issued the act (a skill-card repair, a picker click), a turn that such a
+refusal opened did (it opens no other), or a refused steer of my human's words
 carries no owner-message receipt, the host states the refusal as ONE typed
 System row (`task_not_started`, `task_start_unconfirmed` for unconfirmed
 admission, or `steer_not_delivered` for steering) in the issuing chat, keyed to
-the named target. The Project start row is announced only once the task is
-really queued. A refusal receipt with neither options nor a cause sentence reads
-«Not routed», never «Choose a target». No client list of tool names decides
+the named target; for a start of a place's ended turn it stands in Main, led by
+the conversation where it may have been promised (my human's private work is
+named alone), as it does for that turn's message that did not arrive: whom it was
+for, its first words, the cause. The Project start row
+appears once the task is really queued. A refusal receipt with neither options
+nor a cause sentence reads «Not routed», never «Choose a target». No client list
+of tool names decides
 presence (`docs/development/02-naming-and-boundaries.md`, "an open default
 behind a closed exception list"), and no client reading of a note's text decides
 whether it is narration. A change that draws one row or line per event is judged
@@ -3684,7 +3696,10 @@ waiting for the owner, a wait for model access or for a lost connection to it, a
 timer- or mail-only wait, a
 run queued or paused on its own question, Pause or Stop now renews nothing; a
 handed-off answer stops the subagents too, and background work nobody asked for
-and unknown state never count. An action already sent when the answer leaves
+and unknown state never count. The chat has no card to say why it fell silent, so
+when a minute of redials does not bring the model back, a reply asked for in
+Telegram says there, and only there, that it waits, and once more that the model
+answers; a shorter break says nothing. An action already sent when the answer leaves
 may still be accepted after it, and Telegram may show the last action for up
 to five seconds more; no message, card, percentage or Stop button is added.
 

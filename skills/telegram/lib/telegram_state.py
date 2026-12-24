@@ -706,6 +706,16 @@ def _mirror_progress_enabled(settings: Dict[str, Any]) -> bool:
     return raw in ("on", "true", "1", "yes")
 
 
+def _reply_wait_here(event: Dict[str, Any]) -> bool:
+    """The host's two lines about a reply asked for in Telegram whose model is out of reach (``reply_wait``): that it
+    waits, and that the model answers again. The web shows the wait on a card; here typing has gone dark and nothing
+    else says why, so they come with progress hidden too, under the address the host proved for the turn
+    (``chat_references.live_transport``). A reply asked for on the web has its card there."""
+    transport = event.get("transport")
+    return isinstance(transport, dict) and transport.get("kind") == "telegram" \
+        and bool(transport.get("host_address") and transport.get("reply_wait"))
+
+
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     """Whether a child's card-internal host row stays out of this chat for now.
 
@@ -731,6 +741,16 @@ def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
         return False
     status = str(stored.get("status") or "").strip().lower() if isinstance(stored, dict) else ""
     return status not in FINAL_STATUSES
+
+
+def _native_tables(event: Dict[str, Any], chat_id: int, text: str) -> bool:
+    """Whether ``text``'s tables go as Telegram's own: those of a message of Ouroboros's in the owner's private chat,
+    unless parts already saved for it hold their earlier form."""
+    source = event.get("text") if event.get("text") is not None else event.get("content")
+    return (chat_id > 0 and text == source and event.get("role") in (None, "", "assistant")
+            and event.get("system_type") in (None, "", "proactive_message", "main_notice", "relay_reply")
+            and not any(event.get(key) for key in ("notice", "annotation_type", "is_progress", "card_row", "terminal_receipt"))
+            and not getattr(OUTBOUND_JOURNAL.get(), "older_tables", False))
 
 
 def _child_final_report(event: Dict[str, Any]) -> bool:

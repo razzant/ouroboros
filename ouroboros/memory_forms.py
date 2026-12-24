@@ -39,7 +39,8 @@ def _catalogue(snapshot):
     kinds = {ident: kind for data in conversations.source_index(snapshot).values() for ident, kind in data["kinds"].items()}
     return dict(room=room, words=words, own=own, tasks=tasks, records=records, progress=progress,
                 finals=finals, parents=parents, kinds=kinds, answered=answered,
-                standing={r["id"] for r in room.get("under_parts", ()) if r.get("standing")})
+                standing={r["id"] for r in room.get("under_parts", ()) if r.get("standing")
+                          or mv.tellings.keeps_lead(r) and "lead_rule" in r})
 
 
 def stage_of(snapshot, step, ident):
@@ -328,14 +329,14 @@ def _unread_return_prices(snapshot, price):
 
 
 def _return_counted_prefix(batch, taken, current, target, failed, level, measure):
-    """Locate the fitting nearest prefix after a failed batch, without replaying every conversation.
+    """Locate the fitting nearest prefix after a failed batch, without replaying every one of its forms.
 
-    The full batch has already failed. Its measured cost supplies the first
-    estimate; subsequent probes bisect the remaining prefix lengths. Every
-    accepted view is measured, and the immediately older prefix is known not to fit.
+    The full batch has already failed; the view with none of it back fits. The measured
+    costs of both ends place every other probe and the one between halves what is left: forms of like size take a few
+    measures, no mix more than two a halving. Every accepted view is measured, and the immediately older prefix is
+    known not to fit.
     """
-    low, high, shown = 0, len(batch), 0
-    probe = max(1, min(high - 1, int(high * (target - current) / (failed - current))))
+    low, high, shown, halve = 0, len(batch), 0, False
     def move(count):
         nonlocal shown
         if count > shown:
@@ -346,13 +347,14 @@ def _return_counted_prefix(batch, taken, current, target, failed, level, measure
                 taken.add(pair)
         shown = count
     while high - low > 1:
+        part = 0.5 if halve else (target - current) / (failed - current)
+        probe, halve = low + max(1, min(high - low - 1, int((high - low) * part))), not halve
         move(probe)
         actual = measure(level(taken))
         if actual <= target:
             low, current = probe, actual
         else:
-            high = probe
-        probe = (low + high) // 2
+            high, failed = probe, actual
     move(low)
     return current
 
@@ -372,11 +374,11 @@ def take_shortest_prefix(pairs, taken, current, target, level, measure):
 
 
 def restore(snapshot, table, taken, added, target, current, level, measure, price):
-    """Probe a stage's affordable prefix together; unread count batches search prefix lengths on failure.
+    """Probe a stage's affordable prefix together; a failed batch searches its prefix lengths (``_return_counted_prefix``).
 
     Return order and blocking stay local to a stage. The accumulated price is
-    only an estimate: every accepted batch has its complete price checked, and
-    a failed batch restores its original choices before trying a shorter prefix.
+    only an estimate (a record that returns from a count costs its whole line, not its line less an address): every
+    accepted batch has its complete price checked, and a failed one restores its choices before a shorter prefix.
     """
     if target is None:
         return current
@@ -390,7 +392,10 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 if swallowed(snapshot, *pair, taken):
                     pending.popleft()
                     continue
-                if current + cost + delta > target:
+                step, ident = pair
+                if step in ("F2", "F7p") and ident.startswith("bare:") and (step, ident[5:]) in taken and taken.by_step.get("F7a"):
+                    delta = 0  # under this room's range a row's address and its opening read alike
+                if current > target or current + cost + delta > target:  # a batch comes back only to a view that fits
                     break
                 pending.popleft()
                 taken.discard(pair)
@@ -416,18 +421,8 @@ def restore(snapshot, table, taken, added, target, current, level, measure, pric
                 continue
             for pair, _delta in reversed(batch):
                 taken.add(pair)
-            if len(batch) > 1 and _stage == "remote_count" and ("F6a", "unread") in taken and current <= target:
+            if len(batch) > 1:
                 current = _return_counted_prefix(batch, taken, current, target, actual, level, measure)
-            elif len(batch) > 1:
-                for pair, delta in batch:
-                    if current + delta > target:
-                        break
-                    taken.discard(pair)
-                    actual = measure(level(taken))
-                    if actual > target:
-                        taken.add(pair)
-                        break
-                    current = actual
             break
     return current
 
@@ -449,7 +444,9 @@ def list_elements(snapshot):
                 # replies it replaces, as below); every other reply of mine takes the plain reply forms.
                 covered |= {r["address"] for r in taken} if len(short) < len(whole) else set()
     mine = sorted((r for r in lane1 if r["kind"] == "ouroboros" and r["address"] not in covered), key=lambda r: r["pos"])
-    story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
+    # The longest untouched first, in my story and on a storyless view's room page alike; a record without a place before them.
+    story, room_records = (sorted(records, key=lambda r: tuple(r.get("floor_order", ()))) for records in (
+        snapshot.story, [*room.get("legacy", ()), *room.get("under_parts", ())]))
     whole_records = {}
 
     def whole_record(entry):
@@ -458,6 +455,10 @@ def list_elements(snapshot):
         if key not in whole_records:
             whole_records[key] = "\n".join(mv._page_lines(entry))
         return whole_records[key]
+
+    def lead_form(entry):  # "" where the first sentence is all I wrote: that form would cut only the lines under it
+        short, words = mv._page_short(entry, lead=True), mv._own_words(entry)[0].strip()
+        return short if len(words) > len(short) or mv.first_sentence(words) != words else ""
 
     work_keys = {key for key, _rows in works(room)}
     steps = {
@@ -469,7 +470,7 @@ def list_elements(snapshot):
         "F3": [(rid, "\n".join(map(legacy.retold_record, group)), legacy.room_pointer(group))
                for rid, group in legacy.pointer_rooms(snapshot.story).items()],
         "F4": [(r["id"], mv._retold(r, r.get("standing", False)), mv._retold(r, True))
-               for r in [*room.get("legacy", ()), *room.get("under_parts", ())]],
+               for r in room_records if not mv.tellings.keeps_lead(r) or lead_form(r)],
         "F7p": [(prefix + r["address"], mv._row_opening(r, "words") if prefix else r["line"], render(r, "words"))
                  for prefix, render in (("", mv._row_opening), ("bare:", mv._row_pointer)) for r in lane1
                  if r["kind"] != "ouroboros" and not r.get("owner_side", r["kind"] == "human")],
@@ -477,8 +478,8 @@ def list_elements(snapshot):
               + block["F7"] + [(r["address"], r["line"], mv._row_pointer(r, "words")) for r in lane1
                               if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
               + [(ident, row["line"], "") for ident, row in mv.story_quote_rows(snapshot).items()],
-        "F5l": [(r["id"], whole_record(r), mv._page_short(r, lead=True)) for r in story
-                 if r.get("kind") in ("page", "part", "telling", "account") and r.get("text", "").strip() and not r.get("told_by")],
+        "F5l": [(r["id"], whole_record(r), short) for r in story if r.get("text", "").strip()
+                 and r.get("kind") in ("page", "part", "telling", "account") and not r.get("told_by") and (short := lead_form(r))],
         "F5": [(r["id"], whole_record(r), mv._page_short(r)) for r in story
                 if r.get("kind") != "legacy" and not mv.tellings.keeps_lead(r) and not r.get("told_by")],
         "F7a": [(str(room['room_id']), '', '')] if lane1 else [],

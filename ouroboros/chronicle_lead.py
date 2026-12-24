@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 LEAD_RULE_VERSION = 1
 LEAD_FACT = "chronicle_lead_rule"
 LEAD_RULE = (
-    "A note's, page's or part's first sentence is its lead, my shortest telling of it: "
+    "A telling's, account's, page's, part's or note's first sentence is its lead, my shortest telling of it: "
     "in a tight window my later self and my other foci read that sentence in place of "
     "the record, so it says what the record holds, settled and left open."
 )

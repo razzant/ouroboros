@@ -780,10 +780,10 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
     status = str(facts.get("status") or "")
     if status == "answered":
         reply = facts.get("reply") or {}
-        n_obj, n_with, n_bad = len(reply.get("objections") or []), len(reply.get("withdrawn") or []), len(reply.get("ignored") or [])
+        n_obj, n_with, lost = len(reply.get("objections") or []), len(reply.get("withdrawn") or []), plan_record.not_taken(reply)
         _progress(ctx, f"📐 Plan: {who} answered — {n_obj} objection{'' if n_obj == 1 else 's'}"
                        + (f", {n_with} withdrawn" if n_with else "")
-                       + (f", {n_bad} malformed item{'' if n_bad == 1 else 's'} ignored" if n_bad else "") + ".")
+                       + (f"; not taken — {'; '.join(lost)}" if lost else "") + ".")
     elif status == "unparseable":  # the earlier report's reader is the plan record's (plan_task), not this line
         _progress(ctx, f"📐 Plan: {who} answered, but the reply could not be read as the reply object; nothing changed.")
     elif status == "failed":  # typed facts, never the raw provider error with its retry coach
@@ -929,6 +929,7 @@ def _late_reply_record(task_id: str, ask: Mapping[str, Any], participant: Mappin
         lines.append(earlier)
     lines += [f"Prose: {' '.join(str(reply['prose']).split())}"] if str(reply.get("prose") or "").strip() else []
     lines += [f"- objection {o.get('id')}: {' '.join(str(o.get('text') or '').split())}" for o in reply.get("objections") or []]
+    lines += [f"- not taken: {i['key']} ({i['reason']})" for i in reply.get("ignored") or [] if i.get("index") == "all"]
     return {
         "surface": "plan_review", "task_id": task_id, "publication_id": f"plan-late:{ask.get('ask_id')}:{seat}"
         + (f":{facts['operation_id']}" if participant.get("superseded_operation_ids") else ""),

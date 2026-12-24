@@ -48,7 +48,9 @@ An objection is yours alone: it stands until YOU list it under "withdrawn"; an o
 yours that you do not mention stays open and is flagged to the author as not adjudicated. Restate
 one you keep (same id, the residual in "text"). Suggestions, questions and preferences are prose and
 never hold anything. You cannot withdraw another participant's objection — agree or disagree with it
-in prose. A reply the host cannot read as this object changes nothing and is reported as unreadable.
+in prose. If this object breaks (one unescaped quote in the prose does it), your text is passed on as written:
+its objections stand when their list still reads, and nothing in it withdraws one. An answer without the
+object changes nothing and is reported as unreadable.
 Only replies to a stored plan revision update standing objections. A reading before any plan neither
 raises nor withdraws them: put that reading in the JSON object's prose field and leave objections and
 withdrawn empty; its reply remains visible as advice.
@@ -300,6 +302,11 @@ def _json_block(payload: Any) -> str:
     return "```json\n" + json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str) + "\n```"
 
 
+def _no_prose(revision: Mapping[str, Any]) -> str:
+    lost = revision.get("plan_unavailable")
+    return f"(its text could not be read back: {lost})" if lost else "(no prose yet)"
+
+
 def render_revision(revision: Mapping[str, Any]) -> str:
     """One revision, whole: goal, done_when, affected paths, body flag, prose."""
     done_when = [{k: v for k, v in row.items()} for row in revision.get("done_when") or []]
@@ -312,22 +319,24 @@ def render_revision(revision: Mapping[str, Any]) -> str:
         + (_json_block(done_when) if done_when else "(none stated yet)") + "\n\n"
         "### affected_paths (files the work will change; [] = none)\n\n"
         + _json_block(list(revision.get("affected_paths") or [])) + "\n\n"
-        f"### Plan\n\n{str(revision.get('plan') or '').strip() or '(no prose yet)'}\n"
+        f"### Plan\n\n{str(revision.get('plan') or '').strip() or _no_prose(revision)}\n"
     )
 
 
-def _render_delta(delta: Mapping[str, Any]) -> str:
-    lines = [f"Changes since revision {delta.get('from')} (the revision you last answered about):"]
+def render_delta(delta: Mapping[str, Any], *, reader: str = " (the revision you last answered about)") -> str:
+    lines = [f"Changes since revision {delta.get('from')}{reader}:"]
     if delta.get("goal_changed"):
         lines.append("- the goal changed")
     for row in delta.get("done_when_added") or []:
-        lines.append(f"- done_when added: {row.get('id')} — {row.get('claim')}" + (f" (shown by: {row.get('support')})" if row.get("support") else ""))
+        lines.append(f"- done_when added: {row.get('id')} — {row.get('claim')}" + (f" (shown by: {row.get('support')})" if row.get("support") else "")
+                     + (f" (surface: {row['surface']})" if row.get("surface") else ""))
     for row in delta.get("done_when_removed") or []:
         lines.append(f"- done_when removed: {row.get('id')} — {row.get('claim')}")
     for row in delta.get("done_when_reworded") or []:
         before, after = row.get("before") or {}, row.get("after") or {}
         lines.append(f"- done_when reworded: {row.get('id')}: «{before.get('claim')}» → «{after.get('claim')}»"
-                     + (f"; shown by «{before.get('support')}» → «{after.get('support')}»" if before.get("support") != after.get("support") else ""))
+                     + (f"; shown by «{before.get('support')}» → «{after.get('support')}»" if before.get("support") != after.get("support") else "")
+                     + (f"; surface: {after.get('surface') or 'none'}" if before.get("surface") != after.get("surface") else ""))
     for path in delta.get("affected_paths_added") or []:
         lines.append(f"- affected path added: {path}")
     for path in delta.get("affected_paths_removed") or []:
@@ -335,7 +344,7 @@ def _render_delta(delta: Mapping[str, Any]) -> str:
     if delta.get("body_changed"):
         lines.append("- whether the plan changes Ouroboros's own body changed")
     if delta.get("plan_previous_unavailable"):
-        lines.append("- the prose you saw is no longer inline and its retained source could not be read "
+        lines.append("- that revision's prose is no longer inline and its retained source could not be read "
                      f"({delta['plan_previous_unavailable']}); it was not diffed")
     elif delta.get("plan_changed"):
         lines.append("- the plan prose changed:\n```diff\n" + "\n".join(delta.get("plan_diff") or []) + "\n```")
@@ -467,7 +476,7 @@ def participant_layout(
         plan = "No plan yet: Ouroboros asks how you read the request before it writes one.\n"
     else:
         plan = ("You see this plan for the first time; it follows whole.\n\n" if first_time or not delta or delta.get("first")
-                else _render_delta(delta) + "\nThe current text follows whole.\n\n") + render_revision(revision)
+                else render_delta(delta) + "\nThe current text follows whole.\n\n") + render_revision(revision)
     head = ["## TASK OBJECTIVE\n\n" + (objective or "(none declared)")
             + (f"\n\nThe objective above: {objective_author}." if objective_author else "") + "\n",
             *([owner_words + "\n"] if str(owner_words or "").strip() else [])]

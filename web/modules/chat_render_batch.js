@@ -302,9 +302,16 @@ export function captureReplayPresentation(feed, records, reportActivity, inserti
         ...(reportActivity && { projection: captureLiveCardProjection(record), items: record.items.length, source: record.latestSourceTs }),
         ...(insertion && { head: head(record) }),
     } : null]));
+    const told = new Set();
+    const newHeading = (id, record) => { const words = head(record); return words !== null && words !== cards.get(id)?.head; };
     return {
         hasCard: id => cards.has(id),
-        newHeading(id, record) { const words = head(record); return words !== null && words !== cards.get(id)?.head; },
+        /** This page brought words of the card's own. */
+        told: record => told.add(record),
+        /** Whether the page shows them, or an older one a new heading over `content`. A card out of the feed shows neither,
+         *  so the walk to older messages goes on past it. */
+        landed: (id, record, content) => told.has(record) && (record.episodeDisclosure || record.root).isConnected
+            || Boolean(insertion && content) && newHeading(id, record),
         newActivity: quiet => reportActivity && ([...feed.children].some(node => node.classList.contains('chat-bubble') && !rows.has(node))
             || [...records].some(([id, record]) => {
                 const before = cards.get(id);
@@ -724,7 +731,7 @@ function updateInnerFade(previous, line) {
 /**
  * Capture the first timestamped node in the read band and restore its exact offset after a mutation.
  */
-export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null }) {
+export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null, surface = () => {} }) {
     // Every offset of the bookmark, a line's inside its timeline too, is where rows lie (`flowTop`), not as drawn: the phone
     // drawer scales the room card, a press a row, and a place saved under one scale comes back under another.
     const flowAt = (node, noteContent = false) => {
@@ -914,6 +921,9 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             ...(inner ? { innerTop: inner.scrollTop } : {}),
             shift() { const out = { delta: 0 }; restoreVisibleTimelineAnchor(this, { out }); return out.delta; },
             clientMessageId: topNode.dataset?.clientMessageId || '',
+            // A row only a live frame drew has no history identity yet: its address finds it.
+            ...(node === topNode && topNode.dataset?.rowAddress ? { rowAddress: topNode.dataset.rowAddress } : {}),
+            ...(topNode.classList.contains('is-folded') ? { folded: true } : {}),
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
             offset: flowAt(node, noteContent),
@@ -952,8 +962,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             }
             return true;
         };
-        const restoreFallback = () => {
-            if (exact || !Array.isArray(anchor.fallbacks)) return false;
+        const restoreFallback = (gone = false) => {
+            if (exact && !gone || !Array.isArray(anchor.fallbacks)) return false;
             for (const entry of anchor.fallbacks) {
                 let candidate = isRendered(entry.node) ? entry.node : null;
                 if (!candidate && entry.historyId) {
@@ -976,6 +986,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         // offset, and a reflowed earlier row only moves the box around it.
         const restoreSaved = (node, noteContent = false) => {
             if (exact && (anchor.lineKey || anchor.reviewKey) && !historyNodeInRoom(node)) return false;
+            if (!anchor.folded) surface(node);  // read whole, a line since (earlier_words.js): it opens again
             const timeline = node.closest?.('[data-live-timeline]'), inner = innerBox(node);
             let settled = true;
             if (Number.isFinite(anchor.timelineOffset)) {
@@ -994,10 +1005,10 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         if (exact ? isRendered(anchor.node) && restoreSaved(anchor.node)
             : restoreNode(anchor.node, anchor.offset, anchor.noteContent)) return true;
 
-        const historyId = anchor.historyId || anchor.id;
-        if (historyId && !anchor.lineKey && !anchor.reviewKey && !anchor.anchorRole) {
-            const node = Array.from(messagesDiv.querySelectorAll('[data-history-id]'))
-                .find(item => item.dataset.historyId === historyId);
+        const historyId = anchor.historyId || anchor.id, { rowAddress } = anchor;
+        if ((historyId || rowAddress) && !anchor.lineKey && !anchor.reviewKey && !anchor.anchorRole) {
+            const node = historyId ? Array.from(messagesDiv.querySelectorAll('[data-history-id]')).find(item => item.dataset.historyId === historyId)
+                : Array.from(messagesDiv.children).find(item => item.dataset?.rowAddress === rowAddress);
             if (isRendered(node)) return restoreSaved(node);
         }
 
@@ -1012,6 +1023,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             return isRendered(shown) ? shown : null;
         };
         const ownerCard = resolveCard(cardChain[0]), owner = liveCardRecords.get(anchorTaskId(anchor));
+        // A card that left the feed while its record stays (task_origin.js) leaves its place to the rows that followed it.
+        if (liveCardRecords.get(cardChain.at(-1)?.taskId)?.root.isConnected === false && restoreFallback(true)) return true;
         const reviews = owner?.reviewsHostEl || ownerCard, timeline = owner?.timelineEl || ownerCard;
         if (reviews && anchor.reviewKey && !cardOnly) {
             const node = Array.from(reviews.querySelectorAll('[data-review-section], [data-review-group], [data-review-attempt], [data-review-attempt-detail]'))

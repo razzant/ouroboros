@@ -235,7 +235,7 @@ def memory_facts(plan, mode, messages=(), *, reference=None):
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     # Price the clean-start waiting vocabulary, not a census of the owner's open work.
     waiting = snapshot.waiting if reference is None else measure_waiting((), {}, drafts=())
-    line += (resident_fact(core, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
+    line += (resident_fact(core, snapshot, receipt) + (f"; reduced forms: {shown}" if shown else "")
              + held_heads_fact(core, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
              + waiting_text(waiting))
     return _unseen(line, messages)
@@ -303,11 +303,7 @@ def _resident_text(snapshot, level):
     elif spec.marks != "none":
         sizes.append("my marks none")
     if spec.story:
-        told: Dict[str, List[Dict[str, Any]]] = {}
-        for entry in snapshot.story:
-            if entry.get("told_by"):
-                told.setdefault(entry["told_by"], []).append(entry)
-        accounts = [entry for entry in snapshot.story if entry.get("kind") == "account" and not entry.get("told_by")]
+        told, _retold, accounts, *_rest = mv.standing_story(snapshot)
         chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), gone.get("F5l", ())), told))) for entry in accounts)
         sizes.append(f"my selected accounts {floor.tokens_of(chars):,} ({len(accounts)})" if accounts else "my selected accounts none")
     room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
@@ -798,7 +794,7 @@ def window_fact(plan, reserve, *, record=None):
 
 # --- the gate's shortest telling by kind ---------------------------------------------------------
 
-_STORY = {"account": "accounts", "teller": "accounts", "told_records": "accounts", "story_status": "story headings",
+_STORY = {"account": "accounts", "story_status": "story headings",
           "account_status": "story headings", "framing": "story headings", "unavailable": "story headings"}
 _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lines", "task_facts": "task fact lines",
          "project_words": "my human's words in this room", "origin": "my human's words that started this work",

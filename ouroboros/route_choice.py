@@ -431,12 +431,12 @@ def configured_references() -> dict:
 
 
 def lead_snapshot(value: Any) -> Optional[dict]:
-    """Validate the host carrier: a recorded follow, owner choice or Cyber Pro primary."""
+    """Validate the host carrier: a recorded follow (``chosen``: my human's own act), owner choice or Cyber Pro primary."""
     if not isinstance(value, Mapping):
         return None
     source = value.get("source")
     if source == "main":
-        return {"source": "main"}
+        return {"source": "main", **({"chosen": True} if value.get("chosen") is True else {})}
     if (source not in LEAD_SOURCES
             or not isinstance(value.get("model"), str) or not value["model"].strip()
             or not isinstance(value.get("use_local"), bool)):

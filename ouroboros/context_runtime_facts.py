@@ -18,11 +18,11 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
-import unicodedata
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.task_pacing import in_task_cost_ceiling_disclosure as _in_task_cost_ceiling
 from ouroboros.config import runtime_setting
+from ouroboros.utils import one_line
 
 log = logging.getLogger(__name__)
 
@@ -239,8 +239,7 @@ def _person_clock(ctx: Any, meta: Dict[str, Any], now: float, carried: Optional[
         return f"{max(0.0, now - at.timestamp()) / 60:.1f} min ago"
 
     # Their name is their own words: one quoted line, bounded, without control characters or the row's ``|``.
-    names = (" ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(actor.get(key) or ""))
-                      .replace("|", "/").split()) for key in ("display_name", "username", "platform_actor_id"))
+    names = (one_line(actor.get(key)).replace("|", "/") for key in ("display_name", "username", "platform_actor_id"))
     who = json.dumps(next(filter(None, names), "a person")[:AUTHOR_LABEL_MAX], ensure_ascii=False)
     calls, mine = message_calls(ctx, str(event.get("conversation_key") or "")), ""
     if getattr(ctx, "_message_address_unknown", False):
@@ -893,16 +892,30 @@ def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
 
 
 def _last_update(root: pathlib.Path) -> str:
-    """The retained managed update in one line: outcome and target, the first model call's waits before
+    """The retained managed update in one line: outcome and target; for one that did not land its reason, what
+    blocked it and the restart it still asks of this very server; the first model call's waits before
     and after (from acceptance where measured, and the handler's), RSS before and after (named peak when a
     side only knew its high-water mark), the duty overruns the newest side counted; "" without a retained attempt."""
+    from ouroboros.gateway.update_progress import STATE_KEY, _generation
     from ouroboros.update_generation_facts import first_call_words, projection
+    from ouroboros.utils import read_json_dict
 
-    facts = projection(drive_root=root)
+    state = read_json_dict(root / "state" / "state.json") or {}
+    facts = projection(state=state)
     if not isinstance(facts, dict):
         return ""
     sides = [(name, facts[name]) for name in ("before", "after") if isinstance(facts.get(name), dict)]
     text = f"{facts.get('outcome')} {str(facts.get('target_sha') or '')[:12]}"
+    if facts.get("outcome") != "applied":
+        record = state[STATE_KEY]
+        blockers = record.get("blockers") or []  # the first five, as the panel's own notice shows them
+        why = [" ".join(str(item).split()) for item in (record.get("reason") or record.get("error"), *blockers[:5]) if item]
+        if len(blockers) > 5:
+            why.append(f"{len(blockers) - 5} more")
+        if record.get("restart_required") and record.get("generation") == _generation():
+            why.append("needs a restart")
+        if why:
+            text += f" ({'; '.join(why)})"
     if not sides:
         return text
     text += ": first model call " + " → ".join(

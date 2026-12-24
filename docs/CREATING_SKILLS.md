@@ -40,7 +40,7 @@ admit the exact resulting files as Modified, not grant access. An observation
 alone admits nothing (see "Repair task path scheme and edit tools"). For an owner-requested edit in an ordinary
 task, `skill_owner_action(action="attest")` can carry the owner's Skip for the
 exact revision (`expected_content_hash`, `owner_source`); preflight still runs.
-For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules-1).
+For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules).
 
 There are three skill types:
 
@@ -1515,8 +1515,12 @@ Use the connector's ordinary content-hash-bound skill token for:
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
-  exists only where the mind cites their exact words (`owner_words` of `start_task`, `schedule_followup`,
-  `manage_schedules` update) and the host verifies the bytes inside a message of theirs that reached that run.
+  exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
+  and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
+  An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
+  `previous_source_event_id` names the event that holds the words), a deletion says `event_kind: "message_deleted"` (an
+  empty text alone is a change of state). An app's post for their account carries `provider_facts.posted_via_app`:
+  by its address Safety is shown it as an app's and no order can cite it; the turn it reached still hears it as theirs.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
@@ -1961,20 +1965,26 @@ recipients and Message-ID/References, without claiming inbox arrival or reading.
 Only confirmed sent/accepted content becomes outgoing speech; failure and
 uncertainty are typed System facts. Do not report queued text as delivered.
 
-An unreadable or malformed retained chat chain makes receipt-index rebuilding
-return HTTP 503. Provider sending continues; durable receipts remain pending
-for reporting. Restore the retained history's readability before retrying the
-reports, without resending provider messages or treating missing history as empty.
+A message that did not arrive can go back to whoever sent it. Once a send tool has
+answered `queued`, a later `failed` or `uncertain` report of that message carries
+`message.answered: true`, its cause in `message.error` and, in `text`, the words
+that did not arrive. The Host checks that the named task called this skill and
+writes it one letter, which ends with the other facts of `message` (a file's name,
+the parts that did arrive): into its mailbox while it runs or is paused, later to its
+root, the owner's room or its result; a place's ended turn gives Main one System
+row too, and a reaction stays mail. It never sends the message again. Mark no end
+that the tool itself answered, and only one part of a message, once. The tool may
+promise this return only where `GET /identity` advertises
+`presence_undelivered_return: 1`; to an older Host the mark, and to any Host a value
+other than `true`, is one more provider fact.
 
-Keep report acknowledgement and backoff in the existing outbox. A Host failure
-must never put an already delivered provider message back into its send queue
-or hold later provider messages behind a failed report. Retrying the same
-immutable report returns `duplicate: true`; changed facts for the same identity
-return HTTP409. Successful response shape is
-`{ok: true, recorded: true, duplicate: false}`. The existing shared autobiography
-is the only canonical history; no separate memory or reporting scheduler is
-needed. Expose unsupported reporting or pending report failures through ordinary
-transport status and receipts.
+Keep report acknowledgement and backoff in the existing outbox. HTTP 503 means the
+Host could not read or write now: send the same report again, never the message, and
+hold no later message behind it. Retrying the same immutable report returns
+`duplicate: true`; changed facts for the same identity return HTTP 409. Successful
+response shape is `{ok: true, recorded: true, duplicate: false}`. Chat history is the
+only canonical record. Expose unsupported reporting or pending report failures
+through ordinary transport status and receipts.
 
 #### Importing earlier history
 

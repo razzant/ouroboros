@@ -219,7 +219,7 @@ def test_a_same_attempt_cold_resume_keeps_the_restored_wake_and_its_ack(tmp_path
     assert result == "continued" and len(sent) == 1
     request = sent[0]
     restored = _dialogue(request[1:])
-    assert "continued from its saved owner wait after a planned restart" in restored
+    assert "continued from its saved owner wait in a new process" in restored
     if waited:
         # The restored dialogue carries the wake; the reprojected system view does not repeat it.
         assert wake_id in restored and '"status": "terminal"' in restored

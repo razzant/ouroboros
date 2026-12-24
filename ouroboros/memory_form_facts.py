@@ -7,8 +7,9 @@ forms to account for every escaped character, without keeping its words in the m
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
 from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task_gist_line, task_gists_before_work_lines,
                                         snapshot_works, work_folds, work_line)
+from ouroboros.memory_view_account import without_acceptances
 from ouroboros.memory_view_conversation_forms import folds
-from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import StoryPrices, standing_story, story_record_form, story_record_lines
 
 
 def _aggregate_source(source, room_id):
@@ -198,7 +199,9 @@ def _rendered_changes(kind, form, source):
     ``_fix_lines`` runs, an account's ``told_fixes`` and its sources' later changes (``account_lines``).
     A nested change keeps both readers: the change's, and the frozen revision its citing edge names
     (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
-    if kind == "story_record" and form != "address" or kind == "room_record" and form == "whole" and "stamp" in source:
+    if form in ("lead", "opening"):  # beside a first sentence my acceptances are one count, never printed each
+        source = without_acceptances(source)[0]
+    if form != "address" and (kind == "story_record" or kind == "room_record" and "stamp" in source):
         changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
         if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
             return changes
@@ -290,10 +293,12 @@ def memory_composition(snapshot, level):
                     if "gist_source" in drawn:
                         drawn["gist_alternative"] = {**drawn.pop("gist_source"), "basis":
                             "This span's line renders without the telling; it stands on the span that shows it."}
-            if form == "whole" and kind in ("story_record", "room_record"):
-                # A whole page prints its writer's captured terminal rows; the node reader re-resolves them live.
+            if form != "address" and kind in ("story_record", "room_record"):
+                # A whole page prints its writer's captured terminal rows (a first sentence, a bad ending); the node reader
+                # re-resolves them live.
                 for drawn, entry in zip(fragments[-1]["sources"], sources):
-                    if entry.get("terminal_links") and (kind == "story_record" or "stamp" in entry):
+                    links = entry.get("terminal_links") if form == "whole" else mv.tellings.ending_lines(entry)
+                    if links and (kind == "story_record" or "stamp" in entry):
                         drawn["terminal_links_gap"] = (
                             "Host-linked terminal rows were resolved against live history at capture and print with "
                             "their own captured row reader; the node reader re-resolves them at read time, so rows "
@@ -453,9 +458,11 @@ def _count_forms(snapshot, level):
             add("emergency", "sealed owner addresses", 1, 1)
     for entry in [*room.get("legacy", ()), *room.get("under_parts", ())]:
         if entry["id"] in gone.get("F4", ()):
-            add("retold" if entry.get("standing") else "emergency", "room records", 1, 1)
+            form = mv.room_record_form(entry, gone["F4"])
+            add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
+                _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", [e for e in snapshot.story if not e.get("told_by")], "F5a", "story"),
+            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
@@ -682,7 +689,7 @@ def _holding_room(snapshot, level):
 def _hold_story(snapshot, gone, hold, held, tokens_of):
     """Receipt groups omit their framing and round once per unit, independently of the story block's price."""
     prices = StoryPrices(snapshot, mv.json_chars)
-    pages = [e for e in snapshot.story if not e.get("told_by") and e.get("kind") != "legacy"]
+    pages = [e for e in standing_story(snapshot)[-1] if e["kind"] != "legacy"]
     addressed, leads, quotes = (gone.get(step, ()) for step in ("F5", "F5l", "F7"))
     aggregated = [e for e in pages if e["id"] in addressed] if gone.get("F5a") else []
     grouped = {e["id"] for e in aggregated}
@@ -690,7 +697,7 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
         name = mv.tellings.counted(aggregated)
         key = ("holding story list", len(aggregated), id(aggregated[0]), id(aggregated[-1]), name)
         padded = prices.lines(key, lambda: [mv._story_line(aggregated)])
-        padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated)
+        padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated if e.get("quotes"))
         hold("story lists", "", "memory_read(story=true, start=0)", label="older " + name,
              unmarked=sum("lead_rule" not in e for e in aggregated), tokens=tokens_of(padded - 2))
     for entry in pages:

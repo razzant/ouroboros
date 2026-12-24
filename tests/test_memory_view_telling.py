@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ouroboros import memory_view as mv, memory_view_telling as tellings
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write
@@ -489,6 +491,134 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_keeps
     assert "Across two conversations." in short and "word 4" in short and WIDE_REST.strip() not in short
 
 
+@pytest.mark.parametrize("written", [(0, 1), (1, 0)], ids=["older-first", "newer-first"])
+def test_a_storyless_room_page_too_shortens_the_longest_untouched_first(tmp_path, written):
+    """A nanny that must shorten one of its room's two tellings shortens the one over the older rows, whichever I wrote
+    first, as my story does. The page shows them in the order they were written."""
+    from ouroboros import memory_floor as mf
+    from tests.test_memory_view_day0 import _role
+    from tests.test_memory_view_floor import frame, tokens
+
+    alpha, ids = _install(tmp_path)[0]["alpha"], {}
+    here = [say(tmp_path, 30 + 2 * n, f"main word {n}") for n in range(2)]
+    there = [say(tmp_path, 31 + 2 * n, f"alpha word {n}", room=alpha) for n in range(2)]
+    ctx = ctx_for(tmp_path, "order001")
+    read_rows(ctx, 1, here[0], here[1])
+    read_rows(ctx, alpha, there[0], there[1], "ra")
+    for n in written:
+        ids[n] = tell(ctx, text=f"Matter {n}. " + WIDE_REST * 60, over=[span(here[n], here[n]), span(there[n], there[n], alpha)])["node_id"]
+    for role, step in (("child", "F5l"), ("nanny", "F4")):
+        snapshot, _story, _room = story_of(tmp_path, {"id": "kid9", "type": "task", "chat_id": 1}, **_role(role))
+        page = snapshot.story if role == "child" else snapshot.room["under_parts"]
+        assert [item["id"] for item in page if item["id"] in ids.values()] == [ids[n] for n in written]
+        level = mf.fit_memory_view(snapshot, frame(tokens(snapshot) - 100))
+        text = mv.render_story(snapshot, level) + mv.render_room(snapshot, level)
+        assert dict(level.addressed)[step] == (ids[0],)
+        assert [f"Matter {n}. {WIDE_REST}".strip() in text for n in (0, 1)] == [False, True]
+
+
+def test_a_storyless_room_page_says_of_a_first_sentence_what_it_says_of_one_in_my_story(tmp_path):
+    """Under pressure a nanny's room page keeps the first sentence of the room's telling across conversations with what
+    changed under it: the map of what is printed, the count of reduced forms and its stage name that form, never an
+    address of one line without its changes."""
+    import dataclasses
+
+    from ouroboros import memory_floor as mf, memory_form_facts as facts
+    from tests.test_memory_reading_follows_delivery import read
+    from tests.test_memory_view_day0 import _role
+
+    page, inside, wide = two_scopes(tmp_path)
+    store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path, "over0001")
+    for n, ident in enumerate((page, wide)):
+        read(ctx, call_id=f"n{n}", node_id=ident)
+    outer = tell(ctx, text="All of it settled. " + WIDE_REST * 6, over=[wide, page])["node_id"]
+    fix = store.correct(page, "That was wrong.", shared.MIND)
+    assert fix.ok
+    snapshot, _story, _room = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    marked = dataclasses.replace(snapshot, room={**snapshot.room, "under_parts": [
+        {**item, "lead_rule": 1} if item["id"] == outer else item for item in snapshot.room["under_parts"]]})
+    for view, form, kind, stage in ((snapshot, "opening", "emergency", "room_emergency"), (marked, "lead", "retold", "story_ordinary")):
+        table = mf._elements(view)
+        level = table.level({("F4", outer)})
+        assert table.stages["F4", outer] == stage and "  That was wrong." in mv.render_room(view, level)
+        drawn, = [part for part in facts.memory_composition(view, level)["blocks"]["room"]["parts"]
+                  if part["kind"] == "room_record" and part["sources"][0]["id"] == outer]
+        assert drawn["form"] == form and [change["id"] for change in drawn["changes"]] == [fix.record["id"]]
+        entry = next(item for item in view.room["under_parts"] if item["id"] == outer)
+        assert facts.form_counts(view, level)[kind] == {"room records": {"lines": len(mv._page_label(entry).split("\n")), "sources": 1}}
+    level = mf._elements(snapshot).level({("F4", inside)})  # the other direction: a page's address stays one line without them
+    drawn, = [part for part in facts.memory_composition(snapshot, level)["blocks"]["room"]["parts"]
+              if part["kind"] == "room_record" and part["sources"][0]["id"] == inside]
+    assert drawn["form"] == "address" and "changes" not in drawn
+    assert facts.form_counts(snapshot, level)["emergency"] == {"room records": {"lines": 1, "sources": 1}}
+
+
+def test_a_helpers_telling_i_accepted_keeps_its_drafter_and_a_bad_ending_beside_its_first_sentence(tmp_path):
+    """Whole, it says a helper drafted it and how that work ended. A first sentence that reads well must not stand
+    without them; an ending that is a plain success, and a telling I wrote, add nothing to theirs."""
+    from tests.test_chronicle_telling import CHILD
+    from tests.test_memory_reading_follows_delivery import _append, _finish
+
+    rooms, _rows = _install(tmp_path)
+    alpha, store, told = rooms["alpha"], ChronicleStore(tmp_path), {}
+    for n, status in enumerate(("failed", "completed")):
+        rows = [say(tmp_path, 30 + n, f"please verify {n}"), say(tmp_path, 40 + n, f"alpha {n}", room=alpha)]
+        kid = ctx_for(tmp_path, f"kid0000{n}", meta=CHILD)
+        read_rows(kid, 1, rows[0], rows[0])
+        read_rows(kid, alpha, rows[1], rows[1], "ra")
+        told[status] = tell(kid, text="The result looks sound. " + LEFT_OUT * 6, over=[span(rows[0], rows[0]), span(rows[1], rows[1], alpha)])["node_id"]
+        assert store.decide(told[status], True, shared.MIND, "it reads true").ok
+        _append(tmp_path, dict(_finish(50 + n, 1, f"kid0000{n}"), status=status))
+    snapshot, whole, _room = story_of(tmp_path)
+    for status, ident in told.items():
+        entry = entry_of(snapshot, ident)
+        ending = f"host summary ({status}"
+        assert ending in block(whole, ident) and f"(drafted by a helper ({entry['signer']}), accepted by me)" in block(whole, ident)
+        short = mv._page_short(entry, lead=True)
+        assert "The result looks sound." in short and LEFT_OUT.strip() not in short
+        assert short.split("\n")[0].count(f" (drafted by a helper ({entry['signer']}), accepted by me)") == 1
+        assert (ending in short) is (status == "failed") and short.count("Later terminal rows") == (status == "failed")
+    mine = dict(entry_of(snapshot, told["completed"]), status="final")
+    assert "drafted by" not in mv._page_short(mine, lead=True)
+    reworded = "- Later rows of that work: it broke off"  # an ending this cannot read is no plain success: it stays
+    assert tellings.ending_lines(dict(mine, terminal_links=[*mine["terminal_links"], reworded])) == [reworded]
+
+
+def test_a_record_of_one_sentence_has_no_first_sentence_form_and_stays_read(tmp_path):
+    """Its lead would print every word of mine and drop only the lines under them, so a view that shows all I wrote
+    would say it is unread. An account and a telling across conversations then stand whole on every window; a telling
+    within one conversation goes straight to its address."""
+    import dataclasses
+
+    from ouroboros import memory_floor as mf, memory_forms, memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx
+    from tests.test_memory_view_day0 import _role
+
+    rooms, _rows = _install(tmp_path)
+    alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
+    m, a = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)], say(tmp_path, 40, "alpha word", room=alpha)
+    ctx = ctx_for(tmp_path, "one00001")
+    read_rows(ctx, 1, m[0], m[1])
+    read_rows(ctx, alpha, a, a, "ra")
+    inside = tell(ctx, text="One conversation, in one sentence.", over=[span(m[0], m[0])])["node_id"]
+    wide = tell(ctx, text="Two conversations, in one sentence.", over=[span(m[1], m[1]), span(a, a, alpha)])["node_id"]
+    account = store.publish_account(room_id="1", text="An account, in one sentence.", sources=[inside], author=shared.MIND).record["id"]
+    assert store.select_account(account, replaces=[], reason="told", author=shared.MIND).ok
+    snapshot, whole, _room = story_of(tmp_path)
+    table = mf._elements(snapshot)
+    assert {(step, ident) for step, ident in table.listed if ident in (inside, wide, account)} == {("F5", inside)}
+    level = table.level(memory_forms.normalized(set(table.listed)))
+    text, shown = mv.render_story(snapshot, level), _ctx(snapshot, level.addressed)
+    assert block(text, wide) == block(whole, wide) and "An account, in one sentence." in text and "One conversation," not in text
+    reading.note_view(shown)
+    assert {wide, account} <= set(reading.record_of(shown)["nodes"]) and inside not in reading.record_of(shown)["nodes"]
+    longer = dict(entry_of(snapshot, account), text="An account, in one sentence. And one more.")  # the other direction
+    assert ("F5l", account) in mf._elements(dataclasses.replace(snapshot, story=(longer,))).listed
+    # A storyless room page drops nothing of the telling that is whole in one sentence either.
+    nanny, _story, _page = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert {ident for step, ident in mf._elements(nanny).listed if step == "F4"} & {inside, wide} == {inside}
+
+
 def test_a_helpers_undecided_telling_across_conversations_steps_down_as_a_page_until_i_accept_it(tmp_path):
     """"Never below its first sentence" is the mind's own choice, as a selected account is: a telling still a
     helper's draft, whatever its scope, takes a page's forms at a page's stages, its human quotes with it, in my
@@ -643,6 +773,30 @@ def test_the_longest_untouched_steps_first_so_a_matter_i_carry_on_outlasts_one_c
         assert order.index(untouched) < order.index(carried), name
 
 
+def test_an_account_over_the_old_memorys_blocks_ages_by_their_newest_row_not_by_when_i_wrote_it(tmp_path, monkeypatch):
+    """The import keeps where its rows stood. Two blocks hold rows of one Project: my account of the later block, written
+    first, outlasts the one of the earlier block; an account over that account ages with it; one over a block in which
+    its own room was quiet ages by the block's last row, and one over a block without a message has no row to age by."""
+    from ouroboros import memory_floor as mf
+
+    blocks = shared.blocks
+    monkeypatch.setattr(shared, "blocks", lambda rooms: [*blocks(rooms), {**blocks(rooms)[1], "message_count": 0, "rooms": [
+        {"room_id": "1", "label": "Main", "message_count": 0, "content": "No message came."}]}])
+    alpha, store = shared.world(tmp_path)["alpha"], ChronicleStore(tmp_path)
+
+    def account(source):
+        made = store.publish_account(room_id="1", text="Told in one sentence. " + WIDE_REST * 6, sources=[source], author=shared.MIND)
+        assert made.ok and store.select_account(made.record["id"], replaces=[], reason="told", author=shared.MIND).ok
+        return made.record["id"]
+
+    quiet, later, earlier, empty = map(account, ("legacy-b01-r1", f"legacy-b01-r{alpha}", f"legacy-b00-r{alpha}", "legacy-b02-r1"))
+    over = account(later)
+    snapshot, _story, _room = story_of(tmp_path)
+    order = [ident for step, ident in mf._elements(snapshot).listed if step == "F5l"]
+    assert order == [empty, earlier, later, over, quiet]
+    assert [entry_of(snapshot, ident)["floor_order"][0] for ident in order] == [-1, 5, 7, 7, 9]
+
+
 def test_a_start_whose_wide_tellings_filled_a_third_of_the_window_gets_its_work_room_back():
     """The shape of a root's start on 23.12.2026 (its fixed parts, marks and addresses in real tokens, 175K tokens of
     tellings across rooms): it was promised two eighths of the window for the work and had 7K. The oldest go to their
@@ -717,14 +871,17 @@ def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_
     assert f"- my later rejection of its source {drafts[0]} (not in this telling):\n  not what happened" in drawn
     assert f"- its source {drafts[1]}, a draft then, I have since accepted" in drawn
     assert block(text, still) == block(before, still)  # a telling nothing changed under is the same bytes
-    # As its lead it keeps them beside it; as an address it carries none, as a part's address carries none.
+    # As its lead it keeps what changed beside it, my acceptance as a count with its reader; an address carries none.
     lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (told,)),)))
-    assert "A correction I signed later." in lead and LEFT_OUT.strip() not in lead
+    assert "A correction I signed later." in lead and "  not what happened" in lead and LEFT_OUT.strip() not in lead
+    assert "I have since accepted" not in lead and drafts[1] not in lead
+    assert f"- 1 later acceptance of drafts under it, its text unchanged; memory_read(node_id='{told}') names each" in lead.split("\n")
     assert "A correction I signed later." not in mv.render_story(snapshot, mv.FloorLevel((("F5", (told,)),)))
     # The composition map names each printed change by its own reader, and none for the address.
     changes = _rendered_changes("story_record", "whole", entry)
     assert {"kind": "correction", "target": mine, "id": fix.record["id"]}.items() <= changes[0].items()
     assert [change["kind"] for change in changes] == ["correction", "rejection", "acceptance"]
+    assert _rendered_changes("story_record", "opening", entry) == changes[:2]  # the counted one is not printed
     assert _rendered_changes("story_record", "address", entry) == [] and _rendered_changes("story_record", "whole", entry_of(snapshot, still)) == []
 
 
@@ -1240,6 +1397,9 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     import json
 
     from ouroboros import memory_floor as mf, memory_form_facts as forms
+    from ouroboros.chronicle_lead import LEAD_RULE
+    from ouroboros.chronicle_store import KINDS
+    from ouroboros.memory_fold_receipt import unmarked_fact
     from ouroboros.tools.chronicle import _chronicle_write, _memory_read, chronicle_tools
     from tests.test_memory_reading_follows_delivery import read
 
@@ -1260,6 +1420,10 @@ def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_reader
     told = tell(ctx, text="A telling.", over=[span(rows[1], rows[1])])["node_id"]
     account = json.loads(_chronicle_write(ctx, kind="account", text="An account.", sources=[page, told]))
     assert account["ok"] and [src["revision"] for src in store.get(account["node_id"])["sources"]] == [page, told] != [fixed, told]
+    # The lead rule names each kind that can stand by its first sentence, all of them in one sentence and no other.
+    can = {kind for kind in KINDS if unmarked_fact({"kind": kind})}
+    assert {kind for kind in KINDS if f"{kind}'s" in LEAD_RULE} == can >= {"telling", "account"}
+    assert tools["chronicle_write"]["description"].count("first sentence is its lead") == 1
     # kind: a record is said anew by a telling over it (a part refuses a telling and an account).
     assert "fold it into a part over it" not in write["kind"]["description"] and "a telling over it" in write["kind"]["description"]
     # story=true lists tellings, and says so.

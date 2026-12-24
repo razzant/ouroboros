@@ -1208,7 +1208,8 @@ def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> P
             return Period(dict(span) if span.get("start") or span.get("end") else None, -1, "stated")
         raw = covers.get("raw_range") if isinstance(covers.get("raw_range"), Mapping) else {}
         span, pos = raw.get("ts_span") if raw.get("status") == "exact" else None, _exact_range(record)
-        return _rows_period(span, [pos[0], pos[-1] - 1] if pos else pos)._replace(source="block")  # its end is not a row
+        ends = [pos[0], pos[1] - 1 if pos[0] < pos[1] else -1] if pos else ()  # its end is not a row; a block without one has no last
+        return _rows_period(span, ends)._replace(source="block")
     return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
 
 
@@ -1401,6 +1402,7 @@ class ShortageFact:
     room_id: str
     newest_addressed_row: Optional[Dict[str, Any]] = None  # open_rows
     pointer_records: Tuple[str, ...] = ()  # narrative
+    folded_room: str = ""  # narrative: the room ``other_room`` would name, for a writer that can fold none of them
     window_tokens: Optional[int] = None
     mode: str = ""
 
@@ -1437,16 +1439,13 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
             return ShortageFact("open_rows", newest_addressed_row=chat_chain._normalized(newest), **common)
         except ValueError:
             pass
-    pointers = floor.get("pointer_records")
-    by_budget = floor.get("by_budget")
+    pointers, by_budget, folded = floor.get("pointer_records"), floor.get("by_budget"), floor.get("folded_rooms")
+    folded = folded[0] if isinstance(folded, (list, tuple)) and folded and isinstance(folded[0], str) and folded[0].strip() else ""
     if steps & _NARRATIVE_STEPS and type(by_budget) is int and by_budget == 0 and isinstance(pointers, (list, tuple)):
         records = tuple(dict.fromkeys(str(ident) for ident in pointers if isinstance(ident, str) and ident.strip()))
         if records:
-            return ShortageFact("narrative", pointer_records=records, **common)
-    folded = floor.get("folded_rooms")
-    if isinstance(folded, (list, tuple)) and folded and isinstance(folded[0], str) and folded[0].strip():
-        return ShortageFact("other_room", **{**common, "room_id": folded[0]})
-    return None
+            return ShortageFact("narrative", pointer_records=records, folded_room=folded, **common)
+    return ShortageFact("other_room", **{**common, "room_id": folded}) if folded else None
 
 
 # --- journal changes since an accepted wake -----------------------------------------------------------
