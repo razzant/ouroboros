@@ -348,11 +348,11 @@ class Feed:
             tail.let_go()
 
     def tend(self, runtime: Any, run_id: str, run: Any, beat: bool) -> None:
-        """One run (None: no longer held), in this order. Publish what arrived: once per beat, but a journal's last words
-        at its end and those of a task that is over at once. Let go of a stream nobody needs: its task is over, custody
-        closed its run as absent, or has the run's end and a whole beat since brought nothing. Open the stream of an
-        observed run of a live task, at once, and after a break or a refusal at the next beat; an ended journal is only
-        kept, while its run is observed (``ended``)."""
+        """One run (None: no longer held), in this order. Publish what arrived: once per beat, but at once a journal's
+        last words at its end and those for a task that is over or goes on as its next attempt. Let go of a stream
+        nobody needs: its task is over, custody closed its run as absent, or has the run's end and a whole beat since
+        brought nothing. Open the stream of an observed run of a live task, at once, and after a break or a refusal at
+        the next beat; an ended journal is only kept, while its run is observed (``ended``)."""
         from ouroboros import delegate_custody_current as current
 
         tail = self.tails.get(run_id)
@@ -362,7 +362,7 @@ class Feed:
             return
         tail = tail or _Tail(entry, target)
         tail.entry, closed = entry, tail.closed  # asked before the words are taken: a closed stream brings no more
-        if (beat or tail.read.ended or not target) and self._publish(tail):
+        if (beat or tail.read.ended or target != tail.target) and self._publish(tail):
             tail.target = target or tail.target
         words, ended = tail.read.events, tail.read.ended
         needed = observed or words or not (ended or not entry.terminal_source or beat and tail.quiet())

@@ -434,10 +434,10 @@ def test_words_go_out_under_the_attempt_they_were_received_under(world, monkeypa
         journal.say("run-s", _speech("run-s", 1, "before the crash"))
         assert journal.taken("run-s")
         world.queue.PENDING[0]["_attempt"] = 2
-        if bus != "takes":
-            away[0] = True
-            _beat(runtime, tick)
-            away[0] = False
+        away[0] = bus != "takes"
+        _beat(runtime, tick, beat=False)
+        assert len(world.bus.frames()) == (bus == "takes"), "at once, before anything is heard for the next attempt"
+        away[0] = False
         _beat(runtime, tick)
         journal.say("run-s", _speech("run-s", 2, "after it"))
         assert journal.taken("run-s")
