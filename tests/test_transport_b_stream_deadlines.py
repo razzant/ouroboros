@@ -110,12 +110,16 @@ def test_recorded_gemini_multicall_frames_through_the_driver(isolated):
 
 
 @pytest.mark.parametrize(("failure", "asynchronous"), [
+    ("eof", False),
     ("eof", True),
     ("missing_finish", False),
+    ("error_first", False),
     ("error_first", True),
     ("error_mid", False),
+    ("error_free_claim", False),
     ("error_free_claim", True),
     ("disconnect", False),
+    ("cancel", False),
     ("cancel", True),
     ("malformed", False),
 ])
@@ -215,7 +219,7 @@ def test_rejected_terminal_body_settles_usage_and_classifies_provider_error(isol
     (False, "1h", {"cache_creation": {"ephemeral_5m_input_tokens": 2}}, 2e-6),
     (False, "1h", {"cache_creation": {"ephemeral_5m_input_tokens": 1}}, None),
     (False, "", {}, None), (False, "default", {}, None),
-    (False, "1h", {"cost": 0}, 0), (True, "1h", {"cost": 0.031}, 0.031),
+    (False, "1h", {"cost": 0}, 0), (False, "1h", {"cost": 0.031}, 0.031), (True, "1h", {"cost": 0.031}, 0.031),
     (False, "", {"cost_evidence": {"cache_write_ttl": {"source": "sent_candidate", "ttl": "1h"}}}, None),
 ])
 def test_rejected_router_frame_can_price_from_its_exact_send_without_claiming_an_observed_ttl(
@@ -921,7 +925,8 @@ def test_error_frame_carrying_its_own_usage_settles_the_attempt(isolated):
     assert rows(isolated)[-1]["state"] == "settled" and rows(isolated)[-1]["cost_usd"] == 0.25
 
 
-@pytest.mark.parametrize(("field", "asynchronous"), [("stream", False), ("stream_options", True)])
+@pytest.mark.parametrize(("field", "asynchronous"), [
+    ("stream", False), ("stream_options", False), ("stream_options", True)])
 def test_stream_rejection_uses_existing_wire_recovery(isolated, asynchronous, field):
     calls = []
     def send(**kw):
@@ -1302,7 +1307,8 @@ def test_native_http_200_sse_error_keeps_producer_facts_and_custody(isolated, mo
     assert classify_llm_exception(exc).kind == kind
 
 
-@pytest.mark.parametrize(("no_proxy", "asynchronous"), [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize("no_proxy", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
 def test_public_remote_chat_carries_stream_deadline_and_custom_receipts(isolated, monkeypatch, asynchronous, no_proxy):
     client = LLMClient()
     calls = []
@@ -1417,8 +1423,8 @@ def test_local_and_model_operation_transports_receive_no_stream_option(isolated,
 
 
 @pytest.mark.parametrize(("terminal", "no_proxy", "asynchronous", "limit"), [
-    (False, False, False, False), (True, True, True, False),
-    (True, False, False, True), (True, True, True, True),  # a later output limit, sync (observed) and async
+    (False, False, False, False), (True, True, False, False), (True, True, True, False),
+    (True, False, False, True), (True, True, False, True), (True, True, True, True),  # a later output limit
 ])
 def test_actual_sdk_loopback_sse_and_cleanup(isolated, monkeypatch, asynchronous, no_proxy, terminal, limit):
     """The real SDK's stream through public ``chat``/``chat_async``: its usage, a later output limit's plain label

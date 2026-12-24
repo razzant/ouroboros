@@ -203,12 +203,13 @@ def test_the_anthropic_lane_gets_the_callers_timeout(asynchronous):
 
 
 # ---------------------------------------------------------------------------
-# Test: chat_async's client of one call for a non-Anthropic provider
+# Test: the client of one call for a non-Anthropic provider
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("asynchronous", [False, True])
 @PROCESSES
-def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked, system):
-    """chat_async(no_proxy=True) for a non-Anthropic model sends by its own httpx.AsyncClient, closed after the call:
+def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked, system, asynchronous):
+    """A call with no_proxy=True for a non-Anthropic model sends by an httpx client of its own, closed after the call:
     through the installation's proxy, and directly where only the system has one and the child may not ask it."""
     from ouroboros.llm import LLMClient
 
@@ -216,29 +217,33 @@ def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked, 
     client = LLMClient(api_key="test-or-key")
     built = []
 
-    class FakeAsyncClient:
+    class FakeHttpClient:
         def __init__(self, **kwargs):
             self.kwargs, self.closed = kwargs, False
             built.append(self)
 
-        async def aclose(self):
+        def close(self):
             self.closed = True
 
+        async def aclose(self):
+            self.close()
+
     fake_oa_client = MagicMock()
-    fake_create = AsyncMock(return_value=MagicMock(
+    fake_create = (AsyncMock if asynchronous else MagicMock)(return_value=MagicMock(
         model_dump=lambda: {
             "choices": [{"message": {"role": "assistant", "content": "Hi", "tool_calls": None}}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         }
     ))
     fake_oa_client.chat.completions.create = fake_create
+    kind = "Async" if asynchronous else ""
+    call = dict(messages=[{"role": "user", "content": "hello"}], model="openai/gpt-5.5", no_proxy=True)
 
     # Resolve SDK inheritance before substituting its HTTP base class.
-    with patch("openai.AsyncOpenAI", return_value=fake_oa_client), \
-         patch("httpx.AsyncClient", FakeAsyncClient), \
+    with patch(f"openai.{kind}OpenAI", return_value=fake_oa_client), \
+         patch(f"httpx.{kind}Client", FakeHttpClient), \
          patch("requests.get", side_effect=AssertionError("no_proxy must not use requests.get")):
-        asyncio.run(client.chat_async(messages=[{"role": "user", "content": "hello"}], model="openai/gpt-5.5",
-                                      no_proxy=True))
+        asyncio.run(client.chat_async(**call)) if asynchronous else client.chat(**call)
 
     [http] = built
     direct = forked and system
