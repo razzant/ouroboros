@@ -80,6 +80,9 @@ def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path)
     if not str(base or "").strip():
         raise ValueError("no host root to hold it")
     path = pathlib.Path(base).resolve()  # the host's own root is trusted; nothing below it may be a link
+    for part in parts:
+        if pathlib.Path(part).name != part or part in ("", ".", ".."):
+            raise ValueError(f"unsafe folder name {part!r}")
     place = path.joinpath(*parts)
     if (ancestor := git_ancestor(place)) is not None:
         raise ScratchPlaceRefused(f"{place} is inside the Git working tree {ancestor}")
@@ -87,8 +90,6 @@ def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path)
         raise ScratchPlaceRefused(f"{place} overlaps the execution tree {execution}")
     path.mkdir(parents=True, exist_ok=True)
     for part in parts:
-        if pathlib.Path(part).name != part or part in ("", ".", ".."):
-            raise ValueError(f"unsafe folder name {part!r}")
         path = path / part
         try:
             os.mkdir(path)

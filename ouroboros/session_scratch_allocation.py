@@ -130,8 +130,8 @@ def prepare_session_scratch(record: pathlib.Path, execution: pathlib.Path, priva
             staged = None
     if staged is None:
         shared = pathlib.Path(work_domain.staging_path("scratch")) if managed else session_scratch_parent().resolve()
-        if not managed and git_ancestor(shared) is not None:
-            raise custody.ScratchPlaceRefused(f"{shared} is inside a Git working tree")
+        if not managed and (ancestor := git_ancestor(shared)) is not None:
+            raise custody.ScratchPlaceRefused(f"{shared} is inside the Git working tree {ancestor}")
         staged = stage_scratch(shared, "obs-", workspace_mode, new_scratch_identity, execution, managed)
     path, workspace, row = staged
     try:
