@@ -90,7 +90,8 @@ def merge_state_record(
     shared ``update_json_locked`` sidecar lock, so concurrent writers of
     different sections cannot drop each other. A malformed existing file is
     replaced by the provided sections alone — a reader never repairs it, so
-    the next write owns the record. Callers pass a module-level filename
+    the next write owns the record; one that cannot be read is left as it is
+    (``OSError``). Callers pass a module-level filename
     constant such as ``PUBLICATION_FILENAME``.
     """
     state_dir = skill_state_dir(drive_root, skill_name)
@@ -103,7 +104,7 @@ def merge_state_record(
 
     # Locked read-modify-write (utils SSOT): closes the lost-update window
     # between two concurrent section writers without a bespoke lock file.
-    update_json_locked(target, _merge)
+    update_json_locked(target, _merge, strict_existing_dict=False)
     return target
 
 

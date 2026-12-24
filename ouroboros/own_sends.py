@@ -21,8 +21,8 @@ Connector sends are not kept here: a connector never returns its own sends as ar
 connector writes as"), and one that another connector heard is told by its receipt where the message is opened by its
 address (``place_arrivals.another_hand``).
 
-``state/own_sends.json`` holds the newest ``KEEP`` identities (about 120 bytes each); every write drops the oldest. An
-unreadable document reads as no recorded send and the next record starts it afresh: it only keeps my human's name off
+``state/own_sends.json`` holds the newest ``KEEP`` identities (about 120 bytes each); every write drops the oldest. A
+damaged document reads as no recorded send and the next record starts it afresh: it only keeps my human's name off
 my echoes, and an echo it no longer holds reads by its actor, as before this record existed.
 """
 from __future__ import annotations
@@ -120,7 +120,7 @@ def record_result(drive_root: Any, metadata: Any, text: Any, *, via: str) -> boo
         return {"schema_version": 1, "sent": [*(item for item in rows if isinstance(item, dict)), row][-KEEP:]}
 
     try:
-        update_json_locked(own_sends_path(drive_root), keep)
+        update_json_locked(own_sends_path(drive_root), keep, strict_existing_dict=False)
     except (OSError, ValueError, TimeoutError) as exc:
         log.warning("Own send %s could not be kept: %s", via, exc)
         return False

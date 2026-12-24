@@ -130,27 +130,21 @@ def installation_scope_path(data_dir: Any) -> pathlib.Path:
     return _state_dir(data_dir) / INSTALLATION_SCOPE_FILE
 
 
+def _install_marker(name: Any) -> str:
+    return name if is_scope_name(name) and name.startswith(INSTALL_SCOPE_PREFIX) else ""
+
+
 def installation_marker(data_dir: Any, *, create: bool = True) -> str:
-    """The persisted installation marker of ``data_dir``: minted once, stable across
-    server generations, unique per (temporary) installation. ``""`` when absent and
-    ``create`` is false."""
+    """The installation marker of ``data_dir``: the one this server planted, whatever its record reads now, else the
+    recorded one: minted once, stable across server generations, unique per (temporary) installation. ``""`` when
+    absent and ``create`` is false."""
     path = installation_scope_path(data_dir)
-    record = read_json_dict(path) or {}
-    marker = str(record.get("marker") or "")
-    if is_scope_name(marker) and marker.startswith(INSTALL_SCOPE_PREFIX):
+    marker = _PLANTED["marker"] if _PLANTED.get("record") == path else _install_marker((read_json_dict(path) or {}).get("marker"))
+    if marker or not create:
         return marker
-    if not create:
-        return ""
     path.parent.mkdir(parents=True, exist_ok=True)
-
-    def mint(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        existing = str((current or {}).get("marker") or "")
-        if is_scope_name(existing) and existing.startswith(INSTALL_SCOPE_PREFIX):
-            return None
-        return {"marker": mint_marker(INSTALL_SCOPE_PREFIX), "created_at": utc_now_iso()}
-
-    record = update_json_locked(path, mint)
-    return str(record.get("marker") or "")
+    return update_json_locked(path, lambda current: None if _install_marker(current.get("marker")) else {
+        "marker": mint_marker(INSTALL_SCOPE_PREFIX), "created_at": utc_now_iso()}, strict_existing_dict=False)["marker"]
 
 
 _PLANTED: Dict[str, Any] = {}
@@ -161,12 +155,18 @@ def plant_installation_scope(data_dir: Any, environ: Optional[Dict[str, str]] = 
 
     Idempotent: an exec-restarted generation already carries it. Remembers the
     launcher's pid (the parent at planting) so the Panic census can exclude it.
+    A record that cannot be read stays and keeps no server from starting: this one goes on under the
+    marker it was restarted with, else under one of its own.
     """
-    marker = installation_marker(data_dir, create=True)
     target = os.environ if environ is None else environ
+    try:
+        marker = installation_marker(data_dir, create=True)
+    except (OSError, ValueError):
+        marker = next(filter(_install_marker, target), "") or mint_marker(INSTALL_SCOPE_PREFIX)
+        log.warning("The installation record %s could not be read", installation_scope_path(data_dir), exc_info=True)
     target[marker] = SCOPE_VALUE
     if environ is None:
-        _PLANTED.update(marker=marker, launcher_pid=os.getppid(), server_pid=os.getpid())
+        _PLANTED.update(marker=marker, record=installation_scope_path(data_dir), launcher_pid=os.getppid(), server_pid=os.getpid())
     return marker
 
 
@@ -1026,7 +1026,8 @@ def task_scope_marker(drive_root: Any, task_id: str) -> str:
     """The task's marker, minted and written durably BEFORE the first launch under it.
 
     A record whose cleanup already started is rotated: the successor's children get a
-    fresh id so a late cleanup of the ended attempt cannot reach them."""
+    fresh id so a late cleanup of the ended attempt cannot reach them. A damaged one starts
+    anew: it names nobody any more, and refusing here would refuse every command of the task."""
     path = task_scope_path(drive_root, task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1035,7 +1036,7 @@ def task_scope_marker(drive_root: Any, task_id: str) -> str:
             return _fresh_record(task_id)
         return _rotated(task_id, current) if (current.get("cleanup") or {}).get("state") else None
 
-    return str(update_json_locked(path, ensure).get("marker") or "")
+    return str(update_json_locked(path, ensure, strict_existing_dict=False).get("marker") or "")
 
 
 def task_scope_env(drive_root: Any, task_id: str) -> Dict[str, str]:
@@ -1508,10 +1509,9 @@ def _settle_pending_record(data_dir: Any, outcome: Dict[str, Any], *, phase: str
     outcome["pending_retired"] = False
     known = _known_members(outcome)
     try:
-        update_json_locked(pending, lambda current: {**(current or {}), "last_outcome": _compact_outcome(outcome),
-                                                     "known_members": known, "last_attempt_at": utc_now_iso(),
-                                                     "last_phase": phase,
-                                                     "attempts": int((current or {}).get("attempts") or 0) + 1})
+        update_json_locked(pending, strict_existing_dict=False, mutator=lambda current: {
+            **current, "last_outcome": _compact_outcome(outcome), "known_members": known,
+            "last_attempt_at": utc_now_iso(), "last_phase": phase, "attempts": int(current.get("attempts") or 0) + 1})
     except (OSError, TimeoutError, ValueError):
         log.warning("panic sweep pending record could not be updated", exc_info=True)
 

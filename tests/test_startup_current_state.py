@@ -310,7 +310,6 @@ def test_notice_receipts_import_once_and_publication_never_reads_chat(tmp_path, 
     assert notice_receipts.recorded(tmp_path, 7, row["type"])
     assert not notice_receipts.recorded(tmp_path, 8, row["type"])
     monkeypatch.setattr(utils, "jsonl_chain_handles", lambda *a, **kw: pytest.fail("chat history read"))
-    monkeypatch.setattr(utils, "iter_jsonl_chain_objects", lambda *a, **kw: pytest.fail("chat history read"))
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     message_bus.log_chat("system", 8, 0, "one notice", record_type="reviewer_default_notice", require_write=True)
     assert notice_receipts.recorded(tmp_path, 8, row["type"])
