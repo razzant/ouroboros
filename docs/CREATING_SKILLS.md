@@ -1755,8 +1755,9 @@ final-drain admission lock. After that author ends, normal late-answer intake
 starts an unrestricted Main owner turn with the source snapshot, current child
 work and exact owner words. Roots that turn starts, and their Continue, are the
 owner's ordinary work related to the source binding: they keep the owner's tools and
-admission, and the place lists, reads, tells and cancels them. A place's `tell_task`
-arrives as a task's words, context the work judges, never an owner directive; nothing
+admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
+running work as a task's words, signed with the place and who opened the turn it comes from:
+context the work judges, never an owner directive. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding
