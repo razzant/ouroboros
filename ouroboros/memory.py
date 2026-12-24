@@ -958,7 +958,7 @@ class Memory:
             ("progress.jsonl", "## Recent progress", lambda rows: self.summarize_progress(rows, limit=50), 50,
              lambda n: f"newest 50 rendered of {n} loaded" if n > 50 else ""),
             ("tools.jsonl", "## Recent tools", self.summarize_tools, 20,
-             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only refused commits and reviews and commits kept with failed tests" if n > 10 else ""),
+             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only what still binds: a commit call that did not end well, a refused review, a commit kept with failed tests" if n > 10 else ""),
             ("events.jsonl", "## Recent events", self.summarize_events, 200, lambda n: ""),
         )
 
@@ -991,15 +991,15 @@ class Memory:
     def summarize_tools(self, entries: List[Dict[str, Any]]) -> str:
         """One line per LOGICAL call (#1316): a start with no later row is an
         unknown outcome, a caller whose wait ended is not a failed handler. The newest
-        ten render; of the ten before them only what still binds: a commit that was not made,
-        a refused review and a commit kept with failed tests, each with its words once. An
-        outcome is what the settlement recorded, never a word found in the result: a file that
-        quotes a refusal was read well."""
+        ten render; of the ten before them only what still binds: a commit call that did not end well,
+        a refused review and a commit kept with failed tests, each with its words, equal words
+        once on the newest call that has them. An outcome is what the settlement recorded, never
+        a word found in the result: a file that quotes a refusal was read well."""
         from ouroboros.tool_call_log import logical_calls
         from ouroboros.tool_capabilities import REVIEWED_MUTATIVE_TOOLS
 
         calls = logical_calls(entries)[-20:]
-        lines, said = [], set()
+        lines: List[Tuple[str, str]] = []
         for index, call in enumerate(calls):
             e = call.get("settled") or call.get("wait_ended") or call.get("started") or {}
             tool = call.get("tool") or e.get("tool_name") or "?"
@@ -1007,9 +1007,9 @@ class Memory:
             hints = []
             for key in ("path", "dir", "commit_message", "query"):
                 if key in args:
-                    hints.append(f"{key}={short(str(args[key]), 60)}")
+                    hints.append(f"{key}={short(one_line(args[key]), 60)}")
             if "cmd" in args:
-                hints.append(f"cmd={short(str(args['cmd']), 80)}")
+                hints.append(f"cmd={short(one_line(args['cmd']), 80)}")
             hint_str = ", ".join(hints) if hints else ""
             settled = call.get("settled")
             status, note = "?", ""
@@ -1033,11 +1033,10 @@ class Memory:
             if red:
                 note = " (commit kept, its tests failed)"
             words = short(one_line(e.get("result_preview")), 300) if held or red else ""
-            if words and words not in said:
-                said.add(words)
-                note += f": {words}"
-            lines.append(f"{status} {tool} {hint_str}".strip() + note)
-        return "\n".join(lines)
+            lines.append((f"{status} {tool} {hint_str}".strip() + note, words))
+        newest = {words: index for index, (_line, words) in enumerate(lines)}
+        return "\n".join(line + (f": {words}" if words and newest[words] == index else "")
+                         for index, (line, words) in enumerate(lines))
 
     def summarize_events(self, entries: List[Dict[str, Any]]) -> str:
         if not entries:

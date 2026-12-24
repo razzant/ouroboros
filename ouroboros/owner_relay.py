@@ -34,7 +34,7 @@ from ouroboros.owner_held_state import owner_source_row as owner_source_row
 from ouroboros.owner_held_state import persist_held_state as persist_held_state
 from ouroboros.owner_held_state import takes_source as takes_source
 from ouroboros.owner_held_state import uncarried as _uncarried
-from ouroboros.owner_source import SPEECH
+from ouroboros.owner_source import SPEECH, recognized_speech
 from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
 from ouroboros.store import StoreError, acquisition_budget
@@ -476,16 +476,18 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
 
 def carried_quote_line(quote: dict, *, address: str, fact=None, input_source="") -> str:
     """The one line over an owner row's quoted words, for a relay's quote and a carried row alike: the pinned
-    prefix, the time and the room the quote names (a part the host does not have is left out, never invented),
-    the carriage fact of a carried row (``reached this work`` | ``went to <task>`` | ``delivery to <task> unconfirmed``
-    | ``in the project room; routed by a head``, for ``ROUTED_BY_HEAD``) and the row's handle."""
+    prefix, the time and the room the quote names (a part the host does not have is left out, never invented), for speech
+    in a call that a program recognized it (``SPEECH``), the carriage fact of a carried row (``reached this work`` |
+    ``went to <task>`` | ``delivery to <task> unconfirmed`` | ``in the project room; routed by a head``, for
+    ``ROUTED_BY_HEAD``) and the row's handle."""
     source = quote.get("source") if isinstance(quote, dict) and isinstance(quote.get("source"), dict) else {}
     from ouroboros.answer_facts import row_source
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS
 
     kind = input_source or quote.get("input_source") or row_source(quote.get("owner_row") or {}, "")
     heading = {OWNER_PRESS: "Owner card press", OWNER_CARD_INPUT: "Owner card input"}.get(kind, "Owner words quoted verbatim")
-    parts = [heading, str(source.get("ts") or ""), str(source.get("label") or "")]
+    parts = [heading, str(source.get("ts") or ""), str(source.get("label") or ""),
+             SPEECH.get(input_source) or SPEECH.get(recognized_speech(quote.get("owner_row"))) or ""]
     if isinstance(fact, dict):
         went = str(fact.get("went_to") or "")
         where = ("the source room handles the answer; context only" if fact.get("handled_by_source_room") else
@@ -718,7 +720,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
                                              "row_sha256": owner_row_identity(row)["row_sha256"],
                                              "relay_source_root": str(source_root) if source_root and str(source_root) != str(root) else ""},
                                      reply_to=replied)
-        line = carried_quote_line(quote, address=address, input_source=source)
+        line = carried_quote_line(quote, address=address, input_source=recognized_speech(row) or source)
         with acquisition_budget(0) if addressed else nullcontext():
             cited = reply_source.append_reply_source(messages, ctx, replied, source_root, owner=True, quoted=row)
             body = _quote_body(row, line, living, source_root, cited=cited is not None)
@@ -931,7 +933,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         else:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
             sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
-            seen, from_context = bool(sources), any(part.startswith(("room_message", *SPEECH)) for part in sources)
+            seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
         cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
                  and reply_source.append_carried_reply(messages, ctx, row, entry))
         after_cut = not limited_attachments or (  # None: its first occurrence is unreadable behind a held writer
@@ -942,7 +944,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
         if not seen:
             living = card_input(row, source_root)
             kind = living.get("source") or row_source(row, "")
-            line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
+            line = carried_quote_line(quote, address=address, fact=fact_of, input_source=recognized_speech(row) or kind)
             read, bounded = (row, True) if cited else reply_source.carried_passage(ctx, row, source_root)
             note = ""
             if limited_attachments and addressed_here and (files := row_attachments(row, source_root)):

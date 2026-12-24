@@ -454,7 +454,7 @@ class TestBuildUserContentAttachmentImages:
         assert [f"img{i}" in line for i, line in enumerate(lines)] == [True] * 8 and "Pixels unavailable" in lines[1]
         for index in (6, 7):
             head, path = lines[index].removesuffix("]").split("; view: view_image path=")
-            assert head == f"[image not in view, one message shows at most 5: img{index}"
+            assert head == f"[image not in view, a message shows at most 5 attached pictures: img{index}"
             assert pathlib.Path(path).is_absolute() and pathlib.Path(path).read_bytes() == _PNG_BYTES
         assert not any("not in view" in line for line in lines[:6])
         # A focus without the tool is told the path alone, as for a picture that left its view.

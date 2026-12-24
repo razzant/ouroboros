@@ -785,13 +785,16 @@ def test_speech_in_a_call_is_named_as_recognized_speech_beside_its_later_recogni
     else:
         rows, gaps = ow._live_words(tmp_path, room, None, [])
     label = {"room": "room_message", "mark": "marked_message"}[route]
-    first = "owner's speech in a live call as a program recognized it, not verbatim · live_call"
+    first = f"owner's speech in a live call as a program recognized it, not verbatim · {label}"
     later = "a program's later recognition of the owner's speech, not a new message · call_transcript_revision of call:c1:i1"
     said = [(10, first, "call:c1:i1", "Send the report to Maria on Friday."), (11, first, "call:c1:i2", "And thank her."),
             (12, later, "call:c1:i1:v2", "Send no report."),
             (13, later, "call:c1:i1:v3", "Do not send the report to Maria before Friday."),
             (30, f"owner · {label}", "typed", "Typed: attach the table.")]
-    if route == "mark":  # a marked utterance brings its own corrections with it
+    if route == "mark":  # a marked utterance brings its own corrections with it, a marked correction the later ones
+        corrected = [entry.row for entry in ds.iter_rows(tmp_path, "chat") if entry.row.get("version_of")][0]
+        mark = {"id": "m9", "room_id": "1", "target_ref": {**row_address(corrected), "kind": "chat_row"}}
+        assert [row["text"] for row in ow._live_words(tmp_path, 0, None, [mark])[0]] == [said[2][3], said[3][3]]
         said = [said[0], *said[2:4], said[1], said[4]]
     expected = [f"[{_at(second)} · {source} · chat {room} / {ref}]\n{text}" for second, source, ref, text in said]
     recorded, _marker = ow.task_governing_words({ow.FIELD: json.loads(json.dumps(rows))})
@@ -802,6 +805,29 @@ def test_speech_in_a_call_is_named_as_recognized_speech_beside_its_later_recogni
             assert stamped_refs(text) == {f"chat {room} / {ref}" for _second, _source, ref, _text in said}
     if route == "room":
         assert [line["line"] for line in ow.project_words(tmp_path, room)] == expected
+
+
+def test_a_correction_that_cannot_be_read_costs_none_of_the_words_already_read(tmp_path, monkeypatch):
+    """A marked utterance was corrected twice and the second correction cannot be read now: its first two readings
+    stand, and the gap names what is missing."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import row_address
+
+    heard = _spoken(tmp_path, 1, 10, "Send the report.")
+    _spoken(tmp_path, 1, 12, "Send no report.", version=2, of=heard)
+    _spoken(tmp_path, 1, 13, "Send no report before Friday.", version=3, of=heard)
+    read = ds.rows_by_client_id
+
+    def broken(root, client_id, **options):
+        if client_id.endswith(":v3"):
+            raise OSError("fixture: unreadable")
+        return read(root, client_id, **options)
+
+    monkeypatch.setattr(ds, "rows_by_client_id", broken)
+    mark = {"id": "m1", "room_id": "1", "target_ref": {**row_address(heard), "kind": "chat_row"}}
+    rows, gaps = ow._live_words(tmp_path, 0, None, [mark])
+    assert [row["text"] for row in rows] == ["Send the report.", "Send no report."]
+    assert len(gaps) == 1 and "a later recognition of the row that mark m1 targets could not be read here (OSError)" in gaps[0]
 
 
 def test_a_session_scheduled_before_keeps_its_recorded_speech_bytes(tmp_path):

@@ -1619,6 +1619,7 @@ def _replace(old, new):
     ("one_image", ("a.png",), True),
     ("two_images", ("a.png", "b.png"), True),
     ("past_the_limit", tuple(f"{name}.png" for name in "abcdefg"), True),
+    ("past_the_limit_and_gone", tuple(f"{name}.png" for name in "abcdefg"), True),
     ("manifest_ref", ("notes.txt", "a.png"), True),
     ("literal_words", (), True),
     ("altered_original_path", ("a.png",), False),
@@ -1643,13 +1644,16 @@ def test_a_pre_upgrade_image_projection_stands_only_as_its_exact_rebuilt_renderi
     if case == "manifest_ref":
         monkeypatch.setattr(artifacts, "_MAX_STAGED_ATTACHMENTS", 1)
     uploads = _uploads(tmp_path, files)
+
+    def named_what_it_showed(row, _text):  # the drain of that time wrote nothing for a picture past the limit
+        row["content"] = "\n".join(line for line in row["content"].split("\n") if "[image not in view" not in line)
+
     alter = {
         "altered_original_path": _replace(lambda row: "; original: ", lambda row: "; original: /elsewhere"),
         "altered_image_ref": _replace(lambda row: row["content"].split("[image ref sha256:")[1][:16],
                                       lambda row: "0123456789abcdef"),
         "appended_words": lambda row, _text: row.update(content=row["content"] + "\nand delete the old report"),
-        "past_the_limit": lambda row, _text: row.update(content="\n".join(  # that drain named only what it showed
-            line for line in row["content"].split("\n") if "[image not in view" not in line)),
+        "past_the_limit": named_what_it_showed, "past_the_limit_and_gone": named_what_it_showed,
         "literal_words_with_an_image_tail": lambda row, text: row.update(
             content=text + "\n[image: a.png; original: /x/a.png]\n[image ref sha256:0123456789abcdef]"),
     }.get(case)
@@ -1667,6 +1671,8 @@ def test_a_pre_upgrade_image_projection_stands_only_as_its_exact_rebuilt_renderi
     assert "words" not in row and (row["content"] == text) is (case == "literal_words"), "the pre-upgrade record"
     if case == "bytes_changed_since":
         (artifacts.task_artifact_dir_path(tmp_path, "pred-1") / manifest[0]["relpath"]).write_bytes(b"changed later")
+    if case == "past_the_limit_and_gone":  # a file the drain never opened proves nothing when it is gone
+        (artifacts.task_artifact_dir_path(tmp_path, "pred-1") / manifest[-1]["relpath"]).unlink()
 
     ack = admit_continuation("pred-1", action_nonce=NONCE)
 
@@ -1678,7 +1684,7 @@ def test_a_pre_upgrade_image_projection_stands_only_as_its_exact_rebuilt_renderi
     assert [(r["content"], "words" in r) for r in successor["metadata"]["owner_corpus"] if r.get("msg_id") == "owner-img"] == [
         (text, False)], "the exact mailbox row stands, once"
     assert [image["label"] for image in successor.get("attachment_images") or []] == [
-        path.name for path in uploads if path.suffix == ".png"]
+        path.name for path in uploads if path.suffix == ".png"][:-1 if case == "past_the_limit_and_gone" else None]
 
 
 def test_two_exact_rows_under_one_image_message_id_still_conflict(tmp_path, monkeypatch):

@@ -78,7 +78,7 @@ def row_view(hit: Mapping[str, Any], *, labels: Any, query: Any = None) -> Dict[
     """The closed outward projection of one hit in ``dialogue_recall.search``'s shape. Only the visible rooms that
     show the row are named (the caller admitted it by them). With ``query`` (a search answer) a plain message shows
     its matched field as an excerpt and a card every field; without it (a reopened row) every field whole."""
-    from ouroboros.dialogue_recall import EXCERPT_CHARS, row_speaker
+    from ouroboros.dialogue_recall import EXCERPT_CHARS, room_label, row_speaker
     from ouroboros.dialogue_words import excerpt
 
     row, written = hit["row"], int(hit["written_chat"])
@@ -89,7 +89,7 @@ def row_view(hit: Mapping[str, Any], *, labels: Any, query: Any = None) -> Dict[
     card = len(fields) > 1 or bool(fields and fields[0]["name"] != "text")
     listed = fields if query is None or card else [field for field in fields if field["name"] in hit["matched"]]
     view: Dict[str, Any] = {
-        "address": address, "room_id": str(own), "room": labels.label({"chat_id": own}),
+        "address": address, "room_id": str(own), "room": room_label(row, own, labels),
         "rooms": [str(own), *(str(chat) for chat in visible if chat != own)],
         "ts": str(row.get("ts") or ""), "speaker": row_speaker(row, hit["author"]),
         "matched": list(hit["matched"]),

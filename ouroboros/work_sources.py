@@ -39,7 +39,6 @@ from ouroboros.quiz_input_facts import (
     bound_late_answer, is_late_answer_row, late_answer_message_id, late_answer_owner_text, late_answer_ref, proven_publication,
 )
 from ouroboros.room_membership import binding_origin_allowed
-from ouroboros.safety_evidence import trusted_mail_kind
 from ouroboros.secret_masking import configured_secret_values, redact_known_values
 from ouroboros.store import StoreError, acquisition_budget
 from ouroboros.task_results import validate_task_id
@@ -656,6 +655,7 @@ class _WorkSources:
     def _corrections(self, metadata: dict, roots) -> tuple[list, list]:
         """One bounded drain of later owner acts and their files; no ack, rendered fallback or history replay."""
         from ouroboros.owner_mailbox import KIND_CARD_INPUT, KIND_OWNER_TEXT, _mailbox_path, drain_owner_entries
+        from ouroboros.safety_evidence import trusted_mail_kind
 
         corrections, files, legacy, seen = [], [], [], set()
         context = bool(self.reads.intersection({"conversation", "decisions"}))

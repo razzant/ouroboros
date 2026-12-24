@@ -13,7 +13,7 @@ def image_placeholder(block, *, reader_available=True):
     caption = str(block.get('_caption') or '').strip()
     source = str(block.get('_source_path') or '').strip()
     why = block.get('_evicted_image') or True
-    head, view = ((f'image not in view, one message shows at most {MAX_LIVE_IMAGE_BLOCKS}', 'view') if why == PAST_LIMIT
+    head, view = ((f'image not in view, a message shows at most {MAX_LIVE_IMAGE_BLOCKS} attached pictures', 'view') if why == PAST_LIMIT
                   else ('image evicted', 're-view'))
     return {'type': 'text', '_evicted_image': why, '_caption': caption, '_source_path': source,
             'text': (f'[{head}' + (f': {caption}' if caption else '')

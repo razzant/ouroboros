@@ -986,12 +986,17 @@ def _with_transport(label: str, row: Mapping[str, Any]) -> str:
     return f"{label} [{provenance}]" if provenance else label
 
 
+def _sending_work(row: Mapping[str, Any]) -> str:
+    """The work an outward row was sent by: its task, else its delivery's ``transport.origin``."""
+    return _text(row.get("task_id")) or _text(_mapping(_mapping(row.get("transport")).get("origin")).get("task_id"))
+
+
 def _ouroboros_author(row: Mapping[str, Any], **extra: str) -> dict[str, Any]:
-    """My own outward row, under the work that sent it (its task, else its delivery's ``transport.origin``) and, for a
+    """My own outward row, under the work that sent it (``_sending_work``) and, for a
     turn of my consciousness, that focus; private Presence contact names its audience in the label every header prints.
     An arrival from my own account has no recorded sending work (its ``task_id`` is the turn it woke) and never reaches
     here."""
-    work = _text(row.get("task_id")) or _text(_mapping(_mapping(row.get("transport")).get("origin")).get("task_id"))
+    work = _sending_work(row)
     focus = {"focus": "consciousness"} if _text(row.get("initiator")) == "consciousness" else {}
     under = ", ".join([*focus.values(), *([f"task {work}"] if work else [])])
     label = _with_transport("Ouroboros" + (f" ({under})" if under else ""), row) + (
@@ -1012,7 +1017,7 @@ def _child_author(task_id: Any, parent: Any, root: Any, role: Any = "", **extra:
 
 def _pre_epoch_author(row: Mapping[str, Any], lineage_lookup: Any) -> dict[str, Any]:
     """An outgoing row written before lineage was recorded: the task result decides, never the text."""
-    task_id = _text(row.get("task_id"))
+    task_id = _sending_work(row)
     facts = lineage_lookup(task_id) if lineage_lookup is not None and task_id else None
     facts = _mapping(facts)
     if facts.get("is_root_task"):
@@ -1368,16 +1373,19 @@ def task_lineage_lookup(drive_root: Any):
     return lookup
 
 
+def named_by_place(row: Mapping[str, Any]) -> bool:
+    """An outgoing row without recorded lineage: its place beside the lineage epoch, then its task's record, says whose it is."""
+    return _direction(row) not in ("in", "system") and not any(_text(row.get(key)) for key in _LINEAGE_FIELDS)
+
+
 def warm_lineage(lineage: Mapping[str, Any], entries: Iterable[Tuple[Mapping[str, Any], Any]]) -> None:
     """Read at once the task results ``row_author`` will ask ``lineage_lookup`` about for these
-    ``(row, pos)``: the rows without lineage fields written before the epoch that are neither the owner's
-    (``in``) nor the host's (``system``), as ``row_author`` reaches ``_pre_epoch_author``."""
+    ``(row, pos)``: those ``named_by_place`` written before the epoch, as ``row_author`` reaches ``_pre_epoch_author``."""
     epoch, warm = lineage.get("lineage_epoch"), getattr(lineage.get("lineage_lookup"), "warm", None)
     if warm is None or not isinstance(epoch, Mapping) or type(epoch.get("pos")) is not int:
         return
-    warm({_text(row.get("task_id")) for row, pos in entries
-          if type(pos) is int and pos < epoch["pos"] and _direction(row) not in ("in", "system")
-          and not any(_text(row.get(key)) for key in _LINEAGE_FIELDS)})
+    warm({_sending_work(row) for row, pos in entries
+          if type(pos) is int and pos < epoch["pos"] and named_by_place(row)})
 
 
 class RoomLabelResolver:

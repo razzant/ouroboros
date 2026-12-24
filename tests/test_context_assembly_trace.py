@@ -972,7 +972,7 @@ def test_attachment_limit_records_its_decisions_and_the_trace_changes_no_input(t
     ]}
     facts = {}
     shown = build_user_content(task, attachment_facts=facts)
-    assert shown == build_user_content(task) and '[image not in view, one message shows at most 1: untouched.png' in shown[-1]['text']
+    assert shown == build_user_content(task) and '[image not in view, a message shows at most 1 attached pictures: untouched.png' in shown[-1]['text']
     assert [entry['decision'] for entry in facts['attachment_items']] == [
         'not_selected_as_image', 'unreadable_source', 'prepared_pixels', 'image_count_limit']
     assert facts['manifest_pixels'] == 1

@@ -601,7 +601,7 @@ def test_the_recent_tools_header_counts_calls_not_rows(tmp_path):
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "tools.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     [tools] = [s for s in Memory(drive_root=tmp_path).recent_activity_sections("t") if s.startswith("## Recent tools")]
-    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only refused commits and reviews and commits kept with failed tests)" in tools.splitlines()[0]
+    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only what still binds: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
     assert tools.count("✓ read_file path=") == 10
 
 
