@@ -11,6 +11,7 @@ import { bindComposerFileTargets, cleanupUploadedAttachments } from './chat_medi
 import { composerText, createComposerAttachments } from './chat_attachments.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { loadChatInputHistory, saveChatInputHistory, sendPanic } from './chat_activity.js';
+import { ownerCommand } from './owner_commands.js';
 import { isPanicFrame } from './panic.js';
 import { clientSurfaceField } from './client_surface.js';
 import { apiClient, apiFetch } from './api_client.js';
@@ -453,7 +454,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             } finally {
                 setSendBusy(false);
             }
-            // Model sees file names; /restart stays exact, bubbles use server views.
+            // Model sees file names; a host command stays exact, bubbles use server views.
             text = composerText(text, uploadedAttachments.map((item) => item.view?.name || item.display_name));
         }
         if (!text) return;
@@ -522,19 +523,17 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     }
 
     // What these words with this staged Reply are sent as, read one way for the Send word and for the send itself:
-    // null for an ordinary message, else the pick of another model made in this window. A slash command is never new
+    // null for an ordinary message, else the pick of another model made in this window. A host command is never new
     // work, and a Reply to a work's card or to a row inside it is that work's: it names no choice. Any other Reply is
     // `quoted`: only the host knows whether its row belongs to a work (`message_ingress.new_work_choice`), so it
     // names the choice and the host gives it to that work, or starts the new work when the row is a plain quote.
-    // A letter's part is quoted too (its `task_id` is the work that wrote it, where a jump goes, maybe ended since),
-    // also when its words begin with a slash: they may be a literal path, and only the host tells one from a command.
+    // A letter's part is quoted too: its `task_id` is the work that wrote it, where a jump goes, maybe ended since.
     function newWorkFor(text, ref) {
         const picked = ownerControls?.model?.newWork.armed() || null;
-        if (!picked) return null;
-        if (ref?.letter_part) return { ...picked, quoted: true };
-        if (text.trimStart().startsWith('/')) return null;
+        if (!picked || ownerCommand(text)) return null;
         if (!ref) return { ...picked, quoted: false };
-        return ref.task_id || String(ref.address || '').startsWith('task:') ? null : { ...picked, quoted: true };
+        const ofWork = !ref.letter_part && (ref.task_id || String(ref.address || '').startsWith('task:'));
+        return ofWork ? null : { ...picked, quoted: true };
     }
     // Send says `New task` only where that is certain; a Reply the host still has to place keeps `Send` and says both
     // outcomes in the empty field and the button's name. A pick another window overtook promises nothing: the press
