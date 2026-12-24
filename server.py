@@ -1416,7 +1416,7 @@ def _emergency_process_cleanup() -> dict:
     supervisor = _supervisor_thread  # includes final dialogue handoff after a timed-out join
     clock = sys.modules.get("ouroboros.consciousness")  # no cold import on teardown
     return {"worker_exits": worker_exits, "owned_stop": owned_stop, "display_pass_alive": not drain_display_projections(share),
-            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight()),
+            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight(share)),
             "supervisor_alive": supervisor is not None and supervisor.is_alive(), **dialogue_exit_facts(DATA_DIR),
             "live_children": multiprocessing.active_children() + live_background_children(background)}
 

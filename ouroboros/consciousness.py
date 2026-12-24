@@ -148,14 +148,15 @@ def allowance_fact(window: Dict[str, Any]) -> Dict[str, Any]:
             "resets_at": window.get("resets_at") or None}
 
 
-def tick_in_flight() -> bool:
-    """The clock pass or the display's read still owns its store I/O, even if its generation retired."""
-    return _TICK_FLIGHT.active() or _VIEW_FLIGHT.active()
+def tick_in_flight(finish_by: float | None = None) -> bool:
+    """The clock pass or the display's read still owns its store I/O, even if its generation retired. That read writes
+    nothing: only the census before a store switch waits for it (``finish_by``), once every pass that writes had its time."""
+    return _TICK_FLIGHT.active() or (_VIEW_FLIGHT.active() if finish_by is None else not _VIEW_FLIGHT.finish(finish_by))
 
 
 def finish_tick(deadline: float | None) -> bool:
-    """Return whether the in-flight pass and display read released their I/O within this ordinary stop's grace."""
-    return all([flight.finish(deadline) for flight in (_TICK_FLIGHT, _VIEW_FLIGHT)])  # each is made the offer
+    """Return whether the in-flight pass released its I/O within this ordinary stop's grace."""
+    return _TICK_FLIGHT.finish(deadline)
 
 
 class BackgroundConsciousness:
