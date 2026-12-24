@@ -184,6 +184,7 @@ def _governance_prefix(
     retain that disclosed mixed-source boundary."""
     from ouroboros.tools import review
     from ouroboros.tools.governance_context import GovernanceContext, governance_context
+    from ouroboros.tools.review_prompt_text import REPO_ANTI_PATTERN_LOCK_GUARD
 
     checklist = _checklist_section(repo)
     governance = governance_context(
@@ -198,7 +199,7 @@ def _governance_prefix(
     stable = review._REVIEW_PROMPT_TEMPLATE_STABLE.format(
         preamble=review.review_preamble("body"),
         json_contract=review.REVIEW_JSON_ARRAY_CONTRACT,
-        anti_pattern_lock_guard=review.anti_pattern_lock_guard("body"),
+        anti_pattern_lock_guard=REPO_ANTI_PATTERN_LOCK_GUARD,
         checklist_section=checklist,
     ) + (f"\n{governance.stable_inline}\n" if governance.stable_inline.strip() else "")
     tail = "\n\n".join(
