@@ -323,8 +323,8 @@ def untold(root: Any, offer: Mapping[str, Any], lineage: Mapping[str, Any]) -> L
     rows = [(room, judged(root, {"address": address, "text": ""})[1]) for room, refs in _rooms_of(offer).items()
             for address, *_facts in _room_entries(root, store, room) if address["row_sha256"] in refs]
     taken, _standing, _quotes, fact = owner_words(
-        root, {}, lineage, rows, held=[store.get(ref["id"]) for ref in (offer.get("over") or {}).get("tellings", ())],
-        quotes=[*(offer.get("quotes") or ()), *(kept_quotes(store, offer) or ())])
+        root, {}, lineage, rows, held=[ref["id"] for ref in (offer.get("over") or {}).get("tellings", ())],
+        quotes=[*(offer.get("quotes") or ()), *kept_quotes(store, offer)])
     known = {id(each) for each in taken}
     return [*(format_address(each[1][0]) for each in rows if id(each) not in known),
             *(address_text(store.get(ident)["quotes"][n]["address"]) for ident, n in fact.get("kept", ()))]
@@ -345,46 +345,49 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
         more = (row.get("type") == "quiz_closed" or row.get("kind") == "card_input" or pressed_index(card) is not None
                 or any(row.get(key) for key in ("text_placeholder", "card_press", "card_delivery", "corpus_answer"))
                 or not (card or typed.strip()))
-        printed_or_typed = () if more else (quote_words(row, root), typed)
         return (chat_chain.format_address(found["address"]),
                 (found["address"], row, chat_chain.stream_position_of(root, found["address"]) or 0),
-                next((words.strip() for words in printed_or_typed if same_words(quote["text"], words)), None))
+                next((words.strip() for words in (() if more else (quote_words(row, root), typed)) if same_words(quote["text"], words)), None))
     except (KeyError, TypeError, ValueError):  # no address or no text: the store's own check refuses it
         return "", None, None
 
 
 def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[str, Any]], entries: Iterable[_Placed] = (),
-                *, quotes: Iterable[Any] = (), told: Iterable[Any] = (), held: Iterable[Any] = (),
+                *, quotes: Iterable[Any] = (), told: Iterable[Any] = (), held: Iterable[str] = (),
                 unread: Iterable[_Placed] = ()) -> Tuple[List[_Placed], List[_Placed], List[Any], Dict[str, Any]]:
     """``(taken, standing, quotes, fact)``: every writer's one filter behind its read floor (owner, 22 Dec 2026). A
     record takes a message of my human's only when its quote holds it whole (stored as the row spells it) or my own call
-    names it in ``told``, by its address or the ``#…`` that ends it, whatever holds it now; ``standing``: the others
-    open now. A helper names none. The records in ``held`` leave the view with this write: their whole quotes of my
-    human stay beside it by reference (``kept``: ``memory_view_account.kept_quotes``) unless quoted or named again, and
-    ``partial`` are messages open nowhere whose last quote in view held a part. ``fact`` is its ``metadata.told``."""
+    names it in ``told``, by its address or the ``#…`` that ends it; ``standing``: the others open now. A helper names
+    none. The records in ``held`` leave the view with this write: my human's whole quotes in view there stay beside it by
+    reference (``kept``) unless quoted or named again; ``partial``: messages open nowhere whose last quote held a part."""
     def codes(addresses: Iterable[str]) -> set:
         return {code for address in addresses for code in (address, "#" + address.rpartition("#")[2])}
+
+    def top(ident: str) -> str:  # the record in view over this one, or itself
+        while over := store.holder_of(ident):
+            ident = over
+        return ident
+
+    @cache
+    def shown(ident: str) -> List[Tuple[Any, ...]]:  # my human's quotes a record puts in view, its own or kept from below
+        record = store.get(ident) or {}
+        return [(quote["kept"], address, entry, words) for quote in (*({**quote, "kept": [ident, n]} for n, quote in enumerate(
+                    record.get("quotes") or ())), *kept_quotes(store, record)) for address, entry, words in [judged(root, quote)]
+                if address and (whose(entry[1], entry[2], lineage) == "his" if entry else quote.get("speaker") == "human")]  # gone: its label
 
     def why(name: str) -> str:
         found = [(None, entry) for entry in [judged(root, {"address": name, "text": ""})[1]] if entry and mine and name not in missed]
         for holder in store.row_holders({room: [entry[0]["row_sha256"]] for room, entry in open_words(
                 root, found, lineage, every=True)}).values():
-            while over := store.holder_of(holder):
-                holder = over
-            return f"told already; if its quote still stands on {holder}, a telling over that record names it"
+            return f"told already; if its quote still stands on {top(holder)}, a telling over that record names it"
         return ("a helper names none" if not mine else "not shown to me whole nor read" if name in missed else
                 "no message of my human's open here; without over, only a whole address names one")
 
     store, lineage, mine, entries = ChronicleStore(root), lineage or {}, author.get("kind") == "mind", list(entries)
     names, said = [str(name).strip() for name in told], [(quote, *judged(root, quote)) for quote in quotes]
     his = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage, every=True)]
-    below = [(quote["kept"], *found) for record in held if record for over in [store.get(store.holder_of(record["id"]) or "")]
-             for left in [None if over is None or kept_quotes(store, over) is not None else {  # a holder from before this rule: the
-                 judged(root, each)[0] for each in over.get("quotes") or ()}]  # messages it quotes itself are in view, the rest it hid
-             for quote in (*({**quote, "kept": [record["id"], n]} for n, quote in enumerate(record.get("quotes") or ())),
-                           *(kept_quotes(store, record) or ())) for found in [judged(root, quote)]
-             if found[0] and (left is None or found[0] in left) and (  # whose the row is now; its label speaks only for a row that is gone
-                 whose(found[1][1], found[1][2], lineage) == "his" if found[1] else quote.get("speaker") == "human")]
+    below = [each for ident in held for over in [top(ident)] for each in shown(ident) if over == ident or each[3] is not None
+             and any(there[1] == each[1] and there[3] is not None for there in shown(over))]  # under another record: what that shows whole
     whole = {address for _quote, address, _entry, words in said if words is not None}
     named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))
              if mine and codes([address]).intersection(names)}

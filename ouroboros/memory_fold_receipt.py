@@ -46,9 +46,7 @@ def owner_lines(standing: Iterable[Any], record: Mapping[str, Any]) -> List[str]
     from ouroboros.tool_capabilities import tool_result_limit
 
     fact = (record.get("metadata") or {}).get("told") or {}
-    rows, reasons = {entry[0]["row_sha256"]: entry for _room, entry in standing}, {}
-    for name, why in fact.get("ignored", {}).items():
-        reasons.setdefault(why, []).append(name)
+    rows, ignored = {entry[0]["row_sha256"]: entry for _room, entry in standing}, fact.get("ignored", {})
     where = "; ".join(f"room {room}: {span['count']}" + f", {span['from']} to {span['to']}" * (not rows)
                       for room, span in fact.get("open", {}).items())
     lines = [line for line, said in (
@@ -57,7 +55,7 @@ def owner_lines(standing: Iterable[Any], record: Mapping[str, Any]) -> List[str]
         (f"rows of people not confirmed as my human, taken as any row is: {fact.get('others')}", "others" in fact),
         ("the list of my human's accounts could not be read: every person's messenger row stays open", "unsure" in fact),
         *((f"names that closed nothing ({len(names)}), {why}: " + ", ".join(names[:5]) + ", …" * (len(names) > 5), names)
-          for why, names in reasons.items()),
+          for why in dict.fromkeys(ignored.values()) for names in [[name for name, said in ignored.items() if said == why]]),
         ("messages whose last quote in view held only a part: " + ", ".join(fact.get("partial", ())), "partial" in fact)) if said]
     shown, space = 0, tool_result_limit("chronicle_write") // 4
     for shown, (address, row, _pos) in enumerate(sorted(rows.values(), key=lambda entry: -entry[2]), 1):

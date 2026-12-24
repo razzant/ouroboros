@@ -5,10 +5,8 @@ what a page covers, stamps its tasks and checks its quotes (``tools.chronicle_co
 A refusal names the current revision or room head and the conflicting ids, never
 their text. What each kind is and claims: ``chronicle_store``.
 
-``memory_read`` of an account names who wrote it, which versions informed it, what
-changed in a source since and how to read each original; ``revision`` reads a record as
-of one of its revisions. The selection's write returns a counted receipt of the teller
-relations read after it, never a claim about display.
+``memory_read`` of an account names its writer, the source versions behind it and what
+changed in them since. A selection's receipt counts the teller relations read after it.
 
 A delegated child or nanny is not the integrating mind: the host signs its
 page or part as a helper's draft carrying its own focus, which acts at once until
@@ -21,12 +19,8 @@ behind it (``memory_coverage``): a page leaves the rest open and names it with e
 a part, an account and a shown selection are refused ``not_read`` with the readers when they
 name a record their author has not read. Hiding an account and every withdrawal need no re-read.
 
-A ``telling`` is one text that stands in place of what it retells, rows of any rooms and
-earlier records alike (``tools.chronicle_telling``): its writer, whoever it is, takes only
-what it was shown whole or read and what no other acting record holds, and the receipt
-names what was left. A delegated focus's telling is its draft; over a record that is
-neither a legacy section nor its own draft it is an offer the mind takes by a decision
-or in its own telling.
+A ``telling`` stands in place of what it retells, rows of any rooms and earlier records
+alike: ``tools.chronicle_telling`` says what it takes and when it is an offer.
 
 ``memory_read`` answers in text, one header line per record or row, and never
 JSON. Every mode bounds itself at the source to ``tool_result_limit`` and names
@@ -103,8 +97,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A writer's covers
     (``reader``: its tool context, whose reading record is read) keep only the rows and notes it was shown whole or
     read (``memory_coverage.bound``; a delegated writer's, no running work): ``coverage_facts.left_open`` names the
-    rest, ``metadata.told`` my human's messages neither quoted whole nor in ``told`` (their rows go to ``open_left``),
-    and none left is ``NotShown``. Without ``reader`` nothing is bounded (no caller today)."""
+    rest, ``open_left`` receives my human's messages it leaves (``metadata.told``), and none left is ``NotShown``."""
     from contextlib import nullcontext
 
     from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
@@ -213,7 +206,7 @@ def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         first = store.get(str(members[0]))  # the members' own room unless one is named
         room = first["room_id"] if first else _room(ctx, root, None)
     lineage, members = row_lineage(root), [str(m) for m in members]
-    *_rows, quotes, told = owner_words(root, author, lineage, quotes=a["quotes"] or (), held=map(store.get, members))
+    *_rows, quotes, told = owner_words(root, author, lineage, quotes=a["quotes"] or (), held=members)
     result = store.publish_part(room_id=room, text=a["text"], member_ids=members, author=author,
                                 expected_sequence=a["expected_sequence"], quotes=quotes,
                                 quote_resolver=_quote_resolver(root, lineage), metadata={**chronicle_lead_metadata(), "told": told})
@@ -309,7 +302,7 @@ def _write_selection(ctx: Any, root: Path, store: ChronicleStore, author: Dict[s
                         "wrote in this work or was shown whole or read; read them with memory_read(node_id=…) first",
                         conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     said = (store.get(str(a["target_id"])) or {}).get("quotes") or ()
-    told = owner_words(root, author, row_lineage(root), quotes=said, held=map(store.get, map(str, replaces)))[3] if shown else {}
+    told = owner_words(root, author, row_lineage(root), quotes=said, held=map(str, replaces))[3] if shown else {}
     result = store.select_account(str(a["target_id"]), replaces=[str(r) for r in replaces], author=author,
                                   reason=str(a["reason"] or ""), shown=shown, metadata={"told": told})
     if not result.ok:
@@ -800,7 +793,7 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
             else "") + str(other.get("reason") or "")
         sections.append(f"{other['kind']} {other['id']} by {memory_inventory.author_byline(other.get('author'))} (seq {other['sequence']}):\n"
                         f"{body}")
-    sections += [quote_line(quote).removeprefix("- ") for quote in (*(record.get("quotes") or ()), *(kept_quotes(store, record) or ()))]
+    sections += [quote_line(quote).removeprefix("- ") for quote in (*(record.get("quotes") or ()), *kept_quotes(store, record))]
     sections += receipts.owner_lines((), record)
     if stamped:  # the host's facts about each covered task, once, after the words; the header counted them
         sections.append(f"host stamp, one line per task ({len(stamped)}):")

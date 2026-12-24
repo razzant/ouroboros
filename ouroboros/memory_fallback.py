@@ -622,7 +622,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
     every, lineage = _rows(root, read["rows"], positions), row_lineage(root)
     his = {id(entry) for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage, every=True)}
-    items = [item for item in every if id(item.entry) not in his]
+    items = [item for item in every if id(item.entry) not in his]  # an old period's rows, before the frontier, go as they did
     owners = _owner_words(root, items)
     tail = ""
     if unit.record_id:
@@ -671,7 +671,7 @@ def _part_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     members = [records.get(ident) for ident in unit.member_ids]
     if not members or any(member is None for member in members):
         return None
-    quoted = {member["id"]: [*(member.get("quotes") or ()), *(kept_quotes(store, member) or ())] for member in members}
+    quoted = {member["id"]: [*(member.get("quotes") or ()), *kept_quotes(store, member)] for member in members}
     head = _head(root, _PART, _MEMBER_QUOTES if any(quoted.values()) else _NO_QUOTES,
                  answer=_ANSWER + _KEEP_ORIGINAL)
     if units is None:
@@ -778,7 +778,7 @@ def _publish(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, draf
     resolver = _quote_resolver(root, lineage, draft.positions)
     if unit.kind == "part":
         _taken, _standing, quotes, metadata["told"] = owner_words(
-            root, author, lineage, quotes=answer["quotes"], held=map(store.get, draft.member_ids))
+            root, author, lineage, quotes=answer["quotes"], held=draft.member_ids)
         return store.publish_part(room_id=unit.room_id, text=answer["text"], member_ids=list(draft.member_ids),
                                   author=author, expected_sequence=unit.head_sequence, quotes=quotes,
                                   metadata=metadata, host_stamp=draft.stamp, quote_resolver=resolver)

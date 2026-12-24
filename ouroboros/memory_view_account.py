@@ -122,22 +122,19 @@ def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
     return lines
 
 
-def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
-    """My human's whole quotes that stay beside a record from what it took out of view, never copied: ``told.kept`` of
-    its ``metadata`` (``memory_coverage.owner_words``) names each by record and place. An account's are on the selection
-    that shows it, read there also by a telling over it: that choice may be later than the telling's own list. None for a
-    record from before my human's messages stood until told."""
+def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """My human's whole quotes that stay beside a record from what it took out of view, never copied: its
+    ``metadata.told.kept`` (``memory_coverage.owner_words``) names each by record and place. An account's are on the
+    selection that shows it, for a telling over it too: that choice may be later than the telling's own list."""
     if record.get("kind") == "account":
         chosen = store.interpret([record], sources=False)[0]["selection"] or {}
         record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
-    if (told := (record.get("metadata") or {}).get("told")) is None:
-        return None
+    told = (record.get("metadata") or {}).get("told") or {}
     refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref.get("kind") == "account"
-                                     for quote in kept_quotes(store, store.get(ref["id"]) or {}) or ())]
-    spelled = chat_chain.address_text  # a quote's address may be an object: Light's own reply is its record
-    found = {spelled(quote["address"]): {**quote, "speaker": "human", "kept": [ident, n]} for ident, n in refs  # none on a journal gap
-             for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}
-    own = {(spelled(quote["address"]), quote["text"]) for quote in record.get("quotes") or ()}
+                                     for quote in kept_quotes(store, store.get(ref["id"]) or {}))]
+    found = {chat_chain.address_text(quote["address"]): {**quote, "speaker": "human", "kept": [ident, n]}  # Light's may be an object
+             for ident, n in refs for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}  # none on a journal gap
+    own = {(chat_chain.address_text(quote["address"]), quote["text"]) for quote in record.get("quotes") or ()}
     return [quote for address, quote in found.items() if address not in told.get("named", ()) and (address, quote["text"]) not in own]
 
 
@@ -292,7 +289,7 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
                         **({"own_chars": len(str(record.get("text") or ""))} if record.get("corrections") else {}),
                         **{key: rule for key, rule in (record.get("metadata") or {}).items() if key == "lead_rule"},
                         "signer": draft_signer(record.get("author")), "stamp": "", "fixes": [],
-                        "quotes": [*(record.get("quotes") or ()), *(kept_quotes(store, record) or ())],
+                        "quotes": [*(record.get("quotes") or ()), *kept_quotes(store, record)],
                         "written": _date(record.get("ts")), "sources": sources, "replaces": list(selection.get("replaces") or ()),
                         "selection": selection.get("id"), "selection_sequence": selection["sequence"],
                         "sequence": record["sequence"]})

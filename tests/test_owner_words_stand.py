@@ -594,6 +594,26 @@ def test_a_quote_an_account_from_before_the_rule_shows_itself_is_carried_on(tmp_
     assert kept_line(full) in block(story_of(tmp_path)[1], top)
 
 
+@pytest.mark.parametrize("then", ["the same account again", "a part"])
+@pytest.mark.parametrize("showed", ["an excerpt", "no quote"])
+def test_what_an_account_did_not_show_whole_stays_hidden_at_every_later_choice(tmp_path, showed, then):
+    """The other side: an excerpt on the account is no proof its message was in view, nor is an empty list of kept quotes."""
+    _install(tmp_path)
+    store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path, "close001")
+    page, full, _part = quoted_page(tmp_path, ctx, 0)
+    quotes = [{**whole(full)[0], "text": "never on a Monday"}] if showed == "an excerpt" else []
+    account = write(ctx, "account", sources=[page], quotes=quotes)["node_id"]
+    assert store.select_account(account, replaces=[page], author=shared.MIND, reason="before the rule").ok
+    for _time in range(2):
+        if then == "a part":
+            page = write(ctx, "part", member_ids=[page], expected_sequence=store.room_head("1"))["node_id"]
+        else:
+            assert write(ctx, "selection", target_id=account, replaces=[page], reason="again")["ok"]
+        assert full["text"] not in story_of(tmp_path)[1]
+    assert write(ctx, "selection", target_id=account, replaces=[], reason="done with it", shown=False)["ok"]
+    assert (full["text"] in story_of(tmp_path)[1]) is (then == "the same account again")  # its page stands in view again itself
+
+
 def moved_answer(root, alpha, words):
     """A card my human answered in words in Main, whose work then became Project alpha's: it stands in alpha alone."""
     from ouroboros.owner_quiz import quiz_answer_frame

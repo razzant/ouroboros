@@ -113,13 +113,9 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
                 owner_speech(entry[1], author)) for room, entry in taken]
     shas, ids = {entry[0]["row_sha256"] for _room, entry in taken}, {str(found["id"]) for found in held}
     marks = [mark.get("target_ref") if isinstance(mark.get("target_ref"), Mapping) else {} for mark in store.active_marks(None)]
-    last: Dict[str, Tuple[Entry, Any]] = {}
-    for room, entry, _kind, owner in classes:
-        if room not in last or entry[2] > last[room][0][2]:
-            last[room] = (entry, owner)
-    waiting = [room for room, (entry, owner) in sorted(last.items()) if owner and not any(
-        pos > entry[2] and row_class(row, pos=pos, **lineage)["author"].get("kind") == "ouroboros"
-        for _address, row, pos in chat_chain.iter_room_rows(root, room, from_addr=chat_chain.format_address(entry[0])))]
+    last = {room: (entry[2], owner) for room, entry, _kind, owner in sorted(classes, key=lambda each: each[1][2])}
+    waiting = [room for room, (pos, owner) in sorted(last.items())
+               if owner and chat_chain.last_reply_position(root, room, pos, lineage) == pos]
     return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind, _owner in classes).items())),
             "marks": sum(ref.get("kind") == "chronicle" and str(ref.get("id")) in ids or ref.get("row_sha256") in shas
                          for ref in marks),
@@ -336,7 +332,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
     taken, standing, quotes, fact = coverage.owner_words(
         root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
-        held=held_records, unread=sorted_rows[coverage.UNREAD])
+        held=[found["id"] for found in held_records], unread=sorted_rows[coverage.UNREAD])
     for room, entries in _by_room(taken).items():
         rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however

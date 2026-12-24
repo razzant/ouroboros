@@ -896,13 +896,15 @@ def last_room_position(root: Any, room_id: Any) -> int:
     return found
 
 
-def last_reply_position(root: Any, room_id: Any, after: int, mine: Callable[[Dict[str, Any], int], bool]) -> int:
-    """The position of my newest reply in the room past ``after``, told or not, else ``after``: the newest outgoing row
-    there that ``mine`` takes. One indexed read, newest first."""
+def last_reply_position(root: Any, room_id: Any, after: int, lineage: Dict[str, Any]) -> int:
+    """The position of my newest spoken reply in the room past ``after``, told or not, else ``after``: one indexed read of
+    the outgoing rows there, newest first (a shared account's sends arrive as incoming ones)."""
+    from ouroboros.dialogue_provenance import row_class
+
     keys, _openings, admits, upper = room_keys(root, room_id, include_origin_rows=False)
     pages = _newest_first(root, keys, upper, lower=dp.position_window(root, after + 1)[0], direction="out")
-    return next((pos for page in pages for _address, row, pos in addressed_rows(root, page)
-                 if pos > after and admits(row) and mine(row, pos)), after)
+    return next((pos for page in pages for _address, row, pos in addressed_rows(root, page) if pos > after and admits(row)
+                 and (said := row_class(row, pos=pos, **lineage))["lane"] == 1 and said["author"]["kind"] == "ouroboros"), after)
 
 
 def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, start_pos: Optional[int] = None) -> set:
