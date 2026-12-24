@@ -109,7 +109,7 @@ def no_real_server(monkeypatch):
     def refused(*_args, **_kwargs):
         raise OSError("no server in these tests")
 
-    monkeypatch.setattr(lb.urllib.request, "urlopen", refused)
+    monkeypatch.setattr(lb, "open_url", refused)
     monkeypatch.setattr(lb, "signin_startup_on", lambda port: True)
 
 
@@ -322,7 +322,7 @@ def test_tray_quit_is_a_plain_exit_without_panic(settings, monkeypatch, tmp_path
     def no_http(*_args, **_kwargs):
         raise AssertionError("Quit must not reach the server's Panic")
 
-    monkeypatch.setattr(lb.urllib.request, "urlopen", no_http)
+    monkeypatch.setattr(lb, "open_url", no_http)
     background, window = make()
     background.request_quit()
     assert background.shutdown.is_set() and background.quit.is_set()  # latched before the call returns
@@ -334,7 +334,7 @@ def test_tray_panic_needs_neither_server_reply_nor_registered_fallback(settings,
     from ouroboros import server_control
     background, window = make()
     stopped = threading.Event()
-    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("Panic must not connect"))
+    monkeypatch.setattr(lb, "open_url", lambda *a, **kw: pytest.fail("Panic must not connect"))
     monkeypatch.setattr(server_control, "execute_panic_stop", lambda *a, **kw: stopped.set())
     assert not hasattr(background, "panic_fallback")
     background.request_panic()
@@ -405,7 +405,7 @@ def test_a_quiet_start_needs_sign_in_startup_on_as_the_os_reports_it(settings, m
 
     choose(settings, "true")
     background, _window = make()
-    monkeypatch.setattr(lb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lb, "open_url", urlopen)
     monkeypatch.setattr(lb, "signin_startup_on", SIGN_IN)
     assert background.start_hidden("owner") is False and asked == [], "a manual launch never asks and is shown"
     assert background.start_hidden("automatic") is hidden
@@ -786,7 +786,7 @@ def test_the_state_line_reads_the_servers_own_activity(monkeypatch, body, line):
         return Answer(body if isinstance(body, bytes) else json.dumps(body).encode())
 
     monkeypatch.setattr(lb, "_bindings_seen", "")
-    monkeypatch.setattr(lb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lb, "open_url", urlopen)
     assert lb.status_line(1) == line
 
 
@@ -800,7 +800,7 @@ def test_the_state_line_asks_for_no_bindings_map_it_never_reads(monkeypatch):
         return Answer(json.dumps({**projection(work("working")), "task_bindings_revision": next(revisions)}).encode())
 
     monkeypatch.setattr(lb, "_bindings_seen", "")
-    monkeypatch.setattr(lb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lb, "open_url", urlopen)
     assert [lb.status_line(1) for _ in range(4)] == ["Ouroboros: working on 1 task"] * 4
     assert asked == ["", "?bindings_since=r1", "?bindings_since=r1", ""]
 
@@ -1479,7 +1479,7 @@ def test_desktop_panic_consciousness_confirm_uses_one_native_dialog_and_private_
             "after_panic": {"why": "panic", "choice": True, "held": 2, "basis": basis},
         }).encode("utf-8"))
 
-    monkeypatch.setattr(lb.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(lb, "open_url", fake_urlopen)
 
     # Cancel in the native dialog: safe cancellation, no pipe write.
     res_cancel = lb.request_panic_consciousness_start(
@@ -1504,7 +1504,7 @@ def test_desktop_panic_consciousness_confirm_uses_one_native_dialog_and_private_
     ]
     dialogs.clear()
     pipe_lines.clear()
-    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda *_a, **_kw: FakeResp(json.dumps({
+    monkeypatch.setattr(lb, "open_url", lambda *_a, **_kw: FakeResp(json.dumps({
         "to": "on", "lines": held_lines, "places": [],
         "after_panic": {"why": "held", "choice": True, "held": 1, "basis": basis},
     }).encode("utf-8")))
@@ -1526,7 +1526,7 @@ def test_desktop_panic_consciousness_confirm_uses_one_native_dialog_and_private_
     ):
         dialogs.clear()
         pipe_lines.clear()
-        monkeypatch.setattr(lb.urllib.request, "urlopen",
+        monkeypatch.setattr(lb, "open_url",
                             lambda *_a, _p=payload, **_kw: FakeResp(json.dumps(_p).encode("utf-8")))
         ans = lb.request_panic_consciousness_start(
             8765, lambda title, msg: dialogs.append((title, msg)) or True, lambda raw: pipe_lines.append(raw) or True)
