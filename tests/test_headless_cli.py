@@ -144,10 +144,18 @@ def test_source_server_start_is_blocked_in_packaged_cli_env(monkeypatch):
         cli._start_local_server("http://127.0.0.1:8765")
 
 
-def test_packaged_cli_run_start_scan_skips_timeout_value():
+def test_the_apps_command_finds_start_after_any_option_that_takes_a_value():
+    """Only the outer command can open the app, so it must see `--start` wherever the inner parser would."""
+    from ouroboros.cli import build_parser
     from ouroboros.packaged_cli import _run_start_index
 
-    assert _run_start_index(["run", "--timeout", "5", "--start", "hello"], 0) == 3
+    run = build_parser()._subparsers._group_actions[0].choices["run"]
+    taking_a_value = [name for action in run._actions if action.nargs is None for name in action.option_strings]
+    assert {"--timeout", "--prompt-file", "--patch-out", "--result-json-out"} <= set(taking_a_value)
+    for option in taking_a_value:
+        assert _run_start_index(["run", option, "5", "--start", "hello"], 0) == 3, option
+    assert _run_start_index(["run", "--title", "--start", "hello"], 0) is None  # that one is the title
+    assert _run_start_index(["run", "tell me about", "--start"], 0) is None  # and that one is the prompt
 
 
 def test_cli_run_no_stream_waits_without_jsonl(monkeypatch, capsys):

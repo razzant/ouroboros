@@ -382,6 +382,18 @@ def test_the_files_of_a_run_are_those_of_the_folder_it_was_called_from(folders, 
     assert {path.name: path.read_bytes() for path in managed.iterdir()} == before, "nothing lands in the app's own folder"
 
 
+def test_a_prompt_file_is_the_one_that_was_named_or_nothing_is_sent(folders, capsys):
+    """Only the exact name counts: its neighbour without the leading space holds somebody else's words."""
+    caller, _managed, server = folders
+    (caller / " prompt.txt").write_text("the words named", encoding="utf-8")
+    assert cli.main(["run", "--no-stream", "--prompt-file", " prompt.txt"]) == 0
+    assert [body["description"] for body in server.sent] == ["the words named"]
+    (caller / "latin.txt").write_bytes("caf\xe9".encode("latin-1"))
+    for named in ("latin.txt", "absent.txt"):
+        assert cli.main(["run", "--no-stream", "--prompt-file", named]) == 2
+        assert f"--prompt-file '{named}' is unreadable" in capsys.readouterr().err and len(server.sent) == 1
+
+
 @pytest.mark.parametrize("flag", ["--prompt-file", "--patch-out", "--result-json-out"])
 def test_an_older_app_that_names_no_folder_is_told_so_before_a_task_exists(folders, monkeypatch, capsys, flag):
     """The outer command changes only with the app, so it may hand over no folder: the task must not run first."""

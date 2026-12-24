@@ -378,13 +378,20 @@ def _find_command(args: Sequence[str]) -> tuple[int, str]:
 
 
 def _run_start_index(args: Sequence[str], command_idx: int) -> int | None:
-    value_options = {
+    value_options = {  # every option of the inner `run` that takes a value: --start may stand after any of them
         "--workspace",
+        "--project-id",
+        "--title",
         "--memory-mode",
         "--attach",
+        "--prompt-file",
         "--patch-out",
+        "--result-json-out",
         "--timeout",
         "--execution-timeout",
+        "--reasoning-effort",
+        "--disable-tools",
+        "--task-metadata-json",
         "--actor-id",
         "--delegation-role",
     }

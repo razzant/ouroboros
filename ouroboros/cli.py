@@ -247,7 +247,7 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
     shadow (or be shadowed by) the file.
     """
     positional = " ".join(args.prompt).strip()
-    prompt_file = str(getattr(args, "prompt_file", "") or "").strip()
+    prompt_file = str(getattr(args, "prompt_file", "") or "")
     if prompt_file and positional:
         raise CLIError("pass the prompt either positionally or via --prompt-file, not both")
     if prompt_file:
@@ -255,7 +255,7 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
             return sys.stdin.read().strip()
         try:
             return _own_file(prompt_file, "--prompt-file").read_text(encoding="utf-8").strip()
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise CLIError(f"--prompt-file {prompt_file!r} is unreadable: {exc}")
     return positional
 
