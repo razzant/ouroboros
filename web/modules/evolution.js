@@ -661,7 +661,7 @@ export function initEvolution({ ws, state, mount, stateSnapshots = null, dialog 
             chip.textContent = starting ? 'Starting…' : facts.chip.text;
             chip.setAttribute('data-tone', starting ? 'neutral' : facts.chip.tone);
             note.textContent = facts.note;
-            for (const text of facts.lines) lines.append(element('p', 'evo-meta', { 'data-i18n-skip': '' }, text));  // said whole by campaignView
+            for (const text of facts.lines) lines.append(element('p', 'evo-meta', {}, text));
             mind.hidden = false;
             mind.textContent = facts.consciousness.text;
             mind.append(doorSignNode(document));

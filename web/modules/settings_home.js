@@ -138,8 +138,8 @@ export function beingState({ connected = true, ready = false, boot = null } = {}
 function accessWords(settings) {
     const access = settings?._meta?.policy_state?.access;
     if (!access) return fmt('Not reported');
-    const now = policyValueLabel(access.current_process || access.effective);
-    return access.restart_required ? fmt('{now} now, {later} after restart', { now, later: policyValueLabel(access.configured) })
+    const now = { own: policyValueLabel(access.current_process || access.effective) };
+    return access.restart_required ? fmt('{now} now, {later} after restart', { now, later: { own: policyValueLabel(access.configured) } })
         : fmt('Access: {now}', { now });
 }
 
@@ -259,7 +259,7 @@ export function homeAnswers(facts = {}) {
     if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
-    say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine }) : fmt('Dictation not chosen')));
+    say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine: { own: engine } }) : fmt('Dictation not chosen')));
     // Until the update status answers, the row says the version that runs, which the state snapshot already holds.
     if (update === undefined && state?.version) out.updates = { text: fmt('Version {version}', { version: String(state.version) }), owner: false };
     else say('updates', update, updateWords);

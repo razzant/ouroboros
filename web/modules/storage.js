@@ -12,7 +12,7 @@
 
 import { apiClient, isStoreMigrating } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, durationLabel, formatBytes, freePhaseWords, freeStopResult, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
@@ -143,7 +143,7 @@ function countedWords(iso, now) {
     if (!iso || Number.isNaN(at.getTime())) return '';
     const days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(iso).setHours(0, 0, 0, 0)) / 864e5);
     if (days < 1) return fmt('Counted {when}', { when: whenLabel(iso, now) });
-    return fmt('Counted {date} — {age}', { date: tx(at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })), age: plural(days, '{n} day ago', '{count} days ago') });
+    return fmt('Counted {date} — {age}', { date: { own: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) }, age: plural(days, '{n} day ago', '{count} days ago') });
 }
 
 // A count's figures where the platform reports no allocated blocks (server `basis` 'logical'): said once in that
@@ -979,7 +979,8 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     };
     // Every listener the tab adds, in one table that destroy() removes the same way.
     const listeners = [[measureButton, 'click', onClick], [stopButton, 'click', onClick], [door, 'click', onTrayClick], [regions.tray, 'click', onTrayClick],
-        [regions.tray, 'change', onTrayChange], [regions.tray, 'toggle', onTrayToggle, true], [regions.places, 'click', onPlacesClick], [document, 'visibilitychange', onShown]];
+        [regions.tray, 'change', onTrayChange], [regions.tray, 'toggle', onTrayToggle, true], [regions.places, 'click', onPlacesClick], [document, 'visibilitychange', onShown],
+        [window, 'ouro:language-changed', paint]];  // the lines said here follow the language
     for (const [node, type, handler, capture] of listeners) node.addEventListener(type, handler, capture);
     const offShown = watchLivePage('storage', state, { shown: onShown, hidden: cancelRead });
 
