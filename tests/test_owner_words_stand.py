@@ -410,7 +410,7 @@ def test_a_whole_quote_stays_in_view_through_every_level_until_named(tmp_path, t
     read(ctx, call_id="h", node_id=holder)
     third = tell(ctx, text="All of it; Mondays are settled.", over=[holder], told=tag(full))["node_id"]
     text = story_of(tmp_path)[1]
-    assert kept_line(full2) in block(text, third) and full["text"] not in text
+    assert kept_line(full2) in block(text, third) and full["text"] not in text and len(fact(tmp_path, {"node_id": third})["kept"]) == 1
     read(ctx, call_id="t", node_id=third)
     fourth = tell(ctx, text="And once more.", over=[third])["node_id"]  # what the third told does not come back through it
     text = story_of(tmp_path)[1]
