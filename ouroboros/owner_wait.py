@@ -1009,7 +1009,7 @@ def announce_wait_ended(root: Any, task_id: str, quiz_id: str, chat_id: int) -> 
         log.debug("owner-wait end not broadcast for quiz %s", quiz_id, exc_info=True)
 
 
-def owner_wait_ended_notice(ctx: Any, checkpoint: dict, reason: str = "timeout",
+def owner_wait_ended_notice(checkpoint: dict, block: dict | None, reason: str = "timeout",
                             *, woke_by: str = "") -> dict:
     """Host frame for a wait that ended without THIS question being answered.
 
@@ -1017,31 +1017,25 @@ def owner_wait_ended_notice(ctx: Any, checkpoint: dict, reason: str = "timeout",
     else woke the task — task mail, an owner hurry request, another model for
     this work, unconfirmed input — and ``woke_by`` names it). A host notice,
     never owner-marked content: the model must not read it as something the
-    owner said. Facts only; what to do next is the mind's. The card stays open;
-    the assumption recorded with it is quoted, and without one silence is
-    explicitly NOT consent.
+    owner said. Facts only; what to do next is the mind's. ``block`` is the
+    question's record: its card stays open and the assumption recorded with it
+    is quoted; ``None``, a record that could not be read, claims neither.
+    Without an assumption silence is explicitly NOT consent.
     """
-    still_open = "stays open: a later answer reaches you as an ordinary owner message."
-    if reason == "not_answered":
-        return {"role": "user", "content": (
-            f"[SYSTEM NOTICE]\nThe wait on question {(checkpoint or {}).get('quiz_id')} ended "
-            f"after {woke_by or 'unconfirmed input'}, not a confirmed owner answer. The question {still_open}")}
-    if reason != "timeout":
+    if reason not in {"timeout", "not_answered"}:
         raise ValueError(f"unknown owner wait end reason: {reason!r}")
     minutes = int((checkpoint or {}).get("wait_max_minutes") or 0)
     window = f"within {minutes} minutes" if minutes > 0 else "within the requested window"
-    assumption = "No assumption was recorded; no answer is not consent"
-    try:
-        from ouroboros.owner_quiz import quiz_states
-
-        root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-        block = quiz_states(root, ctx.task_id, strict=True).get(str((checkpoint or {}).get("quiz_id") or "")) or {}
-        if stated := str(block.get("assumption") or "").strip():
-            assumption = f"The assumption you stated with it: «{stated}»"
-    except Exception:
-        assumption = "Whether you stated an assumption with it could not be read; no answer is not consent"
-    return {"role": "user", "content": (
-        f"[SYSTEM NOTICE]\nNo owner answer arrived {window}. The question card {still_open} {assumption}.")}
+    ended = f"No owner answer arrived {window}." if reason == "timeout" else (
+        f"The wait on question {(checkpoint or {}).get('quiz_id')} ended after {woke_by or 'unconfirmed input'}, "
+        "not a confirmed owner answer.")
+    stated = str((block or {}).get("assumption") or "").strip()
+    stands = ("The question's record could not be read, so whether it is still open, and whether you stated an assumption "
+              "with it, is unknown; no answer is not consent." if block is None else
+              "The question stays open: a later answer reaches you as an ordinary owner message." + (
+                  "" if reason != "timeout" else f" The assumption you stated with it: «{stated}»." if stated else
+                  " No assumption was recorded; no answer is not consent."))
+    return {"role": "user", "content": f"[SYSTEM NOTICE]\n{ended} {stands}"}
 
 
 def _wake_description(outcome: str, entries: list[dict]) -> str:
@@ -1095,7 +1089,12 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
     from ouroboros.owner_quiz import quiz_states
 
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    block = quiz_states(root, ctx.task_id).get(str(checkpoint.get("quiz_id") or "")) or {}
+    try:
+        record = quiz_states(root, ctx.task_id, strict=True).get(str(checkpoint.get("quiz_id") or "")) or {}
+    except Exception:
+        log.warning("Question record of %s unreadable at its wait's end", ctx.task_id, exc_info=True)
+        record = None
+    block = record or {}
     if block.get("state") == "answered":
         return
     if block.get("state") == "closed":
@@ -1109,12 +1108,12 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
             "Its paired wait has ended without an owner answer. Closure is not owner approval.")})
         return
     if outcome == "timeout":
-        messages.append(owner_wait_ended_notice(ctx, checkpoint, "timeout"))
+        messages.append(owner_wait_ended_notice(checkpoint, record, "timeout"))
         return
     entries = _wait_entries(ctx)
     if _rendered_owner_authority(entries):
         return  # the owner's or a principal's words explain the wake themselves
-    messages.append(owner_wait_ended_notice(ctx, checkpoint, "not_answered",
+    messages.append(owner_wait_ended_notice(checkpoint, record, "not_answered",
                                             woke_by=_wake_description(outcome, entries)))
 
 

@@ -234,19 +234,25 @@ def test_owner_wait_ended_notice_keeps_timeout_as_its_default(tmp_path, monkeypa
     ctx = native_context(tmp_path)
     record_asked(tmp_path, ctx.task_id, quiz_id="q1", question="?", options=[],
                  wait_for_answer=True, assumption="keep going")
-    checkpoint = {"quiz_id": "q1", "wait_max_minutes": 5}
-    timeout = owner_wait_ended_notice(ctx, checkpoint, "timeout")
-    assert timeout == owner_wait_ended_notice(ctx, checkpoint)
+    checkpoint, record = {"quiz_id": "q1", "wait_max_minutes": 5}, quiz_states(tmp_path, ctx.task_id)["q1"]
+    timeout = owner_wait_ended_notice(checkpoint, record, "timeout")
+    assert timeout == owner_wait_ended_notice(checkpoint, record)
     assert "No owner answer arrived within 5 minutes" in timeout["content"]
     assert timeout["content"].endswith("The assumption you stated with it: «keep going».")
-    monkeypatch.setattr("ouroboros.task_store.read_document", lambda *_a, **_k: (_ for _ in ()).throw(OSError("store busy")))
-    unread = owner_wait_ended_notice(ctx, checkpoint)["content"]  # an unread record is no missing assumption
-    assert "could not be read; no answer is not consent" in unread and "No assumption was recorded" not in unread
-    ended = owner_wait_ended_notice(ctx, checkpoint, "not_answered", woke_by="task mail from peer-1")
+    assert "No assumption was recorded; no answer is not consent." in owner_wait_ended_notice(checkpoint, {})["content"]
+    ended = owner_wait_ended_notice(checkpoint, record, "not_answered", woke_by="task mail from peer-1")
     assert ended["role"] == "user" and ended["content"].startswith("[SYSTEM NOTICE]")
     assert "question q1 ended after task mail from peer-1, not a confirmed owner answer" in ended["content"]
     with pytest.raises(ValueError, match="unknown owner wait end reason"):
-        owner_wait_ended_notice(ctx, checkpoint, "answer")
+        owner_wait_ended_notice(checkpoint, record, "answer")
+    # A record that cannot be read at the wait's end: the question is called neither open nor without an assumption.
+    monkeypatch.setattr("ouroboros.task_store.read_document", lambda *_a, **_k: (_ for _ in ()).throw(OSError("store busy")))
+    for outcome, said in (("timeout", "No owner answer arrived within 5 minutes."), ("mail:peer-1", "not a confirmed owner answer.")):
+        told: list = []
+        append_wake_notice(ctx, checkpoint, outcome, told)
+        [notice] = [row["content"] for row in told]
+        assert said in notice and "could not be read" in notice and "no answer is not consent" in notice, notice
+        assert "stays open" not in notice and "No assumption was recorded" not in notice, notice
 
 
 def test_the_notice_yields_to_rendered_owner_authority_and_to_a_landed_answer(tmp_path):
