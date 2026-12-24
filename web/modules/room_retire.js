@@ -554,7 +554,7 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             toolGaps.open(deliveryGap || event?.failedSetup === true, recover || !before ? null : cover);
             return { first, reconnect, reopened, flight, current };
         },
-        // Whether a whole newest page answers this return: one it starts, or one still to come.
+        // Whether a whole newest page begun for this return answers it: one it starts, or one still to come.
         back() {
             if (!catchUp.newestRequest) return true;  // the first snapshot itself will be new enough
             // A return during connection setup leaves its debt for the first open. One already deferred from
@@ -563,13 +563,14 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             if (deferredOpen && catchUp.reading === deferredOpen) { catchUp.owe(); return true; }
             if (!canRead()) return false;
             const gap = catchUp.owed, proof = claim();  // a quiet read not yet sent goes as this one, and stays quiet
-            // Kept frames are the present, as in a room that stayed on screen: only what was missed or failed is read. A
-            // newest page still on its way answers for itself.
-            if (!gap && !proof && (succeeded() || inFlight())) return false;
-            const reason = catchUp.reconnectOwed ? 'reconnect' : 'resume';
+            // Kept frames are the present, as in a room that stayed on screen, while the socket is heard: only what was
+            // missed or failed is read. A newest page still on its way answers for itself unless it fails.
+            const kept = !gap && !proof && ws.heardLately?.() !== false, page = kept && inFlight();
+            if (kept && !page && succeeded()) return false;
+            const reason = catchUp.reconnectOwed ? 'reconnect' : 'resume', read = current => check(reason, current);
             // Older physical work may finish painting, but only its successor can pay for this return.
-            start(current => check(reason, current), visit(), gap ? reason : '');
-            return true;
+            start(page ? current => page.then(() => succeeded() || current() && read(current)) : read, visit(), gap ? reason : '');
+            return !page;
         },
     };
 }
@@ -839,6 +840,7 @@ export function roomSocket(ws) {
         isConnected: () => !paused && ws.isConnected?.() !== false,
         serverAnswersWhileDown: () => !paused && ws.serverAnswersWhileDown?.() === true,
         previouslyConnected: () => ws.previouslyConnected?.() === true,  // the page's history, never paused
+        heardLately: () => ws.heardLately?.() !== false,
         // The page's profile proofs, never paused: without them the per-room gates in chat.js
         // (history paint, live frames, reads, the saved text preview) read false through the room's own socket view
         // (#3294; the preview's gate went dark when only the page socket learned it, #4149).

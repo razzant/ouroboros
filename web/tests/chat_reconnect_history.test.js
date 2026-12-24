@@ -157,7 +157,7 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
     globalThis.window.removeEventListener = (type, fn) => windowListeners.get(type)?.delete(fn);
     let credits = 0, stateReads = 0, stateFetches = 0;
 
-    let connected = !firstOpen, opened = connected, failedSetup = false, seq = 0;
+    let connected = !firstOpen, opened = connected, failedSetup = false, heard = true, seq = 0;
     const listeners = new Map();
     const rawWs = {
         ws: { readyState: connected ? 1 : 0 },
@@ -169,6 +169,7 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         emit(type, payload) { for (const fn of [...(listeners.get(type) || [])]) fn(payload); },
         isConnected: () => connected,
         previouslyConnected: () => opened,
+        heardLately: () => heard,
         serverAnswersWhileDown: () => false,
         foreignProfile: () => false,
         servingProfileScope: () => PREVIEW_SCOPE,
@@ -270,6 +271,8 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
             rawWs.emit('open', { previouslyConnected: false, ...(failedSetup ? { failedSetup } : {}), ...extra });
         },
         reconnect() { connected = true; opened = true; rawWs.ws.readyState = 1; rawWs.emit('open', { previouslyConnected: true }); },
+        // The socket says open and brings nothing: silent past the core's beat (ws.js `heardLately`), or heard again.
+        setHeard(next) { heard = next; },
         setAfterCursor(enabled) { emitAfterCursor = Boolean(enabled); },
         setWindow(next) { windowOverride = next; },
         failNextHistory() { failHistory = true; },
@@ -2052,15 +2055,51 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: foc
     await pause(1100);
     assert.equal(r.reads.length, healed, 'healed, the next return asks for nothing');
 
-    r.failNextHistory();
-    await r.instance.refreshHistory({ revision: 2 });
-    const onItsWay = r.hold('newest');
-    r.setHidden(true); r.setHidden(false);
-    await until(() => r.reads.length === healed + 2);
-    r.setFocused(false); r.setFocused(true);
-    onItsWay();
+    for (const fails of [false, true]) {
+        r.failNextHistory();
+        const from = r.reads.length;
+        await r.instance.refreshHistory({ revision: 2 });
+        if (fails) r.failNextHistory();
+        const onItsWay = r.hold('newest');
+        r.setHidden(true); r.setHidden(false);
+        await until(() => r.reads.length === from + 2);
+        r.setFocused(false); r.setFocused(true);
+        await quiet();
+        assert.equal(r.reads.length, from + 2, 'a return while the newest page is on its way asks for no second one');
+        onItsWay();
+        await pause(1100);
+        assert.equal(r.reads.length, from + (fails ? 3 : 2), 'only one that fails is read again');
+        assert.ok(!r.mount.innerHTML.includes('Retry loading messages'));
+    }
+
+    // Silent past its beat, the socket may be dead though it says open: what it did not bring is not known to be nothing.
+    const missed = r.reads.length;
+    r.setHeard(false);
+    r.setHidden(true);
+    r.pushAssistant(3);
+    r.setHidden(false);
     await pause(1100);
-    assert.equal(r.reads.length, healed + 2, 'a return while the newest page is on its way asks for no second one');
+    assert.deepEqual([asked(missed), r.shown().includes('chat:3')], [[['newest', 'resume']], true]);
+    assert.notEqual(r.status(), 'Updating…', 'quiet: no gap is known');
+    r.setHeard(true);
+    r.setHidden(true); r.setHidden(false);
+    await pause(1100);
+    assert.equal(r.reads.length, missed + 1, 'heard, the next return asks for nothing');
+});
+
+// The opening page is still out when the reader looks away and back: the return asks for no second one, and for one more
+// if that page fails, or the room stays empty behind its Retry with nobody left to ask.
+for (const [how, away, back] of RETURNS) test(`Main: the opening page fails after ${how}, and the return reads it again`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    r.failNextHistory();
+    const release = r.hold('newest');
+    await until(() => r.reads.length === 1);
+    away(r); await quiet(); back(r); await quiet();
+    assert.equal(r.reads.length, 1);
+    release();
+    await until(() => r.instance.hasPaintedHistory());
+    await pause(1100);
+    assert.deepEqual([r.reads.length, r.shown()], [2, ['chat:1']]);
 });
 
 test('Main: after a return the state snapshot that names an unread revision asks for its one cheap read', async (t) => {
