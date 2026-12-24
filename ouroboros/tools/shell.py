@@ -433,7 +433,7 @@ def _run_shell_impl(
             # The failure stays the failure; a declared output it demonstrably created or changed is its partial result.
             artifact_note, _, artifact_registered = _register_process_outputs(
                 ctx, outputs, pathlib.Path(work_dir), cwd_root=cwd_root, changed_paths=set(_status_snapshot(repo_root) or []),
-                before_outputs=before_outputs, binding=binding, output_context=output_context, changed_only=True, facts=process_meta)
+                before_outputs=before_outputs, binding=binding, output_context=output_context, changed_only=True)
             text = autocorrect_note + f"⚠️ SHELL_EXIT_ERROR: command exited with {_describe_returncode(res.returncode, cwd=work_dir, binding=binding, lived_ms=_lived_ms, resolved_runtime=_active_resolved_runtime(ctx), memory_oom=getattr(res, 'memory_oom', None))}.\n\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{executor_note}"
             return _publish_process_result(ctx, "SHELL_EXIT_ERROR", text, exit_code=res.returncode, artifact_registered=artifact_registered, shell_regex_auto_corrected=regex_autocorrected, meta=process_meta)
         after_changed = _status_snapshot(repo_root)

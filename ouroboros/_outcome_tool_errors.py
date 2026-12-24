@@ -379,6 +379,7 @@ def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[s
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
     left: List[str] = []
+    folder = None
     if str(call.get("tool") or "") in _ROOT_WRITE_TOOLS:
         root = meta.get("logical_root") or args.get("root") or "active_workspace"
         lists = [_listed(args[key]) for key in ("files", "edits") if args.get(key) is not None]
@@ -389,20 +390,23 @@ def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[s
         if left and meta.get("resolved_root"):  # however the other call spelled the file
             left += [f"{meta['resolved_root']}/{rel}" for rel in left]
     else:
-        folder = str(args.get("cwd") or "").replace("\\", "/")
+        folder = str(args.get("cwd") or "").replace("\\", "/").rstrip("/")
         root, _, inside = folder.partition("/")
         if root not in _ALL_ROOTS:
             root, inside = "active_workspace", folder
-        # The bare word starts a command in the deliverables, where an editor's bare name lands too; "a/b" is a home path
-        # in every other spelling.
-        nested = "<deliverables>" if (root, inside) == ("user_files", "") else inside
-        names = [posixpath.normpath(path.strip().replace("\\", "/")) if isinstance(path, str) and path.strip() else ""
+        paths = [posixpath.join(inside, path.strip().replace("\\", "/")) if isinstance(path, str) and path.strip() else ""
                  for path in _listed(args.get("outputs")) or []]
-        paths = [name and posixpath.join(nested if "/" in name else inside, name) for name in names]
         left = [paths[at] for at in meta.get("outputs_saved") or () if at < len(paths)]
     where = "/".join(str(part) for part in (root, args.get("bucket"), args.get("skill_name")) if part)
-    named, written = ({(where, posixpath.normpath(path.strip().replace("\\", "/"))) for path in listed
-                       if isinstance(path, str) and path.strip()} for listed in (paths, left))
+
+    def key(path: str) -> tuple[str, str]:
+        # The bare word starts a command in the deliverables folder, where an editor's bare name lands too; every other
+        # spelling of ``user_files`` starts at home.
+        name = posixpath.normpath(path.strip().replace("\\", "/"))
+        shelf = root == "user_files" and ("/" not in name if folder is None else folder == root)
+        return "user_files: deliverables" if shelf else where, name
+
+    named, written = ({key(path) for path in listed if isinstance(path, str) and path.strip()} for listed in (paths, left))
     return named, written
 
 

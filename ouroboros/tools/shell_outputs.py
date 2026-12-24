@@ -589,7 +589,7 @@ def _register_process_outputs(
     record holds the bytes of a file this command found and left unchanged, its stored copy's digest included. A
     directory's stat baseline proves no bytes, and a file already in this task's artifact store (where the host keeps
     downloads and saved results) is never found. ``outputs_saved`` names, by its place in ``outputs``, each one that is
-    now a file of the result: beside a missing one, or in a failed command, too."""
+    now a file of the result, beside a missing one too."""
 
     if not outputs:
         return "", False, False
