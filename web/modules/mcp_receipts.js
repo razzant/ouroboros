@@ -3,7 +3,7 @@
  *  one never comes back to it, not even as an earlier request. An answer's words stand while what they rest on is what the
  *  page shows; after that only its fact stays, without its advice. What the owner left in Sign-in options, its fold and a
  *  typed client ID, crosses a redraw here too. Nothing here sends a request. */
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { setResult } from './ui_primitives.js';
 import { returnAddressHtml } from './mcp_recovery.js';
 
@@ -100,7 +100,7 @@ export function hushLine(lines, kind) {
 }
 
 // A fact said again under a connection it no longer describes: it may name a server or quote one, so its own words are said first.
-const earlierWords = (text) => fmt('Earlier request: {text}', { text: tx(text) });
+const earlierWords = (text) => fmt('Earlier request: {text}', { text: { own: text } });
 
 /** What a line says now, or null. `rests(said)`: whether the page still holds what the press was made for (`same`), and
  *  whether its words stand there (`stands`). Words once reduced to their fact stay so: old advice never returns. */

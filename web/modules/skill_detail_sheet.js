@@ -28,8 +28,8 @@ function versionsHtml(detail, item, installed) {
     const rows = Array.isArray(detail?.versions) && detail.versions.length
         ? detail.versions
         : (item.version ? [{ version: item.version, date: item.updated_at, current: true }] : []);
-    const lines = rows.map((row) => [versionText(row.version), relativeAge(row.date), row.current ? 'current' : '', row.note || '']
-        .filter(Boolean).map(escapeHtml).join(' · '));
+    const lines = rows.map((row) => [...[versionText(row.version), relativeAge(row.date), row.current ? 'current' : ''].filter(Boolean).map(escapeHtml),
+        ...(row.note ? [authored(row.note)] : [])].join(' · '));
     if (installed?.version) lines.unshift(`You have ${escapeHtml(versionText(installed.version))}.`);
     if (item.withdrawn) lines.push(`${escapeHtml(versionText(item.version))} was withdrawn${item.withdrawn.reason ? `: ${authored(item.withdrawn.reason)}` : '.'}`);
     return lines.length ? `<p>${lines.join('<br>')}</p>` : '';

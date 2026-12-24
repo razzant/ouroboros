@@ -12,7 +12,7 @@
  * own navigation result (a failed open) in its own line (`data-np-browse-error`), apart from the dialog's save result,
  * so a lost Save's warning survives viewing and staging another folder.
  */
-import { fmt, fmtInto, tx } from './i18n.js';
+import { fmt, fmtInto } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
@@ -362,7 +362,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             chosen.hidden = !at || Number.isNaN(at.getTime());
             if (!chosen.hidden) {
                 chosen.textContent = fmt(view.no_folder.by === 'owner' ? 'Chosen by you on {date}.' : 'Chosen by Ouroboros on {date}.',
-                    { date: tx(at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })) });
+                    { date: { own: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) } });
             }
             const reason = q('[data-pf-reason]');
             reason.hidden = !view.reason;

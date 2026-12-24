@@ -378,5 +378,5 @@ test('what the operating system answered is a value of the line; the host’s ow
         lines.push(block.status.textContent);
     }
     assert.deepEqual(lines, ['Could not read the host startup entry: /Users/quill/Library: denied', replies[1].reason]);
-    assert.deepEqual(overlaid(() => lines.map((line) => `<p>${line}</p>`).join('')).asked, ['host startup entry', 'Could not read the {setting}: {reason}', replies[1].reason]);
+    assert.deepEqual(overlaid(() => lines.map((line) => `<p>${line}</p>`).join('')).asked, ['Could not read the {setting}: {reason}', 'host startup entry', replies[1].reason]);
 });

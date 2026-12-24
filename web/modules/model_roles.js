@@ -188,7 +188,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const facts = [heldLocal(row) ? tx('local') : '', account && fmt('account {name}', { name: account }),
             tierNamed(tier) ? tierWord(tier) : ''].filter(Boolean);
         const head = inheritTargetOf(row.slot) === 'main' ? 'Empty uses Main' : `Empty uses the ${inheritName(row)} model`;
-        return name ? fmt('{head}: {model}', { head: tx(head), model: [name, ...facts].join(' · ') }) : head;
+        return name ? fmt('{head}: {model}', { head: { own: head }, model: [name, ...facts].join(' · ') }) : head;
     };
     const modelPlaceholder = (row) => ['main', 'fallback'].includes(row.slot.slot) ? 'Choose a model' : emptyUsesText(row);
     function effectiveSource(row) { return row.source === 'inherit' ? inheritedRow(row)?.source || 'openrouter' : row.source; }
@@ -225,7 +225,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const where = entry?.label || remote.engine;
         const state = !remoteEnginesKnown ? '' : !entry ? tx('It is not among the connected computers, so nothing is sent.')
             : entry.state === 'connected' ? '' : tx('Check it in Settings › Claudexor engines to list its models.');
-        if (row.slot.slot !== 'main') return fmt('Only Main may answer on another computer: choose another source for {role}.', { role: tx(row.slot.label) });
+        if (row.slot.slot !== 'main') return fmt('Only Main may answer on another computer: choose another source for {role}.', { role: { own: row.slot.label } });
         const fallbacks = rows.filter((entry) => entry.slot.slot === 'fallback').map((entry) => composeModelSource(entry.source, entry.model));
         return fmt('Answers on {computer}: its requests go to that computer under its accounts while the tools it calls '
             + 'run on {here}. It is never moved to another computer, {here} included; an Emergency Stop here may '
@@ -813,9 +813,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 : 'Stay within the server’s output limit.' + (row.slot.slot === 'main' && provider !== 'local'
                     ? ' Going above the automatic reply cap requires a known context window with room after input.' : '');
             const limit = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}`;
-            const fact = at ? fmt('{limit} Server: {server}. {advice}', { limit: tx(limit), server: `${at.host}${at.pathname}`, advice: tx(advice) }) : `${limit} ${advice}`;
+            const fact = at ? fmt('{limit} Server: {server}. {advice}', { limit: { own: limit }, server: `${at.host}${at.pathname}`, advice: { own: advice } }) : `${limit} ${advice}`;
             responseSaved.set(field, { value: shown, fp, fact });
-            note.textContent = hint ? fmt('{hint} {fact}', { hint: tx(hint), fact: at ? fact : tx(fact) }) : fact;
+            note.textContent = hint ? fmt('{hint} {fact}', { hint: { own: hint }, fact: at ? fact : { own: fact } }) : fact;
         } catch (error) {
             if (current()) Object.assign(note, { textContent: responseSaved.has(field) ? error.message : fmt('Could not be read. {error}', { error: error.message }) }).setAttribute('data-i18n-authored', '');
         } finally {

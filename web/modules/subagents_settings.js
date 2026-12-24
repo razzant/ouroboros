@@ -298,13 +298,13 @@ function migrationNote(migration) {
     if (!migration || migration.source === 'history') return { current: '', history: '' };
     const snapshot = migration.snapshot ? fmt('snapshot {file}', { file: migration.snapshot }) : tx('no snapshot was written');
     if (migration.outcome === 'error') {
-        return { current: fmt('Review migration failed: {error}; your lanes were kept; {snapshot}. Mark reviewers here and save to finish.', { error: migration.error || tx('reason not recorded'), snapshot }), history: '' };
+        return { current: fmt('Review migration failed: {error}; your lanes were kept; {snapshot}. Mark reviewers here and save to finish.', { error: migration.error || { own: 'reason not recorded' }, snapshot }), history: '' };
     }
     const current = migration.source === 'environment' ? tx('The catalog from the environment runs instead of these rows.') : '';
     if (migration.outcome === 'factory') {
-        return { current, history: fmt('This install had no review settings, so factory reviewers were set up (rows whose origin is “{origin}”); {snapshot}.', { origin: tx(MINTED_FROM.factory_default), snapshot }) };
+        return { current, history: fmt('This install had no review settings, so factory reviewers were set up (rows whose origin is “{origin}”); {snapshot}.', { origin: { own: MINTED_FROM.factory_default }, snapshot }) };
     }
-    return { current, history: fmt('Rows whose origin is “{origin}” were converted from your review lanes; {snapshot} keeps their previous value.', { origin: tx(MINTED_FROM.review_lane), snapshot }) };
+    return { current, history: fmt('Rows whose origin is “{origin}” were converted from your review lanes; {snapshot} keeps their previous value.', { origin: { own: MINTED_FROM.review_lane }, snapshot }) };
 }
 
 /** The pool rows whose model has no credentials in this install (`pool_without_credentials`); every row is the loud fact. */

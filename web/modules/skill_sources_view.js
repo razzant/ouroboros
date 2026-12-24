@@ -7,7 +7,7 @@ import { bindMenu } from './ui_interactions.js';
 import { doorSignHtml, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { skillSourcesApi } from './api_client.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { isBuiltIn } from './skill_card_renderer.js';
 import {
     openAddSourceDialog, openFirstStartDialog, openRemoveSourceDialog, openRenameSourceDialog, openTrustDialog, sourceProblemsHtml,
@@ -30,7 +30,7 @@ export function sourceHealthHtml(source, health) {
     }
     if (health.state === 'error' || health.error) {
         const said = fmt(health.state === 'ready' && age ? 'couldn’t be read: {error} — showing the list from {age}' : 'couldn’t be read: {error}',
-            { error: health.error || tx('no answer'), age: tx(age) });
+            { error: health.error || { own: 'no answer' }, age: { own: age } });
         return `${statusHtml(escapeHtml(said), 'warn')} ${buttonHtml('Try again', { tone: 'ghost', attrs: `data-source-action="refresh" data-source-id="${escapeHtml(source.id)}"` })}`;
     }
     if (source.kind === 'registry' || health.state === 'search') return statusHtml('read when chosen or searched', 'muted');
@@ -81,7 +81,7 @@ export function renderSourceRow(source, { items = null, health = null, installed
     return `<div class="skills-source-row" data-source-row="${id}">
         <div class="skills-source-main"><strong${isOwnSource(source.name) ? '' : ' data-i18n-authored'}>${escapeHtml(source.name)}</strong>${marks}</div>
         <div class="skills-source-actions">
-            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(fmt('{source}: {setting}. Change', { source: name, setting: tx(setting) }))}">${escapeHtml(setting)}${doorSignHtml()}</button>
+            <button type="button" class="skills-trust-value${suggested ? ' is-suggested' : ''} ui-hit-area" data-source-action="trust" data-source-id="${id}" aria-label="${escapeHtml(fmt('{source}: {setting}. Change', { source: name, setting: { own: setting } }))}">${escapeHtml(setting)}${doorSignHtml()}</button>
             <div class="skills-card-menu"><button type="button" class="btn btn-ghost btn-sm skills-card-menu-trigger" aria-label="${more}" title="${more}" aria-haspopup="menu" aria-expanded="false" data-source-menu="${id}">${SHELL_ICONS.more}</button></div>
         </div>
         <div class="skills-source-meta">

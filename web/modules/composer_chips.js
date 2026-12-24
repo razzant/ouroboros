@@ -33,14 +33,14 @@ export function chipValue(reply) {
 export function chipFace({ item, value, error }) {
     if (error) {
         return { text: '—', tone: 'muted',
-            title: fmt('{label} could not be read: {reason}', { label: tx(item.label), reason: error }) };
+            title: fmt('{label} could not be read: {reason}', { label: { own: item.label }, reason: error }) };
     }
     return { text: value?.text || '', tone: value?.tone || '',
         title: value?.title || (value && value.full !== value.text ? value.full : '') || tx(item.title) };
 }
 
 /** A chip's name with its value, two words to a screen reader too. */
-const spoken = (item, face) => (face.text ? fmt('{label} {value}', { label: tx(item.label), value: face.text }) : tx(item.label));
+const spoken = (item, face) => (face.text ? fmt('{label} {value}', { label: { own: item.label }, value: face.text }) : tx(item.label));
 
 /**
  * The page's reader of chip sources over `store` (contributions.js). `watch()` says a room shows chips on screen and

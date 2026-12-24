@@ -606,7 +606,7 @@ async function entryWrite(server, change, fromEditor = false) {
 const SWITCH = { id: KEY, keys: [KEY], control: { kind: 'switch' } };
 function outcomeWords(outcome, saved = '') {
     const line = outcomeLine(SWITCH, outcome);
-    if (line) return { text: line.note ? fmt('{line}. {message}', { line: tx(line.text), message: line.note }) : line.text, tone: line.tone, details: line.details };
+    if (line) return { text: line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text, tone: line.tone, details: line.details };
     return outcome.state === 'saved' && saved ? { text: saved, tone: 'ok' } : {};
 }
 const landed = (outcome) => outcome.state === 'saved' || outcome.state === 'saved_then_failed';
@@ -802,7 +802,7 @@ async function writeServer(card, server, view) {
 function sayNewerEdits(server, outcome) {
     const note = outcome.code === 'no_changes' ? 'The submitted settings were already saved. Your latest edits are unsaved.'
         : 'Earlier changes saved. Your latest edits are unsaved.';
-    setCardMessage(server, outcome.message ? fmt('{note} {message}', { note: tx(note), message: outcome.message }) : note, 'warn', 'save');
+    setCardMessage(server, outcome.message ? fmt('{note} {message}', { note: { own: note }, message: outcome.message }) : note, 'warn', 'save');
 }
 
 function openSavedEditor(view) {
@@ -989,7 +989,7 @@ function bindCardEvents(card, rowServer) {
             fact = stale() ? ['This server changed while it was tested.', 'warn']
                 : [`The connection works. ${toolCountLabel(Number(data.tool_count || 0))} discovered. No tool was called.`, 'ok'];
             const more = stale() ? tx('Test again to check what the form holds now.') : warnings;
-            words = more ? [fmt('{fact} {more}', { fact: tx(fact[0]), more }), 'warn'] : fact;
+            words = more ? [fmt('{fact} {more}', { fact: { own: fact[0] }, more }), 'warn'] : fact;
         } catch (err) {
             words = fact = [`Test failed${stale() ? ' for an earlier draft' : ''}.`, 'danger', String(err && err.message ? err.message : err)];
             if (current() && (listChanged(err) || testStale(err))) {
@@ -1112,7 +1112,7 @@ function envelopeWords() {
     const issue = readIssue();
     if (issue) return { text: issue, tone: 'warn' };
     if (!envelope) return { text: '', tone: '' };
-    if (!envelope.sdk_available) return { text: fmt('MCP servers cannot run: {error}', { error: envelope.sdk_error || tx('install `mcp>=1.10` to use them.') }), tone: 'warn' };
+    if (!envelope.sdk_available) return { text: fmt('MCP servers cannot run: {error}', { error: envelope.sdk_error || { own: 'install `mcp>=1.10` to use them.' } }), tone: 'warn' };
     if (!envelope.enabled) return { text: 'All MCP servers are off. Their settings are kept.', tone: '' };
     const servers = Array.isArray(envelope.servers) ? envelope.servers : [];
     const tools = servers.reduce((sum, s) => sum + Number(s.tool_count || 0), 0);

@@ -12,7 +12,7 @@ import { modelCatalog } from './model_catalog_store.js';
 import { canChooseTier, routeTiers, tierChoices } from './processing_choice.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { rowById } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 
@@ -144,7 +144,7 @@ export function spareWords(walks, verdicts, span) {
     // A line that names models is one phrase: its names, counts and span are values.
     return fmt([`{answered} safety ${answered === 1 ? 'check was' : 'checks were'} answered by a spare model {span}, because the Supervisor's own model gave no answer: {models}.`,
         missed ? `{missed} ${unanswered} and got no answer.` : '', '{checked}'].filter(Boolean).join(' '),
-    { answered, span: tx(span), models: [...byModel].map(([name, count]) => `${name} ×${count}`).join(', '), missed, checked: tx(checked) });
+    { answered, span: { own: span }, models: [...byModel].map(([name, count]) => `${name} ×${count}`).join(', '), missed, checked: { own: checked } });
 }
 
 const RULES_SAVED = 'Saved · applies from the next task or turn';
@@ -154,7 +154,7 @@ let unsavedRules = null;  // text typed and not saved survives leaving the page,
  *  a failed after-step); `{ text, tone, details }`. */
 export function rulesSaveWords(outcome, row = rowById(SAFETY_RULES_KEY)) {
     if (outcome?.state === 'saved' || outcome?.state === 'unchanged') {
-        return { text: outcome.message ? fmt('{line}. {message}', { line: tx(RULES_SAVED), message: outcome.message }) : RULES_SAVED, tone: outcome.message ? 'warn' : 'ok', details: '' };
+        return { text: outcome.message ? fmt('{line}. {message}', { line: { own: RULES_SAVED }, message: outcome.message }) : RULES_SAVED, tone: outcome.message ? 'warn' : 'ok', details: '' };
     }
     const line = outcomeLine(row, outcome);
     return { text: line?.text || 'Not saved.', tone: line?.tone || 'danger', details: line?.details || '' };
@@ -391,11 +391,11 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             const { source, model } = splitSecondCheckRoute(legacyRow.route?.target_id);
             const named = source.startsWith('subscription:') && compoundSessionEffort(`claudexor::${source.slice(13)}=${model}`);
             if (legacyActive && !named && eff !== 'high') {
-                legacyNote.textContent = fmt('Currently using legacy Agents mark ({agent}, {effort} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.', { agent, effort: tx(eff) });
+                legacyNote.textContent = fmt('Currently using legacy Agents mark ({agent}, {effort} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.', { agent, effort: { own: eff } });
             } else if (legacyActive) {
-                legacyNote.textContent = fmt(`Currently using legacy Agents mark ({agent}). ${named ? 'The model name sets {effort} effort. ' : ''}Save here to manage it directly, or choose Turn off.`, { agent, effort: tx(named) });
+                legacyNote.textContent = fmt(`Currently using legacy Agents mark ({agent}). ${named ? 'The model name sets {effort} effort. ' : ''}Save here to manage it directly, or choose Turn off.`, { agent, effort: { own: named } });
             } else {
-                legacyNote.textContent = fmt('Legacy Agents mark ({agent}) is currently off ({why}). Save a model here to turn Second check on, or choose Turn off to clear the mark.', { agent, why: tx(secondCheckWords(recheck, settings)) });
+                legacyNote.textContent = fmt('Legacy Agents mark ({agent}) is currently off ({why}). Save a model here to turn Second check on, or choose Turn off to clear the mark.', { agent, why: { own: secondCheckWords(recheck, settings) } });
             }
         }
         if (!dirty) {

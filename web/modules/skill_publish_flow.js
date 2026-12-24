@@ -185,7 +185,7 @@ export function skillPublishDialogModel(preflight = {}, { privateRepository } = 
         state,
         canStart,
         dialog: {
-            title: target.skill ? fmt('{state}: {skill}', { state: tx(presentation.title), skill: target.skill }) : presentation.title,
+            title: target.skill ? fmt('{state}: {skill}', { state: { own: presentation.title }, skill: target.skill }) : presentation.title,
             composed: true,
             body: said.filter(Boolean).join('\n\n'),
             alert: !canStart,

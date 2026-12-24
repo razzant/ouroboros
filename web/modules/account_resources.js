@@ -62,7 +62,7 @@ export function capabilityMarkup(row, payload) {
         const retry = Date.parse(mark.expires_at || '') > Date.now()
             ? `may be retried ${dateText(mark.expires_at)}` : 'the next request may recheck it';
         return `<div data-model-capability>${esc(fmt('Cannot serve {model} \u00b7 temporary mark set {when}; {retry}', {
-            model: `${mark.requested_model}${brief ? `: ${brief}` : ''}`, when: tx(dateText(mark.observed_at)), retry: tx(retry) }))}</div>`;
+            model: `${mark.requested_model}${brief ? `: ${brief}` : ''}`, when: { own: dateText(mark.observed_at) }, retry: { own: retry } }))}</div>`;
     }).join('');
 }
 
@@ -323,8 +323,8 @@ export async function confirmAccountReset(row, offer, grant, {
     const previous = prior.request ? `${tx(`${resetOutcome(prior).title}. This starts a separate request and may use an additional reset.`)} ` : '';
     const answer = await dialogImpl({
         title: fmt('{action} for {account}?', { account: accountName(row),
-            action: tx(prior.request || offer.kind === 'session_refill' ? resetLabel(offer, prior) : offer.label) }),
-        body: fmt('{previous}{effect} This uses the selected reset resource and cannot be undone.', { previous, effect: tx(resetEffect(offer, grant)) }),
+            action: { own: prior.request || offer.kind === 'session_refill' ? resetLabel(offer, prior) : offer.label } }),
+        body: fmt('{previous}{effect} This uses the selected reset resource and cannot be undone.', { previous, effect: { own: resetEffect(offer, grant) } }),
         confirmLabel: resetLabel(offer, prior),
         details: { summary: 'Selected account and resource', rows: [
             { label: 'Account', value: `${row.harness} / ${row.profile_id}`, authored: true },

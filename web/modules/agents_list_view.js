@@ -9,7 +9,7 @@
 import { comparisonRow } from './agent_computer_field.js';
 import { observeLayout } from './capsule.js';
 import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from './harness_presentation.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
 import { outcomeLine, setButtonBusy } from './settings_controls.js';
 import { isRestoringFocus } from './scroll_fade.js';
@@ -462,7 +462,7 @@ export function storedRoster(value) {
 export function rosterResult(outcome) {
     if (outcome?.state === 'changed_elsewhere') return { text: 'The list changed elsewhere. This is how it stands now.', tone: 'warn' };
     const line = outcomeLine({ control: { kind: 'switch' }, writer: 'checker' }, { ...outcome, token: '' });
-    return line ? { text: line.note ? fmt('{line}. {message}', { line: tx(line.text), message: line.note }) : line.text, tone: line.tone, details: line.details } : {};
+    return line ? { text: line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text, tone: line.tone, details: line.details } : {};
 }
 
 // A switch stands on one side in both of its forms, the one seen and the one read aloud.

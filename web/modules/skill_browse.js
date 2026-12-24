@@ -195,7 +195,7 @@ function cardState(item, { policy, installed, other, sameFiles, tied, listed, pe
     }
     if (failure) {
         return {
-            status: statusHtml(escapeHtml(fmt('Couldn’t install {name} from {source}', { name: item.name, source: sourceWords(item.source_name) || tx('its source') })), 'danger'),
+            status: statusHtml(escapeHtml(fmt('Couldn’t install {name} from {source}', { name: item.name, source: sourceWords(item.source_name) || { own: 'its source' } })), 'danger'),
             action: act('Try again', 'install'),
             note: escapeHtml(fmt('{error} Nothing was installed.', { error: failure })),
         };
@@ -203,7 +203,7 @@ function cardState(item, { policy, installed, other, sameFiles, tied, listed, pe
     if (!listed && item.installed && !(item.registry_slug && item.installed.state === 'name_taken')) {
         // The catalog's own join, until the installed listing (which carries every action) has been read.
         return item.installed.state === 'name_taken'
-            ? { status: statusHtml(escapeHtml(fmt('You have another “{name}” (from {source})', { name: item.name, source: sourceWords(item.installed.source_name) || tx('another source') })), 'warn'), action: '' }
+            ? { status: statusHtml(escapeHtml(fmt('You have another “{name}” (from {source})', { name: item.name, source: sourceWords(item.installed.source_name) || { own: 'another source' } })), 'warn'), action: '' }
             : { status: statusHtml(`Installed · ${escapeHtml(versionText(item.installed.version))}`, 'muted'), action: '' };
     }
     if (other) {
@@ -232,7 +232,7 @@ function cardState(item, { policy, installed, other, sameFiles, tied, listed, pe
         if (installed.enabled) return { status: statusHtml(`On · ${v}`, 'ok'), action: model.widgets ? act('Open widgets', 'widgets', 'ghost') : act('Details', 'open', 'ghost') };
         return { status: statusHtml(`Off · ${v}`, 'muted'), action: act('Turn on', 'turn_on') };
     }
-    if (item.withdrawn) return { status: statusHtml(escapeHtml(fmt('Withdrawn by {source}', { source: sourceWords(item.source_name) || tx('its source') })), 'muted'), action: '' };
+    if (item.withdrawn) return { status: statusHtml(escapeHtml(fmt('Withdrawn by {source}', { source: sourceWords(item.source_name) || { own: 'its source' } })), 'muted'), action: '' };
     return { status: statusHtml(escapeHtml(trustSentence(policy)), 'muted'), action: act('Install', 'install', 'primary') };
 }
 
@@ -417,7 +417,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             else if (state.search) parts.push(fmt('{source} answered', { source: asked }));
             else if (asked) parts.push(fmt('press Enter to search {source} too', { source: asked }));
         } else if (state.category !== 'all') {
-            parts.push(fmt(`${countWords(count)} in {category}`, { n: count, category: tx(categoryLabels().get(state.category) || state.category) }));
+            parts.push(fmt(`${countWords(count)} in {category}`, { n: count, category: { own: categoryLabels().get(state.category) || state.category } }));
         } else {
             parts.push(tx(`${plural(count, 'skill')} from ${plural(sourceNames.size, 'source')}`));
             if (asked) parts.push(fmt('{source} joins the list when you search', { source: asked }));
@@ -427,7 +427,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             if (source.state === 'error' || (source.state === 'ready' && source.error)) {
                 const age = source.state === 'ready' ? relativeAge(source.last_read_at) : '';
                 parts.push(fmt(age ? '{source} couldn’t be read just now ({error}). Showing its skills from {age}' : '{source} couldn’t be read just now ({error})',
-                    { source: source.name, error: source.error || tx('no answer'), age: tx(age) }));
+                    { source: source.name, error: source.error || { own: 'no answer' }, age: { own: age } }));
             } else if (source.state === 'reading') parts.push(fmt('reading {source}…', { source: source.name }));
         }
         return parts.join(' · ');
@@ -732,7 +732,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             });
             if (result?.already_installed) {
                 state.pending.delete(item.id);
-                notice(fmt('{name} is already installed from {source}.', { name: item.name, source: sourceWords(item.source_name) || tx('this source') }), 'muted');
+                notice(fmt('{name} is already installed from {source}.', { name: item.name, source: sourceWords(item.source_name) || { own: 'this source' } }), 'muted');
             } else {
                 state.pending.set(item.id, { phase: result?.basis === 'review' ? 'reviewing' : 'installing', startedAt: Date.now() });
                 notice(fmt(result?.basis === 'review'

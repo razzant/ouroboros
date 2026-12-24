@@ -360,6 +360,7 @@ export function completionFailureNotice(error) {
         saveUnknown: saved === null,
         canSkip: Boolean(error?.canSkip) && saved === false,
         text: saidMetaParts(parts, ' — '),
+        authored: parts.filter((part) => typeof part === 'string' || part.raw).length < 2,  // the server's sentence alone
     };
 }
 

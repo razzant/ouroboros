@@ -7,7 +7,7 @@ import { claudexorStatus, familyLabel } from './claudexor_status_store.js';
 import { daemonAnswered } from './harness_accounts.js';
 import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 /** Account copies of the same list contribute one fact; distinct producer versions stay explicit. */
@@ -253,7 +253,7 @@ export function bindFamilyPrograms({ harnesses = [], store = claudexorStatus, vi
         if (!serving()) {
             const woke = await store.wake();
             if (!woke?.ok) {
-                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || tx('request failed') });
+                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
                 finding = false; onChange();
                 return;
             }

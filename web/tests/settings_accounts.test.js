@@ -288,6 +288,23 @@ test('an unanswered creation names the previewed repository and checks the local
     page.unmount();
 });
 
+test('what GitHub or the browser said about a code copy stands as it came; the page\'s own refusal translates', async (t) => {
+    const world = server(t);
+    let answer = null;
+    world.state.githubOrigin = (method) => { if (method === 'GET') return { token_saved: true, saved_repo: '', current: '', local_only: false }; if (answer instanceof Error) throw answer; return answer; };
+    const page = await world.mount('accounts/github-code');
+    const form = world.find('[data-github-copy-form]'), result = world.find('[data-github-copy-result]');
+    const marked = [];
+    for (answer of [Object.assign(new Error('no'), { status: 409, body: { error: 'quill has no such repository' } }), Object.assign(new Error('HTTP 502 from quill'), { status: 502 }), {}]) {
+        form.querySelector('[name="target"]').value = 'personal';
+        await form.fire('submit', { target: form, preventDefault() {}, submitter: form.querySelector('[value="connect"]') });
+        await settle();
+        marked.push([result.textContent, result.children[0]?.dataset.i18nAuthored === '']);
+    }
+    assert.deepEqual(marked, [['quill has no such repository', true], ['HTTP 502 from quill', true], ['GitHub did not confirm the destination.', false]]);
+    page.unmount();
+});
+
 test('returning to GitHub code copy keeps the draft and uses the latest read', async (t) => {
     const world = server(t);
     world.state.githubOrigin = () => { throw new Error('unavailable'); };

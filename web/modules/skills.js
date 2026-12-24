@@ -911,7 +911,7 @@ export function initSkills(ctx = {}) {
     // `say` is the press's own notice (toast.js `modalNotice`): a press in Browse's detail sheet is answered in the sheet.
     function stillWorking(name, result, say = showToast) {
         if (!result?.pending) return false;
-        say(fmt('{name}: {state} It finishes in the background; you can leave this page.', { name, state: result.message || tx('still working…') }), 'muted');
+        say(fmt('{name}: {state} It finishes in the background; you can leave this page.', { name, state: result.message || { own: 'still working…' } }), 'muted');
         readInstalled({ quiet: true });
         return true;
     }
@@ -1174,7 +1174,7 @@ export function initSkills(ctx = {}) {
             if (!key || !contributions?.setHidden) throw new Error(tx('Composer control is unavailable.'));
             const hidden = options.contributionHidden !== 'true';
             await contributions.setHidden(key, hidden);
-            showToast(fmt(hidden ? '{control} hidden' : '{control} shown', { control: contributions.byKey(key)?.label || tx('Composer control') }), 'ok');
+            showToast(fmt(hidden ? '{control} hidden' : '{control} shown', { control: contributions.byKey(key)?.label || { own: 'Composer control' } }), 'ok');
             return false;
         }
         if (action === 'open_detail') { openInstalledSheet(name, options.node); return false; }

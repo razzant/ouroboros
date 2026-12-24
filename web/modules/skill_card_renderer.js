@@ -382,7 +382,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     let jobFailed = false;
     let lockReason = '';
     const pageTray = (kind, page) => kind === 'fault'
-        ? trayHtml({ tone: 'warn', sentence: escapeHtml(fmt('Its page module stopped in this window: {error}.', { error: boundedText(page.reason, 240) || tx('unknown error') })),
+        ? trayHtml({ tone: 'warn', sentence: escapeHtml(fmt('Its page module stopped in this window: {error}.', { error: boundedText(page.reason, 240) || { own: 'unknown error' } })),
             note: 'The skill stays installed; reload or update it to try again.' })
         : trayHtml({ tone: 'warn', sentence: `Its page module is held in this window (${escapeHtml(HELD_LINES[page.reason] || 'Held back in this window.')})`,
             ...(pageRuntimeStopped ? { note: 'Reload this page to restore it.' }
@@ -456,7 +456,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const first = firstProblemSentence(skill);
         trays.push(trayHtml({
             tone: 'danger',
-            sentence: escapeHtml(first ? fmt('{problems} First: “{finding}”', { problems: tx(problemCountText(skill)), finding: first }) : problemCountText(skill)),
+            sentence: escapeHtml(first ? fmt('{problems} First: “{finding}”', { problems: { own: problemCountText(skill) }, finding: first }) : problemCountText(skill)),
             note: 'Installed, but it doesn’t run and gets no keys until you decide.',
             actions: [smallButton('Read findings', name, 'read_findings'),
                 repairReady(skill) ? smallButton('Ask Ouroboros to fix', name, 'repair') : '',
@@ -559,7 +559,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const when = shortDate(withdrawn.at);
         trays.push(trayHtml({ tone: 'danger',
             sentence: escapeHtml(fmt(`${withdrawn.version ? 'Version {version} was withdrawn by {source}' : `{source} withdrew {version}${when ? ' on {when}' : ''}`}${withdrawn.reason ? ': {reason}' : '.'}`,
-                { version: withdrawn.version || versionText(install?.release?.version) || tx('this version'), source: sourceName, when: tx(when), reason: withdrawn.reason })),
+                { version: withdrawn.version || versionText(install?.release?.version) || { own: 'this version' }, source: sourceName, when: { own: when }, reason: withdrawn.reason })),
             note: withdrawn.version && updateAction
                 ? `You can update to ${escapeHtml(versionText(update.version))}, or uninstall it.`
                 : 'It won’t be installed anew. You can uninstall it.',
@@ -751,7 +751,7 @@ export function reviewSentence(skill) {
     }
     if (ready && accepted === 'trusted_source') {
         const when = shortDate(install?.installed_at || skill.installed_at);
-        return fmt(when ? 'Installed without review on {when} because you trust {source}.' : 'Installed without review because you trust {source}.', { when: tx(when), source: sourceWords(installedSourceLabel(skill)) });
+        return fmt(when ? 'Installed without review on {when} because you trust {source}.' : 'Installed without review because you trust {source}.', { when: { own: when }, source: sourceWords(installedSourceLabel(skill)) });
     }
     if (ready && accepted === 'owner_edit') return 'Edited by you here; it runs without a new review.';
     if (ready && accepted === 'self_check') {
@@ -788,9 +788,9 @@ function accessRows(skill) {
 
 function toolsRow(skill) {
     const servers = Array.isArray(skill.mcp_servers) ? skill.mcp_servers : [];
-    const line = (server) => fmt('{server}: {state}', { server: server.title || server.id, state: tx(!server.configured ? (server.bound ? 'off' : 'not connected')
+    const line = (server) => fmt('{server}: {state}', { server: server.title || server.id, state: { own: !server.configured ? (server.bound ? 'off' : 'not connected')
         : server.error ? 'configured · unavailable now' : server.listed ? `configured · ${plural(server.tool_count, 'tool')} listed`
-            : 'configured · listing its tools') });
+            : 'configured · listing its tools' } });
     const lead = (server) => (servers.length > 1 ? `${authored(server.title || server.id)}: ` : '');
     const why = servers.filter((server) => server.configured && server.error).map((server) => `${lead(server)}${authored(server.error)}`);
     const notes = servers.filter((server) => server.notes).map((server) => `${lead(server)}${escapeHtml(server.notes)}`);
@@ -978,7 +978,7 @@ function contributionVisibilityHtml(skill, options = {}) {
         const place = row.place || 'In the chat';
         const hidden = row.hidden === true;
         return `<div class="skills-detail-row" data-contribution-row="${key}"><span class="skills-detail-label"${!row.label && unnamed ? ' data-i18n-authored' : ''}>${escapeHtml(label)}</span><span class="skills-detail-value">${escapeHtml(place)}${hidden ? ' · hidden' : ''} <button type="button" class="btn btn-ghost btn-sm" ${actionAttrs(skill.name, 'toggle_contribution',
-            `data-contribution-key="${key}" data-contribution-hidden="${hidden ? 'true' : 'false'}" aria-label="${escapeHtml(fmt(hidden ? 'Show {control}, {place}' : 'Hide {control}, {place}', { control: label, place: tx(place.toLowerCase()) }))}"`)}>${hidden ? 'Show' : 'Hide'}</button></span></div>`;
+            `data-contribution-key="${key}" data-contribution-hidden="${hidden ? 'true' : 'false'}" aria-label="${escapeHtml(fmt(hidden ? 'Show {control}, {place}' : 'Hide {control}, {place}', { control: label, place: { own: place.toLowerCase() } }))}"`)}>${hidden ? 'Show' : 'Hide'}</button></span></div>`;
     }).join('');
     return `<div class="skills-details-facts" data-skill-detail-contributions>${detailRow('Shown in chat', 'Each control can be hidden without turning the skill off.')}${items}</div>`;
 }

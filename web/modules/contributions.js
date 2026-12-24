@@ -10,7 +10,7 @@
 // page module failed (host_modules.js) stays off, with its reason, until its skill's revision changes or the page
 // reloads. `runContributionAction` performs a placed control's verb; no verb sends anything as the owner.
 import { apiClient, jsonPost } from './api_client.js';
-import { asWritten, fmt, tr } from './i18n.js';
+import { fmt, tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { boundedText } from './utils.js';
 
@@ -276,12 +276,12 @@ export function widgetCardOf(page, { skill = '', key = '' } = {}) {
     return cards.find((card) => (key ? card.dataset.widgetKey === key : card.dataset.widgetKey.startsWith(`${skill}:`))) || null;
 }
 
-const defaultNotice = (text, tone = 'info') => showToast(text, tone);
+const defaultNotice = (text, tone = 'info', options) => showToast(text, tone, options);
 
 /**
  * Perform a placed control's verb (`draft.insert`, `skill.request`, `open.tab`, `notice`). `draft` is the visible
  * room's draft (`draftPort`), `row` the message a `message.action` was pressed on (message_actions.js `messageRow`),
- * `notice(text, tone)` the one honest line. Resolves true when the verb did its work; a failure says so in one line
+ * `notice(text, tone, { translate })` the one honest line. Resolves true when the verb did its work; a failure says so in one line
  * and leaves the draft as it was. `skill.request` clears the draft only after a 2xx answer, and only while the draft
  * is still the text it sent.
  */
@@ -313,9 +313,8 @@ export async function runContributionAction(item, { draft = null, row = null, no
     try {
         const reply = await post(action.url || item.route_url, payload);
         if (action.then === 'clear_draft' && sent !== null && draft?.text() === sent) draft.clear();
-        const said = typeof reply?.notice === 'string' && reply.notice.trim() ? reply.notice.trim()
-            : fmt('{label}: done.', { label });
-        notice(asWritten(boundedText(said, 300)), 'ok');
+        const answer = typeof reply?.notice === 'string' ? reply.notice.trim() : '';
+        notice(boundedText(answer || fmt('{label}: done.', { label }), 300), 'ok', { translate: !answer });
         return true;
     } catch (error) {
         notice(fmt('{label} did not work: {reason}', { label, reason: boundedText(error?.message || error || 'unknown error', 200) }),

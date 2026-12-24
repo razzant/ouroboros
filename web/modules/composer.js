@@ -23,7 +23,7 @@ import { attachChatInputSizing, revealCaret } from './chat_input_sizing.js';
 import { showToast } from './toast.js';
 import { haptic } from './haptics.js';
 import { setResult } from './ui_primitives.js';
-import { fmt, tr, translateString, tx } from './i18n.js';
+import { fmt, tr, translateString } from './i18n.js';
 import { bindComposerPlus } from './composer_plus.js';
 import { bindComposerChips } from './composer_chips.js';
 import { bindVoiceControls } from './voice_controls.js';
@@ -456,7 +456,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             } catch (e) {
                 await cleanupUploadedAttachments(e.uploaded || []);
                 // What a server answered stays as it said it; the page's own sentence translates.
-                if (!stopped()) sendFailed(fmt('Upload error: {reason}', { reason: e.status === undefined ? tx(e.message) : e.message }), { felt: true });
+                if (!stopped()) sendFailed(fmt('Upload error: {reason}', { reason: e.status === undefined ? { own: e.message } : e.message }), { felt: true });
                 return;  // staged files and their previews remain so the user can retry
             } finally {
                 setSendBusy(false);

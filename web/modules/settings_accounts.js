@@ -27,7 +27,7 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
-import { fmt, fmtInto, tx } from './i18n.js';
+import { fmt, fmtInto } from './i18n.js';
 import { patchMarkupRows, writeHtml } from './kept_rows.js';
 import { doorNameHtml, strokeIcon } from './page_icons.js';
 import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
@@ -377,7 +377,7 @@ function mountList(container, { ctx = {} }) {
             if (gone) return;
             waking = false;
             if (!woke?.ok) {
-                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || tx('request failed') });
+                findError = fmt('Could not start the agent daemon: {error}', { error: woke?.error || { own: 'request failed' } });
                 finding = false; paintProviders();
                 return;
             }

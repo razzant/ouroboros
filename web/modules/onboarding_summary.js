@@ -128,7 +128,6 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             openaiKey: legacyAddress ? fmt('configured for the legacy address {address}', { address: legacyAddress }) : '' };
         const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
             .map(([key, label]) => [label, saidMetaParts([special[key] || 'configured', ...keyWords(key)])]);
-        const all = (list, separator) => saidMetaParts(list.map((raw) => ({ raw })), separator);  // rows already said, in one line
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
@@ -159,9 +158,9 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 ...(usesSubscription || usesMembership ? [['When quota runs out', quotaWait]] : [])],
             assignments: [...(read.local ? [['Local routing', routing]] : []),
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
-                    all(roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)), ' → ') || 'None']),
+                    saidMetaParts(roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)), ' → ') || 'None']),
                 ['Agents', agentsValue(read)],
-                ['Reviewers', unread(read) || all(reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)), '; ')
+                ['Reviewers', unread(read) || saidMetaParts(reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)), '; ')
                     || 'None — the main model reviews alone']],
         };
     }

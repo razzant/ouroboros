@@ -1,5 +1,5 @@
 import { apiClient } from './api_client.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { setInlineStatus } from './ui_primitives.js';
 
 /* Host computer › Start and background: two host switches that act at once through the host's own endpoints, never
@@ -62,7 +62,7 @@ function bindHostToggle({ container, box, status, notes, noun, read, write, onPa
             if (destroyed || busy || current !== generation) return;
             container.hidden = false;
             box.disabled = true;
-            fail(fmt('Could not read the {setting}: {reason}', { setting: tx(noun), reason: error.message }));
+            fail(fmt('Could not read the {setting}: {reason}', { setting: { own: noun }, reason: error.message }));
         }
     };
 
@@ -86,10 +86,10 @@ function bindHostToggle({ container, box, status, notes, noun, read, write, onPa
             if (snapshot === undefined) {
                 box.checked = !wanted; // last observed value, not a claim about the current host state
                 box.disabled = true;
-                fail(fmt('Could not change the {setting}: {reason}. Current host state could not be read; open this page again to retry.', { setting: tx(noun), reason: error.message }));
+                fail(fmt('Could not change the {setting}: {reason}. Current host state could not be read; open this page again to retry.', { setting: { own: noun }, reason: error.message }));
             } else {
                 paint(snapshot);
-                fail(fmt('Could not change the {setting}: {reason}', { setting: tx(noun), reason: error.message }));
+                fail(fmt('Could not change the {setting}: {reason}', { setting: { own: noun }, reason: error.message }));
             }
         }
     };

@@ -33,7 +33,7 @@ import { connectionNameFor } from './settings_connections.js';
 import { commitSetting, landed, outcomeLine, readSettings, setButtonBusy, writeConsent, writeEntry } from './settings_controls.js';
 import { HAND_WRITTEN } from './settings_rows.js';
 import { createSilentPeriod } from './silent_period.js';
-import { setResult } from './ui_primitives.js';
+import { errorWords, setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export const ENGINE_CONNECTIONS_KEY = 'OUROBOROS_ENGINE_CONNECTIONS';
@@ -159,7 +159,7 @@ const harnessLabel = (id) => harnessPresentation(id).label || id;
 /** An empty, successfully read roster is not an installation check. Codex is one example. */
 const accountsNoneHelp = (name) => fmt('On {name}, open the Claudexor bin directory (wizard install: ~/.claudexor/remote/current/bin). '
     + 'For Codex, run `./claudexor harness inspect codex`. If the program is missing, run `./claudexor harness install codex --yes`. '
-    + 'Sign in with `./claudexor auth login codex`, open its link in a private browser window, then press Check here.', { name: name || tx('the server') });
+    + 'Sign in with `./claudexor auth login codex`, open its link in a private browser window, then press Check here.', { name: name || { own: 'the server' } });
 
 /** A connected engine's accounts by agent: `{ state, rows: [{ harness, label, accounts, enabled }] }`. `enabled`
  * counts configured profiles eligible for a probe, not confirmed logins. `state` is
@@ -360,13 +360,13 @@ export function setEngineEnabled(name, on, label = '') {
 
 export { ENGINE_TRUST_KEY };
 
-const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message: tx(message) });
+const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message });  // said already
 
 /** One write for the checked row and what its check proved (`proven`: the store and SSH principal). `bind_saved_trust`
  *  still checks both against what this installation proves. */
 export async function setEngineTrusted(name, label, proven, { read = readSettings, expected, enable = false,
     stillShown = () => true } = {}) {
-    if (!proven?.store || !proven?.principal || !expected) return trustRefusal('engine_trust_unproven', 'Check it first: trust is given to the engine a check proved.');
+    if (!proven?.store || !proven?.principal || !expected) return trustRefusal('engine_trust_unproven', tx('Check it first: trust is given to the engine a check proved.'));
     let fresh;
     let rows;
     try {
@@ -379,7 +379,7 @@ export async function setEngineTrusted(name, label, proven, { read = readSetting
     const keys = [ENGINE_CONNECTIONS_KEY, ENGINE_TRUST_KEY];
     if (!stillShown()) return CHANGED;
     if (!Array.isArray(rows) || !trust || keys.some((key) => !tokens?.[key])) {
-        return trustRefusal('settings_unread', 'The saved connection and its trust could not be read together. Check again.');
+        return trustRefusal('settings_unread', tx('The saved connection and its trust could not be read together. Check again.'));
     }
     const before = rows.find((row) => row?.name === name);
     if (!before || JSON.stringify(before) !== expected) return CHANGED;
@@ -400,7 +400,7 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         await save({ [CONFIRMATION_FIELD]: { preview: true, engine: name } });
     } catch (error) {
         preview = recipientsOf(error);
-        if (!preview) return { text: failureSentence(error), tone: 'danger' };
+        if (!preview) return errorWords(error, { authored: true });
     }
     if (!preview?.fingerprint) return { text: 'Nothing routes there now that you have not confirmed.', tone: 'muted' };
     const answer = await confirmRecipients({ preview, dialog: ask, doc, title: fmt('What goes to {name}', { name: label }), confirmLabel: 'Confirm' });
@@ -409,8 +409,8 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         await save({ [CONFIRMATION_FIELD]: { ...answer, engine: name } });
         return { text: 'Confirmed: it is sent there from now on.', tone: 'ok' };
     } catch (error) {
-        return { text: recipientsOf(error) ? 'What goes there changed meanwhile: review it again.' : failureSentence(error),
-            tone: 'danger' };
+        return recipientsOf(error) ? { text: 'What goes there changed meanwhile: review it again.', tone: 'danger' }
+            : errorWords(error, { authored: true });
     }
 }
 
@@ -422,7 +422,7 @@ export function engineSaveWords(outcome, saved = 'Saved') {
         { ...outcome, old: undefined, withheld: outcome.withheld || 'structure' });
     if (!line) return landed(outcome) ? { text: saved, tone: 'ok' } : {};
     const text = landed(outcome) && saved !== 'Saved' ? line.text.replace(/^Saved/, saved) : line.text;
-    return { text: line.note ? fmt('{line}. {message}', { line: tx(text), message: line.note }) : text, tone: line.tone, details: line.details };
+    return { text: line.note ? fmt('{line}. {message}', { line: { own: text }, message: line.note }) : text, tone: line.tone, details: line.details };
 }
 
 /* ---- Pieces both pages and the card draw ------------------------------------------------------------------------- */
@@ -1198,7 +1198,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
         const shown = keepInstallRead(next);
         paint();
         if (!shown) setResult(find('[data-install-result]') || find('[data-editor-result]'), {
-            text: fmt('This read did not complete ({reason}); what was known of the last install stays as shown.', { reason: next?.message || next?.code || tx('no answer') }), tone: 'warn',
+            text: fmt('This read did not complete ({reason}); what was known of the last install stays as shown.', { reason: next?.message || next?.code || { own: 'no answer' } }), tone: 'warn',
         });
     }
 

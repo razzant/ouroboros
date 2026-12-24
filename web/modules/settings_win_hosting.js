@@ -123,7 +123,7 @@ export function pendingLines(view) {
             const own = !editable && ['service_running_auto', 'firewall_rule'].includes(item.id) ? LEFT_AS_IS : fix;
             const words = [fact, item.state === 'missing' && own ? own : ''].filter(Boolean).join(' ');
             const text = /\{(?:networks|file)\}/.test(words)  // what someone named, and a path, stand in the line as they are
-                ? fmt(words, { networks: networkNames(item), file: view?.account?.key_file_value || tx('another file') }) : words;
+                ? fmt(words, { networks: networkNames(item), file: view?.account?.key_file_value || { own: 'another file' } }) : words;
             const tone = item.state !== 'unknown' ? 'warn' : /unreadable$/.test(item.code || '') ? 'danger' : 'muted';
             return { id: item.id, title, text, tone };
         });
@@ -230,7 +230,7 @@ function setupContent(view, picked) {
     const admin = Boolean(view.account?.is_admin_target);
     const help = !keyWritable(view)
         ? fmt('Set up does not write it: the SSH server reads this account’s keys from {file}. Copy commands then shows the line to add there.',
-            { file: view.account?.key_file_value || tx('a file Ouroboros could not read') })
+            { file: view.account?.key_file_value || { own: 'a file Ouroboros could not read' } })
         : admin ? 'A key here can sign in to every administrator account on this computer, since Windows keeps one key list for all of them. Each further key needs one more Windows approval.'
             : 'It is written into your own key file, which needs no Windows administrator rights.';
     return { label: 'Set up choices', mount(container) {
@@ -242,7 +242,7 @@ function setupContent(view, picked) {
             const why = view.account?.key_file === 'custom' ? 'the SSH server reads this account’s keys from {file}'
                 : 'only an administrator can read which key file the SSH server uses for this account';
             return `<p class="settings-card-note">${escapeHtml(fmt(`The key you pasted is not written by Set up: ${why}. Use Copy commands for the line to add there.`,
-                { file: view.account?.key_file_value || tx('another file') }))}</p>`;
+                { file: view.account?.key_file_value || { own: 'another file' } }))}</p>`;
         };
         const render = () => {
             const rows = setupDialogText(view, { actions: plannedActions(view, { key: Boolean(picked.key), interfaces: [...picked.interfaces] }) }).actions;
@@ -334,7 +334,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
                 }
                 if (op.state === 'running') continue;
                 const line = outcomeLine(op, context);
-                show(context.dropped ? { ...line, text: fmt('{line} {note}', { line: tx(line.text), note: tx(DROPPED) }) } : line);
+                show(context.dropped ? { ...line, text: fmt('{line} {note}', { line: { own: line.text }, note: { own: DROPPED } }) } : line);
                 return;
             }
         } finally {
@@ -427,7 +427,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         } catch (error) {
             if (destroyed || current !== generation || !view) return;  // never read: the card stays hidden
             const words = failed(error);
-            show({ ...words, authored: false, text: fmt('Could not read this computer’s state. {reason}', { reason: words.authored ? words.text : tx(words.text) }) });
+            show({ ...words, authored: false, text: fmt('Could not read this computer’s state. {reason}', { reason: words.authored ? words.text : { own: words.text } }) });
         }
     };
 

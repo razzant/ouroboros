@@ -652,9 +652,10 @@ test('Browse binds a completed detail read and an Install click to the drawn off
         let sheet = freshSheet();
         assert.match(sheet.querySelector('.document-reader-title').textContent, /Weather for you/);
         const button = sheet.querySelector('[data-sheet-action="install"]');
-        resolveDetail({ item: offer, versions: [], about: 'Full description of this release.' });
+        resolveDetail({ item: offer, versions: [{ version: '1.0.0', current: true, note: 'Fixed sync for Quill' }], about: 'Full description of this release.' });
         await new Promise((resolve) => setImmediate(resolve));
         assert.match(sheet.querySelector('[data-sheet-content]').textContent, /Full description of this release/);
+        assert.match(sheet.querySelector('[data-sheet-content]').innerHTML, /current · <span data-i18n-authored>Fixed sync for Quill<\/span>/, 'a note on a release is its author\'s');
         button.click();
         await new Promise((resolve) => setImmediate(resolve));
         assert.deepEqual(installs, [[offer.id, { turnOnWhenReady: true, replace: false, expectedSourceKey: 'origin-a', expectedDigest: offer.digest }]]);

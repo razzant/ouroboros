@@ -9,7 +9,7 @@ import { apiClient, apiFetch } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { getContributions } from './contributions.js';
 import { mountDesktopShell } from './desktop_shell.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { mountInterfaceSize } from './interface_size.js';
 import { getNotifier } from './notifications.js';
 import { bindAutostartControl } from './settings_autostart.js';
@@ -460,7 +460,7 @@ export function servedUiStatus(servedUi) {
     const label = { builtin: 'the built-in interface', directory: 'the interface directory', none: 'no main page' }[servedUi?.source];
     if (!label) return null;
     return servedUi.error
-        ? { text: fmt('{serving} {error}', { serving: tx(`Serving now: ${label}.`), error: servedUi.error }), tone: 'warn' }
+        ? { text: fmt('{serving} {error}', { serving: { own: `Serving now: ${label}.` }, error: servedUi.error }), tone: 'warn' }
         : { text: `Serving now: ${label}.`, tone: 'muted' };
 }
 

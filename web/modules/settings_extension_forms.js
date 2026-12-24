@@ -17,7 +17,7 @@ import { apiClient, apiFetch, cleanExtensionRoute, extensionRoutePath } from './
 import { getContributions } from './contributions.js';
 import { extensionActionStatus } from './extension_status_text.js';
 import { callModelRefusal } from './host_notice_text.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { bindSettingRows, settingsRow } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { rowsOf } from './settings_rows.js';
@@ -185,7 +185,7 @@ export async function renderExtensionSettingsSections(root, sections, {
                 </form>
             `;
         }
-        return `<div class="settings-inline-note">${escapeHtml(fmt('Unsupported extension settings component {number}: {type}', { number: idx + 1, type: type || tx('unknown') }))}</div>`;
+        return `<div class="settings-inline-note">${escapeHtml(fmt('Unsupported extension settings component {number}: {type}', { number: idx + 1, type: type || { own: 'unknown' } }))}</div>`;
     };
     host.innerHTML = items.map((section) => {
         const id = section.title ? '' : section.section_id || section.key || '';  // its form's title translates, an id never

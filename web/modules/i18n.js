@@ -28,7 +28,7 @@
 import { apiClient } from './api_client.js';
 import { anyNumbers, fill, fillNumbers, keyText, looksVolatile, missKeyFor, numberSlots } from './i18n_keys.js';
 import { makePluralRules } from './i18n_locale.js';
-import { betweenMarkup, factsOf, madeOf, noteFinished } from './i18n_phrases.js';
+import { aroundNames, factsOf, madeOf, noteFinished } from './i18n_phrases.js';
 
 export { engineKnowsLocale, localeDirection, pluralSelectMap } from './i18n_locale.js';
 export { keyText, missKeyFor };
@@ -246,19 +246,20 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
     const slotted = numberSlots(core);
     if (slotted) {
         const { key, values } = slotted;
-        const value = values.length === 1 ? Number(values[0].replace(',', '.')) : undefined;
+        const value = values.length === 1 ? Number(values[0].replace(/,(?=\d{3}(?!\d))/g, '').replace(',', '.')) : undefined;  // 1,231 is a count, 12,5 a fraction
         const templated = textForKeys(atLeast(entries[key], floor), earlier && entries[numberSlots(earlier)?.key], value);
         if (typeof templated === 'string') return { text: parts[1] + fillNumbers(unsigned(templated, key), values) + parts[3], found: true };
     }
     return { text, found: false };
 }
 
-/** A phrase `fmt` made, any phrase inside it and the page's own words in it (`own`), as the memory says them now; any
- *  other text as it is. */
+/** A phrase `fmt` made, and any phrase inside it, in the words the memory holds now, with the edges and the last stop
+ *  the line around it gave it; any other text as it is. */
 function sayAgain(text) {
-    const core = text.trim(), [key, params = {}, template, own = {}] = madeOf(core) || [];
-    const again = ([name, value]) => [name, own[name] ? tx(own[name]) : typeof value === 'string' && keyText(value) !== keyText(core) ? sayAgain(value) : value];
-    return key === undefined ? text : text.replace(core, () => fmt(key, Object.fromEntries(Object.entries(params).map(again)), template).trim());
+    const line = text.trim(), core = madeOf(line) ? line : line.replace(/[.!?…:]$/, ''), [key, params, template] = madeOf(core) || [];
+    if (key === undefined) return text;
+    const again = ([name, value]) => [name, typeof value === 'string' && keyText(value) !== keyText(core) ? sayAgain(value) : value];
+    return text.replace(core, () => fmt(key, Object.fromEntries(Object.entries(params).map(again)), template).trim());
 }
 
 /** As the overlay reads what stands on the page: a string the memory knows whole, else a line fact by fact. */
@@ -370,33 +371,18 @@ export function catalogChrome(render) {
  */
 export function tx(text, sharedCode = '', { passive = false } = {}) {
     const source = keyText(text);
-    if (!source || state.plain) return handed(source, source);
+    if (!source || state.plain) return source;
     let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
     if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
     const { text: said, found } = code ? lookupRenderedString(source, null, state.entries, '', code) : lookupLine(source);
     if (!found && !passive) noteUnknown(source, { role: 'host-text' });
-    return handed(said, source);
-}
-
-// The words `tx` answered last: a phrase takes them next, and a value of it among them is the page's own word.
-const answered = [];
-function handed(said, source) {
-    if (said) answered.push({ said, source });
-    if (answered.length > 8) answered.shift();
     return said;
-}
-/** Which values of a phrase `tx` just said, by name: each in the English it was asked in, to be said again with it. */
-function ownWordsOf(params) {
-    const own = {};
-    for (const [name, value] of answered.length ? Object.entries(params) : []) {
-        const at = answered.findLastIndex((word) => word.said === value);
-        if (at >= 0) own[name] = answered.splice(at, 1)[0].source;
-    }
-    return own;
 }
 
 /** A composed string: the translated template (plural form by `params.n`) or `template`,
  *  with `{name}` placeholders filled. The key IS the English template unless `template` is given.
+ *  A value is a name, a number or a phrase already said, shown as it is; one given as `{ own: 'today' }` is a word of
+ *  the page, said in the interface's language (`tx`) and said again with the phrase.
  *  A generated entry translates its `source`, else its text key: one written for another English
  *  under this key (a phone's sentence where this template is keyed) is a stale miss, as in `tr`. */
 export function fmt(key, params = {}, template = key, { passive = false } = {}) {
@@ -411,14 +397,11 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
         if (typeof text === 'string' && !other) chosen = unsigned(text, template);
         else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
-    const said = fill(chosen, params);
-    if (said !== chosen) noteFinished(said, Object.values(params), [key, params, template, ownWordsOf(params)]);
+    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => [name, value && typeof value === 'object' && 'own' in value ? tx(value.own, '', { passive }) : value]));
+    const said = fill(chosen, values);
+    if (said !== chosen) noteFinished(said, Object.values(values), [key, params, template]);
     return said;
 }
-
-/** Someone's words on their way to the page as a plain string (a server's sentence for an error line): never asked for.
- *  An element that holds only such words is marked (`data-i18n-authored`) instead. */
-export function asWritten(text) { noteFinished(String(text)); return text; }
 
 /** Exact, passive host sentence lookup. A miss can lock the whole notice to English. */
 export function sentence(english, { code, scope, n } = {}) {
@@ -467,8 +450,12 @@ export function stripExternalLinkDecoration(text) {
 /** A marked piece of a sentence (a name, a path, words its producer already said): its place is in the key, its text is not. */
 const opaque = (slot) => slot.closest?.('[data-i18n-authored],[data-i18n-skip],[data-i18n-fmt]') === slot;
 
-/** The words of a phrase that `fmt` filled with marked names, as the page holds them: beside those names, never a label. */
-const besideNamed = (element, text) => [...(element?.childNodes || [])].some((node) => node.nodeType === ELEMENT_NODE && opaque(node)) && betweenMarkup(text);
+/** Whether an element's own words are those of a phrase that `fmt` filled with the marked names between them: never a label. */
+function besideNamed(element) {
+    const nodes = [...(element?.childNodes || [])];
+    return nodes.some((node) => node.nodeType === ELEMENT_NODE && opaque(node))
+        && aroundNames(nodes.filter((node) => node.nodeType === TEXT_NODE).map(textSource));
+}
 
 const externalLinkWords = (translated, source) => stripExternalLinkDecoration(translated) + source.slice(source.trimEnd().length);
 
@@ -646,7 +633,7 @@ export function createTranslator({
             ? lookupRenderedString(source.trimEnd(), node.parentElement, state.entries, key)
             : lookupLine(source, node.parentElement);
         const out = external ? (found ? externalLinkWords(translated, source) : source) : translated;
-        if (!found && String(source).trim() && !besideNamed(node.parentElement, source)) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
+        if (!found && String(source).trim() && !besideNamed(node.parentElement)) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
         if (out === source) {
             delete node.__ouroSrc;
             delete node.__ouroOut;
@@ -715,7 +702,7 @@ export function createTranslator({
             if (stash) {
                 el.replaceChildren(...stash.nodes);
                 delete el.__ouroInline;
-            } else if (!found && source && !besideNamed(el, source)) {
+            } else if (!found && source && !besideNamed(el)) {
                 noteUnknown(earlier || source, { role: 'inline', tags: slots.length });
             }
             return;

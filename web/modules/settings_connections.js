@@ -10,8 +10,8 @@
 import { apiClient } from './api_client.js';
 import { adoptConnectionLabels, connectionLabel } from './connection_labels.js';
 import { connectionUsage } from './connection_usage.js';
-import { ownWords, saidMetaParts } from './harness_presentation.js';
-import { asWritten, fmt, tx } from './i18n.js';
+import { saidMetaParts } from './harness_presentation.js';
+import { fmt, tx } from './i18n.js';
 import { API_PROVIDER_ORDER, apiConnections, apiProviderLabel, compatibleEndpoint, connectionReferencesText } from './route_editor_primitives.js';
 import { QWENCLOUD, QWENCLOUD_NOTE, QWENCLOUD_TEST_NOTE, isQwenCloudRow, qwenCloudAddress, qwenCloudDraftProblem, qwenCloudTestHint, withQwenCloudChoice } from './qwencloud_preset.js';
 import { KIMI, KIMI_PLANS, kimiDraftProblem, kimiFormCard, kimiPlan, kimiRowPlan } from './kimi_code_preset.js';
@@ -707,7 +707,7 @@ export function editorLine(outcome, saved = 'Saved', connections = []) {
     const line = outcomeLine({ keys: [], control: { kind: 'secret' } }, { ...outcome, old: undefined, withheld: outcome.withheld || 'structure' });
     if (!line) return {};
     const text = outcome.state === 'saved' ? line.text.replace(/^Saved/, saved) : line.text;
-    const and = (said, message) => fmt('{line}. {message}', { line: ownWords(said), message });
+    const and = (said, message) => fmt('{line}. {message}', { line: { own: said }, message });
     const words = { text: line.note ? and(text, line.note) : text, tone: line.tone, details: line.details }, references = referencesLine(outcome, connections);
     return references.text ? { ...words, text: and(words.text, references.text), tone: 'warn' } : words;
 }
@@ -1057,8 +1057,8 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         } catch (error) {
             verdict = error?.status === 409 && error.body?.code === 'settings_changed_elsewhere'
                 ? { text: `Not tested. ${KEY_REREAD}`, tone: 'warn', code: 'settings_changed_elsewhere' }
-                : { text: ['settings_unreadable', 'draft_connection_occupied'].includes(error?.body?.code)
-                    ? asWritten(error.body.error) : providerTestNetworkErrorStatus(error), tone: 'danger', code: '' };
+                : { ...(['settings_unreadable', 'draft_connection_occupied'].includes(error?.body?.code)
+                    ? { text: error.body.error, authored: true } : { text: providerTestNetworkErrorStatus(error) }), tone: 'danger', code: '' };
         }
         if (gone || testing !== request) return;
         testing = null;
@@ -1295,7 +1295,7 @@ export function mountKeyPage(container, { path, ctx = {}, test = (body) => apiCl
         const line = outcome.state === 'saved' ? references : outcome.state === 'changed_elsewhere'
             ? { text: `The key was not switched. Its settings no longer matched the last read.${next ? '' : ' Its current state could not be read.'}`, tone: 'warn' } : editorLine(outcome, 'Saved', keys());
         if (conflicted) {
-            if (line.text && said?.text) say({ ...line, text: fmt('{said} {line}', { said: ownWords(said.text), line: ownWords(line.text) }) });
+            if (line.text && said?.text) say({ ...line, text: fmt('{said} {line}', { said: { own: said.text }, line: { own: line.text } }) });
         } else if (line.text || !dirty) say(line);
     }
 

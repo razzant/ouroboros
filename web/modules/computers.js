@@ -8,7 +8,7 @@
  * - `agentComputerOptions`: an agent's own Engine field (OUROBOROS_SUBAGENT_COMPUTERS); a roster row itself never
  *   names an engine. */
 import { apiClient } from './api_client.js';
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { controlIcon } from './page_icons.js';
 import { escapeHtmlAttr as esc } from './utils.js';
 
@@ -28,7 +28,7 @@ export const adoptListing = (answer) => { adoptThisComputer(answer?.this_compute
 export const ORDER_SENTENCE = 'Who decides where it runs: a request in chat first, then the agent, then Settings.';
 export const computersLead = () => fmt('An engine runs Claude Code, Codex, Cursor and subscription models with the sign-ins '
     + 'of its own computer. Models paid by key (OpenRouter) use no engine: Ouroboros calls them from {computer}.',
-{ computer: MAC_NAME === UNNAMED ? tx(UNNAMED) : MAC_NAME });
+{ computer: MAC_NAME === UNNAMED ? { own: UNNAMED } : MAC_NAME });
 export const NEW_SESSIONS_KEY = 'OUROBOROS_NEW_SESSIONS_COMPUTER';
 export const AGENT_COMPUTERS_KEY = 'OUROBOROS_SUBAGENT_COMPUTERS';
 export const ENGINE_TRUST_KEY = 'OUROBOROS_ENGINE_TRUST';

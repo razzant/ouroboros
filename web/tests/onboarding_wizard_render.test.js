@@ -2478,6 +2478,25 @@ test('an unsupported subscription Main is named by its record, never by its raw 
     }, { fetch });
 });
 
+test('the server\'s sentence about a failed preview is marked as written in the error line; the page\'s own is not', async () => {
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
+    const refused = { ok: false, error: 'quill is not prepared', code: 'preview_failed', detail: 'quill is not prepared' };
+    const fetch = async (url, init = {}) => (String(url) === '/api/onboarding/subagents/preview'
+        ? { ok: false, status: 503, json: async () => refused, text: async () => JSON.stringify(refused) } : setup.fetch(url, init));
+    await withWizard(BOOTSTRAP, 'marked-preview-refusal', async ({ doc }) => {
+        const line = doc.getElementById('root').querySelector('.wizard-error').firstElementChild, marks = [];
+        line.toggleAttribute = (name, on) => marks.push([name, on]);
+        await settle();
+        doc.getElementById('quick-start-btn').fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-authored', true]]);
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual(marks.at(-1), ['data-i18n-authored', false]);
+    }, { fetch, location: setup.location });
+});
+
 // PR #1560: walk the real wizard from Accounts to the completion POST. A fresh Z.ai-only
 // setup saves the provider's image-capable Vision; an owner's edit and an existing
 // install's saved value, blank included, are what gets saved instead.

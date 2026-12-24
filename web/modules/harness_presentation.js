@@ -13,7 +13,7 @@
 // request a card states across frames and attempts is executor_card_facts.js's.
 
 import { escapeHtmlAttr as escapeHtml, escapeHtmlText } from './utils.js';
-import { asWritten, fmt, isEnglish, tx } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 
 export const HARNESS_MARKS = Object.freeze({
@@ -159,23 +159,21 @@ export function joinMetaParts(parts) {
     return parts.filter(Boolean).join(META_PART_SEPARATOR);
 }
 
-/** The page's own words inside a line that also holds someone's: said now, since the overlay leaves such a line alone.
- *  A phrase `fmt` made comes back as it is. */
-export const ownWords = (text) => (isEnglish() ? text : tx(text));
-
-/** Why something failed, inside a phrase: the server's sentence as it said it, the page's own in the interface's language. */
+/** Why something failed, for a value of a phrase (`fmt`): the server's sentence as it said it, the page's own in the
+ *  interface's language. A line that holds nothing else is `errorWords` with its `authored` mark. */
 export const failureSentence = (error) => {
     const { text, authored } = errorWords(error, { authored: true });
-    return authored ? asWritten(text) : tx(text);
+    return authored ? text : tx(text);
 };
 
-/** `joinMetaParts` for a line where a part names an account, a key, an address or a model: each part says itself (`{ raw }`
- *  is shown as written) and the line is one finished phrase, so the translation memory is asked for the page's words one by
- *  one and never for the names. `separator`: a space joins whole sentences the same way. */
+/** `joinMetaParts` for a line where a part names an account, a key, an address or a model (`{ raw }`, shown as written):
+ *  one phrase, so the translation memory is asked for the page's words one by one and never for the names. A line of one
+ *  name alone is no phrase: the element that holds it is marked. `separator`: a space joins whole sentences the same way. */
 export function saidMetaParts(parts, separator = META_PART_SEPARATOR) {
-    const said = parts.map((part) => (typeof part === 'string' ? ownWords(part) : part?.raw && asWritten(part.raw))).filter(Boolean);
-    return said.length < 2 ? said[0] || '' : fmt(said.map((_, at) => `{part${at}}`).join(separator),
-        Object.fromEntries(said.map((part, at) => [`part${at}`, part])));
+    const said = parts.filter((part) => (typeof part === 'string' ? part : part?.raw));
+    if (said.length < 2) return typeof said[0] === 'string' ? tx(said[0]) : said[0]?.raw || '';
+    return fmt(said.map((_, at) => `{part${at}}`).join(separator),
+        Object.fromEntries(said.map((part, at) => [`part${at}`, typeof part === 'string' ? { own: part } : part.raw])));
 }
 
 /** The source identity as elements: a static word stays translatable chrome, an owner's or product's

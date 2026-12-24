@@ -18,7 +18,6 @@ import { writeText } from './kept_rows.js';
 import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { RESTART_ENDPOINT, STATUS_READ_LIFETIME_MS, restartRefused } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { ownWords } from './harness_presentation.js';
 import { fmt, tx } from './i18n.js';
 import { absoluteTime } from './utils.js';
 
@@ -78,11 +77,11 @@ const engineRow = (label, engine, otherwise) => (engineName(engine) ? { label, v
 
 function runRow(item) {
     const mine = item.owner === 'ouroboros';
-    const since = absoluteTime(item.started_at), state = ownWords(item.state);
+    const since = absoluteTime(item.started_at), state = tx(item.state);
     return {
         label: mine ? 'Ouroboros run' : 'Other program’s run', authored: true,
         value: [item.harness, item.project, since ? fmt('{state} since {time}', { state, time: since }) : state,
-            mine && ownWords(item.kind), mine && item.task_id && fmt('task {id}', { id: item.task_id }), item.run_id]
+            mine && tx(item.kind), mine && item.task_id && fmt('task {id}', { id: item.task_id }), item.run_id]
             .filter(Boolean).join(' · '),
     };
 }
@@ -187,7 +186,7 @@ export async function restartClaudexor({ store, fetchImpl = apiFetch, dialogImpl
         const refused = restartRefused(outcome?.httpStatus, answer);
         return { tone: 'error', text: refused
             ? fmt('Claudexor was not restarted: {error}', { error: outcome.error })
-            : fmt('The restart did not answer: {error}. Claudexor may have stopped; its status is above.', { error: outcome?.error || tx('request failed') }) };
+            : fmt('The restart did not answer: {error}. Claudexor may have stopped; its status is above.', { error: outcome?.error || { own: 'request failed' } }) };
     }
 }
 

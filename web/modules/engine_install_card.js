@@ -53,7 +53,7 @@ export function installFacts(preflight, beforePress = false) {
     ];
     if (preflight?.state === 'empty') {
         rows.push(['Installs', install.version ? fmt('Claudexor {version}, signed release', { version: `${install.version}${build(install.buildSha)}` }) : 'Claudexor']);
-        rows.push(['Into', fmt('{folder}, as that user, without administrator rights (no sudo)', { folder: install.root || tx('its own folder') })]);
+        rows.push(['Into', fmt('{folder}, as that user, without administrator rights (no sudo)', { folder: install.root || { own: 'its own folder' } })]);
     } else if (preflight?.state === 'installed') {
         rows.push(['Installed', runtime.version ? fmt('Claudexor {version}', { version: `${runtime.version}${build(runtime.buildSha)}` }) : 'Claudexor']);
     }

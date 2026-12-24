@@ -1,6 +1,6 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
 import { fetchJson } from './api_client.js';
-import { asWritten, fmt, tx } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
@@ -365,6 +365,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return Boolean(validateCurrentStep());
     }
 
+    // The setup's error line (`state.error`) after a failed preview: the server's words as they came, else the page's own.
+    const previewSaid = (otherwise) => (agentsStep?.previewError ? { raw: agentsStep.previewError } : otherwise);
+
     // The limits step's line: what the last answered preview of this draft could not count; none while a preview failed.
     const gapsShown = () => (agentsStep?.previewError ? '' : spendGapsWords(state.spendGaps, state.partlyCounted));
 
@@ -383,8 +386,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (quick) quick.hidden = !hasModelSubscription();
         const error = root.querySelector('.wizard-error');
         if (error) {
-            const text = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : '');
+            const said = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : ''), text = said.raw ?? said;
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
+            error.firstElementChild.toggleAttribute('data-i18n-authored', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
         }
         const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
@@ -880,7 +884,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep.refreshSubagentsPreview({ force: true });
         if (state.currentStep !== originStep) return;
         if (!ready) {
-            state.error = asWritten(agentsStep.previewError) || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
+            state.error = previewSaid('Setup suggestions could not be prepared. Try again or choose your models manually.');
             syncCurrentStepActionState(); return;
         }
         state.quickStarted = true;
@@ -1017,7 +1021,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
 
     function refreshSummary() {
-        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewError || '';
+        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = previewSaid('');
         summary.refresh(root);
         syncCurrentStepActionState();
     }
@@ -1084,7 +1088,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     ${renderStepContent()}
                     ${state.completedRestartMode ? '' : `
                     <div class="wizard-footer">
-                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status">${escapeHtml(state.error)}</div></div>
+                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error.raw ? ' data-i18n-authored' : ''}>${escapeHtml(state.error.raw ?? state.error)}</div></div>
                         <div class="footer-copy${saveUnknown ? ' footer-warning' : ''}">${escapeHtml(saveUnknown ? 'The last save did not return a confirmed result.' : meta.footer)}</div>
                         <div class="footer-actions">
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
@@ -1468,7 +1472,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.setSkipPresets(true, { replaceReviewers: true });
         if (disposed) return;
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
-        state.error = ready ? '' : asWritten(agentsStep?.previewError || '') || 'Reviewer assignments could not be prepared. Retry before saving.';
+        state.error = ready ? '' : previewSaid('Reviewer assignments could not be prepared. Retry before saving.');
         if (ready) state.recoveryMain = mainBinding();
         else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
@@ -1515,7 +1519,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.reloadSavedAgents();
         if (disposed) return;
         Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
-            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : asWritten(agentsStep?.previewError || '') });
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : previewSaid('') });
         render();
     }
 
@@ -1532,7 +1536,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
         if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
-        state.error = kept === earlier ? fmt('{error} — {kept}', { error: notice.text, kept: tx(EARLIER_SAVE_KEPT_TEXT) }) : notice.text;
+        state.error = kept === earlier ? fmt('{error} — {kept}', { error: notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } }) : notice.authored ? { raw: notice.text } : notice.text;
         render();
     }
 

@@ -228,7 +228,7 @@ function accountsHtml(place, ui) {
         : ` · ${accountId ? fmt('for account {account}', { account: accountId }) : tr('places.account.every', 'for every account')}`);
     const rows = place.ownerAccounts.map((account) => `<div class="harness-account-row place-account">
             <div class="harness-account-main"><strong data-i18n-authored>${escapeHtml(named(account))}</strong></div>
-            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: tx(shortDate(account.confirmedAt)) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}<span data-i18n-authored>${escapeHtml(scope(account))}</span></div>
+            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: { own: shortDate(account.confirmedAt) } }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}<span data-i18n-authored>${escapeHtml(scope(account))}</span></div>
             <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" data-account="${escapeHtml(account.accountId)}" aria-label="${escapeHtml(fmt('Not my account: remove {name}', { name: named(account) + scope(account) }))}">Remove</button></div>
         </div>`).join('');
     // Confirmed in another place of this bot or app: it counts here too, and is removed where it was confirmed.

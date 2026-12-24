@@ -1,5 +1,5 @@
 // Provider-card markup shared by Settings and the builtin wizard. Assets resolve beside this module.
-import { fmt, tx } from './i18n.js';
+import { fmt } from './i18n.js';
 import { kimiPlanHtml } from './kimi_code_preset.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -149,7 +149,7 @@ const KEEP_SAVED_KEY_HTML = '<button type="button" class="btn btn-default" data-
 
 // The visible label stays short inside its card; the field's accessible name says whose key it is, by the owner's own label.
 const accessibleName = (card, keyName, field) => escapeHtml(keyName
-    ? fmt('{provider} {name} {field}', { provider: card.title, name: keyName, field: tx(field.label) }) : `${card.title} ${field.label}`);
+    ? fmt('{provider} {name} {field}', { provider: card.title, name: keyName, field: { own: field.label } }) : `${card.title} ${field.label}`);
 
 function connectionFieldHtml(card, field, { stem, value, builtin, keyName, unsaved = false }) {
     const id = builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`;

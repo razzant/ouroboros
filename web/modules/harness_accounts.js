@@ -468,7 +468,7 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
     }
     if (runtimeState === 'error') {
         const next = `${standing || 'Connect retries automatically.'}${unreadTail}`;
-        return { tone: 'error', text: runtime.last_error ? fmt('Claudexor needs repair: {error}. {next}', { error: runtime.last_error, next: tx(next) }) : `Claudexor needs repair. ${next}` };
+        return { tone: 'error', text: runtime.last_error ? fmt('Claudexor needs repair: {error}. {next}', { error: runtime.last_error, next: { own: next } }) : `Claudexor needs repair. ${next}` };
     }
     // The staged-update line asserts the current engine is still SERVING. Only
     // say that when this reading actually saw it serve; otherwise the facets
@@ -538,9 +538,9 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
         // same false verdict as an unread store rendered empty. NAME the facets
         // that did not answer — "what is shown below was read" was itself an
         // overclaim when the accounts facet is the one that failed.
-        return { tone: 'warn', text: fmt('{names} were not read{failure}. What those cover is unknown.', { names: tx(capitalize(gapNames)), failure }) };
+        return { tone: 'warn', text: fmt('{names} were not read{failure}. What those cover is unknown.', { names: { own: capitalize(gapNames) }, failure }) };
     }
-    return { tone: 'error', text: fmt('Daemon {status}{failure}', { status: tx(status), failure }) };
+    return { tone: 'error', text: fmt('Daemon {status}{failure}', { status: { own: status }, failure }) };
 }
 
 // The subscription families Ouroboros offers (the setup wizard's rows too), each
@@ -796,7 +796,7 @@ function faultOutranksReassurance(service, note) {
         return { tone: service.tone, text: service.text, ...(service.version ? { version: service.version } : {}) };
     }
     // A failed facet owns its diagnosis, not the separate lower-pin warning.
-    return { tone: note.tone, text: service?.pinNote ? fmt('{note} {pin}', { note: tx(note.text), pin: service.pinNote }) : note.text };
+    return { tone: note.tone, text: service?.pinNote ? fmt('{note} {pin}', { note: { own: note.text }, pin: service.pinNote }) : note.text };
 }
 
 // The current program inspection's missing executable, said once for the tab: every family's

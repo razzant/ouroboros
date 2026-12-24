@@ -294,7 +294,7 @@ test('notice shows its words; open.tab opens the skill\'s widgets; an unknown ve
 test('skill.request posts the message or the draft to its own route and shows the skill\'s answer', async () => {
     const posted = [];
     const notices = [];
-    const notice = (text, tone) => notices.push([text, tone]);
+    const notice = (...said) => notices.push(said);
     const post = async (url, payload) => { posted.push([url, payload]); return posted.length === 1 ? { notice: 'Saved to Groceries' } : {}; };
     const save = item('lists:save', { label: 'Save to list', placement: 'message.action',
         action: { verb: 'skill.request', route: 'add', with: 'message', then: 'keep_draft', url: '/api/extensions/lists/add' } });
@@ -304,7 +304,7 @@ test('skill.request posts the message or the draft to its own route and shows th
     assert.equal(await runContributionAction(ask, { post, notice }), true);
     assert.deepEqual(posted, [['/api/extensions/lists/add', { text: 'Milk, eggs', row_id: 'row:1@t#a' }],
         ['/api/extensions/lists/ask', {}]]);
-    assert.deepEqual(notices, [['Saved to Groceries', 'ok'], ['Ask lists: done.', 'ok']]);
+    assert.deepEqual(notices, [['Saved to Groceries', 'ok', { translate: false }], ['Ask lists: done.', 'ok', { translate: true }]], 'a skill\'s answer stays as it said it');
 });
 
 test('clear_draft clears only after a 2xx and only the words it sent; a failure keeps the draft and says why', async () => {
