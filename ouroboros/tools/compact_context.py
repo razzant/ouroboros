@@ -429,27 +429,34 @@ def view_notes(messages: list, *, own: bool = False) -> list:
 def _body_source(messages: list, unit) -> str:
     """What a removed unit was, as inspect names its kind; a tool unit adds each call's name and argument head."""
     from ouroboros.context_compaction import _BODY_ARGUMENT_CHARS, unit_kind
-    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     kind = unit_kind(messages, unit)
     if kind != "tool":
         return kind
-    calls = []
-    for call in messages[unit.start].get("tool_calls") or ():
-        function = call.get("function") if isinstance(call.get("function"), dict) else {}
-        fn_name, _inner, arguments = unwrap_tool_call_function(function)
-        calls.append(f"{fn_name or '?'} " + (arguments if len(arguments) <= _BODY_ARGUMENT_CHARS
-                                            else arguments[:_BODY_ARGUMENT_CHARS] + "…"))
-    return "tool " + "; ".join(call.rstrip() for call in calls)
+    return "tool " + "; ".join(f"{name} {_call_head(arguments, _BODY_ARGUMENT_CHARS)}".rstrip()
+                               for name, arguments in _named_calls(messages, unit.start))
 
 
-def turn_calls(rows: list, start: int) -> list:
-    """The tools the model turn at ``start`` called, in order; a gateway call (``call_tool``) by the tool it reached."""
+def _call_head(text: str, limit: int) -> str:
+    """The head of one call's text for a stored receipt or a receipt row, a cut shown. Both must encode, or the fold
+    ends the work: half a surrogate pair, which a model may escape in an argument, reads "?"."""
+    return (text if len(text) <= limit else text[:limit] + "…").encode("utf-8", "replace").decode("utf-8")
+
+
+def _named_calls(rows: list, start: int) -> list:
+    """The calls of the model turn at ``start``, in order, as (tool, its arguments' text); a gateway call
+    (``call_tool``) by the tool it reached."""
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
     calls = rows[start].get("tool_calls") if 0 <= start < len(rows) and isinstance(rows[start], dict) else None
-    return [unwrap_tool_call_function(call.get("function") if isinstance(call, dict) else None)[0] or "?"
-            for call in (calls if isinstance(calls, list) else ())]
+    read = (unwrap_tool_call_function(call.get("function") if isinstance(call, dict) else None)
+            for call in (calls if isinstance(calls, list) else ()))
+    return [(name or "?", arguments) for name, _inner, arguments in read]
+
+
+def turn_calls(rows: list, start: int) -> list:
+    """The tools the model turn at ``start`` called, in order (``_named_calls``)."""
+    return [name for name, _arguments in _named_calls(rows, start)]
 
 
 def turn_shape(names) -> str:
@@ -500,37 +507,62 @@ def view_count_facts(rows: list, units=None) -> list:
 
 # What a fold receipt tells its author, beside its counts: every key a fact, none an instruction.
 FOLD_FACT_KEYS = ("replaced_notes", "notes_kept", "restore_checkpoint", "bodies_removed")
-SAMPLE_CHARS = 60  # one removed turn in a receipt row's ``sample``; four of them stay within 240
+SOURCES_CHARS = 2_400  # a receipt row's ``folded_sources`` as the row writes them, however many units left
+_VALUES_CHARS = 160  # one call's argument values among them
+
+
+def _call_values(arguments: str) -> str:
+    """What one call was given, on one line: its argument values at any depth, in the order written, without their
+    names and JSON marks. No argument is chosen as the call's target: its root, command or number stays beside its
+    path, for a tool the host does not know too. "" where it has none or its arguments are no JSON object."""
+    from ouroboros.tool_capabilities import load_tool_call_arguments
+
+    def leaves(value) -> list:
+        if isinstance(value, (dict, list)):
+            return [leaf for part in (value.values() if isinstance(value, dict) else value) for leaf in leaves(part)]
+        return [] if value in (None, "") else [value if isinstance(value, str) else json.dumps(value)]
+
+    try:
+        return " ".join(leaves(load_tool_call_arguments(arguments)))
+    except (TypeError, ValueError, RecursionError):
+        return ""
 
 
 def fold_facts_view(receipt: dict, observed, *, stored: bool) -> dict:
     """What an applied fold's receipt row tells its author about the units that left the view (``bodies_removed``):
     the removed tool turns, their calls and the other rows, as counts. With the stored receipt's address (``stored``)
-    the lists stay there: the row counts them (``at_source``) and samples the removed turns, the oldest two and newest
-    two as ``unit_id: name×n`` without arguments (``sample``, the first detail dropped when the row does not fit).
-    Without that address the row carries the lists themselves beside the counts. Its size never grows with the number
-    of removed units, and a bare count of removed bodies no longer stands alone: it never showed which reads left."""
+    the lists stay there: the row counts them (``at_source``) and names the sources that left, each folded call by its
+    tool and argument values (``_call_values``), equal calls once, the latest first (``folded_sources``, the first
+    detail dropped when the row does not fit): as many as ``SOURCES_CHARS`` holds, the older ones counted
+    (``older_folded_sources``). A fold's own call is no source. Without that address the row carries the lists
+    themselves beside the counts. Its size never grows with the number of removed units, and a bare count of removed
+    bodies does not stand alone: it shows neither which reads left nor the path or link a later step needs, which left
+    with them."""
     rows, turns, other = observed if isinstance(observed, list) else [], [], 0
     for body in receipt.get("bodies_removed") or ():
         try:
-            unit_id = str(body["address"]["unit_id"])
-            _, start, end, _ = unit_id.split(":")
+            _, start, end, _ = str(body["address"]["unit_id"]).split(":")
         except (KeyError, TypeError, ValueError):
             continue
-        names = turn_calls(rows, int(start))
-        if names:
-            turns.append((unit_id, names))
+        calls = _named_calls(rows, int(start))
+        if calls:
+            turns.append(calls)
         else:
             other += int(end) - int(start) + 1
-    counts = {"tool_turns": len(turns), "tool_calls": sum(len(names) for _, names in turns), "other_rows": other}
+    counts = {"tool_turns": len(turns), "tool_calls": sum(len(calls) for calls in turns), "other_rows": other}
     if not stored:
         return {**{key: receipt.get(key) for key in FOLD_FACT_KEYS}, **{key: n for key, n in counts.items() if n}}
-    sample = [(line if len(line) <= SAMPLE_CHARS else line[:SAMPLE_CHARS - 1] + "…")
-              for line in (f"{unit_id}: {turn_shape(names)}" for unit_id, names in turns[:2] + turns[2:][-2:])]
+    left = list(dict.fromkeys(call for calls in reversed(turns) for call in reversed(calls) if call[0] != "compact_context"))
+    sources: list = []
+    for tool, arguments in left:
+        source = f"{tool} {_call_head(_call_values(arguments), _VALUES_CHARS)}".rstrip()
+        if len(json.dumps([*sources, source], ensure_ascii=False)) > SOURCES_CHARS:
+            break
+        sources.append(source)
     at_source = {"bodies_removed": len(receipt.get("bodies_removed") or ()), **counts,
                  "notes_kept": len(receipt.get("notes_kept") or ())}
     return {"replaced_notes": receipt.get("replaced_notes"), "at_source": {key: n for key, n in at_source.items() if n},
-            "sample": sample}
+            "folded_sources": sources, "older_folded_sources": len(left) - len(sources)}
 
 
 def fold_receipt_facts(observed: list, candidate: list, receipt: dict) -> dict:
@@ -539,8 +571,8 @@ def fold_receipt_facts(observed: list, candidate: list, receipt: dict) -> dict:
     ``{source, address}``, plus ``replay_field`` when its prior reasoning carrier was not plainly replayed),
     restorable from ``restore_checkpoint`` by the address. Notes the author replaced stay
     named by ``replaced_notes``; a body whose unit no longer matches its id and hash is not named. An unapplied
-    receipt changed nothing and has none. The stored receipt keeps these lists; the receipt row in view carries only
-    their counts (``at_source``) beside its address (``loop_round_limits._run_authored_context_view``)."""
+    receipt changed nothing and has none. The stored receipt keeps these lists; the receipt row in view carries their
+    counts and the names of the sources that left (``fold_facts_view``) beside its address."""
     from ouroboros.context_compaction import _unit_from_slice
 
     if receipt.get("status") != "applied":
@@ -1114,7 +1146,8 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     complete tool units, capsules, the actor's own completed replies and host prose rows,
     all under the same positional, hash-bound unit ids. Rows carrying the owner's typed
     words are listed but never eligible. Earlier notes leave only when ``replace_note_ids``
-    names them; host source views and emergency records follow ``keep_unit_ids``.
+    names them, by unit id or by the ``view:`` id their fold's receipt row printed; host
+    source views and emergency records follow ``keep_unit_ids``.
     ``keep_last_n`` keeps every unnamed capsule; ``fold_last_n`` folds from its N-th most recent tool
     unit (model turn) onward, needs a non-blank note and is refused above the turns there are. Without
     an explicit non-empty ``keep_unit_ids`` list the rows that stand (``standing_rows``) stay; a
@@ -1186,9 +1219,12 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
     named = list(replace_note_ids or ())
     if named:
-        notes = {unit.unit_id for unit in context_units(observed["messages"], scope="dialogue")
+        notes = {unit.unit_id: str(_note_meta(observed["messages"][unit.start]).get("unit_id"))
+                 for unit in context_units(observed["messages"], scope="dialogue")
                  if unit_kind(observed["messages"], unit) == "capsule"}
-        conflict = sorted(set(named) & set(keep_unit_ids or ()))
+        printed = {own: unit_id for unit_id, own in notes.items() if own.startswith("view:")}  # ``receipt_head``'s id
+        named = list(dict.fromkeys(printed.get(note_id, note_id) for note_id in named))
+        conflict = sorted(set(named) & {printed.get(unit_id, unit_id) for unit_id in keep_unit_ids or ()})
         unknown = [unit_id for unit_id in named if unit_id not in notes]
         if conflict or unknown:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(

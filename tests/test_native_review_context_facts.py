@@ -630,9 +630,10 @@ def test_main_and_native_review_apply_one_request_to_the_same_notes(tmp_path, mo
     expected = ([{"unit_id": first.unit_id, "raw_sha256": first.raw_sha256,
                   "first_line": "Goal: a few generalizable fixes."}] if named else None)
     assert named_notes == [expected] * 4
-    # One compact form in both receipt rows: what left counted beside the stored receipt's address, a bounded sample of
-    # its turns, and none of the lists the stored receipt keeps.
-    assert main_notice["at_source"] == native_notice["at_source"] and main_notice["sample"] == native_notice["sample"]
+    # One compact form in both receipt rows: what left counted beside the stored receipt's address, its sources named
+    # within one cap, and none of the lists the stored receipt keeps.
+    assert main_notice["at_source"] == native_notice["at_source"]
+    assert main_notice["folded_sources"] == native_notice["folded_sources"]
     assert native_notice["at_source"]["tool_turns"] == native_notice["at_source"]["tool_calls"] == 1
     assert not {"bodies_removed", "notes_kept", "restore_checkpoint"} & (set(main_notice) | set(native_notice))
 

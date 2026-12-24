@@ -591,8 +591,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
 
     Two ``at_source`` counts point at the candidate receipt's address (``receipt_source``): the ``context_view`` event
     counts each structure equal to the retained receipt's (keys or elements) instead of repeating it; the receipt row
-    of an applied fold counts what left (tool turns, calls, other rows) and stayed, and samples the removed turns
-    (``fold_facts_view``), whose lists the stored receipt carries; unstored, the row carries those lists itself."""
+    of an applied fold counts what left (tool turns, calls, other rows) and stayed, and names the sources that left
+    (``fold_facts_view``); the stored receipt carries the lists, and unstored, the row carries them itself."""
     from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.review_history import complete_reads, read_refusal
@@ -773,7 +773,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
         with_receipt = [*candidate, compact.receipt_row(notice)]
         try:
             final_fit = fit_candidate(copy.deepcopy(with_receipt), copy.deepcopy(schemas))
-            for detail in ("sample", "request_exceptions", "bodies_removed", "notes_kept"):
+            for detail in ("folded_sources", "request_exceptions", "bodies_removed", "notes_kept"):
                 if final_fit.get("accepted") is True or detail not in notice:
                     continue  # optional detail must not undo a fitting view; the counted omission names the receipt
                 notice[f"{detail}_omitted"] = len(notice.pop(detail))  # an inline list (no address); notes stay in view
