@@ -683,9 +683,17 @@ def test_a_saved_document_is_on_the_disk_before_it_takes_the_old_ones_name(isola
 
     steps, flush, replace, me = [], os.fsync, utils.replace_atomic, threading.get_ident()
     note = lambda step: threading.get_ident() == me and steps.append(step)  # noqa: E731 - another thread's write is not this save
+
+    def named(source, target, **kw):  # what a save writes beside the document (the revisions of connections) is not counted
+        if pathlib.Path(target) == isolated_settings:
+            note("named")
+        return replace(source, target, **kw)
+
     monkeypatch.setattr(os, "fsync", lambda fd: (note("flushed"), flush(fd))[1])
-    monkeypatch.setattr(utils, "replace_atomic", lambda *names, **kw: (note("named"), replace(*names, **kw))[1])
-    for save in (lambda: owner_settings._owner_write_settings({"OUROBOROS_MODEL": "fixture/one"}),
+    monkeypatch.setattr(utils, "replace_atomic", named)
+    isolated_settings.write_text('{"OUROBOROS_MODEL": "fixture/of an older version"}', encoding="utf-8")
+    for save in (lambda: config.load_settings(migrate=True),  # its one-time conversion writes the document too
+                 lambda: owner_settings._owner_write_settings({"OUROBOROS_MODEL": "fixture/one"}),
                  lambda: config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": "fixture/two"})):
         steps.clear()
         save()
