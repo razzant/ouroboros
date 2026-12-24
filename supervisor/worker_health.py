@@ -274,6 +274,20 @@ def _dead_job_is_current(job: dict) -> bool:
     return True
 
 
+def _ending_left_the_dead_slot(job: dict) -> bool:
+    """Called under queue lock for a job that is not current. The worker died after it had sent its result, and that
+    ending took the captured row while this job waited; it leaves a reaping slot to the reaper. The job goes on as a
+    dead worker without a task: nothing of the ended one is judged again, only the slot is replaced."""
+    w, task_id = job["worker"], job["task_id"]
+    if (str(_pool().DRIVE_ROOT) != job["drive_root"] or _pool().WORKERS.get(job["worker_id"]) is not w
+            or not isinstance(job["meta"], dict) or not task_id or str(w.busy_task_id or "") != task_id
+            or task_id in _pool().RUNNING or w.proc.is_alive()):
+        return False
+    w.busy_task_id = None
+    job.update(task_id="", meta=None)
+    return True
+
+
 def recover_confirmed_dead_worker(job: dict) -> None:
     """Recover exact saved terminal bytes before applying the old crash policy.
 
@@ -293,7 +307,7 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     )
 
     with _queue_lock:
-        if not _dead_job_is_current(job):
+        if not _dead_job_is_current(job) and not _ending_left_the_dead_slot(job):
             return
         w = job["worker"]
         task_id = job["task_id"] if w.busy_task_id else ""  # a released reservation was never a Presence carrier
@@ -330,11 +344,14 @@ def recover_confirmed_dead_worker(job: dict) -> None:
                  and str(current.get("status") or "") in _TRULY_TERMINAL_STATUSES
                  and terminal_task_files_ready(root, task, current))
         with _queue_lock:
-            if not _dead_job_is_current(job):
+            ended = not _dead_job_is_current(job)
+            if ended and not _ending_left_the_dead_slot(job):
                 return
             if not retry_prepared:
                 _retire_dead_model_consumers(job)
-        if ready:
+        if ended:
+            pass  # its own ending settled it meanwhile
+        elif ready:
             _finish_self_finalized_task(
                 queue, _pool(), task, task_id, str(task.get("type") or ""),
                 str(current["status"]), current, terminal_task_metadata(task.get("metadata")),
