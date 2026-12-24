@@ -126,7 +126,7 @@ def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]
         entries = dict(ordered)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": SCHEMA_VERSION, "routes": entries}
-    atomic_write_json(path, payload, trailing_newline=True)
+    atomic_write_json(path, payload, trailing_newline=True, fsync=True)  # a power loss must not empty it: unread, it holds the route
     key = str(path.resolve(strict=False))
     try:
         _MEMO[key] = (_stat_sig(path.stat()), copy.deepcopy(entries))
