@@ -76,7 +76,7 @@ def _consciousness_control(request: Request) -> "tuple[bool | None, bool]":
         return None, False
 
 
-def _live_setup(request: Request, *, strict: bool = False) -> tuple[dict, dict]:
+def _live_setup(request: Request) -> tuple[dict, dict]:
     """The install's settings view and the web wizard bootstrap derived from it: the one
     derivation the page and its JSON projection share, computed and never persisted. Its Skills
     step is offered only where completion honors the starter ticks (``skill_starter.starter_choice_open``)."""
@@ -85,7 +85,7 @@ def _live_setup(request: Request, *, strict: bool = False) -> tuple[dict, dict]:
     from ouroboros.gateway.onboarding import _setup_read
     from ouroboros.skill_starter import starter_choice_open
 
-    read, document = _setup_read(strict=strict)
+    read, document = _setup_read()
     settings, _changed, _keys = apply_runtime_provider_defaults(read)
     enabled, first_state = _consciousness_control(request)
     return settings, build_setup_bootstrap(settings, "web", fresh_install=not SETTINGS_PATH.exists(),
@@ -98,7 +98,7 @@ def _due_setup(request: Request) -> Optional[dict]:
     """The wizard's bootstrap while this install still has to be set up, else None: a provider is ready, or the settings
     are there and were not read, and nothing is set up anew over them (the main page says why no work starts)."""
     try:
-        settings, bootstrap = _live_setup(request, strict=True)
+        settings, bootstrap = _live_setup(request)
     except SettingsDocumentUnreadable:
         return None
     return None if has_startup_ready_provider(settings) else bootstrap
@@ -137,7 +137,10 @@ async def onboarding_page(_request: Request) -> Response:
         page = served_ui.custom_page("onboarding.html")
         if page is not None:
             return HTMLResponse(page, headers=_NO_STORE)
-    _settings, bootstrap = _live_setup(_request)
+    try:
+        _settings, bootstrap = _live_setup(_request)
+    except SettingsDocumentUnreadable:  # as above: the main page says why no work starts
+        return RedirectResponse("/", status_code=303)
     head = served_ui.appearance_meta(_request.headers) if served_ui is not None else ""
     return HTMLResponse(render_onboarding_html(bootstrap, head), headers=_NO_STORE)
 
@@ -146,7 +149,10 @@ async def api_onboarding_bootstrap(_request: Request) -> JSONResponse:
     """``OnboardingBootstrapResponse``: readiness plus the wizard's bootstrap, written nowhere."""
     if (refusal := _reset_interrupted_response(_request)) is not None:
         return refusal
-    settings, bootstrap = _live_setup(_request)
+    try:
+        settings, bootstrap = _live_setup(_request)
+    except SettingsDocumentUnreadable as exc:
+        return json_error(str(exc), 409, reason_code="settings_unreadable")
     return JSONResponse({"ready": has_startup_ready_provider(settings), "bootstrap": bootstrap}, headers=_NO_STORE)
 
 

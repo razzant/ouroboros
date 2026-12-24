@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import logging
 import os
 import time
 from typing import Awaitable, Callable
@@ -17,6 +17,7 @@ from ouroboros.provider_models import (
 from ouroboros.config import SETTINGS_DEFAULTS, _parse_model_list
 from ouroboros.utils import utc_now_iso
 
+log = logging.getLogger(__name__)
 
 # The deep-review model key is a RETIRED setting (PR-3): the read seam migrates a
 # stored value into a catalog row, so no provider default is applied to it here.
@@ -282,11 +283,14 @@ def start_settings(reader) -> tuple[dict, str]:
     """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
     chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
     and no default is their choice: the defaults answered then only serve the pages."""
+    from ouroboros import config
     from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
 
     for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
-        with contextlib.suppress(SettingsDocumentUnknown):
+        try:
             return skill_settings(reader, strict=True), ""
+        except SettingsDocumentUnknown:
+            log.warning("The settings in %s could not be read", config.SETTINGS_PATH, exc_info=True)
     return skill_settings(reader), UNREAD_SETTINGS
 
 

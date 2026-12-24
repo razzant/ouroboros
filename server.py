@@ -214,7 +214,7 @@ def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: 
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
-    """Start the supervisor once when runtime providers become available. A failed boot stays failed until a restart."""
+    """Start the supervisor once when runtime providers become available; a failed boot begins nothing until a restart."""
     global _supervisor_thread, _supervisor_error, _bootstrap_ok, _supervisor_starts
     if not has_startup_ready_provider(settings) or BOOT.phase() == "failed":
         return False
@@ -1089,8 +1089,8 @@ async def lifespan(app):
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
         server_boot.prepare_process_scope(lifespan_drive_root)
-    held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
-    if held_reset:
+    held = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
+    if held:
         settings, _, _ = apply_runtime_provider_defaults(load_settings())
     else:
         _event_loop = asyncio.get_running_loop()
@@ -1104,12 +1104,13 @@ async def lifespan(app):
         # Like the wizard, readiness takes operator input, not a previous projection.
         saved, unread = start_settings(partial(load_settings, migrate=True))
         settings, _, _ = apply_runtime_provider_defaults(saved)
+        held = live and bool(unread) and server_boot.hold_boot(lifespan_drive_root, BOOT, "settings", unread)
     _apply_settings_to_env(settings)
     served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
     from ouroboros.config import initialize_runtime_mode_baseline
     initialize_runtime_mode_baseline()
-    if held_reset:
+    if held:
         yield  # keep the owner controls available, with no store, old queue, supervisor or first-run setup
         return
     has_local = needs_local_model_autostart(settings)
@@ -1126,12 +1127,11 @@ async def lifespan(app):
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
         lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set) if live else (lambda: None)
-    BOOT.fail(unread)  # no work on limits nobody chose, until a restart reads them ("": they were read)
-    startup_provider_ready = has_startup_ready_provider(settings) and not unread
+    startup_provider_ready = has_startup_ready_provider(settings)
     starts = _supervisor_starts
     if not startup_provider_ready:  # readiness follows the store's publication (store_switch.when_ready below)
         _supervisor_init_done.set()
-        log.warning(unread or "No supported provider or local routing configured. Supervisor not started.")
+        log.info("No supported provider or local routing configured. Supervisor not started.")
 
     boot = SimpleNamespace(host_service_task=None, host_service_server=None, host_service_listener=ExitStack(),
                            peer_door_task=None, peer_door_server=None, peer_door_listener=ExitStack(),
@@ -1164,7 +1164,7 @@ async def lifespan(app):
                 if live:
                     server_boot.recover_dialogue(lifespan_drive_root, REPO_DIR)
                 with _readiness_lock:  # a supervisor a settings save started meanwhile owns readiness (#5136)
-                    if _supervisor_starts == starts and not unread:
+                    if _supervisor_starts == starts:
                         _supervisor_ready.set()
         elif not body_stop.is_set():
             _start_supervisor_if_needed(settings)

@@ -1159,15 +1159,16 @@ def test_a_head_start_that_cannot_start_leaves_creation_to_the_supervisor(tmp_pa
 
 
 @pytest.mark.parametrize("left", ["damaged", "a folder in its place"])
-def test_a_start_over_settings_that_cannot_be_read_starts_no_work_and_says_why(boot_app, monkeypatch, tmp_path, left):
+def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app, monkeypatch, tmp_path, left):
     """The key comes from the environment, so a provider is ready. What the person chose is unknown, and the defaults
-    (access Advanced, 200 $) are nobody's choice. The server and its pages stay; no setup is offered over the file."""
+    (access Advanced, 200 $) are nobody's choice: no store, extension or work begins. The pages stay and say why, and
+    no setup is offered over the file."""
     from starlette.testclient import TestClient
 
     from ouroboros import config, server_liveness
     from ouroboros.server_runtime import UNREAD_SETTINGS
 
-    srv, _root = boot_app
+    srv, root = boot_app
     document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
     monkeypatch.setattr(srv, "BOOT", document)
     monkeypatch.setattr(server_liveness, "BOOT", document)
@@ -1177,19 +1178,24 @@ def test_a_start_over_settings_that_cannot_be_read_starts_no_work_and_says_why(b
         config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
     else:
         config.SETTINGS_PATH.mkdir()
-    began = []
+    owed = []
+    monkeypatch.setattr(srv.server_boot, "_retry_previous_stops", owed.append)
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
-    monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: began.append("work on limits nobody chose"))
+    monkeypatch.setattr(srv.store_switch, "start", lambda *_a, **_kw: pytest.fail("a store opened on settings nobody read"))
+    monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: pytest.fail("work began on limits nobody chose"))
     with TestClient(srv.app) as client:
-        boot = _wait(lambda: (doc := _health(client)["boot"])["phase"] == "failed" and doc)
-        assert boot["error"] == UNREAD_SETTINGS
-        assert client.get("/api/onboarding").status_code == 204
+        boot = _health(client)["boot"]
+        assert (boot["phase"], boot["error"]) == ("failed", UNREAD_SETTINGS)
         assert client.get("/api/state").json()["supervisor_ready"] is False
+        assert client.get("/api/onboarding").status_code == 204
+        assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
+        refused = client.get("/api/onboarding/bootstrap")
+        assert (refused.status_code, refused.json()["reason_code"]) == (409, "settings_unreadable")
         # Repaired, then saved in the page: this start pinned the access from the defaults, so only a restart begins work.
         (config.SETTINGS_PATH.unlink if left == "damaged" else config.SETTINGS_PATH.rmdir)()
         config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5}', encoding="utf-8")
         assert srv._start_supervisor_if_needed({}) is False
-    assert began == []
+    _wait(lambda: owed == [root])  # what every start owes the one before it
 
 
 def test_providerless_boot_does_not_prepare_a_transport(boot_app, monkeypatch, fresh_bus):
