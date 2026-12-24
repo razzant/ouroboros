@@ -950,6 +950,27 @@ def test_a_draft_read_binds_a_kept_key_to_its_own_saved_row_or_pair(monkeypatch,
     assert moved == asked and "https://elsewhere.example/v1" not in [call[2] for call in moved]
 
 
+def test_a_setup_draft_can_list_models_for_a_disabled_hopscotch_key_with_padded_identity(monkeypatch, tmp_path):
+    from ouroboros.gateway.secret_rows import mask_connections
+    from ouroboros.hopscotch import BASE_URL
+
+    key, provider = "sk-kept-hopscotch-fixture-1234567890", "openai-compatible@own"
+    row = {"kind": " openai-compatible ", "name": " own ", "profile": "hopscotch",
+           "api_key": key, "base_url": BASE_URL, "enabled": False}
+    saved = {"OUROBOROS_CONNECTIONS": [row]}
+    [masked] = mask_connections([row])
+    draft_row = {**masked, "kind": "openai-compatible", "name": "own", "enabled": True}
+    response, asked = _draft_catalog(monkeypatch, tmp_path, saved, {"OUROBOROS_CONNECTIONS": [draft_row]}, provider=provider)
+    assert response.status_code == 200 and response.json()["errors"] == []
+    assert [item["value"] for item in response.json()["items"]] == [f"{provider}::served"]
+    assert asked == [("openai-compatible", key, BASE_URL, False)]
+
+    moved = {**draft_row, "base_url": "https://elsewhere.example/v1"}
+    response, asked = _draft_catalog(monkeypatch, tmp_path, saved, {"OUROBOROS_CONNECTIONS": [moved]}, provider=provider)
+    assert response.status_code == 400 and asked == []
+    assert not row["enabled"] and not (tmp_path / "settings.json").exists()
+
+
 def test_the_shown_price_is_the_catalog_row_fetch_openrouter_pricing_reads():
     from unittest.mock import MagicMock, patch
     from ouroboros.gateway.management_contracts import ModelPrice
