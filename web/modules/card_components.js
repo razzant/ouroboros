@@ -6,6 +6,7 @@
 // drawn from (`createCardPresses`) and comes back to Ouroboros as owner input; a card that changed since answers
 // `card_stale`, so a kept copy never presses whatever control now has that id.
 import { apiFetch } from './api_client.js';
+import { fmt } from './i18n.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
 import { collectSafeFieldValues } from './ui_helpers.js';
 import { createWidgetScrollFades, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts } from './widget_render.js';
@@ -84,11 +85,11 @@ function pressOutcome(status, body, repeatableForm) {
         return { feedback: { status: 'error', message }, lock: true };
     }
     if (status >= 400 && status < 500) {
-        return { feedback: { status: 'error', message: `Not sent: ${body.error || `HTTP ${status}`}` } };
+        return { feedback: { status: 'error', message: body.error ? fmt('Not sent: {error}', { error: body.error }) : `Not sent: HTTP ${status}` } };
     }
-    const reason = body.error ? `: ${body.error}` : (status ? ` (HTTP ${status})` : '');
+    const reason = body.error ? ': {error}' : (status ? ' (HTTP {n})' : '');
     const next = repeatableForm ? REPEAT_FORM_GUIDANCE : 'Press again to retry.';
-    return { feedback: { status: 'warning', message: `Submission not confirmed${reason}. ${next}` }, retry: true };
+    return { feedback: { status: 'warning', message: fmt(`Submission not confirmed${reason}. ${next}`, { error: body.error, n: status }) }, retry: true };
 }
 
 /**

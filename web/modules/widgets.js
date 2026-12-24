@@ -44,7 +44,7 @@ import { mountPinnedCard, setCardPinned } from './card_components.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad } from './holds.js';
 import { bindScrollFade } from './scroll_fade.js';
 import {
-    createWidgetScrollFades, filenameFromWidgetUrl, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts,
+    actionFeedbackOf, createWidgetScrollFades, filenameFromWidgetUrl, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts,
 } from './widget_render.js';
 
 export {
@@ -257,13 +257,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         chartInstances.forEach((chart) => applyChartTheme(chart));
     });
 
-    const actionFeedback = (key, outcome, data = {}) => {
-        componentState[`feedback:${key}`] = {
-            status: outcome,
-            message: outcome === 'error' ? (data.error || 'Action failed.')
-                : (data.message || (outcome === 'loading' ? 'Working…' : 'Completed.')),
-        };
-    };
+    const actionFeedback = (key, ...said) => { componentState[`feedback:${key}`] = actionFeedbackOf(...said); };
 
     const downloadWidgetFile = async (url, filename) => {
         const resolvedUrl = new URL(url, window.location.origin);
@@ -293,7 +287,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             if (!record.startsWith('feedback:') || feedback.status !== 'loading') continue;
             const key = record.slice('feedback:'.length);
             if (!componentState[`job:${key}`]) {
-                actionFeedback(key, 'error', { error: 'No result received before this widget was closed.' });
+                actionFeedback(key, 'error', { error: 'No result received before this widget was closed.' }, true);
                 const spec = componentSpec(key);
                 const target = spec?.target || 'result';
                 if (spec && status[target] === 'loading' && !jobTargets.has(target)) status[target] = 'error';
@@ -497,7 +491,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
                     // Keep the durable job id and any useful progress while a
                     // transient transport/server failure is retried.
                     status[target] = 'loading';
-                    actionFeedback(key, 'loading', componentState[`feedback:${key}`]);
+                    actionFeedback(key, 'loading', componentState[`feedback:${key}`], true);
                     renderAll();
                     schedule(pollJob, intervalMs);
                     return;
@@ -684,9 +678,9 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             try {
                 const receipt = await downloadWidgetFile(button.dataset.widgetDownloadUrl, button.dataset.widgetDownloadFilename || 'download');
                 if (disposed) return;
-                if (receipt?.ok) actionFeedback(key, 'success', { message: 'Download requested.' });
-                else if (receipt?.degraded === 'copy-link') actionFeedback(key, 'warning', { message: 'Download unavailable. Link copied.' });
-                else actionFeedback(key, 'error', { error: receipt?.error || 'Download failed.' });
+                if (receipt?.ok) actionFeedback(key, 'success', { message: 'Download requested.' }, true);
+                else if (receipt?.degraded === 'copy-link') actionFeedback(key, 'warning', { message: 'Download unavailable. Link copied.' }, true);
+                else actionFeedback(key, 'error', { error: receipt?.error || 'Download failed.' }, !receipt?.error);
             } catch (err) {
                 if (disposed) return;
                 state.download = { error: err.message || String(err) };
