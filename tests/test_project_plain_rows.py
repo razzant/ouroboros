@@ -577,10 +577,9 @@ def test_host_verdict_and_the_card_line_compose_the_same_sentence():
             assert _completion_verdict(case["record"], {}) == clause, case["name"]
 
 
-def test_terminal_row_reports_the_depth_request_only_when_one_exists(tmp_path):
-    """S3-05: the owner-visible row is where a nested swarm's depth becomes
-    checkable — numbers first, and no line at all on swarms nobody asked to
-    nest, so an ordinary task's row stays byte-unchanged."""
+def test_terminal_row_of_an_earlier_record_with_a_depth_verdict_reads_like_any_other(tmp_path):
+    """An earlier version kept a ``depth`` verdict of the whole tree in this block. Nobody reads it, and a record
+    that still carries one shows the ordinary row."""
     from ouroboros.project_dialogue import append_terminal_task_projection
 
     task = {"id": "swarm-root", "chat_id": 3, "role": "root"}
@@ -607,8 +606,7 @@ def test_terminal_row_reports_the_depth_request_only_when_one_exists(tmp_path):
         for line in dialogue_test.log_text(tmp_path / "logs" / "chat.jsonl").splitlines()
         if line.strip()
     }
-    # The depth facts stay on the task result, where a reader can compare them;
-    # the row states the outcome and the lineage, not a nesting audit.
+    # The row states the outcome and the lineage, not a nesting audit.
     assert rows["swarm-root"]["text"] == "Done. Root task swarm-root."
     assert "Depth" not in rows["swarm-root"]["text"]
     assert "Depth" not in rows["flat-root"]["text"]
