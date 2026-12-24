@@ -646,8 +646,7 @@ def _alive(published: dict) -> bool:
         rows = process_stop_snapshot(pathlib.Path(config.DATA_DIR), {tunnel_purpose(str(published.get("connection")))})
     except (OSError, ValueError):  # an unreadable ledger proves no tunnel
         return False
-    return pid > 0 and any(int(row.get("pid") or 0) == pid and process_fingerprint_matches(row, require_measured=True)
-                           for row in rows)
+    return pid > 0 and any(row["pid"] == pid and process_fingerprint_matches(row, require_measured=True) for row in rows)
 
 
 def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, Any]] = None,

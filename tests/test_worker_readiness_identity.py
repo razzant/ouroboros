@@ -197,13 +197,16 @@ def test_the_idle_probe_answer_lets_comparable_kernel_births_decide(pool, slot_b
 def test_a_real_worker_in_another_zone_opens_its_slot_and_answers_its_probe(pool, seam, tmp_path,  # noqa: F811
                                                                              monkeypatch):
     """The real worker loop reports its births in its own zone; the real readiness thread ledgers its
-    slot in this process's zone (TZ of these two processes only; no OS setting changes)."""
+    slot in this process's zone (TZ of these two processes only; no OS setting changes). This release's worker
+    spells its birth alike everywhere; one of the release before reports a date of its zone, and the kernel's own
+    start beside it still decides."""
     from tests.test_worker_local_quiescence import _probe_worker_process
 
     monkeypatch.setenv("TZ", "Pacific/Chatham")  # inherited by the spawned worker
     with _probe_worker_process(tmp_path, monkeypatch, "clean") as worker:
         monkeypatch.setenv("TZ", "UTC")
-        row = _rows(tmp_path / "data" / "logs" / "events.jsonl", "worker_ready")[-1]
+        reported = _rows(tmp_path / "data" / "logs" / "events.jsonl", "worker_ready")[-1]
+        row = {**reported, "process_birth": "Fri Dec 25 05:26:59 2026"}
         append_jsonl(seam.events, row)
         slot = pool.workers.Worker(wid=0, proc=worker.proc, in_q=MagicMock(), busy_task_id=None,
                                    reaping=True, booting=True)
@@ -212,7 +215,7 @@ def test_a_real_worker_in_another_zone_opens_its_slot_and_answers_its_probe(pool
         seam.run({0: slot}, seam.cursor, 1)
 
         assert row["pid"] == worker.proc.pid and slot.process_birth and row["process_birth"]
-        assert slot.process_birth != row["process_birth"], "precondition: two zones spell one birth differently"
+        assert slot.process_birth == reported["process_birth"] != row["process_birth"]
         assert slot.kernel_birth == row["kernel_birth"] and slot.kernel_birth.startswith("darwin-start:")
         assert pool.lifecycle.worker_ready(slot) and seam.killed == [] and seam.respawned == []
         slot.quiescence_token = "probe-1"
@@ -224,4 +227,4 @@ def test_a_real_worker_in_another_zone_opens_its_slot_and_answers_its_probe(pool
         assert slot.quiescence_confirmed
         # Unfixed: the same births without the kernel field (an older writer) are judged by spelling.
         assert pool.lifecycle._own_ready_row(slot, [{**row, "kernel_birth": ""}]) is None
-        assert not pool.lifecycle._births_agree(slot, {**answer, "kernel_birth": ""})
+        assert not pool.lifecycle._births_agree(slot, {**answer, "kernel_birth": "", "process_birth": row["process_birth"]})
