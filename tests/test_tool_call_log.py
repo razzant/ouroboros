@@ -49,6 +49,15 @@ def test_start_is_durable_before_the_handler_and_the_settlement_shares_its_ident
     assert (live_start["ts"], live_start["invocation_id"]) == (start["ts"], start["invocation_id"])
 
 
+def test_a_short_result_is_masked_in_its_row_like_a_long_one(tmp_path):
+    """The mind receives what the tool answered; the row people read carries no key, however short the answer."""
+    answered = "https://a:b@x.io"
+    registry = _Registry(tmp_path, lambda *_a: ToolResult(status="ok", code="OK", text=answered))
+    result, logs = _call(registry, tmp_path)
+    assert result["result"] == answered
+    assert _rows(logs / "tools.jsonl")[-1]["result_preview"] == "https://***REDACTED***:***REDACTED***@x.io"
+
+
 def test_a_works_calls_of_one_skill_are_known_by_their_dispatch_records(tmp_path):
     """On the canonical drive, for a forked work too, whatever the logs hold. A broken record or a stray file is no call."""
     from ouroboros.extension_surface_names import extension_name_prefix, extension_surface_name

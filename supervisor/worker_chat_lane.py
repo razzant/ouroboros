@@ -49,7 +49,7 @@ from ouroboros.consciousness_authority import wake_cause
 from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, admitted_opening
 from ouroboros.task_finalization import (TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, host_operation_reply_kwargs,
                                          register_final_answer_owed, unregistered_exception_answer)
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -1395,8 +1395,7 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inl
             "type": "direct_chat_stopped" if stopped else "direct_chat_error",
             "task_id": str(task.get("id") or ""),
             "chat_id": int(chat_id or 0),
-            "error": repr(e),
-            "traceback": str(traceback.format_exc())[:2000],
+            **error_fields(e, traceback.format_exc()),
         },
     )
     if admitted.get("activity") is not None:

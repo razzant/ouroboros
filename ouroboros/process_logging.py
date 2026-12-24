@@ -37,9 +37,8 @@ Every other record still reaches the handlers on its own thread.
 
 The hooks route an unhandled exception of a thread, or of the main thread, into
 ``logging`` instead of the interpreter's raw stderr print, so it is formatted like
-every other record (its message passes the redaction filter; the traceback itself is
-not redacted) and reaches whatever handler an operator or an in-process extension
-attached. A hook somebody installed earlier (a test runner,
+every other record (message and traceback pass the redaction filter) and reaches
+whatever handler an operator or an in-process extension attached. A hook somebody installed earlier (a test runner,
 an error-tracking SDK) still runs after ours. An exception that escapes a
 multiprocessing child's target never reaches ``sys.excepthook`` (multiprocessing
 catches it first), which is why ``worker_main`` records its own crashes.
@@ -235,7 +234,7 @@ class RecordHandoff:
     whose frames could hold a socket or an outbox while the sink waits. It queues the record without waiting. The
     writer, a daemon thread named ``name`` started by the first record and ending when the queue is empty (an idle
     process keeps none), hands each record to its logger in queue order, where the handlers' redaction filter runs
-    on the message (an exception's text is not redacted, as everywhere). Text beyond ``max_bytes`` (message and
+    on it as on any other. Text beyond ``max_bytes`` (message and
     exception text; the output relay's budget for a reader that is not reading) is dropped and counted, and the
     count reaches the log as one line at that place in the order once the writer gets there. A record whose writer
     cannot start is handled on the caller's thread, as before. An ordinary exit and the direct re-exec wait for

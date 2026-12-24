@@ -150,7 +150,7 @@ def test_no_echo_of_a_selected_value_survives_the_composed_mask(monkeypatch):
 
 def test_a_projection_failure_without_any_selected_hit_is_still_fail_closed_for_the_diagnostic_caller(monkeypatch):
     """No selected value occurs in the text (so no walk exists) and the projection fails: the durable diagnostic
-    caller withholds, while an ordinary caller of the same function keeps its established fallback and cutoff."""
+    caller withholds, while an ordinary caller of the same function keeps its established fallback."""
     from ouroboros import observability
 
     text = "an ordinary line with no credential shape at all, just words 12345\n"
@@ -160,11 +160,10 @@ def test_a_projection_failure_without_any_selected_hit_is_still_fail_closed_for_
     assert selected_value_walk(text, ("absent-selected-value-3f21",)) is None
 
     assert sanitize_tool_result_for_log(text) == text             # the ordinary caller: its own fallback
-    assert sanitize_tool_result_for_log("short") == "short"       # …and its short-text cutoff
     with pytest.raises(MaskingFailed):
         sanitize_tool_result_for_log(text, strict=True)           # the diagnostic choice: never partial output
     with pytest.raises(MaskingFailed):
-        sanitize_tool_result_for_log("short", strict=True)        # …and no cutoff to slip through it
+        sanitize_tool_result_for_log("short", strict=True)        # …at any length
     with pytest.raises(MaskingFailed):
         masked_process_text(text)                                 # the durable diagnostic path itself
     assert masked_process_or_withheld(text) == process_facts.WITHHELD_PROCESS_OUTPUT

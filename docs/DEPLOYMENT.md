@@ -896,8 +896,9 @@ deployment connects a destination of its own.
   processes. An unexpected failure — a task
   exception, a worker crash, an unhandled gateway request (HTTP 500), an
   uncaught thread exception — is a stdlib `logging` record with its traceback,
-  so a handler attached in that process receives it. Message text passes the
-  secret-redacting filter; tracebacks and structured extras do not.
+  so a handler attached in that process receives it. Message,
+  traceback and stack pass the secret-redacting filter, and so do the error and
+  traceback of the crash rows in the JSON logs; structured extras do not.
 - File collectors (OpenTelemetry Collector, Vector, Fluent Bit) can ship durable
   JSONL under `logs/` and task drives without changing Ouroboros (`docs/PERSISTENCE.md`).
   The record passport, `ouroboros/contracts/record_contract.py`, defines guaranteed
