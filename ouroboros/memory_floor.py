@@ -461,7 +461,7 @@ def measure_text(fact: Mapping[str, Any], *, parts: bool = False, pages: Optiona
     (``gate_need``: the Body Map, my memory at the gate's level, the work's room, the reply reserve) against the window,
     the ordinary need (my memory with no shortened form) under that name and the need with no memory; with ``parts``
     the measure by whose part it is (``WHOSE``), else the tool schemas and the need without them too; ``composition``
-    names my memory at the gate's level by kind (``context_view_facts.telling_parts``). ``pages``
+    names my memory at the gate's level by kind and by room (``context_view_facts.start_facts``). ``pages``
     (``unfolded_pages`` of the same snapshot) names how many unfolded pages there are and where they pile up."""
     window, gate = fact["window"], gate_need(fact)
     unfolded = pages_text(pages) if pages is not None else f"pages no part or account holds yet {fact['unfolded']:,}"

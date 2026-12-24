@@ -91,6 +91,15 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const kept = hostText.get(node);
         return kept ? (kept.markup == null ? hostBubbleText(kept.row) : kept.shown) : copyText.get(node);
     };
+    function syncCopy(node, words) {
+        const row = node.querySelector(':scope > .chat-message-actions');
+        const copy = node.querySelector(':scope > .chat-message-copy, :scope > .chat-message-actions > .chat-message-copy');
+        copyText.set(node, String(words || ''));
+        if (words && !copy) {
+            const button = chatMedia.attachCopyControl(node, copyWords(node));
+            if (button && row) row.appendChild(button);
+        } else if (!words && copy) { chatMedia.release?.(copy); copy.remove(); }
+    }
     const detailsLabel = () => tr('chat.notice.details', 'Details');
     function keepNotice(node, row, phrase, options, body, markup, shown) {
         const previous = hostText.get(node);
@@ -190,10 +199,10 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         else if (richMarkdown && bubble.dataset.pendingRow) pendingMarkup.set(bubble, rendered);
         decorateContactSource(bubble, opts.presenceContact);
         if (attachments.length) chatMedia.mountAttachments(bubble, attachments, shown);
+        if (systemType === 'peer_letter') bubble.letterCopy = (words) => syncCopy(bubble, words);
         if (!isProgress && shown) {
             // Copy preserves a notice's line, including a rich line held in its earlier language by selection.
-            copyText.set(bubble, String(shown));
-            chatMedia.attachCopyControl(bubble, copyWords(bubble));
+            syncCopy(bubble, shown);
             // What Share passes on: Ouroboros's own message, Copy's exact words (a note between works is not one).
             if (role === 'assistant' && systemType !== 'relay_entry' && !String(systemType).startsWith('peer_letter') && opts.textPlaceholder !== true) {
                 recordAnswerWords(bubble, String(shown), (close) => chatMedia.holdTransient(bubble, close));
@@ -344,19 +353,11 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
             if (authored) body.dataset.replyBody = '';
             else delete body.dataset.replyBody;
             // The mounted Copy keeps its identity, focus and in-progress gesture; its text follows this paint.
-            const child = (parent, name) => Array.from(parent.children).find(el => el.classList?.contains(name));
-            const actionsRow = child(node, 'chat-message-actions');
-            const copy = child(actionsRow || node, 'chat-message-copy');
-            copyText.set(node, String(shown));
-            if (!isProgress && shown) {
-                if (!copy) {
-                    const button = chatMedia.attachCopyControl(node, copyWords(node));
-                    if (button && actionsRow) actionsRow.appendChild(button);
-                }
-                if (role === 'assistant' && systemType !== 'relay_entry' && !String(systemType).startsWith('peer_letter') && opts.textPlaceholder !== true) {
-                    recordAnswerWords(node, String(shown), (close) => chatMedia.holdTransient(node, close));
-                }
-            } else if (copy) { chatMedia.release?.(copy); copy.remove(); }
+            syncCopy(node, !isProgress && shown);
+            if (!isProgress && shown && role === 'assistant' && systemType !== 'relay_entry'
+                    && !String(systemType).startsWith('peer_letter') && opts.textPlaceholder !== true) {
+                recordAnswerWords(node, String(shown), (close) => chatMedia.holdTransient(node, close));
+            }
             if (rewrite && richMarkdown) enhanceMarkdown(node);
             // call_card.js observes `feed` with `{ childList: true }`; keep the same node at the same index.
             if (node.classList?.contains('call-folded') && node.parentNode === feed) {

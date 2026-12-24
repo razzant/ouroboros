@@ -23,7 +23,7 @@ def test_answered_direct_task_waits_through_task_done_and_reload(subscription_ui
     ui, page = subscription_ui, subscription_ui["page"]
     task = "post-owner"
     failed_chip = page.locator(f'#chat-messages .chat-live-card[data-task-id="{task}"] [data-live-phase]').and_(
-        page.get_by_text("Failed", exact=True)
+        page.get_by_text("Stopped", exact=True)
     )
     row = {"wait_id": "post-light", "task_attempt": 1, "revision": 1, "role": "light",
            "model": "claudexor::codex=gpt-test", "source": "codex", "credential_profile_id": "personal",

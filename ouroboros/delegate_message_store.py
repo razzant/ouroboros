@@ -310,6 +310,8 @@ def start_remainder(started: tuple[set, list], seen: dict, i: int, root: Any, ro
     from ouroboros.owner_quiz import answer_card_facts
     from ouroboros.owner_relay import SOURCE_AVAILABLE, origin_files
     from ouroboros.owner_words import _chat_words, answered_card_source
+    from ouroboros.peer_letter_reply import captured as letter_capture
+    from ouroboros.peer_letter_reply import is_key as letter_key
 
     (frames, bodies), (identities, address, quote, went) = started, row[:4]
     if i not in seen:
@@ -328,7 +330,10 @@ def start_remainder(started: tuple[set, list], seen: dict, i: int, root: Any, ro
             reply = {} if words.get("reply_beside") else held.get("_owner_reply_target") or held.get("reply_to") or {}
             if target and target[0]["ref"] == reply.get("address") and SOURCE_AVAILABLE in reply and not reply.get("excerpt"):
                 target[0][SOURCE_AVAILABLE] = reply[SOURCE_AVAILABLE]
-            named = adds and (not reply or bool(target) and bool(target[0]["text"] or not (reply.get("text") or reply.get("snippet"))))
+            named = adds and (not reply or bool(target) and (letter_key(target[0].get("ref")) or bool(
+                target[0]["text"] or not (reply.get("text") or reply.get("snippet")))))
+            if target and letter_key(target[0].get("ref")):
+                target[0][SOURCE_AVAILABLE] = letter_capture(target[0]) is not None
             versions = {frame_version(words, *target[:1], identity=one) for one in named_by} if named else set()
             if adds and target and target[0].get(SOURCE_AVAILABLE) is False:
                 versions.update(reply_coverage(words, target[0], one) for one in named_by)

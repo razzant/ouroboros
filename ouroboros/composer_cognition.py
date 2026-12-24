@@ -359,9 +359,12 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
     """What a web message sent as new work starts on: the room's saved model and tier as this first acceptance reads
     them, kept on the accepted row so every later reader takes the same answer. The frame only names the choice its
     owner's pick was answered with (``composer_cognition.model_choice_token``): one that is no longer saved raises
-    ``ModelChoiceChanged``. ``None`` for a frame that asks for none, a slash command, and a Reply addressed to a
-    work (it reaches that work): none of them spends the choice."""
-    if not isinstance(token, str) or not token or text.startswith("/") or (isinstance(reply, dict) and "work_task_id" in reply):
+    ``ModelChoiceChanged``. ``None`` for a frame that asks for none and for words this chat does not answer
+    (``answered_elsewhere``): neither spends the choice. ``accepted_web_choices`` first asks whether a letter's
+    author still reads, once for the pick and the file."""
+    from ouroboros.work_reply import answered_elsewhere
+
+    if not isinstance(token, str) or not token or answered_elsewhere(text, reply):
         return None
     try:
         saved = _room_saved_choice(root, chat_id, settings=settings)
@@ -386,10 +389,15 @@ def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, se
 
 
 def accepted_web_choices(root, chat_id, text, reply, token, attachments, shown=None):
-    """The chat choice and attachment recipient share the first Send's route reading (not worker staging). An
-    original's recipient is also the model the window showed at Send (``shown``): another, or none, withholds it."""
-    if text.startswith("/") or (isinstance(reply, dict) and "work_task_id" in reply):
-        return None, None  # an addressed work's acting route is not the chat's choice
+    """A letter's live sender keeps its model, without spending the room's pick. Still pin the recipient shown for a
+    fresh original at Send: ``work_reply.reply_media_route`` requires that same destination when delivering the words."""
+    from ouroboros.peer_letter_reply import captured
+    from ouroboros.work_reply import answered_elsewhere, letter_author_reads
+
+    if answered_elsewhere(text, reply) or (token is not None and letter_author_reads(root, reply)):
+        if not captured(reply):
+            return None, None  # an ordinary work Reply uses its addressed route
+        token = None
     from ouroboros.tools.vision_media import chosen_media_route, media_uploads
 
     if not media_uploads(attachments):

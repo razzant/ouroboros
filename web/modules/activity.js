@@ -11,7 +11,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    lineReason, memberState, openWorkControls, reasonText, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, reasonText, resumeTargets, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -122,7 +122,7 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const elapsed = spent ? said(` · ${spent}`) : '';
     const truth = work && (tailOnly || PARKED_PHASES.has(a.phase)) ? workRowView(work) : null;
     const late = a.late_work && typeof a.late_work === 'object' ? lateWorkSub(a, a.late_work, truth && work) : null;
-    const own = !late && slot ? ownOutcomePhase(tailOnly ? { status: work.outcome } : a) : null;
+    const own = !late && slot ? ownOutcomePhase(tailOnly ? shownOutcome(work.outcome) : a) : null;
     const outcome = own && truth ? { ...own, secondary: truth.word } : own;
     const presence = a.kind === 'presence';
     // A Presence turn or tail-only row says its work's name, an answered root its own, another census row its producer's

@@ -10,6 +10,7 @@ import pytest
 
 from ouroboros import agent_task_pipeline as pipeline, loop, loop_transport
 from ouroboros import usage_accounting as accounting
+from ouroboros.outcome_ending import outcome_ending, stopped_by
 from ouroboros.project_dialogue import _completion_verdict, completion_status_label
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_control_id
@@ -125,8 +126,8 @@ def test_a_teardown_ending_the_provider_wait_is_the_hosts_never_the_owners(tmp_p
         assert owner_ended(stored)
 
 
-@pytest.mark.parametrize("button,word", [("stop_now", "Stopped"), ("wrap_up", "Failed")])
-def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp_path, monkeypatch, button, word):
+@pytest.mark.parametrize("button", ["stop_now", "wrap_up"])
+def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp_path, monkeypatch, button):
     from ouroboros.outcomes import public_task_result
     from ouroboros.preflight_node import resolve_node
     from ouroboros.test_evidence import diagnostic_directory, write_record
@@ -146,14 +147,17 @@ def test_accepted_provider_wait_control_survives_storage_and_both_presenters(tmp
     served = public_task_result(stored)
     assert served["completion_notice"]["provider_incident"] == "The request has no confirmed provider outcome."
     rows = [served, final["progress_meta"]]
-    assert all(completion_status_label(row, {}) == word for row in (stored, *rows))  # the raw saved record too
+    assert all(completion_status_label(row, {}) == "Stopped" for row in (stored, *rows))  # the raw saved record too
+    # One word; who ended it is the ending's own fact: the accepted Stop now, or a Wrap up the provider never let answer.
+    assert {outcome_ending(row, {}) for row in (stored, *rows)} == {"stop" if button == "stop_now" else "cut"}
+    assert stopped_by(stored) == "by my human", "the mind never reads its human's Wrap up as an accident"
     controls = []
     if button == "stop_now":
         for change in ({"cancel_origin": {**stored["cancel_origin"], "control_reason": "deadline_local"}},
                        {"cancel_origin": {**stored["cancel_origin"], "control_reason": ""}},
                        {"reason_code": "worker_crash_signal"}):
             control = {**served, **change}
-            assert completion_status_label(control, {}) == "Failed"
+            assert (completion_status_label(control, {}), outcome_ending(control, {})) == ("Stopped", "cut")
             controls.append(control)
     # Do not invent fixture-only origins: feed the actual saved/live records to JS.
     node = resolve_node()
@@ -166,7 +170,7 @@ console.log(JSON.stringify(JSON.parse(text).map(row => ({
     checked = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps(rows + controls),
                              cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=True)
     views = json.loads(checked.stdout)
-    assert [v["severity"] for v in views] == ["cancelled" if button == "stop_now" else "error"] * len(rows) + ["error"] * len(controls)
+    assert {v["severity"] for v in views} == {"cancelled"}
     assert all(v["cause"].rstrip(".") == _completion_verdict(row, {}).rstrip(".") for v, row in zip(views, rows + controls))
     write_record(diagnostic_directory(tmp_path / "proof", "owner-provider-stop") / f"{button}.json",
                  {"stored": stored, "final": final, "js": views, "accepted": accepted})

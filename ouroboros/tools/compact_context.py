@@ -10,6 +10,7 @@ import math
 import threading
 from collections import Counter
 from dataclasses import asdict
+from itertools import accumulate
 from pathlib import Path
 from typing import List
 
@@ -593,11 +594,14 @@ def publish_context_observation(ctx, observation, connection_ctx=None):
 
 
 def _ordinary_memory(ctx, observed, *, continuation_page):
-    """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs."""
+    """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs. It opens with my
+    memory by room at the gate's level, a room a line, before the map of the ordinary view."""
     from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
+    from ouroboros.context_view_facts import ROOMS_BASIS, gate_ledger, heaviest_rooms
     from ouroboros.memory_view_job import view_sha256
     from ouroboros.memory_form_facts import ordinary_composition
     from ouroboros.memory_floor import FORMS_VERSION
+    from ouroboros.tool_capabilities import tool_result_limit
 
     plan = getattr(ctx, "context_fit_plan", None)
     snapshot = getattr(getattr(plan, "core", None), "memory_view", None)
@@ -637,7 +641,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
     snapshot_sha = (saved["identity"]["snapshot_sha256"] if saved and
                     saved["identity"]["core_sha256"] == plan.core_sha256 else
                     view_sha256(snapshot))
-    identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 2}
+    identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 3}
     if saved and all(saved["identity"].get(key) == value for key, value in identity.items()):
         if not continuation_page:
             try:
@@ -663,16 +667,24 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
                       "allowance": max_room.get("allowance") if isinstance(max_room, dict) else None,
                       "basis": "Raw story/room and room identity only; calibrated need is not compared."}
         identity.update(role=snapshot.spec.role, room_id=snapshot.spec.room_id)
-        document = {"schema_version": identity["map_version"], "identity": identity, "captured_max_room": max_room,
-                    "max_room_comparison": comparison, **composition}
-        data = (json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        rooms = (gate_ledger(plan.core, snapshot) or ((), (), None))[2]  # None: not measured, never an empty table
+        document = {"rooms_basis": ROOMS_BASIS, "schema_version": identity["map_version"], "identity": identity,
+                    "captured_max_room": max_room, "max_room_comparison": comparison, **composition}
+        table, rest = ([json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rooms or ()],
+                       json.dumps(document, ensure_ascii=False, separators=(",", ":")))
+        data = (('{"rooms":[\n' + ",\n".join(table) + "\n]," + rest[1:] if table else rest) + "\n").encode("utf-8")
         roots = dict.fromkeys((Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root).resolve(),
                                Path(ctx.drive_root).resolve()))
         for root in roots:
             source = store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
                                              source_id="ordinary-memory", data=data, extension="json")
         read_actor_source_bytes(Path(ctx.drive_root), ctx.task_id, source)
-        result = {"identity": identity, "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
+        page = sum(size <= tool_result_limit("compact_context") for size in accumulate(map(len, table)))  # rows one page holds
+        read = {"tool": "read_file", "arguments": {**source["read"]["arguments"], "start_line": 2, "max_lines": max(1, page)}}
+        by_room = {"count": sum(row["room_id"] is not None for row in rooms), "table_lines": [2, 1 + len(table)],
+                   "heaviest": heaviest_rooms(rooms), "basis": ROOMS_BASIS, "read": read} if table else {"status": "unavailable"}
+        result = {"identity": identity, "rooms": by_room,
+                  "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
                   "max_room_comparison": comparison, "source": source,
                   "basis": "ordinary; additive escaped chars, two block roundings, no floor note or savings estimate"}
         publish(result)
@@ -1303,8 +1315,8 @@ def get_tools() -> List[ToolEntry]:
                     "type": "object",
                     "properties": {
                         "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms (none in native review); restore_view_address: whole note; next boundary. mode:max asks Max back from a window's Low. Main: no note with selectors except fold_last_n/untold owner duties. Receipt estimates reread; later uncached input."},
-                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
+                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, unit IDs/eligibility, my memory by room, restore_checkpoint, schema names; no mutation."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Zero-based inspection row; next_offset has more."},
                         "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
                         "working_note": {"type": "string", "description": "Comes back into your window, signed as your note; no card or chat shows it as your words. For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
                         "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},

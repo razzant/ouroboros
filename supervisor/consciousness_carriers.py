@@ -122,6 +122,12 @@ def observed_stop_here(drive_root) -> bool | None:
     return clock.stopped_here(drive_root) if clock is not None else None
 
 
+def observed_allowance(drive_root) -> dict | None:
+    """The allowance window the bound clock shows a polled page now (``polled_allowance``); None as above."""
+    clock = _local_clock()
+    return clock.polled_allowance(drive_root) if clock is not None else None
+
+
 def _stopped_here(drive_root) -> bool:
     return observed_stop_here(drive_root) is True
 

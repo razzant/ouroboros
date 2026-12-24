@@ -459,16 +459,15 @@ def _outcome(row: Mapping[str, Any]) -> str:
 
 
 def shown_outcome(row: Mapping[str, Any]) -> str:
-    """The settled word a work says beside ``Finalizing…``: its stored lifecycle, except where its card's status
-    fold reads otherwise (``outcome_phase``): a turn its author or owner stopped reads ``cancelled``, and a failed
-    record whose model answer was delivered before its finalization was cut reads ``completed``."""
+    """The settled word a work says beside ``Finalizing…``, in lifecycle terms but by its card's own fold
+    (``outcome_phase``): ``cancelled`` for work that was stopped or cut off, ``failed`` only for a result that was
+    checked and not accepted, else ``completed``, an answer delivered before its finalization was cut included."""
     status = _outcome(row)
     if status in {"completed", "failed"}:
         from ouroboros.project_dialogue import outcome_phase
 
         phase = outcome_phase({**row, "root_phase_checkpoint": {}}, {})
-        if phase == "cancelled" or (status == "failed" and phase in {"done", "warn"}):
-            return "cancelled" if phase == "cancelled" else "completed"
+        return {"cancelled": "cancelled", "error": "failed", "working": status}.get(phase, "completed")
     return status
 
 

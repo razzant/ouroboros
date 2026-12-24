@@ -1017,8 +1017,15 @@ def test_production_custom_none_text_is_semantic_success(monkeypatch):
     assert_openai_canary_usage(usage, model)
 
 
-@pytest.mark.parametrize("call_ids", [["call-b"], ["call-b", "call-a"]], ids=["single", "multiple"])
-def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypatch, call_ids):
+@pytest.mark.parametrize(
+    ("call_ids", "leading_opaque"),
+    [
+        pytest.param(["call-b"], False, id="single"),
+        pytest.param(["call-b", "call-a"], False, id="multiple"),
+        pytest.param(["call-b"], True, id="idless-then-tool-bound"),
+    ],
+)
+def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypatch, call_ids, leading_opaque):
     """Follow synthetic OpenRouter records through both turns of the real canary."""
     import httpx
 
@@ -1029,8 +1036,8 @@ def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypat
     nonce = "gemini-replay"
     arguments = delegate_start_canary_arguments(nonce)
 
-    # The detail index can repeat. Text fragments join, while the opaque
-    # records retain their individual call IDs and arrival order.
+    # Text fragments join even at a repeated index. Opaque records retain
+    # arrival order and individual metadata even when their payloads match.
     common = {"format": "google-gemini-v1", "index": 0}
     text = {**common, "type": "reasoning.text"}
     expected = [{**text, "text": "part one, part two"}]
@@ -1038,8 +1045,13 @@ def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypat
         {"role": "assistant", "reasoning_details": [{**text, "text": "part one, "}]},
         {"reasoning_details": [{**text, "text": "part two"}]},
     ]
+    opaque = {**common, "type": "reasoning.encrypted"}
+    if leading_opaque:
+        expected.append({**opaque, "data": "fixture-0"})
+        deltas.append({"reasoning_details": [expected[-1]]})
     for index, call_id in enumerate(call_ids):
-        detail = {**common, "type": "reasoning.encrypted", "id": call_id, "data": f"fixture-{index}"}
+        detail_index = index + 1 if leading_opaque else 0
+        detail = {**opaque, "index": detail_index, "id": call_id, "data": f"fixture-{index}"}
         call = dict(_canonical_canary_call(call_id, arguments), index=index)
         expected.append(detail)
         deltas.append({"reasoning_details": [detail], "tool_calls": [call]})

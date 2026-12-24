@@ -564,6 +564,7 @@ class OwnerSafetyModelRequest(TypedDict):
 
 class OwnerSafetyModelResponse(SettingsReceipt):
     ok: bool
+    warnings: NotRequired[List[str]]  # the review pool's, as in ``SettingsSaveResponse``
 
 
 class OwnerEnabledRequest(TypedDict):
@@ -605,6 +606,7 @@ class RecentWake(_RecentWakeIdentity):
     rounds: NotRequired[Optional[int]]
     checks: List[RecentWakeCheck]
     said_owner: NotRequired[bool]
+    spoke_elsewhere: NotRequired[bool]  # a quiet wake that answered someone in another place: never labelled "no message"
     accounted_upper_bound_usd: NotRequired[Optional[float]]
     accounted_upper_bound_usd_with_children: NotRequired[Optional[float]]
     cost_presentation: NotRequired[Optional[CostPresentation]]

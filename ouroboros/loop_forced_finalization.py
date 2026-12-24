@@ -26,6 +26,7 @@ import pathlib
 import queue
 
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from ouroboros import delivery_seal
 from ouroboros.deadline_utils import owner_deadline_exhausted
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros._usage_wait import receiver_abandonable
@@ -64,10 +65,10 @@ log = logging.getLogger("ouroboros.loop")
 def _loop():
     """The parent loop module, read at call time.
 
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
+    Shared loop names stay monkeypatch-addressable at their historical
+    ``ouroboros.loop`` bindings (tests rebind them there): each is resolved
+    through the module instead of a from-import's frozen object. The root
+    seal's release is called, and patched, directly at ``delivery_seal``.
     """
     from ouroboros import loop
 
@@ -835,7 +836,7 @@ def _drain_forced_owner_directives(
     if after <= before:
         return "carried" if controls.get("owner_carried_addressed") else False
     if getattr(tools._ctx, "_task_acceptance_sealed_fence_token", None):
-        _loop()._release_for_owner_followup(tools._ctx, llm_trace)
+        delivery_seal._release_for_owner_followup(tools._ctx, llm_trace)
     _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     return True
 
