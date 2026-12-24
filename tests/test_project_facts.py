@@ -117,6 +117,20 @@ def test_minted_id_leaves_clean_ascii_names_and_the_hash_fallback_alone():
     assert sanitize_project_id("ML Conf 2 доклад Ouroboros") == "ml-conf-2--------ouroboros"
 
 
+@pytest.mark.parametrize("first, second, same", [
+    ("Garden Notes", " garden -- notes ", True),
+    ("Київ", "Київ", True),
+    ("Київ", "Львів", False),
+    ("x" * 80, "X" * 80, True),
+    ("x" * 64 + " one", "x" * 64 + " two", False),  # one id, two names
+    ("", "", False),
+])
+def test_same_project_name_reads_past_the_id(first, second, same):
+    from ouroboros.project_facts import same_project_name
+
+    assert same_project_name(first, second) is same_project_name(second, first) is same
+
+
 def test_sanitize_project_id_is_path_safe():
     assert "/" not in sanitize_project_id("a/b/../c")
     assert sanitize_project_id("..") == ""

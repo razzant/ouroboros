@@ -1307,7 +1307,7 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
     // and its words, and what its time stands for.
     const said = (row) => {
         const summary = projectActivityIndex.byChat.get(String(row.chat_id)) || IDLE_SUMMARY;
-        return { name: String(row.name || ''), status: { view: markView({ mark: summary.mark, owner: summary.owner,
+        return { name: String(row.name || ''), name_is_fallback: row.name_is_fallback, status: { view: markView({ mark: summary.mark, owner: summary.owner,
             unread: row._unread }), word: summary.word, text: markWords(summary, row._unread) }, when: whenWords(row) };
     };
     const kebab = item.querySelector('.nav-project-kebab');

@@ -88,7 +88,7 @@ def test_a_resumed_turn_may_still_reply_about_what_it_sent_only_as_the_same_task
 
 
 @pytest.mark.parametrize("arguments,asked", [
-    ({"project_name": "Dinosaurs"}, "new project 'Dinosaurs'"), ({"source": "orchard-notes"}, "project 'orchard-notes'"),
+    ({"project_name": "Dinosaurs"}, "project 'Dinosaurs'"), ({"source": "orchard-notes"}, "project 'orchard-notes'"),
     ({"source": "orchard-notes", "destination": "owner", "owner_quote": "held"}, "project 'orchard-notes'"),
     ({}, "the main chat")], ids=["name", "source", "private source", "nothing"])
 def test_a_queued_start_names_what_was_requested_as_a_request(tmp_path, monkeypatch, arguments, asked):

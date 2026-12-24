@@ -460,7 +460,7 @@ def test_a_row_that_exists_never_takes_a_starts_model(room):
     assert json.loads((root / "state/projects.json").read_text(encoding="utf-8")) == before
     projects.begin_project_deletion(root, "alpha")
     closing = _registry_row(root, "alpha")
-    with pytest.raises(ValueError, match="permanently reserved"):
+    with pytest.raises(RuntimeError, match="permanently reserved"):
         projects.create_project(root, "alpha", initial_choice=assigned)
     assert _registry_row(root, "alpha") == closing
 

@@ -153,7 +153,7 @@ def wait_for_promotion_admission(
                 return {
                     **admission,
                     "task_status": str(result.get("status") or ""),
-                    "effective_project_id": str(result.get("project_id") or ""),
+                    "effective_project_id": str(admission.get("project_id", result.get("project_id")) or ""),
                     "asked_project_id": str((result.get("promotion_intent") or {}).get("project_id") or ""),
                     **(admitted_files(result) if status == "scheduled"
                        or admission.get("queue_snapshot_persisted") is True else {}),

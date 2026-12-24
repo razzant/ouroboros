@@ -124,7 +124,7 @@ def test_a_start_is_answered_at_once_and_its_landing_carries_what_admission_knew
     answer = _start_task(ctx, "Draw the east case.", title="East case", project_name="Moth Hall")
     [event] = desk.lane
     tid = event["task_id"]
-    assert answer.startswith(f'Queued to start: separate task {tid} "East case" for new project \'Moth Hall\'; '
+    assert answer.startswith(f'Queued to start: separate task {tid} "East case" for project \'Moth Hall\'; '
                              "its whole assignment is saved."), answer
     assert "here while this work runs, later to its room or its result." in answer and "Not confirmed" not in answer
     assert desk.owed() == {} and load_task_result(desk.root, tid)["promotion_intent"]["objective"] == "Draw the east case."
