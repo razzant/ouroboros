@@ -9,6 +9,7 @@ as the owner's own message in the card's chat.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
@@ -216,6 +217,16 @@ def test_form_values_accept_json_scalars(tmp_path, decide):
                        "values": {"from": 3, "to": None}})
     assert response.status_code == 200
     assert load_card(tmp_path, card["card_id"])["submissions"][0]["values"] == {"from": 3, "to": None}
+
+
+def test_a_label_that_spells_a_command_is_a_press_also_on_a_card_of_no_task(tmp_path, decide):
+    """The label is its author's words: they reach the conversation and Panic's door never hears them."""
+    card = write_card(tmp_path, chat_id=1, task_id="", title="Console", fallback_text="Stop", kind="components",
+                      body={"components": [{**ACTION, "label": "/panic"}], "data": {}})
+    decide.bridge.panic = SimpleNamespace(request=lambda *_a, **_k: pytest.fail("a card's label stopped everything"))
+    response = decide({"request_id": "r1", "revision": 1, "decision_id": f"card:{card['card_id']}:book"})
+    assert response.status_code == 200 and response.json()["delivery"] == "forwarded", response.text
+    assert decide.bridge._inbox.get_nowait()["text"] == "/panic"
 
 
 def test_widget_and_app_cards_have_no_host_drawn_controls(tmp_path, decide):
