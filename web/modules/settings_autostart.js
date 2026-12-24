@@ -1,5 +1,5 @@
 import { apiClient } from './api_client.js';
-import { asWritten, fmt, tx } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { setInlineStatus } from './ui_primitives.js';
 
 /* Host computer › Start and background: two host switches that act at once through the host's own endpoints, never
@@ -39,7 +39,7 @@ function bindHostToggle({ container, box, status, notes, noun, read, write, onPa
         container.hidden = !known;
         box.checked = state === 'on';
         box.disabled = state === 'unavailable';
-        const note = known ? (reason ? asWritten(reason) : notes[state]) : '';  // the host's own words
+        const note = known ? (reason || notes[state]) : '';
         if (state === 'unavailable') paintNote(status, note);
         else setInlineStatus(status, note, note ? 'warn' : 'muted');
         shown = known ? { state, note } : null;
