@@ -50,7 +50,7 @@ from ouroboros.tools.process_facts import (
     receipt_line_safe, redact_process_data, record_runtime_selection, selected_process_environment,
 )
 from ouroboros.tools.shell_process import CommandAdmissionClosed, CommandStopped, _oom_note, command_start_refusal, command_timeout_for_call, start_refused_result, turn_stop_reader
-from ouroboros.utils import path_for_prose, utc_now_iso
+from ouroboros.utils import path_for_prose, sha256_text, utc_now_iso
 
 # The typed process facts a run-kind receipt DISCLOSES (D6/R4). `duration_ms` —
 # always, for every run-kind check: a 9ms SIGKILL and a 5-minute honest red are
@@ -211,6 +211,11 @@ def _readonly_verification_refusal(ctx: ToolContext, kind: str) -> str:
         "⚠️ LOCAL_READONLY_SUBAGENT_BLOCKED: this profile may record only a "
         "delegation_zero_run receipt before its selected physical leaf starts."
     )
+
+
+def _kept_claim_id(claim: str) -> str:
+    """The claim a receipt is keyed by: a long one keeps a digest of the whole, so two that begin alike stay two."""
+    return claim if len(claim) <= 120 else f"{claim[:103]}…{sha256_text(claim)[:16]}"
 
 
 def _expected_operand_error(kind: str, match_mode: str, expected: Any) -> str:
@@ -735,7 +740,7 @@ def _record_delegation_zero_run(
         "ts": utc_now_iso(),
     }
     if crit := str(criterion_id or "").strip():
-        receipt["criterion_id"] = crit[:120]
+        receipt["criterion_id"] = _kept_claim_id(crit)
     try:
         from ouroboros import delegate_custody as custody
         from ouroboros.delegate_recovery import unsettled_start_ids
@@ -924,7 +929,7 @@ def _verify_and_record(
     receipt: dict[str, Any] = {"tool": "verify_and_record", "contract_kind": kind, "expected": expected_s, "expected_match": match_mode, "ts": utc_now_iso()}
     crit = str(criterion_id or "").strip()
     if crit:
-        receipt["criterion_id"] = crit[:120]
+        receipt["criterion_id"] = _kept_claim_id(crit)
     # v6.54.4 criterion provenance (FLAG-ONLY, status never changes): where did
     # this success criterion come from — stated by the task, or synthesized by
     # the agent? agent_defined receipts surface to the acceptance reviewer and

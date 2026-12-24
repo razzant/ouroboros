@@ -554,6 +554,8 @@ def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
 
     named = {**shows, "cwd": "one", "criterion_id": "kind"}
     assert reds("one-named-claim", named, {**named, "expected": "red"})[0] == 0
+    longer = {**named, "criterion_id": "the page " * 20 + "loads"}
+    assert reds("two-long-claims", longer, {**longer, "criterion_id": longer["criterion_id"] + " fast", "expected": "red"})[0] == 1
     assert reds("again", {**shows, "cwd": "one"}, ("one/kind", "green"), {**shows, "cwd": "one"})[0] == 0
     assert reds("other-order", {**pair, "artifact_paths": ["a", "b"]}, ("b", "1"), {**pair, "artifact_paths": ["b", "a"]})[0] == 0
     slow = [sys.executable, "-c", "import os, time; time.sleep(0 if os.path.exists('ready') else 30)"]
