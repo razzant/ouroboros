@@ -1135,7 +1135,7 @@ def test_a_save_that_does_not_read_back_keeps_the_copy_and_is_never_overwritten(
 
 @pytest.mark.parametrize("obstacle, reason", [
     ("owner_live", "capture_unproven"), ("start_pending_elsewhere", "run_open"), ("run_open_elsewhere", "run_open"),
-    ("run_closed_without_a_terminal", "run_open"), ("pseudo_owner", "capture_unproven"), ("remote_seat", "capture_unproven"),
+    ("run_closed_without_a_terminal", "run_fate_unknown"), ("pseudo_owner", "capture_unproven"), ("remote_seat", "capture_unproven"),
     ("no_frozen_tree", "capture_unproven"), ("no_operation_named", "capture_unproven"),
     ("unfinished_materialization", "capture_unproven"), ("held_for_continuation", "capture_unproven"),
     ("inside_the_term", "younger_than_retention"), ("owner_keep", "owner_keep")])
@@ -1221,6 +1221,51 @@ def test_the_start_that_could_still_bind_a_run_is_recorded_under_the_copys_own_t
         "run_id": "", "invocation_id": f"inv-{TASK}", "task_id": TASK, "reason": "refused", "definite": True,
         "surface": "multi_model_review", "slot_id": "seat"})
     assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["released"] == 1 and not area.exists()
+
+
+@pytest.mark.parametrize("fate", ["accepted", "unknown", "task_lives", "review_runs_on"])
+def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, monkeypatch, fate):
+    """The server's pass over real custody (#5843). The engine is asked about a start that lost its answer once its task
+    and every review operation of it are over. An accepted run is bound, the sweep settles it, and its copy goes, saved.
+    What the engine does not know keeps the copy whatever its age, counted apart with the oldest such start's date."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_custody_reconcile as reconcile
+    from tests._delegated_transport_shared import Engine
+    from tests.test_review_checkout_retirement import _alive_controller
+
+    root, area, operation = _kept_copy(tmp_path)
+    engine, request = Engine(tmp_path), {"prompt": "review", "mode": "ask", "access": "readonly"}
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    for token in ("inv-1", "inv-2"):
+        assert custody.record_start_requested(
+            root, run_id="", task_id=TASK, invocation_id=token, idempotency_key=token, operation_id=f"op-{token}",
+            request=request, execution_root=str(area), surface="plan_review", slot_id="seat", route="some-route",
+            source="review_substrate", handshake_store_id=engine.store, store_identity_unproven=True)
+        if fate != "unknown":
+            engine.accept(token, request, state="succeeded")
+    running = {"review_operations": {"op": {"state": "dispatched", "controller": _alive_controller()}}}
+    seed_result(root, TASK, {"status": "completed", **(running if fate == "review_runs_on" else {})})
+
+    def server_pass():
+        live = {TASK} if fate == "task_lives" else set()
+        return rp.prune_in_turns(root, lambda: live, 600, now=time.time() + LATER)
+
+    first, asked = server_pass(), len(engine.lookups)
+    assert (first["released"], first["errors"], engine.creates) == (0, [], []) and (area / "note.txt").is_file()
+    custody.reconcile_orphaned_runs(root, set(), gateway_factory=engine.gateway)  # the custody pass's part
+    second = server_pass()
+    assert len(engine.lookups) == asked == (2 if fate in ("accepted", "unknown") else 0)
+    if fate == "accepted":
+        assert _held(first) == ["run_open"] and second["released"] == 1 and not area.exists()
+        receipt = rc._receipt(root, TASK, operation)
+        assert receipt["status"] == "retained" and "auto_captured" not in receipt, "the capture any finished run gets"
+        assert b"+a new file" in (Path(receipt["evidence_dir"]) / "delta.patch").read_bytes()
+        return
+    oldest = custody.invocation_record(root, "inv-1")["requested_at"]
+    assert first["holds"] == second["holds"] == [{
+        "class": "run_fate_unknown", "count": 1, "example": area.parent.name, "since": oldest} if fate == "unknown" else {
+        "class": "run_open", "count": 1, "example": area.parent.name}]
+    assert {row["invocation_id"] for row in custody.pending_invocations(root)} == {"inv-1", "inv-2"} and area.is_dir()
 
 
 @pytest.mark.parametrize("obstacle, reason", [

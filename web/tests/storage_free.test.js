@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CAUSES, EMPTY_LIST, KEPT_REASONS, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, confirmCopy, doneSentences, doorOffered, freeSum, goLabel, holdsPhrase, manualConfirmCopy, manualFacts, manualKnown, manualOf, namesPending, notStarted, resultSentences, savedGroups, sumComplete, trayHtml, trayState } from '../modules/storage_free.js';
+import { whenLabel } from '../modules/storage_format.js';
 
 // Text is escaped through document.createElement, as a browser's innerHTML does.
 globalThis.document = globalThis.document || {
@@ -552,7 +553,7 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'task_result_unreadable', 'unread_mailbox_unreadable', 'record_unreadable', 'review_state_unreadable', 'marker_unreadable',
     'capture_unproven', 'capture_incomplete', 'retained_process_environment', 'undeclared_environment', 'producer_retained',
     'changed', 'nothing_unsaved', 'nested_repository', 'commits_unprotected', 'unproven_excluded_inputs', 'owner_keep',
-    'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
+    'generation_closed', 'in_use', 'run_open', 'run_fate_unknown', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
     'younger_than_retention', 'no_call_records', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
     'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
     'owner_receipt_owed',
@@ -571,6 +572,13 @@ test('every exact cause reads its own words from the one map, the same in the Fr
     const tray = resultSentences(free('done', { run: run({ kept: [{ reason: 'in_use', count: 1, causes: [{ cause: 'some_new_hold', count: 1 }] }] }) })).rest.join(' ');
     assert.match(tray, /1 was kept: 1 still in use \(some_new_hold\)\./);
     assert.equal(holdsPhrase({ holds: [{ class: 'some_new_hold', count: 1 }] }, NOW), 'holding 1: 1 some new hold');
+});
+
+test('a hold only its owner can end is said with its own age, not only the line’s earliest date', () => {
+    const holds = [{ class: 'run_fate_unknown', count: 76, since: '2026-10-27T09:00:00Z' }, { class: 'run_open', count: 9, since: '2026-10-01T09:00:00Z' }];
+    const said = holdsPhrase({ holds, held_since: holds[1].since }, NOW);
+    assert.ok(said.includes(`76 ${CAUSES.run_fate_unknown} (the oldest from ${whenLabel(holds[0].since, NOW)})`), said);
+    assert.ok(said.endsWith(`9 ${CAUSES.run_open}`), said);
 });
 
 test('a saved state the queue holds is said true whether a work may load it or the queue could not be read', () => {

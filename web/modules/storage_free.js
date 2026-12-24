@@ -155,6 +155,7 @@ export const CAUSES = {
     owner_unproven: 'its owning task could not be established',
     not_proven_over: 'the task is not proven over (running, paused or with a live process)',
     run_open: 'a run of the task has not finished', seat_open: 'a reviewer seat still holds it', seat_busy: 'the reviewer seat is busy',
+    run_fate_unknown: 'the engine cannot say what became of a reviewer’s run',
     copy_registered: 'the copy is still registered', copy_present: 'the copy still exists',
     artifacts_not_terminal: 'the task’s files are still being saved', child_drive_mismatch: 'the task record names another folder',
     artifact_source_mismatch: 'a saved artifact differs from its source', not_own_drive: 'the folder is not its task’s own',
@@ -197,7 +198,10 @@ export function holdsPhrase(fact, now) {
     // A hold whose count is unknown (`null`: what it keeps was never listed) is said by its reason alone, never a number.
     const unknown = Array.isArray(fact.holds) ? fact.holds.filter((hold) => hold && hold.class && hold.count === null) : [];
     const held = holds.length ? holds.reduce((sum, hold) => sum + hold.count, 0) : (fact.held > 0 ? fact.held : 0);
-    const words = (hold) => (causeWords(hold.class) ? fmt(causeWords(hold.class)) : String(hold.class || '').replace(/_/g, ' '));
+    const said = (hold) => (causeWords(hold.class) ? fmt(causeWords(hold.class)) : String(hold.class || '').replace(/_/g, ' '));
+    // No pass ends this hold; what may be done about it is judged by its age, so the class's own date is said beside its count.
+    const words = (hold) => (hold.class === 'run_fate_unknown' && hold.since
+        ? fmt('{reason} (the oldest from {when})', { reason: said(hold), when: whenLabel(hold.since, now) }) : said(hold));
     const parts = unknown.map((hold) => (hold.since ? fmt('held since {when}: {reason}', { when: whenLabel(hold.since, now), reason: words(hold) })
         : fmt('held: {reason}', { reason: words(hold) })));
     if (held > 0) {

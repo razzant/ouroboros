@@ -1465,6 +1465,105 @@ def test_a_review_seat_whose_read_is_refused_sends_nothing_where_its_store_permi
     assert c.invocation_record(tmp_path, "inv-seat")["state"] == "pending"
 
 
+# -- a review's start whose task is over: no panel is left to rejoin it (#5843) -----------------------------------
+
+LEFT = {"prompt": "review this", "mode": "ask", "access": "readonly"}
+
+
+def _left_start(root, token="left", *, task="t-ended", request=LEFT, source="review_substrate"):
+    assert c.record_start_requested(
+        root, run_id="", task_id=task, root_task_id=task, invocation_id=token, idempotency_key=token, request=request,
+        route="some-route", project_id="", project_owned=False, source=source, surface="plan_review", slot_id="seat",
+        operation_id=f"op-{token}", handshake_store_id="store-a", store_identity_unproven=True)
+
+
+def _look(root, monkeypatch, engine, *, live=(), admitted=lambda: True):
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(root, "t-ended", "completed", result="done")
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    return reconcile.look_up_ended_review_starts(root, lambda task: task in live, admitted)
+
+
+def test_an_ended_reviews_accepted_start_is_bound_once_and_settled_by_the_sweep(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    _left_start(tmp_path)
+    run = engine.commands[engine.accept("left", LEFT, state="succeeded")]["run"]
+    assert _sweep(tmp_path, engine) == [] and engine.lookups == [], "the sweep leaves a review's start to its panel"
+
+    bound, = _look(tmp_path, monkeypatch, engine)
+    assert (bound["action"], bound["run_id"]) == ("accepted_start_bound", run)
+    assert c.pending_invocations(tmp_path) == [] and not current.run(tmp_path, run).settled
+    assert _look(tmp_path, monkeypatch, engine) == []
+    outcome, = _sweep(tmp_path, engine)
+    held = current.run(tmp_path, run)
+    assert outcome["settled"] and held.terminal_state == "succeeded" and held.cost_usd == 0.25 and held.review_owned
+    assert len(engine.lookups) == 1 and engine.creates == engine.cancels == []
+
+
+@pytest.mark.parametrize("request_body, answer, reason", [
+    (LEFT, None, "accepted_start_not_found"),
+    (LEFT, PREDECESSOR_NOT_RETAINED, "accepted_start_refused"),
+    (LEFT, (404, None), "accepted_start_unsupported"),
+    ({**LEFT, "_thread_id": "th-1"}, (200, {"status": "turn_only", "storeId": "store-a", "threadId": "th-1",
+                                            "turnId": "tn-1", "runId": None, "enqueueError": ENQUEUE_ERROR}),
+     "accepted_turn_without_run")], ids=["not_found", "refused", "unsupported", "turn_without_run"])
+def test_an_answer_that_leaves_an_ended_reviews_start_unknown_stands_until_another_engine_serves(
+        tmp_path, monkeypatch, request_body, answer, reason):
+    """No such answer closes the start, whatever its age: it stays pending with what the engine said, read once and not
+    asked for again while the same store and engine release serve. Another release or store is asked once more."""
+    from tests import _delegated_transport_shared as transport
+
+    engine = Engine(tmp_path)
+    engine.answer = answer
+    _left_start(tmp_path, request=request_body)
+    for _pass in range(3):
+        assert _look(tmp_path, monkeypatch, engine) == []
+    assert len(engine.lookups) == 1 and engine.creates == []
+    row, = c.pending_invocations(tmp_path)
+    said = row["start_lookup"]
+    assert (said["store_id"], said["engine_version"], said["reason"]) == ("store-a", transport.CLAUDEXOR_MIN_VERSION, reason)
+    assert said["requested_at"] == c.invocation_record(tmp_path, "left")["requested_at"] < said["ts"]
+    assert c.invocation_record(tmp_path, "left")["state"] == "pending" and _rows(tmp_path, c.START_FAILED, "left") == []
+    current.rebuild(tmp_path, replace=True)
+    assert c.pending_invocations(tmp_path) == [row], "the retained chain says the same"
+
+    monkeypatch.setattr(transport, "CLAUDEXOR_MIN_VERSION", "99.0.0")
+    for store, asked in (("store-a", 2), ("store-b", 3), ("store-b", 3)):
+        engine.store = store
+        assert _look(tmp_path, monkeypatch, engine) == [] and len(engine.lookups) == asked
+
+
+def test_a_lookup_nobody_answered_is_not_remembered(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    _left_start(tmp_path)
+    run = engine.commands[engine.accept("left", LEFT, state="succeeded")]["run"]
+    engine.answer = (503, {"code": "daemon_busy", "message": "busy"})
+    assert _look(tmp_path, monkeypatch, engine) == [] and "start_lookup" not in c.pending_invocations(tmp_path)[0]
+    engine.answer = None
+    bound, = _look(tmp_path, monkeypatch, engine)
+    assert bound["run_id"] == run
+
+
+def test_only_the_starts_of_ended_reviews_are_asked_for_the_lightest_first(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    for token, facts in (("living", {"task": "t-living"}), ("ordinary", {"source": "delegated_subagent"})):
+        _left_start(tmp_path, token, **facts)
+        engine.accept(token, LEFT)
+    assert _look(tmp_path, monkeypatch, engine, live={"t-living"}) == [] and engine.lookups == []
+    assert {row["invocation_id"] for row in c.pending_invocations(tmp_path)} == {"living", "ordinary"}
+
+    _left_start(tmp_path, "heavy", request={**LEFT, "prompt": "review this " * 500})
+    _left_start(tmp_path, "light")
+    before = len(engine.paths)
+    assert _look(tmp_path, monkeypatch, engine, admitted=lambda: False) == [] and len(engine.paths) == before
+    admitted = iter([True, True, True, False])  # the engine, the living task's start, the lightest; then the pass ends
+    assert _look(tmp_path, monkeypatch, engine, admitted=lambda: next(admitted)) == []
+    assert [key for _route, key, _body in engine.lookups] == ["light"]
+    assert _look(tmp_path, monkeypatch, engine) == []
+    assert [key for _route, key, _body in engine.lookups] == ["light", "heavy"]
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_an_accepted_continuation_is_collected_after_its_window_closed_and_its_checkout_went(
         tmp_path, monkeypatch, fake_route, supported):

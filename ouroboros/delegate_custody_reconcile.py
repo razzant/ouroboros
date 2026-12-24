@@ -340,8 +340,8 @@ def reconcile_orphaned_runs(
         # pace; an owed one is paced where it is resolved (``_reconcile_engine``).
         return not is_remote_ref(recorded_ref(record)) or owed(record) or lookup_due(record)
 
-    # A review surface's pending invocation belongs to its panel, which rejoins it by
-    # its exact key (#1006): this sweep would only re-report "retained" every pass.
+    # A review surface's pending invocation belongs to its panel, which rejoins it by its exact key (#1006): this
+    # sweep would only re-report "retained" every pass. Once its task is over: ``look_up_ended_review_starts``.
     held = [record for record in unbound
             if record["task_id"] and not _custody().review_owned_source(record.get("source"))]
     # A remote start Emergency Stop owes a stop is resolved whoever owns it (a review panel's too), and never
@@ -405,6 +405,75 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
             drive_root, [], engine_factory(ref, attach_only_gateway, attach=False), None, [],
             deliberate_terminal="", live_task_ids=None, recoverable_handles=(),
             replay_pending=None, watched=bound, observe_pending=lambda: True, settle_claims=True))
+    return outcomes
+
+
+# The answers that leave a start unknown for as long as the same store and engine release serve. Any other miss (a
+# transport fault, a body unreadable now, a binding that did not land) is no answer: the next pass asks again.
+_LEAVES_UNKNOWN = frozenset({"accepted_start_not_found", "accepted_start_refused", "accepted_start_unsupported",
+                             "accepted_start_store_mismatch", "accepted_turn_without_run", "engine_claim_store_mismatch"})
+
+
+def _review_over(drive_root: Any, task_id: str, live: Callable[[str], Any]) -> bool:
+    """Whether nobody is left to rejoin a review start of TASK_ID or still send it: the task is proven over, by the proof
+    its review copies go by, and no review operation of it runs on in any process. What cannot be read proves nothing."""
+    from ouroboros.review_operation import task_has_live_review_operation
+    from ouroboros.subagent_worktrees import _task_proven_over
+
+    try:
+        return _task_proven_over(task_id, drive_root, live) and not task_has_live_review_operation(drive_root, task_id)
+    except Exception:
+        return False
+
+
+def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], admitted: Callable[[], bool]) -> List[Dict[str, Any]]:
+    """Ask the engine what became of the REVIEW-owned starts whose answer was lost and whose task is over (#5843).
+
+    The sweep leaves a review's start to its panel, which rejoins it by its key (#1006). A task that ended leaves no panel
+    (``_review_over``; ``live``: the supervisor's probe), and its start would stay open for good, holding every copy a run
+    could still be bound into (``review_checking_prune``, whose pass asks here first). Each start is read as Reset reads
+    it (``_observe_pending_invocation``): at the engine it was recorded for, attached to and never started, under its own
+    key, never sent again. An accepted run is bound and settled by the sweep like any other; only the engine's own refusal
+    of a saved claim closes a start. An answer that leaves it unknown is kept on its row (``START_LOOKED_UP``) with the
+    store and engine release that gave it, and that start is asked for again only once another store or release serves: a
+    request body can be tens of megabytes. The lightest go first, so one the engine cannot answer in time keeps no other
+    waiting. ``admitted()`` is asked before each start. Returns the starts this pass bound or closed."""
+    from ouroboros.delegate_pending import START_LOOKED_UP
+    from ouroboros.execution_domain import engine_factory, engine_groups
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.remote_stops import owed
+
+    lost = sorted((record for record in _custody().pending_invocations(drive_root)
+                   if _custody().review_owned_source(record.get("source")) and not owed(record)),
+                  key=lambda record: int((record.get("request_ref") or {}).get("size") or 0))
+    over: Dict[str, bool] = {}
+    outcomes: List[Dict[str, Any]] = []
+    for ref, (starts,) in engine_groups(lost):
+        if not starts or not admitted():
+            continue
+        try:
+            with engine_factory(ref, attach_only_gateway, attach=False)() as gateway:
+                gateway.handshake()
+                serving = {"store_id": gateway.store_identity, "engine_version": gateway.engine_version}
+                for record in starts:
+                    if not admitted():
+                        break
+                    if serving.items() <= (record.get("start_lookup") or {}).items():
+                        continue
+                    task_id = record["task_id"]
+                    if task_id not in over:
+                        over[task_id] = _review_over(drive_root, task_id, live)
+                    if not over[task_id]:
+                        continue
+                    read = _observe_pending_invocation(drive_root, gateway, record, settle=True)
+                    if read["action"] != "invocation_retained":
+                        outcomes.append(read)
+                    elif read["reason"] in _LEAVES_UNKNOWN or read.get("claim_resolution"):  # accepted, its command gone
+                        _custody().emit(drive_root, START_LOOKED_UP, {
+                            "run_id": "", "invocation_id": record["invocation_id"], "task_id": task_id, **serving,
+                            "reason": read["reason"], **({"detail": read["lookup_detail"]} if read.get("lookup_detail") else {})})
+        except ClaudexorUnavailable:
+            log.debug("Review starts of ended tasks wait: their engine does not answer now", exc_info=True)
     return outcomes
 
 

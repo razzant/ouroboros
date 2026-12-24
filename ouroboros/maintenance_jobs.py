@@ -182,21 +182,24 @@ HOLD_EXAMPLE_CHARS = 160  # the engine's bound on a hold's example
 
 
 class Holds:
-    """What one pass kept, by class: ``note(class, example)`` per kept item; ``rows()`` the hold list, ONE live
-    list kept sorted by class, so a report that holds it at its start carries every later note (a pass that
-    returns early still reports what it had judged)."""
+    """What one pass kept, by class: ``note(class, example)`` per kept item, with its own date (``since``) where the
+    retirer knows one, of which the class keeps the oldest; ``rows()`` the hold list, ONE live list kept sorted by
+    class, so a report that holds it at its start carries every later note (a pass that returns early still reports
+    what it had judged)."""
 
     def __init__(self, rows: Iterable[Dict[str, Any]] = ()) -> None:  # ROWS: what the lap's passes before it kept
         self._rows: List[Dict[str, Any]] = [dict(row) for row in rows]
 
-    def note(self, hold_class: Any, example: Any = "") -> None:
+    def note(self, hold_class: Any, example: Any = "", since: str = "") -> None:
         key = str(hold_class or "other")
-        for row in self._rows:
-            if row["class"] == key:
-                row["count"] += 1
-                return
-        self._rows.append({"class": key, "count": 1, "example": str(example or "")[:HOLD_EXAMPLE_CHARS]})
-        self._rows.sort(key=lambda row: row["class"])
+        row = next((row for row in self._rows if row["class"] == key), None)
+        if row is None:
+            row = {"class": key, "count": 0, "example": str(example or "")[:HOLD_EXAMPLE_CHARS]}
+            self._rows.append(row)
+            self._rows.sort(key=lambda row: row["class"])
+        row["count"] += 1
+        if since:
+            row["since"] = min(since, row.get("since") or since)
 
     def rows(self) -> List[Dict[str, Any]]:
         return self._rows
