@@ -267,14 +267,21 @@ def nano_follows(ctx, plan, mode) -> bool:
             and step_route(plan) != ctx.accumulated_usage.get(NANO_STEP_KEY))
 
 
+def nano_room(record) -> int | None:
+    """What this window admits beside Nano's reply (``WindowRecord.admitted``): more than in Low only where its total is known to
+    hold the reply too. A total nobody proved charges Low no larger one, and an input limit none."""
+    from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
+
+    return replace(record, reserve=min(record.reserve, record.floor or NANO_MIN_HEADROOM_TOKENS)).admitted
+
+
 def read_room(ctx, fit) -> int | None:
     """The input a read I chose must fit in alone to stay whole (None: an unknown window): beside the reply of the smallest form
     that may still follow, for a read Low cannot hold may stand whole in Nano."""
-    from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
-
-    window, reply = fit.measurement.capacity_total_tokens, fit.measurement.response_reserve_tokens
-    return None if window is None else window - (
-        min(reply, NANO_MIN_HEADROOM_TOKENS) if nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode) else reply)
+    measured, record = fit.measurement, getattr(fit.measurement, "window_record", None)
+    if record is not None and nano_follows(ctx, ctx.context_fit_plan, ctx.active_context_mode):
+        return nano_room(record)
+    return None if measured.capacity_total_tokens is None else measured.capacity_total_tokens - measured.response_reserve_tokens
 
 
 def stopped_by_size(ctx, plan, mode) -> bool:

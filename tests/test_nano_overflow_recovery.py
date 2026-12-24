@@ -1112,6 +1112,30 @@ def test_a_file_i_chose_that_low_cannot_hold_is_not_cut_by_an_estimate(long_work
     assert [(row.model, row.mode) for row in sent[1:]] == [("small", form)] and _whole(sent[-1], 1) == [0] and work.refused
 
 
+@pytest.mark.parametrize("kind,source,room", [("total", "local_health", 291_808), ("total", "metadata", 291_808), ("input", "metadata", 300_000)],
+                         ids=["a-total-that-holds-the-reply", "a-total-nobody-proved", "an-input-limit"])
+def test_a_read_i_chose_stands_whole_beside_nanos_reply_and_never_beyond_its_window(long_work, monkeypatch, kind, source, room):
+    """Above Nano two places ask whether a read I chose fits its window alone: the passes, which then leave it to the provider's
+    word, and the renewal before the round's last step. Both count Nano's reply beside it, not Low's, and neither ever counts
+    more than the window: a total nobody proved to hold the reply too charges Low no larger one already, an input limit none."""
+    from ouroboros import context, context_renewal, context_source_view
+
+    work, routed, asked = long_work.begin(1_000_000), context._context_fit_route, set()
+    monkeypatch.setattr(context, "_context_fit_route", lambda task, **kw: (
+        (answer := routed(task, **kw))[0], SimpleNamespace(**{**vars(answer[1]), "source": source, "window_kind": kind})))
+    for place, name in ((context_source_view, "emergency_address_view"), (context_renewal, "_prepare_renewal_view")):
+        monkeypatch.setattr(place, name, lambda *args, _real=getattr(place, name), _name=name, **kw: (
+            asked.add((_name, kw["usable_input"])), _real(*args, **kw))[1])
+
+    def turn(_size, _kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * 209_600, "msg_id": "long"})
+
+    sent = work.live(turn, loop_world._move("small"), loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent[1:]] == [("small", "nano")]
+    assert asked == {("emergency_address_view", room), ("_prepare_renewal_view", room)}
+
+
 @pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone", "a-word-about-its-price"])
 def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word_on_its_size(long_work, ends):
     """At the wall this host stops a request before it is sent; what goes out then, cut or past the estimate, is the first one
