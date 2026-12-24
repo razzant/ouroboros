@@ -1423,7 +1423,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         put(("project words",), lambda: ["", _HEADINGS["root"], _FRAMES["root"]])
         if told := told_by_count(room, gone):  # only a window that would else refuse the start
             put(("project words by count",), lambda: [
-                f"{len(told)} messages by count, {_minute(told[0]['ts'])} → {_minute(told[-1]['ts'])}; memory_read(room_id='{room['room_id']}', "
+                f"{len(told)} messages by count, {_minute(told[0].get('ts') or '?')} → {_minute(told[-1].get('ts') or '?')}; memory_read(room_id='{room['room_id']}', "
                 f"rows=true, from='{told[0]['address']}', to='{told[-1]['address']}')"], "project_words", told, "count")
         for index, item in enumerate(room["project_words"]):  # same blank-line join; a gap has no address
             if told and item.get("address") and not item.get("immune"):
