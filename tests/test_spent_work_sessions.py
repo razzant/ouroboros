@@ -55,26 +55,27 @@ def test_an_unreadable_ledger_is_named_unreadable_never_spent_and_never_room(dat
     assert "budget limit" not in refusal["detail"]
 
 
-def _limited(root, limit, task_id="t-family"):
-    return ua.UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id, source="test",
-                         root_limit_usd=limit, root_limit_source="settings")
-
-
 def test_a_spent_start_leaves_before_it_prepares_anything(tmp_path, monkeypatch):
     registry, engine = _delegating(tmp_path, monkeypatch)
-    _spend(_limited(tmp_path, 1.0), 1.0)
-    with ua.usage_scope(_limited(tmp_path, 1.0)), pytest.raises(ua.BudgetExceeded):
+    helper = str(registry._ctx.task_id)
+    _work(tmp_path, helper)
+    scope = _scope(tmp_path, helper, helper, helper)
+    _spend(scope, 10.0)
+    with ua.usage_scope(scope), pytest.raises(ua.BudgetExceeded):
         _start(registry)
     assert engine.creates == [] and not list(custody.custody_rows(tmp_path))  # no copy, no request, no failed start
-    with ua.usage_scope(_limited(tmp_path, 2.0)):
+    assert _raise(tmp_path, helper, 15.0)["ok"]
+    with ua.usage_scope(scope):
         assert _start(registry)["status"] == "started" and len(engine.creates) == 1
 
 
 def test_a_start_already_sent_is_found_again_although_the_limit_is_spent_since(tmp_path, monkeypatch):
     registry, engine, token = _lost_start(tmp_path, monkeypatch)
-    task_id = str(registry._ctx.task_id)
-    _spend(_limited(tmp_path, 1.0, task_id), 1.0)
-    with ua.usage_scope(_limited(tmp_path, 1.0, task_id)):
+    helper = str(registry._ctx.task_id)
+    _work(tmp_path, helper)
+    scope = _scope(tmp_path, helper, helper, helper)
+    _spend(scope, 10.0)
+    with ua.usage_scope(scope):
         found = _start(registry, retry_of=token)
     assert found["status"] == "started" and found["run_id"], found
 
@@ -95,7 +96,7 @@ def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a
     rounds = []
 
     def first_call(**kw):
-        rounds.append(str(kw["messages"]))
+        rounds.append(str(kw["tools"]._ctx._configured_startup_wake))
         if calls_known:  # an unknown count is the loop's own exact pause, which never comes back here as this refusal
             ua.reserve_attempt(ua.AttemptRequest(model="provider/main", provider="provider", reservation_usd=0.0))
         return "the session is out", {}, {"reasoning_notes": [], "tool_calls": []}
