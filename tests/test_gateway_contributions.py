@@ -96,17 +96,30 @@ def test_a_search_block_stays_internal_beside_a_contributed_entry_of_the_same_id
              "endpoint": {"url": "https://finder.example/v1/search"}}
     plugin = ("def register(api):\n"
               "    api.register_tool('web_search_provider', lambda query: '{}', description='One search.',\n"
-              "                      schema={'type': 'object', 'properties': {'query': {'type': 'string'}}})\n")
-    skill = installed(tmp_path, entries=[{**TEMPLATE, "id": "search"}], permissions=["tool"], plugin=plugin,
-                      extra={"web_search_provider": block})
-    assert extension_loader.load_extension(skill, lambda: {}, drive_root=tmp_path) is None
+              "                      schema={'type': 'object', 'properties': {'query': {'type': 'string'}}})\n"
+              "    api.register_tool('lookup', lambda: '{}', description='Ordinary.', schema={'type': 'object'})\n")
+    place = {"id": "place", "provides": "place", "label": "Finder", "destination": "vendor:Finder"}
+    tools = [{"name": name, "effect": "read"} for name in ("web_search_provider", "lookup")]
+    skill = installed(tmp_path, entries=[{**TEMPLATE, "id": "search"}, place], permissions=["tool", "presence"],
+                      plugin=plugin, extra={"web_search_provider": block, "tools": tools})
+    ordinary = installed(tmp_path, "ordinary", entries=[place], permissions=["tool", "presence"], plugin=plugin,
+                         extra={"tools": tools})
+    for loaded in (skill, ordinary):
+        save_skill_grants(tmp_path, loaded.name, [], content_hash=loaded.content_hash, requested_keys=[],
+                          requested_permissions=["presence"], granted_permissions=["presence"])
+        assert extension_loader.load_extension(loaded, lambda: {}, drive_root=tmp_path) is None
     row = live_providers("web_search", tmp_path)["demo"]["entry"]
     assert (row["key"], row["endpoint"]) == ("demo:web_search:search", block["endpoint"])
     with client(tmp_path, monkeypatch) as http:
         catalog, index = http.get("/api/ui/contributions"), http.get("/api/extensions")
         payload = index.json()
         for rows in (catalog.json()["contributions"], payload["contributions"], payload["live"]["contributions"]):
-            assert [item["key"] for item in rows] == ["demo:search"]
+            by_key = {item["key"]: item for item in rows}
+            assert set(by_key) == {"demo:search", "demo:place", "ordinary:place"}
+            assert [tool["name"] for tool in by_key["demo:place"]["tools"]] == [
+                extension_loader.extension_surface_name("demo", "lookup")]
+            assert {tool["name"] for tool in by_key["ordinary:place"]["tools"]} == {
+                extension_loader.extension_surface_name("ordinary", name) for name in ("lookup", "web_search_provider")}
         assert "finder.example" not in catalog.text + index.text
 
 

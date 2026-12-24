@@ -7257,7 +7257,8 @@ test('Web search asks again when the saved source\'s destination changes: a Save
         return response({ ok: true, status: 'saved', changes: {} });  // the confirmation changes no setting
     });
     await page.press(save);
-    assert.deepEqual(page.asked.map((question) => question.bodyParams), [{ recipient: 'https://eu.search.example.com (path hidden)' }]);
+    assert.deepEqual(page.asked.map(({ title, bodyParams }) => [title, bodyParams]), [['Confirm {name} again?',
+        { reason: 'The destination changed since you confirmed it.', recipient: 'https://eu.search.example.com (path hidden)' }]]);
     assert.deepEqual(page.server.posts, [{ settings: { [SOURCE_KEY]: GIGA.id }, confirmation: 'token-2',
         precondition: { [SOURCE_KEY]: `${SOURCE_KEY}@0`, [MODEL_KEY]: `${MODEL_KEY}@0` } }]);
     assert.match(result.textContent, /^Saved/);
@@ -7313,4 +7314,69 @@ test('a saved skill source stays chosen and named when its skill is gone, and Mo
         ['GigaSearch', 'Needs your confirmation before it gets search queries.', 'warn']);
     const [value, , tone] = await facts({ saved: GIGA.id, listed: [GIGA] });
     assert.deepEqual([value, tone], ['GigaSearch', null]);
+});
+
+test('a Save under a skill source puts the saved model back into the hidden field at once, and keeps what was typed since', async (t) => {
+    const found = { ...GIGA, status: 'needs_confirmation', confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: 'deepseek', [MODEL_KEY]: 'deepseek@team::',
+        DEEPSEEK_API_KEY: 'test-key', websearch_sources: [GIGA] }, routes: skillRoutes(found, [previewUrl(GIGA.id)]) });
+    const { source, model, save } = searchParts(page);
+    const real = page.routes.get('/api/settings');
+    let cut = false;  // every settings read fails once the Save has been answered
+    page.routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method !== 'POST') return cut ? response({ error: 'unavailable' }, 503) : real(url, init);
+        const answer = await real(url, init);
+        cut = true;
+        return answer;
+    });
+    await chooseSource(page, 'openai');  // drops the DeepSeek key spelling from the draft
+    assert.equal(model.value, '');
+    await chooseSource(page, GIGA.id);
+    await page.press(save);
+    assert.equal(model.value, 'deepseek@team::', 'no later read is needed');
+    Object.assign(found, { status: 'ready', confirmation_token: undefined });
+    await chooseSource(page, 'deepseek');
+    assert.equal(model.value, 'deepseek@team::');
+    cut = false;
+    await page.press(save);
+    assert.deepEqual(page.server.posts.at(-1).settings, { [SOURCE_KEY]: 'deepseek' });
+    assert.equal(page.server.values[MODEL_KEY], 'deepseek@team::');
+
+    // Typed while the Save is out: those words stay, unsaved.
+    const held = deferred();
+    page.server.answers.push(async () => { await held.promise; return response({ ok: true, status: 'saved', changes: {} }); });
+    await chooseSource(page, GIGA.id);
+    const pressing = page.press(save);
+    await settle();
+    await chooseSource(page, 'openai');
+    model.value = 'gpt-later';
+    await model.fire('input', { target: model });
+    held.resolve();
+    await pressing;
+    assert.deepEqual([source.value, model.value, page.handle.unsaved()], ['openai', 'gpt-later', true]);
+});
+
+test('Web search words a second confirmation apart from the first, and a lost reply to it is not confirmed by the Source token moving', async (t) => {
+    orderedText(t);
+    const first = 'It is not confirmed as a search source yet.', again = 'It was updated or its address changed after it was confirmed.';
+    const found = { ...GIGA, status: 'needs_confirmation', reason: first, confirmation_token: 'token-1' };
+    const page = await open(t, 'models/role/websearch', { values: { [SOURCE_KEY]: GIGA.id, websearch_sources: [GIGA] },
+        routes: skillRoutes(found) });
+    const { preview, save, result } = searchParts(page);
+    const shown = async () => { page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models/role/websearch' } }); await settle(); };
+    assert.equal(preview.textContent, `Save asks you to confirm GigaSearch. Web search queries would then go to ${GIGA.recipient}.`);
+    page.ctx.ask = async (question) => { page.asked.push(question); return false; };
+    await page.press(save);
+    Object.assign(found, { reason: again });
+    page.ctx.ask = async (question) => { page.asked.push(question); return true; };
+    page.server.answers.push(() => response({ error: 'reply lost' }, 502));
+    await page.press(save);
+    const tail = 'Each web search query goes to {recipient}. You confirm the full address, including any part not shown.';
+    assert.deepEqual(page.asked.map(({ title, body }) => [title, body]),
+        [['Send web search queries to {name}?', tail], ['Confirm {name} again?', `{reason} ${tail}`]]);
+    assert.match(result.textContent, /^Save not confirmed/);
+    page.server.tokens[SOURCE_KEY] = 2;  // another device moved the Source away and back
+    await shown();
+    assert.match(result.textContent, /^Save not confirmed/);
+    assert.match(preview.textContent, /^Save asks you to confirm GigaSearch\./);
 });

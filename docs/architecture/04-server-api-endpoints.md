@@ -78,8 +78,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
-| POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
+| GET | `/api/settings` | effects, tokens and `websearch_sources`; `websearch_preview=1` returns the route and any `extension_source`. Reads and previews run off-loop; key editors follow accepted reads (CLIENT_CONTRACT §9). |
+| POST | `/api/settings` | origin, conditions and receipt, including the revision for conditional key edits (§7); `websearch_confirmation_token` binds the presented skill Source to its exact address. |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
 | POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |

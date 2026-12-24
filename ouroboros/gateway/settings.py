@@ -299,11 +299,9 @@ def _has_running_agent_tasks() -> bool:
     # can be invisible to one snapshot. The context-mode guard tolerates it —
     # the read races the supervisor thread with or without any settings lock.
     try:
-        from supervisor.workers import PENDING, RUNNING
-        from supervisor.active_activity import get_direct_activity_registry
-        if PENDING or RUNNING:
-            return True
-        return bool(get_direct_activity_registry().snapshot())
+        from supervisor.workers import PENDING
+
+        return bool(PENDING) or _has_started_agent_tasks()
     except Exception:
         return False
 
@@ -929,17 +927,19 @@ def _settings_get_response(request: Request) -> JSONResponse:
     from ouroboros.secret_masking import CONFIGURED_SECRET_PLACEHOLDER
 
     fixed = fixed_settings()
+    custom_secrets = []
     for key, value in list(safe.items()):
         if key in SECRET_SETTING_KEYS or key in _SETTINGS_DEFAULTS:
             continue
+        custom_secret = value and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)
+        if custom_secret:
+            custom_secrets.append(key)
         if key in fixed:  # the organization's value: not even a prefix of it is shown
             safe[key] = CONFIGURED_SECRET_PLACEHOLDER
-        elif is_custom_secret_setting_key(
-            key, known_setting_keys=_SETTINGS_DEFAULTS
-        ) and value:
+        elif custom_secret:
             safe[key] = mask_settings_secret(key, value)
     try:
-        port = int(_port_file(request).read_text().strip()) if _port_file(request).exists() else _default_port(request)
+        port = int(_port_file(request).read_text().strip())
     except (ValueError, OSError):
         port = _default_port(request)
     meta = _build_network_meta(_current_bind_host(request), port)
@@ -958,13 +958,7 @@ def _settings_get_response(request: Request) -> JSONResponse:
             safe[key] = level
         else:
             safe.pop(key, None)
-    meta["custom_secret_keys"] = sorted(
-        key for key in settings
-        if key not in SECRET_SETTING_KEYS
-        and key not in _SETTINGS_DEFAULTS
-        and is_custom_secret_setting_key(key, known_setting_keys=_SETTINGS_DEFAULTS)
-        and settings.get(key)
-    )
+    meta["custom_secret_keys"] = sorted(custom_secrets)
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
     from ouroboros.config import retained_tier_fact
@@ -1320,7 +1314,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         unset = settings_unset_keys(body)
         body = dict(body)  # normalized in place below; the empty-pool confirmation is a request flag, never a setting
         allow_empty_pool = body.pop(ALLOW_EMPTY_REVIEW_POOL, None) is True
-        search_answer = body.pop("websearch_confirmation_token", None)  # the owner's yes to a skill Source's recipient
+        search_answer = body.pop("websearch_confirmation_token", search_sources.NO_CONFIRMATION)
         undo = body.pop(UNDO_FIELD, None)
         if UNDO_FIELD in original_body and (undo_error := undo_shape_error(undo, body)):
             return unsaved_error(undo_error, 400)  # Undo's proof of the change it reverses (#5233), a request field
@@ -1334,7 +1328,9 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
             raw_channel = str(body.get(channel_key) or "").strip().lower()
             if raw_channel not in UPDATE_CHANNEL_BRANCHES:
-                return unsaved_error(f"{channel_key} must be one of: stable, qa, development.", 400)
+                return unsaved_error(
+                    f"{channel_key} must be one of: stable, qa, development.", 400
+                )
             body[channel_key] = raw_channel
         # Reject a malformed post-task evolution cadence at the API boundary: the
         # read-time getter only normalizes, and the Settings UI validates its own Save,
@@ -1354,7 +1350,9 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         if REVIEW_MAX_CYCLES_KEY in body:
             raw_cycles = str(body.get(REVIEW_MAX_CYCLES_KEY) or "").strip()
             if raw_cycles and not is_valid_review_max_cycles(raw_cycles):
-                return unsaved_error(f"{REVIEW_MAX_CYCLES_KEY} must be a positive integer or 'unlimited'.", 400)
+                return unsaved_error(
+                    f"{REVIEW_MAX_CYCLES_KEY} must be a positive integer or 'unlimited'.", 400
+                )
             if raw_cycles:
                 body[REVIEW_MAX_CYCLES_KEY] = normalize_review_max_cycles(raw_cycles)
         # Optional task bounds (round limit, absolute lifetime): the same vocabulary, but a
@@ -1379,7 +1377,9 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             from ouroboros.configured_subagents import normalize_configured_subagents
             carry_legacy_computers(body, old_settings, keep_clear=True)  # this save's strict read: a PR-era row's route.engine moves beside the roster
             try:
-                _subagents, canonical_subagents = normalize_configured_subagents(body.get(subagents_key))
+                _subagents, canonical_subagents = normalize_configured_subagents(
+                    body.get(subagents_key)
+                )
             except ValueError as exc:
                 return unsaved_error(str(exc), 400)
             body[subagents_key] = canonical_subagents

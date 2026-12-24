@@ -673,6 +673,11 @@ function skillOptions(listed) {
     return `<optgroup label="${escapeHtml(fmt('From skills'))}">${listed.map(option).join('')}</optgroup>`;
 }
 
+// The server's reason before any confirmation: the question already says it, so it is not repeated. Any other
+// reason says what changed since the owner confirmed.
+const FIRST_CONFIRMATION = 'It is not confirmed as a search source yet.';
+const changedSinceConfirmed = (found) => (found.reason === FIRST_CONFIRMATION ? '' : String(found.reason || ''));
+
 // A skill's source in the preview: whether it can be used, why not, and where each query would go. The composed
 // sentences carry its name and destination, so they are said here and the overlay leaves them as they are.
 function skillPreview(found) {
@@ -682,7 +687,8 @@ function skillPreview(found) {
     const where = (template) => (recipient ? said(template, { recipient }) : '');
     const lines = found.status === 'ready' ? [said('Uses {name}.', { name }), where('Web search queries go to {recipient}.')]
         : found.status === 'needs_confirmation'
-            ? [said('Save asks you to confirm {name}.', { name }), reason, where('Web search queries would then go to {recipient}.')]
+            ? [said('Save asks you to confirm {name}.', { name }), escapeHtml(changedSinceConfirmed(found)),
+                where('Web search queries would then go to {recipient}.')]
             : [said('{name} is not available.', { name }), reason];
     return lines.filter(Boolean).join(' ');
 }
@@ -703,9 +709,16 @@ async function approveSkillSource(backend, stored, ask, signal) {
     if (!found.recipient || !found.confirmation_token) {
         return { refused: String(found.reason || fmt('{name} cannot be confirmed now.', { name })) };
     }
-    const confirmed = await ask({ title: 'Send web search queries to {name}?', titleParams: { name },
-        body: 'Each web search query goes to {recipient}.', bodyParams: { recipient: String(found.recipient) },
-        confirmLabel: 'Confirm and save', signal });
+    // The recipient shows no more than the host: the words say the answer covers the whole address. A second
+    // confirmation says what changed, since a changed hidden part leaves the recipient reading the same.
+    const changed = changedSinceConfirmed(found), recipient = String(found.recipient);
+    const confirmed = await ask({ titleParams: { name }, signal, confirmLabel: 'Confirm and save', ...(changed
+        ? { title: 'Confirm {name} again?',
+            body: '{reason} Each web search query goes to {recipient}. You confirm the full address, including any part not shown.',
+            bodyParams: { reason: changed, recipient } }
+        : { title: 'Send web search queries to {name}?',
+            body: 'Each web search query goes to {recipient}. You confirm the full address, including any part not shown.',
+            bodyParams: { recipient } }) });
     if (!confirmed) return { refused: 'Confirmation was cancelled.' };
     return { token: String(found.confirmation_token), resend: !switching };
 }
@@ -854,6 +867,16 @@ function mountWebSearch(container, { path, ctx }) {
                 asRead = { ...asRead, ...Object.fromEntries(changed.map((key) => [key, wanted[key]])) };
                 readTokens = { ...readTokens, ...Object.fromEntries(changed.map((key) => [key, answer.token?.[key] ?? fresh._meta?.tokens?.[key]])) };
                 if (modelKey in body) savedModel = body[modelKey];
+                // Under a skill's source the hidden Model can still hold words drafted for another source. Unless
+                // typed since the press, it takes the saved model now: a later read may be slow or fail.
+                if (isSkillSource(backend) && modelEdited <= pressed) {
+                    const kept = String(proof?.[modelKey] ?? fresh[modelKey] ?? '');
+                    model.value = isSkillSource(source.value) ? kept : searchModelAfterSourceSwitch(source.value, kept);
+                    asRead = { ...asRead, [modelKey]: kept };
+                    readTokens = { ...readTokens, [modelKey]: (proof || fresh)._meta?.tokens?.[modelKey] };
+                    savedModel = kept;
+                    syncFields();
+                }
                 if (modelEdited <= pressed) modelEdited = 0;
                 dirty &&= edits !== pressed; discard.hidden = !dirty;
                 // Recovery already read the full pair. Once clean, show its actual peer and bind both tokens,
@@ -875,8 +898,11 @@ function mountWebSearch(container, { path, ctx }) {
                 : clash ? modelSaveOutcome('changed_elsewhere')
                 : await writeModelKeys(approval.resend ? `${id}:confirm` : id, body, fresh, { ask: ctx.ask, unless: settingsKeys,
                     roleOptions: 'websearch', held: Object.fromEntries(sent.map((key) => [key, bound[key]])), replyFirst: true,
-                    onObserved, observer, resend: approval.resend ? [sourceKey] : [],
+                    // A confirmation alone has no later proof, so it leaves no observer to speak for a later Save.
+                    ...(!approval.resend && { onObserved, observer }), resend: approval.resend ? [sourceKey] : [],
                     extra: approval.token ? { websearch_confirmation_token: approval.token } : null });
+            // Only its own reply confirms it: a Source token that moved says nothing about the confirmation.
+            if (approval.resend && outcome.observed) outcome = modelSaveOutcome('unknown');
             // The server taking a confirmation is this Save, though no setting changed.
             if (approval.resend && outcome.state === 'unchanged') outcome = { ...outcome, state: 'saved' };
             if (landed(outcome) || outcome.state === 'unchanged') {

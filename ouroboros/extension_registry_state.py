@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from ouroboros.skill_token import has_pinned_settings
+from ouroboros.skill_token import pinned_tool_settings
 
 log = logging.getLogger(__name__)
 
@@ -518,7 +518,7 @@ def _called_search_adapter(name: str) -> Optional[Dict[str, Any]]:
     and in that call's child process; any other lookup answers as for an unknown tool."""
     raw = _search_adapters.get(name)
     child = os.environ.get("OUROBOROS_EXTENSION_PROCESS_CHILD") == "1"
-    return raw if raw and (child or has_pinned_settings(raw["skill"])) else None
+    return raw if raw and (child or pinned_tool_settings(name) is not None) else None
 
 
 def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:
@@ -534,10 +534,13 @@ def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:
     later publication changes only later reads. Returns ``(None, "")`` for an
     unknown surface."""
     with _lock:
-        raw = _tools.get(str(name or "")) or _called_search_adapter(str(name or ""))
+        adapter = _called_search_adapter(str(name or ""))
+        raw = _tools.get(str(name or "")) or adapter
         if not raw:
             return None, ""
         tool = dict(raw)
+        if raw is adapter:
+            tool["internal_search_adapter"] = True
         bundle = _extensions.get(str(tool.get("skill") or ""))
         digest = str(tool.get("extension_generation") or "")
         if not digest:

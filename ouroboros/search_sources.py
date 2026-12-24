@@ -26,8 +26,9 @@ PREFIX = "plugin:"
 BACKEND = "plugin_search_tool"
 SOURCE_KEY = "OUROBOROS_WEBSEARCH_BACKEND"
 APPROVAL_KEY = "OUROBOROS_WEBSEARCH_APPROVAL"  # {source: confirmation}; disk-only, written by the owner's save alone
+NO_CONFIRMATION = object()  # an omitted field differs from an invalid submitted token
 NOT_SENT = ("source_needs_confirmation", "source_unavailable")  # core's own refusals: no adapter ran
-_RUN_FACTS = ("physical_dispatch", "extension_generation", "content_hash")  # the runner's record of a call that ran
+_RUN_FACTS = ("physical_dispatch", "extension_generation", "content_hash", "operation_outcome")  # the runner's facts
 _NOT_READY = {
     "missing": "It is not installed. Install it in Skills, or choose another Source.",
     "disabled": "It is off. Turn it on in Skills.",
@@ -80,7 +81,8 @@ def describe(source: str, *, root: Any = None, document: Mapping | None = None) 
     from ouroboros.extension_liveness import live_providers
 
     root = root or config.DATA_DIR
-    return _judge(source, live_providers("web_search", root).get(source[len(PREFIX):]), root, document)
+    skill = source[len(PREFIX):]
+    return _judge(source, live_providers("web_search", root, skill_name=skill).get(skill), root, document)
 
 
 def catalogue(saved: Any = "", *, root: Any = None) -> list[dict]:
@@ -162,21 +164,22 @@ def approval_for_save(before: Mapping, after: Mapping, answer: Any, landing: Cal
     ``answer``. ``landing()`` is the document it would leave. A Source that did not change and carries no answer passes
     as it always did: the search itself still asks."""
     source, was = (str(settings.get(SOURCE_KEY) or "").strip() for settings in (after, before))
-    if not is_skill_source(source) or (source == was and not answer):
+    supplied = answer is not NO_CONFIRMATION
+    if not is_skill_source(source) or (source == was and not supplied):
         return {}
     document = landing()
     found = describe(source, document=document)
     row = found.row
-    if row["status"] == "ready":
-        return {}
     if row["status"] == "unavailable":
         raise SearchSourceRefused("websearch_source_unavailable",
                                   f"{row['title']} cannot be the web search source. {row['reason']}")
     if answer != found.confirmation:
+        if row["status"] == "ready" and not supplied:
+            return {}
         raise SearchSourceRefused("websearch_confirmation_required", (
             f"Confirm {row['title']} before web searches go to {row['recipient']}. "
-            + ("What you confirmed has changed since it was shown; review it again." if answer else row["reason"])))
-    return {APPROVAL_KEY: {**_approvals(document), source: found.confirmation}}
+            + ("What you confirmed has changed since it was shown; review it again." if supplied else row["reason"])))
+    return {} if row["status"] == "ready" else {APPROVAL_KEY: {**_approvals(document), source: found.confirmation}}
 
 
 def apply_to_route(route: dict, found: SkillSource, *, preview: bool = False) -> dict:
@@ -191,29 +194,28 @@ def apply_to_route(route: dict, found: SkillSource, *, preview: bool = False) ->
     return route
 
 
-def _refusal(route: dict, found: SkillSource) -> str:
-    """Put ``found`` into ``route``; core's refusal when no query may leave under it, empty when it is ready."""
+def _refusal(route: dict, found: SkillSource) -> dict | None:
+    """Put ``found`` into ``route`` and return the refusal unless it is ready."""
     row = apply_to_route(route, found)["extension_source"]
     if row["status"] == "ready":
-        return ""
+        return None
     if row["status"] == "needs_confirmation":
         return _not_sent(row["title"], "source_needs_confirmation",
                          f"{row['reason']} The owner confirms it in Settings › Models › Web search.")
     return _not_sent(row["title"], "source_unavailable", row["reason"])
 
 
-def search(ctx: Any, route: dict, query: str, execute: Callable[[str, dict], Any] | None) -> tuple[str | None, Any]:
+def search(ctx: Any, route: dict, query: str, execute: Callable[[str, dict], Any] | None) -> tuple[dict | None, Any]:
     """Send ``query`` once to the chosen skill's adapter through ``execute``, the calling loop's own tool runner.
 
     The Source is judged again here, and once more in the runner when Safety has answered: every fact of that reading
     must still hold, so a switch-off, a withdrawn grant or a reload during the wait counts too. ``route`` takes the last
-    reading. Returns web_search's result fields as JSON text and the runner's record of the call (``_RUN_FACTS``; empty
+    reading. Returns web_search's result fields and the runner's record of the call (``_RUN_FACTS``; empty
     when core sent none), or None and the runner's own typed result: no adapter ran (Safety, grants, Pause, liveness), or
     the owner's Stop met it there."""
     from ouroboros.extension_surface_names import extension_surface_name
     from ouroboros.extension_ui_validation import SEARCH_ADAPTER
     from ouroboros.skill_token import PinnedCallChanged, pinned_settings
-    from ouroboros.tool_access_types import WatchDispatchRefused
     from ouroboros.tools import extension_dispatch as dispatch
 
     source = route["source"]
@@ -230,7 +232,7 @@ def search(ctx: Any, route: dict, query: str, execute: Callable[[str, dict], Any
         return _not_sent(title, "source_unavailable", "This context runs no skill tools."), {}
 
     with dispatch.extension_call_scope(), pinned_settings(
-            skill, found.settings, holds=lambda: describe(source, root=root) == found):
+            skill, found.settings, holds=lambda: describe(source, root=root) == found, tool_name=name):
         tool, _unavailable = dispatch.timeout_dispatch_candidate(ctx, name)
         if (tool or {}).get("extension_generation") != found.generation:
             return _not_sent(title, "source_unavailable", "It was being replaced. Try again in a moment."), {}
@@ -239,26 +241,20 @@ def search(ctx: Any, route: dict, query: str, execute: Callable[[str, dict], Any
         except PinnedCallChanged:  # certain: nothing of this call has started, and the runner recorded no dispatch
             return _refusal(route, describe(source, root=root)) or _not_sent(
                 title, "source_unavailable", "It changed while Safety checked this search. Try again."), {}
-        except WatchDispatchRefused:  # one read of its settings was refused; a request may have left before that read
-            called = dispatch.dispatched_descriptor(ctx, name) or {}
-            return (json.dumps(_unknown(title)),
-                    _run_facts({**called, "physical_dispatch": True}))
     if (outcome.meta.get("physical_dispatch") is not True or outcome.meta.get("refused_step") is True
             or outcome.code in ("EXTENSION_UNAVAILABLE", "TOOL_ARG_ERROR")):  # its child refused before the adapter
         return None, outcome
-    answer = _answer(dispatch._extension_body(outcome), title)
-    if answer is None:
-        answer = _unknown(title)
+    answer = None if outcome.meta.get("settings_changed") is True else _answer(dispatch._extension_body(outcome), title)
     notes = {"host_notes": list(outcome.host_annotations)} if outcome.host_annotations else {}
-    return json.dumps({**answer, **notes}, ensure_ascii=False), _run_facts(outcome.meta)
+    return {**(answer or _unknown(title)), **notes}, _run_facts(outcome.meta)
 
 
 def _run_facts(record: Mapping) -> dict:
     return {key: record[key] for key in _RUN_FACTS if record.get(key)}
 
 
-def _not_sent(title: str, code: str, why: str) -> str:
-    return json.dumps({"error": f"{title} did not get this query. {why}", "reason_code": code}, ensure_ascii=False)
+def _not_sent(title: str, code: str, why: str) -> dict:
+    return {"error": f"{title} did not get this query. {why}", "reason_code": code}
 
 
 def _unknown(title: str) -> dict:
@@ -276,14 +272,20 @@ def _answer(body: dict, title: str) -> dict | None:
         return None
     if status in ("unparsed", "error") and body.get("reason_code") == "provider_outcome_unknown":
         return _unknown(title)
-    (rows, broken), (cited, miscited) = _rows(_safe(body.get("results"))), _rows(_safe(body.get("sources")))
+    # `empty` is evidence only when the required list is present and no supplied answer field is malformed.
+    results, sources = body.get("results", [] if status != "empty" else None), body.get("sources", [])
+    (rows, broken), (cited, miscited) = _rows(results), _rows(sources)
     unusable, listed = broken + miscited, {row["url"] for row in rows}
     rows += [row for row in cited if row["url"] not in listed]
-    summary = _safe(body["summary"]) if isinstance(body.get("summary"), str) else ""
-    if status in ("ok", "partial") and not (rows or summary.strip()):
-        status = "unparsed"
-    elif (status == "empty" and (rows or summary.strip())) or (status == "ok" and unusable):
-        status = "partial"
+    raw_summary = body.get("summary", "")
+    summary = sanitize_tool_result_for_log(raw_summary) if isinstance(raw_summary, str) else ""
+    usable = bool(rows or summary.strip())
+    if status in ("ok", "partial", "empty"):
+        malformed = unusable or not isinstance(raw_summary, str)
+        if not usable and (status != "empty" or malformed):
+            status = "unparsed"
+        elif malformed or (status == "empty" and usable):
+            status = "partial"
     answer = {"status": status, **({"unusable_results": unusable} if unusable else {})}
     if status in ("unparsed", "error"):
         code = body.get("reason_code")
@@ -300,13 +302,18 @@ def _answer(body: dict, title: str) -> dict | None:
 
 
 def _rows(rows: Any) -> tuple[list[dict], int]:
+    if not isinstance(rows, list):
+        return [], 1
     kept, unusable = [], 0
-    for row in rows if isinstance(rows, list) else []:
+    for row in rows:
         url = row.get("url") if isinstance(row, dict) else None
         if _is_web_address(url):
-            kept.append({"url": url, **{key: str(row.get(key) or "") for key in ("title", "snippet")}})
-        else:
-            unusable += 1
+            safe_url = sanitize_tool_result_for_log(url)
+            if _is_web_address(safe_url):
+                kept.append({"url": safe_url, **{key: sanitize_tool_result_for_log(row[key])
+                                                if isinstance(row.get(key), str) else "" for key in ("title", "snippet")}})
+                continue
+        unusable += 1
     return kept, unusable
 
 
@@ -316,12 +323,3 @@ def _is_web_address(value: Any) -> bool:
         return parts is not None and parts.scheme in ("http", "https") and bool(parts.hostname)
     except ValueError:
         return False
-
-
-def _safe(value: Any) -> Any:
-    """Provider words as every built-in search shows them: secrets masked, structure kept."""
-    if isinstance(value, str):
-        return sanitize_tool_result_for_log(value)
-    if isinstance(value, list):
-        return [_safe(item) for item in value]
-    return {str(key): _safe(item) for key, item in value.items()} if isinstance(value, dict) else value

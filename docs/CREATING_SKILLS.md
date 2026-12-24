@@ -318,7 +318,7 @@ plugin_api: "2.8"                   # below 2.9, so an older core still loads th
 permissions: [net, tool, read_settings]
 env_from_settings: [FINDER_URL, FINDER_KEY]
 tools:
-  - {name: web_search_provider, effect: read}  # else each search also costs a Safety check
+  - {name: web_search_provider, effect: read}  # required for Advises wakes; avoids a Safety check for a declared read
 web_search_provider:
   title: Finder                     # ≤40 characters
   version: 1
@@ -333,15 +333,27 @@ numbers): an older core would list it like any other tool. It answers built-in `
 alone and is in no tool list, so give your own search tool another name. While preflight
 reports the block, it stays an ordinary tool. On every call read the address and keys with
 `get_settings` and send only there, following no redirect; a read after those settings
-changed is refused. Calls may overlap. Return JSON `{status, results:
-[{title, url, snippet}], sources?: [{title, url}], summary?, error?, reason_code?}`, where
-`status` is `ok`, `empty`, `partial`, `unparsed` or `error`. The last two carry `error` and
-`reason_code`: `provider_outcome_unknown` when the request may have been accepted. The host
-counts rows without a web address and leaves them out, treats a crash or an unreadable answer
-as unknown, and never retries or asks another source.
+changed is refused. Calls may overlap. The calling work's ordinary search access, existing skill
+grants, Safety and Stop still apply; selection gives neither a new tool grant nor another destination.
 
-The confirmation holds for one release and one exact address: an update or a new address asks
-the owner again, a rotated key does not.
+Return JSON `{status, results: [{title, url, snippet}], sources?: [{title, url}], summary?,
+summary_kind?, error?, reason_code?}`. Use `ok` for a usable answer, `empty` for a successful
+search with `results: []` and no matches, `partial` for usable but incomplete results, `unparsed`
+for a reply you could not interpret and `error` for failure. The host drops and counts invalid
+web links. An empty claim with malformed data becomes `unparsed` without usable content, or
+`partial` with it. Set `summary_kind: model_generated` for a model-written summary; the host
+copies that marker into `details.summary_kind` only with a nonblank summary.
+
+For `unparsed` or `error` use `provider_outcome_unknown` when the request may have been accepted.
+Other `reason_code` values that reach the model are `access_closed`, `settings_unknown`,
+`not_configured`, `missing_grants`, `auth_rejected`, `rate_limited`, `redirect_refused`,
+`provider_unreachable`, `query_limit` and `stopped`; unknown or missing codes become
+`provider_response_failed`. The host supplies the error text and may retain valid sources with
+a failure; it does not show the adapter's raw `error`. A crash or missing readable result after
+dispatch is unknown. The host never retries or asks another source.
+
+The owner confirms the exact address for the installed release. Settings shows the origin and
+explains any hidden address part. An update or address change asks again; key rotation alone does not.
 
 A capsule-row chip reads a small status route and opens its Widgets tab:
 

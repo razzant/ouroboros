@@ -159,16 +159,16 @@ _WATCH_LOCK = threading.Lock()
 _CURRENT_WATCH: ContextVar[str] = ContextVar("current_watch_skill_token", default="")
 # One host-approved call of a skill's own tool (``search_sources``): the settings its recipient was approved under, and
 # the host's reading of that whole approval, repeated before the call starts.
-_PINNED_SETTINGS: ContextVar[tuple[str, WatchSettings, Callable[[], bool]] | None] = ContextVar(
+_PINNED_SETTINGS: ContextVar[tuple[str, WatchSettings, Callable[[], bool], str] | None] = ContextVar(
     "pinned_skill_settings", default=None)
 
 
 @contextmanager
-def pinned_settings(skill: str, settings: WatchSettings, holds: Callable[[], bool]):
+def pinned_settings(skill: str, settings: WatchSettings, holds: Callable[[], bool], *, tool_name: str):
     """Within one call ``skill`` reads only the settings this host just checked: any other document refuses its read
     (``WatchSettingsChanged``), in process and in a call's child alike. ``holds`` reads the approval again for
     ``check_pinned_call``. A pin carries no sign-in and no authority."""
-    marker = _PINNED_SETTINGS.set((skill, settings, holds))
+    marker = _PINNED_SETTINGS.set((skill, settings, holds, tool_name))
     try:
         yield
     finally:
@@ -178,6 +178,11 @@ def pinned_settings(skill: str, settings: WatchSettings, holds: Callable[[], boo
 def has_pinned_settings(skill: str) -> bool:
     pin = _PINNED_SETTINGS.get()
     return pin is not None and pin[0] == skill
+
+
+def pinned_tool_settings(name: str) -> WatchSettings | None:
+    pin = _PINNED_SETTINGS.get()
+    return pin[1] if pin is not None and pin[3] == name else None
 
 
 def check_pinned_call(skill: str) -> None:

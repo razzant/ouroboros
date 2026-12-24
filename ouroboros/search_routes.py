@@ -12,7 +12,7 @@ import sys
 
 from ouroboros.gateways.search_api import QUERY_MAX_CHARS
 from ouroboros.provider_models import legacy_openai_base
-from ouroboros.search_sources import apply_to_route, describe, is_skill_source
+from ouroboros.search_sources import SOURCE_KEY, apply_to_route, describe, is_skill_source
 
 # The model Ouroboros recommends for each source Auto tries, in Auto's order: the one home of that choice and of
 # Auto's sources, curated, never a ranking of model names or catalogs. A blank saved Model follows it; a saved
@@ -51,7 +51,7 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
     from ouroboros.config import runtime_setting
 
     setting = settings.get if settings is not None else runtime_setting
-    source = str(setting("OUROBOROS_WEBSEARCH_BACKEND") or "auto") if backend is None else str(backend or "auto")
+    source = str(setting(SOURCE_KEY) or "auto") if backend is None else str(backend or "auto")
     source = source.strip()
     source = source if (by_skill := is_skill_source(source)) else source.lower()
     selected = str(setting("OUROBOROS_WEBSEARCH_MODEL") or "") if model is None else str(model or "")
@@ -63,6 +63,13 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
                          " and no other model or ddgs substitutes." if strict else "")}
     if source not in {"auto", *SEARCH_BACKENDS} and not by_skill:
         return {**result, "error": "Unknown web search source"}
+    if strict and (by_skill or source in MODELLESS_SOURCES):  # a named model is never silently dropped
+        return {**result, "error": f"The {source} source takes no model; omit model to search with {source}"}
+    if by_skill:
+        if selected:
+            result["unapplied_model"] = selected
+            result["note"] += " A skill's search takes no model, so the saved model is not applied."
+        return apply_to_route(result, describe(source), preview=preview)
     from ouroboros.provider_models import parse_model_route
 
     sep, parsed = "::" in selected, parse_model_route(selected)
@@ -75,13 +82,6 @@ def resolve_web_search_route(*, backend=None, model=None, settings=None, per_cal
                    if sep and (prefix not in {"openai", "anthropic", "openrouter"} or not native or not parsed.valid) else
                    "Direct search sources require a native model id"
                    if sep and prefix in {"openai", "anthropic"} and "/" in native else "")
-    if strict and (by_skill or source in MODELLESS_SOURCES):  # a named model is never silently dropped
-        return {**result, "error": f"The {source} source takes no model; omit model to search with {source}"}
-    if by_skill:
-        if selected:
-            result["unapplied_model"] = selected
-            result["note"] += " A skill's search takes no model, so the saved model is not applied."
-        return apply_to_route(result, describe(source), preview=preview)
     if source == "ddgs":
         candidates = [("ddgs", "")]  # ddgs takes no model: a saved model of any route is irrelevant here
     elif source == "deepseek":

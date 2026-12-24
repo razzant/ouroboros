@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+from collections.abc import Collection
 from urllib.parse import quote
 
 from ouroboros.extension_ui_validation import SEARCH_ADAPTER, validate_contributions
@@ -87,7 +88,7 @@ def stage_contributions(api, skill, revision: str) -> None:
             problems.append(f"icon: {exc}; fix ui/icon.svg or use a host icon name")
     api._staged.contributions = project_contributions(
         skill.name, entries, revision, skill.manifest.name, sources=sources,
-        tools=skill.manifest.raw_extra.get("tools", []))
+        tools=skill.manifest.raw_extra.get("tools", []), internal_tools=api._staged.search_adapters)
     api._staged.contribution_problems = problems
     api._staged.host_sources = sources
     for problem in problems:
@@ -95,7 +96,8 @@ def stage_contributions(api, skill, revision: str) -> None:
 
 
 def project_contributions(skill: str, entries: list[dict], revision: str, label: str = "", *,
-                          sources: dict[str, bytes] | None = None, tools: list | None = None) -> list[dict]:
+                          sources: dict[str, bytes] | None = None, tools: list | None = None,
+                          internal_tools: Collection[str] = ()) -> list[dict]:
     """Host-owned absolute paths; authors never choose a different skill's namespace."""
     prefix = f"/api/extensions/{quote(skill, safe='')}/"
     rows = []
@@ -116,6 +118,8 @@ def project_contributions(skill: str, entries: list[dict], revision: str, label:
                 try:
                     full_name = extension_surface_name(skill, tool["name"])
                 except ExtensionRegistrationError:
+                    continue
+                if full_name in internal_tools:
                     continue
                 row["tools"].append({**{k: copy.deepcopy(tool[k]) for k in ("effect", "target", "conversation", "thread",
                                                                            "message", "sends", "touches") if k in tool},

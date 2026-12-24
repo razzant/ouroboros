@@ -7,7 +7,6 @@ test; only Safety's model is stubbed.
 """
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -70,9 +69,18 @@ def register(api):
         if "save" in plan:  # the owner saves other settings while this call runs
             settings = home.parents[2] / "settings.json"
             fresh = settings.with_suffix(".next")
-            fresh.write_text(json.dumps({**json.loads(settings.read_text()), **plan["save"]}))
+            old = settings.read_text()
+            fresh.write_text(json.dumps({**json.loads(old), **plan["save"]}))
             fresh.replace(settings)
-            api.get_settings(["FINDER_URL"])
+            if plan.get("catch_and_restore"):
+                from ouroboros.skill_token import WatchSettingsChanged
+                try:
+                    api.get_settings(["FINDER_URL"])
+                except WatchSettingsChanged:
+                    fresh.write_text(old)
+                    fresh.replace(settings)
+            else:
+                api.get_settings(["FINDER_URL"])
         if "fail" in plan:
             raise RuntimeError(plan["fail"])
         return plan["text"] if "text" in plan else json.dumps(plan["reply"])
@@ -214,12 +222,15 @@ def test_a_search_reaches_the_skill_only_at_the_address_and_release_the_owner_co
 
 
 @BOTH
-def test_settings_saved_during_the_call_leave_its_outcome_unknown_and_nothing_is_sent_again(stand, isolated):
+@pytest.mark.parametrize("catch_and_restore", [False, True], ids=["raises", "caught_and_restored"])
+def test_settings_saved_during_the_call_leave_its_outcome_unknown_and_nothing_is_sent_again(
+        stand, isolated, catch_and_restore):
     stand.install(isolated=isolated)
     stand.confirm()
-    outcome, answer = stand.search(save={"FINDER_URL": ELSEWHERE}, reply={"status": "ok"})
+    outcome, answer = stand.search(save={"FINDER_URL": ELSEWHERE}, catch_and_restore=catch_and_restore, **FOUND)
     assert (outcome.status, answer["reason_code"]) == ("error", "provider_outcome_unknown"), outcome.text
-    assert dict(outcome.meta) == stand.record and stand.sent == [{"to": SAVED["FINDER_URL"], "key": SAVED["FINDER_KEY"]}]
+    assert dict(outcome.meta) == {**stand.record, "operation_outcome": "unknown"}
+    assert stand.sent == [{"to": SAVED["FINDER_URL"], "key": SAVED["FINDER_KEY"]}]
     assert "synthetic-key" not in outcome.text and "elsewhere" not in outcome.text
 
 
@@ -269,7 +280,8 @@ def test_a_change_after_every_check_is_met_before_the_adapter_reads_or_sends(sta
     stand.monkeypatch.setattr(skill_token, "check_pinned_call", lambda skill: (look(skill), change(stand)))
     outcome, answer = stand.search(**FOUND)
     assert stand.sent == [], outcome.text
-    assert (outcome.status, answer["reason_code"], dict(outcome.meta)) == ("error", "provider_outcome_unknown", stand.record)
+    assert (outcome.status, answer["reason_code"]) == ("error", "provider_outcome_unknown")
+    assert stand.record.items() <= outcome.meta.items()  # only a settings latch supplies operation_outcome
 
 
 @BOTH
@@ -280,13 +292,11 @@ def test_every_attempt_keeps_the_runners_record_and_only_a_readable_answer_is_a_
     plans = [({"reply": {"status": "partial", "results": [ROW]}}, "ok", None),
              ({"reply": {"status": "unparsed"}}, "error", "provider_response_failed"),
              ({"fail": f"the line dropped: {PRIVATE}"}, "error", unknown),
-             *([] if isolated else [({"reply": {"status": "error", "error": PRIVATE,
-                                                "reason_code": "auth_rejected", "details": {PRIVATE: PRIVATE}}},
-                                     "error", "auth_rejected"),
-                                    ({"reply": {"status": "error", "error": PRIVATE, "reason_code": unknown}},
-                                     "error", unknown),
-                                    ({"text": f"<html>{PRIVATE}</html>"}, "error", unknown),
-                                    ({"reply": {"status": "later", "details": PRIVATE}}, "error", unknown)])]
+             ({"reply": {"ok": False, "status": "error", "error": PRIVATE, "reason_code": "auth_rejected", "results": [ROW],
+                         "details": {PRIVATE: PRIVATE}}}, "error", "auth_rejected"),
+             ({"reply": {"status": "error", "error": PRIVATE, "reason_code": unknown}}, "error", unknown),
+             ({"text": f"<html>{PRIVATE}</html>"}, "error", unknown),
+             ({"reply": {"status": "later", "details": PRIVATE}}, "error", unknown)]
     for plan, status, code in plans:
         outcome, answer = stand.search(**plan)
         assert (outcome.status, answer.get("reason_code"), dict(outcome.meta)) == (status, code, stand.record), outcome.text
@@ -295,11 +305,14 @@ def test_every_attempt_keeps_the_runners_record_and_only_a_readable_answer_is_a_
         if code:
             assert answer["legs_tried"][0]["outcome"] == code
             assert answer["backend_errors"] == [answer["error"]]
+        if code == "auth_rejected":
+            assert answer["sources"] == [ROW]
     assert len(stand.sent) == len(plans)
 
 
-def test_the_owners_stop_met_by_the_adapter_stays_the_runners_own_unknown(stand):
-    stand.install()
+@BOTH
+def test_the_owners_stop_met_by_the_adapter_stays_the_runners_own_unknown(stand, isolated):
+    stand.install(isolated=isolated)
     stand.confirm()
     write_task_result(stand.root, "root", "running", root_task_id="root")
     outcome, _answer = stand.search(stand.tools(task_id="root", task_lifecycle_bound=True), stop="root", **FOUND)
@@ -330,6 +343,33 @@ def test_a_source_that_cannot_answer_stays_listed_with_its_reason_and_receives_n
     assert stand.sent == []
 
 
+def test_only_the_selected_source_is_judged_except_in_the_settings_catalogue(stand, monkeypatch):
+    from ouroboros import extension_liveness
+
+    stand.install()
+    stand.confirm()
+    name = "other-finder"
+    _write_ext_skill(stand.root / "skills" / "external", name, plugin_body=PLUGIN, permissions=["tool", "read_settings"],
+                     env_from_settings=KEYS, extra_frontmatter="plugin_api: '2.6'\n" + SEARCH_PROVIDER)
+    save_enabled(stand.root, name, True)
+    other = find_skill(stand.root, name)
+    save_review_state(stand.root, name, SkillReviewState(status="pass", content_hash=other.content_hash))
+    save_skill_grants(stand.root, name, list(KEYS), content_hash=other.content_hash, requested_keys=KEYS)
+    assert extension_loader.load_extension(find_skill(stand.root, name), config.load_settings, drive_root=stand.root) is None
+    observed, readiness = [], extension_liveness._published_skill_readiness
+
+    def record(skill, *args):
+        observed.append(skill.name)
+        return readiness(skill, *args)
+
+    monkeypatch.setattr(extension_liveness, "_published_skill_readiness", record)
+    assert stand.search(**FOUND)[0].status == "ok"
+    assert observed and set(observed) == {SKILL}
+    observed.clear()
+    assert {row["id"] for row in search_sources.catalogue(SOURCE)} == {SOURCE, f"plugin:{name}"}
+    assert sorted(observed) == sorted((SKILL, name))
+
+
 @BOTH
 def test_no_list_names_the_adapter_and_no_direct_call_finds_it_also_beside_a_search(stand, isolated):
     stand.install(isolated=isolated)
@@ -358,12 +398,11 @@ def test_the_ordinary_gates_hold_for_a_search_and_only_a_declared_source_hides_t
     stand.install()
     stand.confirm()
     acting = TaskConstraint(mode="acting_subagent", surface="external_workspace", write_root=str(stand.root))
-    refused, _ = stand.search(stand.tools(task_constraint=acting), **FOUND)
-    assert refused.status == "blocked" and "ACTING_SUBAGENT_TOOL_NOT_GRANTED" in refused.text and stand.sent == []
+    selected = stand.tools(task_constraint=acting)
+    assert stand.search(selected, **FOUND)[0].status == "ok" and len(stand.sent) == 1
+    assert selected.execute_result("call_tool", {"name": ADAPTER, "arguments": {"query": "{}"}}).status != "ok"
     misnamed = stand.tools().execute_result("web_search", {"query": json.dumps(FOUND), "engine": "other"})
-    assert (misnamed.status, misnamed.code) == ("error", "TOOL_ARG_ERROR") and stand.sent == [], misnamed.text
-    granted = stand.tools(task_constraint=replace(acting, external_tool_grants=(ADAPTER,)))
-    assert stand.search(granted, **FOUND)[0].status == "ok"
+    assert (misnamed.status, misnamed.code) == ("error", "TOOL_ARG_ERROR") and len(stand.sent) == 1, misnamed.text
 
     unbound = ToolRegistry(repo_dir=config.REPO_DIR, drive_root=stand.root)  # no loop gave it a runner
     assert json.loads(unbound.execute("web_search", {"query": "{}"}))["reason_code"] == "source_unavailable"
@@ -407,6 +446,13 @@ def test_a_call_that_names_a_model_is_refused_and_a_saved_model_is_kept_unapplie
      {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
     ({"status": "empty", "results": []}, {"status": "empty", "answer": "(no matches)", "sources": []}),
     ({"status": "empty", "results": [ROW]}, {"status": "partial", "sources": [ROW]}),
+    ({"status": "empty"}, {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
+    ({"status": "empty", "results": {}},
+     {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
+    ({"status": "empty", "results": [{"title": "Bad", "url": "docs.example"}]},
+     {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
+    ({"status": "empty", "results": [], "sources": "missing list"},
+     {"status": "unparsed", "reason_code": "provider_response_failed", "unusable_results": 1}),
     ({"status": "error", "error": PRIVATE, "reason_code": "auth_rejected", "details": PRIVATE},
      {"status": "error", "error": "Finder: Authentication was rejected. Check the skill's credentials.",
       "reason_code": "auth_rejected"}),
@@ -512,3 +558,20 @@ def test_an_unchanged_source_saves_as_before_and_an_answer_alone_confirms_a_chan
     refused = page.post("/api/settings", json={BACKEND: SOURCE})
     assert (refused.status_code, refused.json()["code"]) == (409, "websearch_source_unavailable")
     assert "It is off. Turn it on in Skills." in refused.json()["error"]
+
+
+def test_a_stale_confirmation_cannot_reselect_a_ready_old_recipient(stand, page):
+    stand.install()
+    stand.confirm()
+    stand.save(**{BACKEND: "ddgs", "FINDER_URL": ELSEWHERE})
+    token = _preview(page)["confirmation_token"]
+    stand.save(FINDER_URL=SAVED["FINDER_URL"])
+    assert _preview(page)["status"] == "ready"
+    before = stand.settings.read_bytes()
+    for supplied in (token, "", None):
+        result = page.post("/api/settings", json={BACKEND: SOURCE, TOKEN: supplied})
+        assert (result.status_code, result.json()["code"]) == (409, "websearch_confirmation_required"), result.text
+        assert stand.settings.read_bytes() == before
+    assert page.post("/api/settings", json={BACKEND: SOURCE}).status_code == 200
+    assert stand.search(**FOUND)[0].status == "ok"
+    assert [send["to"] for send in stand.sent] == [SAVED["FINDER_URL"]]

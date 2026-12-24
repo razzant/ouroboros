@@ -22,8 +22,18 @@ from ouroboros.transport_custody import (_capture_on_chain, http_response_on_cha
                                          note_standard_retry_answer, release_pre_dispatch_attempt,
                                          standard_retry_sink, stream_incomplete_on_chain)
 from ouroboros.usage_accounting import (
-    AttemptRequest, PhysicalAttemptCapture, UsageAccountingError, UsageScope, capture_attempt_ids, current_usage_scope,
-    execute_physical_attempt, mark_dispatched, mark_unresolved, release_attempt, reserve_attempt, settle_attempt,
+    AttemptRequest,
+    PhysicalAttemptCapture,
+    UsageAccountingError,
+    UsageScope,
+    capture_attempt_ids,
+    current_usage_scope,
+    execute_physical_attempt,
+    mark_dispatched,
+    mark_unresolved,
+    release_attempt,
+    reserve_attempt,
+    settle_attempt,
 )
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.config import runtime_setting
@@ -76,11 +86,9 @@ def _web_search_transport_timeout(ctx: Any) -> float:
     from ouroboros.deadline_utils import transport_timeout_with_deadline
     from ouroboros.task_pacing import effective_finalization_reserve_sec
 
-    metadata = getattr(ctx, "task_metadata", {})
-    deadline_at = metadata.get("deadline_at") if isinstance(metadata, dict) else None
     return transport_timeout_with_deadline(
         get_websearch_timeout_sec(),
-        deadline_at=deadline_at,
+        deadline_at=_task_facts(ctx).get("deadline_at"),
         reserve_sec=effective_finalization_reserve_sec(ctx),
     )
 
@@ -91,10 +99,8 @@ def _web_search_caller_deadline(ctx: Any) -> dict:
     from ouroboros.deadline_utils import caller_deadline_arguments
     from ouroboros.task_pacing import effective_finalization_reserve_sec
 
-    metadata = getattr(ctx, "task_metadata", {})
-    deadline_at = metadata.get("deadline_at") if isinstance(metadata, dict) else None
-    return caller_deadline_arguments(deadline_at, None, reserve_sec=effective_finalization_reserve_sec(ctx),
-                                     dispatch_only=True)
+    return caller_deadline_arguments(_task_facts(ctx).get("deadline_at"), None,
+                                     reserve_sec=effective_finalization_reserve_sec(ctx), dispatch_only=True)
 
 
 def _web_search_deadline_exhausted(ctx: Any) -> bool:
@@ -119,26 +125,25 @@ def _web_search_deadline_result() -> str:
     }, ensure_ascii=False, indent=2)
 
 
+def _task_facts(ctx: ToolContext) -> dict:
+    metadata = getattr(ctx, "task_metadata", None)
+    return metadata if isinstance(metadata, dict) else {}
+
+
 def _accounting_scope(ctx: ToolContext, source: str) -> UsageScope:
     bound_scope = current_usage_scope()
     if bound_scope is not None:
         return replace(bound_scope, category="web_search", source=source)
 
-    metadata = getattr(ctx, "task_metadata", {})
-    if not isinstance(metadata, dict):
-        metadata = {}
+    metadata = _task_facts(ctx)
     raw_task_id = getattr(ctx, "task_id", "") or metadata.get("task_id") or ""
     task_id = str(raw_task_id) if isinstance(raw_task_id, (str, int)) else ""
     raw_root_task_id = metadata.get("root_task_id") or task_id
     root_task_id = str(raw_root_task_id) if isinstance(raw_root_task_id, (str, int)) else task_id
     raw_parent_task_id = metadata.get("parent_task_id") or ""
-    raw_drive_root = (
-        metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "")
-        or getattr(ctx, "drive_root", None)
-    )
-    drive_root = raw_drive_root if isinstance(raw_drive_root, (str, pathlib.Path)) else None
+    drive_root = metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or getattr(ctx, "drive_root", None)
     return UsageScope(
-        drive_root=drive_root,
+        drive_root=drive_root if isinstance(drive_root, (str, pathlib.Path)) else None,
         task_id=task_id,
         root_task_id=root_task_id,
         parent_task_id=(str(raw_parent_task_id) if isinstance(raw_parent_task_id, (str, int)) else ""),
@@ -166,11 +171,6 @@ def _search_target(kind: str, connection: str, model: str) -> dict:
         target = {**target, "base_url": base, "capability_route": {**target["capability_route"], "dispatch_base_url": base}}
     key = str(target.get("api_key") or "").strip()
     return {**target, "api_key": key} if key else {}
-
-
-def _search_key(kind: str, connection: str = "") -> str:
-    """The key of the search leg's connection ('' when it cannot serve)."""
-    return str(_search_target(kind, connection, "search").get("api_key") or "")
 
 
 def _leg_model(source: str, model: str) -> str:
@@ -221,7 +221,7 @@ def _web_search_unavailability() -> tuple[str, str]:
 
 
 def _web_search_backend_pin() -> str:
-    return (runtime_setting("OUROBOROS_WEBSEARCH_BACKEND") or "").strip().lower()
+    return (runtime_setting(search_sources.SOURCE_KEY) or "").strip().lower()
 
 
 def _web_search_outer_timeout_sec() -> int:
@@ -269,9 +269,7 @@ def _emit_simple_usage(ctx: ToolContext, *, provider: str, model: str, api_key_t
     row's; without that fact the event states no amount, no validity and no count."""
     if not hasattr(ctx, "pending_events"):
         return
-    metadata = getattr(ctx, "task_metadata", {})
-    if not isinstance(metadata, dict):
-        metadata = {}
+    metadata = _task_facts(ctx)
     try:
         from ouroboros.event_usage import REPORTED_TOKENS_KEY, TOKEN_COUNTER_ALIASES
 
@@ -320,8 +318,7 @@ def _web_search_openrouter(ctx: ToolContext, query: str, model: str = "", search
     try:
         from ouroboros.llm import LLMClient, openrouter_web_search_server_tool
 
-        if getattr(ctx, "emit_progress_fn", None):
-            ctx.emit_progress_fn(f"🔍 Trying OpenRouter web search: {sanitize_tool_result_for_log(str(query or ''))[:100]}")
+        _search_attempt_progress(ctx, "OpenRouter", query)
         with capture_attempt_ids() as attempt_ids:
             response = openrouter_web_search_server_tool(
                 api_key=target["api_key"],
@@ -386,8 +383,7 @@ def _web_search_anthropic(ctx: ToolContext, query: str, model: str = "",
         import anthropic  # noqa: F401 — the SDK's own import failure precedes any attempt claim
         from ouroboros.llm import anthropic_web_search_server_tool
 
-        if getattr(ctx, "emit_progress_fn", None):
-            ctx.emit_progress_fn(f"🔍 Trying Anthropic web search: {sanitize_tool_result_for_log(str(query or ''))[:100]}")
+        _search_attempt_progress(ctx, "Anthropic", query)
         with capture_attempt_ids() as attempt_ids:
             response = anthropic_web_search_server_tool(
                 api_key=target["api_key"], target=target,
@@ -494,7 +490,7 @@ def _web_search_deepseek(ctx: ToolContext, query: str, connection: str = "") -> 
     refusal = search_api.query_refusal(query)
     if refusal:  # it cannot be sent as written: nothing is reserved or sent
         return json.dumps({**refusal, "backend": "deepseek_search_tool"}, ensure_ascii=False, indent=2)
-    api_key = _search_key("deepseek", connection)
+    api_key = _search_target("deepseek", connection, "search").get("api_key")
     if not api_key:
         raise RuntimeError(f"DeepSeek connection {connection} is not configured" if connection
                            else "DEEPSEEK_API_KEY is not configured")
@@ -507,7 +503,7 @@ def _web_search_deepseek(ctx: ToolContext, query: str, connection: str = "") -> 
     request = AttemptRequest(model="", provider="deepseek", force_unknown_reservation=True, drive_root=scope.drive_root,
                              task_id=scope.task_id, root_task_id=scope.root_task_id, parent_task_id=scope.parent_task_id,
                              category=scope.category, source=scope.source, cost_evidence=pinned)
-    _search_progress(ctx, f"🔍 Trying DeepSeek web search: {sanitize_tool_result_for_log(str(query or ''))[:100]}")
+    _search_attempt_progress(ctx, "DeepSeek", query)
     client = web_search_openai_client(api_key=api_key, base_url=DEEPSEEK_BASE_URL,
                                       timeout=_web_search_transport_timeout(ctx), follow_redirects=False)
 
@@ -678,7 +674,7 @@ def _web_search_openai(
         dispatched = True
         if _attempt == 0:
             # An attempt, not evidence that a search ran: that is the stream's own web_search_call below.
-            _search_progress(ctx, f"🔍 Trying OpenAI web search: {sanitize_tool_result_for_log(str(query or ''))[:100]}")
+            _search_attempt_progress(ctx, "OpenAI", query)
         # At the send, after the claim and its progress row: inherited controls and windows narrow every
         # socket phase, then this leg's deadline less its reserve admits the bytes. Either refusal is
         # positively unsent, so the claim is released, never left unknown (#572).
@@ -919,7 +915,7 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
                     leg = (route["legs"] + route["unavailable"])[0]  # as judged for this call
                 else:
                     raw = _web_search_ddgs(query)
-            result = json.loads(raw)
+            result = raw if "extension_source" in route else json.loads(raw)
         except Exception as exc:
             if isinstance(exc, UsageAccountingError) or "extension_source" in route:
                 raise  # a control of this call: a skill's runner has already typed every failure of its adapter
@@ -954,18 +950,18 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
         _search_progress(ctx, f"⚠️ Web search failed ({last}); no source answered; details in Logs")
     # An omitted call never tries a named connection; with nothing else eligible, say which one a call may name.
     named = ([f"{leg['source']}@{leg['connection']}" for connection in named_connection_routes()
-              for leg in connection["legs"]] if "error" in result and not call_model and not route["legs"] else [])
+              for leg in connection["legs"]] if "error" in result and not call_model and not route["legs"]
+             and not search_sources.is_skill_source(route["source"]) else [])
     text = json.dumps({**result, "route": route, "legs_tried": tried,
                        "backend_errors": [leg["error"] for leg in tried if "error" in leg],
                        **({"named_connections": named} if named else {})}, ensure_ascii=False, indent=2)
-    if "error" in result or ran:
-        from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+    if "error" not in result and not ran:
+        return text
+    from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
-        # The cascade owns this failure object. An unknown provider outcome
-        # keeps its ledger/custody and never acquires a completion fact here.
-        status, code = ("error", "TOOL_ERROR") if "error" in result else ("ok", "OK")
-        return _publish_tool_result(ctx, ToolResult(status=status, code=code, text=text, meta=ran))
-    return text
+    # The cascade projects the result; custody of an unknown provider outcome stays where it was recorded.
+    status, code = ("error", "TOOL_ERROR") if "error" in result else ("ok", "OK")
+    return _publish_tool_result(ctx, ToolResult(status=status, code=code, text=text, meta=ran))
 
 
 _SOURCE_LABELS = {"openai": "OpenAI", "openrouter": "OpenRouter", "anthropic": "Anthropic", "ddgs": "DDGS",
@@ -977,6 +973,10 @@ def _search_progress(ctx: ToolContext, text: str) -> None:
         ctx.emit_progress_fn(text)
 
 
+def _search_attempt_progress(ctx: ToolContext, label: str, query: str) -> None:
+    _search_progress(ctx, f"🔍 Trying {label} web search: {sanitize_tool_result_for_log(str(query or ''))[:100]}")
+
+
 def get_tools() -> List[ToolEntry]:
     return [
         ToolEntry("web_search", {
@@ -984,13 +984,13 @@ def get_tools() -> List[ToolEntry]:
             "description": (
                 'Search with the configured Source and Model (a blank Model is the recommended one). Returns a summary '
                 'lead with sources; open them with browse_page to verify load-bearing facts. Auto uses eligible built-in '
-                'routes; a named source is strict. A model you pass is mandatory: only it is sent (under Auto an id without '
-                'source:: may also go through another provider of that model), and if it cannot run the call fails and says why. '
-                'Split compound questions into focused searches. Skills, MCP and browser tools remain separate choices.'
+                'routes; an explicit Source is strict. A selected skill receives the query alone and cannot take a model. '
+                'A model you pass is mandatory (under Auto a bare id may use another provider of that model). '
+                'Use one focused query. A skill’s own tools, MCP and browser tools are separate choices.'
             ),
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "A single focused search query (split compound asks into separate calls)."},
-                "model": {"type": "string", "description": "This call's model: native id or routed source[@connection]::model; must agree with a pinned Source (ddgs and DeepSeek take none). Omit for the configured one."},
+                "model": {"type": "string", "description": "A native id or source[@connection]::model compatible with the selected Source. Omit for the saved choice; omit with a skill Source, DDGS or DeepSeek."},
                 "search_context_size": {"type": "string", "enum": ["low", "medium", "high"],
                                         "description": f"How much context to fetch (default: {DEFAULT_SEARCH_CONTEXT_SIZE})"},
                 "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high"],
