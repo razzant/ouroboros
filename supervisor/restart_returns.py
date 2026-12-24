@@ -139,7 +139,8 @@ def returned_uncalled(task: dict, stored: dict | None) -> dict:
     pause = task.get("_budget_pause") or hold.get("replaced_fence_pause") or {}
     standing = (pause.get("status") == "paused_before_dispatch" and pause.get("replay_safe") is True
                 and pause.get("physical_calls") == 0)
-    if (not (standing or hold or SELECTION_KEY in task) or governing_continuation(task) or (task.get("_attempt") or 1) != 1
+    resumed = SELECTION_KEY in task or task.get("budget_resumed_at")
+    if (not (standing or hold or resumed) or governing_continuation(task) or (task.get("_attempt") or 1) != 1
             or task.get("original_task_id") or task.get("timeout_retry_from")):
         return {}
     stored = _stored_row(task) if stored is None else stored
