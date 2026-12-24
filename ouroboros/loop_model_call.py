@@ -270,9 +270,9 @@ def _run_cross_model_fallback_chain(
             restore_acting_view()
             continue
         announce = fallback_attempt_announcer(  # the model the work runs on, asked for less, is no fallback and no warning
-            (lambda text, **_incident: emit_progress(text)) if own else emit_progress, f"⚡ Asking {asked} again, in Nano{previous}" if own else
+            emit_progress, f"⚡ Asking {asked} again, in Nano{previous}" if own else
             f"⚡ Fallback: trying {asked}{' in Nano' if last else ' (primary)' if is_primary else ''}{previous}",
-            task_id=task_id, round_idx=round_idx, model=fallback_model)
+            task_id=task_id, round_idx=round_idx, model=fallback_model, warning=not own)
         setattr(candidate_call, "_on_presend_admit", announce)
         if (candidate_call.context_fit_plan is None
                 or getattr(sys.modules.get("ouroboros.loop"), "_call_round_model", _call_round_model) is not _call_round_model):

@@ -1144,7 +1144,8 @@ def test_a_wrap_up_priced_and_never_sent_leaves_the_work_its_own_view_and_tools(
         return work.ctx.active_context_mode, "this task runs in Nano" in json.dumps(ctx.messages[0]), len(ctx.tool_schemas)
 
     def checked(ctx, remaining, cost_ceiling=None):
-        assert check(ctx, remaining, cost_ceiling=ceiling) is None
+        before = json.dumps(ctx.messages)
+        assert check(ctx, remaining, cost_ceiling=ceiling) is None and json.dumps(ctx.messages) == before
         left.append(shown(ctx))
 
     monkeypatch.setattr(loop, "_check_budget_limits", checked)

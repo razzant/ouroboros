@@ -265,8 +265,8 @@ def attempts_per_model() -> int:
         return 1
 
 
-def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *, task_id: str, round_idx: int, model: str):
-    """One-shot warning-tone progress announcer fired once pre-send context-fit admits a fallback route."""
+def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *, task_id: str, round_idx: int, model: str, warning: bool = True):
+    """One-shot progress announcer, warning-tone for a fallback, fired once pre-send context-fit admits the walk's route."""
     announced = [False]
     incident = {
         "task_incident": "model_lane_attempt",
@@ -277,7 +277,7 @@ def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *,
     def announce() -> None:
         if not announced[0]:
             announced[0] = True
-            emit_progress(text, incident=incident)
+            emit_progress(text, **({"incident": incident} if warning else {}))
 
     return announce
 
