@@ -1389,12 +1389,11 @@ def _finalize_cancel_intent_on_miss(
         adopt = (isinstance(owner, dict) and owner.get("kind") == "direct"
                  and bool(shutdown_cancel_text(active))
                  and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
-        if not deliver and not adopt:
-            # The cascade owes the message; keep this attempt's text before its row settles.
-            _, text, path = _salvage_cancelled_output(q, existing, task_id)
-            if text and not path:
-                _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
-                return CANCEL_FAILED
+        # This attempt's text, before its row settles: a helper's parent reads it only there.
+        note, text, path = ("", "", "") if adopt else _salvage_cancelled_output(q, existing, task_id)
+        if not deliver and text and not path:  # the cascade owes the message
+            _release_intent_claim(q, task_id, error="cascade salvage not preserved", intent=intent)
+            return CANCEL_FAILED
         adopted: Optional[Dict[str, Any]] = None
         fresh_child = False
 
@@ -1424,7 +1423,7 @@ def _finalize_cancel_intent_on_miss(
                             # R2/R4: the audited list AND its envelope ride this single
                             # cancelled write — a clean audit clears a stale stored list.
                             **_custody_disclosure_fields(audit),
-                            result=_miss_lane_cancel_text(active), artifact_capture=captured,
+                            result=_miss_lane_cancel_text(active) + note, artifact_capture=captured,
                         ),
                     )
         except StoreBusy:  # Q never waits on the store: the open intent returns to the watchdog
