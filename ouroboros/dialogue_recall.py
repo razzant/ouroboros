@@ -495,7 +495,7 @@ def _authors(root: pathlib.Path, pairs: List[Tuple[int, Dict[str, Any]]], lineag
     from ouroboros.dialogue_provenance import row_author, warm_lineage
 
     gap, positions = "", {}
-    if lineage.get("lineage_epoch") is not None:
+    if (lineage.get("lineage_epoch") or {}).get("pos", sys.maxsize) != sys.maxsize:  # an unread epoch: every row is before it
         try:
             positions = {seq: found.pos for seq, found in dp.ordinals_of(root, "chat", [s for s, _r in pairs]).items()}
         except Exception as exc:
@@ -738,7 +738,7 @@ def row_signature(row: Mapping[str, Any], author: Mapping[str, Any], rooms: List
     from ouroboros.chat_chain import format_address, row_address
 
     address = row_address(dict(row))
-    where = ", ".join(labels.label({"chat_id": chat}) for chat in rooms) or "no confirmed room"
+    where = ", ".join(labels.label(row if chat == address["chat_id"] else {"chat_id": chat}) for chat in rooms) or "no confirmed room"
     if rooms and address["chat_id"] not in rooms:
         where += f" (written in chat {address['chat_id']})"
     when = "" if row.get("ts") else " · time not recorded"  # else the address says it, whole
@@ -819,6 +819,7 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
     header += f" Read by {found['path']}."
     if hits:
         rooms = RoomLabelResolver(root)
+        rooms.warm({chat for hit in hits for chat in hit["rooms"]})
         header += "\n\n" + "\n".join(_line(hit, query, rooms) for hit in hits)
     elif not found["observed"]:
         header += ("\n\n(no rows whose words match)" if found["total"] == 0 else
