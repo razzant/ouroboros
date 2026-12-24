@@ -115,7 +115,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     'subagents. input_sources=declared is independent.'
                 )),
         },
-        "workspace_root": {"type": "string", "description": "Existing start folder I can read (default: mine). A reader may start in a Git subfolder; self_worktree copies this folder, so it names a Git worktree root. external_workspace writes here when write_root is omitted. Grants no access."},
+        "workspace_root": {"type": "string", "description": "Existing start folder I can read (default: mine). A reader may start in a Git subfolder; self_worktree copies this folder, so it names a Git worktree root. Grants no access."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator
@@ -170,10 +170,10 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "delegation_intent": {"type": "string", "description": "Whether/how this child should delegate further, including children/grandchildren. Propagates through its delegation budget and prompt; defaults to the parent's intent."},
         "may_mutate": {"type": "boolean", "default": False, "description": "Intent to allow this child acting descendants; ordinary mutative-subagent gating and depth/active caps still apply."},
         "may_fan_out": {"type": "boolean", "default": True, "description": "Whether this child may have more than one direct child: false allows one admitted in its whole lifetime, a finished one included. The per-root active cap still applies."},
-        "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit my cap; never above it)."},
+        "max_children": {"type": "integer", "default": 0, "description": "Cap on the direct children this child may ever start, finished ones included; a start past it is refused (0 = inherit my cap; never above it)."},
         "requested_depth": {
             "type": "integer", "default": 0,
-            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2, great-grandchild=3). Recorded as my request; never changes configured caps. 0/omitted: no request.",
+            "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2). Recorded as my request; never changes configured caps. 0/omitted: no request.",
         },
         "required_capabilities": {
             "type": "array",
