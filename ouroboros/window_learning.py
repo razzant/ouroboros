@@ -302,7 +302,8 @@ def overfills(ctx, plan, mode) -> bool:
     from ouroboros.context_measurement import measure_main_context_view
 
     return "nano" not in (mode, plan.preferred_mode) and bool(measure_main_context_view(
-        plan, ctx.messages, ctx.tool_schemas or [], mode or "max", ctx.active_effort, "", ctx.accumulated_usage).get("predicted_capacity_miss"))
+        plan, ctx.messages, ctx.tool_schemas or [], mode or "max", ctx.active_effort, "", getattr(ctx, "accumulated_usage", None)).get(
+            "predicted_capacity_miss"))
 
 
 def nano_notice(plan, task_id):

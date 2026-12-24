@@ -552,7 +552,7 @@ def _rebind_context_fit_plan(
     publish: bool = True,
     schema_trials: Optional[Callable] = None,  # cold restore owns reconciliation and publication
     load_window_binding: Optional[Dict[str, Any]] = None,
-    long_to_nano: bool = False,  # a wrap-up: this work's length alone may take it to Nano there
+    long_to_nano: bool = False,  # a wrap-up has no pass to make room: this work's length alone may take it to Nano there, its tools with it
     last_step: str = "",  # the model a round's last step asks in Nano, by decision; one chosen on its card goes there for this length alone
 ) -> Tuple[Any, str]:
     if plan is None or not all(
@@ -589,7 +589,7 @@ def _rebind_context_fit_plan(
     sample = previous.cold_sample if tokenizer == getattr(previous, "density_scope", "") else None
 
     def terms(mode):  # the tool list a view in ``mode`` carries on this route, and what its request weighs there
-        trials = schema_trials or (None if route_is_preference else route_schema_trials(
+        trials = schema_trials or (None if route_is_preference and not long_to_nano else route_schema_trials(
             tools, messages, tool_schemas, shown_mode or mode, model, use_local, reselect=(
                 (model, shape["provider"]) != (previous.model, previous.provider) or bool(shown_mode and shown_mode != mode))))
         schemas, note = trials(mode).price() if trials else (tool_schemas, [])

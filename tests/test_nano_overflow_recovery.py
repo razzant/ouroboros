@@ -1007,11 +1007,11 @@ def test_a_word_that_breaks_the_last_step_off_finds_the_round_in_the_view_the_st
     assert calls[broken[0]] == ("primary", "nano", True) and (sent[-1].model, sent[-1].mode) == ("small", "nano")
 
 
-@pytest.mark.parametrize("words,form", [(180_000, "nano"), (60_000, "max")])
+@pytest.mark.parametrize("words,form", [(214_000, "nano"), (180_000, "nano"), (60_000, "max")])
 def test_a_wrap_up_on_the_model_my_last_turn_chose_takes_the_form_that_window_asks(long_work, monkeypatch, words, form):
     """On my last allowed turn I move a work from 1,000,000 tokens to a model of 300,000. No ordinary request follows there,
-    so nothing shortens the view it is bound to: too long for it, the wrap-up goes out in Nano and its reply is kept; one
-    that fits goes as it stands."""
+    so nothing shortens the view it is bound to: too long for it, the wrap-up goes out in Nano, with the tools of that form
+    (the longest of these fits with no others), and its reply is kept; one that fits goes as it stands."""
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
     work = long_work.begin(1_000_000, words=words)
 
@@ -1021,6 +1021,41 @@ def test_a_wrap_up_on_the_model_my_last_turn_chose_takes_the_form_that_window_as
 
     sent = work.live(turn, loop_world._move("small"), loop_world.DONE)
     assert [(row.model, row.mode) for row in sent] == [("primary", "max"), ("small", form)] and "[ROUND_LIMIT]" in sent[-1].text
+
+
+def test_a_wrap_up_priced_and_never_sent_leaves_the_work_its_own_view_and_tools(long_work, monkeypatch):
+    """Near its spending limit, a work whose last reading fills its window has its wrap-up priced: too long as it stands, it
+    would go out in Nano with Nano's tools. The money turns out to be enough for more than that, so nothing is wrapped up, and
+    the work goes on as it was: in Low, with the text and the tools of Low."""
+    from ouroboros import loop, loop_budget, task_pacing
+
+    work, priced, left = long_work.begin(300_000), [], []
+    ceiling = task_pacing.CostCeiling(state=task_pacing.COST_CEILING_ACTIVE, ceiling_usd=90.0, root_cap_usd=100.0,
+                                      planning_margin_usd=10.0, basis="the task's own limit")
+    check = loop._check_budget_limits
+
+    def shown(ctx):
+        return work.ctx.active_context_mode, "this task runs in Nano" in json.dumps(ctx.messages[0]), len(ctx.tool_schemas)
+
+    def checked(ctx, remaining, cost_ceiling=None):
+        assert check(ctx, remaining, cost_ceiling=ceiling) is None
+        left.append(shown(ctx))
+
+    monkeypatch.setattr(loop, "_check_budget_limits", checked)
+    monkeypatch.setattr(loop, "_loop_tree_accounting", lambda **_kw: {"settled_usd": 1.0, "root_limit_usd": 100.0})
+    monkeypatch.setattr(task_pacing, "cost_stop_authority", lambda _ctx: task_pacing.COST_STOP_EXPLICIT)
+    monkeypatch.setattr(task_pacing, "wrapup_reservation_fits", lambda **_kw: True)
+    monkeypatch.setattr(loop_budget, "_second_reservation_fits", lambda *_a, **_kw: False)
+
+    def exact(ctx, *_rest):  # only the shortest view leaves room for a second request
+        priced.append(shown(ctx))
+        return True, work.ctx.active_context_mode == "nano" or len(work.sent) < 4
+
+    monkeypatch.setattr(loop_budget, "_exact_reservations", exact)
+
+    sent = work.live(lambda size, _kwargs: size <= 300_000 - 8_192 or _too_long(), *work.readings(4), loop_world.DONE)
+    assert priced[-1][:2] == ("nano", True) and priced[-1][2] < left[-1][2] == left[0][2]
+    assert left[-1][:2] == ("low", False) and "nano" not in {row.mode for row in sent}
 
 
 def test_the_leave_to_go_past_the_estimate_is_the_asked_routes_alone(tmp_path):

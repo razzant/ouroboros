@@ -319,6 +319,12 @@ def _check_budget_limits(
             fallback_text=finish_reason,
             reason_code="budget_exhausted",
         )
+    if own := getattr(ctx, "own_view", None):  # priced and never sent: the work goes on in its own view, with its own tools
+        from ouroboros.loop_model_call import publish_rebound_view
+
+        ctx.own_view, (plan, mode, ctx.tool_schemas) = None, own
+        left, shown, ctx.messages[:] = tool_ctx.active_context_mode, ctx.messages[0], plan.reproject_transcript(ctx.messages, mode)
+        publish_rebound_view(ctx.tools, plan, mode, ctx.messages, ctx.tool_schemas, left, shown)
     return None
 
 

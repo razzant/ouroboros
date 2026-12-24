@@ -507,8 +507,8 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
     """Fit the acting route before a forced candidate is priced or sent. A cold restore may have fitted a pending
     route for the next ordinary round, with another model, role, locality or effort; forced preparation does not
     consume that choice. On rebind failure, another route's plan stays unmeasured; a matching route still measures
-    the acting effort (``_forced_physical_context``). True when fitted or made plain here; ordinary work that follows
-    a priced candidate never sent refits its own round's route from the loop's plan (``loop_routes.bind_round_route``)."""
+    the acting effort (``_forced_physical_context``). True when fitted or made plain here; a pause saves the work's own tools
+    (``own_view``) and work that follows a candidate never sent goes on in that view (``loop_budget._check_budget_limits``)."""
     from ouroboros.loop_routes import ordinary_view
     from ouroboros.window_learning import overfills
 
@@ -528,13 +528,14 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
         role, account = task_model_binding({"model_role": acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", "")),
             "task_metadata": getattr(tools_ctx, "task_metadata", {})},
             context_fit_plan=plan, overrides=getattr(waiter, "overrides", None))
+        schemas = list(getattr(ctx, "tool_schemas", None) or [])
         _loop()._rebind_context_fit_plan(
             plan, tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
-            tool_schemas=list(getattr(ctx, "tool_schemas", None) or []), model_role=role, credential_profile_id=account,
+            tool_schemas=schemas, model_role=role, credential_profile_id=account,
             model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
             **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
-            start_mode=mode, reasoning_effort=ctx.active_effort,
-            long_to_nano=True)  # a wrap-up has no pass to make room: its view goes as short as its window asks, as it always did
+            start_mode=mode, reasoning_effort=ctx.active_effort, long_to_nano=True)
+        ctx.own_view, ctx.tool_schemas = (plan, mode, own := getattr(ctx, "tool_schemas", None)), schemas or own  # priced and sent with the tools of its form
     except Exception:
         log.debug("Forced rail kept the restored plan of another route", exc_info=True)
         return restored
