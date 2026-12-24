@@ -243,6 +243,22 @@ def test_ended_children_do_not_make_every_filtered_list_read_their_bodies(tmp_pa
     expect_only_the_page()
 
 
+@pytest.mark.parametrize("attempt", [1, 2], ids=["the same attempt", "another attempt"])
+def test_a_drive_does_not_reopen_an_ended_row_for_a_workspace_only_it_names(tmp_path, attempt):
+    """The list answers from the row, the task's page from the row and its drive: they say the same."""
+    root, drive = tmp_path / "root", tmp_path / "drive"
+    row = {"status": "completed", "ts": "2026-01-01", "result": "answer", "task_attempt": 1}
+    place = {"workspace_root": str(tmp_path / "workspace"), "artifact_status": "pending"}
+    seed_result(drive, "child", {**row, "task_attempt": attempt, **place, "metadata": place})
+    seed_result(root, "child", {**row, "child_drive_root": str(drive)})
+    with store.open_store(root, write=False) as txn:
+        assert txn.row("child", "list_stable") == 1
+    with client_for(root) as client:
+        assert client.get("/api/tasks/child").json()["status"] == "completed"
+        assert [r["task_id"] for r in client.get("/api/tasks?status=completed&limit=5").json()["tasks"]] == ["child"]
+        assert client.get("/api/tasks?status=running&limit=5").json()["tasks"] == []
+
+
 def test_queue_only_and_unfiltered_keep_bounded_paths(tmp_path, monkeypatch):
     for index in range(20):
         seed_result(tmp_path, str(index), {"status": "completed", "ts": f"2026-01-{index + 1:02}"})

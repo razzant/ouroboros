@@ -706,7 +706,8 @@ def stored_list_order_is_final(result: Dict[str, Any]) -> bool:
     A retry pointer, workspace finalization and every nonterminal/unknown status
     still need the ordinary effective reader. A child drive does not: over a settled
     row no replica changes the status (``canonical_keeps_replica_ending``; another
-    attempt's lends metadata only), and every ended child names one, so counting it
+    attempt's lends metadata only; ``effective_task_result`` starts no capture for a
+    workspace only a replica names), and every ended child names one, so counting it
     made each list read the whole body of each of them. A later body write rederives
     the fact; a pre-projection writer leaves NULL. No external state is consulted.
     The task list and ``body_candidate._recorded_terminal`` answer from the column, so a
@@ -1094,7 +1095,9 @@ def effective_task_result(
         merged.setdefault("child_drive_root", child_text)
         merged.setdefault("headless_child_drive_root", child_text)
 
-    merged = _normalize_workspace_artifact_status(merged)
+    captured = _normalize_workspace_artifact_status(merged)
+    if captured.get("status") == merged.get("status") or not stored_list_order_is_final(result):
+        merged = captured  # a row settled by its own body is not reopened for a workspace only a replica names
 
     queue_snapshot = None
     terminal_projection = ""
