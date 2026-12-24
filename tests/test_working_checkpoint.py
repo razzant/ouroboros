@@ -566,6 +566,8 @@ def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(
             (row,) = [row for source, row in sources if source == digest(msg_id)]
             assert letters[msg_id] in row and row.startswith(history) is (start != "first")
     assert ("could not be restored" in seen[0]) is (start == "unusable")
+    # That start knows no run of the lost work, so it is told of the one duty it could break unawares.
+    assert ("never start a second writer over a run whose end is not confirmed" in seen[0]) is (start == "unusable")
     assert ("continued from its working checkpoint" in seen[0]) is (start == "restored")
     injections = [row["source_task_id"] for row in events.queue if row.get("type") == "task_message_injected"]
     if start == "first":
