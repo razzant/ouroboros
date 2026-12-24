@@ -372,7 +372,7 @@ def collect_durations(root: Path, *, run_id: str, sha: str) -> dict:
     the time of the UI lane's first complete execution of each node (`ui_nodes`,
     `_ui_times`: a continuation round's included). A pass is a projection carrying a
     `default_parallel`, `default_serial` or `ui_browser` block, or an unsharded `parallel`
-    (`parallel-2`: a part of it) or `serial` pass directory without one (run_tests.py's battery): the caller decides
+    or `serial` pass directory without one (run_tests.py's battery): the caller decides
     which artifacts lie under root. A UI session killed before its export is the lane
     block its journal recorded (`journal_projection`). The default lanes' retry rounds,
     collections without reports, projections of an unknown system and subtest reports
@@ -396,7 +396,7 @@ def collect_durations(root: Path, *, run_id: str, sha: str) -> dict:
             continue
         lane = next((key for key in ("default_parallel", "default_serial", "ui_browser")
                      if isinstance(data.get(key), dict)), None)
-        if lane is None and not re.fullmatch(r"parallel(-\d+)?|serial", directory.name):
+        if lane is None and directory.name not in ("parallel", "serial"):
             continue
         measured = _ui_times(directory, data) if lane == "ui_browser" else data["reports"]
         if not measured:

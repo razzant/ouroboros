@@ -531,13 +531,14 @@ def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once
     spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
     cli = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli)
+    names = ["a", "b", "c", "d", odd := "e[linux]"]  # a name that spells a parameter is still a module's
     module = ("import pytest\n\n\n@pytest.mark.parametrize('n', range(3))\ndef test_plain(n):\n    assert n != {red}\n\n\n"
               "@pytest.mark.serial('exclusive')\ndef test_alone():\n    pass\n")
     repo = _make_repo(tmp_path, {
         ".gitignore": "__pycache__/\n.pytest_cache/\n",
         "pytest.ini": "[pytest]\nmarkers =\n    serial: serial lane\n",
         "tests/conftest.py": "def pytest_addoption(parser): parser.addoption('--ci-evidence-dir')\n",
-        **{f"tests/test_{name}.py": module.format(red=1 if name == "b" else 9) for name in "abcde"},
+        **{f"tests/test_{name}.py": module.format(red=1 if name == odd else 9) for name in names},
     })
     monkeypatch.setattr(cli, "REPO", repo)
     monkeypatch.setattr(cli, "_PASS_MODULES", 2)
@@ -562,15 +563,20 @@ def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once
     assert [Path(argv[argv.index("--ci-evidence-dir") + 1]) for argv in launches] == [evidence / name for name in row["outcomes"]]
     held = [row["inventory"][label]["expected"] for label in parts]
     assert [sorted({node.split("::")[0] for node in ids}) for ids in held] == [
-        ["tests/test_a.py", "tests/test_d.py"], ["tests/test_b.py", "tests/test_e.py"], ["tests/test_c.py"]]
+        ["tests/test_a.py", "tests/test_d.py"], ["tests/test_b.py", f"tests/test_{odd}.py"], ["tests/test_c.py"]]
     assert sorted(node for ids in held for node in ids) == [
-        f"tests/test_{name}.py::test_plain[{n}]" for name in "abcde" for n in range(3)]  # every test, and each once
+        f"tests/test_{name}.py::test_plain[{n}]" for name in names for n in range(3)]  # every test, and each once
     assert all(sorted(row["inventory"][label]["executed"]) == sorted(row["inventory"][label]["expected"]) for label in row["outcomes"])
-    assert row["inventory"]["serial"]["executed"] == [f"tests/test_{name}.py::test_alone" for name in "abcde"]
-    assert row["inventory"]["parallel-2"]["failed"] == ["tests/test_b.py::test_plain[1]"]
+    assert row["inventory"]["serial"]["executed"] == [f"tests/test_{name}.py::test_alone" for name in names]
+    assert row["inventory"]["parallel-2"]["failed"] == [f"tests/test_{odd}.py::test_plain[1]"]
     # Without --keep-going a red part stops the run, and what it left is on record as not run.
     assert run("stopped")[1]["outcomes"] == {
         "parallel": "success", "parallel-2": "failure", "parallel-3": "skipped", "serial": "skipped"}
+    # The one-process rollback has no workers to fill: it stays one session over everything.
+    monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
+    row = run("rollback", "--keep-going")[1]
+    assert row["outcomes"] == {"parallel": "skipped", "serial": "skipped", "single": "failure"}
+    assert len(row["inventory"]["single"]["executed"]) == 4 * len(names)
 
 
 def test_the_post_merge_check_owes_every_part_of_the_xdist_pass(tmp_path):

@@ -371,13 +371,17 @@ def _retain_selected_evidence(root: pathlib.Path) -> None:
 def _parts(files) -> dict:
     """The xdist pass of a selected run by label: whole, or in parts of at most ``_PASS_MODULES`` modules that run one after
     another, each in workers of its own. Every part takes each n-th module, so that they last about as long."""
-    count = max(1, -(-len(files) // _PASS_MODULES))
+    from ouroboros.preflight_runner import _preflight_pass_specs
+
+    workers = _preflight_pass_specs()[0].parallel  # the one-process rollback (OUROBOROS_PREFLIGHT_SERIAL) has none to fill
+    count = max(1, -(-len(files) // _PASS_MODULES)) if workers else 1
     return {f"parallel-{part + 1}" if part else "parallel": files[part::count] for part in range(count)}
 
 
 def _selected(args, evidence) -> int:
-    from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory, repeat_pass, selection_passes
+    from ouroboros.preflight_inventory import _placed, inventory_problem, launch_args, read_inventory, selection_passes
     from ouroboros.preflight_probe import probe_dir, record_admission, write_worker_probe
+    from ouroboros.preflight_runner import _make_pass
     from ouroboros.test_selection import select_tests
 
     if evidence is not None:
@@ -434,9 +438,10 @@ def _selected(args, evidence) -> int:
     try:
         probe = write_worker_probe(root)  # its admission is the one its pass reserves
         passes = selection_passes(selection, probe_module=probe, temp_root=root) if code == 0 or args.keep_going else []
-        if len(parts := _parts(selection.files)) > 1:
-            passes[:1] = [repeat_pass(spec, modules, label, alone=False, temp_root=root)
-                          for spec in passes[:1] for label, modules in parts.items()]
+        if passes and len(parts := _parts(selection.files)) > 1:
+            flags = passes[0].args[passes[0].args.index("tests/") + 1:-2]  # what `_placed` put around them goes
+            passes[:1] = [_make_pass(label, _placed(flags, modules, None, temp_root=root, inventory_dir=root, label=label))
+                          for label, modules in parts.items()]
         for spec in passes:
             command = [sys.executable, "-m", "pytest", *launch_args(spec.args),
                        "--ci-evidence-dir", str(root / spec.label)]
