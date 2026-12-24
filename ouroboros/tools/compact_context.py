@@ -1342,9 +1342,9 @@ def get_tools() -> List[ToolEntry]:
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
                             "required": ["checkpoint_ref", "unit_id", "raw_sha256"]}, "description": (
-                            "Folded parts to show again as text; nothing runs again. checkpoint_ref: the "
-                            "restore_checkpoint of an earlier inspect or of a receipt's file (receipt_source). Alone "
-                            "it needs no note.")},
+                            "Folded parts to show again as text; nothing runs again. checkpoint_ref: "
+                            "restore_checkpoint from an earlier inspect, or read in the file receipt_source names. "
+                            "Alone it needs no note.")},
                         "inspect": {"type": "boolean", "description": (
                             "Only list my view: its parts with unit_id, size and whether they can fold, my notes, my "
                             "memory by room and its forms.")},
