@@ -198,7 +198,7 @@ def test_two_tabs_recover_after_settings_replace_is_refused(subscription_ui, liv
         assert release.wait(60), 'the second tab did not see the pending claim'
         return save(*args, **kwargs)
 
-    def refuse_replace(target, _value):
+    def refuse_replace(target, _value, **_how):
         assert target == path
         raise OSError('Fixture refused to replace Settings')
 

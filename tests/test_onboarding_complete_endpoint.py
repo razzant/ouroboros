@@ -955,8 +955,8 @@ def test_fresh_install_applies_the_preset_in_one_write(onboarding, monkeypatch, 
     documents = []
     atomic_write = owner_settings.write_text_atomic
 
-    def observe_write(path, text):
-        atomic_write(path, text)
+    def observe_write(path, text, **how):
+        atomic_write(path, text, **how)
         if Path(path) == onboarding.settings_path:
             documents.append(json.loads(text))
 
