@@ -416,7 +416,7 @@ class TestShowRecord:
         receipt, show, _link = _send_file(ctx, file_path=str(doc)).split("\n")
         assert receipt == "OK: file 'mockup.html' accepted for delivery to owner chat."
         assert show == (f"Host fact: accepted for delivery: mockup.html, sha256 {digest[:12]}, 11 B. "
-                        "Reviews on record naming these bytes: none in this task's recent records.")
+                        "Reviews on record naming these bytes: none in this task's own records.")
 
         subject = "## What was asked\n\nA dock mockup.\n\n" + answer_text(reply="Here it is.", produced={"files": [
             {"path": str(doc), "kind": "artifact", "sha256": digest, "size": 11, "retained": "a copy"}]},
@@ -433,7 +433,7 @@ class TestShowRecord:
         other = tmp_path / "other.html"
         other.write_bytes(b"<p>other</p>")
         assert _send_file(ctx, file_path=str(other)).split("\n")[1].endswith(
-            "Reviews on record naming these bytes: none in this task's recent records.")
+            "Reviews on record naming these bytes: none in this task's own records.")
 
     @pytest.mark.parametrize("name, label", [("report-雪.txt", "report-雪.txt"),
                                               ("report-\udcff.txt", r'"report-\udcff.txt"')], ids=["utf8", "byte-name"])
@@ -477,10 +477,9 @@ class TestShowRecord:
         assert r'"report-\udcff.txt", sha256 ' in receipt and r'; report-\udcff.txt, sha256 ' in receipt
         assert pieces[0]["name"] == "report-\udcff.txt"
 
-    def test_a_negative_names_its_scope_and_a_bounded_read_that_came_back_full_is_unknown(self, tmp_path, monkeypatch):
-        """Both directions: a helper's review that names the bytes is named on the helper's own send, while its root's
-        send says none in its own recent records, never a bare none; a bounded read that came back full claims nothing
-        beyond it: unknown."""
+    def test_a_negative_names_its_scope_and_an_archived_review_is_still_named(self, tmp_path, monkeypatch):
+        """Both directions: a helper's review that names the bytes is named on the helper's own send, also once its row
+        left the hot index, while its root's send says none in its own records, never a bare none."""
         import copy
         import hashlib
         from ouroboros import review_ledger as ledger
@@ -499,10 +498,13 @@ class TestShowRecord:
             subject={"diff_sha": hashlib.sha256(subject.encode("utf-8")).hexdigest()}, verdict={"aggregate": "PASS"}))
         assert show_record(helper, "live", [item]).endswith(f"result review {record_id} (settled, PASS).")
         assert show_record(ctx, "live", [item]).endswith(
-            "Reviews on record naming these bytes: none in this task's recent records.")
-        full = [{"task_id": f"t-helper-{index}", "record_id": f"r{index}"} for index in range(50)]
-        monkeypatch.setattr(ledger, "recent_records", lambda *_args, **_kwargs: full)
-        assert show_record(ctx, "live", [item]).endswith("Reviews on record naming these bytes: unknown.")
+            "Reviews on record naming these bytes: none in this task's own records.")
+        monkeypatch.setattr(ledger, "INDEX_MAX_BYTES", 1)
+        ledger.write_record(ctx.drive_root, ledger.ReviewLedgerRecord(
+            record_id=ledger.new_record_id(), state="settled", task_id="another-task", surface="result",
+            verdict={"aggregate": "PASS"}))
+        assert record_id not in ledger.index_path(ctx.drive_root).read_text(encoding="utf-8")
+        assert show_record(helper, "live", [item]).endswith(f"result review {record_id} (settled, PASS).")
 
     def test_a_torn_hot_index_cannot_prove_that_no_review_named_the_bytes(self, tmp_path, monkeypatch):
         import hashlib
@@ -517,7 +519,7 @@ class TestShowRecord:
         index.parent.mkdir(parents=True, exist_ok=True)
         index.write_bytes(b"")
         assert show_record(ctx, "live", [item]).endswith(
-            "Reviews on record naming these bytes: none in this task's recent records.")
+            "Reviews on record naming these bytes: none in this task's own records.")
 
         subject = f"Produced drawing.txt, sha256 {item['sha256']}"
         subject_source(ctx, subject)
@@ -554,7 +556,7 @@ class TestShowRecord:
         def busy(*_args, **_kwargs):
             raise OSError("index busy")
 
-        monkeypatch.setattr(ledger, "recent_records", busy)
+        monkeypatch.setattr(ledger, "_index_rows", busy)
         assert _send_photo(ctx, file_path=str(image)).endswith("Reviews on record naming these bytes: unknown.")
         off = self._ctx(tmp_path / "off", monkeypatch, review="off")
         assert _send_photo(off, file_path=str(image)) == "OK: photo accepted for delivery to owner chat."

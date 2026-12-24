@@ -546,7 +546,8 @@ def _review_axis(llm_trace: Dict[str, Any]) -> Dict[str, Any]:
     runs = selection.current_runs
     if not runs:
         axis = {
-            "status": "degraded" if selection.superseded_only_acceptance_gap else "skipped",
+            "status": "degraded" if selection.superseded_only_acceptance_gap
+            or review_decision.get("trigger") == "records_unread" else "skipped",
             "eligibility": str(review_decision.get("eligibility") or "not_eligible"),
             **({"mode": review_decision["mode"]} if review_decision.get("mode") else {}),
             "trigger": str(review_decision.get("trigger") or "not_evaluated"),
