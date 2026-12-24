@@ -97,7 +97,7 @@ A recorded Stop wins over saved work, and a saved helper whose interrupted paren
 - every start that is prepared or unanswered, and every run that has not settled, a review's included;
 - after an ordinary run, its task while the task lives, may be continued, is under a Keep or cannot be read;
 - an accepted Continue, but not an offer to continue work that I ended unfinished myself;
-- a run of another project that may use the same folder, until the engine, asked outside those locks, answers that the folders differ (`candidateMatch`) or that the registration is already gone; `unknown` keeps the hold.
+- a run of another project that may use the same folder, until the engine, asked with the lock that all starts share released, answers that the folders differ (`candidateMatch`) or that the registration is already gone; `unknown` keeps the hold.
 
 A release needs proof that this host created the registration, with its store, id and folder. Until the engine answers the release, nobody knows whether the registration is still there, so its id and folder stay reserved (§6.3, `docs/DELEGATED_ADMISSION.md`).
 
