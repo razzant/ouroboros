@@ -271,7 +271,7 @@ test('the limits line and a conditional price register their closed words as mis
         modelPriceWords(undefined, { kind: 'aimlapi' });
         const asked = pendingMisses();
         for (const words of ['all model roles', 'Agents', 'Web search', 'text only, off-peak, USD only', 'USD only',
-            'when AI/ML API reports a price', 'not counted where the price is unknown', 'Estimated for text, off-peak · USD only',
+            'when AI/ML API reports a price', 'not counted where the price is unknown', 'Estimated for text, off-peak',
             'Counted when AI/ML API reports a price']) assert.ok(asked.includes(words), words);
     } finally {
         language({ language: '', english: true, revision: 72, entries: {} });

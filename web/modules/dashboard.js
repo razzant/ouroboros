@@ -83,8 +83,9 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
         + ` aria-label="${escape(card.label || card.title)}">${body(card)}</section>`).join('') : body({});
     const shown = () => !document.hidden && Boolean(livePageShown(tab));
     let reads = 0;
-    // A row's own words from the last read: made once, then only their text changes.
-    const say = (node, kind, text) => {
+    // A row's own words from the last read: made once, then only their text changes; a value that is a name (`authored`),
+    // never a word of the page, stays as written.
+    const say = (node, kind, text, authored = false) => {
         let span = node.querySelector(`[data-row-${kind}]`);
         if (!span && text) {
             span = host.ownerDocument.createElement('span');
@@ -95,6 +96,7 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
         }
         if (kind === 'caption') setRowMeta(span, text || '');  // the meta line's words: the row says when it has none
         else if (span && span.textContent !== (text || '')) span.textContent = text || '';
+        span?.toggleAttribute('data-i18n-authored', authored);
     };
     // A card whose every row is left out (a managed deployment's channel) takes no room, whichever read painted its rows.
     const fit = () => (cards ? Array.from(host.children) : [host]).forEach((card) => {
@@ -104,7 +106,7 @@ export function mountTabSettings(host, tab, { state, cards = null, custom = null
         if (row.control?.kind === 'custom') onPaint?.(settings);
         const said = settings && words?.(settings)?.[row.id];
         say(node, 'caption', said?.caption);
-        say(node, 'value', said?.value);
+        say(node, 'value', said?.value, said?.authored === true);
     } });
     // The card is fitted right after each row that can be left out is painted, whatever that row's own control holds (a
     // custom control's painter waits while its write is out or unsettled, but the row is left out all the same).

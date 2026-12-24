@@ -4,7 +4,7 @@
 // grouped like the rest of the app; and the one "Largest parts" list a place and a deleted project's folder
 // both open.
 
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { statusMarkHtml } from './status_mark.js';
 import { escapeHtmlAttr, escapeHtmlText, formatUsdKnown } from './utils.js';
 
@@ -132,7 +132,7 @@ export function whenLabel(iso, now = new Date()) {
     if (!iso || Number.isNaN(date.getTime())) return '';
     const time = date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
     if (date.toDateString() === now.toDateString()) return fmt('today at {time}', { time });
-    return fmt('{date} at {time}', { date: date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), time });
+    return fmt('{date} at {time}', { date: tx(date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })), time });
 }
 
 export function durationLabel(seconds) {

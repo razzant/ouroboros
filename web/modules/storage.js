@@ -12,7 +12,7 @@
 
 import { apiClient, isStoreMigrating } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, durationLabel, formatBytes, freePhaseWords, freeStopResult, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
@@ -143,7 +143,7 @@ function countedWords(iso, now) {
     if (!iso || Number.isNaN(at.getTime())) return '';
     const days = Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(iso).setHours(0, 0, 0, 0)) / 864e5);
     if (days < 1) return fmt('Counted {when}', { when: whenLabel(iso, now) });
-    return fmt('Counted {date} — {age}', { date: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), age: plural(days, '{n} day ago', '{count} days ago') });
+    return fmt('Counted {date} — {age}', { date: tx(at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })), age: plural(days, '{n} day ago', '{count} days ago') });
 }
 
 // A count's figures where the platform reports no allocated blocks (server `basis` 'logical'): said once in that
@@ -324,7 +324,7 @@ const removerHtml = (row) => (row.remover
 function memberHtml(row) {
     return `<li class="storage-folder" data-storage-place="${attr(row.id)}"><details class="ui-disclosure storage-folder-fold" data-key="place-${attr(row.id)}">
         <summary data-key="place-${attr(row.id)}-open"><span class="storage-key" data-group="${attr(row.group)}"></span><span class="storage-place-label">${text(row.label)}</span>${sizeCells(row)}</summary>
-        <div class="storage-folder-open">${whyLine(row)}${row.split ? `<span class="storage-place-split">${text(row.split)}</span>` : ''}${removerHtml(row)}${partsHtml(row)}</div>
+        <div class="storage-folder-open">${whyLine(row)}${row.split ? `<span class="storage-place-split" data-i18n-fmt="storage.split">${text(row.split)}</span>` : ''}${removerHtml(row)}${partsHtml(row)}</div>
     </details></li>`;
 }
 
@@ -407,7 +407,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     page.className = 'dashboard-body scroll-fade-y';  // the tab's one root and scroller (style.css "The Dashboard tab body")
     page.innerHTML = `
         <section class="storage-summary ui-card" aria-label="Space used by Ouroboros">
-            <p class="storage-announce" data-storage-live role="status" aria-live="polite"></p>
+            <p class="storage-announce" data-storage-live data-i18n-fmt="storage.announce" role="status" aria-live="polite"></p>
             <div class="dashboard-hero">
                 <div class="storage-summary-text" data-storage-summary>${storageHero()}<div class="storage-summary-text" data-storage-summary-meta></div></div>
                 <div class="dashboard-hero-actions storage-summary-actions">
@@ -787,7 +787,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
             // Count sizes says so beside its button (`confirming: 'count'`) rather than that it failed.
             else if (unknown) ui.confirming = count ? 'count' : true;
             showToast(lost ? fmt(`The answer to ${removal === 'Free' || removal === 'Discard' ? removal : 'Remove'} was lost; nothing is sent again.`)
-                : unknown && count ? fmt('The answer to Count sizes was lost; checking whether the count started.') : failed.message || fmt(failure), 'warn');
+                : unknown && count ? fmt('The answer to Count sizes was lost; checking whether the count started.') : failed.message || fmt(failure), 'warn', { translate: false });  // said here, or the error's own words
         } else if (mine === generation) return apply(next);
         // A hide, or a Stop beside another POST, moved the generation: a hidden tab reads nothing until it is shown again
         // (onSubtab/onPage), and a shown one reads, until a read answers, rather than trust an answer it stopped waiting for.

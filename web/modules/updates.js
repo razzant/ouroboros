@@ -4,7 +4,7 @@ import { mountVersionList } from './update_versions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { apiClient, apiFetch } from './api_client.js';
-import { fmt, isEnglish, lookupString } from './i18n.js';
+import { fmt, isEnglish, lookupString, tx, withPassiveLookups } from './i18n.js';
 import {
     ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_QUEUE_WAIT, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows,
     assistedBootWait, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts, checkedSince, failureWords,
@@ -15,7 +15,7 @@ import {
 } from './update_status.js';
 import {
     checkFailure, checkFailureCause, checkingDescription, headlineAction, letterContentKey, requestFailureText,
-    requestView, retainUnreadLetter, shortRange, preflightDescription, preflightDescriptionNote, preflightEvidenceRows,
+    provenanceWords, requestView, retainUnreadLetter, shortRange, preflightDescription, preflightDescriptionNote, preflightEvidenceRows,
     unsavedRequestWords, updateLetterView,
 } from './update_letter_view.js';
 import { sayUnsavedCheck } from './update_announcement.js';
@@ -62,16 +62,16 @@ export { statusReadFailed };
 export function applyFailureText(err) {
     const body = err?.body || {};
     const parts = [failureWords(err)];
-    if (body.reason) parts.push(`reason: ${body.reason}`);
+    if (body.reason) parts.push(fmt('reason: {code}', { code: body.reason }));
     if (Array.isArray(body.blockers) && body.blockers.length) {
-        parts.push(`blocked by: ${body.blockers.slice(0, 5).join(', ')}`);
+        parts.push(fmt('blocked by: {blockers}', { blockers: body.blockers.slice(0, 5).join(', ') }));
     }
-    if (body.rolled_back) parts.push('the update was rolled back');
-    if (body.smoke) parts.push('the post-update smoke check failed');
+    if (body.rolled_back) parts.push(tx('the update was rolled back'));
+    if (body.smoke) parts.push(tx('the post-update smoke check failed'));
     if (typeof body.estimated_wave_usd === 'number') {
-        parts.push(`assisted review needs ~$${body.estimated_wave_usd}` + (
+        parts.push(tx(`assisted review needs ~$${body.estimated_wave_usd}` + (
             typeof body.remaining_usd === 'number' ? ` of $${body.remaining_usd} remaining` : ''
-        ));
+        )));
     }
     if (body.stash_note) parts.push(body.stash_note);
     return parts.join(' · ');
@@ -79,7 +79,7 @@ export function applyFailureText(err) {
 
 // The restart a failed Restore or Replace asks for, unless the server's sentence shown before it already does.
 export const restartSuffix = (data) => (data?.restart_required && data.reason !== 'update_writer_fence_blocked'
-    ? ' Runtime shutdown was incomplete; restart Ouroboros before retrying.' : '');
+    ? ` ${tx('Runtime shutdown was incomplete; restart Ouroboros before retrying.')}` : '');
 
 const waitsForUpdate = (v) => !v.managed && ['available', 'available_unsafe'].includes(v.state);
 const shortUpdate = (v) => v.managed ? v.headline : ({ unchecked: 'Not checked', check_failed: 'Could not check', unmanaged: 'Managed updates unavailable' })[v.state]
@@ -102,13 +102,14 @@ export const updateReadingForDashboard = (status, v = updateVerdict(status), pha
 });
 
 // Durable status × local phase × clock → headline, facts and a real next action (ARCHITECTURE §3).
-// The App chip stamps the launching app, while the headline names the running code.
+// The App chip stamps the launching app, while the headline names the running code. A chip or a hint that is an id or
+// someone's own words (`authored`, `reported`) is shown as written; the rest are sentences of the page.
 export function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
     const checkedAge = relativeAge(data.checked_at);
     const checkedAgo = checkedAge ? `checked ${checkedAge}` : '';
     const chips = appVersion ? [{ label: 'App', value: appVersion }] : [];
     if (data.official_repo_url) chips.push({ label: 'Official repo', value: repoSlug(data.official_repo_url) });
-    if (data.target_ref) chips.push({ label: 'Target', value: data.target_ref });
+    if (data.target_ref) chips.push({ label: 'Target', value: data.target_ref, authored: true });
     if (data.update_channel) chips.push({ label: 'Channel', value: data.update_channel });
     // Commit counts are history (the updater's own merges count too); whether the
     // checkout holds content of its own is the server's `local_changes` fact.
@@ -118,7 +119,7 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     if (commits.length) chips.push({ label: 'Commits', value: commits.join(' / ') });
     if (LOCAL_CHANGES[data.local_changes]) {
         chips.push({ label: 'Local changes', value: data.local_changes === 'present'
-            ? `present since ${String(data.local_changes_base || '').slice(0, 8)}` : LOCAL_CHANGES[data.local_changes] });
+            ? fmt('present since {commit}', { commit: String(data.local_changes_base || '').slice(0, 8) }) : LOCAL_CHANGES[data.local_changes] });
     }
     if (data.dirty_count) chips.push({ label: 'Uncommitted', value: `${data.dirty_count} file(s)` });
 
@@ -196,7 +197,7 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     }
     if (data.update_tx?.active) {
         const txPhase = String(data.update_tx.phase || '');
-        const task = data.update_tx.task_id ? ` (task ${data.update_tx.task_id})` : '';
+        const task = data.update_tx.task_id;
         if (txPhase === 'corrupt') {
             // Boot recovery quarantines readable corruption when no live merge is present. It deliberately leaves
             // unreadable/rename-failed or merge-owned markers fail-closed. The in-app restart is itself deferred while
@@ -260,7 +261,8 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
                 ...base,
                 state: 'resolving', tone: 'warn',
                 headline: 'A conflicting update is being resolved under review.',
-                hint: `Watch progress in chat${task}. Applying another update waits for this resolution.`,
+                hint: task ? fmt('Watch progress in chat (task {task}). Applying another update waits for this resolution.', { task })
+                    : 'Watch progress in chat. Applying another update waits for this resolution.',
                 action: null,
             };
         }
@@ -296,13 +298,13 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
     }
     // The versions are the headline; the commits they name are the record's.
     const currentVersion = data.current_version || 'unknown';
-    if (data.current_short_sha) chips.push({ label: 'Running commit', value: data.current_short_sha });
+    if (data.current_short_sha) chips.push({ label: 'Running commit', value: data.current_short_sha, authored: true });
     if (data.available) {
         const latestVersion = data.latest_version || 'unknown';
         const unsafe = !data.safe_to_apply;
         const target = updateTarget(data);
-        if (data.latest_short_sha) chips.push({ label: 'Update commit', value: data.latest_short_sha });
-        if (data.latest_message) chips.push({ label: 'Latest', value: data.latest_message });
+        if (data.latest_short_sha) chips.push({ label: 'Update commit', value: data.latest_short_sha, authored: true });
+        if (data.latest_message) chips.push({ label: 'Latest', value: data.latest_message, authored: true });
         return {
             ...base,
             state: unsafe ? 'available_unsafe' : 'available',
@@ -339,9 +341,11 @@ export function channelVerdict(data = {}, phase = '', appVersion = '', checkFail
 export function updateVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
     const verdict = channelVerdict(data, phase, appVersion, checkFailed);
     const managed = String(data.managed_by_deployment || '');
-    return !managed ? verdict : { ...verdict, managed: true, headline: 'Managed by your organization', hint: managed,
+    return !managed ? verdict : { ...verdict, managed: true, headline: 'Managed by your organization', hint: managed, reported: true,
         action: verdict.action?.id === 'restart' ? verdict.action : null };
 }
+
+const hintWords = (verdict) => (verdict.reported ? verdict.hint : tx(verdict.hint));
 
 // A whole read failed. Keep the last attempt as presentation only: no live transaction,
 // available range or Restore target can be inferred from it.
@@ -353,7 +357,7 @@ export function lastObservedAttempt(status) {
     const view = updateAttemptView(status.update_progress, status.update_tx,
         { showRecoveryInstruction: !verdict.recoveryInstruction, bootWaiting: status.boot_waiting,
             checkoutUnverified: updateCheckoutUnverified(status) });
-    return { guidance: held ? [verdict.headline, verdict.hint].filter(Boolean).join(' ') : '',
+    return { guidance: held ? [tx(verdict.headline), hintWords(verdict)].filter(Boolean).join(' ') : '',
         view: view && { ...view, restoreTarget: '' }, afterUpdate: status.after_update };
 }
 
@@ -412,7 +416,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     <p class="dashboard-hero-meta" id="updates-action-note"></p>
                     <div class="dashboard-hero-actions"><button type="button" class="btn btn-primary" id="btn-update-primary" hidden></button><button type="button" class="btn btn-default" id="btn-update-check" hidden>Check again</button></div>
                 </div>
-                <p class="updates-hint" id="updates-hint" hidden></p>
+                <p class="updates-hint" id="updates-hint" data-i18n-skip hidden></p>
                 <div class="updates-attempt" id="updates-attempt" hidden>
                     <details class="ui-disclosure updates-attempt-details" id="updates-attempt-details">
                         <summary><span class="updates-attempt-line"><time id="updates-attempt-time">Last attempt</time><span class="ui-status" id="updates-attempt-headline"></span></span></summary>
@@ -423,7 +427,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                         </details>
                     </details>
                     <button type="button" class="btn btn-default btn-sm" id="updates-attempt-restore" hidden>Restore previous version</button>
-                    <p class="updates-hint" id="updates-attempt-text"></p>
+                    <p class="updates-hint" id="updates-attempt-text" data-i18n-skip></p>
                 </div>
                 <details class="ui-disclosure updates-facts" id="updates-facts-more" hidden><summary>Details</summary><dl class="dashboard-facts" id="updates-facts"></dl></details>
                 <section class="updates-letter" id="updates-letter" aria-labelledby="updates-letter-label" hidden>
@@ -437,15 +441,15 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                                 aria-describedby="updates-letter-resources" hidden></button>
                         </div>
                     </div>
-                    <div class="updates-letter-note" id="updates-letter-note-line" hidden><span id="updates-letter-note" role="status" aria-live="polite"></span> <span id="updates-letter-task"></span></div>
+                    <div class="updates-letter-note" id="updates-letter-note-line" hidden><span id="updates-letter-note" data-i18n-skip role="status" aria-live="polite"></span> <span id="updates-letter-task"></span></div>
                     <div class="updates-letter-body ui-rich-content" id="updates-letter-body"></div>
                     <button type="button" class="btn btn-ghost btn-sm ui-list-more" id="updates-letter-more" aria-expanded="false" aria-controls="updates-letter-body" hidden>Read all</button>
                     <details class="ui-disclosure updates-letter-details" id="updates-letter-details">
                         <summary>Details</summary>
-                        <p id="updates-letter-provenance"></p>
+                        <p id="updates-letter-provenance" data-i18n-skip></p>
                         <p class="ui-status updates-letter-over" id="updates-letter-over" hidden></p>
                         <dl class="dashboard-facts updates-letter-over-names" id="updates-letter-over-names" hidden></dl>
-                        <p id="updates-letter-error" hidden></p>
+                        <p id="updates-letter-error" data-i18n-skip hidden></p>
                         <p id="updates-letter-resources">Describe this update asks Ouroboros to describe the update shown, as the last check found it, unless a text for it is saved or being written; it reads nothing new. Check and describe checks first; Check alone writes nothing. Writing runs one ordinary Ouroboros task on your Main model, which can read the changes themselves; it may use subscription limits, local resources, or API budget.</p>
                         <button type="button" class="btn btn-default btn-sm updates-letter-rewrite" id="updates-letter-rewrite"
                             aria-describedby="updates-letter-resources" hidden>Rewrite</button>
@@ -542,9 +546,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
 
     // The headline's facts are one flat line (the app, the official repository, the channel); the rest of the record is
     // the card's Details. A group heading spans both columns of a facts list.
-    const factLine = (chip) => escapeHtml(chip.label === 'App' ? `App ${chip.value}` : chip.label === 'Channel' ? `${chip.value} channel` : chip.value);
+    const factLine = (chip) => `<span${chip.label === 'Official repo' ? ' data-i18n-authored' : ''}>${escapeHtml(chip.label === 'App' ? `App ${chip.value}` : chip.label === 'Channel' ? `${chip.value} channel` : chip.value)}</span>`;
     const factRowHtml = (row) => (row.head ? `<dt class="updates-facts-head">${escapeHtml(row.head)}</dt>`
-        : `<dt>${escapeHtml(row.label)}</dt><dd>${factValueHtml(row.value)}</dd>`);
+        : `<dt${row.commit ? ' data-i18n-authored' : ''}>${escapeHtml(row.label)}</dt><dd${row.commit || row.authored ? ' data-i18n-authored' : row.said ? ' data-i18n-skip' : ''}>${factValueHtml(row.value)}</dd>`);
 
     // The letter body hosts rendered markdown, so its enhancement owns real
     // resources (Chart instances, mermaid timers, a click handler). Release
@@ -679,11 +683,11 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         // the status shows keeps its note while a check runs (the button says Checking…), and a press that got no
         // answer of its own says so beside it: that writer is not the press's answer.
         const cachedTask = latestStatus?.letter_unavailable && view.request?.held && view.request.taskId !== receipt?.taskId
-            ? `Last known description task (${view.request.taskId}).` : '';
+            ? fmt('Last known description task ({task}).', { task: view.request.taskId }) : '';
         const receiptNote = receipt?.text && !pendingDescription
-            ? receipt.text + ' Current status could not be refreshed.' : '';
+            ? `${receipt.text} ${tx('Current status could not be refreshed.')}` : '';
         const note = checking && !view.request?.held
-            ? (view.markdown ? 'Checking the official channel; the description stays as it is.' : 'Checking the official channel…')
+            ? tx(view.markdown ? 'Checking the official channel; the description stays as it is.' : 'Checking the official channel…')
             : [letterRequestNotice, receiptNote, view.note, cachedTask].filter(Boolean).join(' ');
         letterNote.textContent = note;
         letterNoteLine.hidden = !note;
@@ -697,12 +701,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             letterDoor = door;
         }
         const letter = latestStatus?.letter || {};
-        const author = letter.author?.task_id ? ` in task ${letter.author.task_id}${letter.author.model
-            ? ` (${letter.author.model})` : ''}${letter.author.requested ? ', at your request' : ''}` : '';
-        letterProvenance.textContent = view.markdown ? `Written by Ouroboros${view.meta.authorVersion
-            ? ` ${view.meta.authorVersion}` : ''}${author}${view.meta.targetVersion
-            ? ` about ${view.meta.targetVersion}` : ''}.${view.covers ? ` Changes ${view.covers}.` : ''}`
-            : (view.writeKey ? `Changes ${shortRange(view.writeKey)}.` : '');
+        letterProvenance.textContent = provenanceWords(view, letter.author);
         letterProvenance.hidden = !letterProvenance.textContent;
         // The offer's review history, here only (owner, 9 Dec 2026): one summary, counting once, then its items by name.
         letterOver.textContent = view.over;
@@ -715,10 +714,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         const failedAt = attemptTime(letterRefreshError?.at || letter.failed_at);
         // Failed-attempt provenance must never borrow the shown
         // body's range, which may describe an earlier, already-applied update.
-        const failedKey = letterRefreshError ? null : letter.latest_failed_key;
-        const failedRange = failedKey?.base_sha && failedKey?.target_sha ? ` for changes ${shortRange(failedKey)}` : '';
-        letterError.textContent = lastFailure
-            ? `${letterRefreshError ? 'Last check failed' : 'Last failure'}${failedAt ? ` on ${failedAt}` : ''}${failedRange}: ${lastFailure}` : '';
+        const failedRange = shortRange(letterRefreshError ? null : letter.latest_failed_key);
+        letterError.textContent = lastFailure ? fmt(`${letterRefreshError ? 'Last check failed' : 'Last failure'}${failedAt ? ' on {when}' : ''}${failedRange
+            ? ' for changes {range}' : ''}: {error}`, { when: failedAt, range: failedRange, error: lastFailure }) : '';
         letterError.hidden = !lastFailure;
         const nextKey = letterContentKey(view);
         if (nextKey === letterKey) return;
@@ -882,7 +880,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         const sameWriter = seen && [seen.taskId, latestStatus.letter.request.task_id].includes(reply?.task_id);
         if (text && !(reply.task_id && seen && (sameWriter ? !seen.held : seen.held))) unrefreshedReceipt = {
             taskId: ['queued', 'writing'].includes(reply.status) ? reply.task_id : '', replacesRevision: reply.replaces_revision, selection,
-            text: `${text}${reply.task_id ? ` (task ${reply.task_id})` : ''}.` };
+            text: fmt(`${text}${reply.task_id ? ' (task {task})' : ''}.`, { task: reply.task_id }) };
         await loadStatus({ fetchRemote: false, preservePhase: true });
     }
 
@@ -942,16 +940,16 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         // check is what the page shows. The retry is the Check beside it, the raw words the card's Details.
         const unchecked = verdict.state === 'check_failed', lastGood = relativeAge(letterRefreshError?.checkedAt);
         const failed = letterRefreshError && [fmt('The last check {cause}.', { cause: checkFailureCause(letterRefreshError.kind) }), unchecked
-            ? (lastGood ? `The last good check was ${lastGood}.` : verdict.hint) : latestStatus?.checked_at && 'Showing the last successful check.'].filter(Boolean).join(' ');
-        const hintText = [!(failed && unchecked) && verdict.hint, lastGuidance && `Last reported · ${lastGuidance}`, failed,
-            ...(verdict.warnings || []).map((w) => `Warning: ${w}`)].filter(Boolean).join(' · ');
+            ? (lastGood ? tx(`The last good check was ${lastGood}.`) : hintWords(verdict)) : latestStatus?.checked_at && tx('Showing the last successful check.')].filter(Boolean).join(' ');
+        const hintText = [!(failed && unchecked) && hintWords(verdict), lastGuidance && fmt('Last reported · {words}', { words: lastGuidance }), failed,
+            ...(verdict.warnings || []).map((w) => fmt('Warning: {code}', { code: w }))].filter(Boolean).join(' · ');
         hint.textContent = hintText;
         hint.hidden = !hintText;
         const chips = verdict.chips || [];
         meta.innerHTML = chips.filter((chip) => HEADLINE_FACTS.has(chip.label)).map(factLine).join(' · ');
         const rows = [...chips.filter((chip) => !HEADLINE_FACTS.has(chip.label)),
-            ...(verdict.codes || []).map((code) => ({ label: 'Reported', value: code })),
-            ...(failed && !unchecked ? [{ label: 'Last check failed', value: letterRefreshError.text }] : [])];
+            ...(verdict.codes || []).map((code) => ({ label: 'Reported', value: code, authored: true })),
+            ...(failed && !unchecked ? [{ label: 'Last check failed', value: letterRefreshError.text, authored: true }] : [])];
         facts.innerHTML = rows.map(factRowHtml).join('');
         factsMore.hidden = !rows.length;
         actionNote.textContent = verdict.checkedAgo || '';
@@ -1155,13 +1153,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         branch: current, onRestore: rollback });
 
     // The owner decides by a version's name and date; the exact commit is the confirmation's Details.
-    async function rollback({ target, label = target, when = '' }) {
+    async function rollback({ target, label = target, when = '', version = label }) {
         const remote = await remoteImpactText(apiClient, target, { engine: true });  // this engine and connected computers, said before the press
         const confirmed = await openConfirmDialog({
             title: 'Restore an earlier version',
-            body: `Go back to ${label}${when ? ` from ${when}` : ''}?\n\nRunning work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed.${remote}`,
-            details: { summary: 'Details', rows: [{ label: 'Exact target', value: target }] },
-            confirmLabel: 'Restore',
+            body: `${fmt(when ? 'Go back to {version} from {when}?' : 'Go back to {version}?', { version, when })}\n\n${tx('Running work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed.')}${remote}`,
+            details: { summary: 'Details', rows: [{ label: tx('Exact target'), value: target, authored: true }] },
+            confirmLabel: tx('Restore'), composed: true,
             danger: true,
         });
         if (!confirmed) return;
@@ -1173,21 +1171,21 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             });
             const data = await resp.json();
             if (data.status === 'ok') {
-                showToast(`Rollback ${data.switch_deferred ? 'requested' : 'successful'}: ${data.message}. Server is restarting...`, 'success');
+                showToast(fmt(`Rollback ${data.switch_deferred ? 'requested' : 'successful'}: {message}. Server is restarting...`, { message: data.message }), 'success');
                 enterRestarting();
             } else if (data.status === 'restart_required') {
                 // A ROLLBACK, not an update: the update-specific restart_required headline
                 // would lie here. A store-less target moves only at the restart exit.
-                showToast(`Rollback ${data.switch_deferred ? 'recorded' : 'completed'}: ${data.message}. Restart Ouroboros to finish.`, 'error');
+                showToast(fmt(`Rollback ${data.switch_deferred ? 'recorded' : 'completed'}: {message}. Restart Ouroboros to finish.`, { message: data.message }), 'error');
                 restartNeeded = true;
                 setPhase('restart_needed');
             } else {
                 // A Restore leaves no attempt in the panel: only this notice names what blocked it, so it stays until dismissed.
-                showToast(`Rollback failed: ${applyFailureText({ message: data.error || 'unknown error', body: data })}${restartSuffix(data)}`, 'error', { ttl: 0 });
+                showToast(fmt('Rollback failed: {error}', { error: `${applyFailureText({ message: data.error || 'unknown error', body: data })}${restartSuffix(data)}` }), 'error', { ttl: 0 });
                 if (data.restart_required) { restartNeeded = true; setPhase('restart_needed'); }
             }
         } catch (err) {
-            showToast(`Rollback failed: ${failureWords(err)}`, 'error');
+            showToast(fmt('Rollback failed: {error}', { error: failureWords(err) }), 'error');
         }
     }
 
@@ -1214,12 +1212,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const proceed = await openConfirmDialog({
                 title: applyTitle(shownStatus, plan),  // the pinned range's versions, else neutral; commits lead Details
                 content: description ? { label: "What's new", mount: (el) => mountDescription(el, description) } : null,
-                body: (descriptionNote ? `${descriptionNote}\n\n` : '') + (assisted
+                body: (descriptionNote ? `${descriptionNote}\n\n` : '') + tx(assisted
                     ? `${conflictCount} conflict(s) need resolution. Ouroboros will resolve the merge as a reviewed task (model spend applies); progress lands in chat, and the server restarts after the reviewed commit.`
                     : `Git applies this update directly (${plan.local_dirty_count || 0} uncommitted file(s) are stashed and restored). The server restarts when it lands.`)
                     + '\n\n' + updateEffectsText(preflight) + remote,
-                details: { summary: 'Checks for this range', rows: preflightEvidenceRows(preflight) },
-                confirmLabel: assisted ? 'Start reviewed resolution' : 'Update now',
+                details: { summary: 'Checks for this range', rows: preflightEvidenceRows(preflight).map((row) => ({ ...row,
+                    label: row.commit ? row.label : tx(row.label), authored: Boolean(row.commit || row.authored) })) },
+                confirmLabel: tx(assisted ? 'Start reviewed resolution' : 'Update now'), composed: true,
             });
             if (!proceed) {
                 setPhase('');
@@ -1243,7 +1242,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            showToast('Update request did not complete: ' + applyFailureText(err), 'error');
+            showToast(fmt('Update request did not complete: {error}', { error: applyFailureText(err) }), 'error');
             // An error carrying restart_required does NOT mean the update landed (a failed writer fence or a failed
             // rollback also sets it): re-read the durable transaction state, and when no marker survived (writer-fence
             // refusals leave none) keep an honest restart continuation instead of restoring the ordinary action.
@@ -1267,9 +1266,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const remote = await remoteImpactText(apiClient, plan.target_sha);
             const proceed = await openConfirmDialog({
                 title: 'Replace with official version',
-                body: 'Recovery will reset the active checkout to the exact official version. A rescue snapshot and local keep branch preserve your work.\n\n'
+                body: `${tx('Recovery will reset the active checkout to the exact official version. A rescue snapshot and local keep branch preserve your work.')}\n\n`
                     + updateEffectsText(preflight, { replace: true }) + remote,
-                confirmLabel: 'Replace checkout', danger: true,
+                confirmLabel: tx('Replace checkout'), danger: true, composed: true,
             });
             if (!proceed) return;
             const data = await apiClient.updateApply('replace', plan, { confirmRecovery: true });
@@ -1283,7 +1282,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 enterRestarting();
             }
         } catch (err) {
-            showToast(`Recovery failed: ${failureWords(err)}${restartSuffix(err?.body)}`, 'error');
+            showToast(fmt('Recovery failed: {error}', { error: `${failureWords(err)}${restartSuffix(err?.body)}` }), 'error');
             if (err?.body?.restart_required) restartNeeded = true;
             // Fail-closed: ANY replace failure (the tx-active 409 included)
             // re-reads durable state, and render() alone owns the Replace
@@ -1307,7 +1306,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             showToast('Restart requested.', 'success');
             enterRestarting();
         } catch (err) {
-            showToast(`Restart failed: ${failureWords(err)}`, 'error');
+            showToast(fmt('Restart failed: {error}', { error: failureWords(err) }), 'error');
             primaryBtn.disabled = false;
         }
     }
@@ -1331,7 +1330,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     replaceBtn.addEventListener('click', replaceWithOfficial);
     attemptRestore.addEventListener('click', () => {
         if (attemptSection.hidden || attemptRestore.hidden || attemptRestore.disabled) return;
-        rollback({ target: attemptRestore.dataset.target, label: 'the version before this update' });
+        rollback({ target: attemptRestore.dataset.target, label: 'the version before this update', version: tx('the version before this update') });
     });
     letterMore.addEventListener('click', () => {
         const open = letterBody.classList.toggle('is-open');
@@ -1355,12 +1354,12 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const resp = await apiFetch('/api/git/promote', { method: 'POST' });
             const data = await resp.json();
             if (data.status === 'ok') {
-                showToast(data.message, 'success');
+                showToast(data.message, 'success', { translate: false });  // it names a branch and a commit
             } else {
-                showToast(`Could not save the recovery point${data.error ? `: ${data.error}` : '.'}`, 'error');
+                showToast(data.error ? fmt('Could not save the recovery point: {error}', { error: data.error }) : 'Could not save the recovery point.', 'error');
             }
         } catch (err) {
-            showToast(`Could not save the recovery point: ${failureWords(err)}`, 'error');
+            showToast(fmt('Could not save the recovery point: {error}', { error: failureWords(err) }), 'error');
         }
     });
 
@@ -1376,6 +1375,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             unrefreshedReceipt?.taskId].filter(Boolean),
     });
     bindAppVersionRender({ getStatus: () => latestStatus, render });  // same lifetime as the panel
+    window.addEventListener('ouro:language-changed', () => { if (latestStatus) withPassiveLookups(render); });  // the lines said here follow the language
     // A whole read taken here: the held channel's last confirmed reading if it is one, which a read that fails afterwards
     // shows as seen then (channelVerdict); this page's own (`ticket`) is the other surfaces' news too (`own`). `confirmed`
     // keeps the installed revision of the latest read asked, confirming or not (`words` only where a check confirmed it):

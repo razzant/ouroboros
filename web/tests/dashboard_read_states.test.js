@@ -1421,8 +1421,11 @@ test('Logs repaints its empty state and the overlay never observes the already r
     const producer = empty.querySelector('[data-log-empty-words]') || empty;
     overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: producer });
     assert.ok(!pendingMisses().includes(rendered));
+    // Outside the mark too: a phrase `fmt` finished is no label; the same words nobody composed would be asked for.
     overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: new NodeStub('span') });
-    assert.ok(pendingMisses().includes(rendered), 'the same translated text with an inserted clock is a miss outside the guard');
+    assert.ok(!pendingMisses().some((key) => key.startsWith('Gelöscht')));
+    overlay.applyTo({ nodeType: 3, nodeValue: 'Gelöscht, sagt niemand', parentElement: new NodeStub('span') });
+    assert.ok(pendingMisses().includes('Gelöscht, sagt niemand'));
     load(en);
     assert.equal(empty.textContent, template.replace('{time}', rendered.match(/\d\d:\d\d/)[0]));
 });

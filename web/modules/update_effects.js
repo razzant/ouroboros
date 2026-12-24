@@ -1,4 +1,8 @@
 // Preflight observations and the restart's fixed effect on tasks: the server's pin rule owns the restart decision.
+// Every paragraph is said here in the interface's language (`tx`: its versions and counts are slots), the server's engine
+// sentences too; its lines about connected computers name rooms, models and computers and stay as written. So the
+// confirmation that shows them opens `composed`.
+import { tx } from './i18n.js';
 
 // What an acknowledged Update or Replace restart does to this installation's own tasks: one rule, the same on
 // every surface that shows the dialog (ARCHITECTURE §9 "Shutdown doors", §10 invariant 31;
@@ -20,32 +24,33 @@ export function updateEffectsText(preflight, { replace = false } = {}) {
         ? preflight?.effects || {} : {};
     const engine = (replace ? effects.replacement_engine : effects.engine) || {};
     const version = (pin) => pin?.version || 'unknown';
-    const parts = [...TASK_EFFECTS, `Claudexor: ${version(engine.serving)} → ${version(engine.target)}.`];
+    const parts = [...TASK_EFFECTS, `Claudexor: ${version(engine.serving)} → ${version(engine.target)}.`].map((words) => tx(words));
+    const say = (words) => parts.push(tx(words));
     // A lower pin: the server's one sentence (ouroboros/engine_pin_policy.py), the words Restore's dialog says too,
     // whenever the server sends it: for a stopped or recovering engine it stands on the record of what served the data.
     const lower = saidLines(engine.lines);
     if (engine.action === 'replace') {
-        parts.push('Restart will replace the shared engine and end all its active runs, including other work.');
+        say('Restart will replace the shared engine and end all its active runs, including other work.');
     } else if (engine.action !== 'keep') {
-        parts.push('The engine transition could not be confirmed; active runs may end.');
+        say('The engine transition could not be confirmed; active runs may end.');
     } else if (!lower.length) {
-        parts.push('This pin keeps the serving engine running.');
+        say('This pin keeps the serving engine running.');
     }
-    if (lower.length) parts.push(lower.join(' '));
+    if (lower.length) parts.push(lower.map((line) => tx(line)).join(' '));
     const active = effects.active_work;
-    parts.push(active?.status === 'known'
+    say(active?.status === 'known'
         ? `Currently active engine work: ${active.model} model call(s), ${active.non_model} other job(s).`
         : 'Currently active engine work: unknown.');
     if (!lower.length) {  // an older core sends no server sentence: its versions still name the cold-start remedy
-        parts.push(engine.direction === 'backward'
+        say(engine.direction === 'backward'
             ? `Engine data is forward-only. After this engine stops, cold start needs a body pinning ${version(engine.serving)} or newer.`
             : 'Engine data is forward-only; restoring code does not downgrade it.');
     }
-    if (effects.provisional && !replace) parts.push('The final pin may change during reviewed resolution.');
+    if (effects.provisional && !replace) say('The final pin may change during reviewed resolution.');
     const runtime = effects.runtime || {};
-    parts.push(`This install: Python ${runtime.installed?.python || 'unknown'}, SQLite ${runtime.installed?.sqlite || 'unknown'}.`);
-    parts.push(`Bundle described by this update: Python ${runtime.bundle?.python || 'unknown'}, SQLite ${runtime.bundle?.sqlite || 'unknown'}.`);
-    parts.push('In-app Update keeps the interpreter and SQLite. Install a newer runtime separately to change them.');
+    say(`This install: Python ${runtime.installed?.python || 'unknown'}, SQLite ${runtime.installed?.sqlite || 'unknown'}.`);
+    say(`Bundle described by this update: Python ${runtime.bundle?.python || 'unknown'}, SQLite ${runtime.bundle?.sqlite || 'unknown'}.`);
+    say('In-app Update keeps the interpreter and SQLite. Install a newer runtime separately to change them.');
     return parts.join('\n\n');
 }
 
@@ -65,7 +70,7 @@ export const ENGINE_IMPACT_UNCHECKED = 'The server did not check this computer\'
  */
 export function engineImpactText(engine) {
     const lines = saidLines(engine?.lines);
-    return lines.length ? `\n\n${ENGINE_IMPACT_HEADING}\n${lines.join('\n')}` : '';
+    return lines.length ? `\n\n${tx(ENGINE_IMPACT_HEADING)}\n${lines.map((line) => tx(line)).join('\n')}` : '';
 }
 
 /**
@@ -78,10 +83,10 @@ export function engineImpactText(engine) {
  */
 export async function remoteImpactText(api, target = '', { engine = false } = {}) {
     let answer;
-    try { answer = await api.updateRemoteImpact(target, { engine }); } catch { return `\n\n${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`; }
+    try { answer = await api.updateRemoteImpact(target, { engine }); } catch { return `\n\n${tx(`${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`)}`; }
     const said = !engine ? '' : (answer && typeof answer === 'object' && 'engine' in answer
-        ? engineImpactText(answer.engine) : `\n\n${ENGINE_IMPACT_HEADING}\n${ENGINE_IMPACT_UNCHECKED}`);
+        ? engineImpactText(answer.engine) : `\n\n${tx(ENGINE_IMPACT_HEADING)}\n${tx(ENGINE_IMPACT_UNCHECKED)}`);
     const lines = saidLines(answer?.lines);
     if (answer?.supported !== false || !lines.length) return said;
-    return `${said}\n\n${REMOTE_IMPACT_HEADING}\n${lines.join('\n')}`;
+    return `${said}\n\n${tx(REMOTE_IMPACT_HEADING)}\n${lines.join('\n')}`;
 }

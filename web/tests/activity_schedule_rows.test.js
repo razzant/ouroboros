@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 globalThis.document = globalThis.document || { createElement: () => ({}) };
-const { isRetainedSchedule, scheduleRowHtml, scheduleStatus } = await import('../modules/activity.js');
+const { isRetainedSchedule, keptServiceRowHtml, keptStopConfirmBody, keptStopToast, scheduleOutcomeToast, scheduleRowHtml,
+    scheduleStatus } = await import('../modules/activity.js');
 const { scheduleInstantHtml } = await import('../modules/activity_clock.js');
 const { activityConsciousnessHtml, chipView } = await import('../modules/consciousness_status.js');
+const { overlayPage } = await import('./helpers/overlay_page.js');
 
+// As it reads: a piece the page's translator leaves alone (a name, a reason) stands in a span of its own.
+const plain = (html) => html.replace(/<\/?span[^>]*>/g, '');
 const standing = { id: 'daily', name: 'Daily check', enabled: true,
     trigger: { type: 'cron', expr: '0 9 * * *' }, relation: 'independent' };
 
@@ -76,7 +80,7 @@ test('waiting details are inline for the projected and legacy rows', () => {
         assert.doesNotMatch(html, /title=/);
     }
     assert.doesNotMatch(scheduleRowHtml(standing), /waiting:/);
-    assert.match(scheduleRowHtml({ ...standing, followup_hold: { reason: 'origin_stopped', detail: 'Owner paused it' } }),
+    assert.match(plain(scheduleRowHtml({ ...standing, followup_hold: { reason: 'origin_stopped', detail: 'Owner paused it' } })),
         /Original work stopped or restarted: Owner paused it/);
     // A follow-up waiting on its original work, as the projection sends it (no occurrence hold).
     const paused = { ...standing, waiting_detail: { reason: '', detail: '', followup_wait: 'origin_owner_paused' } };
@@ -95,9 +99,9 @@ test('kind, cadence and one zone lead the row; codes, zone and destination are i
     // A switched-off schedule has no next run, whatever its stale record still says.
     assert.doesNotMatch(scheduleRowHtml({ ...row, enabled: false, status: 'disabled' }, false, 'Europe/Moscow'), / · next /);
     assert.doesNotMatch(html, /UTC\)|GMT|\(Europe/, 'the viewer\'s own zone is not named on the main line');
-    assert.match(scheduleRowHtml(row, false, 'Asia/Tokyo'), /Task · Daily at 09:00 \(Europe\/Moscow\) · no end · next /,
+    assert.match(plain(scheduleRowHtml(row, false, 'Asia/Tokyo')), /Task · Daily at 09:00 \(Europe\/Moscow\) · no end · next /,
         'a schedule in another zone names it beside its times');
-    const facts = html.split('<p class="activity-facts">')[1];
+    const facts = plain(html.split('<p class="activity-facts">')[1]);
     assert.match(facts, /^cron 0 9 \* \* \* · time zone Europe\/Moscow · Assignment author unknown · relation independent · project p&lt;1&gt; · chat 0<\/p>/);
     assert.match(scheduleRowHtml({ ...standing, cadence: '' }), /<span class="activity-sub">0 9 \* \* \* · no end · active/,
         'a shape the server cannot say in words stays as written');
@@ -359,4 +363,25 @@ test('an accepted earlier run keeps its wait after transfer; the enabled schedul
     for (const fact of [/\bdata-revision="old"/, /\bdata-own-time="0"/, /\bdata-peer="0"/, /\bdata-note="1"/]) {
         assert.match(button, fact);
     }
+});
+
+test('names, ids, reasons and addresses of a schedule or a kept service never reach the translator; the words beside them do', (t) => {
+    const page = overlayPage(t);
+    const schedule = { ...standing, kind: 'task', display_name: 'Settings', timezone: 'Asia/Tokyo', cadence: 'Daily at 09:00', skill: 'quill-skill',
+        destination: { project_id: 'quill-room', chat_id: 4 }, billing_group: { billing_group_id: 'quill-7f3a', billing_group_limit_usd: 5 },
+        waiting_detail: { reason: 'workspace_unusable', detail: '/Users/quill is gone' }, followup_hold: { reason: 'origin_stopped', detail: 'Quill paused it' },
+        previous_run_open: { task_id: 'quill-81c2' }, last_error: 'Quill: 503', outcome: { state: 'completed', quiet: true, line: 'Settings' },
+        withdrawal: { by: 'quill', reason: 'Quill asked', at: '2027-01-15T10:00:00Z' } };
+    const service = { name: 'Settings', launch_id: 'l1', state: 'running', task_title: 'Quill banner', since: '2020-01-02T10:00:00Z', address: 'quill.local:6006' };
+    const said = [keptStopConfirmBody('quill-web'), keptStopToast({ outcome: 'stopped', outputs: { state: 'incomplete', detail: 'quill.txt' } }, 'quill-web')[0],
+        keptStopToast({ outcome: 'not_confirmed' }, 'quill-web')[0], scheduleOutcomeToast('restore', { changed: false, detail: 'Quill holds it' }, { word: 'включить' })[0]];
+    const root = page.draw(scheduleRowHtml(schedule, true, 'Europe/Moscow') + keptServiceRowHtml(service) + said.map((words) => `<p>${words}</p>`).join(''));
+    assert.deepEqual(root.querySelectorAll('.activity-name').map((name) => name.textContent), ['Settings', 'Settings'], 'a thing may be called Settings');
+    assert.equal(root.querySelector('[data-act="kept-stop"]').getAttribute('aria-label'), 'Stop Settings');
+    assert.match(root.textContent, /last run: ran · no message · Settings/);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|Settings|Tokyo|включить|\d+ Jan\b/i.test(key)), []);
+    for (const words of ['Disable', 'waiting: workspace_unusable: {detail}', 'project {id}', 'work {id}', 'from skill {skill}', 'by {who}', 'previous run still open: {task}',
+        'last error: {error}', 'last run: {state}', 'from {task}', 'since {when}', 'Stop {name}', '{name} is not confirmed stopped: {detail}.', 'some processes may still run',
+        'Schedule {action} did not change anything: {detail}']) assert.ok(asked.includes(words), words);
 });

@@ -1,7 +1,7 @@
 import { formatLimitUsd, formatUsd, number } from './storage_format.js';
 import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
-import { translateString } from './i18n.js';
+import { fmt, translateString } from './i18n.js';
 import { bindSettingRows, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { rowsOf } from './settings_rows.js';
 import { statusMarkHtml } from './status_mark.js';
@@ -48,6 +48,8 @@ const providerWord = (key) => API_PROVIDER_LABELS[key] || (harnessPresentation(k
 const NAME_WORDS = Object.freeze({
     'cost-by-key': providerWord, 'cost-by-model-cat': (key) => ROLE_WORDS[key] || key, 'cost-by-task-cat': purposeWord,
 });
+// The tables whose rows are names, a model's or a provider's, and never words of the page.
+const NAMED_ROWS = new Set(['cost-by-model', 'cost-by-key']);
 /** A breakdown row's name as the owner reads it: a provider's or a current role's word, else the recorded key. */
 export const breakdownRowName = (tableId, key) => (NAME_WORDS[tableId] ? NAME_WORDS[tableId](key) : key);
 
@@ -188,7 +190,7 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone, re
     } else if (exhausted) {
         const time = roomTimeText(snapshot.allowanceRoomAfter, { now, timeZone });
         lines.push({ text: `Consciousness limit reached: ${NEW_STARTS} wait.`, tone: 'warn',
-            note: time ? `If its charges stay as they are, there is room again by ${time}.` : 'When there is room again cannot be said now.' });
+            note: time ? fmt('If its charges stay as they are, there is room again by {time}.', { time }) : 'When there is room again cannot be said now.' });
     } else if (snapshot.allowanceStatus === 'allowance_unknown' || snapshot.status === 'allowance_unknown') {
         lines.push({ text: 'The usage ledger could not be read, so whether consciousness has room is unknown.', tone: 'muted' });
     }
@@ -210,7 +212,7 @@ export function allowancePresentation(snapshot, { now = Date.now(), timeZone, re
         lines.push({ wake, tone: 'muted', text: 'The consciousness wake-up is on an explicit pause; its card shows who paused it and how to continue.' });
     }
     const model = modelRouteWords(snapshot.modelRoute);  // the words of the Consciousness tab's Model row
-    if (model) lines.push({ tone: 'muted', text: `Model: ${model}.` });
+    if (model) lines.push({ tone: 'muted', text: fmt('Model: {model}.', { model }) });
     return { spend, lines, meter };
 }
 
@@ -302,7 +304,7 @@ function subscriptionDoorHtml({ path, name, meta, value, tone, harness }, out) {
     const glyph = mark ? `<svg viewBox="${mark.viewBox}" width="1em" height="1em" fill="currentColor" focusable="false"><path d="${mark.path}"></path></svg>` : controlIcon('globe', 16);
     return `<button type="button" class="ui-row settings-row" data-kind="door" data-lead data-costs-account="${escapeHtmlAttr(path)}">`
         + `<span class="settings-head-glyph dashboard-settings-glyph" aria-hidden="true">${glyph}</span>`
-        + `<span class="ui-row-title">${escapeHtmlAttr(name)}</span><span class="ui-row-meta"><span>${escapeHtmlAttr(meta)}</span></span><span class="ui-row-actions">`
+        + `<span class="ui-row-title"${harness ? ' data-i18n-authored' : ''}>${escapeHtmlAttr(name)}</span><span class="ui-row-meta"><span>${escapeHtmlAttr(meta)}</span></span><span class="ui-row-actions">`
         + `${value ? `<span class="settings-row-value"${tone ? ` data-tone="${tone}"` : ''}>${escapeHtmlAttr(value)}</span>` : ''}`
         + `${doorSignHtml(out)}</span></button>`;
 }
@@ -351,12 +353,14 @@ export function routePreferencesPresentation(rows) {
     });
 }
 
-const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-row-key="${escapeHtmlAttr(item.route)}" data-pref-route="${escapeHtmlAttr(item.route)}">
+/** A saved preference as its row: the route, its options, the reason it was saved for and the provider's own refusal are
+ *  their author's words (`data-i18n-authored`); only who saved it, that the route yields and Clear are the page's. */
+export const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data-row-key="${escapeHtmlAttr(item.route)}" data-pref-route="${escapeHtmlAttr(item.route)}">
         <div class="costs-pref-body">
-            <span class="costs-pref-route">${escapeHtmlAttr(item.route)}</span>
-            <span class="costs-pref-summary"${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
-            <span class="costs-pref-meta">${escapeHtmlAttr(item.meta)}</span>
-            ${item.refusalStatus ? `<span class="costs-pref-refusal ui-status" data-tone="warn">${escapeHtmlAttr(item.refusalStatus)}${item.refusalWords ? ` · ${escapeHtmlAttr(item.refusalWords)}` : ''}</span>` : ''}
+            <span class="costs-pref-route" data-i18n-authored>${escapeHtmlAttr(item.route)}</span>
+            <span class="costs-pref-summary" data-i18n-authored${item.summary ? '' : ' hidden'}>${escapeHtmlAttr(item.summary)}</span>
+            <span class="costs-pref-meta">${escapeHtmlAttr(item.byLabel)}<span data-i18n-authored>${escapeHtmlAttr(item.meta.slice(item.byLabel.length))}</span></span>
+            ${item.refusalStatus ? `<span class="costs-pref-refusal ui-status" data-tone="warn">${escapeHtmlAttr(item.refusalStatus)}${item.refusalWords ? `<span data-i18n-authored> · ${escapeHtmlAttr(item.refusalWords)}</span>` : ''}</span>` : ''}
             <p class="costs-pref-error ui-status" data-tone="warn" role="alert" hidden></p>
         </div>
         <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">Clear</button>
@@ -484,6 +488,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         write(tr, row) {
             const [name, calls, cost] = tr.children;
             const named = write(name, row.name);
+            name.toggleAttribute('data-i18n-authored', Boolean(row.authored));  // its title too
             if (row.key === NO_ROWS) return named;
             if (named) name.setAttribute('title', row.name);
             const moved = rowCosts.get(tr) !== row.raw;
@@ -497,7 +502,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const rows = Object.entries(data || {});
         const shown = (expanded.has(tableId) ? rows : rows.slice(0, TABLE_ROWS)).map(([key, info]) => {
             const cost = costBucketPresentation(info);
-            return { key, name: breakdownRowName(tableId, key), calls: number(info?.calls), raw: info?.cost,
+            return { key, name: breakdownRowName(tableId, key), authored: NAMED_ROWS.has(tableId), calls: number(info?.calls), raw: info?.cost,
                 cost: `${escapeHtmlAttr(cost.text)}${cost.open ? statusMarkHtml('cost-open', { shape: 'ring', hue: 'ink' }) : ''}`
                     + (cost.detail ? `<span class="cost-cell-note">${escapeHtmlAttr(cost.detail)}</span>` : '') };
         });
@@ -756,10 +761,11 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         try {
             const resp = await apiFetch(`/api/route-preferences?route=${encodeURIComponent(route)}`, { method: 'DELETE' });
             const body = await resp.json().catch(() => ({}));
-            if (!resp.ok) throw new Error(body?.error || `Could not clear preference (HTTP ${resp.status}).`);
+            if (!resp.ok) throw Object.assign(new Error(body?.error || `Could not clear preference (HTTP ${resp.status}).`), { authored: Boolean(body?.error) });
             if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences);
             else loadCosts();
         } catch (error) {
+            errEl?.toggleAttribute('data-i18n-authored', Boolean(error?.authored));  // the server's own words
             if (errEl) { errEl.textContent = String(error?.message || error || 'Could not clear preference.'); errEl.hidden = false; }
         } finally { clearBtn.disabled = false; }
     });

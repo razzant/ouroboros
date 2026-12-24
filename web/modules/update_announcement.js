@@ -10,7 +10,7 @@ export function sayUnsavedCheck(answer, then = '') {
         ? fmt('This check found update {version} but could not save it. The last saved check stays shown.',
             { version: name && sha ? `${name} (${sha})` : name || sha })
         : fmt('This check found no newer update but could not save it. The last saved check stays shown.');
-    showToast(then ? `${found} ${then}` : found, 'warn', { ttl: 15000 });
+    showToast(then ? `${found} ${then}` : found, 'warn', { ttl: 15000, translate: false });  // both sentences are said above, a commit and a task in them
 }
 
 // Arrival toast memory (owner 8.12): the builds this browser announced, one record in IndexedDB shared by its

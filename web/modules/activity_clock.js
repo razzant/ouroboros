@@ -113,7 +113,7 @@ export function scheduleTiming(s, { once, recurring, viewerZone }) {
     const cadence = once ? `Once on ${scheduleInstantHtml(trigger.run_at, { timeZone })}` : esc(s.cadence || trigger.expr || s.cron || '');
     const unreadable = s.until_unreadable === true;  // the host could not read the stored end: never «no end»
     const serverClock = recurring && !unreadable && Boolean(s.until) && !zone;
-    const cadenceZone = zone && zone !== viewerZone ? ` (${esc(zone)})` : serverClock ? ' (server time)' : '';
+    const cadenceZone = zone && zone !== viewerZone ? `<span data-i18n-authored> (${esc(zone)})</span>` : serverClock ? ' (server time)' : '';
     const viewerClock = serverClock ? ' (your time)' : '';
     const end = !recurring ? '' : unreadable ? ' · until unreadable' : s.until ? ` · until ${scheduleEndHtml(s.until, { timeZone })}${viewerClock}` : ' · no end';
     const next = s.next_run_at ? scheduleInstantHtml(s.next_run_at, { timeZone, disambiguate: recurring && !unreadable && Boolean(s.until) }) : '';
