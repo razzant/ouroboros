@@ -21,6 +21,7 @@ records name that view, so two views of one repository stay two sources.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -91,7 +92,10 @@ def validate_git_url(url: str) -> str:
         return text
     if pathlib.Path(text).is_absolute():
         return text
-    parsed = urllib.parse.urlparse(text)
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except ValueError as exc:  # an unmatched bracket in the host
+        raise SkillSourceError(f"The repository address can't be read: {exc}.") from exc
     if parsed.scheme not in {"https", "ssh", "file", "http"}:
         raise SkillSourceError("Use an http://, https://, ssh:// or file:// repository address, or a folder path.")
     if parsed.password or (parsed.scheme in {"https", "http"} and parsed.username):
@@ -339,19 +343,24 @@ def _saved_items(raw: Any) -> Optional[List[Any]]:
 
 
 def _judged(items: List[Any]) -> List[tuple[Any, str, Optional[Dict[str, Any]], str]]:
-    """Each stored item, the id it is addressed by (its place, ``#1``, where it states none), its usable row or None,
-    and then why this version cannot use it. One item's fault is its own; an id two items claim names neither,
-    whatever trust either gives."""
+    """Each stored item, the id it states, its usable row or None, and then why this version cannot use it. One item's
+    fault is its own; an id two items claim names neither, whatever trust either gives."""
     ids = [str(item.get("id") or "").strip() if isinstance(item, dict) else "" for item in items]
     out: List[tuple[Any, str, Optional[Dict[str, Any]], str]] = []
-    for place, (item, source_id) in enumerate(zip(items, ids), 1):
+    for item, source_id in zip(items, ids):
         try:
             if source_id and ids.count(source_id) > 1:
                 raise SkillSourceError(f"Source id {source_id!r} appears twice.")
             out.append((item, source_id, normalize_source(item), ""))
         except SkillSourceError as exc:
-            out.append((item, source_id or f"#{place}", None, str(exc)))
+            out.append((item, source_id, None, str(exc)))
     return out
+
+
+def _saved_address(item: Any) -> str:
+    """What names a saved item nobody can use: exactly what it says, so nothing repaired or moved meanwhile, and no other
+    item under the same id, is taken for it."""
+    return "#" + hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
@@ -378,29 +387,31 @@ def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, An
 
 
 def unusable_sources(settings: Dict[str, Any]) -> List[Dict[str, str]]:
-    """What of the saved list this version cannot use, each with its reason. It stays saved, is used for nothing and can
-    be removed by its id. A value that is no list is one such row; without it the default sources come back."""
+    """What of the saved list this version cannot use, each with its reason and the id it states (``saved_id``). It stays
+    saved, is used for nothing and is removed by ``id`` (``_saved_address``). A value that is no list is one such row;
+    without it the default sources come back."""
     try:
         judged = _judged(_saved_items(settings.get(SOURCES_SETTING)) or [])
     except SkillSourceError as exc:
-        return [{"id": WHOLE_LIST_ID, "name": "Saved list of sources", "kind": "", "error": str(exc)}]
-    named = [(item if isinstance(item, dict) else {}, source_id, why) for item, source_id, row, why in judged if row is None]
-    return [{"id": source_id, "name": str(item.get("name") or source_id)[:80], "kind": str(item.get("kind") or ""), "error": why}
-            for item, source_id, why in named]
+        return [{"id": WHOLE_LIST_ID, "saved_id": "", "name": "Saved list of sources", "kind": "", "error": str(exc)}]
+    said = lambda item, key: str(item.get(key) or "") if isinstance(item, dict) else ""  # noqa: E731
+    return [{"id": _saved_address(item), "saved_id": source_id, "kind": said(item, "kind"), "error": why,
+             "name": (said(item, "name") or source_id or f"Source {place}")[:80]}
+            for place, (item, source_id, row, why) in enumerate(judged, 1) if row is None]
 
 
 def source_unusable(settings: Dict[str, Any], source_id: str) -> bool:
     """Whether the saved list may say something of ``source_id`` that this version cannot use."""
-    return any(row["id"] in (source_id, WHOLE_LIST_ID) for row in unusable_sources(settings))
+    return any(row["saved_id"] == source_id or row["id"] == WHOLE_LIST_ID for row in unusable_sources(settings))
 
 
-def sources_problem(settings: Dict[str, Any]) -> str:
+def sources_problem(unusable: List[Dict[str, str]]) -> str:
     """The sentence over ``unusable_sources`` for my human; '' when all of the saved list is in use."""
-    if source_unusable(settings, WHOLE_LIST_ID):
+    if unusable and unusable[0]["id"] == WHOLE_LIST_ID:
         return (f"Your saved list of sources can't be read, so none of its sources is connected. Repair {SOURCES_SETTING} in "
                 "settings.json, or remove the saved list to start from the default sources.")
     return ("Some saved sources can't be used by this version. They stay in your settings, and the others work."
-            if unusable_sources(settings) else "")
+            if unusable else "")
 
 
 def source_suggestions(settings: Dict[str, Any], rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -470,22 +481,27 @@ SourcesChange = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
 
 def changed_sources(settings: Dict[str, Any], change: Optional[SourcesChange] = None, *, remove: Optional[str] = None,
                     folder_edits: Collection[str] = ()) -> tuple[List[Dict[str, Any]], str]:
-    """``change`` made to the rows in use, or the saved source ``remove`` taken out: the rows in use then, and the
-    list to store as JSON text. Nothing is written.
+    """``change`` made to the rows in use, or the source ``remove`` taken out (one in use by its id, one nobody can use
+    by its ``_saved_address``): the rows in use then, and the list to store as JSON text. Nothing is written.
 
     Only what was changed moves. Every other item goes back as it was saved, with whatever in it this version does not
     know, and My folder as it is shown is stored for its own trust edit alone. A saved value that is no list refuses."""
-    if remove == WHOLE_LIST_ID and source_unusable(settings, WHOLE_LIST_ID):
-        return derived_sources(settings), ""
+    unusable = unusable_sources(settings)
+    if unusable and unusable[0]["id"] == WHOLE_LIST_ID:
+        if remove == WHOLE_LIST_ID:
+            return derived_sources(settings), ""
+        raise SkillSourceError(sources_problem(unusable))
     items = _saved_items(settings.get(SOURCES_SETTING))
     before = load_sources(settings)
     saved = _judged([row for row in before if row["id"] != LOCAL_ID] if items is None else items)
-    if remove is not None:
-        if remove not in {row["id"] for row in before} | {source_id for _item, source_id, _row, _why in saved}:
-            raise SkillSourceError(f"No source {remove!r}.")
-        after = [row for row in before if row["id"] != remove]
-    else:
-        after = change(before) if change else before
+    place = next((n for n, (item, _id, row, _why) in enumerate(saved) if row is None and _saved_address(item) == remove), None)
+    if place is not None:  # this one alone: a second item under its id then stands by itself, and may be in use again
+        del saved[place]
+    elif (remove or "").startswith("#"):
+        raise SkillSourceError("This saved source has changed since the list was read. Look at the list again.")
+    elif remove is not None and remove not in {row["id"] for row in before} | {source_id for _item, source_id, row, _why in saved if row}:
+        raise SkillSourceError(f"No source {remove!r}.")
+    after = change(before) if change else [row for row in before if row["id"] != remove]
     gone = {row["id"] for row in before} - {row["id"] for row in after} | {remove}
     moved = {row["id"]: row for row in after if (row != source_by_id(before, row["id"]) if row["id"] != LOCAL_ID
                                                  else not {"trust", "confirmed"}.isdisjoint(folder_edits))}
@@ -497,7 +513,7 @@ def changed_sources(settings: Dict[str, Any], change: Optional[SourcesChange] = 
             stored.append(row if items is None else item)
             continue
         if row is None and source_id not in RESERVED_IDS:
-            raise SkillSourceError(f"{source_id!r} is the id of a saved source that can't be used; choose another name.")
+            raise SkillSourceError(f"{source_id!r} is the id of a saved source that can't be used; remove that one or choose another name.")
         if source_id == LOCAL_ID:
             new = _folder_as_saved(new, row, folder_edits) or row
         if new:  # connected again under its fixed id, a source takes the place of whatever nobody could use there
@@ -508,7 +524,8 @@ def changed_sources(settings: Dict[str, Any], change: Optional[SourcesChange] = 
             stored.append(new)
     if len(stored) > _MAX_SOURCES:
         raise SkillSourceError(f"At most {_MAX_SOURCES} sources are supported.")
-    return after, json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
+    return after if place is None else load_sources({**settings, SOURCES_SETTING: text}), text
 
 
 def change_sources(change: Optional[SourcesChange] = None, *, remove: Optional[str] = None,

@@ -38,10 +38,12 @@ class SkillSourceRow(TypedDict, total=False):
 
 
 class SkillSourceUnusable(TypedDict):
-    """A saved source this version cannot use, and why. It is used for nothing and can be removed by its ``id``; a
-    saved value that is no list is one such row, and removing it brings the default sources back."""
+    """A saved source this version cannot use, and why. It is used for nothing and can be removed by its ``id``, which
+    names exactly what is saved: once that changed, the removal answers 400. ``saved_id`` is the id it states, ``""`` for
+    none. A saved value that is no list is one such row, and removing it brings the default sources back."""
 
     id: str
+    saved_id: str
     name: str
     kind: str
     error: str

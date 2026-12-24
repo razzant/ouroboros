@@ -90,13 +90,13 @@ def _sources_payload(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Dict[s
     from ouroboros.skill_sources import SOURCES_SETTING, load_sources, source_suggestions, sources_problem, unusable_sources
 
     settings = load_settings()
-    rows = load_sources(settings)
+    rows, unusable = load_sources(settings), unusable_sources(settings)
     out = []
     for row in rows:
         _snapshot, status = snapshot_for(drive_root, row, repo_dir=repo_dir)
         out.append({**row, **status})
     return {"sources": out, "materialized": settings.get(SOURCES_SETTING) not in (None, ""),
-            "problem": sources_problem(settings), "unusable": unusable_sources(settings),
+            "problem": sources_problem(unusable), "unusable": unusable,
             "suggestions": source_suggestions(settings, rows)}
 
 

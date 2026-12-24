@@ -13,24 +13,31 @@ from starlette.routing import Route
 from ouroboros.gateway._helpers import run_sync_to_completion
 from ouroboros.gateway.owner_settings import owner_audit
 from ouroboros.skill_publish_client import GitHubError, MISSING_TOKEN_MESSAGE, request as github_request
-from ouroboros.skill_sources import (
-    WHOLE_LIST_ID, SkillSourceError, change_sources, source_by_id, source_unusable, source_view, sources_problem, with_added_source,
-)
+from ouroboros.skill_sources import SkillSourceError, change_sources, changed_sources, source_by_id, source_view, with_added_source
 
 
 def _connect_my_skills(request: Request) -> JSONResponse:
     from ouroboros.config import load_settings
 
-    settings = load_settings()
-    if source_unusable(settings, WHOLE_LIST_ID):  # before a repository is made that could not be connected
-        return JSONResponse({"ok": False, "code": "invalid_source", "error": sources_problem(settings)}, status_code=400)
-    created = False
+    created, source = False, {}
     try:
         account = github_request("GET", "/user")
         login = account.get("login")
         if not isinstance(login, str) or not login:
             raise ValueError("GitHub did not return the account login")
         repository = f"{login}/ouroboros-skills"
+        url = f"https://github.com/{repository}"
+
+        def connect(rows):
+            nonlocal source
+            # Only a row reading the repository's default branch from its top folder is My skills, not another view.
+            source = next((row for row in rows if row["kind"] == "git" and row.get("url") == url
+                           and source_view(row) == ("", "")), None)
+            if source is None:
+                rows, source = with_added_source(rows, kind="git", url=url, name="My skills", trust="trusted")
+            return rows
+
+        changed_sources(load_settings(strict=True), connect)  # refused here, before a repository is made that could not be connected
         try:
             repo = github_request("GET", f"/repos/{repository}")
         except GitHubError as exc:
@@ -48,17 +55,6 @@ def _connect_my_skills(request: Request) -> JSONResponse:
                                         status_code=403)
                 raise
             created = True
-        url, source = f"https://github.com/{repository}", {}
-
-        def connect(rows):
-            nonlocal source
-            # Only a row reading the repository's default branch from its top folder is My skills, not another view.
-            source = next((row for row in rows if row["kind"] == "git" and row.get("url") == url
-                           and source_view(row) == ("", "")), None)
-            if source is None:
-                rows, source = with_added_source(rows, kind="git", url=url, name="My skills", trust="trusted")
-            return rows
-
         source = source_by_id(change_sources(connect), source["id"])
     except GitHubError as exc:
         no_token = exc.failure == "no_token"

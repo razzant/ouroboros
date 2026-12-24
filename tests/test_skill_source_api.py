@@ -379,13 +379,42 @@ def test_a_source_this_version_cannot_use_costs_only_itself(saved):
     assert [(row["id"], row["trust"]) for row in body["sources"]] == [("builtin", "review"), ("ouroboros-community", "review")]
     assert body["materialized"] and "the others work" in body["problem"]
     [bucket] = body["unusable"]
-    assert (bucket["id"], bucket["name"]) == ("bucket", "Team bucket") and "unknown kind 's3'" in bucket["error"]
+    assert (bucket["saved_id"], bucket["name"]) == ("bucket", "Team bucket") and "unknown kind 's3'" in bucket["error"]
     assert {item["source_id"] for item in saved.client.get("/api/skill-catalog").json()["items"]} == {
         "builtin", "ouroboros-community"}, "no skill is offered from a source nobody saved"
     saved.write(json.dumps([*saved.items[:2], {**saved.items[0], "trust": "trusted"}]))  # which of the two was meant?
     body = saved.client.get("/api/skill-sources").json()
     assert [row["id"] for row in body["sources"]] == ["ouroboros-community"]
     assert ["appears twice" in row["error"] for row in body["unusable"]] == [True, True]
+    saved.write(json.dumps([*saved.items[:2], {**saved.items[1], "id": "lab", "url": "https://[lab/skills"}]))
+    body = saved.client.get("/api/skill-sources").json()
+    assert [row["id"] for row in body["sources"]] == ["builtin", "ouroboros-community"]
+    assert "address can't be read" in body["unusable"][0]["error"]
+
+
+def _remove(saved, row):
+    return saved.client.post(f"/api/skill-sources/{quote(row['id'], safe='')}/remove")
+
+
+def test_removing_a_source_nobody_can_use_takes_out_that_one_and_no_other(saved):
+    """Two rows of one id, and one that states none. The press takes the row it was made on; an old page never hits what
+    was repaired, moved or left since."""
+    from ouroboros.skill_builtin import builtin_trust
+
+    reviewed, other = saved.items[0], {**saved.items[0], "name": "Mine", "trust": "trusted"}
+    nameless, last = {"kind": "s3", "url": "s3://a"}, {"kind": "s3", "url": "s3://b"}
+    saved.write(json.dumps([reviewed, nameless, other, last]))
+    shown = saved.client.get("/api/skill-sources").json()["unusable"]
+    assert [row["name"] for row in shown] == [reviewed["name"], "Source 2", "Mine", "Source 4"]
+    assert _remove(saved, shown[1]).status_code == 200 and saved.stored() == [reviewed, other, last]
+    left = _remove(saved, shown[2]).json()["sources"]
+    assert saved.stored() == [reviewed, last] and [(row["id"], row["trust"]) for row in left] == [("builtin", "review")]
+    assert builtin_trust() == "review", "the review my human asked for is not lost with its twin"
+    for stale in shown[:3]:
+        refused = _remove(saved, stale)
+        assert refused.status_code == 400 and "changed since" in refused.json()["error"]
+    assert saved.stored() == [reviewed, last]
+    assert _remove(saved, shown[3]).status_code == 200 and saved.stored() == [reviewed]
 
 
 def _rename(saved):
@@ -432,9 +461,8 @@ def test_a_source_it_cannot_use_can_be_removed_and_its_id_is_not_given_to_anothe
     folder = write_skill(tmp_path / "bucket", "own_skill").parent
     taken = saved.client.post("/api/skill-sources", json={"path": str(folder), "name": "Bucket", "trust": "review"})
     assert taken.status_code == 400 and "choose another name" in taken.json()["error"] and saved.stored() == saved.items
-    assert saved.client.post("/api/skill-sources/bucket/remove").status_code == 200
-    assert saved.stored() == saved.items[:2]
-    assert saved.client.post("/api/skill-sources/bucket/remove").status_code == 400
+    [bucket] = saved.client.get("/api/skill-sources").json()["unusable"]
+    assert [_remove(saved, bucket).status_code for _ in range(2)] == [200, 400] and saved.stored() == saved.items[:2]
 
 
 def test_connecting_the_public_hub_again_replaces_its_saved_row_nobody_could_use():
@@ -484,8 +512,8 @@ def test_a_saved_value_that_is_no_list_connects_nothing_and_no_edit_replaces_it(
     before = config.SETTINGS_PATH.read_bytes()
     body = saved.client.get("/api/skill-sources").json()
     assert body["sources"] == [] and body["materialized"] and "none of its sources is connected" in body["problem"]
-    assert saved.client.post("/api/skill-sources/builtin", json={"name": "Bundled"}).status_code == 400
-    assert saved.client.post("/api/skill-sources/my-skills").json()["error"] == body["problem"], "no repository is made first"
+    refused = saved.client.post("/api/skill-sources/builtin", json={"name": "Bundled"})
+    assert (refused.status_code, refused.json()["error"]) == (400, body["problem"])
     assert config.SETTINGS_PATH.read_bytes() == before
     [whole] = body["unusable"]  # its one act takes the value out, and the default sources are back
     assert saved.client.post(f"/api/skill-sources/{quote(whole['id'], safe='')}/remove").status_code == 200

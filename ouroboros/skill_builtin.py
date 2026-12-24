@@ -665,8 +665,9 @@ def automatic_name_check(drive: pathlib.Path) -> Callable[[str, str], str]:
                                               and _state_case_alias(drive, canonical, other))
 
             settings = skill_settings(strict=True)
-            if any(row["id"] in (source_id, WHOLE_LIST_ID) or row["kind"] == "local" for row in unusable_sources(settings)):
-                raise ValueError(sources_problem(settings))  # a folder nobody can read may hold a skill of this name
+            unusable = unusable_sources(settings)
+            if any(row["id"] == WHOLE_LIST_ID or row["kind"] == "local" or source_id and row["saved_id"] == source_id for row in unusable):
+                raise ValueError(sources_problem(unusable))  # a folder nobody can read may hold a skill of this name
             rows = load_sources(settings)
             selected = source_by_id(rows, source_id)
             if source_id and (selected is None or selected["kind"] != "builtin"):
