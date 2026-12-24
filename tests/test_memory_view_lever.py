@@ -634,6 +634,63 @@ def test_retained_map_reads_completely_across_observations_without_transcript_of
     assert json.loads(_compact_context(restored, inspect=True))["ordinary_memory"]["source"] == ref
 
 
+def test_the_retained_document_opens_with_every_room_at_the_read_page_one_prints(tmp_path):
+    """One line a room, the heaviest first, before the map, which stays whole behind it."""
+    from ouroboros.context_view_facts import ROOMS_BASIS, heaviest_rooms, kind_chars
+    from ouroboros.memory_form_facts import ordinary_composition
+    from ouroboros.tools.core_file_tools import _read_file, display_source_segments
+
+    ctx, _messages, snapshot = _ordinary_context(tmp_path, low=True)
+    summary = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
+    listed, rows = summary["rooms"], kind_chars(snapshot)[2]
+    assert (listed["count"], listed["heaviest"]) == (len({r["room_id"] for r in rows} - {None}), heaviest_rooms(rows))
+    assert listed["heaviest"].startswith("Main [chat_id=1] ") and listed["basis"] == ROOMS_BASIS
+    assert listed["read"]["tool"] == "read_file"
+    shown = _read_file(ctx, **listed["read"]["arguments"])
+    lines = "".join(shown[start:end] for start, end, _ in display_source_segments(ctx.last_read_view, shown)).splitlines()
+    assert [json.loads(line.removesuffix(",")) for line in lines] == rows
+    document = json.loads(json.dumps(ordinary_composition(snapshot)))
+    whole = json.loads(_read_whole(tmp_path, ctx, summary["source"]))
+    assert next(iter(whole)) == "rooms" and whole["rooms"] == rows and whole["schema_version"] == 3
+    assert {key: whole[key] for key in document} == document
+
+
+def _read_whole(root, ctx, source):
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    return read_actor_source_bytes(root, ctx.task_id, source).decode("utf-8")
+
+
+def test_the_rooms_move_no_unit_and_no_form_of_an_inspection(tmp_path, monkeypatch):
+    """Every row of an inspection stands at the offset it had, whatever the summary says of the rooms."""
+    import ouroboros.context_view_facts as facts
+
+    def inspected(ctx):
+        rows, offset = [], 0
+        while offset is not None:
+            page = json.loads(_compact_context(ctx, inspect=True, offset=offset))
+            rows += [(offset + n, row) for n, row in enumerate(page["units"])]
+            offset = page.get("next_offset")
+        return rows, page["total"], page["ordinary_memory"]
+    told, total, summary = inspected(_ordinary_context(tmp_path / "told", low=True)[0])
+    monkeypatch.setattr(facts, "kind_chars", lambda *_a, **_k: (_ for _ in ()).throw(KeyError("draw")))
+    bare, bare_total, without = inspected(_ordinary_context(tmp_path / "bare", low=True)[0])
+    assert told == bare and total == bare_total and len(told) > 5
+    # A ledger that failed takes only the rooms with it: the map and its reader are there.
+    assert summary["rooms"]["count"] > 0 and without["rooms"] == {"status": "unavailable"}
+    assert without["blocks"] == summary["blocks"] and without["source"]["read"]["tool"] == "read_file"
+
+
+def test_a_map_kept_before_the_rooms_is_named_as_the_previous_one_and_still_reads(tmp_path):
+    ctx, _messages, _snapshot = _ordinary_context(tmp_path)
+    first = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
+    older = {**first, "identity": {**first["identity"], "map_version": 2}}
+    ctx._last_context_observation["ordinary_memory"] = older
+    second = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
+    assert second["status"] == "different_source" and second["identity"]["map_version"] == 3 and second["rooms"]["count"] > 0
+    assert second["previous_source"] == older["source"] and json.loads(_read_whole(tmp_path, ctx, second["previous_source"]))
+
+
 @pytest.mark.parametrize("change,reason", [("missing", "retained_snapshot_missing"), ("core", "different_core"),
     ("legacy", "retained_snapshot_missing"), ("forms", "different_forms")])
 def test_ordinary_inspection_never_substitutes_a_new_source_for_the_observed_one(tmp_path, monkeypatch, change, reason):
@@ -652,6 +709,7 @@ def test_ordinary_inspection_never_substitutes_a_new_source_for_the_observed_one
         ctx._last_context_observation["memory_facts"]["floor"]["forms_version"] += 1
     shown = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     assert shown["status"] == "unavailable" and shown["reason"] == reason
+    assert "rooms" not in shown  # a cold return's own capture is not the view that asks: no table of another memory
     which = "previous" if change in ("legacy", "forms") else "retained"
     assert shown[which + "_source"] == first["source"] and shown[which + "_identity"] == first["identity"]
     assert ("retained_source" in shown) == (which == "retained")
