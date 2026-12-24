@@ -22,9 +22,8 @@ mind accepts, rejects or corrects it. A page carries no ``expected_sequence`` (a
 unrelated record of a live room never voids it; a double cover is ``already_sealed``);
 a part carries the room head read at selection. Rows the helper received only by
 address, and the mind's notes it never reads, are not covered: they stay open, since a
-page seals only what its writer actually read. My human's messages are none of its rows: they stand until the mind
-tells them (``memory_coverage.owner_words``), so they leave before the fit and the call, a run of them alone is no
-unit, and their whole quotes on the pages it folds stay beside the part.
+page seals only what its writer actually read. My human's messages stay open until the mind tells them
+(``memory_coverage.owner_words``): they leave before the fit and the call, and a run of them alone is no unit.
 
 One call, no retry: a refusal or keep-original on the same input and Light route is
 recorded in its own ``fallback_refusal:<unit>`` scan-state key; an available response
@@ -51,7 +50,7 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
 from ouroboros.dialogue_provenance import (memory_row_header, program_source, recorded_finality, render_memory_row,
                                            render_row_text, row_class)
-from ouroboros.memory_coverage import owner_words, whose
+from ouroboros.memory_coverage import open_words, owner_words
 from ouroboros.memory_floor import crowded_by_memory
 from ouroboros.memory_inventory import VIEW_TRACE_KEY, OpenSegment, ShortageFact, shortage_from_trace
 from ouroboros.utils import extract_trailing_json_object, utc_now_iso
@@ -303,10 +302,7 @@ def candidate_units(root: Any, store: ChronicleStore, shortage: Optional[Shortag
 
     def runs(room: str, until: Any = None) -> Iterator[FallbackUnit]:
         # Oldest run first; a later run only when an older one has no readable input or a receipt.
-        lineage = row_lineage(root)
         for segment in memory_inventory.open_segments(root, store, room, until=until):
-            if all(whose(row, pos, lineage) == "his" for _address, row, pos in segment.rows):
-                continue
             first = segment.rows[0][0]["row_sha256"][:12]
             yield FallbackUnit("page", segment.room_id, f"open:{segment.room_id}:{first}", segment=segment,
                                head_sequence=segment.head_sequence)
@@ -623,13 +619,11 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     except (LookupError, ValueError):
         return None
     positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
-    items = _rows(root, read["rows"], positions)
-    free, _standing, _quotes, told = owner_words(root, {"kind": "helper"}, row_lineage(root),
-                                                 [(unit.room_id, item.entry) for item in items])
-    free = {id(entry) for _room, entry in free}
-    items = [item for item in items if id(item.entry) in free]
+    every, lineage = _rows(root, read["rows"], positions), row_lineage(root)
+    his = {id(entry) for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage)}
+    items = [item for item in every if id(item.entry) not in his]
     if not items:
-        return None
+        return None  # a run of my human's words alone
     owners = _owner_words(root, items)
     tail = ""
     if unit.record_id:
@@ -656,7 +650,9 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     prompt = _compose(head, label, items, n, addressed, owners, refs,
                       {entry["task_id"]: entry for entry in stamp["tasks"]}, tail)
     return WriterInput(prompt, hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
-                       measure(prompt) if budget is not None else None, covers=covers, told=told,
+                       measure(prompt) if budget is not None else None, covers=covers,
+                       told=owner_words(root, {"kind": "helper"}, lineage, (
+                           (unit.room_id, item.entry) for item in every if item.entry[2] <= items[n - 1].entry[2]))[3],
                        positions={item.entry[0]["row_sha256"]: item.entry[2] for item in items},
                        addressed_rows=tuple(chat_chain.format_address(item.entry[0]) for i, item in enumerate(items[:n])
                                             if i in addressed or item.address_only),

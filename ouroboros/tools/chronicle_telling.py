@@ -12,10 +12,9 @@ into an exact set before the publication lock, in this order:
    through that work's gist when the gist was carried whole, and are recorded as such (``over.through_gist``),
    never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
    and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
-3. *My human's words* (``memory_coverage.owner_words``): a message of theirs stays open unless a quote here holds it
-   whole or ``told`` names it; a telling over nothing else is written all the same and stands beside them. ``told``
-   without ``over`` is the later act: a small telling of what became of the messages it names by their whole
-   addresses, each closed in every room where it stands. It integrates no conversations, so its scope is its home's.
+3. *My human's words* (``memory_coverage.owner_words``): a telling over nothing it may take of them is written all the
+   same and stands beside them. ``told`` without ``over`` is the later act: a small telling of what became of the
+   messages it names, closed in every room where they stand; it integrates no conversations, so its scope is its home's.
 4. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
    with the host's recorded outcome, the revision of each record frozen as the author read it, and where the
    telling stands recorded while its rows are in hand (``over.scope``, ``_scope``): the conversations of what it
@@ -37,7 +36,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar
 
-from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
+from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
@@ -105,20 +104,6 @@ def _by_room(pairs: Iterable[Tuple[_RoomKey, Entry]], *, stream_order: bool = Tr
         for entries in out.values():
             entries.sort(key=lambda entry: entry[2])
     return dict(sorted(out.items()))
-
-
-def _named_rows(root: Path, lineage: Mapping[str, Any], told: List[Any]) -> Dict[Tuple[str, str], Entry]:
-    """My human's messages named by their whole addresses, each in every room where it stands open."""
-    from ouroboros import memory_inventory
-
-    facts, found = memory_inventory.membership_facts(root), {}
-    for name in told:
-        entry = coverage.judged(root, {"address": name, "text": ""})[0]
-        if entry is not None and coverage.whose(entry[1], entry[2], lineage) == "his":
-            found.update({(room, entry[0]["row_sha256"]): entry
-                          for room in sorted(memory_inventory.rooms_of_row(memory_inventory.row_meta(entry[1]), facts))
-                          if memory_inventory.open_candidate_rows(root, room, [entry])})
-    return found
 
 
 def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken: List[Tuple[str, Entry]],
@@ -207,7 +192,7 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
                       rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
-                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + receipts.told_lines(store.data_root, record),
+                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + receipts.owner_lines(store.data_root, record),
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
 
 
@@ -227,7 +212,13 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         ident = hashlib.sha256(ident.encode("ascii")).hexdigest()[:32]  # withdrawn since: this call writes anew
     reading, lineage = record_of(ctx), row_lineage(root)
     left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its exact reader
-    picked: Dict[Tuple[str, str], Entry] = _named_rows(root, lineage, told) if told and not over else {}
+    picked: Dict[Tuple[str, str], Entry] = {}
+    if told and not over:  # the later act: each message its whole address names, in every room where it stands open
+        facts = memory_inventory.membership_facts(root)
+        rows = [entry for name in told for entry in [coverage.judged(root, {"address": name, "text": ""})[1]] if entry]
+        picked = {(room, entry[0]["row_sha256"]): entry for room, entry in coverage.open_words(root, (
+            (room, entry) for entry in rows for room in sorted(memory_inventory.rooms_of_row(
+                memory_inventory.row_meta(entry[1]), facts))), lineage)}
     notes: Dict[Tuple[str, str], None] = {}
     selected: Dict[str, List[str]] = {}  # row digest -> the tasks a task_ids selector that found it named
     for selector in selectors:

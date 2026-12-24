@@ -130,7 +130,8 @@ def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[s
         chosen = store.interpret([record], sources=False)[0]["selection"] or {}
         record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
     refs = ((record.get("metadata") or {}).get("told") or {}).get("kept") or ()
-    return [{**store.get(ident)["quotes"][n], "kept": [ident, n]} for ident, n in refs]
+    found = ((ident, n, (store.get(ident) or {}).get("quotes") or ()) for ident, n in refs)
+    return [{**quotes[n], "kept": [ident, n]} for ident, n, quotes in found if n < len(quotes)]  # none on a journal gap
 
 
 def quote_line(quote: Mapping[str, Any]) -> str:

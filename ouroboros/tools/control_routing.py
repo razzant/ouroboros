@@ -868,7 +868,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     from ouroboros import chat_chain, memory_inventory
     from ouroboros.chronicle_store import ChronicleWriteUnconfirmed
     from ouroboros.memory_coverage import NotShown
-    from ouroboros.memory_fold_receipt import told_lines
+    from ouroboros.memory_fold_receipt import owner_lines
     from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
@@ -888,7 +888,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
         why = ("only my human's own words are open there" if exc.told and not exc.left else
                "nothing open in its room was shown to me whole or read")
-        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *told_lines(root, {"metadata": {"told": exc.told}})])
+        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *owner_lines(root, {"metadata": {"told": exc.told}})])
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except ChronicleWriteUnconfirmed as exc:
@@ -899,7 +899,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
     return "\n".join([f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
-                      + _left_open(facts.get("left_open") or {}), *told_lines(root, result.record)])
+                      + _left_open(facts.get("left_open") or {}), *owner_lines(root, result.record)])
 
 
 def _left_open(left: Dict[str, Any]) -> str:

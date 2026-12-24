@@ -8,7 +8,6 @@ threshold, no verdict, no advice.
 """
 from __future__ import annotations
 
-import json
 from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -39,56 +38,43 @@ def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
     return [UNMARKED] if can and "lead_rule" not in meta else []
 
 
-def told_lines(root: Any, record: Mapping[str, Any]) -> List[str]:
-    """My human's messages under a record, from its own fact (``metadata.told``: ``memory_coverage.owner_words``): how
-    many it quotes whole, names and leaves open; with ``root`` those open there now and how one is closed later; what
-    closed nothing and what left the view in part. Open is a message's ordinary state, never a debt of the record."""
-    fact = (record.get("metadata") or {}).get("told") or {}
-    if not fact:
-        return []
-    spans = fact.get("open") or {}
-    lines = [f"my human's messages here: {fact.get('quoted', 0)} quoted whole, {len(fact.get('named') or ())} named as told, "
-             f"{sum(span['count'] for span in spans.values())} open in their own words" + "".join(
-                 f"; room {room}: {span['count']}, {span['from']} to {span['to']}" for room, span in spans.items())]
-    if fact.get("unsure"):
-        lines.append("the list of my human's accounts could not be read: every person's messenger row stays open")
-    if fact.get("others"):
-        lines.append(f"rows of people not confirmed as my human's own words, taken as any row is: {fact['others']}")
-    lines += _open_now(root, spans) if root and spans else []
-    if fact.get("ignored"):
-        lines.append("names that closed nothing: " + "; ".join(f"{name} ({why})" for name, why in fact["ignored"].items()))
-    if fact.get("kept"):
-        lines.append(f"whole quotes of theirs that stay in view beside this record, from what it takes: {len(fact['kept'])}")
-    if fact.get("partial"):
-        lines.append("messages of theirs whose last quote in view held only a part, read by address now: " + ", ".join(fact["partial"]))
-    if root and spans:
-        lines.append("a later telling closes one wherever it stands: chronicle_write(kind='telling', text=<what became of it>, "
-                     f"told=['{next(iter(spans.values()))['from']}']), no over; that address is an example")
-    return lines
-
-
-def _open_now(root: Any, spans: Mapping[str, Mapping[str, Any]]) -> List[str]:
-    """My human's messages open now in the stretches a record left them in, newest first: address, size, opening, as many
-    as the tool's answer holds beside its other lines, the rest as a count."""
+def owner_lines(root: Any, *records: Mapping[str, Any]) -> List[str]:
+    """My human's messages under one write, from its records' own facts (``metadata.told``: ``memory_coverage.owner_words``):
+    quoted whole, named, open in their own words. With ``root`` also those open there now, newest first, each by its
+    address, size and opening, in half of the tool's answer. Open is a message's ordinary state, never a debt."""
     from ouroboros import chat_chain, memory_coverage as coverage
     from ouroboros.chronicle_import import row_lineage
-    from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.dialogue_provenance import render_row_text
     from ouroboros.tool_capabilities import tool_result_limit
 
-    lineage, found, lines, space = row_lineage(root), {}, [], tool_result_limit("chronicle_write") - 4_000
-    for room, span in spans.items():
-        sealed = ChronicleStore(root).sealed_row_refs(room)
-        found.update({address["row_sha256"]: (pos, address, row) for address, row, pos in chat_chain.iter_room_rows(
-            root, room, from_addr=span["from"], to_addr=span["to"])
-            if address["row_sha256"] not in sealed and coverage.whose(row, pos, lineage) == "his"})
-    for _pos, address, row in sorted(found.values(), key=lambda item: -item[0]):
+    facts = [(record.get("metadata") or {}).get("told") or {} for record in records]
+    spans = [(room, span) for fact in facts for room, span in (fact.get("open") or {}).items()]
+    quoted, others, unsure = (sum(fact.get(key, 0) for fact in facts) for key in ("quoted", "others", "unsure"))
+    named, partial = ([address for fact in facts for address in fact.get(key, ())] for key in ("named", "partial"))
+    ignored = [f"{name} ({why})" for fact in facts for name, why in fact.get("ignored", {}).items()]
+    counts = (f"my human's messages: {quoted} quoted whole, {len(named)} named as told, {sum(s['count'] for _r, s in spans)} open "
+              "in their own words" + "".join(f"; room {r}: {s['count']}, {s['from']} to {s['to']}" for r, s in spans))
+    lines = [line for line, said in (
+        (counts, quoted or named or spans),
+        (f"rows of people not confirmed as my human, taken as any row is: {others}", others),
+        ("the list of my human's accounts could not be read: every person's messenger row stays open", unsure),
+        ("names that closed nothing: " + "; ".join(ignored), ignored),
+        ("messages whose last quote in view held only a part: " + ", ".join(partial), partial)) if said]
+    if root is None or not spans:
+        return lines
+    placed = ((room, entry) for room, span in spans for entry in chat_chain.iter_room_rows(
+        root, room, from_addr=span["from"], to_addr=span["to"]))
+    rows = {entry[0]["row_sha256"]: entry for _room, entry in coverage.open_words(root, placed, row_lineage(root))}
+    listed, space = [], tool_result_limit("chronicle_write") // 2
+    for address, row, _pos in sorted(rows.values(), key=lambda entry: -entry[2]):
         text = render_row_text(row, root=root).strip()
-        lines.append(f"- {chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
-        space -= len(json.dumps(lines[-1], ensure_ascii=False))
+        listed.append(f"- {chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
+        space -= len(listed[-1])
         if space < 0:
-            return [*lines[:-1], f"- and {len(found) - len(lines) + 1} more open there"]
-    return lines
+            break
+    return [*lines, *listed, *[f"- and {len(rows) - len(listed)} more in the same stretches"] * (len(rows) > len(listed)),
+            "to tell one later, wherever it stands: chronicle_write(kind='telling', text=<what became of it>, "
+            f"told=['{spans[0][1]['from']}']), without over (that address is an example)"]
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
@@ -179,7 +165,7 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
             *([f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
                + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())] if gist.get("count") else []),
-            _own_size(record, "row", read), *told_lines(root, record)]
+            _own_size(record, "row", read), *owner_lines(root, record)]
 
 
 def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part folds") -> List[str]:
@@ -194,7 +180,7 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
             + "; their lead sentences alone: " + (
                 f"{sum(lead or 0 for lead in leads):,} tokens" + (f", {unread} size not read" if unread else "")
                 + f"; {sum(lead is None for lead in leads)} of {len(leads)}{' read' * bool(unread)} carry no lead mark"
-                if leads else "size not read"), *told_lines(store.data_root, record)]
+                if leads else "size not read"), *owner_lines(None, record)]
 
 
 OFFERED = ("This offer takes nothing until the integrating mind accepts it: it seals no row and holds no record, and my "
@@ -292,7 +278,7 @@ def selection_lines(store: Any, selection: Mapping[str, Any], back: Mapping[str,
         return [head]
     record = store.interpret([store.get(account)], sources=False)[0]
     read = _read(store, [(str(src["id"]), src.get("revision")) for src in record.get("sources") or ()])
-    return [head, _own_size(record, "source", read), *told_lines(store.data_root, selection)]
+    return [head, _own_size(record, "source", read), *owner_lines(None, selection)]
 
 
 def selection_receipt(store: Any, selection: Mapping[str, Any],
@@ -327,7 +313,7 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     kind, ident, by = target["kind"], target["id"], draft_signer(target.get("author"))
     head = f"the {kind} {ident} by {by} (it was {prior})"
     if decision.get("accepted"):
-        return [f"accepted: {head} is accepted", *told_lines(store.data_root, target)]
+        return [f"accepted: {head} is accepted"]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
     over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
     # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.
