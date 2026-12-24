@@ -190,9 +190,10 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
         await context.loadFile('server.log');
         return shown.at(-1);
     };
-    // The host answers a link with the file it leads to: the row pressed stays the one selected, edited and deleted.
+    // The host answers a link with the file it leads to: the row pressed stays the one selected and deleted, and Save goes
+    // to the file whose text stands in the editor.
     await open({ path: 'where/it/leads.log', truncated: false, content: '' });
-    assert.deepEqual([context.state.selectedPath, context.state.editorPath], ['server.log', 'server.log']);
+    assert.deepEqual([context.state.selectedPath, context.state.editorPath], ['server.log', 'where/it/leads.log']);
     for (const text of ['line 001\n  <b>as written</b>\tand a tab\n', '', ' \n\t ']) {
         const preview = await open({ truncated: true, content: text });
         assert.equal(preview.node.tagName?.toLowerCase(), 'pre', 'the reader\'s Source, never a bare text in the preview');
@@ -235,6 +236,16 @@ test('an edit keeps every line break outside it, whatever breaks the file mixes'
     const cut = keepLineBreaks(table, shown(table).replace('two\nlines', ''), table);
     assert.equal(cut, table.replace('two\nlines', ''));
     assert.equal(keepLineBreaks(cut, shown(table), table), table);
+    // The same with another edit standing, which no undo touched: the cell comes back with its own break, by undo or by a
+    // paste further down; an Enter typed after it is a new row's.
+    const memory = { cut: new Map() };
+    let text = keepLineBreaks(table, shown(table).replace('id;', 'ID;'), table, memory);
+    text = keepLineBreaks(text, shown(text).replace('two\nlines', ''), table, memory);
+    assert.equal(keepLineBreaks(text, shown(table).replace('id;', 'ID;'), table, { ...memory, undone: true }), table.replace('id;', 'ID;'));
+    assert.equal(keepLineBreaks(text, shown(text).replace('y', 'two\nlines'), table, memory), table.replace('id;', 'ID;').replace('two\nlines', '').replace('y', 'two\nlines'));
+    text = keepLineBreaks(table, shown(table).replace('two\nlines', 'twolines'), table, memory);
+    assert.equal(keepLineBreaks(text, shown(text).replace('twolines', 'two\nlines'), table, { ...memory, undone: true }), table);
+    assert.equal(keepLineBreaks(text, `${shown(text)}\n`, table, memory), `${text}\r\n`);
     // One stretch replaced anywhere (typing, a paste, a deletion): the text saved reads back as the text shown, and what
     // stands before and after the stretch is the file's own. The generator is seeded, so a failure repeats.
     let seed = 20261224;
@@ -377,8 +388,9 @@ test('Save of a new file uploads it under its name, which a taken one refuses; o
     };
     const [url, { path, name, file }] = await save({ editorIsNew: true, path: 'Reports', editorFilename: ' q1\\plan "a".txt ', editorValue: 'row\r\n' });
     assert.deepEqual([url, path, name, await file.text()], ['/api/files/upload', 'Reports/q1', 'plan "a".txt', 'row\r\n']);
-    assert.deepEqual(await save({ editorIsNew: false, editorPath: 'notes ', editorFilename: 'notes ', editorValue: 'x' }),
-        ['/api/files/write', { path: 'notes ', content: 'x' }]);
+    // A link was pressed and leads elsewhere by now: the text goes back to the file it was read from, the row stays pressed.
+    const link = { editorIsNew: false, selectedPath: 'latest.csv', editorPath: 'january.csv', editorFilename: 'january.csv', editorValue: 'x' };
+    assert.deepEqual(await save(link), ['/api/files/write', { path: 'january.csv', content: 'x' }]);
 });
 
 test('files dropped together: a taken name leaves the others their turn, and what did not land is named with its reason', async () => {
@@ -400,12 +412,12 @@ test('files dropped together: a taken name leaves the others their turn, and wha
         return { said: said.at(-1), done, tried, thrown };
     };
     assert.deepEqual(await drop('a', 'taken 1', 'b', 'taken 2'), {
-        tried: ['a', 'taken 1', 'b', 'taken 2'], done: [['Uploaded 2 of 4. Not uploaded: taken 1, taken 2.', 'Reports/b']], thrown: null,
-        said: ['Uploaded 2 of 4. Not uploaded: taken 1, taken 2. File already exists: taken 1', 'error'],
+        tried: ['a', 'taken 1', 'b', 'taken 2'], done: [['Uploaded 2 of 4.', 'Reports/b']], thrown: null,
+        said: ['Not uploaded: taken 1, taken 2. File already exists: taken 1', 'error'],
     });
     assert.deepEqual((await drop('a', 'b')).done, [['Upload complete: a, b in Reports.', 'Reports/b']]);
     const none = await drop('taken 1', 'taken 2');
-    assert.deepEqual([none.done, none.said[0]], [[], 'Uploaded 0 of 2. Not uploaded: taken 1, taken 2. File already exists: taken 1']);
+    assert.deepEqual([none.done, none.said[0]], [[], 'Not uploaded: taken 1, taken 2. File already exists: taken 1']);
     const alone = await drop('taken 1');
     assert.deepEqual([alone.thrown?.status, alone.done], [409, []], 'one file alone fails as it always did');
 });
@@ -421,5 +433,19 @@ test('Delete names the row pressed, letter for letter, and the kind its question
     for (const name of ['showModal', 'canLeaveEditor', 'deleteSelectedEntry'])
         vm.runInContext(source.match(new RegExp(`    async function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
     await context.deleteSelectedEntry();
-    assert.deepEqual(sent, [['/api/files/delete', { path: 'note ', type: 'file' }]]);
+    assert.deepEqual(sent.splice(0), [['/api/files/delete', { path: 'note ', type: 'file' }]]);
+    // A link to a folder: the question speaks of the link alone, and so does the request.
+    const asked = [], read = [];
+    Object.assign(context.state, { selectedPath: 'link', entries: [{ path: 'link', name: 'link', type: 'dir', is_symlink: true }] });
+    Object.assign(context, { showModal: async (question) => { asked.push(question.title, question.message); return { confirmed: true }; },
+        loadDirectory: async (folder) => { read.push(folder); } });
+    await context.deleteSelectedEntry();
+    assert.deepEqual([sent.splice(0), asked], [[['/api/files/delete', { path: 'link', type: 'symlink' }]], ['Delete file?', 'Delete "{name}"? This cannot be undone.']]);
+    // Refused: the folder is read again, unless the person is in another one by now, and the reason is said.
+    context.jsonPost = async () => { throw new Error('no longer what the list showed'); };
+    await assert.rejects(context.deleteSelectedEntry(), /no longer/);
+    context.showModal = async () => { context.state.path = 'elsewhere'; return { confirmed: true }; };
+    context.jsonPost = async () => { context.state.path = 'moved on'; throw new Error('gone'); };
+    await assert.rejects(context.deleteSelectedEntry(), /gone/);
+    assert.deepEqual(read, ['.']);
 });

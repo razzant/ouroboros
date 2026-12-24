@@ -236,9 +236,11 @@ export function savedTerminalRowNote(row) {
  * is the text as it was read, `kept` the exact text before this change, `shown` what the field holds after it, the same
  * text with one stretch replaced. Nearly every file has one kind of break, and every break is that one. In a file that
  * mixes them (an Excel table has \r\n rows and bare \n inside its cells) a break outside the stretch stays what it was;
- * a new one takes the break before it, else the one after it. Everything undone, the text is the original again.
+ * a new one takes the break before it, else the one after it. `cut` remembers the breaks of each stretch taken out, so
+ * one put back by undo (`undone`) or a paste brings its own along; a lone \n is otherwise an Enter, a new break.
+ * Everything undone, the text is the original again.
  */
-export function keepLineBreaks(kept, shown, original = kept) {
+export function keepLineBreaks(kept, shown, original = kept, { cut = new Map(), undone = false } = {}) {
     const breaksOf = (text) => text.match(/\r\n|\r|\n/g) || [], plainOf = (text) => text.replace(/\r\n?/g, '\n');
     const read = breaksOf(original), first = read[0] ?? '\n';
     if (read.every((one) => one === first)) return shown.replace(/\n/g, first);
@@ -251,10 +253,13 @@ export function keepLineBreaks(kept, shown, original = kept) {
     while (tail < room - head && plain.at(-1 - tail) === shown.at(-1 - tail)) tail += 1;
     const before = count(shown.slice(0, head)), after = count(shown.slice(shown.length - tail));
     const near = breaks[before - 1] ?? breaks[breaks.length - after] ?? first;
+    const gone = plain.slice(head, plain.length - tail), come = shown.slice(head, shown.length - tail);
+    if (gone.includes('\n')) cut.set(gone, breaks.slice(before, breaks.length - after));
+    const back = undone || come.length > 1 ? cut.get(come) : null;
     let at = 0, last = '';
     return shown.replace(/\n/g, (_, where) => {
-        const own = all === breaks.length || at < before ? breaks[at]
-            : at >= all - after ? breaks[breaks.length - all + at] : near;
+        const own = at < before ? breaks[at] : at >= all - after ? breaks[breaks.length - all + at]
+            : back?.[at - before] ?? (all === breaks.length ? breaks[at] : near);
         at += 1;
         // A lone \r with nothing between it and a \n would read back as one break.
         last = last === '\r' && own === '\n' && shown[where - 1] === '\n' ? '\r\n' : own;

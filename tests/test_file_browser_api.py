@@ -427,19 +427,27 @@ def test_a_link_that_leads_nowhere_is_deleted_like_the_entry_it_is(monkeypatch, 
     client = _make_client(tmp_path, monkeypatch)
     [entry] = client.get("/api/files/list").json()["entries"]
     assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("old", b"x")}).status_code == 409, "its name is taken"
-    assert client.post("/api/files/delete", json={"path": entry["path"], "type": entry["type"]}).json()["type"] == "symlink"
+    assert client.post("/api/files/delete", json={"path": entry["path"], "type": "symlink"}).json()["type"] == "symlink"
     assert _snapshot(tmp_path) == {} and not os.path.lexists(tmp_path / "old")
+    # Of a link to a folder only the link goes, whether its client calls it a link or, as the list does, a folder.
+    (tmp_path / "Work").mkdir()
+    (tmp_path / "Work" / "a.txt").write_text("x", encoding="utf-8")
+    for shown in ("symlink", "dir", None):
+        (tmp_path / "link").symlink_to(tmp_path / "Work")
+        assert client.post("/api/files/delete", json={"path": "link", "type": shown}).json()["type"] == "symlink"
+    assert _snapshot(tmp_path) == {"Work": None, "Work/a.txt": b"x"}
     assert client.post("/api/files/delete", json={"path": "old"}).status_code == 404
 
 
 def test_a_file_confirmed_for_deletion_never_takes_a_folder_that_stands_there_by_now(monkeypatch, tmp_path):
-    """The list is minutes old and the file is a folder by now: what the person agreed to delete is not there. A client
-    that does not say what it saw is served as before."""
+    """The list is minutes old and the file, or the link, is a folder by now: what the person agreed to delete is not there.
+    A client that does not say what it saw is served as before."""
     (tmp_path / "notes").mkdir()
     (tmp_path / "notes" / "a.txt").write_text("x", encoding="utf-8")
     client, before = _make_client(tmp_path, monkeypatch), _snapshot(tmp_path)
-    refused = client.post("/api/files/delete", json={"path": "notes", "type": "file"})
-    assert refused.status_code == 409 and "Refresh" in refused.json()["error"] and _snapshot(tmp_path) == before
+    for shown in ("file", "symlink"):
+        refused = client.post("/api/files/delete", json={"path": "notes", "type": shown})
+        assert refused.status_code == 409 and "Nothing was deleted" in refused.json()["error"] and _snapshot(tmp_path) == before
     assert client.post("/api/files/delete", json={"path": "notes/a.txt", "type": "file"}).status_code == 200
     assert client.post("/api/files/delete", json={"path": "notes"}).json()["type"] == "dir"
 

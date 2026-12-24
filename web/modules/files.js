@@ -313,9 +313,11 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         textarea.value = content.slice(mark.length);
         textarea.spellcheck = false;
         markField(textarea, 'placeholder', options.isNew ? 'Start typing file contents...' : '');
-        textarea.addEventListener('input', () => {
+        const cut = new Map();
+        textarea.addEventListener('input', (event) => {
             draftRevision += 1;
-            state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length));
+            state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length),
+                { cut, undone: /^history/.test(event.inputType || '') });
             state.editorDirty = state.editorValue !== state.editorOriginal || state.editorFilename !== state.editorOriginalFilename;
             showStatus('');
             updateEditorActions();
@@ -603,7 +605,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
 
     async function loadFile(path) {
         // The file already in the editor, its draft as it was (on the list alone, its row reopens it).
-        if (state.selectedPath === path && state.editorPath === path) {
+        if (state.selectedPath === path && state.editorPath) {
             showPane('file', previewEl);
             return;
         }
@@ -636,7 +638,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         } else {
             const content = data.content || '', name = data.name || '';
             const why = data.read_only ?? (data.truncated ? ['size'] : []);  // an older host names no reason
-            Object.assign(state, { editorPath: path, editorOriginalFilename: name, editorFilename: name,
+            // Save goes to the file this text was read from, wherever a link pressed leads by then.
+            Object.assign(state, { editorPath: data.path || path, editorOriginalFilename: name, editorFilename: name,
                 editorOriginal: content, editorValue: content, editorWritable: !why.length });
             updateEditorActions();
             const notes = why.length ? [...why.map((one) => READ_ONLY_WHY[one]).filter(Boolean), 'read-only'] : ['editable'];
@@ -724,9 +727,10 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!entry) return;
         if (!(await canLeaveEditor())) return;
 
+        const type = entry.is_symlink ? 'symlink' : entry.type, tree = type === 'dir';  // of a link only the link goes
         const result = await showModal({
-            title: entry.type === 'dir' ? 'Delete folder?' : 'Delete file?',
-            message: entry.type === 'dir'
+            title: tree ? 'Delete folder?' : 'Delete file?',
+            message: tree
                 ? 'Delete "{name}" and all its contents? This cannot be undone.'
                 : 'Delete "{name}"? This cannot be undone.',
             messageParams: { name: entry.name },
@@ -737,11 +741,13 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const view = { request: viewRequest, revision: draftRevision };
         const directory = state.path || '.';
 
-        await jsonPost('/api/files/delete', { path, type: entry.type });
-
-        await finishFileOperation(view, {
-            directory, message: say(entry.type === 'dir' ? 'Folder deleted: {name}.' : 'File deleted: {name}.', { name: entry.name }),
-        });
+        try {
+            await jsonPost('/api/files/delete', { path, type });
+        } catch (err) {  // refused: the list it was chosen from is old, so it is read again under the reason
+            if (directory === (state.path || '.')) await loadDirectory(directory, { skipLeaveCheck: true, keepStatus: true }).catch(() => {});
+            throw err;
+        }
+        await finishFileOperation(view, { directory, message: say(tree ? 'Folder deleted: {name}.' : 'File deleted: {name}.', { name: entry.name }) });
     }
 
     // Bytes under a name nobody has: the host, an older one too, refuses a taken one (409) and replaces nothing.
@@ -773,14 +779,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             }
         }
 
-        // What landed is in the folder: its list says so first, then the first reason why the rest did not.
-        const partly = say('Uploaded {done} of {all}. Not uploaded: {names}.', { done: landed.length, all: files.length, names: left.join(', ') });
+        // What landed is in the folder: its list says so first, then what did not and the first reason.
         if (landed.length) await finishFileOperation(view, {
             directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: left.length ? partly : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
+            message: left.length ? say('Uploaded {done} of {all}.', { done: landed.length, all: files.length })
+                : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
         });
         if (files.length === 1 && why) throw why;
-        if (why) showStatus([partly, requestFailed(why, 'File already exists: {name}')], 'error');
+        if (why) showStatus([say('Not uploaded: {names}.', { names: left.join(', ') }), requestFailed(why, 'File already exists: {name}')], 'error');
     }
 
     async function saveCurrentFile() {
@@ -802,9 +808,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
                 data = await putNew(steps.join('/'), new File([content], name));
             } else data = await jsonPost('/api/files/write', { path: state.editorPath, content });
             if (editor !== previewContentEl.querySelector('.files-editor')) return;
-            state.selectedPath = data.path || state.editorPath;
-            state.selectedType = 'file';
-            state.editorPath = state.selectedPath;
+            state.editorPath = data.path || state.editorPath;
+            if (state.editorIsNew) Object.assign(state, { selectedPath: state.editorPath, selectedType: 'file' });
             state.editorFilename = data.name || relName;
             state.editorOriginalFilename = state.editorFilename;
             state.editorIsNew = false;

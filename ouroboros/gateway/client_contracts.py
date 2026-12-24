@@ -1022,11 +1022,11 @@ class FileWriteRequest(TypedDict):
 
 
 class FilePathRequest(TypedDict):
-    """``POST /api/files/delete``: a directory is deleted recursively; a repeat answers 404. ``type`` is what the list
-    called the entry: one that is another kind by now is not deleted (409)."""
+    """``POST /api/files/delete``: a directory is deleted recursively, of a link only the link; a repeat answers 404.
+    ``type`` is what the list showed (``symlink`` for a link): an entry that is another kind by now is not deleted (409)."""
 
     path: str
-    type: NotRequired[Literal["dir", "file"]]
+    type: NotRequired[Literal["dir", "file", "symlink"]]
 
 
 class FileTransferRequest(TypedDict):

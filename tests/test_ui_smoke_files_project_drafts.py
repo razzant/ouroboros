@@ -314,6 +314,13 @@ def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engi
             editor.evaluate("el => { const at = el.value.length; el.setSelectionRange(at, at); }")
             page.keyboard.type("3")
             page.keyboard.press("Enter")
+            # The cell with its own breaks deleted and brought back by the field's own undo, while the other edits stand.
+            whole = editor.input_value()
+            editor.evaluate("el => el.setSelectionRange(el.value.indexOf('two'), el.value.indexOf('lines') + 5)")
+            page.keyboard.press("Delete")
+            assert "two" not in editor.input_value()
+            editor.evaluate("() => document.execCommand('undo')")
+            expect(editor).to_have_value(whole)
             save.click()
             expect(page.locator("#files-preview-status")).to_have_text("Saved.")
             assert [write["content"] for write in fixture["writes"]] == [

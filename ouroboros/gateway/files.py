@@ -603,9 +603,9 @@ async def api_files_write(request: Request) -> JSONResponse:
         if created:
             if not payload.get("create"):
                 return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
-            if not target.parent.exists():
-                return JSONResponse({"error": f"Parent directory not found: {target.parent}"}, status_code=404)
-            if not target.parent.is_dir():
+            if not resolved.parent.exists():
+                return JSONResponse({"error": f"Parent directory not found: {resolved.parent}"}, status_code=404)
+            if not resolved.parent.is_dir():
                 return json_error("Parent path is not a directory.", status=400)
         elif not target.is_file():
             return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
@@ -691,23 +691,19 @@ async def api_files_delete(request: Request) -> JSONResponse:
             return managed
         if not os.path.lexists(target):  # a link that leads nowhere is still the entry that was listed
             return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
-        if payload.get("type") not in (None, "dir" if target.is_dir() else "file"):  # agreed to one file, never a tree
-            return json_error("Nothing was deleted. This entry changed since the folder was listed; press Refresh.", status=409)
-
-        rel = _relative_path(root_dir, target)
-        if target.is_symlink():
-            target.unlink()
-            deleted_type = "symlink"
-        elif target.is_file():
-            target.unlink()
-            deleted_type = "file"
-        elif target.is_dir():
-            shutil.rmtree(target)
-            deleted_type = "dir"
-        else:
+        # Judged once: what the person agreed to lose is what goes. Of a link only the link goes, whatever was agreed.
+        kind = "symlink" if target.is_symlink() else "dir" if target.is_dir() else "file"
+        if kind != "symlink" and payload.get("type") not in (None, kind):
+            return json_error("Nothing was deleted: this entry is no longer what the list showed.", status=409)
+        if kind == "file" and not target.is_file():
             return JSONResponse({"error": f"Unsupported path type: {rel_path}"}, status_code=400)
 
-        return JSONResponse({"ok": True, "path": rel, "type": deleted_type})
+        rel = _relative_path(root_dir, target)
+        if kind == "dir":
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        return JSONResponse({"ok": True, "path": rel, "type": kind})
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except Exception as exc:
