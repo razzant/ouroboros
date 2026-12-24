@@ -445,15 +445,18 @@ class JsonDamaged(OSError, ValueError):
 
 
 def read_json_strict(path: pathlib.Path, *, anew: bool = False) -> Optional[Dict[str, Any]]:
-    """The JSON object in ``path``, read afresh; None only where there is no file. A read that fails raises its own
-    ``OSError``: the file may be whole, and the next try may read it. A file that holds no object raises
-    ``JsonDamaged``; for a record that then starts ``anew`` it is none."""
+    """The JSON object in ``path``, read afresh; None only where there is proven to be no file: a link whose volume is
+    away is one that was not read. A read that fails raises its own ``OSError``: the file may be whole, and the next try
+    may read it. A file that holds no object raises ``JsonDamaged``; for a record that then starts ``anew`` it is none."""
     try:  # only Windows refuses a reader during a replace; elsewhere a refusal is an answer, and waiting changes nothing
         data = json.loads(read_text_across_replace(path) if os.name == "nt" else pathlib.Path(path).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError(f"a JSON {type(data).__name__}, not an object")
         return data
     except FileNotFoundError:
+        from ouroboros.installation_stop import confirm_absent
+
+        confirm_absent(path)
         return None
     except ValueError as exc:  # neither UTF-8 nor JSON nor an object
         damaged = JsonDamaged(f"{path} is damaged: {exc}")

@@ -332,18 +332,19 @@ def test_a_grant_is_never_written_over_grants_that_were_not_read(root, monkeypat
     and asks again for what the file no longer says."""
     from ouroboros.skill_grant_follow import _grant_path
 
-    approve = lambda key: save_skill_grants(root, "demo", [key], content_hash="ab" * 32, requested_keys=["ONE", "TWO"])  # noqa: E731
-    approve("ONE")
+    one, two = "OPENROUTER_API_KEY", "OPENAI_API_KEY"
+    approve = lambda key: save_skill_grants(root, "demo", [key], content_hash="ab" * 32, requested_keys=[one, two])  # noqa: E731
+    approve(one)
     path, real = _grant_path(root, "demo"), Path.read_text
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
                       if self == path else real(self, *a, **k))
         with pytest.raises(OSError, match="injected"):
-            approve("TWO")
-    assert load_skill_grants(root, "demo")["granted_keys"] == ["ONE"]
-    path.write_text('{"granted_keys": ["ONE"', encoding="utf-8")
-    approve("TWO")
-    assert load_skill_grants(root, "demo")["granted_keys"] == ["TWO"]
+            approve(two)
+    assert load_skill_grants(root, "demo")["granted_keys"] == [one]
+    path.write_text(f'{{"granted_keys": ["{one}"', encoding="utf-8")
+    approve(two)
+    assert load_skill_grants(root, "demo")["granted_keys"] == [two]
 
 
 def test_an_installed_builtin_rebinds_once_and_reinstalling_exact_bytes_keeps_the_grant_file(root, tmp_path):

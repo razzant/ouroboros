@@ -1038,6 +1038,12 @@ def test_a_review_job_record_that_was_not_read_starts_no_second_review_and_costs
     with monkeypatch.context() as patch:
         not_read(patch)  # another job may own these bytes by now: no verdict and no grant on a guess
         assert not runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    whole = paths["alpha"].read_bytes()
+    paths["alpha"].write_bytes(whole[:20])  # nor on a record that no longer says
+    assert not runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    paths["alpha"].write_bytes(whole)
+    with monkeypatch.context() as patch:
+        not_read(patch)
         job.status = "completed"
         runner._on_finished(tmp_path, "alpha", "h", clock)(job, None, None)
     said = [row["reason"] for row in events() if row["type"] == "skill_review_finish_skipped"]
