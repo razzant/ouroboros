@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
-import re
+import shutil
 import subprocess
 
 import pytest
@@ -256,9 +257,20 @@ def test_every_leg_asks_whose_a_red_is_against_the_same_base():
     assert "browser_select.py --base" in STEPS["plan"]["Name the starting commit and what to run"]["run"]
 
 
-def test_the_censuses_no_import_leads_to_run_beside_the_affected_tests():
+def test_the_censuses_no_import_leads_to_run_beside_the_affected_tests_on_one_system(tmp_path):
+    if (bash := shutil.which("bash")) is None:
+        pytest.skip("workflow shell unavailable on this host")
     (run,) = [step["run"] for step in STEPS["check"].values() if "--defer-full" in step.get("run", "")]
-    (named,) = re.findall(r"for census in ([\w ]+); do", run)
-    assert named.split() == ["module_handle_extraction", "code_shape_facts", "persistence_inventory"]
-    assert all((ROOT / f"tests/test_{census}.py").is_file() for census in named.split())  # a missing one would stop every check
-    assert '"${beside[@]}"' in run
+
+    def asked(system):
+        env = {**os.environ, "RUNNER_OS": system, "RUNNER_TEMP": str(tmp_path), "BASE": "a1b2", "TESTS": ""}
+        said = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", "python() { printf '%s\\n' \"$@\"; }\n" + run],
+                              env=env, capture_output=True, text=True, encoding="utf-8", timeout=60, check=True).stdout.splitlines()
+        assert said[:3] == ["scripts/run_tests.py", "--whose", "--defer-full"] and said[said.index("--base") + 1] == "a1b2"
+        return said[3:said.index("--base")]
+
+    _why, reason, *beside = asked("Linux")
+    assert _why == "--test-reason" and reason and beside[::2] == ["--extra-test"] * 3
+    assert beside[1::2] == [f"tests/test_{name}.py" for name in ("module_handle_extraction", "code_shape_facts", "persistence_inventory")]
+    assert all((ROOT / name).is_file() for name in beside[1::2])  # a missing one would stop every check
+    assert asked("Windows") == []
