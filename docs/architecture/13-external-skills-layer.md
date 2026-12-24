@@ -4,7 +4,7 @@ I find and install skills (`skill_search`, `skill_install`) or review local repl
 
 ### Skill gates
 
-Paths: §1. Gates: §10 invariant 8. `skill_lifecycle_queue.py` serializes mutations; `answer_or_job` waits unless asked to reply early. Same-job grants keep enablement; grant/setup outcomes differ (CLIENT_CONTRACT §11). Panels lend the lane. Reviews stay private; read-only lists flag late heartbeats until exit or expiry. Lock ordinals explain retries and grant no review.
+Paths: §1. Gates: §10 invariant 8. Each gate has a proof of its own. One step may still start the next: after an accepted review the host may install packages, grant access and switch on a skill that I wrote. `skill_lifecycle_queue.py` serializes mutations; `answer_or_job` waits unless asked to reply early. Same-job grants keep enablement; grant/setup outcomes differ (CLIENT_CONTRACT §11). Panels lend the lane. Reviews stay private; read-only lists flag late heartbeats until exit or expiry. Lock ordinals explain retries and grant no review.
 
 `skill_peer_inventory.py` hashes only the selected payload and required peers while `skill_discovery_reuse.py` reuses inventory, loads and release digests while all change keys hold (racy, Windows and non-local reads keep nothing). Live unique well-formed ON peers conflict symmetrically under the registry lock (`skill_conflicts.py`, unreadable payloads keeping valid conflicts, verdicts shared per request); `skill_loader._native_platform_visible` hides foreign built-ins except retained Windows Unix-remote copies (§2). Disable/revoke/restored-mtime edits apply at next lifecycle/dispatch check; OFF keeps provenance without execution authority, required packages read ON over saved Off only, and `execution` loads trusted bytes only (DEPLOYMENT).
 
