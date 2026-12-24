@@ -139,11 +139,16 @@ def conversion_destination(task_id: str, requested: str = "", *, named: bool = F
     return (default if own else requested), own
 
 
-def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes: tuple[str, ...] = ()) -> dict:
+def placement_basis(drive_root: Any, task_id: str, project_id: str, *, episodes: tuple[str, ...] = (),
+                    name: str = "") -> dict:
     """Capture the destination before transport or asynchronous project naming."""
     from ouroboros.projects_registry import project_admission_view
 
     bound = _work_binding(drive_root, task_id, episodes).get("project_id")
+    if not bound and not project_id and name:
+        from ouroboros.project_admission import named_project_view
+
+        return named_project_view(drive_root, name)
     return project_admission_view(drive_root, bound or project_id, allow_unregistered=not bound)
 
 
@@ -363,8 +368,10 @@ def live_card_origin_meta(task: Any = None, metadata: Any = None) -> dict:
 def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name: str = "",
                          origin: dict, basis: dict, running: Any, pending: Any,
                          initiated_by: str = "mind", automatic_name: bool = False,
-                         naming_refusal: str = "", adopt_work_room: bool = False, settings: dict | None = None) -> dict:
-    """The mind and owner button share this binding-first placement transaction. ``settings``: ``create_project``'s."""
+                         naming_refusal: str = "", adopt_work_room: bool = False, settings: dict | None = None,
+                         chosen_from: str = "") -> dict:
+    """The mind and owner button share this binding-first placement transaction. ``settings``: ``create_project``'s;
+    ``chosen_from``: the name that chose the room, for a work that has none yet; the registry compares it again."""
     from ouroboros.projects_registry import origin_claim_lock
     from ouroboros.project_lease import mark_task_project
     from supervisor.queue import _queue_lock, persist_queue_snapshot
@@ -390,7 +397,7 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
         try:
             project, binding, bound, renamed, pid = _place(
                 drive_root, task_id, project_id, name, origin, basis, initiated_by, automatic_name,
-                naming_refusal, episodes, settings)
+                naming_refusal, episodes, settings, chosen_from)
             # Keep the handoff fenced until the *current* Preparing row has its tuple, or its own retry owns it.
             # A row can enter or be replaced while the registry write or resource validation is in flight.
             while True:
@@ -455,11 +462,22 @@ def move_task_to_project(drive_root: Any, task_id: str, project_id: str, *, name
             "handoff_receipt": receipt, "handoff_id": handoff_identity(pid, task_id, origin.get("ref"))}
 
 
+def _stored_title(name: str) -> str:
+    """Shorten a title for a bound rename or creation by explicit id."""
+    from ouroboros.project_naming import clean_model_title
+    from ouroboros.projects_registry import PROJECT_NAME_MAX
+
+    if len(name) <= PROJECT_NAME_MAX:
+        return name
+    return clean_model_title(name, max_len=PROJECT_NAME_MAX) or name[:PROJECT_NAME_MAX]
+
+
 def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, automatic_name, naming_refusal, episodes,
-           settings):
+           settings, chosen_from):
     """Order room/binding writes under the origin lock; never hold Q through this transaction."""
+    from ouroboros.project_facts import active_project_name_key, has_project_name_fallback, project_name_key
     from ouroboros.projects_registry import (
-        _validated_origin, bind_task_to_project, create_project, get_project, project_chat_id,
+        PROJECT_NAME_MAX, _validated_origin, bind_task_to_project, create_project, get_project, project_chat_id,
         project_admission_basis, project_admission_guard, update_project,
     )
 
@@ -480,7 +498,11 @@ def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, a
     if bound:
         with project_admission_guard(drive_root, basis):
             project = get_project(drive_root, bound, strict=True)
-            renamed = bool(not automatic_name and name and name != project.get("name"))
+            if not automatic_name and name:
+                retry = len(name) > PROJECT_NAME_MAX and project_name_key(name) == active_project_name_key(project)
+                name = _stored_title(name)
+                # Explicitly naming the fallback makes it a real name, even when its text stays the same.
+                renamed = not retry and (name != project.get("name") or has_project_name_fallback(project))
             if renamed:
                 project = update_project(drive_root, bound, name=name)
     else:
@@ -488,11 +510,13 @@ def _place(drive_root, task_id, project_id, name, origin, basis, initiated_by, a
             from ouroboros.project_admission import ProjectAdmissionError
 
             raise ProjectAdmissionError(naming_refusal, NAMING_REFUSALS.get(naming_refusal, naming_refusal))
-        project = create_project(drive_root, pid, name=name, origin=initiated_by, admission_basis=basis, settings=settings)
+        project = create_project(drive_root, pid, name=name if chosen_from else _stored_title(name), origin=initiated_by,
+                                 admission_basis=basis, chosen_from=chosen_from, settings=settings)
         if basis["project"] is None:
             basis = project_admission_basis(pid, project)
     binding = bind_task_to_project(drive_root, task_id, pid, project.get("chat_id"), origin=origin,
-                                   admission_basis=basis, execution_readmission=True)
+                                   admission_basis=basis, execution_readmission=True,
+                                   chosen_from="" if bound else chosen_from)
     return project, binding, bound, renamed, pid
 
 
