@@ -40,6 +40,7 @@ from contextlib import contextmanager, suppress
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional
 
 from ouroboros._outcome_tool_errors import HOST_INTERRUPTED, SAFETY_HELD_STATUSES
+from ouroboros.claudexor_model_source import leaves_argument_types
 from ouroboros.utils import append_jsonl, truncate_for_log
 
 CALL_STARTED = "tool_call_started"
@@ -88,7 +89,8 @@ def invocation_scope(invocation):
 
 
 def new_invocation(tool_call_id: Any, correlation: Dict[str, Any], task_attempt: Any) -> Dict[str, Any]:
-    """The immutable identity of one call, captured before submission."""
+    """The immutable identity of one call, captured before submission; privately, whether the reply that asked for it
+    left its JSON types to us, so a body that starts late never adopts a later round's route."""
     frozen = {
         "invocation_id": uuid.uuid4().hex,
         "tool_call_id": str(tool_call_id or ""),
@@ -98,6 +100,8 @@ def new_invocation(tool_call_id: Any, correlation: Dict[str, Any], task_attempt:
         "llm_call_id": correlation.get("llm_call_id"),
     }
     return {**{key: value for key, value in frozen.items() if value not in (None, "")},
+            "_check_types": leaves_argument_types(
+                correlation.get("physical_provider") or correlation.get("provider"), correlation.get("observed_route")),
             "_started_mono": time.monotonic(), "_settlement_lock": threading.Lock()}
 
 

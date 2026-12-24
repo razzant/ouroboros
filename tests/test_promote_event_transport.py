@@ -707,6 +707,43 @@ def test_project_registry_lookup_failure_prevents_clone(monkeypatch, tmp_path):
     assert source_created is False
 
 
+def test_a_sourced_start_keeps_the_typed_registration_refusal_and_its_prepared_folder(host, monkeypatch, tmp_path):  # noqa: F811
+    """The name still matches at the precheck, then the real registration sees it change during preparation."""
+    from ouroboros import project_sources, projects_registry as registry
+    from ouroboros.routing_wait import wait_for_promotion_admission
+    from supervisor import events_project_routing as routing, workers
+    from tests._swarm_host import ImmediateThread
+
+    registry.create_project(host.root, "garden", name="Garden")
+    prepared = tmp_path / "prepared"
+
+    def clone(*_args, **_kwargs):
+        prepared.mkdir()
+        (prepared / "README.md").write_text("kept clone", encoding="utf-8")
+        registry.update_project(host.root, "garden", name="Orchard")
+        return str(prepared), "", ""
+
+    continuations = []
+    monkeypatch.setattr(project_sources, "clone_project_repo", clone)
+    monkeypatch.setattr(routing, "threading", types.SimpleNamespace(Thread=ImmediateThread))
+    monkeypatch.setattr(workers, "get_event_q", lambda: types.SimpleNamespace(put=continuations.append))
+    event = {"type": "promote_chat_to_task", "task_id": "source-task", "routing_token": "source-token", "chat_id": 1,
+             "objective": "Inspect the garden", "project_id": "garden", "project_name": "Garden", "project_by_name": True,
+             "source": "https://example.invalid/garden.git"}
+
+    assert routing._handle_promote_chat_to_task(event, host.ctx)["status"] == "preparing"
+    [continuation] = continuations
+    result = routing._handle_promote_chat_to_task(continuation, host.ctx)
+    settled = wait_for_promotion_admission(host.root, event["task_id"], event["routing_token"], timeout_sec=0)
+    assert (result["status"], settled["status"], settled["reason"]) == (
+        "needs_manual_target", "rejected", "project_routing_fence_changed")
+    assert f"the prepared folder remains at {prepared}" in settled["detail"]
+    assert not settled["effective_project_id"] and not host.pending
+    assert (prepared / "README.md").read_text(encoding="utf-8") == "kept clone"
+    project = registry.get_project(host.root, "garden")
+    assert project["name"] == "Orchard" and not project.get("working_dir")
+
+
 def test_duplicate_promote_uses_negative_annotation_without_overwriting_result(
     monkeypatch, tmp_path,
 ):
@@ -781,8 +818,9 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
 
     seen_names = []
 
-    def slow_resolve(_ctx, _source, project_id, *, project_name="", admission_basis_out=None, initial_choice=None):
-        seen_names.append((project_name, initial_choice))
+    def slow_resolve(_ctx, _source, project_id, *, project_name="", admission_basis_out=None, initial_choice=None,
+                     by_name=False):
+        seen_names.append((project_name, initial_choice, by_name))
         started.set()
         assert release.wait(2)
         return "", "source checked", "", project_id, False
@@ -815,6 +853,7 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
         "objective": "Inspect source",
         "source": "https://github.com/example/project.git",
         "project_name": "Исходники проекта",
+        "project_by_name": True,
         "metadata": {"room_choice": {"model_choice": {"kind": "model", "model": "vendor/one", "use_local": False}}},
         "chat_id": 1,
     }
@@ -835,7 +874,7 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
     assert load_task_result(tmp_path, "source-task")["promotion_admission"][
         "routing_token"
     ] == "source-token"
-    # The off-loop half registers the Project row first, so the model's display name and
+    # The off-loop half registers the Project row first, so the model's display name, that it chose the id and
     # the room's first model have to reach it: the later create finds the row and changes nothing.
-    assert seen_names == [("Исходники проекта", event["metadata"]["room_choice"])]
+    assert seen_names == [("Исходники проекта", event["metadata"]["room_choice"], True)]
     assert "room_choice" not in pending[0].get("metadata", {}), "the room's, never the work's"

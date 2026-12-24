@@ -73,8 +73,8 @@ JOB_RESULTS = ("success", "failure", "cancelled", "skipped")
 # Owner decision 1A of 2026-10-21: every gate must succeed; nothing is waived by tag.
 # A test that failed once and passed on its retry in the same job (FLAKY) and a
 # failure the owner accepted as not a product bug (ACCEPTED) are already green
-# inside their lanes; the run's `test-verdict` table names them and the notes
-# disclose them. A FAILED or never-run test in that table refuses the release.
+# inside their lanes; the notes disclose them from the run's `test-verdict` table,
+# and what it lacks. A FAILED or never-run test in that table refuses the release.
 NOTES_FLAKY_SHOWN = 30
 COMMON_SMOKE_CHECKS = frozenset(
     {
@@ -378,13 +378,9 @@ def _gate_results(pairs: list[str]) -> dict[str, str]:
     return ordered
 
 
-def _test_verdict(path: Path) -> dict[str, list[dict]]:
-    """The run's FLAKY and ACCEPTED tests from `tests/ci_evidence.py run-verdict`.
-
-    Green gates and a FAILED or never-run row cannot both be true: the table is refused.
-    """
-    table = _load_json(path)
-    rows = {}
+def _test_verdict(path: Path) -> dict[str, list]:
+    """Read the run's verdict; failed or never-run tests block, gaps are disclosed."""
+    table, rows = _load_json(path), {}
     for key in ("flaky", "accepted", "failed", "not_run"):
         value = table.get(key)
         if not isinstance(value, list) or not all(isinstance(row, dict) and isinstance(row.get("nodeid"), str)
@@ -394,7 +390,12 @@ def _test_verdict(path: Path) -> dict[str, list[dict]]:
     if rows["failed"] or rows["not_run"]:
         raise ValueError(f"test verdict lists {len(rows['failed'])} failed and "
                          f"{len(rows['not_run'])} never-run tests; the release is refused")
-    return {"flaky": rows["flaky"], "accepted": rows["accepted"]}
+    missing, earlier = table.get("missing"), table.get("earlier_attempts")
+    if not isinstance(missing, list) or not all(isinstance(item, str) and item.strip() for item in missing):
+        missing = ["Which planned test passes lack a verdict is unknown."]
+    if not isinstance(earlier, list) or not all(isinstance(item, str) and item.strip() for item in earlier):
+        missing, earlier = [*missing, "Which test reports came from earlier attempts is unknown."], []
+    return {"flaky": rows["flaky"], "accepted": rows["accepted"], "missing": missing, "earlier_attempts": earlier}
 
 
 def _load_json(path: Path) -> dict:
@@ -617,9 +618,13 @@ def _checksum_targets(directory: Path, records: Iterable[dict]) -> list[Path]:
     return [directory / record[field] for record in records for field in ("name", "smokeReceipt", "sbom")]
 
 
-def _verdict_lines(verdict: dict[str, list[dict]], repository: str) -> list[str]:
-    """Release-note lines for the run's FLAKY and ACCEPTED tests (none: no lines)."""
-    lines = []
+def _verdict_lines(verdict: dict[str, list], repository: str) -> list[str]:
+    """Release notes give verdict coverage and the FLAKY and ACCEPTED tests (none: no lines)."""
+    lines = ["", "The run's test verdict table is incomplete or its coverage could not be verified:",
+             *(f"- {item}" for item in verdict["missing"])] if verdict["missing"] else []
+    if earlier := verdict["earlier_attempts"]:
+        lines.extend(["", f"The test verdict table retains {len(earlier)} report(s) from earlier attempts. Their status "
+                      "on the current attempt is unverified; see `release-evidence.json` for the list."])
     flaky, accepted = verdict["flaky"], verdict["accepted"]
     if accepted:
         lines.extend(["", "Known failures the project owner accepted as not product bugs "
@@ -646,7 +651,7 @@ def _release_notes(
     records: Iterable[dict],
     android: dict,
     run_url: str,
-    verdict: dict[str, list[dict]],
+    verdict: dict[str, list],
     git_sources: list[dict],
     linux_source: str,
 ) -> str:
@@ -712,18 +717,13 @@ def _release_notes(
             "code-signing certificate, so Windows reports an unknown publisher; check the "
             "downloads against `SHA256SUMS` and their attestations below.",
         ])
+    lines.append("")
     if records_by_id[NOTARIZATION_PROOF_ID]["notarization"]["status"] == "notarized":
-        lines.extend([
-            "",
-            "macOS: Apple notarized both the app and the DMG, each carries its stapled "
-            "ticket, and Gatekeeper accepted the app copied out of the DMG before publication.",
-        ])
+        lines.append("macOS: Apple notarized both the app and the DMG, each carries its stapled "
+                     "ticket, and Gatekeeper accepted the app copied out of the DMG before publication.")
     else:
-        lines.extend([
-            "",
-            "macOS: this DMG is not notarized by Apple, so on macOS 15 and later open the "
-            "app once, then choose Open Anyway in System Settings → Privacy & Security.",
-        ])
+        lines.append("macOS: this DMG is not notarized by Apple, so on macOS 15 and later open the "
+                     "app once, then choose Open Anyway in System Settings → Privacy & Security.")
     if android["status"] != "verified":
         lines.extend([
             "",
@@ -819,7 +819,8 @@ def command_assemble(args: argparse.Namespace) -> None:
         # 3: gates carry actual job conclusions; the run's FLAKY and ACCEPTED tests are recorded.
         # 4: the Git source archives the release carries.
         # 5: the native Linux source archive produced by this build.
-        "schemaVersion": 5,
+        # 6: verdict coverage: missing passes and reports kept from earlier attempts.
+        "schemaVersion": 6,
         "kind": "build_time_release_proof",
         "product": "Ouroboros",
         "version": version,
@@ -971,7 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
     assemble.add_argument("--windows-signer-thumbprint", required=True)
     # One per RELEASE_GATES job, its actual result: ``--gate-result full-test=failure``.
     assemble.add_argument("--gate-result", action="append", default=[], metavar="JOB=RESULT")
-    # The `test-verdict` job's table (tests/ci_evidence.py run-verdict): FLAKY and ACCEPTED rows go to the notes.
+    # The `test-verdict` job's table (tests/ci_evidence.py run-verdict), for the notes and the evidence.
     assemble.add_argument("--test-verdict", type=Path, required=True)
     assemble.add_argument("--github-output", type=Path)
     assemble.set_defaults(func=command_assemble)

@@ -890,7 +890,7 @@ def _room_legacy(store: ChronicleStore, record: Mapping[str, Any], units: Mappin
           else LEGACY_ROOM_LABEL if str(record.get("room_id")) == LEGACY_ROOM_ID else "")
     period, meta = memory_inventory.record_period(store, record, units), _mapping(record.get("metadata"))
     return {"id": record["id"], "revision": record["revision"], "text": str(record.get("current_text") or ""), "of": of, "transfer": bool(moved),
-            "gap": _gap_detail(store, {"node_id": record["id"]}) if record["kind"] == "gap" or meta.get("legacy_type") in ("gap", "cursor_gap") else "",
+            **({"gap": _gap_detail(store, {"node_id": record["id"]})} if record["kind"] == "gap" or meta.get("legacy_type") in ("gap", "cursor_gap") else {}),
             "period": _legacy_period(period, meta.get("legacy_range_text"))}
 
 
@@ -1006,7 +1006,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
             if room.get("origin_gaps") and word_sources.get("gaps"):
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
-            mark_reply_protection(room["lane1"], task, room.get("replied", -1))  # what stays whole, by identity
+            mark_reply_protection(room["lane1"], task, room.get("replied", -1), room.get("project_words") or ())  # by identity
     except MemoryError:
         raise
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
@@ -1113,8 +1113,8 @@ def _page_lines(entry: Mapping[str, Any], gone=(), *, quote_sink=None) -> List[s
 def _retold(item: Mapping[str, Any], short: bool = False) -> str:
     """A record of this room's page (retold, under a part, or a storyless view's own page with its evidence), whole or by address with its
     length (F4); what keeps its first sentence there is shorter by that sentence, as in the story."""
-    if short and tellings.keeps_lead(item):
-        return _page_short(item, lead=True)
+    if short and tellings.keeps_lead(item):  # a storyless view has no later stage for what it only kept from below
+        return _page_short({**item, "quotes": [q for q in item.get("quotes") or () if not q.get("kept")]}, lead=True)
     head = (f"#### {item['kind']} {item['id']} — {item['period']} — under part {item['part']}" if item.get("part")
             else f"#### {item['id']} — {item['period']}" + (f" — {item['of']}" if item.get("of") else ""))
     if short:
@@ -1383,7 +1383,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     the run and ``key`` names it (its source by position in the captured room) with every fact of ``gone`` ``make``
     reads, so equal keys draw equal lines on one snapshot. ``drawn()``: the lines so far. ``works``: the room's works."""
     from ouroboros.owner_words import _FRAMES, _HEADINGS
-    from ouroboros.memory_view_work import (task_line, task_gist_line, task_gists_before_work_lines, row_reader,
+    from ouroboros.memory_view_work import (task_line, task_gist_line, task_gists_before_work_lines, row_reader, told_by_count,
                                             work_folds, work_line, works as works_of)
 
     works = works_of(room) if works is None else works
@@ -1421,7 +1421,13 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         put(("origin gaps",), lambda: [f"[Host fact: {gap}]" for gap in room["origin_gaps"]])
     if room.get("project_words"):  # a project root: its human's rows that left the open conversation, whole and dated
         put(("project words",), lambda: ["", _HEADINGS["root"], _FRAMES["root"]])
+        if told := told_by_count(room, gone):  # only a window that would else refuse the start
+            put(("project words by count",), lambda: [
+                f"{len(told)} messages by count, {_minute(told[0].get('ts') or '?')} → {_minute(told[-1].get('ts') or '?')}; memory_read(room_id='{room['room_id']}', "
+                f"rows=true, from='{told[0]['address']}', to='{told[-1]['address']}')"], "project_words", told, "count")
         for index, item in enumerate(room["project_words"]):  # same blank-line join; a gap has no address
+            if told and item.get("address") and not item.get("immune"):
+                continue
             short = item.get("address") in people
             put(("project words", index, short), lambda: ([""] if index else []) + [item["short"] if short else item["line"]],
                 "project_words", [item], "address" if short else "whole")

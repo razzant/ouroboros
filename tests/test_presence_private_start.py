@@ -825,7 +825,8 @@ def test_both_schemas_and_the_retry_notice_name_the_destination(tmp_path):
     properties = schedule.schema["parameters"]["properties"]
     assert properties["destination"]["enum"] == ["place", "owner"] and "owner_quote" not in properties
     assert set(schedule.schema["parameters"]["required"]) == {"objective", "relation"}
-    assert "names destination" in schedule.schema["description"] and "Elsewhere omit it" in schedule.schema["description"]
+    assert ("From a Presence conversation or work acting for a place, independent work needs destination; "
+            "elsewhere omit it.") in schedule.schema["description"]
     assert "start_task(destination='owner', owner_quote=...)" in properties["destination"]["description"]
     notice = promotion_intent_notice("t1", {"promotion_admission": {"status": "not_started"}, "promotion_intent": {
         "objective": "x", "title": "X", "destination": "owner", "owner_quote": "row:1@t#0"}})
@@ -1443,7 +1444,7 @@ def test_a_late_refusal_reaches_the_turn_that_asked_as_one_letter(
         [letter] = [row for row in drain_owner_entries(r.root, ctx.task_id) if row.get("work_attention")]
         cause = "the project folder could not be attached: clone_failed: fatal" if failed else "its owner answer could not be read"
         assert letter["provenance"] == "system" and letter["text"].startswith(
-            f'Task {tid} "{PRIVATE_START["title"]}", sent by {ctx.task_id}, did not start: {cause}'), letter
+            f'Task {tid} "{PRIVATE_START["title"]}", sent by "chat" ({ctx.task_id}), did not start: {cause}'), letter  # its coined name
         assert not host.PENDING and tid not in task_queue.ADMISSION_RESERVATIONS
         assert not hasattr(ctx, "_swarm_handoff_attempt")
         admission = load_task_result(r.root, tid)["promotion_admission"]

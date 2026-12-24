@@ -34,6 +34,7 @@ from ouroboros.context_budget import (  # one rung order; dispatch stays in this
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
+from ouroboros.model_slots import send_processing_options, task_model_binding
 from ouroboros.loop_routes import fallback_candidates as _route_candidates, skipped_denial, working_messages_on_model_switch
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.loop_llm_call import CODEX_CONTENT_POLICY_DENIED, HOST_DISPATCH_WITHHELD, REBOUND_SEND_KEY, REFUSED_CANDIDATE_KEY, TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, round_sent_before
@@ -110,7 +111,7 @@ def _run_cross_model_fallback_chain(
     from ouroboros.failure_classification import RecoveryRoutes, attempts_per_model, fallback_attempt_announcer, unheld_account
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence)
-    from ouroboros.model_slots import kept_route_binding, local_lane_label, route_binding, task_model_binding
+    from ouroboros.model_slots import kept_route_binding, local_lane_label, route_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_health import API_KEY_WAIT_REASONS
     from ouroboros.transport_custody import mixed_call, received_terminal_failure, restorable_provider_failure, round_provider_outcome_unknown
@@ -239,7 +240,7 @@ def _run_cross_model_fallback_chain(
             recovery.report_skip(binding, *held, lambda why: emit_progress(f"⚡ Fallback: the request to {asked} was not sent: {why}."))
             continue
         reason = str(accumulated_usage.get("_last_llm_error_kind") or "")
-        previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
+        previous = (f" after the request to {skipped[-1]['route']} {skip.get('ended') or 'was not sent.'}" if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
         _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         rest = rows[index + 1:]
@@ -308,7 +309,7 @@ def _run_cross_model_fallback_chain(
         route_name = local_lane_label(previous_model, previous_use_local)
         if skip:
             why = " because it did not fit that context window" if skip.get("size") else ""
-            emit_progress(f"⚡ Fallback: the request to {route_name} was not sent{why}.")
+            emit_progress(f"⚡ Fallback: the request to {route_name} {skip.get('ended') or f'was not sent{why}.'}")
         else:
             emit_progress(f"⚡ Fallback: the last attempt, on {route_name}"
                           f"{fallback_last_attempt_words(accumulated_usage, previous_model, fresh=fresh)}")
@@ -326,11 +327,12 @@ def _run_cross_model_fallback_chain(
                                     "the host is preparing another request after the owner's answer.")
         # Rebind before measurement; the pre-wait account's capacity is not evidence for a new account.
         failed = deferred_candidate
-        role, account = task_model_binding({"model_role": getattr(failed, "model_role", ""),
-            "task_metadata": getattr(slot, "task_metadata", {})}, context_fit_plan=context_fit_plan, overrides=waiter.overrides)
+        task = {"model_role": getattr(failed, "model_role", ""), "task_metadata": getattr(slot, "task_metadata", {})}
+        role = task_model_binding(task, context_fit_plan=context_fit_plan)[0]
         override = waiter.overrides.get(role, {})
         model = resumed.get("model") or override.get("model") or getattr(failed, "active_model", active_model)
         local = resumed.get("use_local", override.get("use_local", getattr(failed, "active_use_local", active_use_local)))
+        _, account = task_model_binding(task, context_fit_plan=context_fit_plan, overrides=waiter.overrides, send_route=(model, local))
         owner_switch(slot, accumulated_usage, role, waiter, held_choices.get(role))  # a Switch asks even a declined model
         slot._deferred_resource_refusal = None  # the answered wait and its refusal cannot describe the new send
         retry_call = prepare(model, local, role, getattr(failed, "fallback_is_primary", None), getattr(failed, "fallback_predecessor", {}),
@@ -858,11 +860,10 @@ def _dispatch_round_model(
 
     waiter = current_model_wait()
     plan = getattr(ctx, "context_fit_plan", None) or getattr(ctx.tools._ctx, "context_fit_plan", None)
-    from ouroboros.model_slots import send_processing_options, task_model_binding
-    role, account = task_model_binding({
-        "model_role": getattr(ctx, "model_role", ""),
+    role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
         "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})},
-        context_fit_plan=plan, overrides=waiter.overrides if waiter else None)
+        context_fit_plan=plan, overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local))
+    if account is not None: ctx.checked_account = account  # a wait re-resolves it against the actual replacement
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
     letter = unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account)) if restricted or carry_letter else None
     defer_wait = getattr(ctx, "defer_resource_wait", None)
@@ -870,8 +871,7 @@ def _dispatch_round_model(
     if round_entry:
         ctx.accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)
     ctx.tools._ctx._deferred_resource_refusal = None
-    previous_call = ctx.accumulated_usage.get("_last_llm_call_meta")
-    ctx.tools._ctx._usable_main_capture = None
+    previous_call, ctx.tools._ctx._usable_main_capture = ctx.accumulated_usage.get("_last_llm_call_meta"), None
     from ouroboros.loop_delivery import completion_observation
     trace = getattr(ctx.tools._ctx, "_execution_trace", None) or {}
     ctx.tools._ctx._completion_observation = completion_observation(ctx.tools._ctx, trace)
@@ -1592,7 +1592,7 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
     deficit = fit.measurement.capacity_deficit_tokens
     excess, asked = ((max(0, target - slack), min(slack, target)) if target else (deficit, slack) if deficit
                      else (WHOLE_CATEGORY, 0) if step == "memory_rest" else (0, slack or WHOLE_CATEGORY))
-    order = {"telling_floor": True} if step == "floor" and target is not None else {}
+    order = {"telling_floor": True} if step == "floor" and target is not None else {"last_forms": True} if step == "memory_rest" and excess < WHOLE_CATEGORY else {}
     if step == "floor" and (getattr(ctx, "refusal_policy", None) or {}).get("tellings_only"):
         order = {"tellings_only": True}
     if target:  # the refusal measured this rest on its request, whose line then bounds the retry beside any window

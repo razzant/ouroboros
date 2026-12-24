@@ -14,7 +14,7 @@ try:  # Python 3.11+
 except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, TypedDict  # type: ignore[assignment]
 
-__all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseCeiling", "ResponseLimitRoute",
+__all__ = ["WebSearchLeg", "WebSearchSource", "WebSearchRoute", "ResponseLimit", "ResponseCeiling", "ResponseLimitRoute",
            "InheritedRoleWindow", "ResponseLimitPreview", "ResponseLimitAckResponse", "CapabilityAckRequest",
            "ContextWindowAck", "ContextWindowClear", "ContextWindowAckResponse"]
 
@@ -22,28 +22,41 @@ __all__ = ["WebSearchLeg", "WebSearchRoute", "ResponseLimit", "ResponseCeiling",
 class WebSearchLeg(TypedDict):
     """One built-in search transport the resolver may try, in order."""
 
-    source: str  # openai | openrouter | anthropic | ddgs | deepseek
+    source: str  # openai | openrouter | anthropic | ddgs | deepseek | plugin:<skill>
     backend: str
-    model: str  # the wire model; empty for ddgs and deepseek
+    model: str  # the wire model; empty for ddgs, deepseek and a skill
     model_source: Literal["selection", "provider_default"]  # provider_default: the source's recommended model
     connection: NotRequired[str]  # the named connection whose key this leg uses; absent: the built-in one
     query_max_chars: NotRequired[int]  # the longest query this transport accepts (deepseek)
     # Only on an ``unavailable`` leg: the locally known cause, never a provider probe.
-    unavailable_reason: NotRequired[Literal["no_credentials", "package_missing", "legacy_openai_base_url"]]
+    unavailable_reason: NotRequired[Literal["no_credentials", "package_missing", "legacy_openai_base_url",
+                                            "needs_confirmation", "unavailable"]]  # the last two: a skill's status
+
+
+class WebSearchSource(TypedDict):
+    """A skill as the Source of built-in web_search (``search_sources``), for display: no key, no private address part."""
+
+    id: str  # plugin:<skill>, the value of OUROBOROS_WEBSEARCH_BACKEND
+    title: str
+    recipient: str  # who gets a query: scheme, host and port, "(path hidden)" if there is more; empty while unavailable
+    status: Literal["ready", "needs_confirmation", "unavailable"]
+    reason: str  # unavailable: why and what to do; renewal: changed binding; ready or first confirmation: empty
+    confirmation_token: NotRequired[str]  # owner preview only while confirmation is needed; Save repeats it
 
 
 class WebSearchRoute(TypedDict):
-    """``search_routes.resolve_web_search_route``: skills, MCP and browser tools are not part of it."""
+    """``search_routes.resolve_web_search_route``: a skill's own tools, MCP and browser tools are not part of it."""
 
     scope: Literal["builtin_web_search"]
     source: str  # auto, or one strict source
+    extension_source: NotRequired[WebSearchSource]  # under a skill Source
     model: str  # the selection as saved or drafted; empty follows each source's recommended model
     legs: List[WebSearchLeg]  # eligible, in order
     unavailable: List[WebSearchLeg]  # each names its unavailable_reason
     note: str
     error: NotRequired[str]  # the selection has no built-in transport
     ignored_legacy_model: NotRequired[str]  # a saved bare model the Anthropic source does not apply
-    unapplied_model: NotRequired[str]  # a saved model Auto's transports or the DeepSeek source do not apply
+    unapplied_model: NotRequired[str]  # a saved model Auto's transports, the DeepSeek source or a skill do not apply
 
 
 class ResponseLimit(TypedDict):

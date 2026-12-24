@@ -370,12 +370,10 @@ def _finish_swarm_handoff(
     return response
 
 
-def _requested_scope_label(display_name: str, project_id: str, *, place: bool = False) -> str:
-    """What the start ASKS for (``project_id`` is the room it names, or the one its source names): all a queued
-    start can name, since admission settles the room. ``place``: a place's outward work, whose own room is that place."""
-    if display_name:
-        return f"new project '{display_name}'"
-    return f"project '{project_id}'" if project_id else "this place" if place else "the main chat"
+def _requested_scope_label(evt: Dict[str, Any], source_room: str, *, place: bool = False) -> str:
+    """A queued start names only what it asks for: the name that chose the room, an explicit id or its source's id."""
+    asked = (evt.get("project_by_name") and evt["project_name"]) or (source_room if evt["source"] else evt["project_id"])
+    return f"project '{asked}'" if asked else "this place" if place else "the main chat"
 
 
 def _task_card_title_arg(title: str, verb: str) -> tuple[str, str]:
@@ -501,7 +499,8 @@ def _result_path_note(metadata: Any, tid: str) -> str:
 def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: Any, *,
                  private: bool) -> tuple[str, str, str]:
     """``(the event's project id, the room the work will live in, refusal)`` of a start, before any authority reads it."""
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.project_facts import explicit_project_id_ok, sanitize_project_id
 
     if str(project_id or "").strip():
         if not explicit_project_id_ok(project_id):
@@ -511,15 +510,13 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
             )
         pid = sanitize_project_id(project_id)
     elif display_name:
-        # LLM-first "create a NAMED project and work there": derive a filesystem
-        # id from the display name. A non-ASCII name (e.g. a Cyrillic "динозавры")
-        # falls back to a deterministic hash id so the project is still created —
-        # the human-readable name rides project_name on the registry.
-        pid = project_id_from_display_name(display_name)
+        # Pin the same id for model choice and the durable intent, before source preparation.
+        try:
+            pid = named_project_view(canonical_data_root(ctx), display_name)["project_id"]
+        except (OSError, RuntimeError, ValueError) as exc:  # a busy store is a RuntimeError
+            return "", "", f"⚠️ PROMOTE_REJECTED: project lookup failed ({type(exc).__name__}: {exc}). Nothing was scheduled."
     elif private:
-        # A private owner start must not silently inherit the Presence project's room.
-        # Without an explicit owner project, ordinary owner work starts in Main;
-        # a selected project is still honored above.
+        # A private owner start without a selection starts in Main, never in the Presence room.
         pid = ""
     else:
         # The caller's own room supplies the default, never a sibling's origin.
@@ -669,6 +666,8 @@ def _start_task(
         "expected_output": str(expected_output or "").strip(),
         "project_id": pid,
         "project_name": display_name,
+        # Which of the two chose this room. By name, registration compares them again and a retry repeats only the name.
+        **({"project_by_name": not str(project_id or "").strip()} if display_name else {}),
         "title": card_title,
         "workspace_root": requested_root,
         # Source admission is intentionally supervisor-side, after the
@@ -750,8 +749,7 @@ def _start_task(
         reason = f"{sent['reason']}: {sent['detail']}"
         response = f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled ({reason}). Do not report this task as created."
         return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=reason)
-    scope = _requested_scope_label(evt["project_name"], room_id if evt["source"] else evt["project_id"],  # as it was sent
-                                   place=bool(presence_carrier) and not private)
+    scope = _requested_scope_label(evt, room_id, place=bool(presence_carrier) and not private)
     response = (
         f'Queued to start: separate task {tid} "{card_title}" for {scope}; its whole assignment is saved'
         f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {RETURN_PROMISE} " + _result_path_note(metadata, tid)
@@ -794,7 +792,8 @@ def _list_projects(ctx: ToolContext, limit: int = 50, closed: Optional[bool] = N
         last = str(p.get("last_active_at") or p.get("created_at") or "")
         closure = json.dumps(p.get("closed", False), ensure_ascii=False)
         # No liveness word: the registry's activity flag records that a room ever held work, not that work runs now.
-        lines.append(f"- {pid} — {name} · last_active_at={last} · closed={closure}")
+        lifecycle = "" if p.get("lifecycle", "active") == "active" else f" · lifecycle={p['lifecycle']}"
+        lines.append(f"- {pid} — {name} · last_active_at={last} · closed={closure}{lifecycle}")
     if not complete:
         lines.append("Project registry read is incomplete. Only readable matches are shown.")
     if len(rows) > limit:

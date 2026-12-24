@@ -6,8 +6,8 @@
 //
 //  * the PREVIEW (GET) is passive and typed (`management_contracts.py::ClaudexorRestartPreview`); a count the server
 //    could not read is said as unknown, never as zero;
-//  * the dialog's body is one sentence of fact plus the pin warning when there is one; the
-//    engine versions and the runs themselves open under its details;
+//  * the dialog's body names the runs, the effect on model requests and the pin warning when there is one.
+//    The model request count can change before confirmation. The engine versions and runs open under Details;
 //  * the RESTART (POST) carries the preview's `token`. When what would end changed in between,
 //    the server refuses with the fresh preview and the dialog asks again with those facts;
 //  * the status the answer carries is committed by the SHARED store (its single writer).
@@ -15,8 +15,8 @@
 // Pure helpers up top are node-tested without a DOM.
 
 import { writeText } from './kept_rows.js';
-import { apiFetch } from './api_client.js';
-import { RESTART_ENDPOINT } from './claudexor_status_store.js';
+import { apiFetch, withinRequestLifetime } from './api_client.js';
+import { RESTART_ENDPOINT, STATUS_READ_LIFETIME_MS, restartRefused } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { absoluteTime } from './utils.js';
 
@@ -59,6 +59,15 @@ export function restartFactSentence(preview) {
     return `${reason}. If it is running, restarting ends every run on it, other programs' included.${mine}`;
 }
 
+/** What a restart cuts off besides runs: model requests, from their active and queued counts (anything but a number
+ *  is not counted). Silent only when both are known to be none; a count nobody read is no zero. The card of a model
+ *  source says the same sentence beside its own Restart (claude_model_source.js). */
+export function interruptedRequestsSentence(active, queued) {
+    if (active === 0 && queued === 0) return '';
+    return count(active) || count(queued) ? 'Restarting stops active and queued model requests.'
+        : 'Restarting stops active and queued model requests. The total is unknown.';
+}
+
 const engineName = (engine) => (engine?.version
     ? `${engine.version}${engine.build_sha ? ` (${String(engine.build_sha).slice(0, 12)})` : ''}` : '');
 
@@ -84,10 +93,16 @@ export function restartConfirmCopy(preview, { changed = false } = {}) {
     const unlisted = Math.max(0, items.length - DETAIL_RUNS) + (count(facts.items_omitted) || 0);
     const serving = engine.state === 'serving' ? engineName(engine.serving) || 'version unknown'
         : engine.state === 'not_started' ? 'not started' : 'not answering';
+    // Starting an engine that never ran cuts nothing off.
+    const cut = engine.state === 'not_started' ? ''
+        : interruptedRequestsSentence(calls.status === 'known' ? calls.active : null, calls.queued);
+    // Model-call counts are snapshots, outside the confirmation token.
+    const consequence = cut || (engine.state === 'serving'
+        ? 'Any model requests active or queued at restart will end.' : '');
     const rows = [
         { label: 'Serving engine', value: serving },
         { label: 'Engine this Ouroboros starts', value: engineName(engine.pin) || 'unknown' },
-        ...(calls.status === 'known' ? [{ label: 'Model calls in flight',
+        ...(calls.status === 'known' && cut ? [{ label: 'Model calls in flight',
             value: `${calls.active} active, ${count(calls.queued) ?? 'unknown'} queued; they end too` }] : []),
         ...(facts.error ? [{ label: 'Why the runs are not counted', value: String(facts.error) }] : []),
         ...items.slice(0, DETAIL_RUNS).map(runRow),
@@ -96,11 +111,11 @@ export function restartConfirmCopy(preview, { changed = false } = {}) {
     const ends = facts.status !== 'known' || (count(facts.total) || 0) > 0;
     return {
         title: 'Restart Claudexor?',
-        body: [changed ? 'This changed while the question was open.' : '', restartFactSentence(preview), ...warnings]
-            .filter(Boolean).join(' '),
+        body: [changed ? 'This changed while the question was open.' : '', restartFactSentence(preview),
+            consequence, ...warnings].filter(Boolean).join(' '),
         details: { summary: 'Engine and runs', rows },
         confirmLabel: RESTART_LABEL,
-        danger: ends || warnings.length > 0,
+        danger: ends || Boolean(cut) || warnings.length > 0,
     };
 }
 
@@ -125,12 +140,14 @@ export function restartOutcomeNote(receipt) {
 }
 
 async function readPreview(fetchImpl) {
-    const resp = await fetchImpl(RESTART_ENDPOINT);
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || typeof data?.token !== 'string' || !data.token) {
-        throw new Error(String(data?.error || (resp.ok ? 'the answer could not be understood' : `HTTP ${resp.status}`)));
-    }
-    return data;
+    return withinRequestLifetime(async (signal) => {
+        const resp = await fetchImpl(RESTART_ENDPOINT, { cache: 'no-store', signal });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || typeof data?.token !== 'string' || !data.token) {
+            throw new Error(String(data?.error || (resp.ok ? 'the answer could not be understood' : `HTTP ${resp.status}`)));
+        }
+        return data;
+    }, { lifetimeMs: STATUS_READ_LIFETIME_MS });
 }
 
 /**
@@ -145,7 +162,8 @@ export async function restartClaudexor({ store, fetchImpl = apiFetch, dialogImpl
     try {
         preview = await readPreview(fetchImpl);
     } catch (error) {
-        return { tone: 'error', text: `Could not check what a restart would end: ${error.message || error}. Nothing was stopped.` };
+        const reason = error?.name === 'StateReadEnded' && error.reason === 'expired' ? 'timed out' : (error.message || error);
+        return { tone: 'error', text: `Could not check what a restart would end: ${reason}. Nothing was stopped.` };
     }
     for (let changed = false; ; changed = true) {
         if (await dialogImpl(restartConfirmCopy(preview, { changed })) !== true) return null;
@@ -162,8 +180,7 @@ export async function restartClaudexor({ store, fetchImpl = apiFetch, dialogImpl
             preview = answer.preview;
             continue;
         }
-        // A typed refusal stopped nothing; a lost or unreadable answer may hide a restart that ran.
-        const refused = [400, 409, 503].includes(outcome?.httpStatus) && answer?.error;
+        const refused = restartRefused(outcome?.httpStatus, answer);
         return { tone: 'error', text: refused
             ? `Claudexor was not restarted: ${outcome.error}`
             : `The restart did not answer: ${outcome?.error || 'request failed'}. Claudexor may have stopped; its status is above.` };

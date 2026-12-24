@@ -124,8 +124,9 @@ _START_TASK_DESCRIPTION = (
         'Start separate independent work with its own task id, card, short title and objective. This '
         "request's work already exists. move_to_project places it with the same id. For an existing "
         'artifact, ground-truth its existence with one cheap probe (list_skills/list_files); memory of past '
-        'work is not evidence it still exists. project_name creates a named room; project_id selects an '
-        "existing room. workspace_root selects its folder; workspace='none' opts out of the room's default "
+        'work is not evidence it still exists. Use the exact project_id from list_projects for a chosen room, '
+        'especially one renamed or converted. workspace_root '
+        "selects its folder; workspace='none' opts out of the room's default "
         "folder. A named model is this work's. With model_scope omitted or '' a room this start creates "
         "begins on it too, but not as your human's choice, even when you cite them; 'work' keeps it to this "
         "work; 'new_room' says the words you cite are about that room, which keeps it as their choice. An "
@@ -213,10 +214,9 @@ def _project_tool_entries() -> List[ToolEntry]:
         ToolEntry("list_projects", {
             "name": "list_projects",
             "description": (
-                "List projects with id, name, last_active_at, closed record and activity — read-only. "
-                "Follow the next-page call to enumerate every match. "
-                "Use it in a main-chat turn to decide whether a message belongs to an existing "
-                "project, then place this work there with move_to_project."
+                "List projects with id, name, last_active_at and closed record; lifecycle=deleting marks one being "
+                "deleted. Read-only. Follow next-page calls to enumerate every match. "
+                "Use it in a main-chat turn to see if a message belongs to a project, then move_to_project by its id."
             ),
             "parameters": {"type": "object", "properties": {
                 "limit": {"type": "integer", "default": 50, "description": "Max projects to list."},
@@ -437,18 +437,18 @@ def get_tools() -> List[ToolEntry]:
                 "properties": {
                     "objective": {"type": "string", "description": "What the task must accomplish."},
                     "title": {"type": "string", "description": "Short task name the owner sees on its card and on the Main receipt, <=80 chars; also the Project name if the owner converts the task. The objective is not shown in its place."},
-                    "project_name": {"type": "string", "description": "Display name of a NEW Project for the NEW task; its filesystem id is derived. Use move_to_project to move THIS task instead.", "default": ""},
+                    "project_name": {"type": "string", "description": "A room at an id derived from this name: reuse an active title match or an unnamed legacy/source room there, else create one.", "default": ""},
                     "expected_output": {"type": "string", "description": "What done looks like.", "default": ""},
-                    "project_id": {"type": "string", "description": "Optional EXISTING project scope (filesystem-clean id).", "default": ""},
+                    "project_id": {"type": "string", "description": "Exact id from list_projects.", "default": ""},
                     "workspace_root": {"type": "string", "description": "Absolute ordinary folder or Git worktree root outside Ouroboros repo/data, validated at admission. File/process work supports ordinary folders; Git operations need a worktree. Omit for the Project's registered working_dir or, in Main, Ouroboros's own repo.", "default": ""},
-                    "workspace": {"type": "string", "description": "'none' opts out of the Project's default folder; empty otherwise.", "default": ""},
+                    "workspace": {"type": "string", "description": "'none' opts out of the Project's default folder.", "default": ""},
                     "context_requires_self_body_docs": {"type": "boolean", "description": "True for work on Ouroboros code, UI design, mockups, or host-styled widgets, including copies elsewhere or projects in another folder: this task gets the design bible of docs/DESIGN.md from any folder, in every mode while it fits. It preloads no manual: read the chapters the body map names for what you touch, or set context_requires_development.", "default": False},
                     "context_requires_development": {"type": "boolean", "description": "true: all of docs/DEVELOPMENT.md in every mode; false: read on demand from the body map's addresses."},
                     "review_answer": {"type": "boolean", "default": False, "description": "true when your human asks that this work's answer itself be checked: under task review Required the host reviews its whole final answer before delivery even when no file was made."},
                     "source": {"type": "string", "description": (
-                        "Attach an existing folder or clone a git URL (https://... or git@host:path) server-side under projects. "
-                        "When OUROBOROS_USER_FILES_ROOT is configured, an existing folder must resolve within that root. "
-                        "Private auth failure: auth_required. A supplied repo/folder becomes the Project/task workspace with provenance and trusted_at."
+                        "Attach a folder or clone a Git URL under projects. A folder must be inside OUROBOROS_USER_FILES_ROOT if configured. "
+                        "Private auth failure: auth_required. Sets the Project/task workspace with provenance and trusted_at; "
+                        "on a reused Project it can replace a recorded No folder."
                     ), "default": ""},
                     **_START_CHOICE_PARAMS,
                     "model": {"type": "string", "description": "Model for this new work. Cite your human's words or their pressed choice in owner_words: it is then their choice for the work. An uncited choice is your own only in Cyber Pro; an owner choice still binds. Empty: the room's model; a new room begins on the one new work in the Main chat gets.", "default": ""},
@@ -482,8 +482,8 @@ def get_tools() -> List[ToolEntry]:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "project_name": {"type": "string", "description": "Display name for a NEW project (a filesystem id is derived from it). Honor the owner's stated name.", "default": ""},
-                    "project_id": {"type": "string", "description": "Optional EXISTING project id (filesystem-clean) to attach to instead of creating one.", "default": ""},
+                    "project_name": {"type": "string", "description": "For unbound work: reuse an active title match or unnamed legacy/source room at a derived id, else create one. Honor the owner's name.", "default": ""},
+                    "project_id": {"type": "string", "description": "Exact id (list_projects) of an existing project, even renamed or converted.", "default": ""},
                 },
                 "required": [],
             },
@@ -496,8 +496,8 @@ def get_tools() -> List[ToolEntry]:
                            "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
                            "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
-                           "Use forward_to_worker for messages inside your task tree. "
-                           "Presence can address work of its own binding only.",
+                           "The host signs it: your work, room, who began it. "
+                           "Use forward_to_worker for messages inside your task tree.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string", "description": "Work to receive the message."},
                 "note": {"type": "string", "default": "", "description": "Your own words and context."},

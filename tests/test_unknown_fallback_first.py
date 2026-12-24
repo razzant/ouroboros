@@ -30,8 +30,10 @@ from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.tools.control_runtime import _switch_model
 from ouroboros.tools.registry import ToolRegistry
 from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
-from tests.test_llm_claudexor import ROUTE, result
-from tests.test_llm_claudexor import setup as gateway_fixture
+from tests._native_model_testing import CLAUDE, ROUTE, _ends_unoffered, result
+from tests._native_model_testing import claude as claude  # noqa: F401 - fixture
+from tests._native_model_testing import setup as gateway_fixture
+from tests._native_model_testing import setup as setup  # noqa: F401 - dependency of claude
 from tests.test_transport_death_retry import _events, _ledger
 from tests._usage_store_testing import dispatched_attempts
 from tests._shared import saved_settings
@@ -1564,6 +1566,49 @@ def test_a_fallback_without_its_key_never_ends_the_turn_in_place_of_the_primary(
     assert text.split("\n") == ["⚠️ A model request ended with a rejected request. Any files written so far are preserved.",
                                 f"Alternative fb/one was not sent: {NO_KEY.format('fb/one')} Check the connection in "
                                 "Settings › Accounts and keys, or choose another model."]
+
+
+class _ClaudeReserve(_RouteLLM):
+    """The Claude Code route goes through the real client to the engine simulator: a confirmed upload and create."""
+
+    def __init__(self, root, client, **scripts):
+        super().__init__(root, **scripts)
+        self.client = client
+
+    def chat(self, **kwargs):
+        if kwargs["model"] != CLAUDE:
+            return super().chat(**kwargs)
+        self.sent.append((CLAUDE, []))
+        return self.client.chat(**kwargs)
+
+
+@pytest.mark.parametrize("later", [[], ["fb/two"]], ids=["last_reserve", "then_another"])
+def test_a_claude_code_reserve_the_engine_took_is_never_called_unsent(data_root, tmp_path, monkeypatch, claude, later):
+    """The engine confirmed the operation and ended it before any start: the walk's rows and the final answer say so
+    and name the owner's step. The walk itself is unchanged: the next route is asked and exhaustion ends the turn."""
+    _root, gateway, client = claude
+    _ends_unoffered(monkeypatch, gateway)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", ",".join([CLAUDE, *later]))
+    llm = _ClaudeReserve(data_root, client, **{PRIMARY: [lambda: _model_refusal("model_capability_refused")],
+                                               "fb/two": [lambda: _model_refusal("model_capability_refused")]})
+    notes = []
+    text, _usage, _trace, _registry = _run(tmp_path, llm, direct=True, notes=notes)
+    assert [model for model, _messages in llm.sent] == [PRIMARY, CLAUDE, *later]
+    assert len(gateway.uploads) == len(gateway.creates) == 1  # the engine holds the request
+    assert _api_errors(tmp_path) == [(model, "bad_request") for model in (PRIMARY, CLAUDE, *later)]
+    told = ("did not start generation. Claudexor accepted the request but does not offer Claude Code now, "
+            "so the model did not start an answer.")
+    row = "⚡ Fallback: trying fb/two after the request to " if later else "⚡ Fallback: the request to "
+    assert any(note.startswith(row) and told in note for note in notes)
+    assert told in text and "Settings › Accounts and keys › Claude Code" in text
+    assert not [words for words in (text, *notes) if "not sent" in words]
+
+
+def test_an_accepted_claude_code_request_of_the_acting_route_opens_the_walk_with_its_step():
+    """The acting route's own row carries the proof (``explain_unoffered``): the next route's row repeats the step."""
+    row = {"model": CLAUDE, "failure_code": "bad_request", "engine_accepted": True, "presend_guidance": "Step."}
+    said = loop_transport.fallback_reason_text({"_last_llm_failure": row}, CLAUDE, entry=True)
+    assert said == f" after the request on {CLAUDE} did not start generation. Step."
 
 
 @pytest.mark.parametrize("fallbacks", ["", "fb/one"], ids=["alone", "after_a_failed_fallback"])

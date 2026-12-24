@@ -22,13 +22,21 @@ def promotion_intent_notice(task_id: str, result: dict) -> str:
     status = admission.get("status")
     if status == "not_started":
         intent = result.get("promotion_intent") or {}
+        by_name, name, room = (intent.get(key) for key in ("project_by_name", "project_name", "project_id"))
+        unsaid, which = (("project_id",) if by_name else ()), ""  # the name chooses its id again
+        if by_name is None and name and room:  # saved before a start said which of the two chose its room
+            unsaid = ("project_name", "project_id")
+            which = (f"This older record does not say whether project_name={json.dumps(name, ensure_ascii=False)} or "
+                     f"project_id={json.dumps(room)} chose its room, so the call leaves both out. Add one: the name for the "
+                     "Project called that now, or a new one; the id for that exact room under any name. ")
         arguments = {key: intent[key] for key in (
             "objective", "title", "expected_output", "project_id", "project_name", "workspace_root",
             "workspace", "source", "context_requires_self_body_docs", "context_requires_development", "reasoning_effort",
             "destination", "owner_quote", "owner_source", "model", "model_scope", "model_as_typed", "owner_words",
             "review_answer",
-        ) if key in intent} | ({"mine": True} if intent.get("own_declared") is True else {})  # the declaration too
-        return (f"Task {task_id}: not_started. No admission began. An explicit retry is available: "
+        ) if key in intent and key not in unsaid} | (
+            {"mine": True} if intent.get("own_declared") is True else {})  # the declaration too
+        return (f"Task {task_id}: not_started. No admission began. {which}An explicit retry is available: "
                 f"start_task({json.dumps(arguments, ensure_ascii=False)}). Nothing restarts automatically.")
     if result.get("status") != "requested" or status not in {"emitted", "unconfirmed"}:
         return ""
@@ -39,6 +47,7 @@ def promotion_intent_notice(task_id: str, result: dict) -> str:
     return (f"Task {task_id}: admission pending since {since}. "
             + ("The complete intent is durable. " if result.get("promotion_intent") else "This is a legacy receipt. ")
             + ("Admission is held for reconciliation. " if status == "unconfirmed" else "No settled admission receipt exists yet. ")
+            + ("Its project binding could not be read. " if admission.get("reason") == "project_binding_read_failed" else "")
             + f"Read get_task_result({task_id}) for its recorded outcome before an explicit retry; "
             "elapsed time alone cannot prove this work was not started. A new start_task creates a NEW task id.")
 
@@ -63,8 +72,7 @@ def refusal_words(reason: Any, detail: Any = "", *, mine: bool = False) -> str:
 
 
 def named_work(tid: str, record: Any) -> str:
-    """A work as an answer or a letter names it: its title and id, or the id alone where no title is known or may be told
-    (an empty ``record``: a place learns no more of a work than the id it named)."""
+    """A work as an answer or a letter names it: its title and id, or the id alone where no title is known."""
     from ouroboros.projects_registry import task_presentation_name
 
     title = task_presentation_name(record, fallback="")
@@ -73,11 +81,12 @@ def named_work(tid: str, record: Any) -> str:
 
 def sender_name(root: Any, tid: str) -> str:
     """The work that sent an act, as the letter about it names it: whoever reads it may be its root or its room. A
-    place's by its id."""
+    place's by its title alone: the request of an untitled one is somebody else's words."""
     from ouroboros.dialogue_provenance import presence_task_binding
+    from ouroboros.owner_relay import work_display_name
 
     record = load_task_result(root, tid) or {}
-    return named_work(tid, {} if presence_task_binding(record) is not None else record)
+    return named_work(tid, {"title": work_display_name(record)} if presence_task_binding(record) is not None else record)
 
 
 def start_letter(root: Any, intent: dict, reason: Any = "", detail: Any = "", *, unknown: str = "") -> str:
@@ -131,7 +140,7 @@ def prepare_promotion_intent(root: Any, event: dict, *, claim_id: str = "") -> d
     relation = {} if carrier else presence_root_relation(intent)
     stored = write_task_result(
         root, tid, "requested", create_only=True, strict_existing_dict=True,
-        project_id=str(intent.get("project_id") or ""), description=str(intent.get("objective") or ""),
+        description=str(intent.get("objective") or ""),  # the candidate room lives only in the intent until admission
         expected_output=str(intent.get("expected_output") or ""), suggested_name=str(intent.get("title") or ""),
         promotion_intent=intent,
         promotion_admission={"status": "emitted", "phase": "prepared", "routing_token": token,
@@ -170,12 +179,16 @@ def claim_promotion_intent(root: Any, event: dict) -> None:
         raise RuntimeError("The new-work admission claim was not persisted")
 
 
-def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "", given_up: tuple = ()) -> dict:
+def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "", given_up: tuple = (),
+                                room: str = "") -> dict:
     """At boot with prior workers proved gone: settle only proven unadmitted intent. ``debt``: an obligation set that
     gets, in the same transaction, a row for each ``not_started`` picker intent (its claim id, empty if prepared before).
     A start another work sent owes that work a letter, written with the verdict as well (``obligations.SENT_NOTES``).
     ``given_up``: the id, token, outcome, reason and detail of the one start the running supervisor's handler has left:
-    settled with that cause when it was refused, or its record still proves that its admission never began."""
+    settled with that cause when it was refused, or its record still proves that its admission never began; ``room``:
+    the Project that handler had bound it to."""
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.store import StoreError
     from ouroboros.task_results import list_task_results
 
     report = {"not_started": [], "held": []}
@@ -188,8 +201,18 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
                 or only and admission.get("routing_token") != its_token):
             continue
         token, intent = admission.get("routing_token"), row.get("promotion_intent") or {}
+        # A prepared start was bound to nothing; a live handler already knows what it bound. At boot, an admitting
+        # start can name only its own verified binding, never an older provisional project id.
+        project_id, binding_error = room, ""
+        if not only and admission.get("phase") != "prepared":
+            try:
+                project_id = str((project_binding_for_task(root, tid, strict=True) or {}).get("project_id") or "")
+            except (StoreError, ValueError) as exc:
+                project_id = ""
+                binding_error = f"Its project binding could not be read ({type(exc).__name__}: {exc})."
         letters = {"not_started": start_letter(root, intent, *cause),
-                   "unconfirmed": start_letter(root, intent, unknown="it stopped in the middle of admitting it"),
+                   "unconfirmed": start_letter(root, intent, detail=binding_error,
+                                               unknown="it stopped in the middle of admitting it"),
                    "emitted": start_letter(root, intent, *cause, unknown="its admission could not be confirmed"),  # ``given_up``
                    } if start_sender(intent) else {}
 
@@ -206,11 +229,14 @@ def reconcile_promotion_intents(root: Any, *, protected: set[str], debt: str = "
             status = "not_started" if unadmitted else "unconfirmed"
             text = ("This work was not started. Retry explicitly with start_task using the saved promotion_intent."
                     if unadmitted else "Admission may have started. This intent is held for reconciliation; no automatic retry.")
-            return {"status": "failed" if unadmitted else "requested", "result": text,
+            if binding_error and not unadmitted:
+                text += f" {binding_error}"
+            return {"status": "failed" if unadmitted else "requested", "result": text, "project_id": project_id,
                     "reason_code": "promotion_not_started" if unadmitted else "promotion_admission_unknown",
                     "promotion_admission": {**actual, "status": status, "retry_available": unadmitted,
                                             "reconciled_at": utc_now_iso(), "detail": text,
-                                            **({"reason": cause[0]} if unadmitted else {}),
+                                            **({"reason": cause[0]} if unadmitted else
+                                               {"reason": "project_binding_read_failed"} if binding_error else {}),
                                             **({"letter": True} if letters else {})}}  # its sender hears it by that alone
 
         def owe(txn, current, document):

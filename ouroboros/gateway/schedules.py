@@ -13,8 +13,8 @@ from ouroboros.gateway._helpers import (
 )
 from ouroboros.gateway.completion_gist import short_schedule_gists
 from ouroboros.schedule_contract import (
-    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, WATCH_TRIGGER_KEYS, cron_error, owner_door_intent,
-    schedule_id_error, timezone_error,
+    HOST_ATTESTED_TEMPLATE_FIELDS, RESERVED_TEMPLATE_FIELDS, WATCH_TRIGGER_KEYS, cron_error, normalize_until,
+    owner_door_intent, schedule_id_error, timezone_error,
 )
 
 
@@ -61,10 +61,29 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             return json_error(err, 400)
         trigger = body.get("trigger") if isinstance(body.get("trigger"), dict) else {}
         trigger_type = str(trigger.get("type") or "cron")
+        # Dropped in silence, each would leave a schedule its caller believes bounded (an omitted until keeps the end).
+        if "until" in trigger:
+            return json_error("until ends a cron schedule from beside trigger and not inside it; a watch ends at its "
+                              "max_runs", 400)
+        until = ""
+        if "until" in body:
+            if trigger_type in {"once", "watch"}:
+                return json_error("until ends a recurring cron schedule; a one-time run has only its run_at, and a watch "
+                                  "ends at its max_runs", 400)
+            if not isinstance(body["until"], str):
+                return json_error('until must be a string: an ISO 8601 instant with its UTC offset, or "" for no end; '
+                                  "omit it to keep the current end", 400)
+            try:
+                until = normalize_until(body["until"])
+            except ValueError as exc:
+                return json_error(str(exc), 400)
         if trigger_type == "cron":
             expr = str(trigger.get("expr") or body.get("cron") or "").strip()
             if err := cron_error(expr):
                 return json_error(err, 400)
+            if "max_runs" in {*trigger, *body}:
+                return json_error("a cron schedule has no max_runs (a watch does): end it with until, an ISO 8601 instant "
+                                  "with its UTC offset, beside trigger", 400)
             trigger = {"type": "cron", "expr": expr}
         elif trigger_type == "once":
             # One-shot definitions use the same timestamp parser as task-authored
@@ -125,8 +144,9 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             "id": str(body.get("id") or "").strip(),
             "name": str(body.get("name") or body.get("id") or "scheduled-task").strip(),
             "description": str(body.get("description") or "").strip(),
-            "enabled": enabled,
+            **({"enabled": enabled} if "enabled" in body else {}),
             "timezone": str(body.get("timezone") or "").strip(),
+            **({"until": until} if "until" in body else {}),  # omitted keeps the row's end; blank is none
             "trigger": trigger,
             "task": task,
         }
@@ -136,7 +156,7 @@ async def api_schedules_upsert(request: Request) -> JSONResponse:
             stored = await run_sync_to_completion(
                 upsert_scheduled_task, record, drive_root=request_drive_root(request), actor="owner:gateway", writer_kind="owner",
                 reason=str(body.get("reason") or "").strip(), new_resource_intent=new_intent,
-                text_supplier={"kind": "schedule_api"}, default_task_text=default_task_text)
+                text_supplier={"kind": "schedule_api"}, default_task_text=default_task_text, enable_unbounded_by_default=True)
         except ScheduleRefused as refusal:
             # 409 when the write could not be made safely (audit or prior room check);
             # 400 when the request itself asks for something this door cannot do.
@@ -182,10 +202,17 @@ async def api_schedules_action(request: Request) -> JSONResponse:
         reason = str(body.get("reason") or "").strip()
         if not reason:
             return json_error("reason is required for a schedule lifecycle action", 400)
+        if "until" in body:  # an action keeps the row's end; taken in silence, it would end nothing
+            return json_error("until is set by POST /api/schedules; an action keeps the schedule's end, so give the end "
+                              "there first, then restore", 400)
+        history_only = body.get("history_only", False)
+        relation = str(body.get("relation") or "")
+        if not isinstance(history_only, bool) or (history_only and (action != "restore" or relation)):
+            return json_error("history_only must be boolean; true requires restore without a relationship change", 400)
         return JSONResponse(mutate_scheduled_task(
             action, schedule_id, reason=reason, actor="owner:gateway", writer_kind="owner",
             drive_root=request_drive_root(request), expected_hold_id=str(body.get("expected_hold_id") or ""),
-            relation=str(body.get("relation") or ""), owner_door=True,
+            relation=relation, owner_door=True, history_only=history_only,
             expected_assignment_revision=str(body.get("expected_assignment_revision") or ""),
         ))
     except Exception as exc:

@@ -11,7 +11,7 @@ import os
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +88,48 @@ def test_continue_bound_before_publication_wins_against_the_drive_move(tmp_path)
     write_task_result(data, "next", "completed")
     write_task_result(data, "different", "running", metadata={"continuation": {"predecessor_task_id": "lead"}})
     assert _settle(data, drive)["status"] == "removed", "unauthenticated continuation metadata holds nothing"
+
+
+@pytest.mark.parametrize("meanwhile", ["the root's own history is carried home", "a Continue binds the work first", "a Continue comes second"])
+def test_a_removal_meets_a_continue_in_the_rows_and_awaits_no_lock_of_the_root(tmp_path, monkeypatch, meanwhile):
+    """A large work's root has its history copied and compressed for hours after the work ended, under its custody lock:
+    that kept every helper's folder of the work. The removal needs that lock for nothing. A Continue binds the work by one
+    write of the root's row: before the removal's barrier on that store the folder stays; from there to the move itself the
+    claim cannot be written, and lands after it, as one made any time later."""
+    data = tmp_path / "data"
+    drive = _drive(data, "headless")
+    write_task_result(data, "lead", "failed", reason_code="provider_failure")
+    write_task_result(data, TASK, "completed", parent_task_id="lead", root_task_id="lead", delegation_role="subagent",
+                      child_drive_root=str(drive))
+    real_move, second = os.replace, []
+
+    def claim_without_waiting():
+        try:
+            with store.acquisition_budget(0):
+                second.append(_bound_continue(data))
+        except store.StoreBusy as busy:
+            second.append(busy)
+
+    def move(source, destination):
+        if meanwhile == "a Continue comes second" and Path(source) == drive.parent:
+            other = threading.Thread(target=claim_without_waiting)
+            other.start()
+            other.join(30)
+        return real_move(source, destination)
+
+    monkeypatch.setattr(os, "replace", move)
+    guard = _queue_guard(lambda _entry: meanwhile == "a Continue binds the work first" and _bound_continue(data))
+    busy_root = task_custody.task_custody_lock(data, "lead") if meanwhile.startswith("the root's") else nullcontext(True)
+    with busy_root as held:
+        assert held
+        outcome = _settle(data, drive, guard=guard)
+
+    if meanwhile == "a Continue binds the work first":
+        assert (outcome["status"], outcome["reason"]) == ("retained", "canonical_changed") and drive.is_dir()
+        return
+    assert outcome["status"] == "removed" and not drive.exists()
+    assert [type(answer) for answer in second] == ([store.StoreBusy] if meanwhile == "a Continue comes second" else [])
+    assert _bound_continue(data) and load_task_result(data, "lead")["continued_by"]["state"] == "bound"
 
 
 @pytest.mark.parametrize("legacy", ["receipt", "admitted_hint"])
@@ -220,7 +262,7 @@ def test_a_family_change_during_unanswered_mail_settlement_restarts_the_retentio
 
     def settle(root, task_id, **kwargs):
         result = actual(root, task_id, **kwargs)
-        if task_id == TASK and "result" not in kwargs:
+        if task_id == TASK and kwargs.get("result") is None:
             assert _canonical(data, record["name"]).is_file(), "Phase A's publication already happened"
             write_task_result(data, "late", status, parent_task_id="lead", root_task_id="lead",
                               finished_at="2026-12-02T00:00:00Z")

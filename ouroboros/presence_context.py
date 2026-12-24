@@ -158,6 +158,7 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
     ``manage_schedules`` read and its withdrawal also apply. An unreadable table is said, never empty.
     """
     from ouroboros.dialogue_provenance import presence_relation_metadata
+    from ouroboros.schedule_contract import NO_END
     from supervisor.followup_policy import observed_store
     from supervisor.queue_schedules import load_schedule_store, presence_promise_store, schedule_tool_projection
     from supervisor.schedule_view import schedule_lifecycle_status
@@ -190,7 +191,8 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
             when = f"watch {json.dumps(facts, ensure_ascii=False)}"
         else:
             when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
-                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
+                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'}), "
+                         + ("no end" if row.get("until") == NO_END else f"until {row.get('until')}"))
         waiting = row.get("waiting") or {}
         state = f"waiting: {waiting.get('reason')} since {waiting.get('since')}" if waiting.get("reason") else row["status"]
         lines.append(f"- {row['id']} [{state}; {when}" + (f"; next {row['next_run_at']}" if row.get("next_run_at") else "")
@@ -260,7 +262,7 @@ def _started_work_section(drive_root: Path, value: Mapping[str, Any], task_id: s
         "result row leads). Being listed says nothing about whether its result reached anyone. Where your "
         "tools include them, get_task_result(task_id, presence_scope=\"own_binding\") reads one exactly, "
         "tell_task gives it new facts as this task's own message, and presence_cancel_work requests its "
-        "cancellation. Work of other places and the owner's other tasks are not addressable from here.\n\n"
+        "cancellation. Other running work takes your notes too, but is not cancelled from here.\n\n"
         + "\n".join(lines)
     )
 

@@ -13,8 +13,9 @@ its first session's projection where it was; each retry round has its own in
 
 `durations` turns one run's projections into the weight table the next runs shard
 by (tests/default_lane.py, tests/browser_lane.py); `run-verdict` lists every flaky,
-accepted, failed and never-run test of a run, completely. Both, and the readers of a
-verdict and of a session's export, live in the stdlib module tests/ci_verdicts.py.
+accepted, failed and never-run test of a run and each planned pass that left no verdict.
+Both, and the readers of a verdict and of a session's export, live in the stdlib module
+tests/ci_verdicts.py.
 """
 from __future__ import annotations
 
@@ -593,6 +594,11 @@ def _main(argv=None) -> int:
         verdicts.add_argument(flag, type=Path, required=True)
     verdicts.add_argument("--required-lanes", nargs="*", default=[], metavar="PATTERN",
                           help="Label patterns (fnmatch) that must each have a verdict")
+    for flag in ("--run-id", "--sha", "--scope", "--legs", "--persist"):
+        verdicts.add_argument(flag, default="", help="The run's plan: tests/ci_verdicts.py `planned_passes`")
+    verdicts.add_argument("--run-attempt", default="", help="The summary job's GitHub workflow attempt")
+    verdicts.add_argument("--download", action="append", default=[], metavar="NAME=OUTCOME",
+                          help="An evidence download step's outcome; one that did not succeed is disclosed")
     argv = sys.argv[1:] if argv is None else list(argv)
     try:
         args = parser.parse_args(argv)

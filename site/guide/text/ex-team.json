@@ -1,0 +1,106 @@
+{
+  "id": "ex-team",
+  "example": true,
+  "name": ["Бот в рабочем чате", "A bot in a team chat"],
+  "sub": [
+    "Бот Telegram в чате команды с правилами круга и ответами по упоминанию.",
+    "A Telegram bot in your team group with circle rules and replies on mentions."
+  ],
+  "min": 5,
+  "what": [
+    "Бот в рабочем чате — это подключение группы команды в Telegram через [[circles|круги и места]]. Ouroboros соблюдает общие правила круга, отвечает в чате группы и не открывает коллегам ваш личный чат.",
+    "A team chat bot connects a Telegram group through [[circles|circles and places]]. Ouroboros follows the circle’s rules, replies in the group chat and keeps your private chat hidden."
+  ],
+  "need": [
+    [
+      "[[phone|Личный бот Telegram]] или отдельный бот, а также навык `Telegram for others` из каталога.",
+      "Your [[phone|personal Telegram bot]] or a separate bot, plus the `Telegram for others` skill from the catalog."
+    ],
+    [
+      "Включённая `Consciousness` (фоновая работа), иначе бот только слушает чат.",
+      "`Consciousness` switched on, otherwise the bot only listens without replying."
+    ]
+  ],
+  "when": [
+    [
+      "Нужен бот в группе, который знает состав команды и правила общения.",
+      "You want a group bot that knows your team and its communication rules."
+    ],
+    [
+      "Бот сразу отвечает на отмеченные события (например, упоминания), а остальное читает при своих пробуждениях.",
+      "It answers checked events like mentions at once and reads the rest when it wakes."
+    ],
+    [
+      "Нужно отличать запросы коллег от ваших собственных команд.",
+      "You want requests from colleagues treated as theirs rather than your commands."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Опишите команду в новом круге", "Describe the team in a circle"],
+      "p": [
+        "Откройте `Circles` и нажмите `New circle` (новый круг). Введите название команды, запишите состав и правила общения ниже и нажмите `Save`.",
+        "Open `Circles` and click `New circle`. Enter a team name, write who is on the team and the rules below, then click `Save`."
+      ]
+    },
+    {
+      "t": ["Подключите групповой чат как место", "Connect the group as a place"],
+      "p": [
+        "Внутри круга нажмите `Add a place`, опишите чат и выберите `Telegram Groups`. Порядок подключения показан в уроке [[places|«Подключить группу в Telegram»]].",
+        "Inside the circle, click `Add a place`, describe the chat and pick `Telegram Groups`. Follow [[places|Connect a Telegram group]] to link it."
+      ]
+    },
+    {
+      "t": ["Переключите место в режим Active", "Switch the place to Active"],
+      "p": [
+        "В настройках места отметьте свой аккаунт кнопкой `This is me`, а если его нет в списке, нажмите `Add mine`. Затем выберите режим `Active`, и бот сможет отвечать.",
+        "In the place settings, mark your account with `This is me`, or click `Add mine` if it is not listed. Then choose `Active` so the bot can reply."
+      ]
+    },
+    {
+      "t": ["Проверьте ответы в групповом чате", "Test replies in the group chat"],
+      "p": [
+        "Упомяните бота в группе через `@username` и задайте вопрос. Ouroboros учтёт правила круга и ответит в чате группы.",
+        "Mention the bot’s `@username` in the group and ask a question. Ouroboros follows the circle’s rules and replies in the group."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Добавление личного бота в группу не открывает коллегам ваш Main (главный чат).",
+      "Adding your personal bot to a group never exposes your private Main chat."
+    ],
+    [
+      "Чтобы бот видел обычные сообщения без `@username`, отключите режим приватности в `@BotFather`.",
+      "To let Ouroboros see regular messages without `@username`, disable bot privacy mode in `@BotFather`."
+    ],
+    [
+      "В режимах `Silent` и `Paused` бот точно ничего не напишет, а текст круга работает как инструкция для модели.",
+      "In `Silent` and `Paused` the bot will not send anything, while circle instructions guide the model."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Место включено в `Active`, но бот не отвечает", "The place is `Active`, but the bot stays silent"],
+      "a": [
+        "Выключена фоновая работа или кончился её лимит за последние 24 часа. Включите `Consciousness` над чатом или проверьте лимит в `Dashboard` → `Costs`.",
+        "`Consciousness` is off or its 24-hour limit is spent. Turn it on in the top bar or check the limit in `Dashboard` → `Costs`."
+      ]
+    },
+    {
+      "q": [
+        "Ouroboros путает ваши сообщения в группе с чужими",
+        "Ouroboros treats your messages like someone else’s"
+      ],
+      "a": [
+        "Ваш профиль ещё не отмечен. Откройте место в `Circles` и в блоке `Your accounts here` нажмите `This is me` у своего имени. Если его там нет, нажмите `Add mine`.",
+        "Your profile is not marked yet. Open the place in `Circles` and under `Your accounts here` click `This is me` next to your name. If it is not there, click `Add mine`."
+      ]
+    }
+  ],
+  "rel": ["circles", "places", "consciousness", "phone"],
+  "keys": [
+    "корпоративный чат, слак, меншн, тег, командная работа, сотрудники, бот в чате",
+    "teamwork, slack, workplace, coworkers, tag, notification, channel bot"
+  ]
+}

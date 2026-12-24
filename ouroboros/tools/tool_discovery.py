@@ -17,12 +17,14 @@ without a loop, the module registry set by ``set_registry`` serves as the fallba
 """
 
 from __future__ import annotations
+from functools import partial
 import json
 import logging
 from typing import Any, Dict, List, Mapping, Optional, TYPE_CHECKING
 
 from ouroboros.owner_citation import OWNER_EVIDENCE, evidence_refusal
 from ouroboros.tools.registry import ToolContext, ToolEntry
+from ouroboros.tools.search import _web_search
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
 from ouroboros.tool_capabilities import (
     DuplicateToolArgument, load_tool_call_arguments, load_unique_tool_json,
@@ -108,8 +110,6 @@ def _catalog_omissions(
             item = {**item, "tools": allowed}
             if len(allowed) != len(selected_names):
                 item["resource"] = f"{len(selected_names) - len(allowed)} withheld tools (names not callable)"
-            if not allowed and not item.get("resource"):
-                continue
         if namespace:
             if namespace.startswith("mcp_"):
                 if item.get("surface") != "mcp" and item.get("reason") not in {"disabled_by_contract", "missing_credential"}:
@@ -858,6 +858,8 @@ def bind_resident_schemas(registry: "ToolRegistry", resident: List[Dict[str, Any
             registry, ctx, name, arguments, owner_evidence))
     registry.override_handler(
         GATEWAY_TOOL, lambda ctx=None, name="", arguments=None, **_kwargs: call_mcp_tool(registry, ctx, name, arguments))
+    registry.override_handler(  # a skill chosen as its Source runs through this same runner (``search_sources``)
+        "web_search", partial(_web_search, _execute_result=registry.execute_result))
     return enabled_late
 
 

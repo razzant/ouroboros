@@ -192,7 +192,7 @@ class ContextFitPlan:
                             slack_tokens: int = 0, room_if_narrowed: bool = False,
                             admitted: bool = False, reasoning_effort: str = "",
                             restoring_held: bool = False, telling_floor: bool = False, tellings_only: bool = False,
-                            choose_level: Optional[Callable] = None,
+                            choose_level: Optional[Callable] = None, last_forms: bool = False,
                             books_must_save: bool = False, books_rung: bool = False,
                             nano_tools: _Schemas = None, low_tools: _Schemas = None,
                             tool_frames: _ToolFrames = None, unsent_start: bool = False) -> "ContextFitPlan":
@@ -200,7 +200,7 @@ class ContextFitPlan:
 
         ``context_measurement.measure_main_fit`` counts this candidate's messages and tools for its provider and
         reasoning effort, excluding the reply. Withholding an image can shrink the prepared input.
-        A requested saving alone does not establish pressure on held owner words or notes.
+        A requested saving alone does not establish pressure on held owner words or notes (``last_forms``: words by count, last of all).
         ``choose_level``: my forms at a restore (``FormReplay``): its walk or held note refit prices each cut with them.
         ``slack_tokens`` asks room beyond the measured or refused excess: memory and ordinary host forms may pay it,
         a whole-or-outline section never (``memory_floor._host_steps``).
@@ -299,7 +299,7 @@ class ContextFitPlan:
                                    if telling_floor and deficit > 0 and not refit else None), unsent_start=unsent_start,
                     ordinary_start=(unsent_start or resent_start) and not start_work and ordinary_text_start(
                         self.core, self.view_kind, self.start_nano_base),
-                    tellings_only=tellings_only,
+                    tellings_only=tellings_only, last_forms=last_forms,
                     carried_price=self.start_index_forms, priced_index_forms=rebound_price)
                 held_cost = contents[start][1].get("held_note_request_tokens") if contents else None
                 if books_must_save and not contents:  # a rejected trial does not select a mode or publish a view
@@ -537,7 +537,7 @@ def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]
     route = _active_main_route(settings, model_override=model,
                                use_local_override=None if local_override is None else bool(local_override))
     from ouroboros.model_slots import task_model_binding
-    role, account = task_model_binding(task)
+    role, account = task_model_binding(task, send_route=(route["model"], route["use_local"]), settings=settings)
     route["model_role"] = role
     route["options"] = {}
     if route["provider"] == "claudexor":
@@ -885,7 +885,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                       running_limit: Optional[int] = None, books_must_save: bool = False, books_rung: bool = False,
                       nano_tools: _Schemas = None, low_tools: _Schemas = None, tool_frames: _ToolFrames = None,
                       unsent_start: bool = False, ordinary_start: bool = False, tellings_only: bool = False,
-                      choose_level: Optional[Callable] = None,
+                      choose_level: Optional[Callable] = None, last_forms: bool = False,
                       schema_reference=None, standing_pins: Optional[Tuple[str, ...]] = None,
                       charge_tool_schemas: bool = True, index_forms=None,
                       priced_index_forms: Optional[List[Any]] = None, cold_parts=None, carried_price=None
@@ -1061,13 +1061,13 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         mode, low_maps = "low", map_parts(low_maps) if running_max_lost else low_maps
         sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
 
-    def render(forms=None, *, level=None, telling_floor=tellings_only):
+    def render(forms=None, *, level=None, telling_floor=tellings_only, by_count=False):
         if not snapshot:
             return floor.NO_VIEW
         forms = section_views(sections[mode], receipts) if forms is None else forms
         price = measure(mode, sent, forms)
         return view(mode, sent, forms, window, boundary, saving=owed(price, window, reserve), fixed=price,
-                    kept=None if kept is None else held, level=level,
+                    kept=None if kept is None else held, level=level, final=max(0, owed(price, window, reserve) - slack) if by_count else None,
                     start_saving=start_saving, telling_floor=telling_floor, request_limit=running_goal(window, reserve) if running or telling_floor else None)
 
     def spare(fit, forms):
@@ -1117,13 +1117,13 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         mode, running_shown, low_maps = ("low" if mode == "max" and not running else "nano"), None, shown_maps  # that frame's own Map
         sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
     if held_heads and mode == "nano" and not index_kept() and overflows(shown) and not tellings_only:
-        emergency_level = shown.level
         if head_steps(sections[mode], receipts, form="reader",
-                                  fits=lambda forms: spare(render(forms, level=emergency_level), forms) >= 0):
+                                  fits=lambda forms: spare(render(forms, level=shown.level), forms) >= 0):
             fixed = measure(mode, sent, section_views(sections[mode], receipts))
-            shown = render()
-            if overflows(shown):
-                shown = render(level=emergency_level)
+            walked = render()
+            shown = render(level=shown.level) if overflows(walked) else walked
+    if last_forms and mode == "nano" and shown is not floor.NO_VIEW:  # after everything else, the heads' readers too
+        shown = render(by_count=True)
     compare_wire = held_heads or running or whole_core.development_required or nano_tools is not None or tool_frames is not None
     if last is not None and (stays or compare_wire and wire_room(shown) <= last[-2]):
         sent, fixed, reserve, window, boundary, allowances, receipts, shown, _, mode = last
@@ -1134,7 +1134,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                                else "Protected owner words and the minimum view cannot fit the usable input",
                                fixed_tokens=fixed, memory_tokens=floor.tokens_of(shown.story_chars) + floor.tokens_of(shown.room_chars),
                                reserve_tokens=reserve, window_tokens=window, ratio=ratio, memory_measured=held_heads or not core_alone,
-                               mode=mode, level=shown.level, schemas=sent.schemas, host_sections=receipts,
+                               mode=mode, level=shown.level, schemas=sent.schemas, host_sections=receipts, countable=not (core_alone or overflows(render(by_count=True))),
                                work_room_tokens=work() if core_alone else 0, parts=refusal_parts(core, sections[mode], receipts, sent.schemas, shown, user_content_json, mode=mode, provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface))
     def optional_map():  # the required handbook's next yield: optional maps, then an unread Low start's Body Map
         receipts[:] = yield_for_book(sections[mode], receipts, core, retain=retain, maps=can_yield_maps and mode == "low") or receipts
