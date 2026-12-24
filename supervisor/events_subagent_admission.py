@@ -392,9 +392,8 @@ def _compose_subagent_text(
         intent = str(budget.get("intent_note") or "").strip()
         budget_lines = ["", "[DELEGATION BUDGET]"]
         if depth_remaining is not None:
-            budget_lines.append(
-                f"depth_remaining={depth_remaining} — levels of further sub-delegation still available to you."
-            )
+            budget_lines.append(f"depth_remaining={depth_remaining}" + (
+                " — levels of further sub-delegation still available to you." if flags else ""))
         budget_lines.append("; ".join(flags) + " — via schedule_subagent, within the configured caps." if flags
                             else "You may not delegate further via schedule_subagent.")
         if intent:

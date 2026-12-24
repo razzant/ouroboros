@@ -52,7 +52,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "description": (
                 "Session-only supervisor: enabled API-model id from Available subagents (subscriptions too). "
                 "Captures model, effort, account and processing preference. Omitted: the model this work is set to, never a "
-                "temporary fallback; in a live voice call, the room's own."
+                "temporary fallback; in my human's live voice call, the room's own where it has one."
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
