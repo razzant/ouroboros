@@ -120,7 +120,7 @@ def test_runtime_data_explicit_path_applies_manifest_first_typo_guard(tmp_path, 
 
     # 1. TYPO: a non-manifest into a MISSING external payload is blocked; nothing is mkdir'd.
     typo = _write("skills/external/newskill/plugin.py", "code")
-    assert "DATA_WRITE_ERROR" in typo and "skill payload not found" in typo, typo
+    assert "DATA_WRITE_BLOCKED" in typo and "skill payload not found" in typo, typo
     assert not (drive_root / "skills" / "external" / "newskill").exists(), "a typo must not mkdir a payload"
 
     # 2. CREATE: the root manifest of a NEW external skill is the authoring signal -> allowed.
@@ -135,12 +135,12 @@ def test_runtime_data_explicit_path_applies_manifest_first_typo_guard(tmp_path, 
 
     # 4. MARKETPLACE: a missing clawhub/ouroboroshub payload is installed, never authored -> error.
     market = _write("skills/clawhub/fromhub/SKILL.md", "# hub")
-    assert "DATA_WRITE_ERROR" in market and "skill payload not found" in market, market
+    assert "DATA_WRITE_BLOCKED" in market and "skill payload not found" in market, market
 
     # 5. NORMALIZED-PREFIX BYPASS: a redundant drive-root prefix must NOT smuggle past the guard —
-    #    _normalize_data_read_path strips it to skills/..., and the guard now runs on that normalized
-    #    write_path (not the raw path), so the typo is still caught and nothing is mkdir'd.
+    #    the binder resolves it to skills/..., and the guard reads the resolved target (not the raw
+    #    path), so the typo is still caught and nothing is mkdir'd.
     drive_prefix = str(drive_root).lstrip("/")
     sneaky = _write(f"{drive_prefix}/skills/external/sneaky/plugin.py", "code")
-    assert "DATA_WRITE_ERROR" in sneaky and "skill payload not found" in sneaky, sneaky
+    assert "DATA_WRITE_BLOCKED" in sneaky and "skill payload not found" in sneaky, sneaky
     assert not (drive_root / "skills" / "external" / "sneaky").exists(), "normalized-prefix typo must not mkdir a payload"

@@ -2689,7 +2689,6 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
     import pathlib
 
     from ouroboros.artifacts import copy_file_to_task_artifacts, task_artifact_dir_path
-    from ouroboros.tools import core as core_tools
 
     ctx = _floor_ctx(tmp_path, monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
@@ -2737,7 +2736,7 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
         return copy_file_to_task_artifacts(call_ctx, target, kind=kind)
 
     with monkeypatch.context() as mp:
-        mp.setattr(core_tools, "copy_file_to_task_artifacts", flaky_capture)
+        mp.setattr("ouroboros.artifacts.copy_file_to_task_artifacts", flaky_capture)
         capture_partial = _native_write(ctx, "write_file", {
             "root": "user_files",
             "files": [

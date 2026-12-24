@@ -5,7 +5,7 @@ owner-only:
 
 1. ``ouroboros.config.save_settings`` chokepoint refuses elevation without
    ``allow_elevation=True`` (compares on-disk old vs incoming new mode).
-2. ``ouroboros.tools.core._data_write`` refuses writes whose resolved
+2. The file tools refuse writes whose resolved
    absolute path matches ``SETTINGS_PATH`` (handles symlinks /
    case-insensitive filesystems).
 3. ``gateway/settings.py::_merge_settings_payload`` drops ``OUROBOROS_RUNTIME_MODE``
@@ -150,7 +150,7 @@ def test_save_settings_initial_setup_uses_default_baseline(isolated_settings):
 
 
 # ---------------------------------------------------------------------------
-# 2. _data_write block on settings.json
+# 2. File-tool block on settings.json
 # ---------------------------------------------------------------------------
 
 
