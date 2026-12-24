@@ -610,14 +610,13 @@ def mind_tool_entries() -> list:
     }, _continue_in_background),
         ToolEntry("pause_task", _list_schema(_control_schema("pause_task",
              "Request Pause of a listed work through the owner's tree-pause control. "
-             "The owner reads your reason under the work's name: say plainly, in one short sentence without ids, "
-             "why you paused it, whose decision it was and what returns it: a time, an event, or only the word of "
-             "whoever decided it. Later foci that list live work, consciousness included, see that sentence "
-             "beside it; a press on work already paused keeps its first sentence. The work's own agent sessions are "
-             "asked to stop and what they did is kept; started reviews may finish. "
-             "Self-pause is refused: sleep with await_messages or escalate. To pause several roots at once, name "
-             "them in task_ids: one sentence for all, one outcome per root. A root already paused keeps its earlier Pause, author and sentence. "
-             "The outcome arrives in your task mailbox.")), _pause_task),
+             "My human reads my reason under the work's name: one short plain sentence without ids, why I paused it, "
+             "whose decision it was and what returns it: a time, an event, or only the word of whoever decided it. "
+             "Later foci that list live work, consciousness included, see that sentence beside it. The work's own agent "
+             "sessions are asked to stop and what they did is kept; started reviews may finish. Self-pause is refused: "
+             "I sleep with await_messages or escalate. To pause several roots at once, name them in task_ids: one "
+             "sentence for all, one outcome per root. A root already paused keeps its earlier Pause, author and "
+             "sentence. The outcome arrives in my task mailbox.")), _pause_task),
         ToolEntry("resume_task", _accepting_schema(_list_schema(_control_schema("resume_task",
              "Request Resume of listed paused work through the owner's existing grants. "
              "A technical pause waits for the named billing or control record to become readable. "

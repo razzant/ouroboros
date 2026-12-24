@@ -83,7 +83,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                     '(identity, life account, room page), dialogue, inherited parent context or attachments in the brief. '
                     "Give the question and common sources without my or peers' answers. Either choice can select "
                     'knowledge_notes. Other knowledge stays one read away. A declared parent passes declared and refuses shared. '
-                    'Selection lasts this task. The assignment defines retention/collaboration; results/mail may broaden input.'
+                    'Selection lasts this task and isolates no access. The assignment defines retention/collaboration; results/mail may broaden input.'
                 )
             ),
         },
@@ -161,7 +161,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "Checked before queueing. The first session start uses these whole current notes unless it selects its own. "
             "Continuations and replacements reselect. An API child receives only the addresses. "
             "Explicit selections work with declared input. Omit or [] for none."),
-        "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; you still re-check at integration."},
+        "protected_paths_grant": {"type": "boolean", "default": False, "description": "Allow the child to modify protected paths in its self_worktree, directly or by applying its own children's patches. Pro runtime mode needs it, Cyber Pro does not, lower modes refuse either way; I still re-check at integration."},
         "external_tool_grants": {"type": "array", "items": {"type": "string"}, "description": "Optional extension/MCP tool names to grant this mutative child. Denied by default."},
         "allowed_origins": {
             "type": "array", "items": {"type": "string"},
@@ -170,7 +170,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "delegation_intent": {"type": "string", "description": "Whether/how this child should delegate further, including children/grandchildren. Propagates through its delegation budget and prompt; defaults to the parent's intent."},
         "may_mutate": {"type": "boolean", "default": False, "description": "Intent to allow this child acting descendants; ordinary mutative-subagent gating and depth/active caps still apply."},
         "may_fan_out": {"type": "boolean", "default": True, "description": "Whether this child may have more than one direct child: false allows one admitted in its whole lifetime, a finished one included. The per-root active cap still applies."},
-        "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit your cap; never above it)."},
+        "max_children": {"type": "integer", "default": 0, "description": "Optional cap on how many direct children this child may have admitted in its whole lifetime, finished ones included; a start past it is refused (0 = inherit my cap; never above it)."},
         "requested_depth": {
             "type": "integer", "default": 0,
             "description": "Intended absolute nesting depth from root=0 (child=1, grandchild=2, great-grandchild=3). Recorded as my request; never changes configured caps. 0/omitted: no request.",
@@ -228,9 +228,6 @@ def schedule_subagent_param_names() -> frozenset:
 
 _INTERNAL_SCHEDULE_OPTIONS: frozenset = frozenset()
 SCHEDULE_REFUSAL = "⚠️ TOOL_ARG_ERROR (schedule_subagent): "
-_STRICT_SCHEMA = ("Use the strict schema: subagent_id, objective, expected_output, optional role/context/constraints/"
-                  "memory_mode/workspace_root/effort and (for mutative children) write_surface/write_root/"
-                  "protected_paths_grant/external_tool_grants.")
 
 
 def one_refusal(problems: list) -> str:
@@ -246,7 +243,8 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
     The shape pass checks each field on its own. Checks that depend on other fields, the parent's grants
     or the route follow once these pass.
     """
-    problems = [f"unsupported argument(s): {', '.join(unsupported)}. {_STRICT_SCHEMA}"] if unsupported else []
+    problems = [f"unsupported argument(s): {', '.join(unsupported)}. It takes " + ", ".join(schedule_subagent_properties())
+                ] if unsupported else []
     if params.get("mode") not in (None, "ask", "plan", "agent"):
         problems.append("mode must be ask, plan or agent.")
     deadline_at = str(params.get("deadline_at") or "").strip()
