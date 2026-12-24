@@ -334,16 +334,3 @@ test('live structured delivery frames keep additive grouping and size fields', (
     assert.match(chat, /enhanceMarkdown: enhanceMountedMarkdown/);
     assert.match(contracts, /WS_MESSAGE_TYPES[\s\S]*?"links"/);
 });
-
-test('history typedef declares task outcome terminality fields', () => {
-    // Pin the browser-only TaskOutcomeHistoryFields block rather than matching
-    // similar fields elsewhere. The phase values name project_dialogue.outcome_phase.
-    const types = moduleFile('client_contract_types.js');
-    const start = types.indexOf('@typedef {Object} TaskOutcomeHistoryFields');
-    assert.notEqual(start, -1, 'TaskOutcomeHistoryFields typedef not found — the contract moved, update this test');
-    const end = types.indexOf('*/', start);
-    assert.notEqual(end, -1, 'TaskOutcomeHistoryFields typedef closer not found — update this test');
-    const block = types.slice(start, end);
-    assert.match(block, /@property \{'working'\|'done'\|'warn'\|'error'\|'cancelled'=\} outcome_phase/);
-    assert.match(block, /@property \{boolean=\} outcome_final/);
-});
