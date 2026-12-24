@@ -976,10 +976,10 @@ def test_the_gate_settles_a_riding_chapter_again_when_its_touched_pack_fails(tmp
 def _opening_blocks(root: pathlib.Path, path: str) -> tuple:
     """A chapter's opening blocks as the governance selector cuts them, read once per session."""
     from ouroboros.reference_books import load_reference_book
-    from ouroboros.tools.governance_context import _opening_units
+    from ouroboros.tools.book_matches import opening_units
 
     chapter = next(c for c in load_reference_book(root, "architecture").chapters if c.source_path == path)
-    return tuple(text.strip() for _start, text, _is_code in _opening_units(chapter))
+    return tuple(text.strip() for _start, text, _is_code in opening_units(chapter))
 
 
 def _unit_fragments(root: pathlib.Path, head: str, touched) -> list | None:

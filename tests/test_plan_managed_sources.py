@@ -87,6 +87,7 @@ def test_a_managed_session_reads_the_asks_own_books_from_their_copies(monkeypatc
     assert f"- `{placed['DEVELOPMENT.md']}`, chapter \"Naming\": owns 1 of the declared files\n" in read  # each in its own book
     assert f"Source: {placed['DESIGN.md']}." in read and "- Room — lines 3-5" in read  # the map of the copy it opens
     assert not any(text in read for text in ("Exact constitution", "The needed chapter.", str(tmp_path)))
+    assert 'root="system_repo"' not in read + prompts.retrieving()  # a hosted session has no such tool
     for missing in ("DESIGN.md", "DEVELOPMENT.md", "BIBLE.md"):
         inline = prompts.work_engine({name: path for name, path in placed.items() if name != missing})
         assert all(text in inline for text in ("Exact constitution", "The needed chapter.", "The needed rule.", "attached DESIGN"))

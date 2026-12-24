@@ -75,26 +75,45 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
 
     same = reads(RESTORE[1])
     assert reads(f"/work/clone-of-the-body/{RESTORE[1]}") == same == reads(str(REPO / RESTORE[1]))
-    assert owned(OWNER) in same and "No chapter owns or names" not in same
+    assert owned(OWNER) in same and "No chapter owns" not in same
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway/not_written_yet.py")
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway")
     assert owned("docs/development/02-naming-and-boundaries.md") in reads("prompts/SYSTEM.md")
     assert owned("docs/architecture/05-supervisor-loop.md") in reads("docs/architecture/05-supervisor-loop.md")
     unknown = reads("ouroboros/not_written_yet.py", "https://example.org/a/b.py", "tests/test_not_written_yet.py")
-    assert "No chapter owns or names `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
+    assert "No chapter owns `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
+    assert "No chapter owns `loop.py`." in reads("loop.py")  # a section names it, and still nobody owns a bare name
+    # A clone's folder can carry the package's name; a pattern stands for its folder; a new folder's name is a common word.
+    assert reads("/home/u/ouroboros/server.py") == reads("server.py") and owned("docs/architecture/04-server-api-endpoints.md") in reads("server.py")
+    assert reads("ouroboros/gateway/**") == reads("ouroboros/gateway/*.py") == reads("ouroboros/gateway")
+    fresh = reads("ouroboros/plan/")
+    assert "No chapter owns `ouroboros/plan/`." in fresh and "Start here" not in fresh and reads("ouroboros/plan") == fresh
+    assert "This ask declares no file of the body" in reads("/Users/x/Ouroboros/repo")
+    skills = "docs/architecture/13-external-skills-layer.md"
+    assert owned(skills) in reads("/home/u/ouroboros/skills/my_skill/SKILL.md") and owned(skills) in reads("skills/my_skill/SKILL.md")
+    assert "No chapter owns `web/scripts/new.js`" not in reads("web/scripts/new.js") and "`scripts/new.js`" not in reads("web/scripts/new.js")
+    assert "No chapter owns `**/*.py/`." in reads("**/*.py", "ouroboros/loop.py")  # a choice of nothing is told
+    assert "the books describe none of the files it declares" in reads("tests/test_not_written_yet.py")
+    listing = "docs/architecture/01-module-directory.md"  # every change that adds a module edits it: no chapter to read whole
+    assert listing not in reads(listing, "ouroboros/tools/plan_packet.py").split("## Body map", 1)[0]
+    assert listing not in _carried(_prompts(listing, "ouroboros/tools/plan_packet.py").packet())
+    assert "No chapter owns `ouroboros/" in reads(f"ouroboros/{'x' * 300}.py")  # a name the filesystem refuses is no failure
+    planning = "docs/architecture/06-5-planning-memory-and-skills.md"  # by the file's own row, before its domain's
+    assert owned(planning) in reads("ouroboros/tools/plan_packet.py") and planning not in reads(
+        "ouroboros/review_ledger.py").split("## Body map", 1)[0]
     assert "manuals of their own, not carried here: `docs/PERSISTENCE.md`" in reads("ouroboros/memory.py")
 
 
 def test_a_section_that_names_a_module_only_by_its_function_is_found():
     """``owner_hurry.plan_gate_decision``: the rule that a pending answer of the council never holds the final one stands
     in the planning chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
-    from ouroboros.tools.governance_context import _mentions, _touched_names
+    from ouroboros.tools.book_matches import mentions, touched_names
 
     text = _prompts("ouroboros/owner_hurry.py").packet()
     assert "owner_hurry.plan_gate_decision" in text.split("## What the books say about the files this plan declares", 1)[1]
-    names = _touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
-    assert _mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
-    assert _mentions("the loop. It ends; `loop.run` too, and my_owner_hurry.gate", names) == (0, 0)
+    names = touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
+    assert mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
+    assert mentions("the loop. It ends; `loop.run` too, `owner_hurry.json`, and my_owner_hurry.gate", names) == (0, 0)
 
 
 def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_is_told_so():
@@ -105,16 +124,16 @@ def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_i
 
 
 def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that_name_the_files():
-    declared = ("ouroboros/tools/plan_packet.py", "ouroboros/tools/plan_ask.py")
-    prompts = _prompts(*declared)
-    whole, least = prompts.packet(), _prompts().packet()
-    assert SECOND in _carried(whole) and not prompts.pack.left_out(whole)
-    room = len(least) + 50_000  # the chapter alone is larger
+    prompts, planning = _prompts("ouroboros/tools/plan_packet.py"), "docs/architecture/06-5-planning-memory-and-skills.md"
+    whole = prompts.packet()
+    assert {SECOND, planning} <= _carried(whole) and not prompts.pack.left_out(whole)
+    chapters = [source for source in prompts.pack.chosen if not source.section and not source.excerpt]
+    room = len(prompts.packet(0)) + min(len(source.text) for source in chapters)  # too little for any chapter whole
     small = prompts.packet(room)
-    assert len(small) <= room and SECOND not in _carried(small)
-    assert f"`{SECOND}`" in prompts.pack.left_out(small)
-    assert f"Left out of this packet for room: `{SECOND}`" in small
-    assert f'## `{SECOND}`, section "' in small, "what its sections say of these files still rides"
+    assert len(small) <= room and not {SECOND, planning} & _carried(small)
+    assert {f"`{SECOND}`", f"`{planning}`"} <= set(prompts.pack.left_out(small))
+    assert f"Left out of this packet for room: `{planning}`; `{SECOND}`" in small
+    assert f'## `{planning}`, section "' in small, "what its sections say of these files still rides"
     many = _prompts(*(f"ouroboros/tools/plan_{name}.py" for name in ("ask", "dialogue", "evidence", "packet", "review", "spec")),
                     "ouroboros/loop.py", "supervisor/workers.py", "web/app.js")
     least, whole = len(many.packet(0)), len(many.packet())
