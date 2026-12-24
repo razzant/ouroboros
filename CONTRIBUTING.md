@@ -130,15 +130,16 @@ one xdist pass and its `serial("exclusive")` tests alone; a bare `pytest tests/`
 skips Node and runs one process, many times slower. Like CI's
 default lanes it leaves out the opt-in marker lanes (`size_ratchet`, `browser`,
 `ui_browser`, `portable_detail`, `skill_smoke`, `integration`). A change that
-touches repository size or a reference-book chapter also runs the size lane
-against its contribution base:
+touches repository size, a reference-book chapter or the words a mind is sent
+(`BIBLE.md`, the prompts, a chapter's opening, a tool description) also runs the
+size lane against its contribution base:
 
 ```bash
 OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python -m pytest -o addopts="" tests/ -m size_ratchet
 ```
 
 Use the exact target-base SHA when verifying a frozen range. Without a base,
-the reference-book comparison is skipped. `python scripts/run_tests.py tests/test_x.py`
+neither the first request nor the prompts outside it are compared. `python scripts/run_tests.py tests/test_x.py`
 forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 `vcs_commit_reviewed`) runs a selected set in its hermetic gate unless `skip_tests`
 is set: the Python floor, changed tests, direct importers of changed code, a

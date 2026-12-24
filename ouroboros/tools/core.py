@@ -33,7 +33,7 @@ from ouroboros.tool_access import (
     path_is_relative_to, UserFilesPathBlockedError,
     user_files_path_block_reason,
 )
-from ouroboros.utils import atomic_write_json, read_text, safe_relpath, utc_now_iso, write_text_atomic  # noqa: F401
+from ouroboros.utils import atomic_write_json, read_text, safe_relpath, truncate_within_limit, utc_now_iso, write_text_atomic  # noqa: F401
 from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_PAYLOAD_ALL_BUCKETS,
@@ -558,6 +558,13 @@ def _write_file(
 ) -> str:
     from ouroboros.tools.tool_resolution import inferred_file_root
 
+    if mode in (None, ""):  # an omitted option
+        mode = "overwrite"
+    if mode not in ("overwrite", "append"):  # guessing here replaced a file the call meant to extend
+        return publish_no_effect(ctx, argument_refusal(
+            ctx, "TOOL_ARG_ERROR (write_file)",
+            [f"mode={truncate_within_limit(repr(mode), 120)} is neither 'overwrite' (the default) nor 'append'"],
+            effect="Nothing was written; repeat the call with one of the two."), tool_name="write_file")
     if not files and content is None:
         return publish_no_effect(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
