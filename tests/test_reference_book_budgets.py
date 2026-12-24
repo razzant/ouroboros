@@ -196,7 +196,8 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     """A clean checkout and ``git archive`` of its commit assemble the same text, letter for letter, though the second is
     read beside one more server of another install (POSIX hosts ask ``pgrep`` and ``ps``; one such pid is 7 bytes).
     Where they part, a fact of this computer entered the measure, and the growth above would be blamed on a change."""
-    here = first_request_texts(REPO)
+    committed = not _git(REPO, "status", "--porcelain").stdout.strip()  # uncommitted work is not in HEAD
+    here = first_request_texts(REPO) if committed else None
     for program, answer in (("pgrep", "99999"), ("ps", "99999 python3 /elsewhere/ouroboros/server.py")):
         (tmp_path / program).write_text(f"#!/bin/sh\necho '{answer}'\n", encoding="utf-8")
         (tmp_path / program).chmod(0o755)
@@ -204,7 +205,7 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     archived = first_request_texts(REPO, "HEAD")
     for mode in ("low", "max", "nano"):  # the whole request, never a fallback view of it
         assert all(part in archived[mode] for part in ("# BIBLE.md", "## Body map", "## Connections", '"tools": [{'))
-        if not _git(REPO, "status", "--porcelain").stdout.strip():  # with uncommitted work the checkout is not its commit
+        if here:
             assert here[mode] == archived[mode], f"{mode}: read as two requests: {first_difference(here[mode], archived[mode])}"
 
 
