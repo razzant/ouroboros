@@ -361,7 +361,7 @@ export function createChatInstance({
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const held = createHeldAdmission({ feed: messagesDiv, chatId, thread: m => isMyThread(m), stored: durableChatMediaUrl, census: refreshHeaderControlState,
-        showsQuestion: chatDecision.showsQuestion, routingSend, foreign: foreignProfile, outcome: (m, user) => ownerSends.outcome(m, user),
+        showsQuestion: chatDecision.showsQuestion, learnQuestion: chatDecision.applyQuizStateFrame, routingSend, foreign: foreignProfile, outcome: (m, user) => ownerSends.outcome(m, user),
         row: (m, seen) => portals.rememberHeldBinding(m, seen),
         log: (m, seen) => m.data.type === 'owner_continue_admitted' ? portals.keepsContinue(m.data, seen)
             : isMain && m.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(m.data.task_id)) || isMyLogThread(m) });
@@ -516,7 +516,7 @@ export function createChatInstance({
     const catchUp = createCatchUp(() => { syncChatStatus(); if (!historyUpdating() && isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
         () => ({ chatId, sessionId: chatSessionId, localOwnerRow: ownerSends.local }));
     const roomReturn = createRoomHistoryReturn({ ws, connected: wsUp, isHidden: () => document.hidden, catchUp,
-        toolGaps, profile: roomProfile, visit: roomVisit, inFlight: () => historySyncPromise,
+        toolGaps, profile: roomProfile, visit: roomVisit, succeeded: () => lastHistorySyncSucceeded && !historyWindow?.failed, inFlight: () => historySyncPromise,
         read: args => historyPager.read(args), whenIdle: () => historyPager.whenIdle() });
     const { unopened, canRead: canReadLive } = roomReturn;
     let pendingRestartNotice = '';
@@ -1466,7 +1466,7 @@ export function createChatInstance({
         return () => at === visit && hide === cardHide && !foreignProfile() && (unopened() || socket === ws.ws && wsUp()) && canRefreshRoom();
     }
     const looks = createLookAway({ look: () => { chatDecision.look(); readReceipt.attentionChanged(); }, back: () => {
-        roomReturn.back(); historyResyncScheduler.cancel();
+        if (roomReturn.back()) { historyResyncScheduler.cancel(); asked = null; } else if (asked) scheduleHistorySync(asked.reason);
     } });
     const offerExposedRead = () => readReceipt.note({ discrete: true });
     const hasPaintedHistory = () => lastHistorySyncSucceeded;
@@ -1521,18 +1521,24 @@ export function createChatInstance({
         }
     }
 
-    // A hidden window asks for none: shown again, it reads the whole newest page once (`present`).
-    function scheduleHistorySync(reason, tags = {}) {
-        if (destroyed || leaving || document.hidden) return;
-        historyResyncScheduler.schedule(liveCardBound.isArmed(), { reason, ...tags });
+    // A quiet read asked for and not landed: a room hidden or left sends none, its return asks again.
+    let asked = null;
+    function scheduleHistorySync(reason) {
+        if (destroyed || isReplayActive()) return;
+        asked = { reason };
+        if (!leaving && !document.hidden) historyResyncScheduler.schedule(liveCardBound.isArmed(), asked);
     }
 
     const historyResyncScheduler = createHistoryResyncScheduler({
         isReplayActive,
         // Re-arm if the joined sync fetched its window before the arm.
-        run: tags => historyPager.read({ ...tags, current: canReadLive }).catch(() => {}).then(() => {
-            if (!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound.isArmed()) scheduleHistorySync('bound_recheck');
-        }),
+        run: tags => {
+            const sent = asked;
+            historyPager.read({ ...tags, current: canReadLive }).catch(() => false).then(landed => {
+                if (landed && asked === sent) asked = null;
+                if (!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound.isArmed()) scheduleHistorySync('bound_recheck');
+            });
+        },
     });
 
     function applyLiveCardState(summary, groupId, rawTs) {
@@ -1998,7 +2004,7 @@ export function createChatInstance({
             const changed = drawTextBubble.reconcile(prior, text, role, { markdown, isProgress, meta, legacyKey, opts });
             rowReceipts?.drew(prior, arguments);
             noteBubbleKeys(prior);
-            return chatDecision.renderRoutingDecision(prior, opts.chatAnnotation) || changed || placed;
+            return chatDecision.renderRoutingDecision(prior, opts.chatAnnotation, false, opts.readOrder) || changed || placed;
         }
         if (prior) {
             const revised = drawTextBubble.revise(prior, text, role, { markdown, isProgress, meta, legacyKey, opts });
@@ -2010,7 +2016,7 @@ export function createChatInstance({
         if (matched) {
             // A later version keeps its first row's place; that bubble holds its history row (holdsHistory).
             const placed = opts.reply?.version_of ? stampVersion(matched, opts.reply, opts.historyId) : recordBubble(matched);
-            chatDecision.renderRoutingDecision(matched, opts.chatAnnotation);
+            chatDecision.renderRoutingDecision(matched, opts.chatAnnotation, false, opts.readOrder);
             const changed = drawTextBubble.reconcile(matched, text, role, { markdown, isProgress, meta, legacyKey, opts, adopt: true });
             rowReceipts?.drew(matched, arguments);
             noteBubbleKeys(matched);
@@ -3201,7 +3207,8 @@ export function createChatInstance({
     });
 
     onWs('open', (msg) => {
-        const { first, reconnect, reopened, flight, current } = roomReturn.open(msg, historyUpdating());
+        const { first, reconnect, reopened, flight, current, early } = roomReturn.open(msg, historyUpdating());
+        if (early) asked ||= { reason: 'resume' };
         // A body polled during a real outage may predate the restart.
         if (reconnect && reopened) hostStart.forget();
         mainWaiting?.setConnected(true);
@@ -3321,7 +3328,8 @@ export function createChatInstance({
             // Leaving during an outage can miss the readiness reset. Keep the boot read before the first open.
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
             roomWork?.leave(); keepPlace(); leaving = true; looks.wake(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
-            readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
+            readReceipt.cancel(); historyReadAbort?.abort(); historyResyncScheduler.cancel();
+            if (historyPager.suspend() || historySyncPromise) asked ||= { reason: 'resume' };
             if (isMain) rowSleep.suspend(); else rowSleep.destroy();
             chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
             reading.suspend();

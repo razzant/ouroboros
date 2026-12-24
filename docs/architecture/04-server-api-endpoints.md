@@ -304,7 +304,7 @@ Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `cu
 
 ### WebSocket protocol
 
-`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions and initial Project address lookup precede first open (lookup may fail). Decoded frames emit `message` before their type, including reviewed Widget events.
+`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions precede first open, which waits for no state read: until a body names the Projects, the bus's `project_thread` stamp keeps their rows out of Main. Decoded frames emit `message` before their type, including reviewed Widget events.
 
 #### WebSocket chat
 

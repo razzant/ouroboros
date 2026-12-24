@@ -321,7 +321,7 @@ def test_reader_path_totals_count_repeated_fallback_and_child_reply(tmp_path, mo
     root = tmp_path.resolve()
     reader = history_reader.HistoryReader()
     reader.bind(root)
-    selectors = {"cursor": "private cursor", "thread_id": 492761}
+    selectors = {"cursor": "private cursor", "around": None, "thread_id": 492761}
     answer = (200, b"private body", None)
     clock = iter([0, 0.125, 1, 1.25, 2, 2.5])
     monkeypatch.setattr(history_reader, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
@@ -381,7 +381,7 @@ def test_child_completion_after_caller_cancellation_counts_in_its_own_window(tmp
 
         monkeypatch.setattr(reader, "_release_slot", released)
         monkeypatch.setattr(reader, "_send", send)
-        caller = asyncio.create_task(reader.read(root, {"cursor": None}, pytest.fail))
+        caller = asyncio.create_task(reader.read(root, {"cursor": None, "around": None}, pytest.fail))
         request_id = await asyncio.wait_for(sent, 5)
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):

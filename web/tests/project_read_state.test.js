@@ -362,7 +362,7 @@ function mainRoom(t) {
 }
 
 for (const how of ['a hidden window is shown and focused', 'Settings gives Main back']) {
-    test(`a shared notice Main kept while away is read from its return read, not its frame, when ${how}`, async (t) => {
+    test(`a shared notice Main kept while away is read from the read of its revision, not its frame, when ${how}`, async (t) => {
         const m = mainRoom(t);
         const posts = sharedReads(t, m);
         await m.instance.refreshHistory({ revision: 1 });
@@ -374,12 +374,13 @@ for (const how of ['a hidden window is shown and focused', 'Settings gives Main 
         nextFrame(); nextFrame(); nextFrame();
         const notice = m.messages.querySelector('[data-room-revisions]');
         assert.deepEqual([notice?.dataset.rowAddress, notice?.dataset.historyId], [SHARED, undefined], 'its kept frame is drawn');
-        assert.deepEqual([posts, m.reads.length], [[], reads + 1], 'painted and focused, a live frame alone earns nothing');
+        assert.deepEqual([posts, m.reads.length], [[], reads], 'painted and focused, a live frame alone earns nothing and the return asks nothing');
+        void m.instance.refreshHistory({ revision: 2 });  // app.js: the state names the revision the notice was saved with
         release();
         await until(() => posts.length > 0);
-        assert.equal(notice.dataset.historyId, 'chat:2', 'the return read adopted the row');
+        assert.equal(notice.dataset.historyId, 'chat:2', 'that read adopted the row');
         await quiet();
-        assert.deepEqual([posts, m.reads.length], [[SHARED], reads + 1], 'read once, from the return read');
+        assert.deepEqual([posts, m.reads.length], [[SHARED], reads + 1], 'read once, from it');
     });
 }
 

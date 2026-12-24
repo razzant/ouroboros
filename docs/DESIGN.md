@@ -1648,8 +1648,13 @@ fresh end or keeps the older passage, disclosures and selection (unless dismisse
 ↓ marked and arrivals unread. A hidden window holds the selected room's deliveries
 undrawn and settles send echoes. Main does the same while covered. On show, kept
 deliveries appear at once, with Copy and links. A room that stays visible paints even
-without focus. Show or returning focus quietly checks the newest page; a break, lost
-coverage or unfinished catch-up still needs recovery. The first answer, close or
+without focus. Show or returning focus asks history for nothing it did not miss: a
+newest read that failed or a quiet one cut short is asked again, the first return reads
+what came between the opening page and the first connection, and a connection silent
+past the server's 15 s beat has its newest page checked quietly; a break, lost
+coverage or unfinished catch-up still needs recovery. One that died within that beat shows
+the last known chat until the watchdog closes it, as a room left on screen does; the dispatch
+mark of a saved send, which no frame tells, waits for the next page. The first answer, close or
 secret cancellation after return reads the current question before sending. An old
 routing choice checks its row in this profile. A late read never replays a press, yet
 a pending jump to a card still waits for the covering read and learns from it.
