@@ -205,7 +205,7 @@ def test_an_answer_or_a_cards_label_is_no_command_and_a_typed_panic_still_stops(
     stopped, routed, ctx = [], [], Ctx(ensure_state_defaults({"owner_id": 1, "owner_chat_id": 1}))
     bridge = message_bus.LocalChatBridge()
     bridge.panic = SimpleNamespace(observe_owner=lambda _state: None, request=lambda said, source="", **_who: (
-        read_command(said).name == "/panic" and source == "web" and not stopped.append(said)))  # an inert emergency door
+        read_command(said).name == "/panic" and source == "web" and not stopped.append(said)))  # an inert door; the phone bound here is another
     monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
     monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, message: routed.append(message["text"]))
     row = {"text": text, "late_answer": {"task_id": "ended"}} if mark == "late_answer" else None

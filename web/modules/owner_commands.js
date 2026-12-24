@@ -5,7 +5,7 @@
  */
 const FORMS = [
     // Emergency Stop alone takes its word with anything after it, unless what follows goes on with a name.
-    ['/panic', /^\/panic(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}_])/iu],
+    ['/panic', /^\/panic(?![\p{L}\p{N}_]|[/\\.-][\p{L}\p{N}_])/iu],
     ['/restart', /^\/restart$/i],
     ['/status', /^\/status$/i],
     ['/review', /^\/review(?:\s+\S+)?$/i],

@@ -10,9 +10,9 @@ from __future__ import annotations
 import re
 from typing import NamedTuple
 
-# Emergency Stop alone takes its word with anything after it: only a character that goes on with a name, as in
-# ``/panic-report.txt``, makes it another word.
-_PANIC = re.compile(r"/panic(?![\w/\\-]|\.\w)", re.IGNORECASE)
+# Emergency Stop alone takes its word with anything after it: only a name that goes on, as in ``/panicc`` or
+# ``/panic-report.txt``, makes it another word. A key slipped after it (``/panic-``) does not.
+_PANIC = re.compile(r"/panic(?!\w|[/\\.-]\w)", re.IGNORECASE)
 _SWITCH = {"on": "on", "start": "on", "1": "on", "off": "off", "stop": "off", "0": "off"}
 _ACTIONS = {"/bg": {"": "status", "status": "status", **_SWITCH},
             "/evolve": {"": "on", "pause": "off", **_SWITCH}}  # its button in the app says Pause
