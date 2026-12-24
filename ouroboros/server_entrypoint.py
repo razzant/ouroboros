@@ -202,9 +202,9 @@ def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, re
 
     One kernel lock on the fixed ``<data>/state/server.lock`` (``flock`` / ``LockFileEx``)
     is the authority: whatever repository, PID file, port or process record a second
-    server uses, it cannot hold the same data root at once. The file's existence, PID
-    stamp and age prove nothing, so the inode is never unlinked or replaced and no stale
-    fallback exists. The descriptor is not inherited across exec/spawn, a forked child
+    server uses, it cannot hold the same data root at once. Without the lock the file's
+    existence, PID stamp and age prove nothing, so the inode is never unlinked or replaced
+    and no stale fallback exists. The descriptor is not inherited across exec/spawn, a forked child
     closes its copy without unlocking the shared description, and listener or lifespan
     teardown keeps it: the restart cleanup that follows still owns the root. The call
     that admits returns True; repeating it for the same root is a no-op (False). A

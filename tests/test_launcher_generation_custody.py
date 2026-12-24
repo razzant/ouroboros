@@ -90,13 +90,14 @@ def test_an_unmeasurable_identity_keeps_the_record_and_blocks(launcher_root, sen
 def test_a_record_whose_date_cannot_be_compared_is_judged_by_the_data_folders_lock(launcher_root, sentinel, lock):
     """An older launcher in a Russian terminal wrote the birth as a date; opened from the Dock, this one cannot compare
     it. The start neither waits forever nor signals on the number. The one server of this folder holds its lock and
-    stamps it: a server of another folder that got the old PID after a reboot, by the same path and command, does not."""
+    stamps it. After a reboot the stamp is still there and the lock is free: whoever got that PID, by the same path and
+    command even, is a server of another folder or no server at all."""
     from ouroboros.platform_layer import file_lock_exclusive_nb
     from ouroboros.server_entrypoint import SERVER_LOCK_NAME
 
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel, start_time="четверг, 24 декабря 2026 г. 07:41:59", start_time_boot="")
-    stamped = sentinel.pid if lock == "held by it" else os.getpid()
+    stamped = os.getpid() if lock == "held by another" else sentinel.pid
     if lock != "absent":
         (data / "state" / SERVER_LOCK_NAME).write_bytes(b"pid=%d\n" % stamped)
     with contextlib.ExitStack() as held:
@@ -627,8 +628,8 @@ def _companion_rows(launcher_root, procs, proving=("proven",)):
 def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pid(launcher_root, monkeypatch, caplog,
                                                                                 sentinel):
     """#5015 r5 A-R5-1, real native targets: a companion its custody row proves is pinned
-    (``capture_process_stop_target``) and only that pin is signalled, never its PID: its pidfd on Linux; on macOS, whose
-    exit watch signals nobody, the birth captured with it and read again."""
+    (``capture_process_stop_target``) and only that pin is signalled, never its PID: its pidfd on Linux; on macOS, where
+    no handle signals, the birth captured with it and read again."""
     import logging
 
     launcher, _ = launcher_root

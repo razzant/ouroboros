@@ -1639,6 +1639,22 @@ def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded,
 
 
 @_POSIX_ONLY
+def test_a_birth_recorded_beside_an_older_fingerprint_settles_it(tmp_path):
+    """The release before already wrote ``kernel_birth`` beside the rows of its single helpers and kept services, whose
+    fingerprint on a Mac held only a date: that birth decides, whatever language reads the date and whatever runs now."""
+    from ouroboros.process_identity import process_kernel_birth
+
+    proc, entry = _fingerprint_entry(tmp_path, start_time="четверг, 24 декабря 2026 г. 07:41:59")
+    entry["fingerprint"]["cmd_sha256"] = "another"
+    try:
+        born = process_kernel_birth(proc.pid)
+        assert _told({**entry, "kernel_birth": born}) is True
+        assert _told({**entry, "kernel_birth": born.replace(re.search(r"\d+", born)[0], "1", 1)}) is False
+    finally:
+        proc.kill(); proc.wait(timeout=5)
+
+
+@_POSIX_ONLY
 @pytest.mark.parametrize("told", [None, True])
 def test_the_sweep_ends_only_what_it_proves_and_counts_only_what_ended(tmp_path, monkeypatch, told):
     """A row that cannot be told from its process is kept and never signalled; a stop that ended nothing is no end:

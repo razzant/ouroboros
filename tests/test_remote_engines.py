@@ -2814,7 +2814,7 @@ def test_an_open_invocations_own_facts_are_named_by_the_custody_vocabulary():
 
 def test_a_forward_whose_record_cannot_be_told_is_not_called_alive(tmp_path, monkeypatch):
     """The next handshake hands the process on that port the engine's token, so "may still be ours" is not enough: an
-    older release's date in another language keeps the row and its process, and a new forward is opened beside it."""
+    older release's date in another language keeps the row and its process, and no second forward is opened beside it."""
     from ouroboros import config, process_custody
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
