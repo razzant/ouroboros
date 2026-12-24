@@ -617,9 +617,10 @@ class PluginAPIImpl:
         if len({tool.name for tool in tools}) != len(tools):
             raise ExtensionRegistrationError("call tool names must be unique")
         with _lock:
+            # Unwrapped: a session lasts minutes, and the one-at-a-time rule of the skill's short handlers would hold
+            # its own settings route, the switch that ends the call and a second call until it ended.
             self._stage_surface_locked(_conversation_features, self._staged.conversation_features,
-                f"{self._skill}:{short}", {"skill": self._skill,
-                "handler": self._wrap_runtime_handler(handler), "configure": configure,
+                f"{self._skill}:{short}", {"skill": self._skill, "handler": handler, "configure": configure,
                 "call_tools": tools, "initial_tools": initial}, "conversation feature")
 
     def register_model_router(self, name: str, handler: Callable[[Dict[str, Any]], Any], *, title: str,
