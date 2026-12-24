@@ -193,6 +193,7 @@ def test_open_source_picker_gains_its_faded_edge_when_catalog_rows_arrive(staged
     page.evaluate("""() => {
         const sources = document.querySelector('[data-model-role-source]');
         for (let n = 1; n <= 25; n++) sources.add(new Option(`Additional source ${n}`, `source-${n}`));
+        sources.lastElementChild.setAttribute('data-i18n-authored', '');
     }""")
     content = popup.locator(':scope > .ui-popup-body[data-scroll-below]')
     content.wait_for()
@@ -204,9 +205,13 @@ def test_open_source_picker_gains_its_faded_edge_when_catalog_rows_arrive(staged
     last = popup.get_by_role('option', name='Additional source 25')
     assert button.get_attribute('aria-activedescendant') == last.get_attribute('id')
     last.wait_for()
+    # A name a person gave a source is marked on its drawn row and on the drawn face, as it is on the option.
+    marked = popup.locator('[role=option][data-i18n-authored]')
+    assert marked.all_inner_texts() == ['Additional source 25'] and button.get_attribute('data-i18n-authored') is None
     page.wait_for_function("el => !el.hasAttribute('data-scroll-below')", arg=box)
     button.press('Enter')
     assert page.locator('[data-model-role-source]').input_value() == 'source-25'
+    assert button.get_attribute('data-i18n-authored') == ''
     popup.wait_for(state='detached')
     assert button.evaluate('el => el === document.activeElement')
     page.evaluate('window.releasePicker()')

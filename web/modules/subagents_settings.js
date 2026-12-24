@@ -647,6 +647,7 @@ export function availableSubagentsRenderSignature(state, nowMs = Date.now()) {
 // App-lifetime agent drafts, page titles, the Duplicate seed and the list's pending focus.
 const DRAFTS = new Map();
 const NAMES = new Map();
+const titleByName = ({ entry, ctx }) => { if (NAMES.has(entry)) ctx?.setLiteralTitle?.(NAMES.get(entry)); };  // it may name an account
 let seed = null;
 let reveal = '';
 const GONE = new Error('The agent is no longer on the list.');
@@ -911,7 +912,7 @@ export function createAvailableSubagentsEditor({
         press.free(accepted || outcome.state === 'unknown');  // turned down, it goes back to what is stored, even where that read failed
         if (held && doc.activeElement === doc.body) { if (held === busy) busy.focus?.(); else restoreFocus(host(), held); }
         press.tell(rosterResult(settle && outcome.state === 'changed_elsewhere'
-            ? { state: 'refused', message: 'Settings changed elsewhere. Your draft is still here.' } : outcome));
+            ? { state: 'refused', message: tx('Settings changed elsewhere. Your draft is still here.') } : outcome));
         return outcome;
     }
 
@@ -1274,7 +1275,7 @@ export function createAvailableSubagentsEditor({
             allowEmptyReviewPool: false, source: String(source || ''), proposed: proposed === true,
             automatic: automatic === true, diagnostics, dirty: false, saveAttempted: false, signature: '',
         });
-        if (page) state.setting.items.forEach((row) => NAMES.set(row.subagent_id, agentName(row, state)));
+        if (page) { state.setting.items.forEach((row) => NAMES.set(row.subagent_id, agentName(row, state))); titleByName(page); }
         if (page?.entry && state.loaded) { openEntry(draft || DRAFTS.get(page.entry)); DRAFTS.delete(page.entry); }  // the form lives in this page now
         paint();
         page?.adopted?.();
@@ -1512,8 +1513,7 @@ let roots = 0;
  * Reviewers: `reviewers`).
  */
 function mountAgents(container, { path, view = '', ctx }) {
-    const entry = path.split('/')[1] || '';
-    const hostId = `agents-root-${++roots}`;
+    const entry = path.split('/')[1] || '', hostId = `agents-root-${++roots}`; titleByName({ entry, ctx });
     const root = `<div id="${hostId}" class="settings-stack agents-root"></div>`;
     container.innerHTML = entry ? root : `<section class="ui-card settings-card">${settingsRow({ ...rowById(KEY), control: { kind: 'switch' } })}</section>
         ${root}

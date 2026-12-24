@@ -607,6 +607,14 @@ test('an agent\'s name, a snapshot and the server\'s diagnostics are never asked
     assert.equal(namedSentence('At most 10 rows.', () => 'Quill'), 'At most 10 rows.', 'a sentence that names no card is left to the page');
 });
 
+test('an agent\'s page is titled by its name as written: the name may spell the account it is pinned to', async (t) => {
+    const titles = [], pinned = session('quill', 'codex=gpt-test', { route: { kind: 'agent_session', target_id: 'codex=gpt-test', credential_profile_id: 'quill@private.test' } });
+    const options = { items: [pinned], ctx: { setLiteralTitle: (title) => titles.push(title) } };
+    await open(t, 'agents/quill', options);
+    assert.match(titles.at(-1), /quill@private\.test/);
+    await open(t, 'agents/new', { ctx: { setLiteralTitle: () => assert.fail('a new agent has no name yet') } });
+});
+
 test('translated chrome and live in-flight switch differences do not force full repaint or clobber translations', async (t) => {
     const env = setup(t);
     const items = [api('r1', 'vendor/model-a', { review_eligible: true }), api('r2', 'vendor/model-a', { review_eligible: true })];

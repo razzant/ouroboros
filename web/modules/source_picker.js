@@ -26,6 +26,7 @@ function updateSourceRows(select, list, rows) {
             rows.set(key, row);
         }
         if (row.textContent !== option.label) row.textContent = option.label;
+        row.toggleAttribute('data-i18n-authored', option.hasAttribute('data-i18n-authored'));  // a key's or an account's own name
         row.setAttribute('aria-selected', String(option.selected));
         row.setAttribute('aria-disabled', String(Boolean(disabled)));
         row.dataset.sourceValue = option.value;
@@ -92,8 +93,9 @@ function bindSourcePicker(select) {
         const label = select.getAttribute('aria-label') || 'Source';
         button.setAttribute('aria-label', label);
         list.setAttribute('aria-label', label);
-        const name = select.selectedOptions[0]?.label || label;
+        const chosen = select.selectedOptions[0], name = chosen?.label || label;
         if (button.textContent !== name) button.textContent = name;
+        button.toggleAttribute('data-i18n-authored', Boolean(chosen?.hasAttribute('data-i18n-authored')));
         button.disabled = select.disabled;
         button.hidden = select.hidden;
         if (!list.isConnected) return;
