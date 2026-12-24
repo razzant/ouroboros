@@ -135,6 +135,7 @@ OUTCOMES = [  # (outcome, reason_code, settled_status): every closed producer fa
     ("", KNOWN_CAUSE, "cancelled"),
     ("", "unlisted_supervisor_cause", "cancelled"),
     ("already settled as failed before the stop (result preserved)", "", "Failed "),
+    ("already settled as stopped before the stop (result preserved)", "", "failed"),
     ("completed before the stop (result preserved)", "", "completed"),
     ("cancelled by Stop now", "", "cancelled"),
     ("finished early", "", "completed"),
@@ -209,10 +210,11 @@ def test_only_closed_producers_type_the_outcome_and_anything_else_stays_one_lite
     unlisted, _ = receipt("", "unlisted_supervisor_cause")
     raw = unlisted["progress_meta"]["notice"]["lines"][0][2]
     assert raw == {"template": "{cause}.", "values": {"cause": "unlisted_supervisor_cause"}}, "a raw code is no term"
-    settled, _ = receipt("already settled as failed before the stop (result preserved)", settled="Failed ")
-    status = settled["progress_meta"]["notice"]["lines"][0][1]
-    assert status["terms"] == {"status": {"text": "Failed", "code": "task.headline.error"}}
-    assert status["values"]["status"] == "failed"
+    for word, code in (("failed", "error"), ("stopped", "cancelled")):  # a failed lifecycle, by the word its card says
+        settled, _ = receipt(f"already settled as {word} before the stop (result preserved)", settled="Failed ")
+        status = settled["progress_meta"]["notice"]["lines"][0][1]
+        assert status["terms"] == {"status": {"text": word.capitalize(), "code": f"task.headline.{code}"}}
+        assert status["values"]["status"] == word
     unknown, _ = receipt("already settled as future_status before the stop (result preserved)", settled="future_status")
     unknown_status = unknown["progress_meta"]["notice"]["lines"][0][1]
     assert "terms" not in unknown_status and unknown_status["values"]["status"] == "future_status"

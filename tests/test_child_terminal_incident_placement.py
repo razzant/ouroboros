@@ -182,7 +182,7 @@ def test_root_salvage_row_stays_an_ordinary_system_row_end_to_end(tmp_path, monk
 
 
 @pytest.mark.parametrize("task", [CHILD_TASK, {"id": "root-1", "chat_id": 1}], ids=["child", "root"])
-@pytest.mark.parametrize("status, phase", [("failed", "error"), ("cancelled", "cancelled"), ("completed", "done")])
+@pytest.mark.parametrize("status, phase", [("failed", "cancelled"), ("cancelled", "cancelled"), ("completed", "done")])
 def test_a_host_notice_ends_its_task_on_replay_as_the_stored_result_did(tmp_path, monkeypatch, task, status, phase):
     """The host's own final (``host_notice``) is the one untyped System row a task's terminal producer writes, and with no
     other row of that task on the page it is the row that ends it: as the stored result ended, never a bare Done (#4549)."""

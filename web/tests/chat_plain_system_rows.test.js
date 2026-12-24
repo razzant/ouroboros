@@ -906,14 +906,14 @@ test('the legacy-memory notice reads in the install language; other plain system
 
 
 // Owner 1A/2A (21.10; docs/DESIGN.md "Project completion mirror"): Main's row for a Project ending with no authored
-// answer reads as the work, its true outcome and its cause, then the labelled preserved output; the Project is named
+// answer reads as the work, its true outcome and its cause on one line, then the labelled preserved output; the Project is named
 // once, by its reference; a typed cause with no sentence yet says so and keeps its exact code in the row's details.
-const ENDING_NOTICE = { neutral: false, detail: 'example_new_reason.', phase: 'error',
+const ENDING_NOTICE = { neutral: false, detail: 'example_new_reason.', phase: 'cancelled',
     salvage: 'Preserved intermediate output (not a final answer): Two update scenarios remain unchecked.',
     cause: 'The recorded reason has no description yet.', undescribed: ['example_new_reason'] };
 const ENDING_ROW = { ...PLAIN_ROW, task_id: 'ended-root', delivery_id: 'project-completion:ended-root', task_name: 'Ship release',
     status: 'failed', completion_reason: 'example_new_reason.', completion_notice: ENDING_NOTICE,
-    content: `Launch › Ship release · Failed\nexample_new_reason. ${ENDING_NOTICE.salvage}` };
+    content: `Launch › Ship release · Stopped\nexample_new_reason. ${ENDING_NOTICE.salvage}` };
 const elements = (node) => node.children.filter((child) => child.nodeType !== 3);
 // Its one reference opens the work it ended there (DESIGN "Project completion mirror"; app.js `landOnAnswer`).
 const LAUNCH_WORK = { ...LAUNCH_REFERENCE, spoken: 'Open this work in Launch' };
@@ -925,42 +925,43 @@ function renderEnding(row, role = 'system') {
     return { prior, instance: made.instance, bubble: findBubble(role) };
 }
 
-test('a no-answer ending reads as its work, true outcome and cause; the Project once; the exact code in details', () => {
+test('a no-answer ending reads as its work, true outcome and cause on one line; the Project once; the exact code in details', () => {
     const { prior, instance, bubble } = renderEnding(ENDING_ROW);
     try {
         const message = bubble.querySelector('.message');
         assert.ok(message.classList.contains('project-ending'));
-        const [head, cause, details, salvage] = elements(message);
-        const [title, outcome] = elements(head);
-        assert.deepEqual([title.textContent, outcome.textContent, outcome.dataset.tone], ['Ship release', 'Failed', 'error']);
+        const [head, details, salvage] = elements(message);
+        const [title, outcome, cause] = elements(head);
+        assert.deepEqual([title.textContent, outcome.textContent, outcome.dataset.tone], ['Ship release', 'Stopped', 'neutral']);
+        assert.equal(head.children.map((node) => node.textContent).join(''), `Ship release Stopped · ${ENDING_NOTICE.cause}`);
         assert.ok(outcome.classList.contains('ui-status'), 'the status sentence: its word and dot');
         assert.equal(cause.textContent, ENDING_NOTICE.cause);
         assert.equal(details.tagName, 'DETAILS');
         assert.deepEqual(elements(details).map((node) => [node.tagName, node.textContent]),
             [['SUMMARY', 'Recorded details'], ['P', 'Recorded reason: example_new_reason']]);
         assert.equal(salvage.textContent, ENDING_NOTICE.salvage, 'preserved output stays labelled, never an answer');
-        const words = [head, ...elements(head), cause, ...elements(details), salvage].map((node) => node.textContent).join('\n');
+        const words = [head, ...elements(head), ...elements(details), salvage].map((node) => node.textContent).join('\n');
         assert.doesNotMatch(words, /Launch/, 'the Project is named once, by its reference');
         assert.doesNotMatch(cause.textContent, /example_new_reason/, 'the line never shows the raw code');
         const actions = bubble.children.find((node) => node.classList.contains('system-message-actions'));
         assert.equal(bubble.children.indexOf(actions), bubble.children.indexOf(message) + 1);
         assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_WORK);
         // Display only: the bubble was built from the canonical text, which Copy keeps.
-        assert.match(bubble.innerHTML, /Launch › Ship release · Failed\nexample_new_reason\./);
+        assert.match(bubble.innerHTML, /Launch › Ship release · Stopped\nexample_new_reason\./);
         assert.ok(bubble.querySelector('.chat-message-copy'));
     } finally { instance.destroy(); restoreDom(prior); }
 });
 
 test('an ending without the typed view keeps its retained text, never re-read into fields', () => {
     for (const row of [
-        { ...ENDING_ROW, completion_notice: { neutral: false, detail: 'example_new_reason.', phase: 'error', salvage: ENDING_NOTICE.salvage } },
+        { ...ENDING_ROW, completion_notice: { neutral: false, detail: 'example_new_reason.', phase: 'cancelled', salvage: ENDING_NOTICE.salvage } },
         { ...ENDING_ROW, task_name: '' },
         { ...ENDING_ROW, completion_notice: { ...ENDING_NOTICE, phase: 'working' } },
     ]) {
         const { prior, instance, bubble } = renderEnding(row);
         try {
             assert.equal(bubble.querySelector('.message').classList.contains('project-ending'), false);
-            assert.match(bubble.innerHTML, /Launch › Ship release · Failed\nexample_new_reason\./);
+            assert.match(bubble.innerHTML, /Launch › Ship release · Stopped\nexample_new_reason\./);
             assert.equal(bubble.querySelector('.project-ending-details'), null);
             const actions = bubble.children.find((node) => node.classList.contains('system-message-actions'));
             assert.deepEqual(referenceShape(actions.children[0]), LAUNCH_WORK);

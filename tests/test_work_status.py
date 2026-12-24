@@ -422,14 +422,16 @@ def test_the_work_row_and_resume_answer_name_the_recorded_refusal(record, words)
 
 
 def test_the_word_beside_finalizing_follows_the_cards_status_fold():
-    """``shown_outcome`` says the stored lifecycle except where the card's fold reads otherwise: a delivered adopted
-    answer is ``completed`` there as on its card, one still owed stays ``failed``, an author's stop is ``cancelled``."""
+    """``shown_outcome`` says the card's own word in lifecycle terms: a delivered adopted answer is ``completed``, one
+    still owed and any other work cut off ``cancelled``, as an author's stop; ``failed`` is only a rejected result."""
     cut = {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}}
     adopted = lambda answer: {"status": "failed", "reason_code": "finalization_incomplete", "outcome_axes": cut,  # noqa: E731
                               "terminal_origin": "model_final", "finalization_recovery": {"answer": answer}}
     assert ws.shown_outcome(adopted("delivered")) == "completed"
-    assert ws.shown_outcome(adopted("owed")) == "failed"
-    assert ws.shown_outcome({"status": "failed", "reason_code": "worker_crash_signal"}) == "failed"
+    assert ws.shown_outcome(adopted("owed")) == "cancelled"
+    assert ws.shown_outcome({"status": "failed", "reason_code": "worker_crash_signal"}) == "cancelled"
+    rejected = {"objective": {"status": "fail", "source": "task_acceptance_review"}}
+    assert [ws.shown_outcome({"status": status, "outcome_axes": rejected}) for status in ("completed", "failed")] == ["failed"] * 2
     assert ws.shown_outcome({"status": "completed", "outcome_axes": _AUTHOR_STOP_AXES, "result": "partial"}) == "cancelled"
     assert ws.shown_outcome({"status": "completed"}) == "completed" and ws.shown_outcome({"status": "running"}) == "running"
 
