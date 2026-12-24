@@ -1,0 +1,132 @@
+{
+  "id": "data",
+  "name": ["Данные: хранение, перенос, удаление", "Data: storage, backup, and removal"],
+  "sub": [
+    "Где лежат файлы Ouroboros, как проверить объём на диске, очистить и перенести данные.",
+    "Where Ouroboros stores files, how to check disk space, clean up, and move data."
+  ],
+  "min": 3,
+  "what": [
+    "Папка данных Ouroboros — это хранилище настроек, памяти, истории чатов и журналов, которое лежит отдельно от папок ваших проектов. На странице `Storage` видно, что занимает место на диске, и можно удалить временные папки. Для полной очистки есть сброс данных.",
+    "Ouroboros stores settings, memory, chat history, and logs separately from your project folders. `Storage` measures disk usage and safely clears finished temporary folders. A full reset option clears app data cleanly."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Нужно проверить, сколько места на диске занимают история, журналы и копии задач.",
+      "You want to check how much disk space history, logs, and temporary copies use."
+    ],
+    [
+      "Пора очистить старые рабочие папки задач или настроить срок их хранения.",
+      "You want to remove old task work folders or change how long they are kept."
+    ],
+    [
+      "Вы переносите Ouroboros на другой компьютер, делаете копию или удаляете программу.",
+      "You are moving Ouroboros to another computer, backing up, or removing the app."
+    ]
+  ],
+  "table": {
+    "title": ["Где хранятся данные Ouroboros", "Where Ouroboros stores data"],
+    "head": [
+      ["Система", "System"],
+      ["Где лежат данные", "Where the data is"]
+    ],
+    "rows": [
+      [
+        ["macOS", "macOS"],
+        ["`~/Ouroboros/data`", "`~/Ouroboros/data`"]
+      ],
+      [
+        ["Windows", "Windows"],
+        ["`~\\Ouroboros\\data` в папке пользователя", "`~\\Ouroboros\\data` in your user folder"]
+      ],
+      [
+        ["Linux", "Linux"],
+        ["`~/Ouroboros/data`", "`~/Ouroboros/data`"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Посмотрите, что занимает место", "See what takes space"],
+      "p": [
+        "Откройте `Dashboard` → `Storage` и нажмите `Measure sizes` (потом кнопка называется `Refresh sizes`). Программа посчитает, сколько занимают записи моделей, история, временные папки задач и движок, и ничего не удалит.",
+        "Open `Dashboard` → `Storage` and click `Measure sizes` (later the button is called `Refresh sizes`). Ouroboros counts model records, history, temporary task folders and the engine, and deletes nothing."
+      ]
+    },
+    {
+      "t": ["Освободите место от временных папок", "Free space"],
+      "p": [
+        "В блоке `Cleanup` задайте срок хранения в днях или нажмите `Check for files to remove`. В окне проверки посмотрите список безопасных для удаления папок и нажмите `Remove`.",
+        "Under `Cleanup`, set how many days to keep finished work, or click `Check for files to remove`. Review the safe list in the preview and click `Remove`."
+      ]
+    },
+    {
+      "t": ["Сделайте копию или перенесите данные", "Move to another computer or back up"],
+      "p": [
+        "Сначала закройте Ouroboros или остановите [[remote|сервер]]. Скопируйте из `~/Ouroboros` папку `data`, а с ней `projects` и `Deliverables`: в них ваши проекты и готовые файлы. Проекты и файлы из других папок скопируйте отдельно.",
+        "Quit Ouroboros or stop the [[remote|server]] first so files do not change mid-copy. From `~/Ouroboros`, copy `data`, and with it `projects` and `Deliverables`: they hold your projects and finished files. Copy projects and files kept in other folders separately."
+      ]
+    },
+    {
+      "t": ["Сбросьте данные и удалите программу", "Remove Ouroboros"],
+      "p": [
+        "Чтобы очистить чаты, память и настройки перед удалением, откройте `Settings` → `Host computer` → `About` и нажмите `Reset all data…`. Затем удалите программу и папки `data` и `repo` внутри `~/Ouroboros`, а `projects` и `Deliverables` оставьте: там ваши файлы.",
+        "To wipe chats, memory, and settings first, open `Settings` → `Host computer` → `About` and click `Reset all data…`. Then remove the app and the `data` and `repo` folders inside `~/Ouroboros`, but keep `projects` and `Deliverables`: your files are there."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Никогда не удаляйте и не копируйте файлы настроек, памяти и переписки при запущенном Ouroboros. Сначала полностью закройте программу.",
+      "Never delete or copy settings, memory, or chat files while Ouroboros is running. Quit the program completely first."
+    ],
+    [
+      "Ни очистка по сроку, ни `Reset all data…` не удаляют ваши папки проектов и репозитории Git (папки с историей кода). Старые заметки проектов при сбросе убираются в отдельную папку внутри данных.",
+      "Neither automatic cleanup nor `Reset all data…` deletes your project folders or Git repositories (code history folders). Earlier project notes are set aside inside the data folder on reset."
+    ],
+    [
+      "В окне проверки разделы `Choose groups…` и `Choose files…` по умолчанию не отмечены. Они навсегда удаляют сохранённые черновики проверок и крупные файлы задач.",
+      "Extra options in `Choose groups…` and `Choose files…` start unchecked because they permanently delete saved reviewer drafts and heavy output files."
+    ],
+    [
+      "Журналы событий хранятся в `~/Ouroboros/data/logs/` и открываются в `Dashboard` → `Logs`. Ouroboros не отправляет отчёты о работе на внешние серверы.",
+      "Event logs live in `~/Ouroboros/data/logs/` and appear in `Dashboard` → `Logs`. Ouroboros sends no usage reports or telemetry."
+    ],
+    [
+      "Перед удалением программы выключите `Start when I sign in`. Не удаляйте папку `~/Ouroboros` целиком: рядом с данными в ней лежат ваши проекты (`projects`) и готовые файлы (`Deliverables`).",
+      "Before removing the app, turn off `Start when I sign in`. Do not delete the whole `~/Ouroboros` folder: beside the data it holds your projects (`projects`) and finished files (`Deliverables`)."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Временные папки не попадают в список на удаление", "Temporary folders are not listed for removal"],
+      "a": [
+        "Задача ещё идёт, в папке есть несохранённые правки, стоит блокировка Git или вы сами закрепили эту папку. Причина указана в `Not included, and why` в окне проверки.",
+        "Work is still running, unique edits are unsaved, Git is locked, or you pinned the folder. Check the reason shown under `Not included, and why` in the preview."
+      ]
+    },
+    {
+      "q": [
+        "Удаление в `Storage` прерывается с ошибкой об устаревшем списке",
+        "Removal in `Storage` fails saying the preview is outdated"
+      ],
+      "a": [
+        "Пока вы смотрели список, фоновая работа изменила папки. Нажмите `Check again`, чтобы обновить список перед удалением.",
+        "Background work changed folders after the preview ran. Click `Check again` to build a fresh list before removing."
+      ]
+    },
+    {
+      "q": ["Сброс всех данных прервался на перезапуске", "Resetting all data was interrupted partway through"],
+      "a": [
+        "Очистка остановилась при перезапуске программы. Откройте `Settings` → `Host computer` → `About` и запустите `Reset all data…` ещё раз, чтобы завершить очистку.",
+        "The reset stopped during restart. Open `Settings` → `Host computer` → `About` and run `Reset all data…` once more to finish cleanup."
+      ]
+    }
+  ],
+  "rel": ["memory", "project", "updates", "help"],
+  "keys": [
+    "место на диске, кэш, бэкап, миграция, деинсталляция, каталог, корзина, вес",
+    "cache, migrate, retention, footprint, purge, delete files, folder path"
+  ]
+}

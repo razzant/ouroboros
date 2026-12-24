@@ -69,6 +69,8 @@ INDEXABLE = {
     "/paper/": SITE / "paper" / "index.html",
     "/community/": SITE / "community" / "index.html",
     "/install/": SITE / "install" / "index.html",
+    "/guide/": SITE / "guide" / "index.html",
+    "/guide/ru/": SITE / "guide" / "ru" / "index.html",
     "/benchmarks/": SITE / "benchmarks" / "index.html",
     "/benchmarks/frontierharness/": SITE / "public" / "benchmarks" / "frontierharness" / "index.html",
     "/history/first-48-hours/": SITE / "history" / "first-48-hours" / "index.html",

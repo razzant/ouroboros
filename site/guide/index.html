@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script>
+    // Russian for a reader who chose it here before, or has chosen nothing and reads the web in Russian; the EN button adds "?en"
+    let chosen = null;
+    try { chosen = localStorage.getItem("ouroboros-guide-lang"); } catch { /* private mode */ }
+    if (!new URLSearchParams(location.search).has("en") && (chosen || navigator.language).startsWith("ru")) location.replace("/guide/ru/" + location.search + location.hash);
+    // every lesson also stands below as plain text; it is hidden only if the page's script has come to life
+    document.documentElement.classList.add("js");
+    addEventListener("load", () => { if (!document.documentElement.classList.contains("live")) document.documentElement.classList.remove("js"); });
+  </script>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Ouroboros guide: install it, set it up, put it to work</title>
+  <meta name="description" content="The user guide of Ouroboros, an open-source AI agent on your computer: installation, models and accounts, projects and tasks, Telegram and Slack, scheduled work, spending limits and troubleshooting, step by step.">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <link rel="canonical" href="https://ouroboros-agent.ai/guide/">
+  <link rel="alternate" hreflang="en" href="https://ouroboros-agent.ai/guide/">
+  <link rel="alternate" hreflang="ru" href="https://ouroboros-agent.ai/guide/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://ouroboros-agent.ai/guide/">
+  <meta name="theme-color" content="#ffffff">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Ouroboros">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
+  <meta property="og:title" content="Ouroboros guide: install it, set it up, put it to work">
+  <meta property="og:description" content="The user guide of Ouroboros, an open-source AI agent on your computer: installation, models and accounts, projects and tasks, Telegram and Slack, scheduled work, spending limits and troubleshooting, step by step.">
+  <meta property="og:url" content="https://ouroboros-agent.ai/guide/">
+  <meta property="og:image" content="https://ouroboros-agent.ai/guide/og-en.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Ouroboros user guide">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Ouroboros guide: install it, set it up, put it to work">
+  <meta name="twitter:description" content="The user guide of Ouroboros, an open-source AI agent on your computer: installation, models and accounts, projects and tasks, Telegram and Slack, scheduled work, spending limits and troubleshooting, step by step.">
+  <meta name="twitter:image" content="https://ouroboros-agent.ai/guide/og-en.png">
+  <meta name="twitter:image:alt" content="The Ouroboros user guide">
+  <link rel="icon" href="/assets/icon_1024.png" type="image/png">
+  <link rel="preload" href="/fonts/Inter-Black.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/Inter-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/Inter-ExtraBold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/src/guide/guide.css">
+</head>
+<body>
+  <a class="skip" href="#lessons">Skip to the lessons</a>
+  <div id="guide">
+<!-- wall -->
+  </div>
+  <div class="plain">
+<!-- lessons -->
+  </div>
+  <script type="application/json" id="guide-data"><!-- words --></script>
+  <script type="module" src="/src/guide/guide.js"></script>
+</body>
+</html>

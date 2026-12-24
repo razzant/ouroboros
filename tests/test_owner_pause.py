@@ -216,9 +216,11 @@ def test_the_tree_turns_paused_only_when_no_member_runs_and_sent_work_settled(tm
 def test_resume_observes_without_stop_and_the_fence_reopens_where_the_root_starts(tmp_path, monkeypatch):
     """The Resume re-reads custody WITHOUT a stop request; the fence stays closed
     after the grant and reopens only when the resumed root consumes it. A grant
-    revoked before it ran (a restart) leaves the tree fenced."""
+    revoked before it ran (a restart) leaves the tree fenced. The start built in
+    between reads its memory in a job of its own, told to with that grant."""
     from ouroboros import budget_pause, owner_pause
     from supervisor.events_budget import install_exact_budget_pause
+    from tests._memory_view_context import start_view_facts
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
@@ -255,6 +257,9 @@ def test_resume_observes_without_stop_and_the_fence_reopens_where_the_root_start
     assert [task["id"] for task in sent] == ["solo"]
     assert owner_pause.read_fence(tmp_path, "solo")["state"] == owner_pause.FENCE_PAUSED
     handoff = sent[0]["_budget_pause_resume"]
+    assert start_view_facts(monkeypatch, tmp_path, dict(sent[0])).get("peak_bytes", 0) > 0
+    ungranted = {key: value for key, value in sent[0].items() if key != "_budget_pause_resume"}
+    assert "OwnerPauseRefused" in start_view_facts(monkeypatch, tmp_path, ungranted)["captured_here"]
     loop_ctx, limit_ctx = _loop_ctx(tmp_path, "solo")
     loop_ctx.budget_pause_resume = handoff
     state_blob = budget_pause.load_budget_pause(loop_ctx)
