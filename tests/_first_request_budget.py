@@ -63,7 +63,8 @@ def measure(tmp_root):
     disk = {"observed_at": "2026-01-01T00:00:00Z", "free_bytes": 100_000_000_000, "free_gb": 100.0}
     for name, reading, still in (("utils", "utc_now_iso", lambda *_a, **_kw: "2026-01-01T00:00:00.000000+00:00"),
                                  ("stay_awake", "on_mains", lambda: True),
-                                 ("context_runtime_facts", "disk_view", lambda *_a, **_kw: disk)):
+                                 ("context_runtime_facts", "disk_view", lambda *_a, **_kw: disk),
+                                 ("context_fit", "_route_calibration_ratio", lambda *_a, **_kw: 1.0)):
         try:
             module = importlib.import_module(f"ouroboros.{name}")
         except ImportError:  # a base from before this fact does not state it
@@ -71,7 +72,7 @@ def measure(tmp_root):
         getattr(module, reading)  # renamed since: an error, never a pin that holds nothing
         setattr(module, reading, still)
 
-    from ouroboros import context, context_fit, llm_messages, loop, loop_messages, send_clock
+    from ouroboros import context, llm_messages, loop, loop_messages, send_clock
     from ouroboros.context_measurement import measure_main_fit
     from ouroboros.memory import Memory
     from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
@@ -103,8 +104,6 @@ def measure(tmp_root):
         {"model": "openai/gpt-5.4", "provider": "openrouter"},
         SimpleNamespace(route_fp="ratchet-route", status="asserted", stale=False, window_tokens=1_000_000),
     )
-    context_fit._route_calibration_ratio = lambda *_a, **_kw: 1.0
-
     results = {}
     with task_settings_scope(snapshot):
         core = context._capture_context_core(env, memory, task, None, ctx, tool_registry=reg)
