@@ -510,13 +510,15 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
     the acting effort (``_forced_physical_context``). True when fitted or made plain here; ordinary work that follows
     a priced candidate never sent refits its own round's route from the loop's plan (``loop_routes.bind_round_route``)."""
     from ouroboros.loop_routes import ordinary_view
+    from ouroboros.window_learning import overfills
 
     tools = getattr(ctx, "tools", None)
     tools_ctx = getattr(tools, "_ctx", None)
     plan = getattr(tools_ctx, "context_fit_plan", None)
     if restored := getattr(plan, "first_contact_normal", None) is not None:  # Wrap up before a hint's first send
         plan = ordinary_view(plan, tools_ctx, ctx.messages)  # is priced and sent plain: no gate here checks its scope
-    if plan is None or _plan_for_acting_route(plan, ctx, ctx.active_effort):
+    mode = getattr(tools_ctx, "active_context_mode", None)
+    if plan is None or _plan_for_acting_route(plan, ctx, ctx.active_effort) and not overfills(ctx, plan, mode):
         return restored
     try:
         from ouroboros.model_slots import acting_model_role, task_model_binding
@@ -531,7 +533,7 @@ def _bind_forced_route(ctx: _RoundLimitContext) -> bool:
             tool_schemas=list(getattr(ctx, "tool_schemas", None) or []), model_role=role, credential_profile_id=account,
             model_route=_conversation_account(tools_ctx, ctx.messages, role, account), route_is_preference=True,
             **({"load_window_binding": binding} if (binding := getattr(tools_ctx, "_restored_native_load_window", None)) else {}),
-            start_mode=getattr(tools_ctx, "active_context_mode", None), reasoning_effort=ctx.active_effort,
+            start_mode=mode, reasoning_effort=ctx.active_effort,
             long_to_nano=True)  # a wrap-up has no pass to make room: its view goes as short as its window asks, as it always did
     except Exception:
         log.debug("Forced rail kept the restored plan of another route", exc_info=True)

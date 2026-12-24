@@ -283,6 +283,7 @@ def test_one_eighth_beside_a_low_start_decides_both_ways_to_the_token_and_never_
             output_reserve=65_536, tool_schemas=[], start_mode="low", current_messages=rows[:2]).initial_mode
 
     holds, edge = _edge(narrow)
+    assert _edge(start)[1] == edge  # the question of a start: nothing the work's present form left out answers it
     between = edge + edge // 12
     assert (bare(edge - 1, 0), bare(edge, 1), bare(between, 2), plan_on(between).initial_mode) == ("low", "low", "nano", "low")
     for window, form in ((edge - 1, "nano"), (edge, "low"), (between, "low")):
@@ -325,17 +326,20 @@ def test_a_count_that_moves_by_a_hair_at_the_edge_turns_no_work_back_and_forth(t
 
 
 def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tmp_path, monkeypatch):
-    """A route that holds a Low start keeps a work too long for it in Low: its own rows are what yields. Only the last
-    try of a walk (``long_to_nano``) stands it in Nano for its length, and then a return waits for that length: the same
+    """A route that holds a Low start keeps a work too long for it in Low: its own rows are what yields. Only a wrap-up
+    (``long_to_nano``) or a round's last step stands it in Nano for its length, and then a return waits for that length: the same
     transcript or a longer one is not asked about, a shorter one that still leaves no start's room stays with its new
     length on record, and one that does goes on in Low. The work never loses the one form it is answered in."""
     from ouroboros.loop_model_call import _rebind_context_fit_plan
     from ouroboros.tools.registry import ToolRegistry
-    from ouroboros.window_learning import low_unasked
+    from ouroboros.window_learning import low_unasked, only_long
 
     start, rows = _started(tmp_path, monkeypatch, words=200_000)  # 250,000 tokens of words nothing may take away
-    kept, mode = _on_window(tmp_path, monkeypatch, start, list(rows), 300_000, "max", "kept")
+    kept, mode = _on_window(tmp_path, monkeypatch, start, long := list(rows), 300_000, "max", "kept")
     assert (mode, kept.low_start) == ("low", True)
+    floor = kept.projection("low").memory_facts["floor"]  # a real Low, told as one, not my human's Max under its name
+    assert (kept.initial_mode, floor["mode"], floor["mode_switch"]["to"]) == ("low", "low", "low")
+    assert "Low, temporarily, for the window; my human's mode is Max." in json.dumps(long[0])
     registry = ToolRegistry(repo_dir=tmp_path / "last", drive_root=tmp_path / "last")
 
     def again(plan, transcript, mode, **kwargs):  # the same route once more
@@ -345,6 +349,7 @@ def test_a_work_only_its_length_took_to_nano_comes_back_when_that_length_fits(tm
     alone, mode = again(start, rows, "max", long_to_nano=True)
     assert (mode, alone.low_start) == ("nano", True)
     assert not low_unasked(alone, {}, rows) and not low_unasked(alone, {}, [*rows, {"role": "user", "content": "more"}])
+    assert only_long(alone, kept) and not only_long(alone, replace(kept, route_fp="the same model on another account"))
     shorter = [rows[0], {"role": "user", "content": "word " * 170_000}]
     assert low_unasked(alone, {}, shorter)
     stays, mode = again(alone, shorter, "nano")
@@ -924,6 +929,22 @@ def test_a_word_that_breaks_the_last_step_off_finds_the_round_in_the_view_the_st
     monkeypatch.setattr(loop, "_call_round_model", observed)
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
     assert calls[broken[0]] == ("primary", "nano", True) and (sent[-1].model, sent[-1].mode) == ("small", "nano")
+
+
+@pytest.mark.parametrize("words,form", [(180_000, "nano"), (60_000, "max")])
+def test_a_wrap_up_on_the_model_my_last_turn_chose_takes_the_form_that_window_asks(long_work, monkeypatch, words, form):
+    """On my last allowed turn I move a work from 1,000,000 tokens to a model of 300,000. No ordinary request follows there,
+    so nothing shortens the view it is bound to: too long for it, the wrap-up goes out in Nano and its reply is kept; one
+    that fits goes as it stands."""
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    work = long_work.begin(1_000_000, words=words)
+
+    def turn(size, kwargs):
+        if size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > loop_world.WINDOWS[kwargs["model"]]:
+            _too_long()
+
+    sent = work.live(turn, loop_world._move("small"), loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent] == [("primary", "max"), ("small", form)] and "[ROUND_LIMIT]" in sent[-1].text
 
 
 def test_the_leave_to_go_past_the_estimate_is_the_asked_routes_alone(tmp_path):

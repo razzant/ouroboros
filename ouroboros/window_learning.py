@@ -182,12 +182,17 @@ def holds_low_start(plan, record, window_tokens, *, ratio, output_reserve, reaso
     turns no work back and forth. The fit itself answers, on the start's own rows and never on the transcript, so the answer
     is the same however long the work grew. ``rows``: the same question of this transcript, for a work only its length took
     to Nano. ``record``: the window's stated limits, else ``window_tokens`` is the frame."""
+    from ouroboros.context_measurement import MinimumViewUnfit
+
     total = record.total_equivalent if record is not None else window_tokens
     start = replace(plan, low_projection=replace(plan.low_projection, continuation_messages_json=None))
-    return start.reproject_for_route(
-        window_tokens=total - _work_room(record, total) - math.ceil(plan.core.required_book_tokens() * ratio),
-        known_window=True, ratio=ratio, output_reserve=output_reserve, start_mode="low", reasoning_effort=reasoning_effort,
-        current_messages=rows, **tools).initial_mode == "low"
+    try:
+        return start.reproject_for_route(
+            window_tokens=total - _work_room(record, total) - math.ceil(plan.core.required_book_tokens() * ratio),
+            known_window=True, ratio=ratio, output_reserve=output_reserve, start_mode="low", reasoning_effort=reasoning_effort,
+            current_messages=rows, anew=True, **tools).initial_mode == "low"
+    except MinimumViewUnfit:  # not even a Nano start
+        return False
 
 
 def _low_room(plan, record, ratio, rows=None) -> int:
@@ -221,7 +226,7 @@ def started_in_nano(record, reserve, ratio) -> dict:
 
 def only_long(shown, plan) -> bool:
     """``shown``, the plan of the view a work goes on from, stands in Nano for its length alone, on this very route."""
-    return bool(shown.low_room is not None and shown.low_start and (shown.model, shown.provider) == (plan.model, plan.provider))
+    return bool(shown.low_room is not None and shown.low_start and shown.route_fp == plan.route_fp)
 
 
 def low_unasked(plan, usage, rows, read=lambda: False) -> bool:
@@ -290,6 +295,14 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
         return HEARD
     ctx.past_estimate = measurement.route_fp
     return ASKED
+
+
+def overfills(ctx, plan, mode) -> bool:
+    """Whether the view a wrap-up is bound to overfills its known window above Nano: no pass shortens a forced send."""
+    from ouroboros.context_measurement import measure_main_context_view
+
+    return "nano" not in (mode, plan.preferred_mode) and bool(measure_main_context_view(
+        plan, ctx.messages, ctx.tool_schemas or [], mode or "max", ctx.active_effort, "", ctx.accumulated_usage).get("predicted_capacity_miss"))
 
 
 def nano_notice(plan, task_id):

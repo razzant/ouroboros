@@ -625,9 +625,9 @@ def _rebind_context_fit_plan(
     if not held:
         trials, fitted, carried = terms(start_mode or preferred)
 
-    def fit(**memory):  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
+    def fit(start=begin, **memory):  # the shown view kept while this route admits it (``WindowRecord.admitted``), else narrowed
         return on_route.reproject_for_route(
-            window_tokens=window.total_equivalent, known_window=window.usable is not None, admitted=True, start_mode=begin,
+            window_tokens=window.total_equivalent, known_window=window.usable is not None, admitted=True, start_mode=start,
             measured_input_tokens=carried, input_anchor=anchor if carried is not None else None, current_messages=messages,
             room_if_narrowed=True, restoring_held=restoring_held, long_to_nano=long_to_nano, to_nano=to_nano, anew=bool(held),
             choose_level=form_replay(tools._ctx, plan) if route_is_preference or held else None,  # a restore, a return keep my forms
@@ -639,7 +639,8 @@ def _rebind_context_fit_plan(
         schemas, note = trials(mode).price() if trials else (tool_schemas, [])
         if _measure_main_context_view(rebound, [*rebound.reproject_transcript(messages, mode), *note], schemas, mode, shape["reasoning_effort"],
                                       "", getattr(tools._ctx, "_accumulated_usage", None)).get("predicted_capacity_miss"):
-            rebound = replace(fit(tellings_only=True), low_start=True)  # too long for this route: its rows pay before my memory goes below a telling
+            rebound = replace(fit(mode, tellings_only=True, books_rung=begin == "max" and map_at_parts(rebound.projection(mode))),
+                              low_start=True)  # too long for this route: its rows pay before my memory goes below a telling
     if mode == "nano" != preferred and (to_nano or window.usable is not None):
         rebound = in_nano(rebound, window, fitted["ratio"], messages if length else None)
     shown = messages[0] if messages else None
