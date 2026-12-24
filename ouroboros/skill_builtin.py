@@ -60,14 +60,18 @@ def bundled_skills_dir() -> pathlib.Path:
 
 def builtin_trust(settings: Optional[Dict[str, Any]] = None) -> str:
     """The built-in source's trust: its row in the source list (while no list is saved, the derived row
-    follows ``OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS``, as does a saved list without a built-in row). ``settings``:
+    follows ``OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS``, as does a saved list without a built-in row; where the list
+    holds something that can't be used, that may be this very row, and nobody gave it trust). ``settings``:
     a document the caller already read (strictly), so both answers come from that one read."""
-    from ouroboros.config import get_trust_native_seeded_skills
-    from ouroboros.skill_sources import BUILTIN_ID, _flag, load_sources, source_by_id
+    from ouroboros.config import get_trust_native_seeded_skills, load_settings
+    from ouroboros.skill_sources import BUILTIN_ID, _flag, load_sources, source_by_id, sources_problem
 
-    row = source_by_id(load_sources(settings), BUILTIN_ID)
+    view = load_settings() if settings is None else settings
+    row = source_by_id(load_sources(view), BUILTIN_ID)
     if row is not None:
         return str(row["trust"])
+    if sources_problem(view):
+        return "review"
     if settings is not None:
         return "trusted" if _flag(settings, "OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS", "true") else "review"
     return "trusted" if get_trust_native_seeded_skills() else "review"

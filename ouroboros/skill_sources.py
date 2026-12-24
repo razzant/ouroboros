@@ -28,7 +28,7 @@ import pathlib
 import re
 import stat
 import urllib.parse
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _BAD_REF_RE = re.compile(r"^[-+]|\.\.|@\{|[\s:~^?*\[\\\x00-\x1f\x7f]")
 _SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$")
 _MAX_SOURCES = 64
+_FIELDS = frozenset({"id", "name", "kind", "trust", "confirmed", "managed", "url", "ref", "commit", "path", "part"})
 
 
 class SkillSourceError(ValueError):
@@ -318,8 +319,11 @@ def normalize_source(row: Any) -> Dict[str, Any]:
     return out
 
 
-def parse_sources(raw: Any) -> List[Dict[str, Any]]:
-    """Validate a whole list (JSON text or a list); ids are unique."""
+def _saved_items(raw: Any) -> Optional[List[Any]]:
+    """The saved list exactly as it is stored (JSON text or a list), None while none is saved; ``SkillSourceError``
+    when the value is no list."""
+    if raw in (None, ""):
+        return None
     data = raw
     if isinstance(raw, str):
         try:
@@ -330,45 +334,56 @@ def parse_sources(raw: Any) -> List[Dict[str, Any]]:
         raise SkillSourceError(f"{SOURCES_SETTING} must be a JSON list.")
     if len(data) > _MAX_SOURCES:
         raise SkillSourceError(f"At most {_MAX_SOURCES} sources are supported.")
-    rows = [normalize_source(item) for item in data]
-    seen: set[str] = set()
-    for row in rows:
-        if row["id"] in seen:
-            raise SkillSourceError(f"Source id {row['id']!r} appears twice.")
-        seen.add(row["id"])
-    return rows
+    return data
+
+
+def _item_id(item: Any) -> str:
+    return str(item.get("id") or "").strip() if isinstance(item, dict) else ""
+
+
+def _judged(items: List[Any]) -> List[tuple[Any, Optional[Dict[str, Any]], str]]:
+    """Each stored item with its usable row, or with why this version cannot use it. One item's fault is its own; an
+    id two items claim names neither, whatever trust either gives."""
+    ids = [_item_id(item) for item in items]
+    out: List[tuple[Any, Optional[Dict[str, Any]], str]] = []
+    for item, source_id in zip(items, ids):
+        try:
+            if source_id and ids.count(source_id) > 1:
+                raise SkillSourceError(f"Source id {source_id!r} appears twice.")
+            out.append((item, normalize_source(item), ""))
+        except SkillSourceError as exc:
+            out.append((item, None, str(exc)))
+    return out
 
 
 def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """The saved or derived list, with My folder projected from the current Settings path.
 
-    A saved value that does not validate falls back to the derived list and is logged; the Sources page
-    shows the problem through ``sources_problem``.
+    Only what my human saved is ever served: an item this version cannot use is left out, with its own trust and
+    no other in its place, and a saved value that is no list connects nothing. ``sources_problem`` says which.
     """
     if settings is None:
         from ouroboros.config import load_settings
 
         settings = load_settings()
-    raw = settings.get(SOURCES_SETTING)
-    if raw in (None, ""):
-        return derived_sources(settings)
     try:
-        return _with_settings_folder(parse_sources(raw), settings)
+        items = _saved_items(settings.get(SOURCES_SETTING))
     except SkillSourceError:
-        log.warning("Saved %s is invalid; using the derived source list", SOURCES_SETTING, exc_info=True)
+        items = []
+    if items is None:
         return derived_sources(settings)
+    if problem := sources_problem(settings):
+        log.warning("%s", problem)
+    return _with_settings_folder([row for _item, row, _why in _judged(items) if row is not None], settings)
 
 
 def sources_problem(settings: Dict[str, Any]) -> str:
-    """Why the saved list is not in use, or ''."""
-    raw = settings.get(SOURCES_SETTING)
-    if raw in (None, ""):
-        return ""
+    """What of the saved list is not in use, and why, for my human; '' when all of it is."""
     try:
-        parse_sources(raw)
+        reasons = [why for _item, _row, why in _judged(_saved_items(settings.get(SOURCES_SETTING)) or []) if why]
     except SkillSourceError as exc:
-        return str(exc)
-    return ""
+        return f"The saved list of sources can't be read, so no source is connected until it is repaired. {exc}"
+    return f"Some saved sources can't be used. They stay in the list, and the others work. {' '.join(reasons)}" if reasons else ""
 
 
 def source_suggestions(settings: Dict[str, Any], rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -422,54 +437,83 @@ def moved_source_tokens(ids: Optional[List[str]], shown: Optional[Dict[str, str]
             if shown.get(item) != source_token(source_by_id(rows, item.partition("/")[0]))]
 
 
-def save_sources(rows: List[Dict[str, Any]], *, folder_edits: Collection[str] = (),
-                 remove_folder: bool = False) -> List[Dict[str, Any]]:
-    """Write the My folder name independently; only a trust edit records its origin, only removal writes the path."""
-    from ouroboros.config import apply_settings_to_env
+def _folder_as_saved(row: Dict[str, Any], saved: Optional[Dict[str, Any]], edits: Collection[str]) -> Optional[Dict[str, Any]]:
+    """My folder's row as a trust edit stores it: with the origin that trust is for, under the saved name (the shown
+    one is a setting of its own). None: withdrawn while the folder is away, and no saved row to withdraw."""
+    if (origin := _current_folder_origin(row["path"])) is not None:
+        return {**row, "path": origin, "name": (saved or {}).get("name", "My folder")}
+    if "trust" in edits and row["trust"] == "review":
+        # Withdrawal does not need a new origin and must survive the old folder coming back.
+        return {**saved, "trust": "review"} if saved else None
+    raise SkillSourceError("My folder could not be resolved to an existing directory. Check its location and try again.")
+
+
+SourcesChange = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
+
+
+def changed_sources(settings: Dict[str, Any], change: Optional[SourcesChange] = None, *, remove: str = "",
+                    folder_edits: Collection[str] = ()) -> tuple[List[Dict[str, Any]], str]:
+    """``change`` made to the rows in use, or the saved source ``remove`` taken out: the rows in use then, and the
+    list to store as JSON text. Nothing is written.
+
+    Only what was changed moves. Every other item goes back as it was saved, with whatever in it this version does not
+    know, and My folder as it is shown is stored for its own trust edit alone. A saved value that is no list refuses."""
+    items = _saved_items(settings.get(SOURCES_SETTING))
+    before = load_sources(settings)
+    saved = _judged([row for row in before if row["id"] != LOCAL_ID] if items is None else items)
+    if remove:
+        if remove not in {row["id"] for row in before} | {_item_id(item) for item, _row, _why in saved}:
+            raise SkillSourceError(f"No source {remove!r}.")
+        after = [row for row in before if row["id"] != remove]
+    else:
+        after = change(before) if change else before
+    gone = {row["id"] for row in before} - {row["id"] for row in after} | {remove}
+    moved = {row["id"]: row for row in after if row != source_by_id(before, row["id"])
+             or row["id"] == LOCAL_ID and not {"trust", "confirmed"}.isdisjoint(folder_edits)}
+    stored: List[Any] = []
+    for item, row, _why in saved:
+        source_id = _item_id(item)
+        if source_id and source_id in gone:
+            continue
+        if (new := moved.pop(source_id, None)) is None:
+            stored.append(row if items is None else item)
+            continue
+        if row is None:
+            raise SkillSourceError(f"{source_id!r} is the id of a saved source that can't be used; choose another name.")
+        if source_id == LOCAL_ID:
+            new = _folder_as_saved(new, row, folder_edits) or row
+        stored.append({**{key: value for key, value in item.items() if key not in _FIELDS}, **new})
+    for source_id, new in moved.items():
+        if new := _folder_as_saved(new, None, folder_edits) if source_id == LOCAL_ID else new:
+            stored.append(new)
+    if len(stored) > _MAX_SOURCES:
+        raise SkillSourceError(f"At most {_MAX_SOURCES} sources are supported.")
+    return after, json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
+
+
+def change_sources(change: Optional[SourcesChange] = None, *, remove: str = "",
+                   folder_edits: Collection[str] = ()) -> List[Dict[str, Any]]:
+    """Save one change of the sources (``changed_sources``), made on the list as it is inside the settings lock, so it
+    undoes nobody's. My folder's name is a setting of its own; removing My folder clears that and its path."""
+    from ouroboros.config import apply_settings_to_env, load_settings
     from ouroboros.gateway.owner_settings import (
-        _owner_settings_document,
         _owner_update_settings,
         fields_on_saved_document,
         settings_document_digest,
         settings_document_mutation,
     )
 
-    valid = parse_sources(rows)
     with settings_document_mutation():
         digest = settings_document_digest()
-        selected = source_by_id(valid, LOCAL_ID)
-        folder_trust = selected is not None and any(key in folder_edits for key in ("trust", "confirmed"))
-        fields: Dict[str, Any] = {}
-        if remove_folder:
-            fields.update({FOLDER_SETTING: "", FOLDER_NAME_SETTING: ""})
-        if selected is not None and "name" in folder_edits:
-            fields[FOLDER_NAME_SETTING] = selected["name"]
-        if remove_folder or not folder_edits or folder_trust:
-            raw = _owner_settings_document(strict=True).get(SOURCES_SETTING)
-            try:
-                folder = source_by_id(parse_sources(raw), LOCAL_ID) if raw else None
-            except SkillSourceError:
-                folder = None  # like load_sources, an invalid list contributes no saved source choices
-            if remove_folder:
-                folder = None
-            elif folder_trust and selected is not None:
-                origin = _current_folder_origin(selected["path"])
-                if origin is not None:
-                    folder = {**selected, "path": origin, "name": (folder or {}).get("name", "My folder")}
-                elif "trust" in folder_edits and selected["trust"] == "review":
-                    # Withdrawal does not need a new origin and must survive the old folder coming back.
-                    if folder is not None:
-                        folder = {**folder, "trust": "review"}
-                else:
-                    raise SkillSourceError("My folder could not be resolved to an existing directory. "
-                                           "Check its location and try again.")
-            stored = [folder if row["id"] == LOCAL_ID else row for row in valid if row["id"] != LOCAL_ID or folder]
-            if folder and source_by_id(stored, LOCAL_ID) is None:
-                stored.append(folder)  # an authored row can be hidden while the Settings path is absent
-            fields[SOURCES_SETTING] = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
+        rows, text = changed_sources(load_settings(strict=True), change, remove=remove, folder_edits=folder_edits)
+        fields: Dict[str, Any] = {FOLDER_SETTING: "", FOLDER_NAME_SETTING: ""} if remove == LOCAL_ID else {}
+        if "name" in folder_edits:
+            fields[FOLDER_NAME_SETTING] = source_by_id(rows, LOCAL_ID)["name"]
+        if set(folder_edits) != {"name"}:
+            fields[SOURCES_SETTING] = text
         _owner_update_settings(fields_on_saved_document(fields), expected_digest=digest)
         apply_settings_to_env(fields, keys=fields)
-    return valid
+    return rows
 
 
 def _new_id(rows: List[Dict[str, Any]], name: str) -> str:
@@ -533,19 +577,12 @@ def with_changed_source(rows: List[Dict[str, Any]], source_id: str, *, name: Any
     return out
 
 
-def without_source(rows: List[Dict[str, Any]], source_id: str) -> List[Dict[str, Any]]:
-    """``rows`` without one source. Installed skills keep working: their records name the source."""
-    if source_by_id(rows, source_id) is None:
-        raise SkillSourceError(f"No source {source_id!r}.")
-    return [row for row in rows if row["id"] != source_id]
-
-
 __all__ = [
     "BUILTIN_ID", "CLAWHUB_ID", "HUB_COMMUNITY_ID", "HUB_OFFICIAL_ID", "KINDS", "LOCAL_ID", "SOURCES_SETTING",
     "STANDARD_SKILL_FOLDERS", "SUGGESTIONS_SETTING", "SkillSourceError", "TRUSTS", "derived_sources", "load_sources",
-    "normalize_source", "parse_sources", "repo_from_catalog_url", "repository_owner", "resolved_folder",
-    "moved_source_tokens", "save_sources", "source_by_id", "source_key", "source_suggestions", "source_token",
+    "normalize_source", "repo_from_catalog_url", "repository_owner", "resolved_folder", "change_sources", "changed_sources",
+    "moved_source_tokens", "source_by_id", "source_key", "source_suggestions", "source_token",
     "source_view", "sources_problem",
     "standard_skill_dirs", "effective_registry_url",
-    "validate_git_url", "view_fields", "with_added_source", "with_changed_source", "without_source",
+    "validate_git_url", "view_fields", "with_added_source", "with_changed_source",
 ]

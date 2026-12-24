@@ -40,7 +40,7 @@ def test_connected_local_folders_load_in_place_through_review(tmp_path, monkeypa
     assert [s.name for s in loader.list_available_for_execution(drive)] == ["local_skill"]
     result = _handle_skill_exec(ToolContext(repo_dir=tmp_path, drive_root=drive), skill="local_skill", script="hello.py")
     assert "hello from skill" in result
-    monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps(sources.without_source(rows, row["id"])))
+    monkeypatch.setenv(sources.SOURCES_SETTING, json.dumps([]))
     assert loader.discover_skills(drive) == [] and folder.is_dir()
     # Settings can connect its own folder even after a source list has been saved.
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(folder.parent))

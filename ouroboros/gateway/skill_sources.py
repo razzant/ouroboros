@@ -122,21 +122,25 @@ async def api_skill_source_probe(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(probe_source, request_drive_root(request), **location))
 
 
-def _write_sources(request: Request, change: Any, audit: Dict[str, Any], *, folder_edits: Collection[str] = (),
-                   remove_folder: bool = False) -> JSONResponse:
+def _write_sources(request: Request, audit: Dict[str, Any], change: Any = None, *, remove: str = "",
+                   folder_edits: Collection[str] = ()) -> JSONResponse:
+    """``change`` of the rows in use answers ``(rows, the touched id)``; ``remove`` takes one saved source out."""
     from ouroboros.gateway.owner_settings import owner_audit
-    from ouroboros.skill_sources import SkillSourceError, load_sources, save_sources
+    from ouroboros.skill_sources import SkillSourceError, change_sources, source_by_id
+
+    touched = ""
+
+    def changed(rows: Any) -> Any:
+        nonlocal touched
+        rows, touched = change(rows)
+        return rows
 
     try:
-        rows, touched = change(load_sources())
-        saved = save_sources(rows, folder_edits=folder_edits, remove_folder=remove_folder)
+        saved = change_sources(changed if change else None, remove=remove, folder_edits=folder_edits)
     except SkillSourceError as exc:
         return JSONResponse({"ok": False, "code": "invalid_source", "error": str(exc)}, status_code=400)
     owner_audit(request, "skill_sources", audit)
-    payload: Dict[str, Any] = {"ok": True, "sources": saved}
-    if touched is not None:
-        payload["source"] = next((row for row in saved if row["id"] == touched), None) or {}
-    return JSONResponse(payload)
+    return JSONResponse({"ok": True, "sources": saved, **({"source": source_by_id(saved, touched) or {}} if touched else {})})
 
 
 async def _settings_write(request: Request, fn: Any) -> JSONResponse:
@@ -166,7 +170,7 @@ async def api_skill_source_add(request: Request) -> JSONResponse:
         return rows, row["id"]
 
     response = await _settings_write(request, lambda req: _write_sources(
-        req, change, {"change": "add", "kind": kind, "trust": trust}))
+        req, {"change": "add", "kind": kind, "trust": trust}, change))
     _refresh_after_change(drive_root, response)
     return response
 
@@ -201,18 +205,14 @@ async def api_skill_source_change(request: Request) -> JSONResponse:
     changes = {key: body.get(key) for key in ("name", "trust", "confirmed") if key in body}
     folder_edits = tuple(key for key, value in changes.items() if value is not None) if source_id == LOCAL_ID else ()
     return await _settings_write(request, lambda req: _write_sources(
-        req, lambda rows: (with_changed_source(rows, source_id, **changes), source_id),
-        {"change": "edit", "source": source_id, **{k: v for k, v in changes.items() if k != "name"}},
-        folder_edits=folder_edits))
+        req, {"change": "edit", "source": source_id, **{k: v for k, v in changes.items() if k != "name"}},
+        lambda rows: (with_changed_source(rows, source_id, **changes), source_id), folder_edits=folder_edits))
 
 
 async def api_skill_source_remove(request: Request) -> JSONResponse:
-    from ouroboros.skill_sources import LOCAL_ID, without_source
-
     source_id = str(request.path_params.get("source_id") or "")
     return await _settings_write(request, lambda req: _write_sources(
-        req, lambda rows: (without_source(rows, source_id), None), {"change": "remove", "source": source_id},
-        remove_folder=source_id == LOCAL_ID))
+        req, {"change": "remove", "source": source_id}, remove=source_id))
 
 
 async def api_skill_source_refresh(request: Request) -> JSONResponse:

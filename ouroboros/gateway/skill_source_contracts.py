@@ -52,7 +52,7 @@ class SkillSourceSuggestion(TypedDict, total=False):
 
 class SkillSourcesResponse(TypedDict):
     """``GET /api/skill-sources``. ``materialized`` is false while the list is derived from the older
-    settings; ``problem`` explains a saved list that does not validate (the derived one is in use);
+    settings; ``problem`` says what of a saved list is not in use, and why (nothing stands in for it);
     ``suggestions`` is empty unless the build offers some."""
 
     sources: List[SkillSourceRow]

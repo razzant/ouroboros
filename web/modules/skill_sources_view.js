@@ -153,7 +153,7 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
                     ${buttonHtml('Add source', { attrs: 'data-source-action="add"' })}
                 </div>
                 <p class="skills-sources-copy">Skills come from these sources. For each one you chose once whether its skills install without review or are reviewed first.</p>
-                ${problem ? trayHtml({ sentence: `Your saved list of sources couldn’t be used (${escapeHtml(problem)}), so the default sources are shown.` }) : ''}
+                ${problem ? trayHtml({ sentence: escapeHtml(problem) }) : ''}
                 ${pendingRows.length ? trayHtml({ sentence: 'Confirm how skills from the Ouroboros hub install. Suggested choices are shown until you do.',
                     actions: buttonHtml('Confirm…', { tone: 'primary', attrs: 'data-source-action="first_start"' }) }) : ''}
                 <div class="skills-source-rows">${sources.map((source) => renderSourceRow(source, { items: catalog ? items.get(source.id) || [] : null,

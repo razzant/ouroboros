@@ -1259,12 +1259,15 @@ def onboarding_skill_choices(body: Dict[str, Any], settings: Dict[str, Any]) -> 
         return cards
     if not isinstance(trust, dict) or any(value not in ("trusted", "review") for value in trust.values()):
         raise ValueError("skill_source_trust must map source ids to trusted or review.")
-    from ouroboros.skill_sources import SOURCES_SETTING, load_sources, with_changed_source
+    from ouroboros.skill_sources import LOCAL_ID, SOURCES_SETTING, changed_sources, with_changed_source
 
-    rows = load_sources(dict(settings))
-    for source_id, value in trust.items():
-        rows = with_changed_source(rows, str(source_id), trust=value, confirmed=True)
-    return {**cards, SOURCES_SETTING: json.dumps(rows, ensure_ascii=False, separators=(",", ":"))}
+    def chosen(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        for source_id, value in trust.items():
+            rows = with_changed_source(rows, str(source_id), trust=value, confirmed=True)
+        return rows
+
+    return {**cards, SOURCES_SETTING: changed_sources(
+        dict(settings), chosen, folder_edits=("trust", "confirmed") if LOCAL_ID in trust else ())[1]}
 
 
 __all__ = [

@@ -167,7 +167,7 @@ def test_local_save_failure_is_failed_and_retry_can_connect_existing_repository(
     client, _settings = env
     _fake(monkeypatch, exists=True)
     with monkeypatch.context() as local:
-        local.setattr(skill_my_skills, "save_sources", lambda rows: (_ for _ in ()).throw(OSError("disk full")))
+        local.setattr(skill_my_skills, "change_sources", lambda change: (_ for _ in ()).throw(OSError("disk full")))
         failed = client.post(ENDPOINT, json={})
     assert failed.status_code == 502 and failed.json()["code"] == "failed"
     assert client.post(ENDPOINT, json={}).json()["ok"] is True
