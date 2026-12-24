@@ -15,6 +15,7 @@ from tests._ci_workflow import desktop_plan, workflow_value as _value
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+ENGINE_GATE = yaml.safe_load((ROOT / ".github/workflows/claudexor-platform-gate.yml").read_text(encoding="utf-8"))
 
 
 THREE_SYSTEMS = ["ubuntu-latest", "macos-latest", "windows-latest"]
@@ -236,6 +237,33 @@ def test_every_run_attempt_has_its_own_group_and_cancels_nothing(event, attempt,
     facts = {"event": event, "ref": "refs/heads/candidate", "attempt": attempt}
     assert _value(concurrency["group"], **facts) == group
     assert concurrency["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("ref,push_pays", [
+    ("refs/heads/candidate", False), ("refs/heads/ouroboros", False),
+    ("refs/heads/ouroboros-stable", True), ("refs/tags/v7.7.0", True),
+])
+def test_the_paid_engine_lane_obeys_the_tick_of_a_manual_run_and_the_ref_of_a_push(ref, push_pays):
+    """A manual run on Stable or on a release tag pays only for a ticked box, though a push there pays by itself."""
+    paid = ENGINE_GATE["jobs"]["live"]["if"]
+    for tick in (True, False):
+        assert bool(_value(paid, event="workflow_dispatch", ref=ref, run_live_lane=tick)) is tick
+    assert bool(_value(paid, event="push", ref=ref)) is push_pays and (_triggered(ENGINE_GATE, "push", ref) or not push_pays)
+    assert not _value(paid, event="pull_request", ref="refs/pull/42/merge", base="ouroboros")
+
+
+@pytest.mark.parametrize("event,ref,group,replaced", [
+    ("workflow_dispatch", "refs/heads/ouroboros", "77", False),
+    ("workflow_dispatch", "refs/tags/v7.7.0", "77", False),
+    ("push", "refs/heads/ouroboros", "refs/heads/ouroboros", False),
+    ("pull_request", "refs/pull/42/merge", "refs/pull/42/merge", True),
+])
+def test_a_started_engine_check_is_cut_only_by_a_newer_run_of_its_pull_request(event, ref, group, replaced):
+    """A manual run has a group of its own, so no push and no other manual run meets it. Older copies of the workflow
+    cancel in the group they knew, so the name differs from theirs."""
+    prefix, own = ENGINE_GATE["concurrency"]["group"].split("$", 1)
+    assert prefix not in ("", "claudexor-gate-") and str(_value("$" + own, event=event, ref=ref)) == group
+    assert _value(ENGINE_GATE["concurrency"]["cancel-in-progress"], event=event, ref=ref) is replaced
 
 
 def test_manual_and_tag_desktop_matrix_remains_available_to_forks():

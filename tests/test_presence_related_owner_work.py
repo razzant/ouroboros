@@ -204,8 +204,8 @@ def test_an_old_late_answer_root_resumes_as_the_owners_work_and_its_place_still_
     assert _send_user_message(acting_ctx, "No.", destination="main").startswith("⚠️ MAIN_NOTICE_BLOCKED")
     assert acting_sent == []
     acting_ctx.event_queue = types.SimpleNamespace(put_nowait=lambda event: _handle_steer_task(event, pool))
-    assert "Queued for" in _tell_task(acting_ctx, peer["id"], "Stop")  # no published queue here: the supervisor judges it
-    assert "presence_work_not_related" in returned(tmp_path, acting_ctx.task_id)[-1]
+    assert "Queued for" in _tell_task(acting_ctx, peer["id"], "Stop")  # a note is no control: it reaches any listed work
+    assert returned(tmp_path, acting_ctx.task_id) == []
     assert presence_binding_authority_metadata(acting_ctx.task_metadata) == AUTHORITY
     assert _scheduled_tasks_digest(env, acting)["standing"] == []
     assert asks_for_a_secret(acting_ctx) == "a Presence conversation does not ask the owner for secrets"
@@ -986,8 +986,8 @@ def test_a_continue_of_a_narrowed_continue_keeps_the_receipts_origin_by_value_wi
 @pytest.mark.parametrize("carrier,door", [(RELATION, {}), (AUTHORITY, DOOR)], ids=["related-work", "old-related-root"])
 def test_a_places_message_reaches_its_related_owner_work_as_a_tasks_words_never_the_owners(tmp_path, monkeypatch, carrier,
                                                                                          door):
-    """The access the owner kept includes tell_task. Its words stay a task's: origin beside them, no owner row, no owner
-    revision on the receiving run; another place is refused."""
+    """The access the owner kept includes tell_task. Its words stay a task's: how that task began beside them, no owner
+    row, no owner revision on the receiving run; so do another place's."""
     import queue as stdlib_queue
 
     import supervisor.queue as queue
@@ -1007,21 +1007,18 @@ def test_a_places_message_reaches_its_related_owner_work_as_a_tasks_words_never_
     assert "Queued for" in _tell_task(_steering_turn(tmp_path, pool, emitted), "related-work", "Use March.")
     [entry] = drain_owner_entries(tmp_path, "related-work")
     assert (entry["kind"], entry["source_task_id"], entry["text"]) == ("relay_entry", "presence-turn-1", "Use March.")
-    assert entry["sender_origin"]["source_event_id"] == _presence()["event"]["source_event_id"]
-    assert not entry["owner_rows"] and emitted[0]["presence_binding_id"] == BINDING
+    assert entry["sender_origin"]["opened"] == "unknown" and not entry["owner_rows"]  # its fixture's event names no actor
 
     assert "Queued for" in _tell_task(_steering_turn(tmp_path, pool, emitted), "related-work", "And April.")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, budget_drive_root=tmp_path, task_id="related-work",
                       current_chat_id=1, task_metadata=_pooled(target), is_direct_chat=False)
-    messages = []
-    _drain_incoming_messages(messages, stdlib_queue.Queue(), tmp_path, "related-work", None, set(), owner_ctx=ctx)
-    assert "And April." in str(messages)
-    assert owner_input_revision(ctx) == 0 and not getattr(ctx, "_owner_directives", None)
-
     outsider = _steering_turn(tmp_path, pool, [])
     outsider.task_metadata = {"presence": _presence(OTHER)}
-    refused = _tell_task(outsider, "related-work", "stop")
-    assert "TELL_REJECTED" in refused and "presence_work_not_related" in refused
+    assert "Queued for" in _tell_task(outsider, "related-work", "And May.")
+    messages = []
+    _drain_incoming_messages(messages, stdlib_queue.Queue(), tmp_path, "related-work", None, set(), owner_ctx=ctx)
+    assert "And April." in str(messages) and "And May." in str(messages)
+    assert owner_input_revision(ctx) == 0 and not getattr(ctx, "_owner_directives", None)
 
 
 def test_the_schedule_door_refuses_the_relation_a_host_follow_up_still_keeps(q):

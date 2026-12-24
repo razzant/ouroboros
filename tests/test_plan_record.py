@@ -144,6 +144,9 @@ def test_a_quoted_withdrawal_closes_nothing_and_every_objection_of_several_repli
     assert error == "" and after["objections"] == [{"id": "o2", "text": "two locks"}] and after["withdrawn"] == []
     draft, error = pr.parse_reply('{"objections": [{"id": "o2", "text": "a lock?"}, {"id": "o4", "text": "no test"}]}\n' + own)
     assert error == "" and draft["objections"] == [{"id": "o2", "text": "two locks"}, {"id": "o4", "text": "no test"}]
+    for summary in ('{"prose": "Keep it", "withdrawn": "none"}', '{"prose": 7, "objections": "as above"}'):
+        beside, error = pr.parse_reply(f"{own}\n{summary}")  # a mistyped summary after it
+        assert (beside["objections"], beside["withdrawn"], error) == (after["objections"], [], "") and summary in beside["prose"]
     once, error = pr.parse_reply(f"{own}\n```json\n{own}\n```")
     assert error == "" and once["prose"] == "I keep o1." and once["withdrawn"] == [{"id": "o3", "why": "gone"}]
     assert pr.parse_reply(json.dumps({"prose": "see", "objections": [{"id": "o1", "text": quoted}]}))[0]["withdrawn"] == []

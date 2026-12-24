@@ -597,7 +597,7 @@ work, wake of consciousness or role: Main the role is Settings › Models' to ch
 **A pick of another model makes the next message a new task.** In the window that made it Send reads `New task` and the
 empty field `New task...` until that message goes: it starts its own work on it; no running work
 takes it. Back on the room's model (for a follower Main's as it is now), or after a tier alone, it is ordinary; a
-slash command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
+host command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
 the host's to place (its work takes it; a plain quote starts the task): Send stays `Send`, the field says both, and no
 Reply is held back. The message names the saved choice, never a model, and the host assigns from what is saved. Where
 another window changed the model first, nothing goes on either, the pick falls and the words stay in the field (a
@@ -2252,7 +2252,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   field stays focusable (read-only, not disabled) while files upload, so a phone
   keeps its keyboard. `/restart` typed with staged files stays the Restart
   command (the files ride its row); any other words are a message. A sent
-  message (words or files; a bare slash command is a command) is not yet saved:
+  message (words or files, never a bare host command) is not yet saved:
   if the socket closes, or the host refuses the frame, before its "Input saved"
   echo, the bubble says "Not confirmed as saved" with "Send again", which
   resends the same frame and id (the host rejoins it if it was saved after all,
@@ -2353,7 +2353,9 @@ value, never that card's token), narrower than a reply (680 px, 72 % of a wide c
 full width in a narrow panel and on a phone), the object radius, the rest shadow. Its head
 is an address: the sender (a Project's reference built by `project_reference.js`; `Main`
 from a work's room; `Another Main work` when a Main work writes where the reader is also
-in Main; `Another work` for a note saved before rooms were recorded), a decorative arrow,
+in Main; a place's own room name, then who opened the turn that work comes from: `· you` by
+the host's word alone, a name somebody chose in quotes, on a closed stack only where every
+note shares it; `Another work` for a note saved before rooms were recorded), a decorative arrow,
 the receiver (`this work` in a work's room; in Main the work's display name, its
 suggested name else its title, as the host stamped it when the note was written, so a
 renamed work keeps the old name on old notes; `this work` for rows before the stamp or a
@@ -2844,7 +2846,7 @@ narration, a late live row is dropped and renames nothing; a saved narration
 still competes, because history adds its row to the timeline. This never
 changes the earliest transcript anchor, explicit name, child identity or final
 lifecycle.
-The collapsed line names the recorded cause in the same words as the durable row and expanded body, so `Done with warnings` never stands beside an unrelated last action. A clean ending's summary replaces the last narration (owner 01.11 10:52, A). The badge means “look at this”. A loud leftover is an undelivered effect, a Safety-stopped send or command, a failed tool of unknown kind (including MCP/extensions), or a command killed by a signal or missing its declared output. Failed `PURE_READ_TOOLS` reads, commands that failed or timed out, argument refusals and unknown tools stay in details. A handled Git/review refusal shows its own warning detail without adding an error. `tool_error_words` names the first loud failure (step noun and what happened, not a tool name, raw result or path) and counts the rest; a row predating the flags keeps its recorded word. For a failed check show its cause as in its “Check did not pass” row if the receipt supports it, and the number of later passes. That row includes the command, if any; file observations have none. Disclose what an older record cannot tell. Successful calls fold
+The collapsed line names the recorded cause in the same words as the durable row and expanded body, so `Done with warnings` never stands beside an unrelated last action. A clean ending's summary replaces the last narration (owner 01.11 10:52, A). A fact that asks nothing of a person (nothing examined the result, a recorded check did not pass, a helper's result has no decision, only an earlier version was approved) takes neither that line nor an earlier episode's: the expanded body says it, where the card has one (owner 24.12, A). The badge means “look at this”. A loud leftover is an undelivered effect, a Safety-stopped send or command, a failed tool of unknown kind (including MCP/extensions), or a command killed by a signal or missing its declared output. Failed `PURE_READ_TOOLS` reads, commands that failed or timed out, argument refusals and unknown tools stay in details. A handled Git/review refusal shows its own warning detail without adding an error. `tool_error_words` names the first loud failure (step noun and what happened, not a tool name, raw result or path) and counts the rest; a row predating the flags keeps its recorded word. For a failed check show its cause as in its “Check did not pass” row if the receipt supports it, and the number of later passes. That row includes the command, if any; file observations have none. Disclose what an older record cannot tell. Successful calls fold
 into ONE evidence row per block (`N tool calls`, `N tool calls · M errors` once
 a call failed) at the first call's position and time, patched in place; its Details
 shows per-tool counts (`read_file ×3 · web_search`), and the phase (`calling`

@@ -205,7 +205,7 @@ def record_admission(temp_root: pathlib.Path, admitted) -> None:
     # The admission's facts for the run's evidence: what the host's other runs held when the gate admitted, and
     # the critical-pressure wait before it (first critical reading, the reading that ended it, how), if any.
     (probe / "admission.json").write_text(json.dumps({
-        "workers": admitted.workers, "held_by_other_runs": admitted.host.slots,
+        "workers": admitted.workers, "room_bytes": admitted.room_bytes, "held_by_other_runs": admitted.host.slots,
         "leases": [list(lease) for lease in admitted.host.leases],
         "unleased_roots": [list(root) for root in admitted.host.strangers], "note": admitted.host.note,
         "memory_wait": list(admitted.waited) or None,
@@ -219,8 +219,14 @@ def recorded_admission(temp_root: pathlib.Path) -> Optional[dict]:
         return None
 
 
+def fresh_worker_log(temp_root: pathlib.Path) -> None:
+    """Before an xdist pass, or a part of one: no worker of an earlier part stands for one this part never started."""
+    for entry in _worker_log_dir(temp_root).glob("*"):
+        entry.unlink()
+
+
 def observed_worker_ids(temp_root: pathlib.Path) -> set:
-    """Distinct xdist worker ids that reported during the parallel pass."""
+    """Distinct xdist worker ids that reported during the parallel pass (of a divided one: its latest part)."""
     try:
         return {entry.name for entry in _worker_log_dir(temp_root).iterdir() if entry.is_file()}
     except OSError:

@@ -31,7 +31,7 @@ its parent accounted for its slots, and its run is work already running.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -106,27 +106,28 @@ class Admission:
     host: HostRuns
     critical_at: str = ""  # the reading's date when the kernel confirmed critical pressure: no run starts on it
     waited: tuple = ()     # (first critical reading, the reading that ended it, how: ``WAIT_ENDED``) when one preceded
+    # What this run may take above the host's reserve, less a worker's budget for each slot others hold; 0: unread.
+    room_bytes: int = field(default=0, compare=False)
 
 
-def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, str]] = None) -> Admission:
+def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, str]] = None, alone=False) -> Admission:
     """The workers this run may start: the request within physical room, minus what other runs hold.
 
     An ``env`` carrying a parent allocation (``NESTED_WORKERS_ENV``) is a child whose slots its parent
     already accounted for on the host, so it reads no ledger, runs no census and is never held for pressure.
-    ``workers`` keeps its floor of one under critical pressure too: ``critical_at`` says no run starts now."""
+    ``workers`` keeps its floor of one under critical pressure too: ``critical_at`` says no run starts now.
+    ``alone``: as if no other run held anything, the most a later reservation of this run may take."""
     from ouroboros.config import TEST_WORKER_PEAK_RSS_BYTES
 
     env = os.environ if env is None else env
     memory = physical_memory()
-    if memory:
-        room = memory.room_bytes if NESTED_WORKERS_ENV in env else memory.admission_room_bytes
-        capacity = max(1, room // TEST_WORKER_PEAK_RSS_BYTES)
-    else:
-        capacity = 1
+    room = 0 if not memory else memory.room_bytes if NESTED_WORKERS_ENV in env else memory.admission_room_bytes
+    capacity = max(1, room // TEST_WORKER_PEAK_RSS_BYTES)
     own = min(requested_workers(cpu_workers, env=env), capacity)
-    host = HostRuns() if NESTED_WORKERS_ENV in env else other_runs()
+    host = HostRuns() if alone or NESTED_WORKERS_ENV in env else other_runs()
     critical = memory is not None and memory.pressure is True and NESTED_WORKERS_ENV not in env
-    return Admission(max(1, own - host.held), host, utc_now_iso() if critical else "")
+    return Admission(max(1, own - host.held), host, utc_now_iso() if critical else "",
+                     room_bytes=max(0, room - host.held * TEST_WORKER_PEAK_RSS_BYTES))
 
 
 # ── The host ledger and the census ──────────────────────────────────────────────────────
@@ -281,17 +282,19 @@ def _until_not_critical(stop: Optional[Callable[[], Optional[bool]]] = None) -> 
 def _read_lease(path: Path) -> Optional[dict]:
     try:
         row = json.loads(path.read_text(encoding="utf-8"))
-        return {"pid": int(row["pid"]), "birth": str(row["birth"]), "workers": max(0, int(row["workers"])),
+        return {"pid": int(row["pid"]), "birth": str(row.get("kernel_birth") or row["birth"]), "workers": max(0, int(row["workers"])),
                 "command": str(row.get("command", ""))}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 def _lease_live(row: dict) -> bool:
-    """The row's pid is alive and is the process that wrote it, by its measured birth."""
+    """The row's pid is alive and no other process: a birth that cannot be compared (an older checkout wrote ``ps``'s
+    date) keeps the lease, so its run's workers stay counted."""
     from ouroboros import platform_layer as pl
+    from ouroboros.process_identity import different_birth
 
-    return pl.pid_is_alive(row["pid"]) and pl.process_start_time(row["pid"]) == row["birth"]
+    return pl.pid_is_alive(row["pid"]) and not different_birth(pl.process_start_time(row["pid"]), row["birth"])
 
 
 class SlotLease:
@@ -331,7 +334,9 @@ class SlotLease:
         from ouroboros import platform_layer as pl
 
         path = directory / f"{os.getpid()}.json"
-        row = {"pid": os.getpid(), "birth": pl.process_start_time(os.getpid()), "workers": self.workers,
+        birth = pl.process_start_time(os.getpid())  # ``birth`` is what an older checkout sharing this folder compares
+        row = {"pid": os.getpid(), "birth": pl.process_start_time_legacy(os.getpid()) if pl.IS_MACOS else birth,
+               "kernel_birth": birth, "workers": self.workers,
                "command": self.command}
         try:
             for stale in directory.glob("*.json"):

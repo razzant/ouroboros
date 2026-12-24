@@ -733,7 +733,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
     found = {}  # id -> (pass, why)
     original_phases, confirmed_phases, shared = {}, {}, set()
     calls = record["selection"]["calls"] = {}  # a zero here is a confirmed empty pass
-    for label in dict.fromkeys((*outcomes_by_lane, "parallel", "serial")):  # each pass the run named (run_tests.py `_parts`), and these two
+    for label in dict.fromkeys((*outcomes_by_lane, "parallel", "serial")):  # each pass the run named (`preflight_inventory.parts`), and these two
         outcome = outcomes_by_lane.get(label)
         inventory = inventories[label] if isinstance(inventories.get(label), dict) else {}
         session = read_session(evidence / label, session_id=inventory.get("session"))

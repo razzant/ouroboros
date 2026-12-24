@@ -12,6 +12,7 @@ historical v7.6.0 parser accepts it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -27,6 +28,7 @@ from ouroboros.launcher_server_reaper import PANIC_EXIT_WAIT_SEC as WAIT
 from tests.test_launcher_handoff_stop import native_guard as native_guard
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
+_ANOTHER_BIRTH = "darwin-start:1.000000" if sys.platform == "darwin" else "1." + "0" * 32
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups and birth tokens")
 
 
@@ -64,7 +66,7 @@ def _record(launcher, data, proc, **fingerprint_changes):
 
 def test_a_wrong_birth_is_another_process_and_is_never_signalled(launcher_root, sentinel):
     launcher, data = launcher_root
-    path = _record(launcher, data, sentinel, start_time="Thu Jan  1 00:00:00 1970", start_time_boot="1.0")
+    path = _record(launcher, data, sentinel, start_time_boot=_ANOTHER_BIRTH)
     assert launcher._recorded_server_identity(json.loads(path.read_text())) == "foreign"
     assert launcher._cleanup_recorded_server_process("test") == []
     time.sleep(0.3)
@@ -73,14 +75,37 @@ def test_a_wrong_birth_is_another_process_and_is_never_signalled(launcher_root, 
 
 
 def test_an_unmeasurable_identity_keeps_the_record_and_blocks(launcher_root, sentinel, monkeypatch):
-    from ouroboros import process_custody
-
+    """A launcher that recorded no birth at all left its path, group and command: unread, they settle nothing."""
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel)
-    monkeypatch.setattr(process_custody, "process_start_time", lambda _pid: "")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "fingerprint": None,
+                                "server_path": str(launcher.REPO_DIR / "server.py")}))
+    monkeypatch.setattr(launcher, "process_command", lambda _pid: "")
     assert launcher._recorded_server_identity(json.loads(path.read_text())) == "unknown"
     assert launcher._cleanup_recorded_server_process("test") == [sentinel.pid]
     assert sentinel.poll() is None and path.exists()
+
+
+@pytest.mark.parametrize("lock", ["held by it", "held by another", "free", "absent"])
+def test_a_record_whose_date_cannot_be_compared_is_judged_by_the_data_folders_lock(launcher_root, sentinel, lock):
+    """An older launcher in a Russian terminal wrote the birth as a date; opened from the Dock, this one cannot compare
+    it. The start neither waits forever nor signals on the number. The one server of this folder holds its lock and
+    stamps it. After a reboot the stamp is still there and the lock is free: whoever got that PID, by the same path and
+    command even, is a server of another folder or no server at all."""
+    from ouroboros.platform_layer import file_lock_exclusive_nb
+    from ouroboros.server_entrypoint import SERVER_LOCK_NAME
+
+    launcher, data = launcher_root
+    path = _record(launcher, data, sentinel, start_time="четверг, 24 декабря 2026 г. 07:41:59", start_time_boot="")
+    stamped = os.getpid() if lock == "held by another" else sentinel.pid
+    if lock != "absent":
+        (data / "state" / SERVER_LOCK_NAME).write_bytes(b"pid=%d\n" % stamped)
+    with contextlib.ExitStack() as held:
+        if lock.startswith("held"):
+            file = held.enter_context(open(data / "state" / SERVER_LOCK_NAME, "rb+"))
+            file_lock_exclusive_nb(file.fileno())
+        assert launcher._recorded_server_identity(json.loads(path.read_text())) == (
+            "ours" if lock == "held by it" else "foreign")
 
 
 def test_a_proven_predecessor_is_stopped_and_its_record_retired(launcher_root, sentinel):
@@ -541,7 +566,7 @@ def test_the_limited_close_signals_only_companions_their_custody_row_proves(laun
         born = {name: process_fingerprint(proc.pid, proc.args) for name, proc in procs.items()}
         rows = [{"pid": procs["proven"].pid, "purpose": "companion:skill:proven", "fingerprint": born["proven"]},
                 {"pid": procs["wrong_birth"].pid, "purpose": "companion:skill:wrong_birth", "fingerprint": {
-                    **born["wrong_birth"], "start_time": "Thu Jan  1 00:00:00 1970", "start_time_boot": "1.0"}},
+                    **born["wrong_birth"], "start_time_boot": _ANOTHER_BIRTH}},
                 {"pid": procs["other_row"].pid, "purpose": "companion:skill:proven", "fingerprint": born["other_row"]}]
         ledger_path(data).write_text("".join(json.dumps({**row, "scope": "daemon"}) + "\n" for row in rows),
                                      encoding="utf-8")
@@ -603,8 +628,8 @@ def _companion_rows(launcher_root, procs, proving=("proven",)):
 def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pid(launcher_root, monkeypatch, caplog,
                                                                                 sentinel):
     """#5015 r5 A-R5-1, real native targets: a companion its custody row proves is pinned
-    (``capture_process_stop_target``) and only that pin is signalled, never its PID. Linux: its pidfd ends that one
-    process. macOS: a kqueue exit watch is no signalable identity, so it is named in the one line and left running."""
+    (``capture_process_stop_target``) and only that pin is signalled: its pidfd on Linux; on macOS, where no handle
+    signals, its PID once the birth captured with it is read again."""
     import logging
 
     launcher, _ = launcher_root
@@ -612,14 +637,8 @@ def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pi
     with caplog.at_level(logging.WARNING):
         signalled, _ = _companion_close(launcher, monkeypatch, {"proven": sentinel}, False, pinned=False)
     assert signalled == [], "no companion PID is ever signalled"
-    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
-    if sys.platform == "darwin":
-        time.sleep(0.3)
-        assert sentinel.poll() is None and len(named) == 1, caplog.text
-        assert f"companion:skill:proven pid={sentinel.pid} (its pin cannot be signalled: RuntimeError" in named[0]
-    else:
-        sentinel.wait(timeout=10)
-        assert named == [], caplog.text
+    sentinel.wait(timeout=10)
+    assert [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()] == [], caplog.text
 
 
 @pytest.mark.parametrize("fault", ["identity", "pin", "unsignalable"])

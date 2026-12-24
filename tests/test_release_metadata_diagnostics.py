@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -119,11 +121,30 @@ def test_numbered_release_needs_a_surviving_staged_readme(candidate, reader, del
         assert not message
 
 
-def test_unicode_worktree_discovery_is_not_locale_decoded(candidate):
+def test_worktree_discovery_reads_the_names_git_holds(candidate):
+    """Never Git's display spelling (octal digits and quotes for a Cyrillic name or a space, ``old -> new``); an
+    untracked folder stays one row, and a status Git refuses is no empty worktree for a strict reader."""
     repo = candidate.repo_dir
-    _git(repo, "config", "core.quotepath", "false")
+    _git(repo, "config", "core.quotepath", "true")
+    _git(repo, "config", "status.showUntrackedFiles", "no")  # a repository's own setting hides no new file
     (repo / "А.py").write_text("value = 1\n", encoding="utf-8")
-    assert "А.py" in admission.changed_worktree_paths(repo, strict=True)
+    (repo / "две заметки.md").write_text("one\n", encoding="utf-8")
+    (repo / "папка").mkdir()
+    (repo / "папка" / "a.py").write_text("value = 1\n", encoding="utf-8")
+    _git(repo, "mv", "README.md", "ЧИТАЙ -> МЕНЯ.md" if os.name != "nt" else "ЧИТАЙ.md")
+    changed = set(admission.changed_worktree_paths(repo, strict=True))
+    moved = {name for name in changed if name.startswith("ЧИТАЙ")}
+    assert {"А.py", "две заметки.md", "папка/"} <= changed and "README.md" not in changed
+    assert moved == {"ЧИТАЙ -> МЕНЯ.md" if os.name != "nt" else "ЧИТАЙ.md"}
+    if os.name != "nt" and sys.platform != "darwin":  # a name only Linux file systems hold; it stays writable text
+        with open(os.fsencode(repo) + b"/\xff.py", "wb"):
+            pass
+        assert "\ufffd.py" in admission.changed_worktree_paths(repo, strict=True)
+    nowhere = repo / "папка" / ".git"
+    nowhere.write_text("gitdir: missing\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="git status failed"):
+        admission.changed_worktree_paths(nowhere.parent, strict=True)
+    assert admission.changed_worktree_paths(nowhere.parent) == []
 
 
 def _broken(repo):

@@ -26,15 +26,10 @@ class WorkReply:
 
 
 def answered_elsewhere(text, reply) -> bool:
-    """An addressed Reply never spends the room's pick. Only a letter selection carries a provisional pick even
-    after a slash: use the command reader there so a literal path still reaches the chosen model."""
-    if isinstance(reply, dict) and "work_task_id" in reply:
-        return True
-    if not text.startswith("/"):
-        return False
-    from ouroboros.server_control import owner_chat_command
+    """An addressed Reply never spends the room's pick, and neither does a host command."""
+    from ouroboros.owner_commands import read_command
 
-    return not letter_author(reply) or bool(owner_chat_command(text))
+    return (isinstance(reply, dict) and "work_task_id" in reply) or bool(read_command(text).name)
 
 
 def letter_author(reply) -> str:

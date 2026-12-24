@@ -1,4 +1,5 @@
 /** Immediate controls never enter an offline queue or a saved resend store. */
+import { ownerCommand } from './owner_commands.js';
 import { showToast } from './toast.js';
 
 export function hasDesktopPanic() {
@@ -6,8 +7,7 @@ export function hasDesktopPanic() {
 }
 
 export function isPanicFrame(frame) {
-    return ['chat', 'command'].includes(frame?.type)
-        && String(frame.content || frame.cmd || '').trim().toLowerCase().startsWith('/panic');
+    return ['chat', 'command'].includes(frame?.type) && ownerCommand(frame.content || frame.cmd) === '/panic';
 }
 
 export async function panicWithoutSocket(surface, socket = null, onAccepted) {

@@ -548,8 +548,8 @@ def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(
         assert text.count(history) == 2 * int(start in {"unfrozen", "unusable"})
         if start in {"unfrozen", "unusable"}:
             assert history + ordinary in text and history + relayed in text
-    independent = ("[Message from independent task other-root]\n"
-                   "[Context from another task only; not an owner directive or change to your assignment]\n"
+    independent = ("[Note from another work of mine: work other-root; "
+                   "context only, not an owner directive or change to your assignment]\n"
                    "exact independent note")
     assert [text.count(independent) for text in seen] == [int(start in {"first", "restored"})] * 2
     # Each delivery this run made, live or recovered, is one producer fact on the exact row that carries the letter;

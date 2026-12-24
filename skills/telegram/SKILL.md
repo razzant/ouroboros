@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.17
+version: 1.6.18
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -84,10 +84,10 @@ boundary second are accepted. The owner's Panic cancels earlier commands and Min
 batch that would start work. If the app exits before saving the poll position, that cancellation still
 holds when Telegram delivers the same unconfirmed batch after relaunch. Ordinary pending replies can
 still arrive. An update whose sender cannot be read binds no chat and cancels nothing; the log names
-only its error class, after that batch's commands. Other slash commands keep their command-mode rules
-even in replies. Allowed global commands such as
-`/status` still run without a quote if the Project target is unavailable. Quote a literal command as code or
-include it inside an explanation to send it as a quiz answer.
+only its error class, after that batch's commands. Other host commands keep their command-mode rules
+even in replies; a path or a sentence that begins with a slash is no command in any mode. Allowed global
+commands such as `/status` still run without a quote if the Project target is unavailable. Quote a literal
+command as code or include it inside an explanation to send it as a quiz answer.
 
 The native Consciousness panel opens on published Dashboard status and reads the switch
 preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the

@@ -1,4 +1,5 @@
 import { ownerMessageBubble } from './chat_history_replay.js';
+import { ownerCommand } from './owner_commands.js';
 import { isPanicFrame } from './panic.js';
 // Owner attachments inside the owner's own chat bubble (docs/DESIGN.md "Chat
 // attachments"): one message, attachments above the caption, whole images
@@ -35,15 +36,14 @@ export function attachmentTail(names) {
 
 /**
  * The words a composer frame carries: the owner's text, then the generated tail
- * naming the files for the model. Only the host's exact `/restart` stays exact, as
- * the host matches it (ws.py, server_control): it is still the Restart command,
- * its files ride the same accepted row. Any other words — `/restart …` too — are a
- * message and get the tail.
+ * naming the files for the model. A host command the tail would turn into a message
+ * (`/restart`, `/evolve off`) stays exact: it is still that command, its files ride
+ * the same accepted row. Any other words, `/restart …` too, get the tail, and so
+ * does an Evolution objective.
  */
 export function composerText(text, names) {
-    const words = String(text ?? '');
-    if (words.trim().toLowerCase() === '/restart') return words;
-    return words + (words ? '\n\n' : '') + attachmentTail(names);
+    const words = String(text ?? ''), named = words + (words ? '\n\n' : '') + attachmentTail(names);
+    return ownerCommand(words) && !ownerCommand(named) ? words : named;
 }
 
 /**

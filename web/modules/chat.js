@@ -24,6 +24,7 @@ import { noticeLine } from './host_notice_text.js';
 import { createCatchUp, createHeldAdmission, createLookAway, createRoomHistoryReturn, roomToolGaps } from './room_retire.js';
 import { createChatPreview, createRoomProfileLifecycle } from './chat_preview.js';
 import { createUnconfirmedSends } from './chat_attachments.js';
+import { ownerCommand } from './owner_commands.js';
 import { createOwnerSendReceipts } from './chat_send_receipts.js';
 import { createChatDecision } from './chat_decision.js';
 import { resayDecisionNotices } from './question_presentation.js';
@@ -2451,12 +2452,10 @@ export function createChatInstance({
             forceStick: true, reply,
             attachments: views,
         });
-        // Keep letter Replies until saved, even when their text looks like a command.
-        if (views.length || frame.reply_excerpt || frame.reply_to?.letter_part || !text.startsWith('/')) unconfirmed.track({ ...frame, client_message_id: result.clientMessageId },
+        // A host command is not offered again, unless it replies to a letter's part: the host can refuse that.
+        if (views.length || frame.reply_excerpt || frame.reply_to?.letter_part || !ownerCommand(text)) unconfirmed.track({ ...frame, client_message_id: result.clientMessageId },
             { views, reply, ts: sentTs, queued: result?.status === 'queued' });
-        // Chat sends carry their minted client_message_id.
-        const pendingId = result?.clientMessageId || '';
-        if (pendingId) catchUp.trackSend(pendingId, result?.status === 'queued');
+        if (result?.clientMessageId) catchUp.trackSend(result.clientMessageId, result.status === 'queued');
         syncChatStatus();
         composer.resize();
         reading.followAfterLayout();

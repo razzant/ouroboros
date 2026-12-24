@@ -4,7 +4,6 @@ off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import pathlib
@@ -368,7 +367,7 @@ def _periodic_supervisor_maintenance(
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts) and, each on its own stamp and
     latch, the working copies' retirers, the review copies' retirer and the owned engine registrations'; every 300 s the reconcile
-    block (zombie heal, the age-only retirers, drive settlement, then the maintenance dispatcher). The 20 s and
+    block (zombie heal, the age-only retirers, settled mailboxes, then the maintenance dispatcher). The 20 s and
     600 s cadences stamp here before handing off; the reconcile pass stamps when it ENDS (issue #1230). A due cadence
     whose latch is still held journals the duty's stall once, with its thread's stack (``_duty_busy``).
     ``stop_event`` is the loop's per-generation token: the long passes stop mutating
@@ -1151,8 +1150,8 @@ def _prune_delegated_snapshots(stop_event: Any = None) -> None:
 def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: Any = None) -> None:
     """Off-loop 300 s heal of addressed work (orphans, preparations, the project registry, review
     collection, late reviews) and the age-only retirers (``_run_reconcile_prunes``), then the
-    drive-custody pass (bounded settlement under the queue lock), then the maintenance dispatcher
-    (history-sized jobs run in its child, never here).
+    settled mailboxes, then the maintenance dispatcher (history-sized jobs and the pass over
+    finished drives, ``drive_pass``, run in its children, never here).
     The marker is stamped when the pass ENDS, before its latch opens; the 20 s cancel cadence
     never waits on any walk and a slow pass never restarts (issue #1230). The generation token
     is asked before every step and, by the mutation owners, again before each publication commits."""
@@ -1173,14 +1172,15 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
         replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
-        try:
-            _run_drive_custody_pass(stop_event)
-        except Exception as exc:  # the drive retirer's own fact; the sweep step still records its failure
-            _retirer_threw("drive_settlement", "Drive custody pass failed", exc)
-            raise
+        from ouroboros.task_custody import sweep_custody_leftovers
+
+        sweep_custody_leftovers(pathlib.Path(DATA_DIR))  # staging a killed settlement left; its age wakes no pass
+        _sweep_settled_mailboxes(stop_event)
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
+            from ouroboros import drive_pass
             from ouroboros.maintenance import child
             child.request(retry=True)  # the lanes owe a look; trash retries unchanged entries atomically
+            drive_pass.request(lambda: _stop_requested(stop_event))  # terminal drives past retention: this cadence is the lane's
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:
@@ -1250,122 +1250,15 @@ def host_duty(name: str) -> HostDuty:
     return next(duty for duty in HOST_DUTIES if duty.name == name)
 
 
-SETTLEMENT_VERDICTS = "drive_settlement_verdicts"  # meta: each retained drive's verdict with its basis (task_custody)
-
-
-def settlement_verdicts(root: pathlib.Path) -> Dict[str, Any]:
-    """The retained drives' durable verdicts (``task_custody.rested_verdict``): decoded by a settlement lap
-    that walks, never by a pass whose layouts rest."""
-    from ouroboros import store
-
-    with store.open_store(root, write=False) as txn:
-        value = txn.meta(SETTLEMENT_VERDICTS)
-    return {key: dict(item) for key, item in value.items() if isinstance(item, dict)} if isinstance(value, dict) else {}
-
-
-def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
-    """A layout's prune report as the pass's event carries it: a copy with every field as returned, except that
-    the drives still inside the retention term (the rule, not a hold) leave ``skipped`` for
-    ``younger_than_retention_count``, so the row no longer grows with every young drive on every pass (#3237)."""
-    out = {**report, "younger_than_retention_count": 0}
-    if isinstance(report.get("skipped"), list):
-        out["skipped"] = [item for item in report["skipped"] if item.get("reason") != "younger_than_retention"]
-        out["younger_than_retention_count"] = len(report["skipped"]) - len(out["skipped"])
-    return out
-
-
-def _run_drive_custody_pass(stop_event: Any = None) -> None:
-    """The settled canonical mailboxes the loop thread's seam left (unread inputs to carry),
-    then settle terminal child and direct drives past retention (consider cancelled helpers early)
-    through ``task_custody.settle_child_drive`` with the supervisor's probe and
-    ownership interlock, at most ``DRIVE_SETTLEMENTS_PER_PASS`` attempts per layout and
-    pass, continuing from the previous pass's cursor; crashed-settlement staging is swept
-    first. Off the loop thread: each settlement may copy and hash a child store. It stays in
-    the server: the queue lock and the liveness probe are this process's. The cursor and each
-    layout's rest (``drive_pruning.layout_basis``: the layout directory, the terminal-write counter,
-    the server generation, the retention setting, the release, plus the earliest retention instant
-    of a drive left young) are the ``drive_settlement`` job row; the verdicts of retained drives are
-    the ``drive_settlement_verdicts`` meta row, decoded only by a lap that walks. Both are written
-    only when they move, so a restart neither restarts the lap nor re-hashes an unchanged retained
-    drive, a layout whose inputs stand is not even listed, a task completing elsewhere costs one
-    indexed read of the rows written terminal since, and a new drive its creator published
-    (``drive_pruning.record_drive_arrival``) one look at that drive, its row forgotten here. A drive
-    kept because its custody is not proven is material evidence in the event. The moved drives'
-    deletion and the pending child-ref promotions are the maintenance child's jobs."""
-    from ouroboros import maintenance_jobs, store
-    from ouroboros.headless import (DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR,
-                                    prune_headless_task_drives, prune_task_drives)
+def _sweep_settled_mailboxes(stop_event: Any = None) -> None:
+    """The settled canonical mailboxes the loop thread's seam left because unread rows carry inputs to verify or copy:
+    carried and unlinked here, off the loop thread. This process serves the queue, so its live bus carries each receipt
+    the sweep moves (#5099; a process without one passes none and stays durable only)."""
     from ouroboros.owner_mailbox import sweep_settled_owner_mailboxes
-    from supervisor.message_bus import try_get_bridge  # #5099: a receipt this sweep moves reaches open surfaces live
-    from ouroboros.drive_pruning import forget_arrivals
-    from ouroboros.task_custody import sweep_custody_leftovers
-    from supervisor.queue import task_settlement_interlock, task_settlement_liveness
+    from supervisor.message_bus import try_get_bridge
 
-    def stop() -> bool:
-        return _stop_requested(stop_event)
-
-    root = pathlib.Path(DATA_DIR)
-    sweep_custody_leftovers(root)
-    # Canonical mailboxes the loop thread's seam left because unread rows carry inputs to
-    # verify or copy: carried and unlinked here, off the loop thread; this process serves the queue, so its live bus
-    # carries each receipt the sweep moves (a process without one passes none and stays durable only).
-    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop, bridge=try_get_bridge())
-    row = maintenance_jobs.job(root, "drive_settlement") or {}
-    cursors = {key: str(value or "") for key, value in (row.get("cursor") or {}).items()}
-    rests = {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}
-    before = json.dumps([cursors, rests], sort_keys=True)
-    legacy = row.get("retained")  # an older body kept the verdicts on this row: they move to their own once
-    loaded: Dict[str, Any] = {"map": dict(legacy), "before": ""} if isinstance(legacy, dict) else {}
-
-    def rested() -> Dict[str, Any]:
-        if "map" not in loaded:
-            loaded["map"] = settlement_verdicts(root)
-            loaded["before"] = json.dumps(loaded["map"], sort_keys=True)
-        return loaded["map"]
-
-    reports, looked = {}, {}
-    layouts = (("headless", prune_headless_task_drives, HEADLESS_TASKS_DIR), ("direct", prune_task_drives, TASK_DRIVES_DIR))
-    for key, prune, base in layouts:
-        if stop():
-            break  # what a layout before it did is recorded all the same, and this one's rest stands as it was
-        reports[key] = prune(root, live=task_settlement_liveness, guard=lambda: task_settlement_interlock(stop=stop),
-                             stop=stop, budget=DRIVE_SETTLEMENTS_PER_PASS, after=cursors.get(key, ""), rested=rested,
-                             rest=rests.setdefault(key, {}))
-        cursors[key] = str(reports[key].get("cursor") or "")
-        looked[base.name] = list(reports[key].get("arrivals") or ())
-    if not reports:
-        return
-    moved_map = "map" in loaded and json.dumps(loaded["map"], sort_keys=True) != loaded["before"]
-    moved_row = json.dumps([cursors, rests], sort_keys=True) != before or "retained" in row
-    if moved_map or moved_row or any(looked.values()):
-        with store.open_store(root, write=True) as txn:  # one transaction: the lap's facts and its verdicts move together
-            if moved_map:
-                txn.set_meta(SETTLEMENT_VERDICTS, loaded["map"])
-            if "retained" in row:
-                maintenance_jobs.forget_in(txn, "drive_settlement", "retained")
-            maintenance_jobs.record_in(txn, "drive_settlement", cursor=cursors, rest=rests)
-            for base_name, task_ids in looked.items():
-                forget_arrivals(txn, base_name, task_ids)  # the published drives this lap looked at
-    # What the pass holds, as facts: every retained drive's durable verdict (the decoded map) and this pass's
-    # transient and not-yet-terminal skips; the term's wait and a rested verdict are not holds. A pass that
-    # decoded no verdicts (both layouts at rest, or nothing reached) and moved nothing writes nothing; one that
-    # is evidence all the same reads the verdicts first, so what it reports holding is never a part of them.
-    released = sum(len(report.get("pruned") or ()) for report in reports.values())
-    errors = [f"{row.get('task_id')}: {row.get('error')}" for report in reports.values() for row in report.get("errors") or ()]
-    if "map" in loaded or released or errors or mailboxes.get("removed") or "last_error" in row:
-        holds = maintenance_jobs.Holds()
-        for task_id, verdict in sorted(rested().items()):
-            holds.note(verdict.get("reason") or "other", task_id)
-        for report in reports.values():
-            for skipped in report.get("skipped") or ():
-                task_id = skipped.get("task_id")
-                if task_id in loaded["map"]:
-                    continue  # record_rest already put this drive in the durable map this pass
-                if skipped.get("reason") not in ("younger_than_retention", "custody_unchanged"):
-                    holds.note(skipped.get("reason"), task_id)
-        maintenance_jobs.record_pass(root, "drive_settlement", {**maintenance_jobs.pass_report(released, holds, errors),
-                                                                **{key: _young_counted(report) for key, report in reports.items()},
-                                                                "mailboxes": mailboxes}, event="headless_task_drive_prune")
+    _prune_event("owner_mailbox_sweep", ("removed",), report=sweep_settled_owner_mailboxes(
+        pathlib.Path(DATA_DIR), stop=lambda: _stop_requested(stop_event), bridge=try_get_bridge()))
 
 
 def _periodic_zombie_reconcile(*, stop_event: Any = None) -> None:
