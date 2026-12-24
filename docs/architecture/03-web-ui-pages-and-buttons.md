@@ -9,7 +9,7 @@ Rooms and their feed (§3.1)
   chat_history.js, chat_history_reveal.js, chat_history_replay.js — reading pages of history, finding a row in them, drawing them again
   chat_reading_position.js, layout_batch.js, chat_row_sleep.js — keeping the text in place while somebody reads; reading the layout in one batch; rows out of view keep their size
   chat_row_placement.js — which words of a helper go into its card and which notices are shown separately
-  chat_preview.js, room_archive.js — a saved preview while a room loads; older rooms, to read only
+  chat_preview.js, room_archive.js — a saved preview while a room loads; saved messages, to read only, while the list of Projects cannot be read
   chat_render_batch.js — drawing many keyed lines at once and marking gaps
   welcome_preference.js, host_notice_text.js — the empty Main (`welcome`); the host's own notices in the reader's language (`host_notice.py`), old ones without the pictures at their start
 Replies, search and actions on a message (DESIGN "Replies")
@@ -20,12 +20,12 @@ Replies, search and actions on a message (DESIGN "Replies")
   chat_row_menu.js, row_menu_gesture.js, message_actions.js — the menu of a row, how it is opened, its actions
   routing_receipt.js, text_fit.js — where a message was routed; text that fits its width
 Writing
-  composer.js, composer_model.js, chat_model_routes.js, composer_subagents.js, capsule_fit.js — the composer and the choices below it
+  composer.js, composer_model.js, chat_model_routes.js, composer_subagents.js, capsule_fit.js — the composer and the choices above its field
   swarm_presentation.js, window_file_drop.js — the label Swarm (many helpers at once) and its receipt; files dragged over the window
-  contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js — what skills add: items under "+", chips, page modules, and modules that are not started again after they froze or crashed the page (CLIENT_CONTRACT §11; DESIGN "Skills in the page")
+  contributions.js, composer_plus.js, composer_chips.js, host_modules.js, holds.js — what skills add: items under "+", chips, page modules, and the record of modules, widgets and app cards that are not started again by themselves after they froze or crashed the page (CLIENT_CONTRACT §11; DESIGN "Skills in the page")
 Voice
-  media_capture.js — the one place that hands out microphone and camera, changes the device and releases them
-  speech_providers.js, voice_recorder.js, dictation.js — who turns speech into text, recording (Opus, AAC, WAV), dictation that can be cancelled, its words in the draft
+  media_capture.js — the one place that hands out the microphone, the camera and a shared screen, changes the device and releases them
+  speech_providers.js, voice_recorder.js, dictation.js — the engines that turn speech into text or read text aloud, recording (Opus, AAC, WAV), dictation that can be cancelled, its words in the draft
   voice_controls.js, dictation_chooser.js, read_aloud.js — the dictation button, "+" → Add dictation…, Read aloud (DESIGN "Voice controls")
   conversation_controls.js — the live call beside the composer (§13.1)
 Works, questions and cards (§3.1)
@@ -35,7 +35,7 @@ Works, questions and cards (§3.1)
   project_answer.js — rows about Projects in Main with the folded answer
   task_map*.js — the map of a tree and the Team list (DESIGN §5)
   chat_cards.js, card_components.js, card_frames.js — cards that update while shown ("living cards") and the sandboxed frames of their apps (CLIENT_CONTRACT §5)
-  project_reference.js, task_reference.js — the one way from Main to a Project and to a task (DESIGN)
+  project_reference.js, task_reference.js — the one way to a Project from any place of the page, and from a page to the card of a task (DESIGN)
   project_activity.js, work_status.js, status_mark.js — the marks and words for rooms, from the server's `rooms` and `works`
   room_work.js, project_read_state.js, chat_header.js, consciousness_status.js — the list of works under the header, what was read, Panic and Restart, the mark that shows whether Consciousness, my running without being asked (§6), is on, and the panel ("shade") it opens
   model_wait.js — what my human can do when a work waits for its model (§6)
@@ -51,6 +51,7 @@ Pages
   costs*.js, cost_project_days.js — Costs, and days by room
   files.js, files_say.js — Files, and its status lines
   extensions.js, section_levels.js, skills.js, skill_*.js — Extensions: skills, their cards and publishing
+  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js — MCP servers in Extensions: editing, importing, recovering
   widgets.js, widget_*.js, masonry.js — the Widgets board, its frames and its columns
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, the searchable home, the rows, how they save, which settings a deployment prescribes
@@ -58,7 +59,6 @@ Settings and accounts (§3.2)
   settings_secrets.js, settings_github_origin.js, settings_autostart.js — secrets, the GitHub copy of my code, starting with the computer
   settings_local_model.js, local_model_status.js — the local model; its status is shared with setup
   settings_win_hosting.js, settings_win_hosting_passkeys.js — preparing a Windows computer for connections from other computers
-  mcp_settings.js, mcp_header_fields.js, mcp_import_dialog.js, mcp_receipts.js, mcp_recovery.js — MCP servers: editing, importing, recovering
   settings_models.js, model_roles.js, model_role_values.js, model_chooser.js — models, roles and web search
   model_routing.js, settings_model_rules.js — which model opens a work, my human's rules, models for tools of skills
   subagents_settings.js, agent_reasoning_facets.js, subagent_status_primitives.js, route_editor_primitives.js — agents for work and review
@@ -73,19 +73,19 @@ Shared
 
 ### SPA shape and host bridges
 
-`web/app.js` switches between pages, Projects and the phone's drawer. Each view in `web/modules/` draws itself and returns a function that ends everything it started (DEVELOPMENT "UI resources carry a disposer"). On Linux without the desktop window the page opens in my human's browser. Everything works as in the window, and only the look differs. The browser is theirs, so I never close it (§1).
+`web/app.js` switches between pages, Projects and the phone's drawer. Each view in `web/modules/` draws itself and returns a function that ends everything it started (DEVELOPMENT "UI resources carry a disposer"). On Linux without the desktop window the page opens in my human's browser. Rooms and pages work the same there; only what the bridge below offers is missing. The browser is theirs, so I never close it (§1).
 
 All rooms share one WebSocket; durable facts are read over HTTP (§4). A page can outlive the server it came from, so `utils.loadVersion` reads the version from `/api/health` at the start and at each opening of the socket.
 
 **The language.** The interface is written in English, and `i18n.js` translates it when it is shown. An interface in another language reads the translations of this installation from `state/i18n/<tag>.json`. An English interface reads only `en.json` in the same folder, which holds only my human's own wordings. A phrase without a translation stays English. `ouroboros/i18n_memory.py` keeps these files and `ouroboros/ui_translation.py` makes the translations (§10 invariant 29).
 
-**The desktop app** gives the page a bridge, `window.pywebview.api`. Its class `MainApi` (`launcher.py`) asks in a native dialog before any of three things happens: Access is changed, automatic grants for reviewed skills are switched on, or a skill gets a key. Access is the limit of what I may change (§6.1). It opens the logs folder, also from the page that the desktop app shows while my server is stopped (`open_logs_folder()`). It saves and opens files and opens web addresses (`download_file_to_downloads`, `open_file_with_default_app`, `save_bytes_to_downloads`, `open_external_url`). The file helpers accept only addresses of my own server under `/api/files/download`, `/api/extensions/...` and `/api/tasks/...`.
+**The desktop app** gives the page a bridge, `window.pywebview.api`. Its class `MainApi` (`launcher.py`) asks in a native dialog before Access, the limit of what I may change (§6.1), is changed, before automatic grants for reviewed skills are switched on or off, before a skill gets a key or a permission, before Consciousness is switched on again after a Panic, and before a prepared change of the Windows hosting. It opens the logs folder, also from the page that the desktop app shows while my server is stopped (`open_logs_folder()`). It saves and opens files and opens web addresses (`download_file_to_downloads`, `open_file_with_default_app`, `save_bytes_to_downloads`, `open_external_url`). The file helpers accept only addresses of my own server under `/api/files/download`, `/api/extensions/...` and `/api/tasks/...`.
 
-Its base class `DesktopApi` (`ouroboros/launcher_background.py`) offers what works without the main window as well: Panic (`panic_stop`), facts about the app (`shell_info`), alerts (`request_attention`, `notify_owner`, `request_native_notifications`, `show_native_notification`, through `desktop_notifications.py`), the look and size (`set_native_appearance`, `set_interface_size`) and a separate local window for a report (`open_local_context_report`, which answers only whether the window opened).
+Its base class `DesktopApi` (`ouroboros/launcher_background.py`) adds Panic, which needs no server (`panic_stop`), facts about the app (`shell_info`), alerts (`request_attention`, `notify_owner`, `request_native_notifications`, `show_native_notification`, through `desktop_notifications.py`), the look and size (`set_native_appearance`, `set_interface_size`) and a separate local window for a report (`open_local_context_report`, which answers only whether the window opened).
 
-**In Telegram** the page comes through the Telegram skill's bridge, which marks its requests with `X-Ouroboros-Telegram-MiniApp: 1`, and `server_web.make_index_page` then adds Telegram's script to the page. The mark proves nobody's identity. It does limit what this surface may do: the bot's owner cannot be changed from there, and setup shows no connection cards. A message can be prepared for Telegram's share dialog only by a request that carries the mark and comes from this computer.
+**In Telegram** the page comes through the Telegram skill's bridge, which marks its requests with `X-Ouroboros-Telegram-MiniApp: 1`, and `server_web.make_index_page` then adds Telegram's script to the page. The mark proves nobody's identity. It does limit what this surface may do: the bot's owner and its Bot API server cannot be changed from there, and setup does not accept the token or code of a connection card. A message can be prepared for Telegram's share dialog only by a request that carries the mark and comes from this computer.
 
-**Live calls** come from the skill `live_conversation` (§13.1, DESIGN "Voice controls"). It offers Calls (beta) according to the model catalog, manages the local devices, and shows Talk in place of Send while the composer is empty. Which calls are offered, and whether the model that speaks may see pictures, depends on the server's catalogs and grants. A call continues while its room or window is hidden, whereas dictation stops when that happens. A call ends on End, Stop or Panic, when the page is closed, when the microphone is lost, when Calls are switched off or when the skill is unloaded. If the camera or a shared screen is lost, only that share ends, and a failed settings read ends nothing. In a call I greet once. The connection is renewed at a quiet moment, and the languages of my human and of guests are recorded. The call ends after my goodbye has been played. For these steps I use tools that exist only in the call.
+**Live calls** come from the skill `live_conversation` (§13.1, DESIGN "Voice controls"). Once my human has switched Calls (beta) on and the model catalog has a model for them, it shows Talk in place of Send while the composer is empty, except in Telegram. It also manages the local devices. Which calls are offered, and whether the model that speaks may see pictures, depends on the server's catalogs and grants. A call continues while its room or window is hidden, whereas dictation stops when that happens. A call ends on End, Stop or Panic, when the page is closed, when the microphone is lost, when Calls are switched off or when the skill is unloaded. If the camera or a shared screen is lost, only that share ends, and a failed settings read ends nothing. In a call I greet once. The connection is renewed at a quiet moment, and the languages of my human and of guests are recorded. The call ends after my goodbye has been played. For these steps I use tools that exist only in the call.
 
 ### Navigation and shared UI contracts
 
@@ -97,15 +97,15 @@ System follows Telegram's own scheme inside the Mini App and `prefers-color-sche
 
 **What a restart of the app keeps.** Every `webview.start` passes `private_mode=False`, because pywebview's private mode erases the data of the page, such as the theme, each time a window opens. On macOS that data also belongs to the identity of the running app, so when the app hands over to newer launcher code, the identity must stay the same (§2). Data saved under an older plain Python launcher is left alone and never merged with the app's. Whether the data survives on Windows has not been verified.
 
-**Frames.** The frame of a skill gets neither my design tokens nor my human's theme choice, only the browser's light or dark colour scheme. A module frame can ask its bridge for the current theme, and `render.appearance` records what its author intends (CREATING_SKILLS).
+**Frames.** The frame of a skill gets neither my design tokens nor my human's theme choice, only the light or dark colour scheme of my page. A module frame, and a route page that loads the bridge, can ask it for the current theme, and `render.appearance` records what its author intends (CREATING_SKILLS).
 
-**Notifications.** A closed room hears nothing, so `notifications.js` holds one socket subscription for the whole page, outside the rooms. It hears only live messages of the socket, so neither history nor a reconnect raises an alert (DESIGN §9). A frame's facts about the start and end of work, and its `system_type`, decide what kind of event it is. The frame counts as Main's unless it is stamped for a Project or its chat is a known Project's (`mainThreadAccepts`). When it is stamped for a room the page has not learned yet, `app.js` reads the state once (`onUnknownRoom`) and the frame is tried once more.
+**Notifications.** A closed room hears nothing, so `notifications.js` holds one socket subscription for the whole page, outside the rooms. It hears only live messages of the socket, so neither history nor a reconnect raises an alert (DESIGN §9). A frame's facts about the start and end of work, and its `system_type`, decide what kind of event it is. A frame with a chat number of zero or below is traffic of my own and raises no alert. Any other frame counts as Main's unless it is stamped for a Project or its chat is a known Project's (`mainThreadAccepts`). When it is stamped for a room the page has not learned yet, `app.js` reads the state once (`onUnknownRoom`) and the frame is tried once more.
 
 A click on an alert finds the Project in the full registry. It never guesses from the size of the chat's number and does not rely on the sidebar, which shows only some rooms. If the lookup fails, the view stays where it is and the page says so. A notice about a message from a chat that is part of Main, such as my human's private Telegram chat, opens Main.
 
-The desktop app offers each alert to the system first. Before that the page reads `shell_info().native_notifications` afresh, because macOS can accept an alert that it will not show. So an accepted alert does not prove that it was shown, and an alert whose delivery is unknown may still appear. In both cases the page plays no sound of its own. It plays my soft tone only when the system definitely failed to take the alert and a fresh read then shows that both permission and sound are on. Each client has its own volume and its own Preview for this tone.
+The desktop app offers each alert to the system first. Before that the page reads `shell_info().native_notifications` afresh, because macOS can accept an alert that it will not show. If permission is missing, or the system did not take the alert, it appears in the page instead. So an accepted alert does not prove that it was shown, and an alert whose delivery is unknown may still appear. In both cases the page plays no sound of its own. It plays my soft tone only when the system definitely failed to take the alert and a fresh read then shows that both permission and sound are on. Each client has its own volume and its own Preview for this tone.
 
-**Places.** `pages.js` registers every place. `syncNavigationState()` in `web/app.js` paints the open page, the open Project and the drawer together, so two places never look chosen at once. The widths of the sidebar and the Project panel belong to the installation, not to the device: `panel_widths.js` saves them through `/api/ui/preferences`. A `#<page>` in the address is read once at the start and never written, because the desktop window has no address bar and Telegram loads `/`.
+**Places.** `pages.js` registers the places of the interface: Main, Circles, Files, Extensions, Widgets, Dashboard and Settings. Extensions has no row of its own in the sidebar and opens from Settings. `syncNavigationState()` in `web/app.js` paints the open page, the open Project and the drawer together, so two places never look chosen at once. The widths of the sidebar and the Project panel belong to the installation, not to the device: `panel_widths.js` saves them through `/api/ui/preferences`. A `#<page>` in the address is read once at the start and never written, because the desktop window has no address bar and Telegram loads `/`.
 
 Projects are listed in the sidebar, the one `<nav>` that leads between places (`projects_nav.js`). `/api/state` sends a limited number of them, but pinned rooms and rooms that wait for my human are kept beyond that limit. Older rooms are loaded on demand with `GET /api/projects?all=1`. `PROJECT_NAME_MAX` limits the length of a name. A room that is being deleted closes at once and cannot be opened from the sidebar unless the registry shows it active again.
 
@@ -136,9 +136,9 @@ Projects are listed in the sidebar, the one `<nav>` that leads between places (`
 
 *Calls, host and skills:*
 - `api_client.js`: the calls to my server.
-- `api_types.js`, `place_contract_types.js`, `task_activity_types.js`: the types that only the client describes, in JSDoc (§11.1).
+- `api_types.js`: the limits that the page shares with the server and the version of the release, which is kept in this file for older updaters. `place_contract_types.js` and `task_activity_types.js`: the types that only the client describes, in JSDoc (§11.1).
 - `ui_primitives.js`: safe form fields, escaping, and helpers for tones and statuses.
-- `ui_helpers.js`: action rows under System messages, the clipboard, finding the bridge to the desktop app (`OnboardingHostApi`), and fallbacks for a desktop app that is too old to have a method (§2).
+- `ui_helpers.js`: action rows under System messages, the clipboard, finding the bridge to the desktop app (`shellBridgeApi`), also from the setup frame, and fallbacks for a desktop app that is too old to have a method (§2).
 - `desktop_shell.js`: what the desktop app says of itself in `shell_info()`. It keeps the installed version apart from the loaded one, and a failed read never means that something is unsupported.
 - `interface_size.js`: the size of the interface, through `ouroInterfaceSize` and, on a touch screen, `ouroViewportScale`.
 - `client_surface.js`: raw facts about the window a message was sent from. It names no device type.
@@ -154,10 +154,10 @@ Projects are listed in the sidebar, the one `<nav>` that leads between places (`
 
 *A settled task and its controls:*
 - `settled_card.js`: `syncSettledItems` updates the Files, Continue, model handover (`model_handover.js`) and review (`review_gate_card.js`) parts of a card from one task detail.
-- `result_files.js`: the Files row. When the saved copy of a task's files is missing, earlier files are listed one by one, even if their ZIP cannot be built. A file whose POSIX name is not valid text is shown without a link, and a question shows only the materials that have an address.
+- `result_files.js`: the Files row. Files from earlier copies are listed one by one, even if the ZIP of their folder cannot be built. When the newest saved copy is missing, the row says so and puts them first. A file whose POSIX name is not valid text is shown without a link, and a question shows only the materials that have an address.
 - `history_retention.js`: how far the history of a task has been saved, for Chat and Logs. A storage problem is shown on the card; ordinary saving stays in the details and never changes the outcome of the task.
 - `task_continue.js`: Continue, as the host's `continuation_offer` allows it (§6). Each task has one stored nonce, so a retry cannot start a second successor. After `hard_limit_reached` there is no Continue, so no press can buy another model call.
-- `task_control_menu.js`: the controls of a work, for Chat and Activity alike. **Wrap up** asks for a final answer and then stops, **Hurry up** asks the work to finish soon, **Pause** holds it, **Stop now** ends it at once, **Stop earlier attempt** ends helpers that an earlier attempt still owns, and **Close** ends saved work whose deadline has passed.
+- `task_control_menu.js`: the controls of a work, for Chat and Activity alike. **Wrap up** asks for a final answer and then stops, **Hurry up** asks the work to finish soon, **Pause** holds it until **Resume**, **Stop now** ends it at once, **Stop earlier attempt** ends helpers that an earlier attempt still owns, and **Close** ends saved work whose deadline has passed.
 
 **Task controls.** For a work that the server lists, the page offers only the controls listed with it. `task_control_menu.js` holds their endpoints and the stop policy, and shows a refusal in the server's words. A press repeated after a lost answer carries the same id, so it stays one action: Hurry up and Pause send it as `request_id`, Wrap up and the Stops as `stop_action_id`. Only a root can be paused, and its helpers with it. The Pause keeps its id while the answer is uncertain or says `latch_pending` (saved, not yet in force), until the Pause is confirmed or a Resume is accepted.
 
@@ -165,7 +165,7 @@ The page marks work that Close can end as `Deadline expired` (`ouroboros/gateway
 
 **Dialogs.** Browser dialogs go through `confirm_dialog.js::openConfirmDialog`. A confirmation returns true or false, a dialog with a field returns `{confirmed, value}`, and an alert has one button. Cancel, a press on the backdrop, Escape and a newer dialog never confirm. The native `window.prompt`, `window.confirm` and `window.alert` are forbidden in `web/modules`: each shell draws them differently, they block the page, and in the macOS app `prompt` silently returns nothing.
 
-The Restart buttons in the header, in Settings, on the Consciousness page and beside a failed start share `chat_activity.js::confirmAndSendRestart`. It reads `/api/state` afresh and warns of a Pause that is not in force yet, of a conversation in an outside chat that would be cut off, and of a state it could not read. Then it sends `/restart` with `queue:false`, so a disconnected page does not send it later (§9). Restart in Updates sends its command without this dialog.
+The Restart buttons in the header, in Settings, on the Consciousness page and beside a failed start share `chat_activity.js::confirmAndSendRestart`. It reads `/api/state` afresh and asks for confirmation in one dialog, which warns of a Pause that is not in force yet, of a conversation in an outside chat that would be cut off, and of a state it could not read. Then it sends `/restart` with `queue:false`, so a disconnected page does not send it later (§9). Restart in Updates sends its command without this dialog.
 
 **Choosing a model.** `model_chooser.js` suggests models but keeps the field editable, so an unknown id can stay or be typed. Its list and the live list of model sources share one way of placing a popup. In the model editors some choices from a fixed set, such as the account, are native selects.
 
