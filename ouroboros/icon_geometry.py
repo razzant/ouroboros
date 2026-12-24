@@ -27,8 +27,10 @@ _GEOMETRY = {
 _PAINT = {"fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule"}
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _NUMBERS = re.compile(rf"\s*{_NUMBER}(?:[\s,]+{_NUMBER})*\s*")
-_PATH = re.compile(rf"(?:[MmZzLlHhVvCcSsQqTtAa\s,]|{_NUMBER})+")
-_TRANSFORM = re.compile(rf"(?:\s*(?:matrix|translate|scale|rotate|skewX|skewY)\(\s*{_NUMBER}(?:[\s,]+{_NUMBER})*\s*\)[\s,]*)+")
+# One piece of a path or of a transform list: ``_made_of`` repeats it, not the pattern. A repeat over pieces that can be
+# divided in many ways (a number into its digits) tries every division of a bad value and holds the whole server meanwhile.
+_PATH_PIECE = re.compile(rf"[MmZzLlHhVvCcSsQqTtAa\s,]|{_NUMBER}")
+_TRANSFORM_PIECE = re.compile(rf"\s*(?:matrix|translate|scale|rotate|skewX|skewY)\(\s*{_NUMBER}(?:[\s,]+{_NUMBER})*\s*\)[\s,]*")
 
 
 def validate_icon(value: Any) -> str:
@@ -36,6 +38,14 @@ def validate_icon(value: Any) -> str:
     if not isinstance(value, str) or value not in ("", "ui/icon.svg", *HOST_ICON_NAMES):
         raise ValueError("icon must be a host icon name or ui/icon.svg")
     return value
+
+
+def _made_of(piece: re.Pattern, value: str) -> bool:
+    """Whether ``value`` is one or more ``piece`` end to end, in one forward pass: the first gap refuses it."""
+    at = 0
+    while at < len(value) and (found := piece.match(value, at)):
+        at = found.end()
+    return 0 < at == len(value)
 
 
 def _attribute(name: str, value: str) -> str:
@@ -50,10 +60,10 @@ def _attribute(name: str, value: str) -> str:
             raise ValueError("invalid icon stroke geometry")
         return "round"
     elif name == "transform":
-        if not _TRANSFORM.fullmatch(value):
+        if not _made_of(_TRANSFORM_PIECE, value):
             raise ValueError("invalid icon transform")
     elif name == "d":
-        if not _PATH.fullmatch(value):
+        if not _made_of(_PATH_PIECE, value):
             raise ValueError("invalid icon path geometry")
     elif not _NUMBERS.fullmatch(value):
         raise ValueError(f"invalid icon geometry: {name}")
