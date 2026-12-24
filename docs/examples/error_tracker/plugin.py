@@ -57,19 +57,18 @@ def _birth(pid):
 
 def _liveness(record):
     """``running`` (its pid has the start time it recorded), ``ended`` (provably gone, or its pid now belongs to a
-    later process), else ``unknown``: a start time that cannot be read is never taken for an end."""
+    later process), else ``unknown``: a start time that cannot be read or compared is never taken for an end."""
     pid, started = int(record.get("pid") or 0), str(record.get("started") or "")
     try:
         from ouroboros.platform_layer import pid_provably_gone
+        from ouroboros.process_identity import same_birth
 
         if pid > 0 and pid_provably_gone(pid):
             return "ended"
+        same = same_birth(_birth(pid), started) if pid > 0 else None
     except Exception:
         return "unknown"
-    now = _birth(pid) if pid > 0 else ""
-    if started and now:
-        return "running" if now == started else "ended"
-    return "unknown"
+    return "unknown" if same is None else "running" if same else "ended"
 
 
 class _Delivery:

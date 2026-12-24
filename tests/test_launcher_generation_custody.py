@@ -27,6 +27,7 @@ from ouroboros.launcher_server_reaper import PANIC_EXIT_WAIT_SEC as WAIT
 from tests.test_launcher_handoff_stop import native_guard as native_guard
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
+_ANOTHER_BIRTH = "darwin-start:1.000000" if sys.platform == "darwin" else "1." + "0" * 32
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups and birth tokens")
 
 
@@ -64,7 +65,7 @@ def _record(launcher, data, proc, **fingerprint_changes):
 
 def test_a_wrong_birth_is_another_process_and_is_never_signalled(launcher_root, sentinel):
     launcher, data = launcher_root
-    path = _record(launcher, data, sentinel, start_time="Thu Jan  1 00:00:00 1970", start_time_boot="1.0")
+    path = _record(launcher, data, sentinel, start_time_boot=_ANOTHER_BIRTH)
     assert launcher._recorded_server_identity(json.loads(path.read_text())) == "foreign"
     assert launcher._cleanup_recorded_server_process("test") == []
     time.sleep(0.3)
@@ -73,14 +74,27 @@ def test_a_wrong_birth_is_another_process_and_is_never_signalled(launcher_root, 
 
 
 def test_an_unmeasurable_identity_keeps_the_record_and_blocks(launcher_root, sentinel, monkeypatch):
-    from ouroboros import process_custody
-
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel)
-    monkeypatch.setattr(process_custody, "process_start_time", lambda _pid: "")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "server_path": str(launcher.REPO_DIR / "server.py")}))
+    monkeypatch.setattr("ouroboros.process_custody.process_start_time", lambda _pid: "")
+    monkeypatch.setattr(launcher, "process_command", lambda _pid: "")
     assert launcher._recorded_server_identity(json.loads(path.read_text())) == "unknown"
     assert launcher._cleanup_recorded_server_process("test") == [sentinel.pid]
     assert sentinel.poll() is None and path.exists()
+
+
+@pytest.mark.parametrize("runs_our_server", [True, False])
+def test_a_record_whose_date_cannot_be_compared_is_judged_by_path_group_and_command(launcher_root, sentinel, monkeypatch,
+                                                                                    runs_our_server):
+    """An older launcher in a Russian terminal wrote the birth as a date; opened from the Dock, this one cannot compare
+    it. The start neither waits forever nor signals on the number: the record's own path, group and command decide."""
+    launcher, data = launcher_root
+    path = _record(launcher, data, sentinel, start_time="четверг, 24 декабря 2026 г. 07:41:59", start_time_boot="")
+    server = str((launcher.REPO_DIR / "server.py").resolve())
+    path.write_text(json.dumps({**json.loads(path.read_text()), "server_path": server}))
+    monkeypatch.setattr(launcher, "process_command", lambda _pid: f"python {server}" if runs_our_server else "node app.js")
+    assert launcher._recorded_server_identity(json.loads(path.read_text())) == ("ours" if runs_our_server else "foreign")
 
 
 def test_a_proven_predecessor_is_stopped_and_its_record_retired(launcher_root, sentinel):
@@ -541,7 +555,7 @@ def test_the_limited_close_signals_only_companions_their_custody_row_proves(laun
         born = {name: process_fingerprint(proc.pid, proc.args) for name, proc in procs.items()}
         rows = [{"pid": procs["proven"].pid, "purpose": "companion:skill:proven", "fingerprint": born["proven"]},
                 {"pid": procs["wrong_birth"].pid, "purpose": "companion:skill:wrong_birth", "fingerprint": {
-                    **born["wrong_birth"], "start_time": "Thu Jan  1 00:00:00 1970", "start_time_boot": "1.0"}},
+                    **born["wrong_birth"], "start_time_boot": _ANOTHER_BIRTH}},
                 {"pid": procs["other_row"].pid, "purpose": "companion:skill:proven", "fingerprint": born["other_row"]}]
         ledger_path(data).write_text("".join(json.dumps({**row, "scope": "daemon"}) + "\n" for row in rows),
                                      encoding="utf-8")

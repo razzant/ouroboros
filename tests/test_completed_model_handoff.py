@@ -621,7 +621,7 @@ def _probe(monkeypatch, gone=(), kernel=None):
 
     gone = set(gone)
     monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid in gone)
-    monkeypatch.setattr(local_custody_repair, "_exited_unreaped", lambda _pid: False)
+    monkeypatch.setattr(local_custody_repair, "pid_is_zombie", lambda _pid: False)
     if kernel is not None:
         monkeypatch.setattr(process_identity, "process_kernel_birth", lambda pid: kernel.get(pid))
     return gone

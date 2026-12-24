@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os
+import signal
 import sys
 import threading
 import time
@@ -208,6 +210,28 @@ def test_darwin_exit_watch_refusal_stays_invalid_after_repeated_requests(tmp_pat
         assert not first["requested"] and target["handle"].closed
         second = platform.request_process_tree_kill(target)
         assert not second["requested"]
+    finally:
+        platform.request_process_tree_kill(proc)
+        proc.wait(timeout=5)
+        target["handle"].close()
+
+
+@pytest.mark.skipif(not platform.IS_MACOS, reason="native Darwin exit watch")
+@pytest.mark.parametrize("holder", ["the captured process", "another process"])
+def test_a_captured_darwin_target_is_ended_by_its_birth(tmp_path, holder):
+    """An exit watch cannot signal, so the request reads the captured birth again: Panic's first request reaches an
+    engine an earlier server started, and whatever took its PID since is left alone."""
+    proc = _child(tmp_path, "birth-test")
+    target = platform.capture_process_stop_target(proc.pid)
+    try:
+        if holder == "another process":
+            target["birth"] = platform.process_start_time(os.getpid())
+        receipt = platform.request_process_tree_kill(target)
+        assert receipt["requested"] is (holder == "the captured process"), receipt
+        if receipt["requested"]:
+            assert proc.wait(timeout=10) == -signal.SIGKILL
+        else:
+            assert proc.poll() is None
     finally:
         platform.request_process_tree_kill(proc)
         proc.wait(timeout=5)

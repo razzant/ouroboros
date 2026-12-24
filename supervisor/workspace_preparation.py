@@ -124,7 +124,7 @@ class PreparationStopped(Exception):
 
 
 def _process_owner() -> Dict[str, Any]:
-    """This process's recorded identity, read once per process (``ps`` on macOS)."""
+    """This process's recorded identity, read once per process."""
     if _OWNER.get("pid") != os.getpid():
         from ouroboros.platform_layer import process_start_time
 

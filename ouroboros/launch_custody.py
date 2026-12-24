@@ -304,8 +304,8 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     """The rows of a selection whose processes may still run. A launch row is judged by its whole recorded reach in ONE
     census for all of them (``process_scope.observe_owned_processes``): an owed or marker-only member keeps it live
     after its leader died, and a reused leader PID is not the launch. What could not be read leaves no launch settled.
-    The writer census has already separated singleton helpers. Other rows keep their PID or group. A caller sharing
-    ``read_spared_roots`` may use the result only to retain custody, not as proof of settlement."""
+    The writer census has already separated singleton helpers. Other rows keep their group, or a PID not measured as
+    another process. With ``read_spared_roots`` the result only retains custody, it proves no settlement."""
     from ouroboros.platform_layer import pid_is_alive as alive  # the readers' own call-time lookup, as before
     from ouroboros.process_scope import observe_owned_processes
 
@@ -321,7 +321,8 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
         if id(entry) in states:
             if states[id(entry)] != "settled":
                 found.append((entry, states[id(entry)]))
-        elif alive(int(entry.get("pid") or 0)) or pc._service_group_survives_leader(entry):
+        elif (alive(int(entry.get("pid") or 0)) and not pc.measured_identity_mismatch(entry)
+              or pc._service_group_survives_leader(entry)):
             found.append((entry, "live"))
     return found
 

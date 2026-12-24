@@ -470,7 +470,7 @@ def test_reachable_refusal_is_not_unreachable_stop_authority(stop_endpoint, tmp_
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX measured ledger identity")
 @pytest.mark.parametrize("stop_endpoint", ["refused"], indirect=True)
-@pytest.mark.parametrize("proof", ["missing_marker", "mismatching_start", "mismatching_command", "unmeasurable", "invalid_descriptor", "missing_token"])
+@pytest.mark.parametrize("proof", ["missing_marker", "unknown_birth", "another_birth", "unmeasurable", "invalid_descriptor", "missing_token"])
 def test_transport_failure_never_substitutes_missing_ownership(stop_endpoint, tmp_path, monkeypatch, proof):
     proc, manager = stop_endpoint
     if proof == "missing_marker":
@@ -484,10 +484,10 @@ def test_transport_failure_never_substitutes_missing_ownership(stop_endpoint, tm
     else:
         rows = custody._read_ledger(tmp_path)
         fingerprint = rows[0]["fingerprint"]
-        if proof == "mismatching_start":
+        if proof == "unknown_birth":
             fingerprint.update(start_time="not-this-process", start_time_boot="not-this-boot")
         else:
-            fingerprint["cmd_sha256"] = "0" * 64
+            fingerprint.update(custody.process_fingerprint(os.getpid()))
         custody._rewrite_ledger(tmp_path, rows)
     before = custody.ledger_path(tmp_path).read_bytes()
     assert manager.stop() is False
