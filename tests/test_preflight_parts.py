@@ -22,7 +22,7 @@ SUITE = [f"tests/test_{number:04}.py" for number in range(3_969)]  # as many as 
 
 @pytest.mark.parametrize("room, workers, count", [
     (12.3, 4, 2), (9.3, 4, 3),  # GitHub's 16 GB Linux runner, alone and beside 3 GB of other programs
-    (12.3, 8, 4), (9.3, 8, 7),  # a 16 GB laptop of eight cores, alone and in use
+    (12.3, 8, 3), (9.3, 8, 6), (12.3, 12, 6),  # a 16 GB laptop of eight cores, alone and in use, and one of twelve threads
     (5.7, 4, 8), (0, 1, 8),  # 8 GB, and a memory nobody could read
     (21.3, 8, 2), (21.3, 12, 2), (54.5, 32, 2),  # room for half of the suite at a time
     (26.3, 8, 1), (44.5, 16, 1), (45, 18, 1), (110, 32, 1),  # a computer that holds the suite runs it whole, as before
@@ -34,9 +34,10 @@ def test_the_suite_goes_in_as_few_parts_as_its_memory_asks_for(monkeypatch, room
     assert sorted(name for held in parts.values() for name in held) == SUITE  # every module, and each once
     sizes = {len(held) for held in parts.values()}
     assert max(sizes) - min(sizes) <= 1
-    # What the suite took in two measured runs (#6040), in GiB: a worker .48 and .31 a thousand modules, all else .8 and 1.34.
+    # What the suite took in two measured runs (#6040), in GiB: a worker .48 and .31 a thousand modules, all else .8 and 1.34,
+    # and 1.6 while its largest test holds every source.
     thousands = max(sizes) / 1000
-    assert not room or workers * (.48 + .31 * thousands) + .8 + 1.34 * thousands <= room
+    assert not room or workers * (.48 + .31 * thousands) + .8 + 1.34 * thousands + 1.6 <= room
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")  # the one-process rollback has no workers to fill
     assert inventory.parts(SUITE, admitted) == {"parallel": SUITE}
 
@@ -74,7 +75,7 @@ def test_the_gate_runs_every_test_once_and_a_red_part_hides_no_later_one(suite, 
     lanes = [lane for lane in result["lanes"] if lane["lane"] == "pytest"]
     labels = ["parallel", "parallel-2", "parallel-3", "serial"]
     assert [(lane["pass"], lane["returncode"]) for lane in lanes[:4]] == list(zip(labels, (0, 1, 0, 0)))
-    assert lanes[0]["peak_rss_bytes"] > 2**20 and "room_bytes" in result["workers"]
+    assert "room_bytes" in result["workers"]
     executed = [inventory.read_inventory(evidence, label)[0]["executed"] for label in labels]
     assert Counter(node for ids in executed for node in ids) == Counter([
         "tests/test_a.py::test_ok", "tests/test_b.py::test_red", "tests/test_c.py::test_ok", "tests/test_parallel.py::test_one",

@@ -110,12 +110,13 @@ class Admission:
     room_bytes: int = field(default=0, compare=False)
 
 
-def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, str]] = None) -> Admission:
+def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, str]] = None, alone=False) -> Admission:
     """The workers this run may start: the request within physical room, minus what other runs hold.
 
     An ``env`` carrying a parent allocation (``NESTED_WORKERS_ENV``) is a child whose slots its parent
     already accounted for on the host, so it reads no ledger, runs no census and is never held for pressure.
-    ``workers`` keeps its floor of one under critical pressure too: ``critical_at`` says no run starts now."""
+    ``workers`` keeps its floor of one under critical pressure too: ``critical_at`` says no run starts now.
+    ``alone``: as if no other run held anything, the most a later reservation of this run may take."""
     from ouroboros.config import TEST_WORKER_PEAK_RSS_BYTES
 
     env = os.environ if env is None else env
@@ -123,7 +124,7 @@ def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, s
     room = 0 if not memory else memory.room_bytes if NESTED_WORKERS_ENV in env else memory.admission_room_bytes
     capacity = max(1, room // TEST_WORKER_PEAK_RSS_BYTES)
     own = min(requested_workers(cpu_workers, env=env), capacity)
-    host = HostRuns() if NESTED_WORKERS_ENV in env else other_runs()
+    host = HostRuns() if alone or NESTED_WORKERS_ENV in env else other_runs()
     critical = memory is not None and memory.pressure is True and NESTED_WORKERS_ENV not in env
     return Admission(max(1, own - host.held), host, utc_now_iso() if critical else "",
                      room_bytes=max(0, room - host.held * TEST_WORKER_PEAK_RSS_BYTES))

@@ -3578,6 +3578,7 @@ def test_pass_returns_observed_reap_and_export_status(tmp_path, monkeypatch, exp
     """Even a green child must return its first reap failure; export status is separate."""
     from types import SimpleNamespace
     from ouroboros import preflight_runner, process_containment
+    from ouroboros.preflight_lanes import record_lane
     from ouroboros.test_environment import RETENTION_MARKER
 
     calls = []
@@ -3607,7 +3608,11 @@ def test_pass_returns_observed_reap_and_export_status(tmp_path, monkeypatch, exp
         code, output, containment = result
         assert code == 0 and output == "observed output\n"
         assert containment == "child could not be proven gone"
-        assert bool(result.evidence_errors) is export_error and result.peak_rss_bytes == 3 * 2**30
+        assert bool(result.evidence_errors) is export_error
+        evidence = {}
+        record_lane(evidence, "pytest", result, returncode=code)
+        record_lane(evidence, "pytest", result.__class__(0, "", ""), returncode=0)  # a computer that gives no sample
+        assert evidence["lanes"] == [{"lane": "pytest", "returncode": 0, "peak_rss_bytes": 3 * 2**30}, {"lane": "pytest", "returncode": 0}]
         if export_error:
             assert "diagnostic probe unavailable" in result.evidence_errors[0]
         assert calls == ["spawn", "reap", "reap", "close"]

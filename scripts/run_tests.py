@@ -395,7 +395,8 @@ def _selected(args, evidence) -> int:
     identity = {"github": _github_identity(), "system": _system()}
     record = {**selection.record(), **identity}
     record["inventory"] = {}
-    admitted = admission(_cpu_default())  # one reading divides the xdist pass; each part then reserves for itself
+    # One reading divides the xdist pass; each part then reserves for itself, and a run that holds slots now may have ended.
+    admitted = admission(_cpu_default(), alone=True)
     record["outcomes"] = dict.fromkeys((*parts(selection.files, admitted), "serial"), "skipped")
     output = root / "selection.json"
     output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -427,6 +428,8 @@ def _selected(args, evidence) -> int:
         passes = in_parts(selection_passes(selection, probe_module=probe, temp_root=root), selection.files, admitted,
                           temp_root=root) if code == 0 or args.keep_going else []
         for spec in passes:
+            if red and not args.keep_going and (red != 1 or not spec.parallel):
+                break  # a red ends the run; failed tests let the other parts of their pass run first, as one pass would
             command = [sys.executable, "-m", "pytest", *launch_args(spec.args),
                        "--ci-evidence-dir", str(root / spec.label)]
             if probe in command:
@@ -444,8 +447,6 @@ def _selected(args, evidence) -> int:
                 code = int(bool(problem))
             if code:
                 red = _fold(red, code)  # a later abnormal status is never hidden by an earlier normal red
-                if not args.keep_going:
-                    break
         code = red or code
         # A test failure and a missing floor can coexist. Check the floor only against readable collections.
         if code == 0 or (args.keep_going and all(row.get("collection_reports") for row in record["inventory"].values())):

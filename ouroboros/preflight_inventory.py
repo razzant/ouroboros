@@ -274,12 +274,13 @@ def pass_modules(admitted) -> int:
 
     A worker imports every module of its pass and keeps every test of it to the end, whoever runs them, and what tests leave
     behind grows with their number. The whole suite (3,969 modules) took 1.7 GiB a worker before its first test and 13 GiB
-    for four at the peak, more than a 16 GB computer spares (#6040, #6078). By those measurements (Linux, 24 December 2026) a
-    worker takes two thirds of a GiB and a third more for each thousand modules, and all else (the runner, the programs of
-    the tests, what they leave) one and a third and five thirds for each thousand; ``peak_rss_bytes`` of a lane in the run's
-    evidence is where to check them. Never under 500: a computer short of memory would do little but collect."""
+    for four at the peak, more than a 16 GB computer spares (#6040, #6078). By those measurements, rounded up (Linux, 24
+    December 2026), a worker takes half a GiB and a third more for each thousand modules, and all else (the runner, the
+    programs of the tests, the largest test, what tests leave) two and a half, and one and a half for each thousand; a
+    pass's ``peak_rss_bytes`` in the run's evidence is where to check them. Never under 500: a computer short of memory
+    would do little but collect."""
     gib, workers = 1024**3, admitted.workers
-    return max(500, 1000 * (3 * admitted.room_bytes - (2 * workers + 4) * gib) // ((workers + 5) * gib))
+    return max(500, 1000 * (6 * admitted.room_bytes - (3 * workers + 15) * gib) // ((2 * workers + 9) * gib))
 
 
 def parts(files, admitted) -> dict:

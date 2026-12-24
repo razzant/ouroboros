@@ -569,14 +569,38 @@ def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once
     assert all(sorted(row["inventory"][label]["executed"]) == sorted(row["inventory"][label]["expected"]) for label in row["outcomes"])
     assert row["inventory"]["serial"]["executed"] == [f"tests/test_{name}.py::test_alone" for name in names]
     assert row["inventory"]["parallel-2"]["failed"] == [f"tests/test_{odd}.py::test_plain[1]"]
-    # Without --keep-going a red part stops the run, and what it left is on record as not run.
+    # Without --keep-going failed tests end the run before its next pass, never before the other parts of theirs.
     assert run("stopped")[1]["outcomes"] == {
-        "parallel": "success", "parallel-2": "failure", "parallel-3": "skipped", "serial": "skipped"}
+        "parallel": "success", "parallel-2": "failure", "parallel-3": "success", "serial": "skipped"}
     # The one-process rollback has no workers to fill: it stays one session over everything.
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_SERIAL", "1")
     row = run("rollback", "--keep-going")[1]
     assert row["outcomes"] == {"parallel": "skipped", "serial": "skipped", "single": "failure"}
     assert len(row["inventory"]["single"]["executed"]) == 4 * len(names)
+
+
+def test_the_parts_are_planned_for_every_worker_the_run_may_get(tmp_path, monkeypatch):
+    """Another run may end before this one's first part, which then reserves the slots the other held."""
+    from ouroboros import host_memory, test_parallelism
+
+    spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    monkeypatch.setattr(cli, "REPO", _make_repo(tmp_path, {"tests/conftest.py": "", "tests/test_a.py": "def test_ok(): pass\n"}))
+    monkeypatch.setattr(cli, "_cpu_default", lambda: 12)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_a.py": "minimal witness"})
+    monkeypatch.setattr(test_parallelism, "other_runs", lambda: test_parallelism.HostRuns(slots=11))
+    monkeypatch.setattr(test_parallelism, "physical_memory", lambda: host_memory.MemorySnapshot(30 * 2**30, 24 * 2**30))
+    for name in ("OURO_TEST_WORKER_BUDGET", "OUROBOROS_PREFLIGHT_TEST_WORKERS"):
+        monkeypatch.delenv(name, raising=False)
+
+    def plan(_files, admitted):  # nothing runs: only what the plan is made of
+        raise KeyboardInterrupt(admitted.workers, admitted.room_bytes // 2**30)
+
+    monkeypatch.setattr("ouroboros.preflight_inventory.parts", plan)
+    with pytest.raises(KeyboardInterrupt) as planned:
+        cli.main(["--selected", "--evidence-dir", str(tmp_path / "evidence")])
+    assert planned.value.args == (12, 21)
 
 
 def test_the_post_merge_check_owes_every_part_of_the_xdist_pass(tmp_path):
