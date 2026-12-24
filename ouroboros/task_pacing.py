@@ -949,14 +949,15 @@ def wrapup_model_options(ctx: Any) -> Dict[str, Any]:
             "task_metadata": getattr(owner, "task_metadata", {})}
     waiter = current_model_wait()
     overrides = waiter.overrides if waiter else None
-    role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None), overrides=overrides)
+    route = (getattr(ctx, "active_model", ""), getattr(ctx, "active_use_local", False))
+    role, account = task_model_binding(task, context_fit_plan=getattr(owner, "context_fit_plan", None),
+                                       overrides=overrides, send_route=route)
     # The forced call goes without the catalogue only where no other configured route could take the round
     # (``loop_routes.catalogue_optional``): its send, each retry and its priced copy read it at that moment.
     from ouroboros.loop_routes import catalogue_optional as leave
     return {"model_role": role, "model_account_override": account, "tools_optional": lambda: leave(ctx, role),
             "model_turn_state": getattr(owner, "model_turn_state", None),
-            **send_processing_options(task["task_metadata"], getattr(ctx, "active_model", ""),
-                                      getattr(ctx, "active_use_local", False), role, overrides=overrides)}
+            **send_processing_options(task["task_metadata"], *route, role, overrides=overrides)}
 
 
 def prepared_wrapup_candidate(

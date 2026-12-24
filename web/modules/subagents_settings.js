@@ -519,11 +519,7 @@ function reviewLinesHtml(row, state, index) {
             <div class="available-subagent-meta" data-subagent-review-notes${repeat ? '' : ' hidden'}>${escapeHtml(repeat)}</div>`;
 }
 
-/**
- * A card's form, in parts: how the agent runs, what it is for (asked under the field where no lead
- * asks it: setup), its one meta line, then Processing and Details. Setup stacks them under the head;
- * an agent's page in Settings lays the same parts out in its cards.
- */
+/** Setup stacks an agent's form parts; Settings lays them out in cards. */
 function subagentFormParts(row, state, index) {
     const ordinal = index + 1;
     const rowKey = row._uiKey || row.subagent_id;
@@ -531,13 +527,18 @@ function subagentFormParts(row, state, index) {
     const split = routeModelFields(row.route, state.modelSources);
     const showEngine = agentShowsEngine(row.route, split);
     const harnesses = harnessMap(state.snapshot), away = showEngine ? awayEngine(row, state.computers) : '';
-    const there = away ? awayModels(row, state.computers, state.remoteEngines, { session, ...split, label: session ? harnesses[split.harness]?.display_name || split.harness : split.sourceLabel }) : null, catalog = away ? null : catalogForRow(row, state), items = away ? there.items : catalog?.items ?? state.apiModels;
+    const there = away ? awayModels(row, state.computers, state.remoteEngines, { session, ...split, label: session ? harnesses[split.harness]?.display_name || split.harness : split.source }) : null;
+    const catalog = away ? null : catalogForRow(row, state), items = there?.items ?? catalog?.items ?? state.apiModels;
+    // A session can switch to a model source on the same engine. Its own session-model suggestions stay separate.
+    const remoteSources = there ? there.sources ?? [] : null;
     const routeGroups = routeChoiceGroups({
         harnesses: state.sessionSources?.(state.catalogKnown ? state.snapshot : null) ?? (state.catalogKnown ? state.snapshot?.harnesses : []),
-        modelSources: state.modelSources, sourceDescriptors: state.sourceDescriptors, providers: state.providers, connections: state.connections,
+        modelSources: remoteSources ?? state.modelSources, sourceDescriptors: remoteSources ?? state.sourceDescriptors,
+        providers: state.providers, connections: state.connections,
         providerProfiles: state.providerProfiles, currentChoice: encodeRouteChoice(row),
         catalogKnown: state.catalogKnown && !(session && state.workHarness?.(split.harness)), accountsKnown: state.accountsKnown,
-        sourcesKnown: state.sourcesKnown, hasConfiguredAccounts: accountRows(state.snapshot || {}).length > 0,
+        sourcesKnown: there ? there.sources !== null : state.sourcesKnown, sourcesComplete: there ? there.sources !== null : state.sourcesComplete,
+        hasConfiguredAccounts: accountRows(state.snapshot || {}).length > 0,
     });
     // Work catalog IDs do not join the owned Accounts roster, even when their spellings match.
     const work = state.cursorCatalog?.(row), pin = row.route.credential_profile_id || '';
@@ -546,7 +547,7 @@ function subagentFormParts(row, state, index) {
     const modelOptions = away ? [] : sessionModelOptions(accountScopedModelCatalog(native, pin), shownModel,
         { catalogKnown: work ? Boolean(native) : state.catalogKnown, snapshot: !work && state.accountsKnown ? state.snapshot : null, pin });
     const profiles = work ? work.profiles : indexProfilesByHarness(state.snapshot)[split.harness];
-    const profileOptions = profileOptionsFor(profiles, pin, { accountsKnown: work ? work.accountsKnown : state.accountsKnown && Boolean(split.harness), labelled: true });
+    const profileOptions = profileOptionsFor(profiles, pin, { accountsKnown: work ? work.accountsKnown : state.accountsKnown && Boolean(split.harness), labelled: true, modelSource: !session && !work });
     const meta = rowMeta(row, state, rowErrors(row, index, new Set()));
     const field = (label, control) => `<label class="ui-field available-subagent-field">${label} ${control}</label>`;
     return {
@@ -568,7 +569,7 @@ function subagentFormParts(row, state, index) {
                 <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}"${asked ? ` aria-describedby="actor-${escapeHtml(rowKey)}-meta actor-${escapeHtml(rowKey)}-recommended_use-help"` : ` placeholder="${ASK_PURPOSE}"`}>${escapeHtml(row.recommended_use)}</textarea>
                 ${asked ? `<span class="ui-field-help" id="actor-${escapeHtml(rowKey)}-recommended_use-help">${ASK_PURPOSE}</span>` : ''}</label>`,
         meta: `<div id="actor-${escapeHtml(rowKey)}-meta" class="available-subagent-meta ui-field-help" data-subagent-meta${meta.qualifier ? ' data-availability-qualifier' : ''}${meta.tone ? ` data-tone="${escapeHtml(meta.tone)}"` : ''}${meta.text ? '' : ' hidden'}>${escapeHtml(meta.text)}</div>`,
-        more: `${processingDetailsHtml(`data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`, row.processing_preference, state.processingPreference, { helper: true })}
+        more: `${processingDetailsHtml(`data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`, row.processing_preference, state.processingPreference, { helper: true, source: there ? there.descriptor : !session && split.subscription && state.sourcesKnown && (state.sourceDescriptors ?? state.modelSources)?.find((entry) => entry.id === split.source) })}
             ${rowDetailsHtml(row, state, rowKey)}`,
     };
 }
@@ -636,16 +637,14 @@ export function availableSubagentsRenderSignature(state, nowMs = Date.now()) {
         state.snapshot?.subagent_last_delegation || null,
         (state.setting?.items || []).map((row) => row?.route?.kind === ROUTE_KIND_AGENT_SESSION
             ? sessionRouteVerdict(row, state, nowMs).text : ''),
-        state.apiModels, state.sourceDescriptors, state.modelSources, state.modelCatalog, state.modelCatalogNote, state.processingPreference,
+        state.apiModels, state.sourceDescriptors, state.modelSources, state.sourcesKnown, state.sourcesComplete, state.modelCatalog, state.modelCatalogNote, state.processingPreference,
         state.providers, state.connections, state.providerProfiles, state.reviewPool, state.allowEmptyReviewPool,
         state.filter, state.choice?.changes, state.tickCaption, state.unsavedId, state.computers, state.remoteEngines,
         currentLanguage(), dictionaryRevision(),  // prices and tariffs are composed words: another language, or its dictionary arriving, is another paint
     ]);
 }
 
-// Settings keeps these while the app is open: an agent page's unsaved form, each agent's name for
-// its page title, the copy Duplicate hands to the page it opens, and the agent just added, which
-// the list then shows and focuses.
+// App-lifetime agent drafts, page titles, the Duplicate seed and the list's pending focus.
 const DRAFTS = new Map();
 const NAMES = new Map();
 let seed = null;
@@ -699,6 +698,7 @@ export function createAvailableSubagentsEditor({
     const presses = createRosterPresses({ state, host: () => host(), begun: () => reviewers?.ended() });
     function adoptSources(data) {
         state.sourcesKnown = data.sources_read_state === 'ok';
+        state.sourcesComplete = (data.current ?? data).model_sources_complete;
         state.modelSources = data.model_sources || [];
         state.sourceDescriptors = data.sourceDescriptors;
         state.sourceProblem = ['failed', 'transport'].includes(data.sources_read_state) ? 'Subscription sources could not be read.' : '';

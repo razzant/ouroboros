@@ -486,7 +486,10 @@ def test_a_refusal_belongs_to_its_account_not_to_every_account_of_the_model(root
     """Equal model strings with different accounts are different routes (``model_slots.route_binding``)."""
     from tests.test_llm_claudexor import MODEL as SUBSCRIPTION
 
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)  # Vision follows Main's source, with its own account.
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"main": "main-a", "vision": "vision-b"}))
+    assert vr.image_route_key(SUBSCRIPTION, "main").endswith("|main-a")
+    assert vr.image_route_key(SUBSCRIPTION).endswith("|vision-b")
     usage: dict = {vr.REFUSED_IMAGES_KEY: {vr.image_route_key(SUBSCRIPTION, "main"): {DIGEST_A: {"status": 400}}}}
     main_send = vr.VisionRoutingContext(model=SUBSCRIPTION, llm=_Provider(root, None), accumulated_usage=usage)
     assert set(vr.refused_images(main_send)) == {DIGEST_A}, "the refusing account keeps its memory"
@@ -508,7 +511,9 @@ def test_the_owners_live_account_choice_binds_the_refusal_memory(root, monkeypat
     from ouroboros import model_wait
     from tests.test_llm_claudexor import MODEL as SUBSCRIPTION
 
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"vision": "vision-b"}))
+    assert vr.image_route_key(SUBSCRIPTION).endswith("|vision-b")
     usage: dict = {}
     vr.record_image_refusal(usage, SUBSCRIPTION, [DIGEST_A], {"status": 400})  # the configured account refused it
     assert "refused this image" in vr.refusal_check(usage, [DIGEST_A])(SUBSCRIPTION)

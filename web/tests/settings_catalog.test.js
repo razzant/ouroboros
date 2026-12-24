@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, catalogReadState, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, withConnectionCatalogs } from '../modules/settings_catalog.js';
+import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, catalogReadState, invalidateModelCatalogReads, mergeModelCatalog, refreshMaintenanceCatalogs, refreshModelCatalog, summarizeReadErrors, watchEngineModelCatalog, withConnectionCatalogs } from '../modules/settings_catalog.js';
 import { claudexorStatus } from '../modules/claudexor_status_store.js';
 
 const first = {
@@ -8,6 +8,89 @@ const first = {
     model_sources: [{ id: 'opaque', label: 'Model service', credentialHarness: 'codex' }],
     observed_at: 'earlier', errors: [],
 };
+
+test('engine recovery refreshes shared subscription facts without listing any API inventories', async t => {
+    const previousDocument = globalThis.document, previousFetch = globalThis.fetch;
+    t.after(() => { globalThis.document = previousDocument; globalThis.fetch = previousFetch; });
+    const doc = new EventTarget();
+    doc.getElementById = () => null;
+    globalThis.document = doc;
+    const { modelCatalog: catalog } = await import('../modules/model_catalog_store.js');
+    const oldRoute = { model: 'claudexor::claude=old', use_local: false };
+    const api = { value: 'openai::api-model', availability: 'available', processing_transport: ['standard'] };
+    const old = { value: oldRoute.model, availability: 'available', max_context_window: 1000 };
+    const fresh = { value: 'claudexor::codex=new', availability: 'available' };
+    const list = { model_sources_complete: true, model_sources: [{ id: 'codex' }], store_id: 'engine', items: [] };
+    catalog.adopt({ ...list, model_sources: [{ id: 'claude' }], items: [api, old] });
+    const notices = [];
+    doc.addEventListener('settings-model-catalog:updated', event => notices.push(event.detail));
+    let changed, release;
+    const status = { snapshot: { daemon: { state: 'running' } }, error: '', restarts: 0,
+        subscribe(listener) { changed = listener; return () => { changed = () => {}; }; } };
+    const calls = [], inventories = [];
+    globalThis.fetch = async (url, { signal }) => {
+        calls.push(url);
+        if (url === '/api/model-catalog?view=sources') return { ok: true, json: async () => list };
+        if (url === '/api/model-catalog?source_id=codex') {
+            inventories.push(signal);
+            return { ok: true, json: () => new Promise(resolve => { release = resolve; }) };
+        }
+        throw new Error(`Unexpected inventory: ${url}`);
+    };
+    t.after(watchEngineModelCatalog(status));
+    status.error = 'lost'; changed();
+    assert.equal(catalog.index().row(oldRoute).available, null);
+    assert.equal(catalog.index().row(oldRoute).window, 0);
+    assert.equal(catalog.index().row({ model: api.value, use_local: false }).available, true);
+    assert.deepEqual(calls, [], 'transport loss does not send catalog requests');
+    status.error = ''; changed();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, ['/api/model-catalog?view=sources', '/api/model-catalog?source_id=codex']);
+    assert.equal(catalog.index().omits('subscription:claude'), true, 'the descriptors reach existing readers before the model inventory');
+    assert.equal(catalog.index().row(oldRoute), null);
+    const stale = release;
+    status.restarts++; changed();
+    assert.equal(inventories[0].aborted, true, 'a superseded source read releases its request');
+    await new Promise(setImmediate);
+    stale({ ...list, items: [old] });
+    release({ ...list, items: [fresh] });
+    await new Promise(setImmediate);
+    assert.deepEqual(catalog.catalog().items, [api, fresh]);
+    assert.deepEqual(calls, ['/api/model-catalog?view=sources', '/api/model-catalog?source_id=codex',
+        '/api/model-catalog?view=sources', '/api/model-catalog?source_id=codex']);
+    assert.ok(notices.some(data => data.items.includes(fresh)));
+    changed();
+    assert.equal(calls.length, 4, 'the same status is quiet');
+});
+
+test('an invalidated manual catalog read offers retry without launching another full read', async (t) => {
+    const previousDocument = globalThis.document, previousFetch = globalThis.fetch;
+    t.after(() => { globalThis.document = previousDocument; globalThis.fetch = previousFetch; });
+    const document = new EventTarget();
+    const status = { textContent: '', dataset: {} };
+    document.getElementById = id => id === 'settings-model-catalog-status' ? status : null;
+    globalThis.document = document;
+    const updates = [], calls = [];
+    document.addEventListener('settings-model-catalog:updated', event => updates.push(event.detail));
+    const button = { disabled: false, setAttribute() {}, removeAttribute() {} };
+    for (const rejects of [false, true]) {
+        let complete;
+        globalThis.fetch = (url) => new Promise((resolve, reject) => {
+            calls.push(url);
+            complete = () => rejects ? reject(new Error('engine changed')) : resolve({ ok: true, json: async () => first });
+        });
+        const read = refreshModelCatalog({ button });
+        assert.equal(button.disabled, true);
+        invalidateModelCatalogReads();
+        complete();
+        assert.equal((await read).stale, true);
+        assert.equal(button.disabled, false);
+        assert.match(status.textContent, /Read again/i);
+        assert.doesNotMatch(status.textContent, /refreshing/i);
+    }
+    assert.deepEqual(updates, []);
+    assert.deepEqual(calls, ['/api/model-catalog', '/api/model-catalog']);
+});
 
 test('an editor coalesces identical reads and publishes only current evidence for each scope', async () => {
     const replies = [];
@@ -36,6 +119,37 @@ test('an editor coalesces identical reads and publishes only current evidence fo
     await pending;
     assert.equal(catalog.get(subscription), undefined);
     assert.equal(catalog.get(api), undefined);
+});
+
+test('losing the owned engine retires its lookups but still delivers an independent work lookup', async (t) => {
+    const previousDocument = globalThis.document;
+    const doc = new EventTarget();
+    doc.getElementById = () => null;
+    globalThis.document = doc;
+    t.after(() => { globalThis.document = previousDocument; });
+    let notify;
+    const status = { snapshot: { daemon: { state: 'running' } }, error: '', restarts: 0,
+        subscribe(listener) { notify = listener; return () => { notify = null; }; } };
+    t.after(watchEngineModelCatalog(status));
+    const cursor = 'harness_id=cursor&contexts=1';
+    const owned = 'harness_id=codex&contexts=1';
+    const replies = new Map(), published = [];
+    const catalog = createScopedModelCatalog({ ownsSessionScope: query => query !== cursor,
+        fetchCatalog: (url, { signal }) => new Promise(resolve => replies.set(url.split('?')[1], { resolve, signal })),
+        onUpdate: query => published.push(query) });
+    t.after(() => catalog.dispose());
+    const work = catalog.read(cursor), local = catalog.read(owned);
+    await Promise.resolve();
+    status.error = 'owned engine unreadable';
+    notify();
+    assert.equal(catalog.get(owned), undefined);
+    assert.equal(replies.get(owned).signal.aborted, true);
+    assert.equal(replies.get(cursor).signal.aborted, false);
+    replies.get(cursor).resolve(first);
+    replies.get(owned).resolve(first);
+    assert.equal((await work).current.items[0].value, first.items[0].value);
+    assert.equal(await local, undefined);
+    assert.deepEqual(published, [cursor]);
 });
 
 test('only explicit context discovery survives the ordinary catalog deadline', async (t) => {

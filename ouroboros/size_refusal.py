@@ -710,11 +710,16 @@ def response_counts(capture: Any, payload: dict) -> Optional[Dict[str, Any]]:
         from ouroboros.llm_claudexor import ClaudexorModelError
         from ouroboros.loop_llm_call import classify_llm_exception
 
-        if payload.get("outcome") == "failed" and isinstance(problem := payload.get("problem"), dict):
-            error = ClaudexorModelError(problem)
-            if classify_llm_exception(error).basis == "typed":
-                return send_counts(capture, error)
-        return None
+        if not isinstance(problem := payload.get("problem"), dict):
+            return None
+        if payload.get("outcome") != "failed":
+            from ouroboros.claudexor_model_source import refused_by_size
+            from ouroboros.llm_substitution import substitution_fact
+
+            # This exact incomplete terminal names a size refusal, not the provider's original input count or limit.
+            return counts(capture, SizeRefusal(source="typed")) if refused_by_size(payload) and not substitution_fact(payload) else None
+        error = ClaudexorModelError(problem)
+        return send_counts(capture, error) if classify_llm_exception(error).basis == "typed" else None
     if error := provider_body_error(payload):
         return body_counts(capture, error, body=payload)
     first = _first_chat_choice(payload)

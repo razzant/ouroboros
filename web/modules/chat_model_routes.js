@@ -4,8 +4,8 @@
 // lists stays a route of its own source, never dropped or rewritten. A route's identity is its whole string, source
 // included, so one model through two sources is two rows.
 import {
-    API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, parseModelSource,
-    modelPriceWords, unavailableConnectionState,
+    API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, leavesOut, parseModelSource,
+    modelPriceWords, sourceCeiling, unavailableConnectionState,
 } from './route_editor_primitives.js';
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
@@ -100,7 +100,8 @@ const tokenWords = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? 
  *  projection's record. */
 export function modelContextNote(preview) {
     const window = preview?.window;
-    if (!window?.tokens) return 'Context limit not known for this route.';
+    // A read that named no window (Claude Code's source publishes none): the role's own number is the one way to say it.
+    if (!window?.tokens) return `Context limit not known for this route.${preview ? ' Enter it here and this role sizes its requests by it.' : ''}`;
     const usable = Number.isFinite(window.usable) ? window.usable : window.tokens - (window.reserve || 0);
     const other = window.contradiction;
     const retired = Number(window.retired_ack?.window_tokens) || 0;
@@ -248,7 +249,8 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
     const items = Array.isArray(catalog.items) ? catalog.items : [];
     const errors = Array.isArray(catalog.errors) ? catalog.errors : [];
     const problems = [];
-    const evidence = tierEvidence('current' in catalog ? catalog.current : catalog);
+    const current = 'current' in catalog ? catalog.current : catalog;
+    const evidence = tierEvidence(current);
 
     // A connected computer's own sources, by their ids there (`remote:<engine>:<id>`): its descriptor names and brands
     // one; a source this computer happens to hold under the same id says nothing of it.
@@ -310,7 +312,9 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
         }
         const row = rows.get(key);
         row.window = Math.max(row.window, Number(item?.max_context_window) || Number(item?.context_window) || 0);
-        if (typeof item?.availability === 'string') row.states.add(item.availability);
+        if (typeof item?.availability === 'string' && (own.lane !== 'subscription'
+            || (!(catalog.sources_read_state && catalog.sources_read_state !== 'ok') && current?.model_sources_complete !== false)
+            || current?.model_sources?.some((entry) => `${SUBSCRIPTION}${entry?.id}` === own.id))) row.states.add(item.availability);
         row.prices.set(JSON.stringify(item?.price ?? null), item?.price ?? null);
         row.conditions.add(String(item?.price_condition || ''));
     }
@@ -374,6 +378,18 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
         rows: ordered,
         row: (route) => rows.get(routeKey(route)) || null,
         sourceRows: (id) => ordered.filter((entry) => entry.source === id),
+        /** Whether the engine behind source `id` answered this very read without it: this computer's by the merged
+         *  catalog's own last answer (`current`, never the rows a gap keeps nor setup's list by account), a connected
+         *  computer's by its list. A failed read and an engine nobody has asked leave it unknown. */
+        omits(id) {
+            const lane = laneOf(id);
+            if (lane === 'subscription') return (current?.model_sources_complete === true || catalog.sources_read_state === 'ok')
+                && leavesOut(current?.model_sources, id.slice(SUBSCRIPTION.length), current?.model_sources_complete);
+            if (lane !== 'remote') return false;
+            const { engine, sub } = remoteParts(id);
+            return leavesOut((Array.isArray(remoteEngines) ? remoteEngines : [])
+                .find((entry) => entry?.name === engine && entry.state === 'connected')?.sources, sub);
+        },
         storeId: evidence.storeId,
         /** What this read says of `route`'s tiers: `{ lane, ceiling, complete, accounts: [{ id, fingerprint, modes,
          *  absent }] }`. `modes` is an account's own list for the model (a Set), null when nothing of it can be told;
@@ -390,7 +406,7 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
                 const source = storeId ? own.entry : null;
                 const model = modelPart(route);
                 const accounts = Array.isArray(source?.account_tiers) ? source.account_tiers : [];
-                return { lane, storeId, complete: false, ceiling: tierList(source?.processingPreferences),
+                return { lane, storeId, complete: false, ceiling: sourceCeiling(source),
                     accounts: accounts.filter((account) => account?.profile_id && account?.fingerprint)
                         .map((account) => ({ id: account.profile_id, fingerprint: account.fingerprint,
                             modes: new Set(tierList(account.modes?.[model]) || []), absent: false })) };
@@ -436,7 +452,7 @@ function tierEvidence(answer) {
             { label: typeof entry.label === 'string' ? entry.label : '', ceiling: tierList(entry.processing_transport) });
     }
     for (const entry of Array.isArray(answer.model_sources) ? answer.model_sources : []) {
-        const ceiling = tierList(entry?.processingPreferences);
+        const ceiling = sourceCeiling(entry);
         if (entry?.id && ceiling) found.ceilings.set(`${SUBSCRIPTION}${entry.id}`, ceiling);
     }
     const modesOf = (model, shipped) => {
@@ -490,7 +506,8 @@ function tierEvidence(answer) {
  * source is paid, the catalog's price in words when it states one and the context pays it (`price`: `tier` is the
  * processing tier this context's work would run on; a catalog price is Standard's, so Fast and Flex name none), its
  * window when the catalog knows one. A source that leads nothing keeps Settings' own words:
- * "(no key)", "(off)" or "(removed)" for an API key that cannot send.
+ * "(no key)", "(off)" or "(removed)" for an API key that cannot send, "(not offered)" for a subscription source its
+ * engine leaves out, whose models are then unavailable whatever an earlier read listed.
  */
 export function describeRoute(index, raw, { tier } = {}) {
     const route = normalizeRoute(raw);
@@ -518,8 +535,10 @@ export function describeRoute(index, raw, { tier } = {}) {
         : own?.label || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
+    const leftOut = Boolean(index?.omits?.(id));
     // Details and the capsule use sourceLabel alone. The list translates the plan separately. Both keep key status.
     const bareLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
+        : leftOut ? fmt('{source} (not offered)', { source: base })
         : lastOff ? fmt('{source} (last seen off)', { source: base }) : base;
     const sourceLabel = payment ? `${bareLabel} · ${payment}` : bareLabel;
     const window = windowWords(listed?.window);
@@ -540,7 +559,7 @@ export function describeRoute(index, raw, { tier } = {}) {
         sourceLabel, bareLabel, cannotSend, pay, payKind, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
-        available: listed?.available ?? null,
+        available: leftOut ? false : listed?.available ?? null,
         // The program whose mark presents it, from the index's descriptors and the source's own mark entry.
         // An engine's source is branded only by that engine's own descriptor (its catalog), never by this Mac's.
         harness: lane === 'remote' ? own?.harness || '' : presented ? presented.harnessId : own?.harness || '',

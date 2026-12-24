@@ -257,12 +257,13 @@ def main_review_row(snapshot: Any = None) -> ConfiguredReviewerSlot:
     raises here as it does for Main's own calls.
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+    from ouroboros.route_choice import live_route_scope
     from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
     from ouroboros.subagents import _lane_model, _use_local_for_lane
 
-    # Main's own readers, bound to an explicit plane for this read only (the task's otherwise).
     plane = None if snapshot is None else dict(snapshot)
-    with _contextlib.nullcontext() if plane is None else task_settings_scope(task_settings_snapshot(plane, plane)):
+    entry = _contextlib.nullcontext() if plane is None else task_settings_scope(task_settings_snapshot(plane, plane))
+    with entry, live_route_scope(read_only_settings=plane):
         model = _lane_model("main")
         return ConfiguredReviewerSlot(slot_id="main", kind=ROUTE_KIND_API, target_id=model,
                                       use_local=_use_local_for_lane("main", model),

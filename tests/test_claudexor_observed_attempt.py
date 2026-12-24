@@ -224,7 +224,7 @@ def test_status_null_failure_suppresses_only_the_next_same_route_preference():
 
 def test_failure_fact_survives_an_interleaved_request_on_another_route():
     target = {"source": "codex", "resolved_model": "gpt-6"}
-    other = {"source": "claude", "resolved_model": "sonnet"}
+    other = {"source": "another", "resolved_model": "sonnet"}  # any that replays its turns; Claude Code's name no account
     parameters = {"cache_affinity": "execution-interleaved"}
     error = ClaudexorModelError(
         {"code": "server_error", "message": "stream ended"},
@@ -234,7 +234,7 @@ def test_failure_fact_survives_an_interleaved_request_on_another_route():
     remember_failed_profile(target, parameters, error)
 
     # A request on another route neither consumes the fact nor loses its own preference.
-    assert _request(other, _continuation("profile-b", "claude", "sonnet"), None, parameters)["account"] == {
+    assert _request(other, _continuation("profile-b", "another", "sonnet"), None, parameters)["account"] == {
         "mode": "auto", "preferredProfileId": "profile-b",
     }
     assert _request(target, _continuation(), None, parameters)["account"] == {"mode": "auto"}
