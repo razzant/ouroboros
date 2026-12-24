@@ -1871,8 +1871,9 @@ reviews create child tasks or prove execution.
   n`), each with its state and a time · tally line; only an opened row takes the
   tray. A reviewer is two lines: model (else the requested one, `requested · not
   reported`), counted or adviser, outcome; then its critical finding (or that it
-  is only in the full answer), else a note, else the engine's own cause, with
-  Read. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
+  is only in the full answer), else a note, else the engine's own cause (a
+  reviewer's own first words, where no verdict could be read from its answer),
+  with Read. A review Ouroboros itself could not complete (owner 01.11, #2516 taken:
   the review reaches the parent with its cause) says so in one line before its
   reviewers, with Read of its saved note, secrets masked; a reviewer it never
   sent, or whose outcome it lost, then adds no cause line. A narrow card (its own

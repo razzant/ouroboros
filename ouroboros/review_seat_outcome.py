@@ -76,9 +76,9 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
         actor.reason = next((str(item.get("reason") or "") for item in items if item.get("reason")), actor.reason)
         actor.parse_status = "valid" if usable else "awaiting" if status == "pending" else "malformed"
     else:
-        # Plan's own parser reads the retained text. The verdict parser would copy decoded
-        # Plan fields into the producer receipt (an escaped lone surrogate can break that write).
-        if shape != "plan_reply":
+        # No question was asked for a verdict: a report is its own text, and Plan's own parser reads the
+        # retained reply (its decoded fields here could break the producer receipt on a lone surrogate).
+        if shape not in {"report", "plan_reply"}:
             actor.parsed, findings, actor.signal = parse_review_findings(actor.raw_text)
         status = "responded" if actor.signal in {"PASS", "FAIL"} else "parse_failure"
         if shape in {"report", "plan_reply"} and actor.raw_text.strip():
@@ -843,6 +843,25 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
                      + (f" ({answer['critical']} critical)" if answer.get("critical") else "")
                      for part, answer in answers.items()) + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
+
+
+def uncounted_answers(root: Any, record: Mapping[str, Any], seats: Any = None) -> List[dict]:
+    """Each settled seat (of ``seats``) that answered without a readable verdict: its row and its own words, whole, as
+    the record retained them, or the named gap. They vote nothing; the author reads and weighs them."""
+    from ouroboros.review_ledger import read_source, seat_text_source
+
+    found = []
+    for row in record.get("rows") or []:
+        if not isinstance(row, dict) or row.get("status") != "parse_failure" or (
+                seats is not None and str(row.get("seat_id") or "") not in seats):
+            continue
+        source = seat_text_source(row)
+        try:
+            words = read_source(root, str(record.get("task_id") or ""), source).decode("utf-8", "replace") if source else ""
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            words = f"(its saved answer could not be read: {exc})"
+        found.append({**row, "words": words or "(no text of its answer was saved)"})
+    return found
 
 
 def stopped_partial(actor, message):

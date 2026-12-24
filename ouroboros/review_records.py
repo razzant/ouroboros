@@ -542,7 +542,7 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
         "error": ("review_error", "Reviewer execution failed without an error message."),
         "not_dispatched": ("review_not_dispatched", "Reviewer was not dispatched."),
         "empty": ("review_empty_response", "Reviewer returned no answer."),
-        "parse_failure": ("review_parse_failure", "Reviewer response did not satisfy the output contract."),
+        "parse_failure": ("review_parse_failure", ""),  # its own words, or what of them could not be counted
         "partial": ("review_partial_response", "Reviewer response did not cover the required items."),
     }
     if status in defaults:
@@ -550,9 +550,12 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
 
         fallback_code, explanation = defaults[status]
         code = code or fallback_code
-        words = str(row.get("error") or row.get("reason") or row.get("raw_text") or "").strip()
+        uncounted = next((a for a in (row.get("answers") or {}).values() if isinstance(a, dict) and a.get("error")), {})
+        words = str(row.get("error") or uncounted.get("error") or row.get("reason") or row.get("raw_text") or "").strip()
+        if kept := uncounted.get("discarded"):
+            words = f"{words}: {kept[0].get('reason') or ''}"
         if not cause and words:
-            if status in {"parse_failure", "partial"}:
+            if status == "partial":
                 words = f"{explanation} {words}"
             cause = " ".join(run_failure_cause({"safeMessage": words}).split())
     return {"failure_code": code, "reported_cause": cause}

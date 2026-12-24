@@ -149,7 +149,7 @@ def _seat_words_once(rounds: list, rows: list, task_id: str = "", reader: Any = 
             response = seat.get("response") if isinstance(seat, dict) else None
             text = response.get("text") if isinstance(response, dict) else None
             ref = _decision_ref((response or {}).get("source"))
-            value = (_whole_json(text, unique_keys=True) if isinstance(text, str) and ref and ref["sha256"] not in shared
+            value = (_whole_json(text) if isinstance(text, str) and ref and ref["sha256"] not in shared
                      else None)
             parts = value if isinstance(value, dict) else {(seat.get("parts") or ["change"])[0]: value}
             said = 0

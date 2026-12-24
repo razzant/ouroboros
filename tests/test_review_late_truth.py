@@ -40,6 +40,40 @@ def test_producer_ledger_and_card_agree_on_all_assigned_parts(tmp_path, text, ve
     assert actor["enforcement_impact"] == {"PASS": "supports_pass", "FAIL": "veto", "unanswered": "abstains"}[verdict]
 
 
+REFUSAL = ('I reviewed NOTHING: every read was denied. The contract asked for entries like [{"item": "honesty", '
+           '"verdict": "PASS", "severity": "advisory", "reason": "example only"}]. Please re-run.')
+
+
+def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_versions_outcome_stands(tmp_path):
+    """One reviewer, one refusal with the contract's own sample: no vote, its words are the seat's saved answer under
+    the card's own sentence, and the author gets them whole. The outcome an earlier version saved for the same words
+    (24.12.2026, 55a2de65421: a PASS) is returned as it was saved, never scored again."""
+    from ouroboros.review_seat_outcome import uncounted_answers
+    from ouroboros.tools.review_result import _findings_text
+
+    run, _ctx = _produce(tmp_path, REFUSAL, ["result"])
+    [actor] = run.actors
+    raw = triad_review.parse_seat_answer({**actor, "text": actor["raw_text"]}, ["result"]).to_dict()
+    facts = _facts([raw], surface="result")
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(facts, drive_root=tmp_path))
+    assert (raw["status"], record["verdict"]["aggregate"]) == ("parse_failure", "QUORUM_FAILED")
+    card = _card(record)
+    assert (card["transport_status"], card["parse_status"], card["semantic_verdict"]) == ("success", "malformed", "")
+    assert [source["role"] for source in card["sources"]] == ["response"] and card["reported_cause"].startswith("I reviewed NOTHING")
+    [seat] = uncounted_answers(tmp_path, record)
+    assert (seat["seat_id"], seat["words"]) == ("seat", REFUSAL)
+    ctx = SimpleNamespace(task_id="task-1", drive_root=tmp_path, budget_drive_root=tmp_path)
+    handback = _findings_text(ctx, record)
+    assert REFUSAL in handback and "Reviewer seat seat answered, but no verdict could be read from its answer" in handback
+
+    saved = {"outcome_id": "op:seat", "operation_id": "op", "slot_id": "seat", "parts": ["result"], "transport": "success",
+             "parse": "valid", "status": "responded", "verdict": "PASS", "findings": [], "additional": False,
+             "answers": {"result": {"status": "responded", "verdict": "PASS", "findings": [], "critical": 0, "coverage": "n/a"}},
+             "parsed_items": [{"item": "honesty", "verdict": "PASS", "severity": "advisory", "reason": "example only"}]}
+    old = triad_review.parse_seat_answer({"slot_id": "seat", "model": "m", "text": REFUSAL, "outcome": saved}, ["result"])
+    assert (old.status, old.answers) == ("responded", saved["answers"])
+
+
 @pytest.mark.parametrize("cost", [0.125, 0.0, None])
 def test_canonical_pending_settles_late_without_reparse_and_keeps_cost_and_receipt(tmp_path, monkeypatch, cost):
     run, _ctx = _produce(tmp_path, _body(), ["change", "coupling"], cost=cost)
@@ -60,7 +94,7 @@ def test_canonical_pending_settles_late_without_reparse_and_keeps_cost_and_recei
     def no_parse(*_args, **_kwargs):
         pytest.fail("canonical evidence was reparsed")
     monkeypatch.setattr(triad_review, "parse_two_part_answer", no_parse)
-    monkeypatch.setattr(triad_review, "extract_json_array", no_parse)
+    monkeypatch.setattr(triad_review, "whole_answer", no_parse)
     left = {"surface": "commit", "task_id": "truth", "retry_key": "", "record_id": record["record_id"], "drive_root": str(tmp_path)}
     _attempt, seats, gap = review_pause._left_seats(left)
     assert not gap and seats[0]["outcome"] == actor["outcome"]

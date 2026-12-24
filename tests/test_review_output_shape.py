@@ -14,10 +14,7 @@ from ouroboros.review_execution import (
     REVIEW_SESSION_OUTPUT_SCHEMA,
     review_session_output_schema,
 )
-from ouroboros.review_verdict_extraction import (
-    _strictly_parseable,
-    canonicalize_session_verdict,
-)
+from ouroboros.review_verdict_extraction import canonicalize_session_verdict
 from ouroboros.triad_review import (
     REVIEW_JSON_ARRAY_CONTRACT,
     REVIEW_OUTPUT_SHAPES,
@@ -90,9 +87,8 @@ def test_schema_branch_reduces_a_structured_payload_to_its_findings_for_the_arra
 
 def test_empty_array_is_the_strict_array_verdict_and_a_whole_object_is_not():
     """``[]`` is the constitutional clean ARRAY verdict; an object is not an array answer."""
-    assert _strictly_parseable("[]", "array") is True
-    assert _strictly_parseable("[]\nNO_FINDINGS", "array") is True
-    assert _strictly_parseable(json.dumps(_OBJECT_VERDICT), "array") is False
+    for text, method in (("[]", "strict"), ("[]\nNO_FINDINGS", "strict"), (json.dumps(_OBJECT_VERDICT), "parse_unavailable")):
+        assert canonicalize_session_verdict(text, conformance_passed=False, allow_extraction=False) == (text, method, {})
 
 
 def test_report_shape_passes_the_product_through_verbatim():

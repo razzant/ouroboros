@@ -7,7 +7,8 @@ into the two finding buckets consumed by ``scope_review``.
 
 from __future__ import annotations
 
-from typing import List
+import json
+from typing import List, Optional
 
 
 # The coupling questions in their checklist order (docs/CHECKLISTS.md "Coupling questions").
@@ -97,6 +98,23 @@ def normalize_scope_items(items: list) -> tuple[list[dict], str]:
     return normalized, "; ".join(errors)
 
 
+def pasted_checklist(text: str) -> Optional[list]:
+    """The checklist somebody pasted into a page (a pull request's text, a receipt file): the last JSON array in it that
+    passes the matrix, else the last array at all, else None. For such evidence alone: nobody searches a reviewer's
+    words for a verdict (``triad_review.whole_answer``)."""
+    other = None
+    for end in reversed([i for i, char in enumerate(text) if char == "]"]):
+        for start in reversed([i for i, char in enumerate(text[:end]) if char == "["]):
+            try:
+                found = json.loads(text[start:end + 1])
+            except ValueError:
+                continue
+            if isinstance(found, list) and not normalize_scope_items(found)[1]:
+                return found
+            other = found if other is None and isinstance(found, list) else other
+    return other
+
+
 def classify_scope_findings(items: list) -> tuple[List[dict], List[dict]]:
     """Project normalized FAIL rows into critical and advisory findings."""
     critical_findings: List[dict] = []
@@ -104,8 +122,8 @@ def classify_scope_findings(items: list) -> tuple[List[dict], List[dict]]:
     for item in items:
         if not isinstance(item, dict):
             continue
-        verdict = str(item.get("verdict", "")).upper()
-        severity = str(item.get("severity", "advisory")).lower()
+        verdict = str(item.get("verdict", "")).strip().upper()
+        severity = str(item.get("severity") or "").strip().lower()
         if verdict != "FAIL":
             continue
         finding = {

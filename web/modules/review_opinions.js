@@ -5,7 +5,7 @@
 import { escapeHtmlAttr as escape, formatMsgTime } from './utils.js';
 import { taskReviewSourceUrl, taskSkillReviewSourceUrl } from './api_client.js';
 import {
-    actorAnswered, landingWords, panelPoolHeader, panelPoolRecorded, planCountUnknown, reviewProgressWords, reviewStateWords, seatAdviser, seatCauseText, seatCostText, seatLimitText,
+    actorAnswered, actorUnread, landingWords, panelPoolHeader, panelPoolRecorded, planCountUnknown, reviewProgressWords, reviewStateWords, seatAdviser, seatCauseText, seatCostText, seatLimitText,
     seatOwed, seatStateView,
 } from './review_record_card.js';
 import { statusMarkHtml } from './status_mark.js';
@@ -96,10 +96,12 @@ const ledgerTally = (panel) => {
     const seats = counted.length || text(panel.surface) === 'preflight' ? counted : actors;
     const answered = seats.filter(actorAnswered).length;
     const owed = seats.filter(actor => seatOwed(actor, panel)).length;
-    const unavailable = seats.length - answered - owed;
+    const unread = seats.filter(actorUnread).length;
+    const unavailable = seats.length - answered - owed - unread;
     const key = seats !== counted && seats.length ? '{answered} of {total} advisers answered'
         : text(panel.surface) === 'preflight' || !counted.length ? '{answered} of {total} answered' : '{answered} of {total} counted answered';
-    return [fmt(key, { answered, total: seats.length }), unavailable > 0 && fmt('{n} unavailable', { n: unavailable }),
+    return [fmt(key, { answered, total: seats.length }), unread > 0 && fmt('{n} without a readable verdict', { n: unread }),
+        unavailable > 0 && fmt('{n} unavailable', { n: unavailable }),
         owed && fmt('{n} awaiting', { n: owed })].filter(Boolean).join(' · ');
 };
 
@@ -220,7 +222,7 @@ function ledgerRows(view, attempt, format) {
         const ran = list(actor.executions);
         const ranModel = observed ? '' : text(ran.find(execution => text(execution.model))?.model);
         const name = observed || ranModel || requested || text(actor.slot_id) || tx('Reviewer');
-        const note = observed ? '' : tx(ranModel ? (state.owed ? 'ran' : 'ran · no readable answer')
+        const note = observed ? '' : tx(ranModel ? (state.owed || actorUnread(actor) ? 'ran' : 'ran · no readable answer')
             : ran.length ? (requested ? 'requested · ran, model not reported' : 'ran, model not reported')
                 : (requested ? 'requested · not reported' : 'model not reported'));
         const sources = list(actor.sources);

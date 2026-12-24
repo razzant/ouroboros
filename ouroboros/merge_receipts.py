@@ -658,17 +658,15 @@ def review_coverage(declared: Optional[Dict[str, Any]], observed: List[Dict[str,
 
 def contributor_evidence(body: str, comments: List[Any]) -> str:
     """Whether the PR carries a well-formed CONTRIBUTING scope checklist (shape, not truth)."""
-    from ouroboros.tools.scope_review_contract import normalize_scope_items
-    from ouroboros.triad_review import extract_json_array
+    from ouroboros.tools.scope_review_contract import normalize_scope_items, pasted_checklist
 
     found = False
     texts = [str(body or "")] + [str((c or {}).get("body") or "") for c in comments or [] if isinstance(c, dict)]
     for text in texts:
-        items = extract_json_array(_BODY_BLOCK_RE.sub("\n", text),
-                                   validate_fn=lambda candidate: not normalize_scope_items(candidate)[1])
+        items = pasted_checklist(_BODY_BLOCK_RE.sub("\n", text))
         if items is not None and not normalize_scope_items(items)[1]:
             return "present_validated"
-        found = found or extract_json_array(text) is not None
+        found = found or items is not None or pasted_checklist(text) is not None
     return "present_invalid" if found else "absent"
 
 

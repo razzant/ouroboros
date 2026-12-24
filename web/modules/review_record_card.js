@@ -17,6 +17,9 @@ export const actorUnresolved = (actor) => ['in_flight', 'custody_lost'].includes
 // `pending` status) is awaiting, never "not reached"; a seat with a readable answer was reached.
 export const actorOwed = (actor) => actorAwaiting(actor) || actorUnresolved(actor) || text(actor?.transport_status) === 'pending';
 export const actorAnswered = (actor) => ['valid', 'partial'].includes(text(actor?.parse_status));
+// A reviewer that answered in words no verdict could be read from: they are kept to read, nothing in them is counted.
+export const actorUnread = (actor) => text(actor?.parse_status) === 'malformed' && text(actor?.transport_status) === 'success'
+    && Array.isArray(actor?.sources) && actor.sources.length > 0;
 // An adviser is heard, never counted: a pool-era record says so in `additional`, an earlier one in its role.
 export const seatAdviser = (actor) => actor?.additional === true || /\badditional\b/.test(text(actor?.actor_role));
 // A settled record's lost seat is terminal (its outcome unknown, never re-sent): not reached, never awaited.
@@ -26,11 +29,12 @@ export const seatOwed = (actor, panel) => actorOwed(actor)
 // A roster with an unanswered slot reports how far it got, never a bare verdict;
 // a slot that is neither answered nor awaited keeps the warning tone.
 export function heldProgress(lead, roster, answered, awaited = actorAwaiting) {
-    const unavailable = roster.filter((actor) => !awaited(actor) && !answered(actor)).length;
+    const missing = roster.filter((actor) => !awaited(actor) && !answered(actor));
+    const unread = missing.filter(actorUnread).length, unavailable = missing.length - unread;
     const counts = { answered: roster.filter(answered).length, total: roster.length };
     // Keep the English evidence projection; repaint display words from these same counts.
-    return [`${lead} · ${counts.answered} of ${counts.total} answered${unavailable ? ` · ${unavailable} unavailable` : ''}`,
-        unavailable ? 'warn' : '', { lead, counts, unavailable }];
+    return [`${lead} · ${counts.answered} of ${counts.total} answered${unread ? ` · ${unread} without a readable verdict` : ''}`
+        + `${unavailable ? ` · ${unavailable} unavailable` : ''}`, missing.length ? 'warn' : '', { lead, counts, unread, unavailable }];
 }
 
 // A saved Plan card whose own actors cannot say its headcount (`plan_saved_tally`): no number is shown for it.
@@ -125,8 +129,9 @@ export function reviewStateWords(phrase) {
     return STATE_LABELS.has(key) ? [tx(key), ...rest].join(' · ') : value;
 }
 
-export function reviewProgressWords({ lead, counts, unavailable }) {
+export function reviewProgressWords({ lead, counts, unread, unavailable }) {
     return [reviewStateWords(lead), counts ? fmt('{answered} of {total} answered', counts) : tx('answer count not established'),
+        unread > 0 && fmt('{n} without a readable verdict', { n: unread }),
         unavailable > 0 && fmt('{n} unavailable', { n: unavailable })].filter(Boolean).join(' · ');
 }
 
@@ -148,14 +153,15 @@ export function seatStateView(actor, panel, { live = false } = {}) {
         return { word: tx('not sent'), tone: 'warn', findings };
     }
     if (Object.hasOwn(SEAT_VERDICT_WORDS, verdict)) return { word: tx(SEAT_VERDICT_WORDS[verdict]), tone: verdict === 'UNKNOWN' ? 'neutral' : 'warn', findings };
-    if (actorAnswered(actor)) return { word: tx('answered without a readable verdict'), tone: 'warn', findings };
+    if (actorAnswered(actor) || actorUnread(actor)) return { word: tx('answered without a readable verdict'), tone: 'warn', findings };
     return { word: tx('unavailable'), tone: 'warn', findings };
 }
 
-/** The sentence a failed seat's cause reads in, the engine's own words first; a bare failure code stays in facts. */
+/** The sentence a seat without a verdict reads in, the engine's own words first (a reviewer's, where it answered); a bare
+    failure code stays in facts. */
 export function seatCauseText(actor) {
     const reported = text(actor?.reported_cause);
-    if (reported) return { by: 'Engine report', text: reported };
+    if (reported) return { by: actorUnread(actor) ? '' : 'Engine report', text: reported };
     const reason = text(actor?.reason).split('\n')[0];
     return reason && reason !== text(actor?.failure_code) ? { by: '', text: reason } : null;
 }

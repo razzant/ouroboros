@@ -1084,7 +1084,7 @@ def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict,
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
     if retain and seat.get("raw_text"):
         pending = seat_open(seat)
-        role = "pending" if pending else "response" if seat.get("status") in ANSWERED_STATUSES else "failure"
+        role = "pending" if pending else "response" if seat.get("status") in {*ANSWERED_STATUSES, "parse_failure"} else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(
             drive_root, task_id, record_id=record_id, seat_id=seat["seat_id"], role=role,
             part=",".join(seat["parts"]), text=seat["raw_text"]))

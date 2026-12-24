@@ -80,17 +80,6 @@ def parse_model_response(model: str, result: Any, headers_dict: Any) -> dict:
         else:
             text = choices[0]["message"]["content"]
             verdict = "UNKNOWN"
-            for line in (() if operation_fields["outcome"] else text.split("\n")[:3]):
-                line_upper = line.upper()
-                if "PASS" in line_upper:
-                    verdict = "PASS"
-                    break
-                if "CONCERNS" in line_upper:
-                    verdict = "CONCERNS"
-                    break
-                if "FAIL" in line_upper:
-                    verdict = "FAIL"
-                    break
     except (KeyError, IndexError, TypeError):
         text = (
             "(unexpected response format: "
