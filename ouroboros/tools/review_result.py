@@ -488,7 +488,8 @@ def required_material(ctx: Any, llm_trace: Dict[str, Any], content: str,
 def _result_rows(ctx: Any) -> List[Dict[str, Any]]:
     """This task's own result reviews, newest first (a child's under this root is never this answer's), wherever the
     index keeps them. Advisers alone (Cyber Pro) are heard by their caller and kept, never a review a delivery binds or
-    awaits. What of the index could not be read, twice, stays named in ``ctx._result_rows_gaps``."""
+    awaits. What of the index could not be read (a file nobody could open: twice) stays named in
+    ``ctx._result_rows_gaps``."""
     from ouroboros.review_history import DAMAGED_ROWS, task_rows
     from ouroboros.review_ledger import advisers_only, ledger_root
 
