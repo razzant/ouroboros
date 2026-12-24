@@ -197,7 +197,7 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
                     f"more, write a new telling that stands over {record['id']} and what is still open")
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
-                      rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
+                      rooms=sorted(over["rooms"]),
                       effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record),
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
 
@@ -322,7 +322,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         return _refused(ctx, "target_missing", "No telling was written: over or cite names a record that is not in "
                         "this chronicle", conflict_ids=[str(exc.args[0])])
     for room in (_room(ctx, root, each) for each in open_rooms):
-        unread = 0
+        unread = []
         for standing in store.room_records(room, kinds=_STANDING):
             if (standing.get("folded_into") or standing.get("held_by") or store.holder_of(standing["id"])
                     or standing["id"] in {m["id"] for m in members}):
@@ -334,10 +334,10 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                 members.append({"id": standing["id"], **({"revision": at} if at else {})})
                 held_records.append(standing)
             else:
-                unread += 1
-        if unread:
-            left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
-                                                  "reader": f"memory_read(room_id='{room}', members=true)"})
+                unread.append(standing["sequence"])
+        if unread:  # the room's own reader returns its records whole, and so read, page by page from the first of them
+            left.setdefault("unread", []).append({"room": room, "count": len(unread), "unit": "record",
+                                                  "reader": f"memory_read(room_id='{room}', after_seq={min(unread) - 1})"})
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however
     # ``over`` came to name the record (by id, or among its room's unheld records) or the note (by ``note_ids``,
     # or with its task's rows): a sealed note leaves its room, which a citation promises it does not.

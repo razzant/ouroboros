@@ -41,7 +41,7 @@ their reading.
 A ``telling`` is one text that stands in place of what it retells, rows of any rooms and
 earlier records alike (``tools.chronicle_telling``): its writer, whoever it is, takes only
 what it was shown whole or read and what no other acting record holds, and the receipt
-names what was left. A delegated focus's telling is its draft; over a record that is
+says what was left. A delegated focus's telling is its draft; over a record that is
 neither a legacy section nor its own draft it is an offer the mind takes by a decision
 or in its own telling.
 
@@ -182,7 +182,6 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         return _published(ctx, result)
     statuses = Counter(entry["status"] or "unknown" for entry in stamp["tasks"])
     return _published(ctx, result, rows=covers["count"], notes=len(covers["note_ids"]), coverage_facts=facts,
-                      through_gist=covers.get("through_gist"),
                       rooms=sorted(covers["rooms"]) if covers.get("rooms") else None,
                       first=chat_chain.format_address(covers["first"]) if covers["first"] else None,
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
@@ -726,7 +725,8 @@ def _source_section(src: Dict[str, Any], of: str = "account", cited: bool = Fals
 def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str = "") -> Tuple[Dict[str, Any], str]:
     """The record as it acts (interpreted when it is a story record), or as of ``revision``, and its full text
     document with the author's words first: what identifies it (counts, not lists), ``text:``, what acts on it, its
-    quotes, then the host's lists once (a stamp line per task, sources, the accounts it informs)."""
+    quotes, then the host's lists once (the works a page or telling took through a gist, what a telling left, a stamp
+    line per task, sources, the accounts it informs)."""
     room, kind = record["room_id"], record["kind"]
     read = store.interpret([record], revision=revision or None)[0]  # the store's one composition at every revision
     shown = read if revision or kind in _ROOM_KINDS and read.get("status") not in ("rejected", "candidate") else record
@@ -750,7 +750,7 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                         f"notes: {', '.join(covers.get('note_ids') or []) or 'none'}")
     elif kind == "part":
         sections.append("members: " + ", ".join(covers.get("member_ids") or []))
-    elif kind == "telling":  # what it stands over, cites and left, with every id and reader it recorded
+    elif kind == "telling":  # what it stands over and cites, with every id it recorded
         told = record.get("over") or {}
         by_room = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in (told.get("rooms") or {}).items()}
         notes = sum(str(ref).startswith("note:") for refs in (told.get("rooms") or {}).values() for ref in refs)
@@ -761,8 +761,6 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                 f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in told.get("tellings") or ()) or "none"))
         sections += ["cites, each keeping its place: " + ", ".join(
             f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in record["cite"])] if record.get("cite") else []
-        sections += [f"{name}: {json.dumps(told[name], ensure_ascii=False, sort_keys=True)}"
-                     for name in ("through_gist", "left") if told.get(name)]
     elif kind == "account":
         sections.append(f"written {str(record.get('ts') or '')[:10]} by {memory_inventory.author_byline(record.get('author'))} over "
                         f"{len(record.get('sources') or [])} sources (each after the text); nothing sealed or folded; "
@@ -804,6 +802,9 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                         f"{body}")
     for quote in record.get("quotes") or []:
         sections.append(f"quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}")
+    took = record.get("over") or covers
+    sections += [f"{name}: {json.dumps(took[name], ensure_ascii=False, sort_keys=True)}"
+                 for name in ("through_gist", "left") if took.get(name)]
     if stamped:  # the host's facts about each covered task, once, after the words; the header counted them
         sections.append(f"host stamp, one line per task ({len(stamped)}):")
     for entry in stamped:
@@ -1208,7 +1209,7 @@ def chronicle_tools() -> List[ToolEntry]:
                    "properties": {"from": address, "to": address, "conversation": {"type": "boolean"},
                                   "task_ids": {"type": "array", "items": string},
                                   "note_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True}}},
-        "over": {"type": "array", "description": "telling: what it stands over. Each item is a record id or {id, revision} (an earlier page, part, legacy section, account or telling), {tellings_of: {room_id}} (that room's records nothing holds), or a row selector for any room as covers takes them: {room_id, to}, {room_id, from, to}, {room_id, to, conversation: true}, {room_id, task_ids}, {room_id, note_ids}. The host takes what I was shown whole or read (my own work's rows; a finished work's rows through its gist when I was shown it whole) and no other record holds; the receipt names what it left, why and each reader. To take what is held I stand over its holder.",
+        "over": {"type": "array", "description": "telling: what it stands over. Each item is a record id or {id, revision} (an earlier page, part, legacy section, account or telling), {tellings_of: {room_id}} (that room's records nothing holds), or a row selector for any room as covers takes them: {room_id, to}, {room_id, from, to}, {room_id, to, conversation: true}, {room_id, task_ids}, {room_id, note_ids}. The host takes what I was shown whole or read (my own work's rows; a finished work's rows through its gist when I was shown it whole) and no other record holds; the receipt names the rest with readers, counts what is held. To take it I stand over its holder.",
                  "items": {"anyOf": [string, {"type": "object"}]}},
         "cite": {"type": "array", "items": {"anyOf": [string, {"type": "object"}]},
                  "description": "telling: records I read that inform it and keep their place: ids or {id, revision}."},

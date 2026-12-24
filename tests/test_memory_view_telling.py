@@ -101,7 +101,8 @@ def test_a_telling_over_several_rooms_and_records_names_how_much_it_stands_in_pl
     read_rows(ctx, 1, main[1], main[2], "r1")
     read_rows(ctx, alpha, a[0], a[1], "ra")
     told = tell(ctx, text="Main and alpha, told once.", over=[page, span(main[1], main[2]), span(a[0], a[1], alpha)])
-    assert told["ok"] and told["left"]["unread"] == [{"id": page, "kind": "page", "reader": f"memory_read(node_id='{page}')"}]
+    assert told["ok"] and ChronicleStore(tmp_path).get(told["node_id"])["over"]["left"]["unread"] == [
+        {"id": page, "kind": "page", "reader": f"memory_read(node_id='{page}')"}]
     snapshot, text, _room = story_of(tmp_path)
     entry = entry_of(snapshot, told["node_id"])
     assert entry["scope"] == "across" and entry["holds"] == {"rows": 4, "notes": 0, "rooms": 2, "records": 0}
@@ -1217,7 +1218,7 @@ def test_a_tellings_words_are_never_a_works_gist(tmp_path):
     carried = focus("gist0001", shown, room_text)
     assert "done0001" in reading.record_of(carried)["gists"]  # the work's own gist, carried whole: credited
     told = tell(carried, text=f"What the count found. {gist}", over=[{"task_ids": ["done0001"]}], room_id="1")
-    assert told["ok"] and told["through_gist"]["task_ids"] == ["done0001"]
+    assert told["ok"] and ChronicleStore(tmp_path).get(told["node_id"])["over"]["through_gist"]["task_ids"] == ["done0001"]
     snapshot, story, room = story_of(tmp_path)
     assert gist in story and f"«{gist}»" not in room  # the work's rows are sealed: only the telling says it now
     later = focus("later001", snapshot, story + "\n" + room)

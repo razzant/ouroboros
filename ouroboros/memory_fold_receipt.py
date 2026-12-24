@@ -111,6 +111,13 @@ def _row_words(row: Mapping[str, Any], *, root: Any = None) -> Optional[int]:
     return floor.tokens_of(int(row["text_chars"])) if isinstance(row.get("text_chars"), int) else None
 
 
+def _gist_lines(ident: Any, gist: Mapping[str, Any]) -> List[str]:
+    """Rows a page or telling took through a finished work's gist: two counts; the record's own reader names each work."""
+    return [f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+            f"{_n(len(gist.get('task_ids') or ()), 'work')}, named by memory_read(node_id='{ident}'); a work's rows: "
+            "memory_read(room_id=…, rows=true, task_id=…)"] if gist.get("count") else []
+
+
 def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> List[str]:
     """A page: the rows and notes its committed covers hold, by room; the distinct works among the rows read (by
     ``root_task_id or task_id``); its own size beside its rows' own words, from the ``(address, row, position)`` the
@@ -121,11 +128,9 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
     works = {str(row.get("root_task_id") or row.get("task_id")) for _a, row, _p in rows
              if row.get("root_task_id") or row.get("task_id")}
     read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
-    gist = covers.get("through_gist") or {}
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
-            *([f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
-               + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())] if gist.get("count") else []),
+            *_gist_lines(record["id"], covers.get("through_gist") or {}),
             _own_size(record, "row", read)]
 
 
@@ -157,26 +162,35 @@ def telling_sizes(store: Any, rows: Iterable[Any], refs: Iterable[Tuple[str, Opt
     return {"over_tokens": sum(size for size in sizes if size is not None), "unsized": sum(size is None for size in sizes)}
 
 
-def _left_lines(left: Mapping[str, Any]) -> List[str]:
-    """What a telling left where it stood, by reason: counts, first and last address, the holder, the exact reader."""
+def _left_lines(ident: Any, left: Mapping[str, Any]) -> List[str]:
+    """What a telling left where it stood, by reason. What its author can still act on has a line each, with its exact
+    reader or why. What other records hold no reading frees, so it is counted with its holders, one line a room and one
+    for the notes and records named by id (their room is not recorded); the telling's own reader names each holder."""
     lines = []
-    for reason, label in (("unread", "not shown to me whole nor read"), ("held", "held by another acting record"),
-                          ("running", "running work"), ("not_acting", "not acting"), ("empty", "named nothing")):
+    for reason, label in (("unread", "not shown to me whole nor read"), ("running", "running work"),
+                          ("not_acting", "not acting"), ("empty", "named nothing")):
         for item in left.get(reason) or ():
             what = (f"{item['kind']} {item['id']}" if item.get("id") else
                     f"{_n(item['count'], item.get('unit', 'row'))} of room {item['room']}" if item.get("count") else
                     f"selector {item.get('selector')}")
-            span = f", {item['from']} to {item['to']}" if item.get("from") else ""
-            more = "".join(f"; {key}: {item[key]}" for key in ("holder", "why", "reader") if item.get(key))
-            lines.append(f"left where it stood ({label}): {what}{span}{more}")
+            more = "".join(f"; {key}: {item[key]}" for key in ("why", "reader") if item.get(key))
+            lines.append(f"left where it stood ({label}): {what}{more}")
+    for room in sorted({item.get("room") or "" for item in left.get("held") or ()}):
+        here = [item for item in left["held"] if (item.get("room") or "") == room]
+        noted = sum(item.get("kind") == "note" for item in here)
+        what = (f"{_n(sum(item['count'] for item in here), 'row')} of room {room}" if room else
+                f"{_n(noted, 'note')}; {_n(len(here) - noted, 'record')}")
+        lines.append(f"left where it stood (held by {_n(len({item['holder'] for item in here}), 'other acting record')}): "
+                     f"{what}, each holder named by memory_read(node_id='{ident}')")
     return lines
 
 
 def telling_lines(record: Mapping[str, Any]) -> List[str]:
     """A telling, from its committed record alone (``over``, ``cite``, ``metadata.coverage_facts``), so a repeat of the
-    write prints the same receipt: what it stands over by room, the works taken through their gist, what it left
-    and why with the exact readers, the facts about my human's words under it, and its own words beside the words it
-    stands over. Facts only: no verdict and no advice. An offer says first that it takes nothing yet."""
+    write prints the same receipt: what it stands over by room; the works taken through their gist and what other records
+    hold, counted here and named by the telling's own reader; what else it left and why with the exact readers; the facts
+    about my human's words under it; and its own words beside the words it stands over. Facts only: no verdict and no
+    advice. An offer says first that it takes nothing yet."""
     over, facts = record["over"], (record.get("metadata") or {}).get("coverage_facts") or {}
     rows = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in over["rooms"].items()}
     notes = sum(str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs)
@@ -188,12 +202,7 @@ def telling_lines(record: Mapping[str, Any]) -> List[str]:
                  f"{by_room({room: n for room, n in rows.items() if n})}; {_n(notes, 'note')}; "
                  f"{_n(sum(held.values()), 'record')} by room: {by_room(held)}"
                  + (f"; it cites {_n(len(record['cite']), 'record')} that keep their place" if record.get("cite") else ""))
-    gist = over.get("through_gist") or {}
-    if gist.get("count"):
-        lines.append(f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
-                     + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())
-                     + "; a work's rows: memory_read(room_id=…, rows=true, task_id=…)")
-    lines += _left_lines(over.get("left") or {})
+    lines += _gist_lines(record["id"], over.get("through_gist") or {}) + _left_lines(record["id"], over.get("left") or {})
     if facts:
         waiting = facts.get("last_human") or ()
         lines.append(f"my human's rows among the rows taken: {facts.get('human_rows', 0)}, {facts.get('human_rows_quoted', 0)} "
