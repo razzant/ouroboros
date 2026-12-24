@@ -603,7 +603,7 @@ def mind_tool_entries() -> list:
             "capacity, leases and holds may keep it queued. "
             "Running children go on by themselves; delegated runs go with it where their custody can be handed over. "
             "A live service, an open question to my human, an owed task wait, or a run whose outcome or custody is "
-            "unknown keeps the work here, and the answer says which. "
+            "unknown keeps the work here, and the answer says which; in the pool already, nothing changes. "
             + LOST_HANDLES,
         "parameters": {"type": "object", "properties": {"reason": {"type": "string"}},
                        "required": ["reason"]},

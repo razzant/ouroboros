@@ -57,6 +57,10 @@ def test_compose_subagent_text_surfaces_budget():
     three, one = said(may_fan_out=True, max_children=3), said(may_fan_out=False, max_children=3)
     assert "at most 3 direct children in your whole life, finished ones counted" in three and "fan out" in three
     assert "at most 1 direct child in your whole life" in one and "fan out" not in one
+    # With no right left, nothing a child could do is offered: the call would refuse it (``check_delegation_admission``).
+    for none_left in ({"depth_remaining": 0}, {"may_delegate": False}):
+        spent = said(may_mutate=True, may_fan_out=True, max_children=3, **none_left)
+        assert spent.endswith("\nYou may not delegate further."), spent
 
     # no budget -> no section (back-compat with callers that don't pass one)
     txt2 = _compose_subagent_text("obj", role="r", expected_output="out", constraints="", context="")

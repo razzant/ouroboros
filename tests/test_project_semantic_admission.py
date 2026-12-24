@@ -536,7 +536,7 @@ def test_subagent_foreign_reservation_reason_never_becomes_acceptance_refusal():
     ({"_admission_blocked": "billing_authority_unavailable"}, "billing_authority_unavailable",
      "not scheduled: the spending record could not be read"),
     ({"_admission_blocked": "restart_admission_unconfirmed"}, "restart_admission_unconfirmed",
-     "not confirmed: a restart began before the queue could save it; the saved queue may still hold it"),
+     "not confirmed: the queue did not confirm that it saved it, and may still hold it"),
     ({"_admission_blocked": "a_later_code", "_admission_detail": "the row left the queue"}, "a_later_code",
      "not scheduled: the row left the queue"),
     ({"_admission_blocked": "a_later_code"}, "a_later_code", "not scheduled: a_later_code"),

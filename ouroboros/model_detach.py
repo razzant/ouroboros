@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 
-LOST_HANDLES = "This process's browser session and task-session connections are lost."
+LOST_HANDLES = "The move loses this process's browser session and task-session connections."
 
 
 def is_detach(sleep: Any) -> bool:

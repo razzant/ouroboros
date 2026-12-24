@@ -1198,7 +1198,7 @@ def scheduled_admission_rejection(
         from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
 
         cause = str(admitted.get("_admission_detail") or ROUTING_REFUSAL_CAUSES.get(reason) or reason)
-        detail = (f"Subagent admission not confirmed: {cause}; the saved queue may still hold it."
+        detail = ("Subagent admission not confirmed: the queue did not confirm that it saved it, and may still hold it."
                   if reason == "restart_admission_unconfirmed" else f"Subagent not scheduled: {cause}.")
         extra = {
             "acceptance_fence_token": str(admitted.get("_acceptance_fence_token") or ""),
