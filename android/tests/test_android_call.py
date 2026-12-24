@@ -91,11 +91,11 @@ class AndroidCallTest(unittest.TestCase):
                     return
                 with connection, connection.makefile("rb") as stream:
                     request = json.loads(stream.readline())
-                    offset = request["params"].get("offset", 0)
-                    asked.append(offset)
+                    offset, length = request["params"].get("offset", 0), request["params"]["length"]
+                    asked.append((offset, length))
                     answer = {"id": request["id"], "ok": False, "error": {"message": "provider gone"}}
                     if offset != fail_at:
-                        page = source[offset:offset + min(page_bytes, request["params"]["length"])]
+                        page = source[offset:offset + min(page_bytes, length)]
                         end = offset + len(page)
                         answer = {"id": request["id"], "ok": True, "result": {
                             "source_uri": request["params"]["uri"], "data_base64": base64.b64encode(page).decode(),
@@ -123,7 +123,7 @@ class AndroidCallTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"]["written_bytes"], len(source))
         self.assertEqual(files, {"video.mp4": source})
-        self.assertEqual(asked, [0, 300, 600])
+        self.assertEqual(asked, [(at, 2 * 1024 * 1024) for at in (0, 300, 600)])  # an older host has no limit of its own
 
     def test_a_page_that_fails_leaves_no_partial_file(self):
         result, files, _asked = self.read_to(bytes(1000), 300, fail_at=600)
