@@ -228,6 +228,9 @@ def schedule_subagent_param_names() -> frozenset:
 
 _INTERNAL_SCHEDULE_OPTIONS: frozenset = frozenset()
 SCHEDULE_REFUSAL = "⚠️ TOOL_ARG_ERROR (schedule_subagent): "
+_STRICT_SCHEMA = ("Use the strict schema: subagent_id, objective, expected_output, optional role/context/constraints/"
+                  "memory_mode/workspace_root/effort and (for mutative children) write_surface/write_root/"
+                  "protected_paths_grant/external_tool_grants.")
 
 
 def one_refusal(problems: list) -> str:
@@ -243,8 +246,7 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
     The shape pass checks each field on its own. Checks that depend on other fields, the parent's grants
     or the route follow once these pass.
     """
-    problems = [f"unsupported argument(s): {', '.join(unsupported)}. It takes " + ", ".join(schedule_subagent_properties())
-                ] if unsupported else []
+    problems = [f"unsupported argument(s): {', '.join(unsupported)}. {_STRICT_SCHEMA}"] if unsupported else []
     if params.get("mode") not in (None, "ask", "plan", "agent"):
         problems.append("mode must be ask, plan or agent.")
     deadline_at = str(params.get("deadline_at") or "").strip()

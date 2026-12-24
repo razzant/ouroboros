@@ -1154,7 +1154,8 @@ def test_a_folder_inside_a_repository_is_refused_with_the_workspace_code_naming_
     stale = admit("external_workspace", proj, base_sha="0" * 40)[3]
     assert "base_sha is stale" in stale and getattr(stale, "reason_code", None) is None
     # A home under Git holds Ouroboros's own folders: its root can never be taken, so it is not offered.
-    _init_repo(tmp_path, {"trip/plan.txt": "y\n"})
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "trip").mkdir()
     for surface in ("external_workspace", "self_worktree"):
         home = admit(surface, tmp_path / "trip")[3]
         assert "so no writing child takes it; a repository of its own (git init) makes the folder a root." in home, home

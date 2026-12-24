@@ -772,8 +772,7 @@ def enqueue_task(
     return t
 
 
-_INTAKE_CLOSED = {"_admission_blocked": "restart_intake_closed",
-                  "_admission_detail": "a restart took its returns before this admission's receipt"}
+_INTAKE_CLOSED = {"_admission_blocked": "restart_intake_closed"}
 _RECEIPT_MISSING = {"_admission_blocked": "scheduled_result_persist_failed",
                     "_admission_detail": "its durable scheduled receipt could not be persisted"}
 _RECORD_TAKEN = {"_admission_blocked": "duplicate_task_id", "_admission_detail": "another record holds this task id"}

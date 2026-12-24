@@ -8,11 +8,11 @@ from supervisor.events_subagent_admission import _compose_subagent_text
 
 # One clause holds both external_workspace folders: their precedence and that two given must match
 # (admit_child_start_folder refuses different ones).
+# The rule that refuses a start closes it, said once for both surfaces that write a folder named inside a repository.
 _EXTERNAL_WORKSPACE_CLAUSE = ("external_workspace shares write_root or workspace_root (match if both), "
-                              "else my folder, else a new Git tree")
+                              "else my folder, else a new Git tree; "
+                              "inside Git both take only its worktree root, never a subfolder")
 _SELF_WORKTREE_CLAUSE = "self_worktree isolates eligible files incl. uncommitted (integrate_subagent_patch)"
-# The rule that refuses a start, said once for both surfaces that write a folder named inside a repository.
-_GIT_ROOT_CLAUSE = "ACTING write_surface (inside Git only its worktree root, never a subfolder): " + _SELF_WORKTREE_CLAUSE
 
 
 def test_schedule_and_integration_describe_the_three_write_surfaces():
@@ -22,7 +22,7 @@ def test_schedule_and_integration_describe_the_three_write_surfaces():
     # The default child reads; a write_surface value is what makes it acting.
     assert description.index("Default native READ-ONLY") < description.index("ACTING write_surface")
     assert "input_files: read-only file/git_range" in description
-    assert _GIT_ROOT_CLAUSE in description
+    assert _SELF_WORKTREE_CLAUSE in description
     assert _EXTERNAL_WORKSPACE_CLAUSE in description
     assert "Harness copies: integrate_delegated_patch" in description
     assert "Non-acting sessions: private evidence-only copies, configured access or access='readonly'" in description
@@ -68,7 +68,7 @@ def test_every_wire_profile_carries_the_write_surfaces_and_folder_conditions(tmp
     wire = project_function_tools_to_openai_custom([schema]).wire_tools()[0]["custom"]["description"]
     assert len(wire) <= MAX_CUSTOM_DESCRIPTION_CHARS
     lead = wire.partition("\n")[0]
-    for clause in ("default mine", "omit for genesis", _GIT_ROOT_CLAUSE,
+    for clause in ("default mine", "omit for genesis", _SELF_WORKTREE_CLAUSE,
                    _EXTERNAL_WORKSPACE_CLAUSE, "genesis: own empty durable Git repo", "input_files: read-only"):
         assert clause in lead, (profile, clause)
     import json
