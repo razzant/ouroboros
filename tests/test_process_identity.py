@@ -422,7 +422,7 @@ def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(su
     holds only ``ps``'s date: read in the language and zone it was written in, or written in the plain one, it still
     proves the process; from anywhere else it is "cannot tell", so the process stays spared, its row stays, and nothing
     may signal it. It never turns into "not ours", which would strike the live engine off and leave its runs
-    unprotected. A new row keeps that very date for a rollback, whatever language and zone wrote it."""
+    unprotected. After a rollback that release's own reader proves a new row where it was written."""
     child = _spawn(["/bin/sleep", "900"], start_new_session=True)
     judge = ("import json, sys; from ouroboros import process_custody as pc; rows = json.load(sys.stdin); "
              "print(json.dumps({k: [pc._fingerprint_matches(r), pc._fingerprint_matches(r, require_measured=True), "
@@ -434,7 +434,8 @@ def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(su
             rows[f"new/{writer}"] = _in_terminal(writer, ["-c", (
                 "import json, sys; from ouroboros.process_custody import process_fingerprint; "
                 "print(json.dumps(process_fingerprint(int(sys.argv[1]))))"), str(child.pid)])
-            assert rows[f"new/{writer}"]["start_time"] == rows[f"old/{writer}"]["start_time"]
+            asked = json.dumps({"new": rows[f"new/{writer}"]})
+            assert _in_terminal(writer, [str(_NMINUS1_ROWS), str(child.pid), asked]) == {"new": True}
         sent = json.dumps({key: {"pid": child.pid, "fingerprint": row} for key, row in rows.items()})
         plain = rows["old/dock"]["start_time"]
         for reader in _TERMINALS:
@@ -450,16 +451,20 @@ def test_a_living_process_stays_the_recorded_one_from_every_language_and_zone(su
 
 @_posix
 def test_a_client_finds_the_running_server_from_another_language_and_zone(tmp_path):
-    """The server is recorded under one language and zone and looked up from a Russian terminal in Tokyo's zone."""
+    """The server is recorded in a Russian terminal and looked up from everywhere; a client of the release before, still
+    running or rolled back to, finds it from that terminal."""
     from ouroboros import server_process
 
     child = _spawn(["/bin/sleep", "900"], start_new_session=True)
+    publish = ("import json, pathlib, sys; from ouroboros.server_process import record_service_binding as record; print("
+               "json.dumps(record(pathlib.Path(sys.argv[1]), 'main', '127.0.0.1', 9460, pid=int(sys.argv[2]))))")
     look = ("import json, pathlib, sys; from ouroboros.server_process import read_verified_service_binding as read; "
             "print(json.dumps(read(pathlib.Path(sys.argv[1]))['pid']))")
     try:
-        server_process.record_service_binding(tmp_path, "main", "127.0.0.1", 9460, pid=child.pid)
-        for reader in ("russian", "tokyo"):
+        new = _in_terminal("russian", ["-c", publish, str(tmp_path), str(child.pid)])["fingerprint"]
+        for reader in _TERMINALS:
             assert _in_terminal(reader, ["-c", look, str(tmp_path)]) == child.pid
+        assert _in_terminal("russian", [str(_NMINUS1_ROWS), str(child.pid), json.dumps({"new": new})]) == {"new": True}
         # A server of the release before this one still runs while its checkout already holds this client.
         old = _in_terminal("dock", [str(_NMINUS1_ROWS), str(child.pid)])["binding"]
         path = server_process._service_bindings_path(tmp_path)
