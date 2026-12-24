@@ -224,7 +224,7 @@ test('an account whose renewal the provider refused says so on its row and keeps
     assert.ok(text(signInRowsHtml(service({ accounts: [unreachable] }))).includes('couldn’t reach accounts.google.com'));
 });
 
-test('a sign-in’s account, provider, client and refusal stand as written, in a result line too; no piece of a sentence is asked for', (t) => {
+test('a sign-in’s account, provider, client and refusal stand as written, in a result line too; a sentence is asked for by its code', (t) => {
     const page = overlayPage(t);
     const quill = service({ skill: 'quill_skill', label: 'Settings', issuer: 'https://quill.example', scope_labels: { [EVENTS]: 'Quill events' }, notes: {},
         clients: [client({ label: 'Quill client', client_id_tail: 'q7f3', source: 'handover:quill_old', used_by: [{ skill: 'quill_b', account: 'quill@private.test' }] })],
@@ -237,6 +237,5 @@ test('a sign-in’s account, provider, client and refusal stand as written, in a
     assert.match(root.querySelector('[data-skill-sign-ins]').textContent, /^Signed in to Settings: quill@private\.test$/);
     const asked = page.asked();
     assert.deepEqual(asked.filter((key) => /quill|q7f3|private/i.test(key)), []);
-    assert.equal(asked.includes('Signed in to'), false, 'a sentence is asked for by its code, whole');
     for (const key of ['code:skills.sign_in.meta_signed', 'code:skills.sign_in.exchange', 'code:skills.sign_in.more', 'code:skills.sign_in.refused_on', 'Copy']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

@@ -28,7 +28,7 @@
 import { apiClient } from './api_client.js';
 import { anyNumbers, fill, fillNumbers, keyText, looksVolatile, missKeyFor, numberSlots } from './i18n_keys.js';
 import { makePluralRules } from './i18n_locale.js';
-import { aroundNames, factsOf, madeOf, noteFinished } from './i18n_phrases.js';
+import { factsOf, madeOf, noteFinished } from './i18n_phrases.js';
 
 export { engineKnowsLocale, localeDirection, pluralSelectMap } from './i18n_locale.js';
 export { keyText, missKeyFor };
@@ -450,13 +450,6 @@ export function stripExternalLinkDecoration(text) {
 /** A marked piece of a sentence (a name, a path, words its producer already said): its place is in the key, its text is not. */
 const opaque = (slot) => slot.closest?.('[data-i18n-authored],[data-i18n-skip],[data-i18n-fmt]') === slot;
 
-/** Whether an element's own words are those of a phrase that `fmt` filled with the marked names between them: never a label. */
-function besideNamed(element) {
-    const nodes = [...(element?.childNodes || [])];
-    return nodes.some((node) => node.nodeType === ELEMENT_NODE && opaque(node))
-        && aroundNames(nodes.filter((node) => node.nodeType === TEXT_NODE).map(textSource));
-}
-
 const externalLinkWords = (translated, source) => stripExternalLinkDecoration(translated) + source.slice(source.trimEnd().length);
 
 function isInlineComposite(element) {
@@ -633,7 +626,7 @@ export function createTranslator({
             ? lookupRenderedString(source.trimEnd(), node.parentElement, state.entries, key)
             : lookupLine(source, node.parentElement);
         const out = external ? (found ? externalLinkWords(translated, source) : source) : translated;
-        if (!found && String(source).trim() && !besideNamed(node.parentElement)) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
+        if (!found && String(source).trim()) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
         if (out === source) {
             delete node.__ouroSrc;
             delete node.__ouroOut;
@@ -702,7 +695,7 @@ export function createTranslator({
             if (stash) {
                 el.replaceChildren(...stash.nodes);
                 delete el.__ouroInline;
-            } else if (!found && source && !besideNamed(el)) {
+            } else if (!found && source) {
                 noteUnknown(earlier || source, { role: 'inline', tags: slots.length });
             }
             return;

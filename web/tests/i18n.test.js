@@ -64,6 +64,7 @@ test('a string with one number uses its {n} template and the plural form Intl se
     assert.equal(translateString('3 errors'), '3 ошибки');
     assert.equal(translateString('11 errors'), '11 ошибок');
     assert.equal(translateString('25 errors'), '25 ошибок');
+    assert.deepEqual([translateString('1,231 errors'), translateString('1,234 errors')], ['1,231 ошибка', '1,234 ошибки'], 'a thousand is counted whole');
     assert.equal(translateString('2.5 errors'), '2.5 ошибки');
     assert.equal(translateString('12 B'), '12 Б');
     // Its own template is not known: the string stays.
@@ -1048,7 +1049,7 @@ test('a count that fmt filled hides no label with another number; the very count
     applyPayload(EN);
 });
 
-test('the words between two pieces of markup in a phrase are no phrase of their own: a sentence that shares them stays whole', () => {
+test('the words around a name in a phrase are no phrase of their own: a sentence that shares them stays whole', () => {
     applyPayload(RU);
     fmt('Open {place}, then press {key}.', { place: '<b>Quill</b>', key: '<b>Enter</b>' });
     fmt('Moved to {place} by {name}', { place: '<a data-i18n-authored><b>Quill</b></a>', name: 'Bob Reed' });
@@ -1056,7 +1057,7 @@ test('the words between two pieces of markup in a phrase are no phrase of their 
     for (const node of [marked, other]) node.dataset.i18nAuthored = '';
     createTranslator().applyTo(el('div', {}, el('p', {}, 'Open Costs, then press ', el('strong', {}, 'Check'), '.'), el('button', {}, 'Open'),
         el('p', {}, 'Moved to ', marked, ' by Bob Reed'), el('p', {}, 'Moved to', place('Files')), el('p', {}, 'Moved to ', other)));
-    assert.deepEqual(pendingMisses().slice(2), ['Open', 'Moved to', 'Files', 'Open Costs, then press <1>Check</1>.'], 'the phrase itself is not asked for beside the name it was filled with; its first words alone are');
+    assert.deepEqual(pendingMisses().slice(2), ['Open', 'Moved to', 'Files', 'Open Costs, then press <1>Check</1>.'], 'a phrase is asked for by its template; its own words beside a marked name are asked for as they stand');
     applyPayload(EN);
 });
 
@@ -1219,7 +1220,7 @@ for (const language of ['', 'en-GB']) test(`a pin under English (${language || '
                 ['{n} files', { forms: { one: '{n} paper', other: '{n} papers' } }]].map(([key, entry]) => [key, { ...entry, provenance: 'owner' }])) });
         assert.deepEqual([tx('A host sentence.'), sentence('A host sentence.'), fmt('{n} files', { n: 1 }), fmt('{n} files', { n: 2 }), sentence('{n} files', { n: 1 })],
             ['Said my way.', 'Said my way.', '1 paper', '2 papers', '{n} paper']);
-        assert.equal(tr('chat.copy_code', 'Copy'), 'Take', 'a label its code writes is pinned by its words too');
+        assert.deepEqual([tr('chat.copy_code', 'Copy'), fmt(`${CODE_PREFIX}chat.copy_code`, {}, 'Copy')], ['Take', 'Take'], 'a label its code writes is pinned by its words too');
         assert.equal(catalogLabel(el('button', {}, 'Copy'), 'chat.copy_code', 'Copy', '…'), 'Take…');
         const added = el('span', { class: 'nav-row-label' }, 'Files');
         added.parentElement = root;
