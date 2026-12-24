@@ -114,7 +114,7 @@ def _named_rows(root: Path, lineage: Mapping[str, Any], told: List[Any]) -> Dict
     facts, found = memory_inventory.membership_facts(root), {}
     for name in told:
         entry = coverage.judged(root, {"address": name, "text": ""})[0]
-        if entry is not None and coverage.whose(entry[1], entry[2], lineage) in coverage.STAND:
+        if entry is not None and coverage.whose(entry[1], entry[2], lineage) == "his":
             found.update({(room, entry[0]["row_sha256"]): entry
                           for room in sorted(memory_inventory.rooms_of_row(memory_inventory.row_meta(entry[1]), facts))
                           if memory_inventory.open_candidate_rows(root, room, [entry])})
@@ -207,7 +207,7 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
                       rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
-                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record),
+                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + receipts.told_lines(store.data_root, record),
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
 
 

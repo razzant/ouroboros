@@ -868,6 +868,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     from ouroboros import chat_chain, memory_inventory
     from ouroboros.chronicle_store import ChronicleWriteUnconfirmed
     from ouroboros.memory_coverage import NotShown
+    from ouroboros.memory_fold_receipt import told_lines
     from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
@@ -887,7 +888,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
         why = ("only my human's own words are open there" if exc.told and not exc.left else
                "nothing open in its room was shown to me whole or read")
-        return f" No page: {why}.{_left_open(exc.left)}{_open_words(root, {'metadata': {'told': exc.told}})}"
+        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *told_lines(root, {"metadata": {"told": exc.told}})])
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except ChronicleWriteUnconfirmed as exc:
@@ -897,17 +898,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         return f" Its page was not written ({type(exc).__name__}: {exc}); the closure stands."
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
-    return (f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
-            + _left_open(facts.get("left_open") or {}) + _open_words(root, result.record))
-
-
-def _open_words(root: Any, record: Dict[str, Any]) -> str:
-    """My human's messages that stay open in the closed room, said as a page's own answer says them."""
-    from ouroboros.memory_fold_receipt import open_messages, told_lines
-    from ouroboros.tool_capabilities import tool_result_limit
-
-    listed, more = open_messages(root, [record], tool_result_limit("close_project") // 2)
-    return "".join("\n" + line for line in [*told_lines(record), *listed, *([f"and {more} more open there"] if more else [])])
+    return "\n".join([f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+                      + _left_open(facts.get("left_open") or {}), *told_lines(root, result.record)])
 
 
 def _left_open(left: Dict[str, Any]) -> str:

@@ -159,7 +159,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                                                             expected_sequence=a["expected_sequence"],
                                                             reader=ctx, **chronicle_lead_metadata())
     except NotShown as exc:  # a read changes only what is unread: running work stays open even when read
-        said = receipts.told_lines({"metadata": {"told": exc.told}})
+        said = receipts.told_lines(root, {"metadata": {"told": exc.told}})
         if said and not exc.left:
             return _refused(ctx, "only_my_humans_words", "No page was written: covers holds my human's own words alone, and "
                             "a page seals of them only what it quotes whole or names in told; they stay open. A telling "
@@ -258,8 +258,7 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
                             conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     if not several:
         result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
-        about = [store.get(str(a["target_id"]))] if a["accepted"] else ()
-        return _published(ctx, result, about, effect=receipts.fold_receipt(
+        return _published(ctx, result, effect=receipts.fold_receipt(
             result.record, lambda: receipts.decision_lines(store, result.record)) if result.ok else None)
     targets = [store.get(str(target)) for target in several]
     if None in targets:
@@ -271,9 +270,8 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
     if not result.ok:
         return _published(ctx, result)
     written = [each for target in targets for each in store.targeting(target["id"], ("decision",))[-1:]]
-    return _published(ctx, result, targets if a["accepted"] else (), decided=[each["target_id"] for each in written],
-                      effect=receipts.fold_receipt(result.record, lambda: [
-                          line for each in written for line in receipts.decision_lines(store, each)]))
+    return _published(ctx, result, decided=[each["target_id"] for each in written], effect=receipts.fold_receipt(
+        result.record, lambda: [line for each in written for line in receipts.decision_lines(store, each)]))
 
 
 def _write_account(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -805,7 +803,7 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
         sections.append(f"{other['kind']} {other['id']} by {memory_inventory.author_byline(other.get('author'))} (seq {other['sequence']}):\n"
                         f"{body}")
     sections += [quote_line(quote).removeprefix("- ") for quote in (*(record.get("quotes") or ()), *kept_quotes(store, record))]
-    sections += receipts.told_lines(record)
+    sections += receipts.told_lines(None, record)
     if stamped:  # the host's facts about each covered task, once, after the words; the header counted them
         sections.append(f"host stamp, one line per task ({len(stamped)}):")
     for entry in stamped:
