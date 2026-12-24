@@ -34,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:  # run as a script, only scripts/ is on sys.p
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.post_merge_routing import (  # noqa: E402
-    BRANCH, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, route,
+    BRANCH, GROWTH_LABEL, LINT_PREFIX, NODE_LANE, SIZE_PREFIX, SYSTEMS, GitHub, _reason, growth_allowed, route,
 )
 from scripts.post_merge_bisect import (  # noqa: E402
     MAX_PROBES, PROTECTED, bisect, comparable, confirmed_node_exit, fresh_pytest_export, grep_names, node_blocker, probe_files, protected_projection,
@@ -536,28 +536,18 @@ def command_base(args, environ=os.environ) -> int:
 
 # --- growth ----------------------------------------------------------------------------------
 
-def approved_merges(shas, environ, decide) -> list[str]:
-    """The merges whose pull request carries the owner's `book-growth` label.
-
-    `decide(environ)` is scripts/book_growth_mode.py's decision for one push to `ouroboros`, so each
-    merge of the window is judged exactly as its own push would have been; unreadable evidence
-    approves nothing there either.
-    """
-    keep = {key: environ[key] for key in ("REPO", "OWNER", "GH_TOKEN") if environ.get(key)}
-    return [sha for sha in shas if decide({**keep, "EVENT": "push", "REF": f"refs/heads/{BRANCH}", "SHA": sha}) == "approved"]
-
-
-def _book_growth_mode(environ) -> str:
-    from scripts import book_growth_mode
-
-    return book_growth_mode.main(environ)
-
-
-def command_growth(args, environ=os.environ, decide=_book_growth_mode) -> int:
-    """The book-growth mode the size check measures this window with: approved when the owner approved
-    one of its merges (a growth by another merge of the same window then passes too), else block."""
+def command_growth(args, environ=os.environ, github=None) -> int:
+    """The mode the size check measures this window with: approved when the owner's `book-growth` label stands on one of
+    its merges (a growth by another merge of the same window then passes too), else block."""
+    github = github or GitHub(environ.get("REPO", ""), environ.get("GH_TOKEN", ""))
     shas = [sha for sha, _subject in merges(args.base, args.head)]
-    approved = approved_merges(shas, environ, decide)
+    approved = []
+    for sha in shas:
+        try:
+            if growth_allowed(github, sha, environ.get("OWNER", "")):
+                approved.append(sha)
+        except Exception as exc:  # noqa: BLE001 -- a label that cannot be read allows nothing
+            print(f"::warning::the {GROWTH_LABEL} label of {sha[:12]} could not be read ({_reason(exc)}); it allows no growth")
     mode = "approved" if approved else "block"
     _write_json(Path(args.evidence_dir) / "growth.json", {"format": 1, "base": args.base, "head": args.head,
                                                           "mode": mode, "merges": shas, "approved": approved})
@@ -1425,7 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
     step = commands.add_parser("base", help="choose this check's base")
     step.add_argument("--evidence-dir", type=Path)
     step.add_argument("--head")
-    step = commands.add_parser("growth", help="decide the book-growth mode of the merges since the base")
+    step = commands.add_parser("growth", help="read the owner's book-growth label on the merges since the base")
     step.add_argument("--evidence-dir", type=Path, required=True)
     step.add_argument("--base", required=True)
     step.add_argument("--head", required=True)

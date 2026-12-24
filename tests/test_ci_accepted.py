@@ -140,7 +140,7 @@ def test_an_unexpected_api_shape_accepts_nothing(issue, events):
 
 
 def test_the_issue_events_are_read_completely_with_the_token(monkeypatch):
-    """Every page of the events list, in order, as scripts/book_growth_mode.py reads label history."""
+    """Every page of the events list, in order."""
     pages = {
         f"https://api.github.com/repos/{REPO_NAME}/issues/7/events?per_page=100": (
             _labelled(("labeled", OWNER)), '<https://api.github.com/page2>; rel="next"'),

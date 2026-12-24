@@ -56,6 +56,24 @@ def _repo_github(*args, **kwargs):
     return github
 
 
+def test_a_list_is_read_to_its_last_page_in_order(monkeypatch):
+    """A label's last event may stand on a later page than the owner's (`growth_allowed` reads the last one)."""
+    import io
+    import json
+
+    first, second = (f"https://api.github.com/repos/{REPO}/issues/7/events?per_page=100{page}" for page in ("", "&page=2"))
+    pages = {first: ([1, 2], f'<{second}>; rel="next", <{second}>; rel="last"'), second: ([3], f'<{first}>; rel="first"')}
+
+    def urlopen(request, timeout):
+        items, link = pages[request.full_url]
+        response = io.BytesIO(json.dumps(items).encode())
+        response.headers = {"Link": link}
+        return response
+
+    monkeypatch.setattr(routing.urllib.request, "urlopen", urlopen)
+    assert routing.GitHub(REPO, "").pages("issues/7/events") == [1, 2, 3]
+
+
 def test_a_culprit_gets_one_new_issue_and_no_pr_comment():
     culprit = "c" * 40
     github = FakeGitHub(prs={culprit: [_pr(2066, "d" * 40), _pr(2067, culprit, login="author")]})

@@ -29,12 +29,15 @@ import urllib.error
 import urllib.request
 import zipfile
 
+from tests.ci_accepted import labelled_by_owner
+
 BRANCH = "ouroboros"
 LABEL = "post-merge-red"
+GROWTH_LABEL = "book-growth"  # the owner allows one pull request to make the first request or the prompts outside it larger
 NODE_LANE = "node-lane"
 LINT_PREFIX = "ruff "  # a lint finding's id: "ruff <code> <path> <name>"
 SIZE_PREFIX = "size "  # a size check test's id: "size <nodeid>"
-BOOK_BUDGETS = "tests/test_reference_book_budgets.py"  # the size check's module that measures the books and prompts
+BOOK_BUDGETS = "tests/test_reference_book_budgets.py"  # the size check's module that measures the first request
 # The legs: scripts/post_merge_window.py waits for each, and none reads, extends or closes another's issues.
 SYSTEMS = {"linux": "Linux", "windows": "Windows"}
 _BLOCK = re.compile(r"<!-- post-merge-red (\{.*?\}) -->", re.S)
@@ -197,7 +200,7 @@ def _size_hint(block: dict) -> str:
     if not modules:
         return ""
     later = (" Growth a later merge's `book-growth` label approved still counts against that base: the check stays red "
-             "until the text is no larger than it was there." if BOOK_BUDGETS in modules else "")
+             "until what grew is no larger than it was there." if BOOK_BUDGETS in modules else "")
     return (f" The size check measures against `{size_base(block)}`: `OURO_SIZE_RATCHET_BASE_REF="
             f"{size_base(block)} python -m pytest -m size_ratchet {' '.join(modules)}` shows what grew. A size test "
             f"stops being tracked only by passing against that base; a renamed one is taken off by hand.{later}")
@@ -241,6 +244,15 @@ def find_merged_pr(github, sha: str) -> dict | None:
         if pr.get("merge_commit_sha") == sha and pr.get("merged_at") and (pr.get("base") or {}).get("ref") == BRANCH:
             return pr
     return None
+
+
+def growth_allowed(github, sha: str, owner: str) -> bool:
+    """Whether the repository owner's `book-growth` label stands on a pull request that landed as `sha`: one merged into
+    this repository's `ouroboros` by that very commit, with the owner's adding it as the label's last event."""
+    return any(labelled_by_owner(github.pages(f"issues/{pr['number']}/events"), owner, GROWTH_LABEL)
+               for pr in github.pages(f"commits/{sha}/pulls")
+               if pr.get("merged_at") and pr.get("merge_commit_sha") == sha and (pr.get("base") or {}).get("ref") == BRANCH
+               and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == github.repo)
 
 
 def open_issues(github) -> list[dict]:
