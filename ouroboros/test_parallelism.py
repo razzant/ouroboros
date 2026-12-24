@@ -31,7 +31,7 @@ its parent accounted for its slots, and its run is work already running.
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -106,6 +106,8 @@ class Admission:
     host: HostRuns
     critical_at: str = ""  # the reading's date when the kernel confirmed critical pressure: no run starts on it
     waited: tuple = ()     # (first critical reading, the reading that ended it, how: ``WAIT_ENDED``) when one preceded
+    # What this run may take above the host's reserve, less a worker's budget for each slot others hold; 0: unread.
+    room_bytes: int = field(default=0, compare=False)
 
 
 def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, str]] = None) -> Admission:
@@ -118,15 +120,13 @@ def admission(cpu_workers: Optional[int] = None, *, env: Optional[Mapping[str, s
 
     env = os.environ if env is None else env
     memory = physical_memory()
-    if memory:
-        room = memory.room_bytes if NESTED_WORKERS_ENV in env else memory.admission_room_bytes
-        capacity = max(1, room // TEST_WORKER_PEAK_RSS_BYTES)
-    else:
-        capacity = 1
+    room = 0 if not memory else memory.room_bytes if NESTED_WORKERS_ENV in env else memory.admission_room_bytes
+    capacity = max(1, room // TEST_WORKER_PEAK_RSS_BYTES)
     own = min(requested_workers(cpu_workers, env=env), capacity)
     host = HostRuns() if NESTED_WORKERS_ENV in env else other_runs()
     critical = memory is not None and memory.pressure is True and NESTED_WORKERS_ENV not in env
-    return Admission(max(1, own - host.held), host, utc_now_iso() if critical else "")
+    return Admission(max(1, own - host.held), host, utc_now_iso() if critical else "",
+                     room_bytes=max(0, room - host.held * TEST_WORKER_PEAK_RSS_BYTES))
 
 
 # ── The host ledger and the census ──────────────────────────────────────────────────────

@@ -541,7 +541,7 @@ def test_a_long_selection_runs_its_xdist_pass_in_parts_that_hold_every_test_once
         **{f"tests/test_{name}.py": module.format(red=1 if name == odd else 9) for name in names},
     })
     monkeypatch.setattr(cli, "REPO", repo)
-    monkeypatch.setattr(cli, "_PASS_MODULES", 2)
+    monkeypatch.setattr("ouroboros.preflight_inventory.pass_modules", lambda admitted: 2)
     monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_a.py": "minimal witness"})
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
     monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "2")  # nested slots: the selected passes run two real workers
