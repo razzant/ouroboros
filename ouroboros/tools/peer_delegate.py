@@ -766,7 +766,7 @@ def get_tools() -> List[ToolEntry]:
             "place_id": {"type": "string", "description": "The linked Ouroboros's place id (configure_presence list)."},
             "text": {"type": "string", "description": "The letter: the whole assignment, self-contained."},
             "title": {"type": "string", "description": "Optional short title."},
-            "cost_ceiling_usd": {"type": "number", "description": "Optional ceiling in USD for the receiver's work, beside "
+            "cost_ceiling_usd": {"type": "number", "description": "Optional USD ceiling for the receiver's work, beside "
                                  "its own per-work limit, which always holds; omitted: what remains of this work tree's "
                                  "known budget, where it has one."},
             "retry_of": {"type": "string", "description": "pending_invocation_id of an unconfirmed letter to the "

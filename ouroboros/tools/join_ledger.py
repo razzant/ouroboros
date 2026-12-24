@@ -950,15 +950,14 @@ def get_tools() -> list[ToolEntry]:
                            "cancel_state=pending until then). A child that already finished keeps its "
                            "completed result: cancel means 'stop spending', not 'discard the result' "
                            "(use discard_child_result for that). Delegated children may target only "
-                           "their own children. Give a short reason — it is recorded on the shared "
-                           "task-tree ledger, so a stopped child is an auditable decision, not a "
-                           "silent disappearance. An exact close_expired offer closes only that saved park of your own "
+                           "their own children. Give a short reason: it is recorded on the shared "
+                           "task-tree ledger. An exact close_expired offer closes only that saved park of your own "
                            "direct child; it never becomes an ordinary Stop if the offer changed.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
                 "reason": {"type": "string", "default": "", "description": "Why you are stopping it (recorded for the tree + review)."},
                 "stop_action_id": {"type": "string", "maxLength": 200, "description": "Stable ID for this Stop action: reuse after an uncertain response; use a new ID for a later intended Stop. Omission preserves legacy behavior without exact-retry deduplication."},
-                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder, for that saved Pause alone. Omitted, the call asks for an ordinary Stop."},
+                "close_expired": {"type": "string", "description": "Exact offer from the host's deadline reminder. Omitted, the call asks for an ordinary Stop."},
             }, "required": ["task_id"]},
         }, _cancel_task),
         ToolEntry("peek_task", {
