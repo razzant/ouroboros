@@ -424,11 +424,12 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
     role = str(getattr(context_fit_plan, "model_role", "") or "")
     rows = _route_candidates(ctx, model, use_local, role, waiter) if msg is None else []
     deferred = getattr(ctx, "_deferred_resource_refusal", None)
-    walk = (msg is None and not fenced
-            and (rows or (deferred is not None and deferred_owner_wait_allowed(waiter, deferred.fact)))
-            and _loop()._fallback_chain_allowed(ctx, kind, episode, usage, primary_acting=not rows or not rows[0][3]))
     ahead = (kind == "context_overflow" and not (fenced or pending or usage.get(RESTORED_UNKNOWN_ROUND_KEY)) and nano_follows(usage, context_fit_plan, active_context_mode, model)
              and not 0 < (usage.get("_context_capacity_deficit_tokens") or 0) <= (usage.get("_context_required_book_tokens") or 0))  # a handbook is its owner's to resolve
+    walk = (msg is None and not fenced
+            and (rows or (deferred is not None and deferred_owner_wait_allowed(waiter, deferred.fact)))
+            and _loop()._fallback_chain_allowed(ctx, kind, episode, usage, primary_acting=not rows or not rows[0][3])
+            and not (ahead and getattr(ctx, "route_wait_on_primary", False)))  # a Wait chosen instead of other models: its own last step first
     prior = episode if walk else None
     if episode is not None and (msg is not None or not met_denial):  # a denial round with no answer restores no wait
         episode = reconcile(episode, before_walk=bool(walk))

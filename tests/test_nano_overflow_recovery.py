@@ -944,11 +944,13 @@ def test_the_last_steps_request_waits_and_repeats_like_any_request_of_the_round(
         assert {row.model for row in sent} == {"primary"}  # its first loss is waited out ahead of any other model
 
 
-@pytest.mark.parametrize("fault", ["the-network-is-away", "the-answer-is-lost"])
-def test_a_wait_on_the_primary_i_chose_holds_in_the_last_step(long_work, no_sleep, fault):
-    """I asked to stay with the primary (``switch_model``: wait). The round's last step meets the network's own failure, and a
-    fallback stands ready in Nano. The primary is waited for, answers, and my choice stands."""
-    work, met = long_work.begin(300_000, fallbacks=("small",)), []
+@pytest.mark.parametrize("fault,spare", [("the-network-is-away", "small"), ("the-answer-is-lost", "small"), ("", "other")],
+                         ids=["the-network-is-away", "the-answer-is-lost", "a-wider-model-stands-ready"])
+def test_a_wait_on_the_primary_i_chose_holds_in_the_last_step(long_work, no_sleep, fault, spare):
+    """I asked to stay with the primary instead of other models (``switch_model``: wait). At its full window its own last step
+    comes before any of them, a wide one that would take the work in Low included. Where that step meets the network's own
+    failure, the primary is waited for and answers. My choice stands."""
+    work, met = long_work.begin(300_000, fallbacks=(spare,)), []
     failure = (httpx.ConnectError("All connection attempts failed"), "released") if fault == "the-network-is-away" else (
         httpx.ReadError("the socket died after dispatch"), "unresolved")
 
@@ -957,10 +959,10 @@ def test_a_wait_on_the_primary_i_chose_holds_in_the_last_step(long_work, no_slee
             work.incoming.put({"text": ("alpha " if len(work.sent) == 1 else "bravo ") * 80_000, "msg_id": f"m{len(work.sent)}"})
         if work.sent[-1].mode == "nano" and not met:
             met.append(len(work.sent))
-            _cut_off(*failure)
+            fault and _cut_off(*failure)
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.call("switch_model", {"primary": "wait"}, "wait"), loop_world.DONE)
-    assert met and [(row.model, row.mode) for row in sent[2:]] == [("primary", "nano")] * 2 and work.ctx.route_wait_on_primary
+    assert met and [(row.model, row.mode) for row in sent[2:]] == [("primary", "nano")] * (2 if fault else 1) and work.ctx.route_wait_on_primary
 
 
 @pytest.mark.parametrize("weight", [8_000, 6_000])
