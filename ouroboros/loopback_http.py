@@ -17,13 +17,7 @@ from urllib.parse import urlsplit
 
 
 def is_loopback_base_url(base_url: Any) -> bool:
-    """True when the configured route targets this very host.
-
-    A loopback OPENAI_COMPATIBLE_BASE_URL (the documented Ollama / LM Studio /
-    vLLM setups) is a LOCAL server even though its provider name is not
-    "local": its connect failure means that server is down, not that the
-    network egress is — so such routes must never classify as a remote
-    transport outage worth waiting out. Loopback is
+    """True when the address names this very host. Loopback is
     the whole class: ``localhost`` by name (one trailing dot tolerated, as the
     resolver does), every 127.0.0.0/8 address in every form ``inet_aton``
     accepts — the dotted quad, the ``127.1`` / ``127.0.1`` shorthands, decimal
@@ -59,7 +53,7 @@ class _DirectToThisComputer(urllib.request.ProxyHandler):
 
 @functools.cache
 def _opener() -> urllib.request.OpenerDirector:
-    """One per process, as ``urlopen`` keeps its own: building one loads the TLS trust store."""
+    """One per process, as ``urlopen`` keeps its own."""
     return urllib.request.build_opener(_DirectToThisComputer())
 
 

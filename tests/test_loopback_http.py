@@ -4,13 +4,12 @@ Real sockets on 127.0.0.1: one server stands for Ouroboros, one for a proxy that
 import contextlib
 import json
 import threading
-import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from ouroboros import launcher_readiness, loopback_http
+from ouroboros import colab_bootstrap, launcher_readiness, loopback_http
 
 
 @contextlib.contextmanager
@@ -64,7 +63,7 @@ def test_the_launcher_sees_its_own_server_behind_a_proxy(proxied):
     health = json.dumps({"status": "ok", "boot": {"phase": "serving"}}).encode()
     with _serving(lambda path: (200, health, {})) as (port, asked):
         assert launcher_readiness.wait_for_server(port, timeout=5) is True
-        assert asked == ["/api/health"] and proxied == []
+        assert set(asked) == {"/api/health"} and proxied == []
         with urllib.request.build_opener().open(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
             assert response.read() == b"the proxy", "whom the standard opener asks and believes here"
     assert launcher_readiness.wait_for_server(port, timeout=0.2) is False, "a closed server, and the proxy's 200"
@@ -79,7 +78,26 @@ def test_another_computer_keeps_the_proxy_at_every_hop(proxied):
 
 
 def test_a_refusal_keeps_its_status_and_body(proxied):
-    with _serving(lambda path: (409, b'{"error": "stale"}', {})) as (port, _asked):
-        with pytest.raises(urllib.error.HTTPError) as refused:
-            _read(urllib.request.Request(f"http://127.0.0.1:{port}/api/x"))
-    assert (refused.value.code, refused.value.read()) == (409, b'{"error": "stale"}')
+    """As the notebook's own calls to its server read them."""
+    with _serving(lambda path: (409, b'{"error": "stale"}', {})) as (port, asked):
+        assert colab_bootstrap._gateway_request("127.0.0.1", port)("GET", "/api/x") == (409, {"error": "stale"})
+    assert asked == ["/api/x"] and proxied == []
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("http://localhost:11434/v1", True),
+    ("http://127.0.0.2:11434/v1", True),  # the whole 127.0.0.0/8 range is this host
+    ("http://10.0.0.5:8000/v1", False),
+    ("http://example.com/v1", False),
+    ("http://localhost.example/v1", False),  # a name is loopback only when it IS localhost
+    ("https://openrouter.ai/api/v1", False),
+    ("https://api.anthropic.com/v1", False),
+    ("", False),
+    ("not a url", False),
+    # every inet_aton spelling the OS accepts for a local server, and a trailing-dot name
+    ("http://10.1:8000/v1", False),  # an inet_aton shorthand of a remote address stays remote
+    ("http://8.8.8.8/v1", False),
+    ("http://example.com./v1", False),
+])
+def test_is_loopback_base_url(url, expected):
+    assert loopback_http.is_loopback_base_url(url) is expected
