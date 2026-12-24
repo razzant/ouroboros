@@ -278,7 +278,7 @@ async def _ok(_: Request) -> JSONResponse:
 def test_the_theme_cookie_never_hides_the_gates_session(monkeypatch, order):
     monkeypatch.setattr(server_auth, "get_configured_network_password", lambda: "secret")
     monkeypatch.setattr(server_auth, "_auth_secret_cache", b"\x01" * 32)  # no key file in a data root
-    session = f"{server_auth.AUTH_COOKIE_NAME}={server_auth._session_value('secret')}"
+    session = f"{server_auth.AUTH_COOKIE_NAME}={server_auth._session_value(server_auth.password_digest('secret'))}"
     theme = "ouroboros-theme-0123456789abcdef=system"
     cookie = "; ".join([theme, session] if order == "theme first" else [session, theme])
     with TestClient(server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]))) as client:
