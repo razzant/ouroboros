@@ -69,7 +69,8 @@ def joined(framed: Iterable[Frame]) -> Iterator[str]:
             continue
         head = ("]" if listed is not None else "") + ("," if fields else "{") + json.dumps(name) + ":"
         listed, elements, fields = (name if text is None else None), 0, fields + 1
-        yield head + ("[" if text is None else text)
+        yield head
+        yield "[" if text is None else text
     yield ("]" if listed is not None else "") + ("}" if fields else "{}")
 
 
@@ -411,11 +412,8 @@ def main() -> None:
     request, rendered = json.loads(request), []
     def sent(snapshot: mv.MemoryViewSnapshot) -> Iterator[Frame]:
         for name, text in frames(snapshot):
-            out.write(name.encode("ascii"))
-            if text is not None:
-                out.write(b"\t")
-                out.write(text.encode("utf-8"))
-            out.write(b"\n")
+            # Encoded before any of it is written: a text that has no bytes is named by its failure, not by a cut frame.
+            out.writelines((name.encode("ascii"), *((b"\t", text.encode("utf-8")) if text is not None else ()), b"\n"))
             yield name, text
 
     try:

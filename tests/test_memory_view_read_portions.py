@@ -1,7 +1,7 @@
 """How a read takes its pages never shows in what it read.
 
 A memory view is captured from the dialogue store's addressed reads (``dialogue_store.rows_at`` and
-``legacy_candidates_of``, through ``chat_chain.rows_by_address``) and its probes; a history page is read by
+``legacy_candidates_of``, through ``chat_chain.read_by_address``) and its probes; a history page is read by
 ``chat_chain.reading_tail``. Those reads take their rows a page at a time in one read transaction and parse them once it
 closed, and how the pages are held and parsed is the reader's own business: it may change with the memory a read can
 spend, never with what the mind sees. This module holds what every such change keeps:
@@ -619,9 +619,11 @@ def _knotted(root):
 def test_words_built_as_each_body_is_parsed_are_those_built_from_all_of_them(tmp_path, monkeypatch):
     """The other conversations of a focus, over pages of three rows: the same view as when every body of the selection
     was held at once. When a body is parsed none parsed before it is alive but the last one, the rows an event room
-    samples and the host's notices, which are compared whole after the last."""
+    samples, the host's notices, which are compared whole after the last, and the rows an import addressed, which are
+    read together after the others."""
     rooms, pages_at, row_of, write = _knotted(tmp_path), ds._pages_at, ds._row, mvc._write_lines
     alive, most, writing = [], [], []
+    imported = ds.legacy_addresses(tmp_path, [entry.seq for entry in ds.iter_rows(tmp_path, "chat")])
     spec = dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(rooms["alpha"]))
     monkeypatch.setattr(ds, "_pages_at", lambda conn, stream, seqs, size=500: pages_at(conn, stream, seqs, min(size, 3)))
 
@@ -636,7 +638,7 @@ def test_words_built_as_each_body_is_parsed_are_those_built_from_all_of_them(tmp
 
     def parsed(record):
         entry = row_of(record)
-        if not writing:  # a label's or this room's own read
+        if not writing or entry.seq in imported:  # a label's or this room's own read; the imported rows' one read
             return entry
         most.append(sum(ref() is not None for ref in alive))
         body = Body(entry.row)
@@ -663,12 +665,14 @@ def test_words_built_as_each_body_is_parsed_are_those_built_from_all_of_them(tmp
 
 
 def test_an_addressed_read_is_over_before_its_first_body_is_parsed(tmp_path, monkeypatch):
-    """Its rows come one at a time from one snapshot: no lock is held while a caller prints them, and a row that does not
-    parse fails where it is asked for, after the rows before it."""
-    rooms, transaction, row_of, held = _knotted(tmp_path), ds.transaction, ds._row, []
+    """The rows at coordinates come one at a time from one snapshot, taken before the reader returns: no lock is held
+    while a caller prints them, and a row that does not parse fails where it is asked for, after the rows before it.
+    Imported rows and addresses no hint answers are read after them, as often as the whole read did."""
+    rooms, transaction, row_of, held, opened = _knotted(tmp_path), ds.transaction, ds._row, [], []
 
     @contextlib.contextmanager
     def tracked(*args, **kwargs):
+        opened.append(1)
         with transaction(*args, **kwargs) as conn:
             held.append(1)
             try:
@@ -676,11 +680,15 @@ def test_an_addressed_read_is_over_before_its_first_body_is_parsed(tmp_path, mon
             finally:
                 held.pop()
 
-    addresses = [entry[0] for entry in mi.open_rows_by_room(tmp_path)[str(rooms["beta"])]]
+    by_room = mi.open_rows_by_room(tmp_path)
+    addresses = [entry[0] for room in ("1", str(rooms["beta"])) for entry in by_room[room]]
+    addresses += addresses[::7]  # an event room may name one row twice, and one the store no longer has
     monkeypatch.setattr(ds, "transaction", tracked)
     monkeypatch.setattr(ds, "_row", lambda record: pytest.fail("parsed under the lock") if held else row_of(record))
     rows = cc.read_by_address(tmp_path, addresses)
-    assert dict(rows) == _all_bodies(tmp_path, addresses) and len(addresses) > 10
+    assert len(opened) == 1, "the coordinates are read before it returns"
+    given, reads = dict(rows), len(opened)
+    assert given == _all_bodies(tmp_path, addresses) and len(opened) == 2 * reads and len(addresses) > 10
 
     def torn(record):
         if record["seq"] == max(address["hint"].get("seq", 0) for address in addresses):
@@ -692,6 +700,19 @@ def test_an_addressed_read_is_over_before_its_first_body_is_parsed(tmp_path, mon
     with pytest.raises(_Damaged):
         taken.extend(rows)
     assert taken, "the rows before the damaged one were given"
+
+
+def test_the_first_address_of_a_key_answers_for_it(tmp_path):
+    """Two stored copies of one arrival have one content identity and may point at different sources."""
+    first, second = (_arrival(tmp_path, "2026-09-09T01:00:00+00:00") for _copy in range(2))
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.execute(_POINT, (json.dumps({"place_context_source_ref": {**_SOURCE, "id": "c2"}}), second))
+    rows = ds.rows_at(tmp_path, "chat", [first, second])
+    copies = [cc.address_at(rows[seq].row, seq, None) for seq in (first, second)]
+    assert first != second and copies[0]["row_sha256"] == copies[1]["row_sha256"]
+    for order, source in ((copies, _SOURCE["id"]), (copies[::-1], "c2"), ([copies[1], *copies], "c2")):
+        [(_sha, row)] = cc.read_by_address(tmp_path, order)
+        assert row["context_source_ref"]["id"] == source
 
 
 # --- the chronicle and the stored tail read in pages: the view, the sequence and the counts the whole reads gave ---

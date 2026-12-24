@@ -289,54 +289,47 @@ def rows_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat"
 
 def read_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Iterator[Tuple[str, Dict[str, Any]]]:
     """``resolve_row``'s row for each address, with its ``row_sha256`` (as given, or as normalized from the text form);
-    the hinted ones are read together (by SQL coordinate, or by legacy ``(gen, line)``) and accepted on the same
+    the hinted ones are read together (by SQL coordinate, then by legacy ``(gen, line)``) and accepted on the same
     identity check, an address its hint does not answer is resolved alone, as ``resolve_row`` goes on to do, and the
     first address of a key that resolves answers for it.
 
-    The read is over when this returns; a body is parsed when its pair is asked for. So a caller that prints a row and
-    lets it go never holds the bodies of its selection together."""
+    The rows at coordinates are read before this returns, in one transaction, and parsed as their pairs are asked for:
+    a caller that prints a row and lets it go never holds the bodies of its selection together."""
     wanted: Dict[str, list] = {}
+    at: Dict[int, list] = {}  # a coordinate and the addresses its row may answer
     for address in addresses:
         norm = _normalized(address)
         key = str(address["row_sha256"]) if isinstance(address, dict) and "row_sha256" in address else norm["row_sha256"]
-        listed = wanted.setdefault(key, [])
-        if norm not in listed:
-            listed.append(norm)
-    norms = [norm for listed in wanted.values() for norm in listed]
-    coordinates = sorted({norm["hint"]["seq"] for norm in norms if type(norm["hint"].get("seq")) is int})
-    pairs = [_legacy_hint(norm) for norm in norms if type(norm["hint"].get("seq")) is not int and stream == "chat"
-             and _legacy_hint(norm)]
+        wanted.setdefault(key, []).append(norm)
+        if type(norm["hint"].get("seq")) is int:
+            at.setdefault(norm["hint"]["seq"], []).append((key, norm))
     pages: list = []
-    if coordinates:
+    if at:
         with ds.transaction(root, write=False) as conn:
-            pages = ds._pages_at(conn, stream, coordinates)
-    return _answers(root, stream, wanted, pages, ds.legacy_candidates_of(root, pairs) if pairs else {})
+            pages = ds._pages_at(conn, stream, sorted(at))
+    return _answers(root, stream, wanted, at, pages)
 
 
-def _answers(root: Any, stream: str, wanted: Dict[str, list], pages: list,
-             legacy: Dict[Tuple[str, int], list]) -> Iterator[Tuple[str, Dict[str, Any]]]:
+def _answers(root: Any, stream: str, wanted: Dict[str, list], at: Dict[int, list],
+             pages: list) -> Iterator[Tuple[str, Dict[str, Any]]]:
     """``read_by_address``' pairs: first the keys whose one address its row answers, as the rows are parsed, then the
     others in the order asked. A row is kept only for a key that several addresses name."""
-    alone: Dict[int, list] = {}
-    shared, at = set(), {}
-    for key, listed in wanted.items():
-        seqs = [norm["hint"]["seq"] for norm in listed if type(norm["hint"].get("seq")) is int]
-        if len(listed) > 1:
-            shared.update(seqs)
-        elif seqs:
-            alone.setdefault(seqs[0], []).append((key, listed[0]))
+    kept: Dict[int, ds.Row] = {}
     for record in ds._records(pages):
         entry = ds._row(record)
-        if entry.seq in shared:
-            at[entry.seq] = entry
-        for key, norm in alone.get(entry.seq, ()):
-            if _hint_answers(entry.row, norm):
+        for key, norm in at.pop(entry.seq):
+            if len(wanted[key]) > 1:
+                kept[entry.seq] = entry
+            elif _hint_answers(entry.row, norm):
                 del wanted[key]
                 yield key, entry.row
+    pairs = [_legacy_hint(norm) for listed in wanted.values() for norm in listed
+             if type(norm["hint"].get("seq")) is not int and stream == "chat" and _legacy_hint(norm)]
+    legacy = ds.legacy_candidates_of(root, pairs) if pairs else {}
     for key, listed in wanted.items():
         for norm in listed:
             seq = norm["hint"].get("seq")
-            hinted = (([at[seq]] if seq in at else []) if type(seq) is int
+            hinted = (([kept[seq]] if seq in kept else []) if type(seq) is int
                       else legacy.get(_legacy_hint(norm), []) if stream == "chat" else [])
             row = next((entry.row for entry in hinted if _hint_answers(entry.row, norm)), None)
             if row is None:
