@@ -244,7 +244,7 @@ class AttemptRequest:
     candidate_context_size_bytes: Optional[int] = None
     candidate_measurement_kind: Literal["canonical_json_v1", "opaque"] = "opaque"
     physical_context: Optional[PhysicalAttemptContext] = None
-    route_is_loopback: bool = False  # the base_url is this very host: its connect failure is that server down, no outage
+    route_is_loopback: bool = False  # base_url reaches localhost/127.0.0.1/::1
     density_scope: Optional[str] = None  # sealed tokenizer route, "" if unknown
     # Density uses a bounded image proxy. Reservation uses the raw-base64 estimate above.
     prompt_tokens_bounded_estimate: int = 0
