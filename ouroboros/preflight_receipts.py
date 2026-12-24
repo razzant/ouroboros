@@ -376,7 +376,7 @@ class GateReceipt:
         return True
 
     def publish(self, ctx: Any, temp_root: pathlib.Path, worktree: pathlib.Path, agent_python: str,
-                empty_passes: list, phase: str, timings: list, node_tests, kept=None) -> None:
+                empty_passes: list, phase: str, timings: list, node_tests, parts: list, kept=None) -> None:
         """Write the receipt after a complete accepted run whose identity held throughout.
 
         Called only once every lane is green or its reds are ``kept`` as none of the change's
@@ -384,7 +384,9 @@ class GateReceipt:
         proved files (``node_tests``) matched to the identity's. A source or
         installation that moved during the run, an empty parallel lane or fewer
         observed workers than the gate requires (two, or the one admitted) decline; a
-        write failure is logged. Neither changes the verdict the runner returns.
+        write failure is logged. Neither changes the verdict the runner returns. ``parts``
+        are the workers observed in each part of the xdist pass (None: it ran no test): the
+        record keeps the fewest and, of a divided pass, how many parts it went in.
         """
         from ouroboros import preflight_runner as pr
         from ouroboros.utils import atomic_write_json, utc_now_iso
@@ -392,7 +394,8 @@ class GateReceipt:
         if self.path is None:
             return
         try:
-            workers, admitted = len(pr.observed_worker_ids(temp_root)), pr.allocated_worker_count(temp_root)
+            workers = min((count for count in parts if count is not None), default=0)
+            admitted = pr.allocated_worker_count(temp_root)
             reason = ("the parallel pass collected no tests" if "parallel" in empty_passes else
                       f"{workers} observed xdist worker(s)" if workers < min(pr.MIN_PREFLIGHT_WORKERS, admitted) else "")
             if not reason:
@@ -413,7 +416,8 @@ class GateReceipt:
                 "schema": self.identity["schema"], "identity": self.identity, "result": result,
                 **({"not_this_change": kept} if kept else {}), "authenticity": "unsigned",
                 "lanes": {"node": result if node_tests else "absent", **ran, "parallel_workers": workers,
-                          "admitted_workers": admitted, "serial": "empty" if "serial" in empty_passes else result},
+                          "admitted_workers": admitted, "serial": "empty" if "serial" in empty_passes else result,
+                          **({"parallel_parts": len(parts)} if len(parts) > 1 else {})},
                 "pass_seconds": dict(timings), "phase": phase,
                 "task_id": str(getattr(ctx, "task_id", "") or ""), "created_at": utc_now_iso(),
                 "evidence": getattr(ctx, "_preflight_test_evidence", None),

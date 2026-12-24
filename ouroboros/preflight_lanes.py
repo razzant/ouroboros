@@ -18,9 +18,10 @@ SHARED_BY_THE_RUN = "shared test "  # opens the owner's line of what one session
 
 
 def record_lane(evidence, lane, result, **facts) -> None:
-    """One lane's observed exit/containment and its separate diagnostic errors."""
-    evidence.setdefault("lanes", []).append({"lane": lane, **facts})
+    """One lane's observed exit/containment, the most memory its tree held, and its separate diagnostic errors."""
     fact = result.get if isinstance(result, dict) else lambda name, default: getattr(result, name, default)
+    peak = fact("peak_rss_bytes", 0)
+    evidence.setdefault("lanes", []).append({"lane": lane, **facts, **({"peak_rss_bytes": peak} if peak else {})})
     evidence.setdefault("evidence_errors", []).extend(fact("evidence_errors", ()))
     evidence.setdefault("containment_tokens", []).append(fact("containment_token", ""))
 
@@ -66,6 +67,23 @@ class Lanes:
         if result is not None:
             record_lane(self.evidence, "node", result, returncode=result.get("returncode"), containment_error=self.unproven)
         return result
+
+    def warm(self, run, files) -> str:
+        """The bytecode warm before the passes (``run(seconds left, files)``): the prefix every pass reads. It decides
+        nothing, so the budget is not charged for it, and one that failed or ran out of time leaves the passes cold.
+        Returns its block, a tree that outlived it, or ``""``."""
+        from ouroboros.preflight_inventory import launching
+
+        self.unproven = "the bytecode warm did not return, so its teardown is unconfirmed"
+        began = time.monotonic()
+        with launching(self.evidence):
+            blocked = run(None if self.timeout is None else max(0.0, self.left()), files)
+        self.started += time.monotonic() - began  # the passes keep the budget the warm found
+        self.unproven = blocked and (next((lane.get("containment_error") for lane in reversed(self.evidence.get("lanes", []))
+                                           if lane.get("lane") == "warm"), "") or blocked)
+        if blocked:
+            self.evidence["block_cause"] = "warm_containment"
+        return blocked
 
     def pytest(self, spec, collected=lambda: None):
         from ouroboros.preflight_inventory import launching
