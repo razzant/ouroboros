@@ -355,6 +355,9 @@ def test_the_light_models_own_words_are_no_reading(reply):
         reply = json.dumps(rows)
         assert canonicalize_session_verdict(words, conformance_passed=False, llm=FakeLLM(reply=reply))[:2] == (
             reply, "light_model_extraction")
+    for reply in ('{"change": []}', '{"change": [], "coupling": []}'):  # contract B's form with no question answered in it
+        assert canonicalize_session_verdict(words, shape="two_part", conformance_passed=False,
+                                            llm=FakeLLM(reply=reply))[:2] == (words, "unparsed")
 
 
 def test_words_around_a_fenced_list_go_to_the_light_model_and_stay_words_without_it():
