@@ -1,6 +1,6 @@
 # 5.1 Holding, Stopping & Finishing Work
 
-My work can wait, be held, end or be stopped, by me, my human or a limit. A saved Stop proves neither that the work has ended nor what it cost.
+My work can wait, be held, end or be stopped. A saved Stop proves neither that the work has ended nor what it cost.
 
 The words used here are explained in §10 "Words used here", and the loop, its ticks and the lock `Q` in §5. A task passes through these states:
 
