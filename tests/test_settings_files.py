@@ -149,6 +149,29 @@ def test_unsupported_target_or_access_refuses_before_writing(local, target, monk
 
 
 @NATIVE
+@pytest.mark.parametrize("place", ["git", "execution", "temp"])
+def test_an_unfit_place_is_not_called_an_invalid_setting_and_leaves_nothing(local, tmp_path, monkeypatch, place):
+    """The task's own folder inside a Git working tree or over the project, or the temp folder in a Git tree."""
+    registry, ctx, drive = local
+    if place == "git":
+        (tmp_path / ".git").mkdir()
+    elif place == "execution":
+        ctx.repo_dir = drive
+    else:
+        (tmp_path / "temp" / ".git").mkdir(parents=True)
+    args = {"cmd": [sys.executable, "-c", CONSUMER], **FILE_ARGS}
+    for _ in range(2):
+        with facts.process_environment_scope(ctx, "run_command", args) as refused:
+            assert (refused.status, refused.code) == ("error", "TOOL_ERROR")
+            assert "SECRET_FILES_PREPARATION_FAILED" in refused.text and "Settings" not in refused.text
+            assert ("overlaps the execution tree" if place == "execution" else "Git working tree") in refused.text
+            assert refused.meta["process_not_started"] and refused.meta["operation_outcome"] == "completed_no_effect"
+            assert WRITTEN not in refused.text and VALUE not in refused.text
+    left = list(_owner_home(drive).iterdir()) if _owner_home(drive).exists() else []
+    assert left == [] and not _notes(drive)
+
+
+@NATIVE
 @pytest.mark.parametrize("preparation_fails,keep,dispatch", [
     (False, "files", "registry"),
     (True, "files", "registry"),

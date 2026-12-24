@@ -131,7 +131,7 @@ def prepare_session_scratch(record: pathlib.Path, execution: pathlib.Path, priva
     if staged is None:
         shared = pathlib.Path(work_domain.staging_path("scratch")) if managed else session_scratch_parent().resolve()
         if not managed and git_ancestor(shared) is not None:
-            raise ValueError(f"{shared} is inside a Git working tree")
+            raise custody.ScratchPlaceRefused(f"{shared} is inside a Git working tree")
         staged = stage_scratch(shared, "obs-", workspace_mode, new_scratch_identity, execution, managed)
     path, workspace, row = staged
     try:
@@ -170,8 +170,8 @@ def foreground_settings_scratch(ctx: Any, kept: list[str]):
         raise ValueError("no local task drive")
     key = f"settings-files-{uuid.uuid4().hex}"
     execution = pathlib.Path(ctx.repo_dir).resolve()
-    owner = custody._owned_directory(ctx.drive_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, key), execution)
     note = canonical_data_root(ctx) / OPEN_SCRATCH_DIR / task_id / f"{key}.json"
+    owner = custody._owned_directory(ctx.drive_root, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, key), execution)
     record = owner / "scratch.json"
     workspace = row = None
     write_window_opened = False

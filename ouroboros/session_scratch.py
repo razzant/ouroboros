@@ -67,14 +67,24 @@ def _overlaps(path: pathlib.Path, execution: pathlib.Path) -> bool:
     return path == execution or path in execution.parents or execution in path.parents
 
 
+class ScratchPlaceRefused(ValueError):
+    """The place itself is unfit, a Git working tree or the execution tree: the words name paths and nothing else."""
+
+
 def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path) -> pathlib.Path:
     """``base``/``parts`` as real directories, each made empty when missing and never reached through
-    a link, outside every Git working tree and apart from the execution tree, or ``ValueError``."""
+    a link, outside every Git working tree and apart from the execution tree, or ``ValueError``. An unfit
+    place is refused before anything is made there, so a repeated call leaves nothing behind."""
     from ouroboros.test_environment import git_ancestor
 
     if not str(base or "").strip():
         raise ValueError("no host root to hold it")
     path = pathlib.Path(base).resolve()  # the host's own root is trusted; nothing below it may be a link
+    place = path.joinpath(*parts)
+    if (ancestor := git_ancestor(place)) is not None:
+        raise ScratchPlaceRefused(f"{place} is inside the Git working tree {ancestor}")
+    if _overlaps(place, execution):
+        raise ScratchPlaceRefused(f"{place} overlaps the execution tree {execution}")
     path.mkdir(parents=True, exist_ok=True)
     for part in parts:
         if pathlib.Path(part).name != part or part in ("", ".", ".."):
@@ -86,11 +96,6 @@ def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path)
             pass
         if not stat.S_ISDIR(os.lstat(path).st_mode):  # a link, even to a folder, is never granted
             raise ValueError(f"{path} is not a real directory")
-    ancestor = git_ancestor(path)
-    if ancestor is not None:
-        raise ValueError(f"{path} is inside the Git working tree {ancestor}")
-    if _overlaps(path, execution):
-        raise ValueError(f"{path} overlaps the execution tree {execution}")
     return path
 
 
