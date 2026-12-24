@@ -612,13 +612,17 @@ class OwnedClaudexorDaemon:
             )
 
     def _startup_pids(self) -> set[int]:
-        """Join only this lifecycle's existing custody; election stays in the engine."""
+        """Join only this lifecycle's existing custody; election stays in the engine. Our own running child is known
+        by its handle, so a wait for it outlives a moment when the ledger cannot be read."""
         from ouroboros.config import DATA_DIR
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.process_custody import live_daemon_root_pids
 
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return {proc.pid}
         try:
-            pids = live_daemon_root_pids(
+            return live_daemon_root_pids(
                 pathlib.Path(DATA_DIR), retained_purposes={CUSTODY_PURPOSE},
                 purposes={CUSTODY_PURPOSE}, strict=True,
             )
@@ -627,10 +631,6 @@ class OwnedClaudexorDaemon:
                 "daemon_startup_unknown", "owned daemon custody is unreadable; no replacement was spawned",
                 status_code=503,
             ) from exc
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
-            pids.add(proc.pid)
-        return pids
 
     def _accept_endpoint(self, endpoint: Any, generation: int) -> Any:
         self._check_start_generation(generation)
