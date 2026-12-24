@@ -508,18 +508,27 @@ def last_forms(snapshot):
             [*here, ("F7a", str(room["room_id"]))] if here else [])
 
 
-def take_last_forms(groups, taken, physical, level, measure, forced):
+def take_last_forms(groups, taken, bound, level, measure, forced):
+    """Only where they bring the view under ``bound``: a count that saves nothing, or not enough, is given back."""
+    took = []
+
+    def give_back(pairs):
+        for pair in pairs:
+            taken.discard(pair)
+        forced.difference_update(pairs)
     for group in groups:
         current, added = measure(level(taken)), [pair for pair in group if pair not in taken]
-        if current <= physical:
+        if current <= bound:
             return
         for pair in added:
             taken.add(pair)
         forced.update(added)
         if measure(level(taken)) >= current:  # its one line is no shorter than the few words it would count
-            for pair in added:
-                taken.discard(pair)
-            forced.difference_update(added)
+            give_back(added)
+        else:
+            took += added
+    if measure(level(taken)) > bound:
+        give_back(took)
 
 
 def mark_reply_protection(lane1, task, replied=-1, told=()):

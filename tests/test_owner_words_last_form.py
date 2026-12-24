@@ -31,6 +31,7 @@ from tests.test_memory_view_room import _addr, _view, MAIN_TASK
 from tests.test_memory_view_telling import span
 
 SHORT = ("yes, go", "1A 2A 3B", "да, делай")
+LINE = "A line of the long output.\n"
 
 
 def install(root):
@@ -120,8 +121,9 @@ def test_the_one_line_counts_a_conversation_the_walk_had_left_standing_too(tmp_p
     snapshot = _view(tmp_path, MAIN_TASK)[0]
     table, first = mf._elements(snapshot), snapshot.conversations[0]["key"]
     taken = memory_forms.Selection(table, {("F6a", first)}, aggregates=mf._LIST_FORMS)
-    memory_forms.take_last_forms(table.last, taken, 0, lambda chosen: chosen.level(memory_forms.LADDER),
-                                 lambda level: mf.tokens_of(mv.room_chars(snapshot, level)), set())
+    price = lambda level: mf.tokens_of(mv.room_chars(snapshot, level))  # noqa: E731
+    memory_forms.take_last_forms(table.last, taken, price(taken.level(memory_forms.LADDER)) - 1,
+                                 lambda chosen: chosen.level(memory_forms.LADDER), price, set())
     text = mv.render_room(snapshot, taken.level(memory_forms.LADDER))
     assert "40 messages of my human's I have not told, 2 rooms" in text and "(words, 500 chars" not in text
 
@@ -286,9 +288,9 @@ def test_a_long_message_becomes_a_pointer_only_where_the_count_left_it_no_room(t
     assert ("whole" if shown is None else "pointer" if "[Exact task input source]" in shown else shown, by_count(text)) == sent
 
 
-def turn(routes, monkeypatch, root, many, tokens, rows=(), **change):  # noqa: F811
-    """A turn of Main through the product's own loop on a local stub: ``(what its start showed, what it sent)``.
-    ``rows``: what stands after the start already."""
+def turn(routes, monkeypatch, root, many, tokens, rows=(), answer=None, **change):  # noqa: F811
+    """A turn of Main through the product's own loop on a local stub: ``(what its start showed, each request it sent)``.
+    ``rows``: what stands after the start already; ``answer``: the stub's (``_served_task``)."""
     _one_notice(monkeypatch)
     rooms, task, window = install(root), {**MAIN_TASK, "type": "task", "text": "Continue in this room."}, 88_000
     said(root, [rooms["alpha"], rooms["beta"]], many)
@@ -298,9 +300,10 @@ def turn(routes, monkeypatch, root, many, tokens, rows=(), **change):  # noqa: F
     plan = _start(env, core_for(root, task, **change), task, routes[0], window=window,
                   tools=initial_tool_schemas(_task_tools(env, task), context_mode="nano"))()
     planned = _flat(plan.messages_for("nano"))
-    answer, usage, [sent], _passes, _ctx = _first_turn(env, task, plan, monkeypatch, rows=rows)
-    assert answer == "Reply.", usage.get("_last_llm_error")
-    return planned, _flat(sent["messages"])
+    (env.repo_dir / "long.txt").write_text(LINE * 1_600, encoding="utf-8")
+    reply, usage, sent, _passes, _ctx = _first_turn(env, task, plan, monkeypatch, rows=rows, answer=answer)
+    assert reply == "Reply.", usage.get("_last_llm_error")
+    return planned, [_flat(request["messages"]) for request in sent]
 
 
 @pytest.mark.parametrize("over", [20, 600])
@@ -312,18 +315,26 @@ def test_a_first_send_its_server_refuses_goes_out_again_with_the_count(routes, m
     def tokens(payload):
         density[:] = density or [(88_000 - 8_192 + over) / plain(payload)]
         return round(plain(payload) * density[0])
-    planned, sent = turn(routes, monkeypatch, tmp_path, 250, tokens)
+    planned, [sent] = turn(routes, monkeypatch, tmp_path, 250, tokens)
     assert not by_count(planned) and by_count(sent) == [250]
 
 
 def test_a_work_captured_again_after_a_restart_goes_on_with_the_count(routes, monkeypatch, tmp_path):  # noqa: F811
     """No estimate refuses its capture (``held_note_resume``), so it stands over the window until the request is refused."""
-    planned, sent = turn(routes, monkeypatch, tmp_path, 360, _uniform([], 1.0), held_note_resume={"entries": []})
+    planned, [sent] = turn(routes, monkeypatch, tmp_path, 360, _uniform([], 1.0), held_note_resume={"entries": []})
     assert not by_count(planned) and by_count(sent) == [360]
 
 
-def test_an_unread_result_yields_before_any_message_goes_by_count(routes, monkeypatch, tmp_path):  # noqa: F811
-    result = _tool(text="A line of the long output.\n" * 1_600)
-    planned, sent = turn(routes, monkeypatch, tmp_path, 250, _uniform([], 1.0), result)
-    assert "A line of the long output" not in sent and not by_count(sent)
-    assert planned.count("(words, 500 chars)") == sent.count("(words, 500 chars)") == 83
+@pytest.mark.parametrize("asked", [False, True], ids=["an output nobody asked a size for", "a passage I asked for"])
+def test_a_result_the_window_cannot_hold_yields_and_no_message_goes_by_count(routes, monkeypatch, tmp_path, asked):  # noqa: F811
+    """An unasked one yields before memory's rest. A passage of my own choice comes after it (owner 2A): no count of messages
+    could hold it, so they keep their addresses and it goes behind its own."""
+    def answer(sent):
+        call = {"id": "read-1", "type": "function", "function": {
+            "name": "read_file", "arguments": json.dumps({"path": "long.txt", "max_chars": 40_000})}}
+        return ({"message": {"role": "assistant", "content": None, "tool_calls": [call]}, "finish_reason": "tool_calls"}
+                if len(sent) == 1 else {"message": {"role": "assistant", "content": "Reply."}})
+    planned, sent = turn(routes, monkeypatch, tmp_path, 250, _uniform([], 1.0), **(
+        {"answer": answer} if asked else {"rows": _tool(text=LINE * 1_600)}))
+    assert len(sent) == 1 + asked and LINE[:-1] not in sent[-1] and not by_count(sent[-1])
+    assert planned.count("(words, 500 chars)") == sent[-1].count("(words, 500 chars)") == 83
