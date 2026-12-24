@@ -155,15 +155,16 @@ def peer_state_refusal(ctx: ToolContext, roots: list[pathlib.Path] | None = None
     ``check(*paths, root=None)`` judges each spelling it is given (and ``is_secret_file`` its resolution) on ``root``
     or on every runtime root (``roots``, else ``runtime_data_roots``) and answers the read or the write refusal, or
     "". Below Cyber Pro generic file tools never read, list, search, write, edit or append to peer state; Cyber Pro
-    keeps the exemption the skill owner-state and ``settings.json`` guards have. Only a candidate is judged whole: what
+    keeps the exemption the skill owner-state and ``settings.json`` guards have (for a write: in the running work's mode). Only a candidate is judged whole: what
     ``may_be_secret_file`` names (a peer state name or folder, a link) or a file with a second hard link (the
     registry, the bindings record or the hosting state under another name), so a walk pays a name check per entry.
     """
     from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import task_runtime_mode
     from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
-    exempt = mode_has_unrestricted_agency(get_runtime_mode())
+    exempt = mode_has_unrestricted_agency(task_runtime_mode(ctx) if write else get_runtime_mode())
     roots = [] if exempt else runtime_data_roots(ctx) if roots is None else roots
     refusal = (f"⚠️ DATA_WRITE_BLOCKED: {_PEER_STATE_WRITE_REASON}" if write else
                "⚠️ DATA_READ_BLOCKED: peer link and Windows hosting state is not readable through generic data tools.")
@@ -279,10 +280,12 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
 
     The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask about every target of a call
     before its first write (``operation="delete"`` for a patch's deletion). It judges the physical target the write
-    will use, never a different spelling of it. Cyber Pro keeps only the caller's own protected artifacts and the task store's
+    will use, never a different spelling of it, under the running work's own mode (a consciousness wake at Acts is
+    capped to Light on every install). Cyber Pro keeps only the caller's own protected artifacts and the task store's
     returned files."""
     from ouroboros.artifacts import artifact_store_path_block_reason
-    from ouroboros.config import SETTINGS_PATH, get_runtime_mode
+    from ouroboros.config import SETTINGS_PATH
+    from ouroboros.consciousness_authority import task_runtime_mode
     from ouroboros.project_facts import project_store_access_block
     from ouroboros.protected_artifacts import block_reason_for_path
     from ouroboros.runtime_mode_policy import (
@@ -295,7 +298,7 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
 
     target, root = binding.target_path, binding.root
     data_root = pathlib.Path(binding.state_drive_root).resolve(strict=False)
-    mode = get_runtime_mode()
+    mode = task_runtime_mode(ctx)
     cyber = mode_has_unrestricted_agency(mode)
     if reason := block_reason_for_path(ctx, target, operation, binding):
         return f"protected artifact path blocked: {reason}"
