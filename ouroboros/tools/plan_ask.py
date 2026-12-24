@@ -544,7 +544,7 @@ def prepare_ask(ctx: Any, *, record: Mapping[str, Any], revision: Optional[Mappi
                 prompts.work_engine(books), admitting=False)
     return PreparedAsk(
         ask_id=ask_id, retry_key=retry_key, participants=participants, callable=callable_slots, not_sendable=not_sendable,
-        system_prompt=prompts.packet(), session_prompt=session_prompt, contents=contents, session_tasks=session_tasks,
+        system_prompt=prompts.packet(0), session_prompt=session_prompt, contents=contents, session_tasks=session_tasks,
         delivery=merged, session_threads=session_threads, continued=continued, manifest=manifest, message=message,
         attach=list(attach or []), reviewer_effort=str(reviewer_effort or ""), body=body, body_first_ask=body_first,
         books_left_out=books_left_out,

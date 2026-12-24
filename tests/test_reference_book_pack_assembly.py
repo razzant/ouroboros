@@ -75,13 +75,17 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
 
     same = reads(RESTORE[1])
     assert reads(f"/work/clone-of-the-body/{RESTORE[1]}") == same == reads(str(REPO / RESTORE[1]))
-    assert owned(OWNER) in same and "No chapter owns or names" not in same
+    assert owned(OWNER) in same and "No chapter owns" not in same
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway/not_written_yet.py")
     assert owned("docs/architecture/04-server-api-endpoints.md") in reads("ouroboros/gateway")
     assert owned("docs/development/02-naming-and-boundaries.md") in reads("prompts/SYSTEM.md")
     assert owned("docs/architecture/05-supervisor-loop.md") in reads("docs/architecture/05-supervisor-loop.md")
     unknown = reads("ouroboros/not_written_yet.py", "https://example.org/a/b.py", "tests/test_not_written_yet.py")
-    assert "No chapter owns or names `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
+    assert "No chapter owns `ouroboros/not_written_yet.py`." in unknown and "example.org" not in unknown
+    assert "No chapter owns `loop.py`." in reads("loop.py")  # a section names it, and still nobody owns a bare name
+    planning = "docs/architecture/06-5-planning-memory-and-skills.md"  # by the file's own row, before its domain's
+    assert owned(planning) in reads("ouroboros/tools/plan_packet.py") and planning not in reads(
+        "ouroboros/review_ledger.py").split("## Body map", 1)[0]
     assert "manuals of their own, not carried here: `docs/PERSISTENCE.md`" in reads("ouroboros/memory.py")
 
 
@@ -94,7 +98,7 @@ def test_a_section_that_names_a_module_only_by_its_function_is_found():
     assert "owner_hurry.plan_gate_decision" in text.split("## What the books say about the files this plan declares", 1)[1]
     names = _touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
     assert _mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
-    assert _mentions("the loop. It ends; `loop.run` too, and my_owner_hurry.gate", names) == (0, 0)
+    assert _mentions("the loop. It ends; `loop.run` too, `owner_hurry.json`, and my_owner_hurry.gate", names) == (0, 0)
 
 
 def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_is_told_so():
@@ -105,15 +109,15 @@ def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_i
 
 
 def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that_name_the_files():
-    prompts = _prompts("ouroboros/tools/plan_packet.py", "ouroboros/tools/plan_ask.py")
-    whole, planning = prompts.packet(), "docs/architecture/06-5-planning-memory-and-skills.md"
+    prompts, planning = _prompts("ouroboros/tools/plan_packet.py"), "docs/architecture/06-5-planning-memory-and-skills.md"
+    whole = prompts.packet()
     assert {SECOND, planning} <= _carried(whole) and not prompts.pack.left_out(whole)
     chapters = [source for source in prompts.pack.chosen if not source.section and not source.excerpt]
     room = len(prompts.packet(0)) + min(len(source.text) for source in chapters)  # too little for any chapter whole
     small = prompts.packet(room)
     assert len(small) <= room and not {SECOND, planning} & _carried(small)
     assert {f"`{SECOND}`", f"`{planning}`"} <= set(prompts.pack.left_out(small))
-    assert f"Left out of this packet for room: `{SECOND}`; `{planning}`" in small
+    assert f"Left out of this packet for room: `{planning}`; `{SECOND}`" in small
     assert f'## `{planning}`, section "' in small, "what its sections say of these files still rides"
     many = _prompts(*(f"ouroboros/tools/plan_{name}.py" for name in ("ask", "dialogue", "evidence", "packet", "review", "spec")),
                     "ouroboros/loop.py", "supervisor/workers.py", "web/app.js")

@@ -22,7 +22,6 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from ouroboros.tools.governance_context import (
     BODY_INVARIANTS_CHAPTER,
     _architecture_units,
-    _mentions,
     _touched_names,
 )
 
@@ -99,10 +98,9 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
     paths = [path for path in dict.fromkeys(_body_path(root, raw) for raw in affected_paths or ()) if path]
     owners = {path: [path] if path in chapters else [manual for manual in (manifest.manuals_for(path) if manifest else ())
                                                      if manual in chapters] for path in paths}
-    names = {path: _touched_names([path]) for path in paths}  # none for a folder, whose name is a common word
-    units, _skipped = _architecture_units(architecture.chapters, [group for found in names.values() for group in found],
-                                          resident_selectable=False)
-    sections = [source(path, text, why, section="" if listing else title, excerpt=bool(listing))
+    # a folder's own name is a common word, so ``_touched_names`` has none for it
+    units, _skipped = _architecture_units(architecture.chapters, _touched_names(paths), resident_selectable=False)
+    sections = [source(path, text, why, section="" if title.startswith("opening block") else title, excerpt=bool(listing))
                 for (listing, *_order), address, text, why in units for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
     others = Counter(manual for found in owners.values() for manual in found[1:] if manual not in first)
@@ -118,12 +116,11 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
         return ", ".join(f"`{item}`" for item in items)
 
     gaps = [f"This body's Architecture holds no `{path}`." for path in CONTRACT_CHAPTERS if path not in chapters]
-    unknown = [path for path in paths if not owners[path] and not is_test_source(path)
-               and not any(_mentions(part.text, names[path])[0] for part in sections)]
+    unowned = [path for path in paths if not owners[path] and not is_test_source(path)]
     beside = dict.fromkeys(manual for path in paths if path not in chapters and manifest
                            for manual in manifest.manuals_for(path) if manual not in chapters)
-    if unknown:
-        gaps.append(f"No chapter owns or names {listed(unknown)}.")
+    if unowned:
+        gaps.append(f"No chapter owns {listed(unowned)}.")
     if beside:
         gaps.append(f"These files also have manuals of their own, not carried here: {listed(beside)}.")
     if not paths:

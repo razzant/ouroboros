@@ -54,6 +54,7 @@ def test_each_seat_gets_the_chapters_of_the_declared_file_as_its_own_window_hold
     answer, result = _write(ctx, affected_paths=["ouroboros/loop.py"], ask="council")
     assert result.status == "ok", answer
     request = substrate.calls[0]["request"]
+    assert [slot.slot_id for slot in substrate.calls[0]["slots"]] == ["wide", "narrow", "reader"]  # nobody was refused
     wide, narrow = (_user_text(request.slot_messages[seat][0]["content"]) for seat in ("wide", "narrow"))
     for text in (wide, narrow):  # what every plan for the body is held to, and the one section that names the file
         assert all(text.count(piece) == 1 for piece in ("ONE OWNER RULE.", "A FROZEN SHAPE.", BESIDE)) and "NOT NEEDED." not in text
