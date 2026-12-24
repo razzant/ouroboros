@@ -167,7 +167,7 @@ def foreground_settings_scratch(ctx: Any, kept: list[str]):
 
     task_id = validate_task_id(getattr(ctx, "task_id", ""))
     if not getattr(ctx, "drive_root", None) or work_domain.managed():
-        raise ValueError("no local task drive")
+        raise custody.ScratchPlaceRefused("this task has no local drive")
     key = f"settings-files-{uuid.uuid4().hex}"
     execution = pathlib.Path(ctx.repo_dir).resolve()
     note = canonical_data_root(ctx) / OPEN_SCRATCH_DIR / task_id / f"{key}.json"

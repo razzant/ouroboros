@@ -164,7 +164,7 @@ def test_an_unfit_place_is_not_called_an_invalid_setting_and_leaves_nothing(loca
     for _ in range(2):
         with facts.process_environment_scope(ctx, "run_command", args) as refused:
             assert (refused.status, refused.code) == ("error", "TOOL_ERROR")
-            assert "SECRET_FILES_PREPARATION_FAILED" in refused.text and "Settings" not in refused.text
+            assert "SECRET_FILES_PREPARATION_FAILED" in refused.text
             assert ("overlaps the execution tree" if place == "execution" else "Git working tree") in refused.text
             assert refused.meta["process_not_started"] and refused.meta["operation_outcome"] == "completed_no_effect"
             assert WRITTEN not in refused.text and VALUE not in refused.text

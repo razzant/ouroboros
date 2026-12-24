@@ -68,7 +68,7 @@ def _overlaps(path: pathlib.Path, execution: pathlib.Path) -> bool:
 
 
 class ScratchPlaceRefused(ValueError):
-    """The place itself is unfit, a Git working tree or the execution tree: the words name paths and nothing else."""
+    """The place itself is unfit: a Git working tree, the execution tree, a link. The words name it and nothing else."""
 
 
 def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path) -> pathlib.Path:
@@ -96,7 +96,7 @@ def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path)
         except FileExistsError:
             pass
         if not stat.S_ISDIR(os.lstat(path).st_mode):  # a link, even to a folder, is never granted
-            raise ValueError(f"{path} is not a real directory")
+            raise ScratchPlaceRefused(f"{path} is not a real directory")
     return path
 
 
