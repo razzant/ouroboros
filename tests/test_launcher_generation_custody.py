@@ -617,8 +617,8 @@ def _companion_rows(launcher_root, procs, proving=("proven",)):
 def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pid(launcher_root, monkeypatch, caplog,
                                                                                 sentinel):
     """#5015 r5 A-R5-1, real native targets: a companion its custody row proves is pinned
-    (``capture_process_stop_target``) and only that pin is signalled, never its PID. Linux: its pidfd ends that one
-    process. macOS: a kqueue exit watch is no signalable identity, so it is named in the one line and left running."""
+    (``capture_process_stop_target``) and only that pin is signalled, never its PID: its pidfd on Linux; on macOS, whose
+    exit watch signals nobody, the birth captured with it and read again."""
     import logging
 
     launcher, _ = launcher_root
@@ -626,14 +626,8 @@ def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pi
     with caplog.at_level(logging.WARNING):
         signalled, _ = _companion_close(launcher, monkeypatch, {"proven": sentinel}, False, pinned=False)
     assert signalled == [], "no companion PID is ever signalled"
-    named = [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()]
-    if sys.platform == "darwin":
-        time.sleep(0.3)
-        assert sentinel.poll() is None and len(named) == 1, caplog.text
-        assert f"companion:skill:proven pid={sentinel.pid} (its pin cannot be signalled: RuntimeError" in named[0]
-    else:
-        sentinel.wait(timeout=10)
-        assert named == [], caplog.text
+    sentinel.wait(timeout=10)
+    assert [record.getMessage() for record in caplog.records if _LEFT in record.getMessage()] == [], caplog.text
 
 
 @pytest.mark.parametrize("fault", ["identity", "pin", "unsignalable"])
