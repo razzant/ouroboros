@@ -2884,7 +2884,7 @@ def test_first_spawn_loser_attaches_to_the_winners_endpoint(monkeypatch, tmp_pat
     assert manager.stop() is False
 
 
-@pytest.mark.parametrize("allowance", [None, 2700.0])  # the default window, and a model call's whole transport time
+@pytest.mark.parametrize("allowance", [None, 2700.0])  # the default window, and a caller's long one
 def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
         monkeypatch, tmp_path, allowance):
     """An exited child whose election nobody of this installation won is forgotten at the second look, whatever time

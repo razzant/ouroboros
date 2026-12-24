@@ -701,8 +701,8 @@ class _ModelInvocation:
                         lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=remaining))
                     break
                 except ClaudexorUnavailable as error:
-                    # No model create was attempted: wait on this call's own deadline, except on a received refusal.
-                    unanswered = error.status_code in (0, 503) and (  # 503: not yet, as the daemon manager types it too
+                    # No model create was attempted: wait on this call's deadline; a server engine's 503 is a refusal.
+                    unanswered = error.status_code in ((0,) if engine else (0, 503)) and (
                         error.observation_timeout or error.code in {*DAEMON_UNANSWERED_CODES, "daemon_recovery_only"})
                     if not unanswered or time.monotonic() >= deadline:
                         raise
