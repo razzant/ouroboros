@@ -402,7 +402,7 @@ class DriveUse:
                 raise ValueError("unverified retry edge")
         raise ValueError("cyclic retry edge")
 
-    def _neighbors(self, task, row, tree, use):
+    def _neighbors(self, task, row, tree):
         """Continue both ways, never grouping a task on a metadata-only assertion."""
         if row.get("continued_by"):
             successor = _claim(row, task)["successor_task_id"]
@@ -482,7 +482,7 @@ class DriveUse:
                             or fact.artifacts_open and not self.before_publish):
                         raise _Hold(RELATED_ACTIVE)
                 for task in episodes:
-                    pending.extend(self._neighbors(task, self._row(task).row, tree, use))
+                    pending.extend(self._neighbors(task, self._row(task).row, tree))
             if self._queued(use):
                 raise _Hold(RELATED_ACTIVE)
             if self.queue is None or self.moving:

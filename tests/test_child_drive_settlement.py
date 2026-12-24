@@ -94,14 +94,14 @@ def test_continue_bound_before_publication_wins_against_the_drive_move(tmp_path)
 def test_a_removal_meets_a_continue_in_the_rows_and_awaits_no_lock_of_the_root(tmp_path, monkeypatch, meanwhile):
     """A large work's root has its history copied and compressed for hours after the work ended, under its custody lock:
     that kept every helper's folder of the work. The removal needs that lock for nothing. A Continue binds the work by one
-    write of the root's row: before the removal's barrier on that store the folder stays, and under it the claim waits
-    until the folder has left, as one made any time later."""
+    write of the root's row: before the removal's barrier on that store the folder stays; from there to the move itself the
+    claim cannot be written, and lands after it, as one made any time later."""
     data = tmp_path / "data"
     drive = _drive(data, "headless")
     write_task_result(data, "lead", "failed", reason_code="provider_failure")
     write_task_result(data, TASK, "completed", parent_task_id="lead", root_task_id="lead", delegation_role="subagent",
                       child_drive_root=str(drive))
-    real_rows, second = drive_use.DriveUse.recheck, []
+    real_move, second = os.replace, []
 
     def claim_without_waiting():
         try:
@@ -110,14 +110,14 @@ def test_a_removal_meets_a_continue_in_the_rows_and_awaits_no_lock_of_the_root(t
         except store.StoreBusy as busy:
             second.append(busy)
 
-    def rows(self, proof, txn):
-        if meanwhile == "a Continue comes second":
+    def move(source, destination):
+        if meanwhile == "a Continue comes second" and Path(source) == drive.parent:
             other = threading.Thread(target=claim_without_waiting)
             other.start()
             other.join(30)
-        return real_rows(self, proof, txn)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(drive_use.DriveUse, "recheck", rows)
+    monkeypatch.setattr(os, "replace", move)
     guard = _queue_guard(lambda _entry: meanwhile == "a Continue binds the work first" and _bound_continue(data))
     busy_root = task_custody.task_custody_lock(data, "lead") if meanwhile.startswith("the root's") else nullcontext(True)
     with busy_root as held:
