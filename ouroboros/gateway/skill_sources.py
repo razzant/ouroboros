@@ -293,6 +293,7 @@ async def api_skill_catalog_search(request: Request) -> JSONResponse:
 
 
 async def api_skill_catalog_item(request: Request) -> JSONResponse:
+    from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded
     from ouroboros.skill_source_catalog import item_detail
 
     item_id = f"{request.path_params.get('source_id') or ''}/{request.path_params.get('name') or ''}"
@@ -301,6 +302,8 @@ async def api_skill_catalog_item(request: Request) -> JSONResponse:
                                                     repo_dir=request_repo_dir(request)))
     except LookupError as exc:
         return json_error(str(exc), 404)
+    except ClawHubAuthorNeeded as exc:
+        return json_error(str(exc), 409)
     except Exception as exc:
         return json_exception(exc, context="skill catalog item read failed")
 
@@ -370,6 +373,8 @@ async def api_skill_update(request: Request) -> JSONResponse:
     drive_root, repo_dir = request_drive_root(request), request_repo_dir(request)
     kwargs = {"mode": mode, "digest": str(body.get("digest") or ""),
               "local_digest": str(body.get("local_digest") or ""), "skip_review": skip_review,
+              "author": str(body.get("author") or ""), "version": str(body.get("version") or ""),
+              "expected_source_key": str(body.get("expected_source_key") or ""),
               "actor": "owner", "repo_dir": repo_dir}
     if mode != "replace":
         try:
@@ -449,7 +454,7 @@ def skill_source_routes() -> list[Route]:
         Route("/api/skill-sources/{source_id}/refresh", endpoint=api_skill_source_refresh, methods=["POST"]),
         Route("/api/skill-catalog", endpoint=api_skill_catalog, methods=["GET"]),
         Route("/api/skill-catalog/search", endpoint=api_skill_catalog_search, methods=["GET"]),
-        Route("/api/skill-catalog/item/{source_id}/{name}", endpoint=api_skill_catalog_item, methods=["GET"]),
+        Route("/api/skill-catalog/item/{source_id}/{name:path}", endpoint=api_skill_catalog_item, methods=["GET"]),
         Route("/api/skill-catalog/install", endpoint=api_skill_catalog_install, methods=["POST"]),
         Route("/api/skills/{skill}/update", endpoint=api_skill_update, methods=["POST"]),
         Route("/api/skills/{skill}/uninstall", endpoint=api_skill_uninstall, methods=["POST"]),

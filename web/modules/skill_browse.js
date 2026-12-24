@@ -98,12 +98,17 @@ export function shelfItems(catalog, installedByName, { query = '', source = 'all
 
 const hasSourceKey = (row) => row != null && Object.hasOwn(row, 'source_key');
 const sameSource = (a, b) => typeof a?.source_key === 'string' && a.source_key !== '' && a.source_key === b?.source_key;
+const sameSlug = (a, b) => Boolean(a && b) && a.toLowerCase() === b.toLowerCase();  // as the registry and the server compare
+/** A registry copy installed before authors were recorded: its bare name fits every author's skill of that name. */
+export const authorUnknown = (item, row) => Boolean(row?.registry_slug) && !row.registry_slug.includes('/')
+    && Boolean(item.registry_slug?.toLowerCase().endsWith(`/${row.registry_slug.toLowerCase()}`))
+    && (sameSource(item, row) || (originUnknown(row) && row.install?.source?.id === item.source_id));
 
 export function installedHere(item, row) {
     if (!row || row.lifecycle_virtual || row.identity_collision) return false;
     if (hasSourceKey(item) || hasSourceKey(row)) {
         const local = row.source === 'user_repo' || row.install?.source?.kind === 'local';
-        return sameSource(item, row) && (item.registry_slug ? row.registry_slug === item.registry_slug
+        return sameSource(item, row) && (item.registry_slug ? sameSlug(row.registry_slug, item.registry_slug)
             : row.name === item.name || (local && Boolean(row.catalog_id && row.catalog_id === item.id)));
     }
     if (item.registry_slug) {
@@ -126,9 +131,12 @@ function resolveInstalled(item, listing) {
     if (occupant && originUnknown(occupant) && item.digest && item.digest === occupant.content_hash) return { sameFiles: occupant };
     // So does a copy of unknown origin the listing itself ties to this entry (its detail address, a registry's full
     // slug): Install or Compare could only fail on it or act on an origin nobody can name.
-    const tied = [...(listing?.values() || [])].find((row) => originUnknown(row)
-        && ((row.catalog_id && row.catalog_id === item.id) || (item.registry_slug && row.registry_slug === item.registry_slug && row.install?.source?.id === item.source_id)));
+    const rows = [...(listing?.values() || [])];
+    const tied = rows.find((row) => originUnknown(row)
+        && ((row.catalog_id && row.catalog_id === item.id) || (sameSlug(item.registry_slug, row.registry_slug) && row.install?.source?.id === item.source_id)));
     if (tied) return { tied };
+    const unsigned = rows.find((row) => authorUnknown(item, row));
+    if (unsigned) return { tied: unsigned, unsigned: true };
     return { other: !item.registry_slug && !occupant?.lifecycle_virtual ? occupant : null };
 }
 
@@ -152,9 +160,17 @@ function replacementTarget(row) {
         legacy ? source.part : '', legacy ? row.provenance?.registry_url : ''];
 }
 
+/**
+ * The release this entry would update the installed copy to. A registry names a version and an author, not a digest (''). A
+ * copy with no author on record follows this entry's from then on, whatever its version, also when none is named (the newest).
+ */
 export function offeredUpdate(item, installed) {
-    const update = installed?.install?.update_available;
-    return update?.digest && item.digest === update.digest ? update : null;
+    const { update_available: update, release } = installed?.install || {};
+    if (!item.registry_slug) return update?.digest && item.digest === update.digest ? update : null;
+    const newer = item.version && release?.version && release.version !== item.version && installedHere(item, installed);
+    return newer || authorUnknown(item, installed)
+        ? { version: item.version || '', digest: '', source_key: item.source_key || '',
+            author: item.registry_slug.includes('/') ? item.registry_slug.split('/')[0] : '' } : null;
 }
 
 /**
@@ -178,7 +194,7 @@ export function browseCardState(item, { policy = installPolicy(item), installed 
         ...resolveInstalled(item, installed ? new Map([[installed.name, installed]]) : null) });
 }
 
-function cardState(item, { policy, installed, other, sameFiles, tied, listed, pending, failure, reviewing, live, pageModules }) {
+function cardState(item, { policy, installed, other, sameFiles, tied, unsigned, listed, pending, failure, reviewing, live, pageModules }) {
     const id = escapeHtml(item.id);
     const act = (label, action, tone = 'default', extra = '') => buttonHtml(label, { tone, attrs: `data-browse-action="${action}" data-item="${id}"${extra ? ` ${extra}` : ''}` });
     if (pending && !installed?.lifecycle_virtual) {
@@ -209,16 +225,18 @@ function cardState(item, { policy, installed, other, sameFiles, tied, listed, pe
         const source = other.install?.source?.name || 'another source';
         return { status: statusHtml(`You have another “${escapeHtml(item.name)}” (from ${escapeHtml(source)})`, 'warn'), action: act('Compare…', 'compare') };
     }
+    if (unsigned && tied.lifecycle_pending) return { status: statusHtml(tied.lifecycle_kind === 'update' ? 'Updating…' : 'Working…', 'muted', { work: true }), action: '' };
     if (sameFiles || tied) {
-        return { status: statusHtml(sameFiles ? 'Same files installed · source unknown' : 'Installed · source unknown', 'muted'),
-            action: act('Open in Installed', 'installed') };
+        return { status: statusHtml(sameFiles ? 'Same files installed · source unknown' : unsigned ? 'Installed · author not recorded' : 'Installed · source unknown', 'muted'),
+            action: unsigned && offeredUpdate(item, tied) ? act('Update to this one', 'update') : act('Open in Installed', 'installed') };
     }
     if (installed) {
         const model = installedSkillModel(installed, { reviewing, live, pageModules });
         const v = escapeHtml(versionText(installed.version));
         const update = offeredUpdate(item, installed);
         const retryUpdate = update && installed.install?.update_rejected;
-        if (model.modified && !retryUpdate && !model.needs) return { status: statusHtml(`Installed · modified here`, 'muted'), action: act('Details', 'open', 'ghost') };
+        // A changed copy's update waits in Installed; a registry's is known only here, and its press asks first.
+        if (model.modified && !retryUpdate && !model.needs && !(update && item.registry_slug)) return { status: statusHtml(`Installed · modified here`, 'muted'), action: act('Details', 'open', 'ghost') };
         if (installed.lifecycle_pending) return { status: statusHtml(escapeHtml(installed.lifecycle_kind === 'update' ? 'Updating…' : 'Working…'), 'muted', { work: true }), action: '' };
         if (/Reviewing/.test(model.chip)) {
             return { status: statusHtml('Reviewing · you can skip', 'muted', { work: true }), action: skipReviewButtonHtml(`data-browse-action="skip" data-item="${id}"`) };
@@ -805,7 +823,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         };
         if (stale()) return;
         const resolve = () => resolveInstalled(item, host.installedByName());
-        const { installed, other, sameFiles, tied } = resolve();
+        const { installed, other, sameFiles, tied, unsigned } = resolve();
         if (action === 'install') {
             if (installed || other || sameFiles || tied) return;
             await host.confirmFirstStart?.(item.source_id, () => !stale());
@@ -832,11 +850,12 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             else await host.runInstalledAction(opened.name, 'open_widgets', sheetOpener ? { opener } : undefined);
             return;
         }
-        if (!installed) return;  // a stale control must not act on a different installed copy
+        const copy = installed || (action === 'update' && unsigned ? tied : null);
+        if (!copy) return;  // a stale control must not act on a different installed copy
         const map = { skip: 'attest_review', update: 'update', turn_on: 'turn_on' };
         if (map[action]) {
-            if (action === 'update' && !offeredUpdate(item, installed)) return;
-            await host.runInstalledAction(installed.name, map[action], { browseItem: item, notice });
+            if (action === 'update' && !offeredUpdate(item, copy)) return;
+            await host.runInstalledAction(copy.name, map[action], { browseItem: item, notice });
             repaintStates();
         }
     }

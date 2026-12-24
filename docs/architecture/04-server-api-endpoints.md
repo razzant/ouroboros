@@ -56,7 +56,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/skill-sources/{source_id}/refresh` | |
 | GET | `/api/skill-catalog` | |
 | GET | `/api/skill-catalog/search` | |
-| GET | `/api/skill-catalog/item/{source_id}/{name}` | |
+| GET | `/api/skill-catalog/item/{source_id}/{name:path}` | |
 | POST | `/api/skill-catalog/install` | |
 | POST | `/api/skills/{skill}/update` | |
 | POST | `/api/skills/{skill}/uninstall` | |

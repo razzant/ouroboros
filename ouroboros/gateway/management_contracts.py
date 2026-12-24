@@ -443,7 +443,8 @@ class ClawHubPreviewResponse(TypedDict):
 
 class MarketplaceInstallRequest(TypedDict):
     """``POST /api/marketplace/clawhub/install``. Installing reviews the skill unless ``auto_review``
-    is false; an existing skill is replaced only with ``overwrite``."""
+    is false; an existing skill is replaced only with ``overwrite``. ``slug`` is ``<author>/<name>``; a name alone
+    is enough while one author publishes it, else 409 names them."""
 
     slug: str
     version: NotRequired[str]
@@ -452,9 +453,11 @@ class MarketplaceInstallRequest(TypedDict):
 
 
 class MarketplaceUpdateRequest(TypedDict, total=False):
-    """``POST /api/marketplace/clawhub/update/{name}``."""
+    """``POST /api/marketplace/clawhub/update/{name}``. ``author`` is whose skill a copy follows from now on, when its
+    record names none."""
 
     version: str
+    author: str
 
 
 class MarketplaceInstallResponse(TypedDict, total=False):
@@ -464,6 +467,7 @@ class MarketplaceInstallResponse(TypedDict, total=False):
     ok: Required[bool]
     sanitized_name: str
     error: Optional[str]
+    code: str  # of a refusal: author_needed, another_author, name_taken, ...
     target_dir: str
     summary: Optional[MarketplaceSkillSummary]
     archive: Dict[str, Any]  # {sha256, size_bytes, version}
