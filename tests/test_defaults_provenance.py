@@ -280,6 +280,20 @@ def test_a_provider_save_beside_an_old_global_tier_lets_the_proposed_light_keep_
     assert _slots(_task_start()) == (main, *SHIPPED[1:]) and tier() == "fast"
 
 
+@pytest.mark.parametrize("saved, posted, warned", [
+    ({"OUROBOROS_MODEL_HEAVY": "openai/gpt-5.5"}, {"TOTAL_BUDGET": 25}, False),
+    ({}, {"OUROBOROS_MODEL": "openai/fixture-main"}, True),
+    ({}, {"OUROBOROS_MODEL": "openai/fixture-main", "OPENROUTER_API_KEY": "sk-or-present-key"}, False),
+], ids=["only-the-retired-heavy-cleared", "main-respelled", "the-router-serves-that-id"])
+def test_a_save_speaks_of_normalized_routing_only_when_it_respelled_a_slot(install, monkeypatch, saved, posted, warned):
+    _write(install, {"OPENAI_API_KEY": "sk-openai-present-key", **dict(zip(SLOTS, OPENAI)), **saved})
+    pin_safety_model()
+    response = _settings_client(monkeypatch).post("/api/settings", json=posted)
+    assert response.status_code == 200, response.text
+    said = [text for text in response.json().get("warnings", []) if text.startswith("Normalized direct-provider routing")]
+    assert len(said) == warned
+
+
 @pytest.mark.parametrize("key, value, runs", [
     ("OUROBOROS_MODEL", "anthropic::claude-operator-main", "anthropic::claude-operator-main"),
     ("OUROBOROS_MODEL_LIGHT", "anthropic::claude-operator-light", "anthropic::claude-operator-light"),

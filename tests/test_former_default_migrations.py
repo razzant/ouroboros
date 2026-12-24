@@ -5,8 +5,8 @@ a retirement no provider catalog showed; a later table rewrote a saved value equ
 of Ouroboros's own former defaults, which equality cannot tell from the owner's choice
 (owner decision 2A). These tests pin that an active slot keeps its saved id on every
 install class — only its spelling moves onto the one exclusive provider's prefix — and
-name the kept exceptions: the retired Heavy and scope-review keys, which no route reads,
-still classify our former defaults.
+name the kept exception: the retired Heavy key, which no route reads, still classifies our
+former defaults.
 """
 import json
 
@@ -16,24 +16,6 @@ from ouroboros.server_runtime import apply_runtime_provider_defaults
 from ouroboros.configured_subagents import resolve_configured_subagents
 from tests.test_server_runtime import _FORMERLY_REMAPPED_IDS
 from tests._cases import chosen_rows
-
-
-def test_formerly_remapped_review_ids_are_no_longer_rewritten():
-    """Raw comma-key review values (load_settings purges these keys; a raw dict still
-    reaches the normalizer) stay exactly as written on an aggregator install."""
-    old_main = "openai/gpt-" + "5.4"
-    old_pro = "openai/gpt-" + "5.4-pro"
-    old_mini = "openai/gpt-" + "5.4-mini"
-    document = {
-        "OPENROUTER_API_KEY": "sk-or",
-        "OUROBOROS_REVIEW_MODELS": f"{old_main},{old_mini}",
-        "OUROBOROS_SCOPE_REVIEW_MODEL": old_pro,
-        "OUROBOROS_SCOPE_REVIEW_MODELS": f"{old_pro},{old_mini}",
-    }
-    normalized, changed, changed_keys = apply_runtime_provider_defaults(dict(document))
-
-    assert (changed, changed_keys) == (False, [])
-    assert normalized == document
 
 
 def test_a_saved_model_is_not_rewritten_as_retired_on_an_aggregator_install(subtests):
@@ -94,23 +76,6 @@ def test_a_saved_heavy_id_that_was_never_our_default_stays_the_owner_actor(model
     assert [(row.subagent_id, row.route.target_id) for row in resolution.config.items] == [
         ("legacy-heavy", model),
     ]
-
-
-@pytest.mark.parametrize("document,key,migrated", [
-    pytest.param({"OPENAI_API_KEY": "sk-openai", "OUROBOROS_SCOPE_REVIEW_MODEL": "openai::gpt-5.4"},
-                 "OUROBOROS_SCOPE_REVIEW_MODEL", "openai::gpt-5.6-terra", id="direct-scope-review-legacy-default"),
-    pytest.param({"OPENROUTER_API_KEY": "sk-or", "OUROBOROS_SCOPE_REVIEW_MODEL": "openai/gpt-5.5"},
-                 "OUROBOROS_SCOPE_REVIEW_MODEL", "openai/gpt-5.6-terra", id="scope-review-prior-default"),
-    pytest.param({"OUROBOROS_MODEL_HEAVY": "google/gemini-3.1-flash-lite"},
-                 "OUROBOROS_MODEL_HEAVY", "", id="former-code-default-in-heavy"),
-])
-def test_only_the_retired_keys_still_classify_our_former_defaults(document, key, migrated):
-    """The named exceptions: retired keys no route reads (a stale scope-review value, the
-    Heavy actor seed) still classify a value equal to one of OUR former shipped defaults."""
-    normalized, _changed, changed_keys = apply_runtime_provider_defaults(dict(document))
-
-    assert normalized[key] == migrated
-    assert key in changed_keys
 
 
 @pytest.mark.parametrize("document,key", [

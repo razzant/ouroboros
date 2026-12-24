@@ -63,7 +63,7 @@ from ouroboros.gateway.secret_rows import (
 )
 from ouroboros.secret_masking import is_custom_secret_setting_key, looks_masked_settings_secret, mask_settings_secret
 from ouroboros.server_runtime import (
-    apply_runtime_provider_defaults, automatic_catalog, classify_runtime_provider_change, has_startup_ready_provider,
+    MODEL_SLOT_KEYS, apply_runtime_provider_defaults, automatic_catalog, has_startup_ready_provider,
     main_connection_choice, repropose_unedited_catalog, repropose_unedited_slots, settings_read_catalog,
 )
 from ouroboros.settings_launch_inputs import without_unset
@@ -1437,7 +1437,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # Trim opaque path text so configured/empty state is deterministic.
         current["OUROBOROS_SKILLS_REPO_PATH"] = str(current.get("OUROBOROS_SKILLS_REPO_PATH") or "").strip()
         unauthored = repropose_unedited_slots(current, document, body, shown)
-        current, provider_defaults_changed, _ = apply_runtime_provider_defaults(current)
+        current, _, normalized_keys = apply_runtime_provider_defaults(current)
         fallback = _local_fallback_choice(current, document, body, shown, unset)  # the chain in force; what lands beside
         if role_options == "fallback":
             check_fallback_options(current, shown, authored)
@@ -1515,7 +1515,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
 
         # Tolerate stubbed side effects returning None (test harnesses).
         warnings = list(side_effect_warnings or [])
-        if provider_defaults_changed and classify_runtime_provider_change(old_effective_settings, current) == "direct_normalize":
+        if set(normalized_keys) & set(MODEL_SLOT_KEYS):  # a route respelled, not the retired Heavy value cleared
             warnings.append(
                 "Normalized direct-provider routing because OpenRouter is not configured for the active provider."
             )
