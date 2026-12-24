@@ -761,8 +761,8 @@ def write_task_message(
 
     ``relation`` is the peer_task sender's typed place relative to the
     recipient (a ``PEER_RELATION_LABELS`` key); stored only when non-empty.
-    ``sender_origin`` is the sending run's host-recorded origin (a Presence
-    room/event), never the author of the words it quotes. ``place_arrival``
+    ``sender_origin`` is the sending run's own facts (``note_signature``; a letter's
+    link), never the author of the words it quotes. ``place_arrival``
     keeps a place event's typed facts (source event, message, wake) unrendered;
     ``agent_note`` an agent's note's recorded author and row address. ``raise_on_unconfirmed``: an append that began
     without a receipt raises ``MailboxWriteUnconfirmed`` (its row may still be read whole) instead of returning False,

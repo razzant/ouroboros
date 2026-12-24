@@ -177,7 +177,7 @@ def presence_metadata_relation(metadata: Any) -> str | None:
     """``None`` without Presence provenance; otherwise the binding whose work this is (may be empty).
 
     Every carrier relates its record: a speaker, work acting for it and the owner's related
-    work. Whose work a record is (read, cancel, steer target, listing) is this; what its run
+    work. Whose work a record is (read, cancel, listing) is this; what its run
     may do is ``presence_metadata_binding``.
     """
     found = _presence_carrier(metadata)

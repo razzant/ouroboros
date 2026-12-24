@@ -323,7 +323,7 @@ def test_presence_steer_reaches_pending_and_running_work_of_any_room_as_task_aut
         assert entry["text"] == exact
         assert (entry["kind"], entry["source_task_id"]) == ("relay_entry", "presence-turn-1")
         # How the run began rides beside the words; it is never offered as their author (tests/test_note_signature.py).
-        assert (entry["sender_origin"]["form"], entry["sender_origin"]["began_in"]) == ("turn", "place")
+        assert (entry["sender_origin"]["form"], entry["sender_origin"]["opened"]) == ("turn", "unknown")  # its fixture names no actor
         assert not entry["owner_rows"] and entry["relay"]["quotes"] == []
     assert fence["owner_message_generation"] == 3  # a task's words supersede no reviewed answer
     assert returned(tmp_path, turn.task_id) == [] and all(evt["issuer"]["kind"] == "task" for evt in emitted)
@@ -344,7 +344,7 @@ def test_an_ordinary_task_still_messages_any_listed_root(tmp_path, monkeypatch):
     assert "Queued for" in _tell_task(turn, "owner-work", "status please")
     [entry] = drain_owner_entries(tmp_path, "owner-work")
     assert entry["kind"] == "relay_entry" and entry["sender_origin"] == emitted[0]["sender_origin"]
-    assert entry["sender_origin"]["began_in"] == "own", "no place began it, so none is named"
+    assert entry["sender_origin"].get("opened") != "unknown" and "home" not in entry["sender_origin"], "no place is behind it, so none is named"
 
 
 # --- cancellation: request receipts, own binding only, before any intent -----------

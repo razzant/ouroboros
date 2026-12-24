@@ -1007,7 +1007,7 @@ def test_a_places_message_reaches_its_related_owner_work_as_a_tasks_words_never_
     assert "Queued for" in _tell_task(_steering_turn(tmp_path, pool, emitted), "related-work", "Use March.")
     [entry] = drain_owner_entries(tmp_path, "related-work")
     assert (entry["kind"], entry["source_task_id"], entry["text"]) == ("relay_entry", "presence-turn-1", "Use March.")
-    assert entry["sender_origin"]["began_in"] == "place" and not entry["owner_rows"]
+    assert entry["sender_origin"]["opened"] == "unknown" and not entry["owner_rows"]  # its fixture's event names no actor
 
     assert "Queued for" in _tell_task(_steering_turn(tmp_path, pool, emitted), "related-work", "And April.")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, budget_drive_root=tmp_path, task_id="related-work",
