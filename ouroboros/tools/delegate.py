@@ -119,7 +119,7 @@ from ouroboros.delegate_plan import bind_start, plan_facts, start_full_access, s
 from ouroboros.delegate_pending import RETRY_INPUTS_UNVERIFIED, submit_start
 from ouroboros.delegate_start_claims import (
     _CLAUDEXOR_MAX_SECONDS as _CLAUDEXOR_MAX_SECONDS, MaxSecondsBound as MaxSecondsBound,
-    admit_fresh_credit_claim, bounded_max_seconds, claimed_start_request, freeze_start_cap,
+    admit_fresh_credit_claim, bounded_max_seconds, claimed_start_request, freeze_start_cap, spent_work_refusal,
 )
 from ouroboros.persistent_reasoning import persistent_parameter, sent_fact, start_request
 # The C1 integration seam: mutation authority, execution snapshots, retry binding, terminal patch capture.
@@ -426,6 +426,8 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
     if not recovering and (bound := bounded_max_seconds(ctx, max_seconds)).refusal_code:
         return _fail("delegate_start", bound.refusal_code, bound.refusal_detail, definitely_unrun=True)
     drive = custody.custody_root(ctx)
+    if not recovering and (unread := spent_work_refusal(drive, str(ctx.task_id or ""))):
+        return _fail("delegate_start", unread.pop("reason"), unread.pop("detail"), **unread)
     owned_project_id, project_persistent, readonly_root, registration_resolution = "", False, "", None
     invocation_id = snapshot_id = baseline_sha = target_root = authority_source = key = ""
     binding_fingerprint, held, beside, service, request_body = "", None, {}, None, None
@@ -903,7 +905,6 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.delegate_continuation import settle_pre_admission_continuation_rejection
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_deadline import start_proven_unrun
-    from ouroboros.usage_accounting import BudgetExceeded
 
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
     claim_fate = getattr(exc, "engine_claim", "")
@@ -918,8 +919,6 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
         return accepted
     typed = isinstance(exc, (ClaudexorUnavailable, OwnerPauseRefused))
     code = getattr(exc, "code", str(exc)) if typed else f"pre_custody_exit_{type(exc).__name__}"
-    if isinstance(exc, BudgetExceeded):
-        history_facts = None  # the work's limit is spent: no failed start of this helper
     if start_attempted and requested and not recovering and not claim_fate and isinstance(exc, ClaudexorUnavailable):
         meta = getattr(ctx, "task_metadata", None)
         settled = settle_pre_admission_continuation_rejection(

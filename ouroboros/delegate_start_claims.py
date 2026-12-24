@@ -242,6 +242,29 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: A
     return reason, detail, facts
 
 
+def _authority_refusal(exc: Any) -> Dict[str, Any]:
+    """Refused before any START row or POST; not a budget limit."""
+    return {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
+        f"{exc}. No delegated session was started. "
+        + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
+           if exc.kind == "refused" else
+           "The authority could not be read; a later start rereads it once the cause is fixed."))}
+
+
+def spent_work_refusal(drive: pathlib.Path, task_id: str) -> Dict[str, Any]:
+    """The first question of a fresh start, before it prepares anything: ``BudgetExceeded`` leaves for a work whose own
+    limit is spent, so the caller rests as on its next model call; an unreadable ledger is the refusal returned here.
+    A replay, a lookup and an adoption start nothing new and do not ask."""
+    from ouroboros.usage_admission import refuse_spent_work
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable
+
+    try:
+        refuse_spent_work(drive, task_id)
+    except BillingAuthorityUnavailable as exc:
+        return _authority_refusal(exc)
+    return {}
+
+
 def claimed_start_request(
     drive: pathlib.Path, *, actor_ctx: Any = None, initial_bootstrap: bool = False,
     after_initial_refusal: str = "",
@@ -265,9 +288,7 @@ def claimed_start_request(
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
     that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
-    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``). Such a start of a
-    work whose own limit is spent raises ``BudgetExceeded`` before anything is written: its helper pauses as on its
-    first model call (``usage_admission.refuse_spent_work``). A replay, a lookup and an adoption start nothing new.
+    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``).
     """
     from ouroboros.delegate_registration_policy import registration_held
     from ouroboros.execution_domain import is_work_ref, request_paths_refusal
@@ -289,10 +310,6 @@ def claimed_start_request(
     if not first_start and (denied := _replay_denied(drive, gateway, request_row, serving_store_id)):
         return False, denied
     try:
-        if first_start:
-            from ouroboros.usage_admission import refuse_spent_work
-
-            refuse_spent_work(drive, str(request_row.get("task_id") or ""))
         with ExitStack() as locks:
             if request_row.get("capture_id") and request_row.get("continuation_of"):
                 from ouroboros.delegate_continuation import snapshot_handover
@@ -303,12 +320,7 @@ def claimed_start_request(
                 return False, refusal
             return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id, after_initial_refusal)
     except BillingAuthorityUnavailable as exc:
-        # Refused before any START row or POST; not a budget limit.
-        return False, {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
-            f"{exc}. No delegated session was started. "
-            + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
-               if exc.kind == "refused" else
-               "The authority could not be read; a later start rereads it once the cause is fixed."))}
+        return False, _authority_refusal(exc)
 
 
 def _replay_denied(drive: pathlib.Path, gateway: Any, row: Dict[str, Any], serving_store_id: Any) -> Dict[str, Any]:

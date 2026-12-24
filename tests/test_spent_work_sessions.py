@@ -2,7 +2,7 @@
 
 A session on a subscription reserves no money, so the limit that stops every model call of the work never saw it: a
 helper of a spent work still went out for hours, and its own next model call then paused it with the answer unread.
-The real ledger and the real claim first, then the real start against a fake engine, and the real worker body.
+The question over the real ledger first, then the real start against a fake engine, and the real worker body.
 """
 
 from __future__ import annotations
@@ -10,23 +10,12 @@ from __future__ import annotations
 import pytest
 
 from ouroboros import delegate_custody as custody, usage_accounting as ua
-from ouroboros.delegate_custody_current import task_snapshot
-from ouroboros.delegate_start_claims import claimed_start_request
+from ouroboros.delegate_start_claims import spent_work_refusal
 from tests._delegated_transport_shared import (  # noqa: F401 -- the transport fixture is autouse
-    _delegating, _owned_gateway_uses_each_test_transport, _select_transport_access, _start)
+    _delegating, _lost_start, _owned_gateway_uses_each_test_transport, _select_transport_access, _start)
 from tests.test_work_cost_cap import _raise, _scope, _spend, _work, data_root as _data_root
 
 data_root = _data_root  # the fixture by its own name: an import that reappears as a parameter is a redefinition
-
-
-def _claim(root, task_id, invocation_id, *, first_start=True, root_id="work-a"):
-    return claimed_start_request(root, first_start=first_start, task_id=task_id, root_task_id=root_id,
-                                 invocation_id=invocation_id, request={"prompt": "check the build"},
-                                 idempotency_key=invocation_id)
-
-
-def _pending(root, task_id):
-    return [row["invocation_id"] for row in task_snapshot(root, task_id)["pending"]]
 
 
 def test_the_works_own_limit_decides_a_new_session_and_a_raise_lets_it_go(data_root, monkeypatch):
@@ -34,23 +23,19 @@ def test_the_works_own_limit_decides_a_new_session_and_a_raise_lets_it_go(data_r
     helper = _scope(data_root, "helper-a", "work-a", "work-a")
     _spend(helper, 9.0)
     with ua.usage_scope(helper):
-        assert _claim(data_root, "helper-a", "with-room") == (True, {})
+        assert spent_work_refusal(data_root, "helper-a") == {}
     _spend(helper, 1.0)
-    with ua.usage_scope(helper):
-        with pytest.raises(ua.BudgetExceeded, match="exhausted for (group )?work-a") as spent:
-            _claim(data_root, "helper-a", "spent")
-        assert (spent.value.limit_scope, spent.value.root_task_id) == ("root", "work-a")
-        assert _pending(data_root, "helper-a") == ["with-room"]  # refused before its START row, so before any POST
-        # A start already on record may be running: asking the engine for it again starts nothing new.
-        assert _claim(data_root, "helper-a", "with-room", first_start=False) == (True, {})
+    with ua.usage_scope(helper), pytest.raises(ua.BudgetExceeded, match="exhausted for (group )?work-a") as spent:
+        spent_work_refusal(data_root, "helper-a")
+    assert (spent.value.limit_scope, spent.value.root_task_id) == ("root", "work-a")
     # The installation's total budget pays for no subscription; an independent work beside keeps its own limit.
     monkeypatch.setenv("TOTAL_BUDGET", "1")
     _work(data_root, "work-b")
     with ua.usage_scope(_scope(data_root, "helper-b", "work-b", "work-b")):
-        assert _claim(data_root, "helper-b", "neighbour", root_id="work-b") == (True, {})
+        assert spent_work_refusal(data_root, "helper-b") == {}
     assert _raise(data_root, "work-a", 15.0)["ok"]
     with ua.usage_scope(helper):
-        assert _claim(data_root, "helper-a", "after-raise") == (True, {})
+        assert spent_work_refusal(data_root, "helper-a") == {}
 
 
 def test_an_unreadable_ledger_is_named_unreadable_never_spent_and_never_room(data_root, monkeypatch):
@@ -65,26 +50,33 @@ def test_an_unreadable_ledger_is_named_unreadable_never_spent_and_never_room(dat
 
     with ua.usage_scope(helper), monkeypatch.context() as failing:
         failing.setattr(usage_store, "read", broken)
-        landed, refusal = _claim(data_root, "helper-a", "unread")
-    assert (landed, refusal["reason"], refusal["billing_authority"]) == (
-        False, "billing_authority_unavailable", "unreadable")
-    assert "budget limit" not in refusal["detail"] and _pending(data_root, "helper-a") == []
+        refusal = spent_work_refusal(data_root, "helper-a")
+    assert (refusal["reason"], refusal["billing_authority"]) == ("billing_authority_unavailable", "unreadable")
+    assert "budget limit" not in refusal["detail"]
 
 
-def test_a_spent_start_sends_nothing_and_blames_no_helper(tmp_path, monkeypatch):
-    from ouroboros.subagent_history import subagent_last_delegation
+def _limited(root, limit, task_id="t-family"):
+    return ua.UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id, source="test",
+                         root_limit_usd=limit, root_limit_source="settings")
 
+
+def test_a_spent_start_leaves_before_it_prepares_anything(tmp_path, monkeypatch):
     registry, engine = _delegating(tmp_path, monkeypatch)
-    scope = ua.UsageScope(drive_root=tmp_path, task_id="t-family", root_task_id="t-family", source="test",
-                          root_limit_usd=1.0, root_limit_source="settings")
-    _spend(scope, 1.0)
-    with ua.usage_scope(scope), pytest.raises(ua.BudgetExceeded):
+    _spend(_limited(tmp_path, 1.0), 1.0)
+    with ua.usage_scope(_limited(tmp_path, 1.0)), pytest.raises(ua.BudgetExceeded):
         _start(registry)
-    assert engine.creates == [] and _pending(tmp_path, "t-family") == []
-    [closed] = [row for row in custody.custody_rows(tmp_path) if row["type"] == custody.START_FAILED]
-    assert closed["definite"] is True and subagent_last_delegation(tmp_path) == {}
-    with ua.usage_scope(ua.replace(scope, root_limit_usd=2.0)):
+    assert engine.creates == [] and not list(custody.custody_rows(tmp_path))  # no copy, no request, no failed start
+    with ua.usage_scope(_limited(tmp_path, 2.0)):
         assert _start(registry)["status"] == "started" and len(engine.creates) == 1
+
+
+def test_a_start_already_sent_is_found_again_although_the_limit_is_spent_since(tmp_path, monkeypatch):
+    registry, engine, token = _lost_start(tmp_path, monkeypatch)
+    task_id = str(registry._ctx.task_id)
+    _spend(_limited(tmp_path, 1.0, task_id), 1.0)
+    with ua.usage_scope(_limited(tmp_path, 1.0, task_id)):
+        found = _start(registry, retry_of=token)
+    assert found["status"] == "started" and found["run_id"], found
 
 
 @pytest.mark.parametrize("calls_known", [True, False])
