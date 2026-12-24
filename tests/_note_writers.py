@@ -66,27 +66,17 @@ def place(root, *, owner="11", label="Admin", provider="telegram", conversation=
     return made
 
 
-def _arrival(desk, actor, *, sid="e-1", provider="telegram", conversation="-100", title="Admin chat", connector="bridge", text="hello"):
+def place_turn(desk, actor, *, sid="e-1", provider="telegram", conversation="-100", title="Admin chat", connector="bridge"):
+    """The turn one captured event of a connected place opens (``capture_presence_event``, ``_build_task``)."""
     from ouroboros.presence_admission import admit_presence_turn
 
     event = PresenceTurnEvent(sid, provider, "bot-1", conversation, "", conversation_key(provider, "bot-1", conversation, ""), actor,
-                              {"title": title, "chat_type": "supergroup"}, {"message_id": sid}, text, facts=("mention",))
+                              {"title": title, "chat_type": "supergroup"}, {"message_id": sid}, "hello", facts=("mention",))
     admission = admit_presence_turn(drive_root=desk.root, authenticated_transport_skill=connector, provider=provider, account_id="bot-1",
                                     conversation_id=conversation)
-    return admission, event, capture_presence_event(admission, event, drive_root=desk.root)  # the room hears it first
-
-
-def captured(desk, actor, **event):
-    """``(capture, event)`` of one message a connected place's room heard."""
-    _admission, heard, capture = _arrival(desk, actor, **event)
-    return capture, heard
-
-
-def place_turn(desk, actor, **event):
-    """The turn one captured event of a connected place opens (``capture_presence_event``, ``_build_task``)."""
-    admission, heard, _capture = _arrival(desk, actor, **event)
+    capture_presence_event(admission, event, drive_root=desk.root)  # the room hears it first, as the door does
     allowed = replace(admission, allowance={"status": "available", "remaining_usd": 2})
-    return begin(desk, _build_task(allowed, heard, drive_root=desk.root, staged_files=()))
+    return begin(desk, _build_task(allowed, event, drive_root=desk.root, staged_files=()))
 
 
 def _direct(desk, chat, text, metadata, author=None):
@@ -136,9 +126,10 @@ def helper(desk, ctx):
     return begin(desk, task, drive=pathlib.Path(task["drive_root"]))
 
 
-def fired(desk, ctx, *, proved=True):
-    """A follow-up ``ctx`` set, fired by the real scheduler pass; ``proved=False``: a definition saved before proofs."""
-    from ouroboros.tools.followup import _handle_schedule_followup
+def fired(desk, ctx, *, proved=True, editor=None):
+    """A follow-up ``ctx`` set, fired by the real scheduler pass; ``proved=False``: a definition saved before proofs;
+    ``editor``: another turn that rewrote its text before it fired."""
+    from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
     from supervisor import queue
     from supervisor.queue_schedules import _write_scheduled_tasks, schedule_transaction
 
@@ -152,6 +143,10 @@ def fired(desk, ctx, *, proved=True):
                 for row in data["tasks"]:
                     row.pop("place_capture_sha256", None)
                 _write_scheduled_tasks(data, desk.root)
+        if editor:
+            row = queue.load_schedule_store(desk.root)["tasks"][-1]
+            changed = _manage_schedules(editor, action="update", schedule_id=row["id"], reason="clearer", objective="Check it once more")
+            assert "SCHEDULE_UPDATED" in changed or "updated" in changed.lower(), changed
         queue.check_scheduled_tasks()
         return answer
     return begin(desk, _admitted(desk, act))

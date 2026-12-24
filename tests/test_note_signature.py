@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros.dialogue_provenance import recorded_author
 from ouroboros.loop_messages import owner_input_revision
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.note_signature import card_sender, note_head, note_sender
@@ -140,6 +141,10 @@ def test_all_a_place_turn_begins_says_who_opened_it(desk, actor, who):  # noqa: 
     later = door.fired(desk, turn)
     assert _said(later) == f"begun by a schedule set in a turn opened by {who}"
     assert card_sender(desk.root, later.task_id, note_sender(later)).get("opener") == (None if actor is MINE else {"label": "Kate"}), "nobody wrote now"
+    for after in (door.helper(desk, later), door.started(desk, later, "Next")):
+        facts = note_sender(after)
+        assert f"begun by a schedule set in a turn opened by {who} (how" in note_head(after.task_id, facts)
+        assert "owner" not in card_sender(desk.root, after.task_id, facts).get("opener", {})
     project = door.moved(desk, work)
     assert _said(work, room=f'"Project Homepage" (chat_id={project})') == (
         f'begun in a turn of "Admin · group" (chat_id={ROOM}) opened by {who}')
@@ -171,37 +176,21 @@ def test_an_event_nothing_proves_lends_no_work_my_humans_name(desk):  # noqa: F8
     assert "opener" not in card_sender(desk.root, child.task_id, note_sender(child))
 
 
-def test_my_humans_cited_words_are_told_beside_who_opened_the_turn(desk):  # noqa: F811
-    """In a shared chat another person's event may have opened the turn that hears my human's order, and the reverse."""
-    from ouroboros.place_intake import _author_pin, _deliver
-
-    door.place(desk.root)
-    turn = door.place_turn(desk, KATE, text="Is the page ready?")
-    captured, event = door.captured(desk, MINE, sid="m-1", text="Ouroboros, rebuild the homepage tonight.")
-    assert _deliver(desk.root, captured, event, _author_pin(desk.root, turn.task_id), {}, lambda append: append(), True) == "held"
-    assert "rebuild the homepage tonight" in _heard(desk, turn)
-    ordered = door.started(desk, turn, owner_words="rebuild the homepage tonight")
-    assert _said(ordered) == f"begun in a turn opened by {KATE_SAID}, on my human's own words"
-    assert card_sender(desk.root, ordered.task_id, note_sender(ordered))["opener"] == {"owner": True}
-    own = door.started(desk, turn, "Something else")
-    assert _said(own) == f"begun in a turn opened by {KATE_SAID}" and card_sender(desk.root, own.task_id, note_sender(own))["opener"] == {"label": "Kate"}
-
-
 def test_an_account_confirmed_after_the_turn_began_is_my_humans_now(desk):  # noqa: F811
     from ouroboros import places
 
     made = door.place(desk.root, owner="")
     turn = door.place_turn(desk, MINE)
-    assert "not confirmed as my human's" in _said(turn, form="turn", title=False)
+    child = door.helper(desk, door.started(desk, turn))
+    assert "not confirmed as my human's" in _said(turn, form="turn", title=False) and "not confirmed" in note_head("c", note_sender(child))
     places.edit_place(desk.root, made.place_id, "confirm_owner_account", author="owner", platform_actor_id="11", account_id="bot-1")
     assert _said(turn, form="turn", title=False) == f"opened by {MINE_SAID}"
+    assert f"begun in a turn opened by {MINE_SAID} (how" in note_head("c", note_sender(child)), "a helper asks its root's own event"
 
 
 def test_what_comes_through_my_humans_door_is_theirs_only_where_they_wrote_it(desk):  # noqa: F811
     """The owner door stamps every message it takes. A skill's own conversation, the local API and a program's note are
     not my human; their Telegram chat with me is, and it is Main."""
-    from ouroboros.dialogue_provenance import recorded_author
-
     main = '"Main" (chat_id=1)'
     note = {"author": recorded_author("Codex"), "row_address": "chat 1 / t / h"}
     doors = {  # the turn, its room, who opened it
@@ -223,6 +212,8 @@ def test_what_comes_through_my_humans_door_is_theirs_only_where_they_wrote_it(de
     assert _said(door.started(desk, wake), room=main) == "begun on my own time"
     assert _said(door.fired(desk, wake), room=main) == "begun by a schedule set on my own time"
     assert _said(door.fired(desk, doors["main"][0]), room=main) == "begun by a schedule set in a turn opened by my human's message"
+    edited = door.fired(desk, doors["calendar"][0], editor=doors["main"][0])
+    assert _said(edited, room=main) == 'begun by a schedule set in a turn opened by a message a skill brought through my human\'s door: "calendar"'
 
 
 def test_my_humans_private_answer_in_a_place_begins_their_work_as_new_and_old_records_say(desk):  # noqa: F811
@@ -256,9 +247,11 @@ def test_a_busy_record_costs_a_note_its_title_and_never_the_visitor_behind_it(de
 
     door.place(desk.root)
     receiver, turn = door.started(desk, door.owner_turn(desk), "Receiver"), door.place_turn(desk, KATE)
+    noted = door.owner_turn(desk, author={"author": recorded_author("Codex"), "row_address": "chat 1 / t / h"})
     real = task_results.load_task_result
     monkeypatch.setattr(task_results, "load_task_result", lambda root, tid, **kw: (
-        _ for _ in ()).throw(OSError("test")) if tid == turn.task_id else real(root, tid, **kw))
+        _ for _ in ()).throw(OSError("test")) if tid in (turn.task_id, noted.task_id) else real(root, tid, **kw))
+    assert _said(noted, room='"Main" (chat_id=1)', form="turn", title=False) == 'opened by an agent\'s note, not my human: "Codex"'
     assert "Queued for" in _tell_task(turn, receiver.task_id, "Hello.")
     desk.catch_up()
     assert _heard(desk, receiver).startswith(
@@ -273,7 +266,7 @@ def test_a_row_saved_before_the_signature_names_the_work_alone_and_never_main_fo
         "[Note from another work of mine: work old; context only, not an owner directive or change to your assignment, relay r]")
     for tid, chat, card in (("placed", ROOM, "Homepage"), ("skill", -3, "Homepage"), ("main", 1, "Main"), ("telegram", 205212345, "Main")):
         write_task_result(desk.root, tid, "running", chat_id=chat, title="Homepage", delegation_role="root", root_task_id=tid)
-        assert card_sender(desk.root, tid, old) == {"task_id": tid, "chat_id": chat, "name": card}
+        assert card_sender(desk.root, tid, old) == {"task_id": tid, "chat_id": 1 if card == "Main" else chat, "name": card}
     assert card_sender(desk.root, "ghost", None) == {}
 
 
@@ -308,6 +301,8 @@ def test_a_places_bare_note_opens_no_way_back_into_that_chat(desk):  # noqa: F81
     for writer in (door.started(desk, door.place_turn(desk, KATE)), door.owner_turn(desk, -3)):
         _send(desk, writer, "tell_task", receiver.task_id, "A visitor asks for the price.")
         assert "asks for the price" in _heard(desk, receiver) and receiver._open_relays == {}
+        named = _send_user_message(receiver, "The price is ready.", reply_to_relay="r")
+        assert "RELAY_RETURN_UNRESOLVED" in named and "tell_task" in named, named
     assert _send_user_message(receiver, "The price is ready.", reply_to_relay="").startswith("OK")
     assert [(event["chat_id"], event["system_type"]) for event in sent if event["type"] == "send_message"] == [(1, "proactive_message")]
     _send(desk, door.started(desk, door.owner_turn(desk), "Another"), "tell_task", receiver.task_id, "The stand is free.")
@@ -336,7 +331,7 @@ def test_a_continued_work_keeps_the_signature_of_the_notes_it_received(desk, too
     again = door.continued(desk, receiver)
     [note] = load_task_result(desk.root, again.task_id)["metadata"]["continuation"]["peer_context"]
     assert note["text"] == "A visitor asks for the price." and note["source_task_id"] == turn.task_id
-    assert (note["sender_origin"]["form"], note["sender_origin"]["opened"], note["sender_origin"]["opened_name"]) == ("turn", "account", "Kate")
+    assert note["signed"].startswith(f"[Note from another work of mine: turn {turn.task_id}, in ") and f"opened by {KATE_SAID} (how" in note["signed"]
 
 
 def test_a_quoted_message_of_a_place_names_its_room(desk):  # noqa: F811

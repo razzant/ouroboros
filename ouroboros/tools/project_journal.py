@@ -98,8 +98,7 @@ def _place_work(ctx: ToolContext) -> bool:
     Focus-only: its other journal scopes stay those of work acting for a binding."""
     from ouroboros.tool_access_roots import scoped_read_actor
 
-    metadata, _task, _child, role, _root = _actor_facts(ctx)
-    return scoped_read_actor(ctx) == "place" and role == "root" and not metadata.get("presence_event_identity")
+    return scoped_read_actor(ctx) == "place" and not _actor_facts(ctx)[0].get("presence_event_identity")
 
 
 def may_publish_focus(ctx: ToolContext) -> bool:

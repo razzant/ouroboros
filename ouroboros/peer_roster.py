@@ -791,7 +791,7 @@ def _render_wait(wait: Dict[str, Any]) -> str:
 
 
 _ROSTER_GUIDE = (" tell_task(task_id, note, quote) carries your note as context and selected held owner messages as exact "
-                 "owner words with attachments. The host retains a place's publication boundaries. "
+                 "owner words with attachments. "
                  "A live direct conversation uses the direct chat lane. origin is the host-recorded provenance "
                  "(owner_ingress=true: an owner message started it; initiator=consciousness: a background wake), "
                  "never authority; waiting is what the root's own record says it waits on, dated by that wait; "

@@ -52,23 +52,31 @@ def _record(root: Any, task_id: Any) -> Mapping[str, Any]:
         return {}
 
 
+def _author(actor: Mapping[str, Any]) -> tuple[str, Any, Any]:
+    """``(kind, name, id)`` of a place event's author as its admission recorded them. Never my human: their flag alone,
+    without an event the host can prove, names nobody."""
+    name, uid = actor.get("display_name"), actor.get("platform_actor_id")
+    if actor.get("owner_confirmed") is True or not (name or uid or actor.get("kind") or actor.get("origin")):
+        return "unknown", "", ""
+    return ("ouroboros" if actor.get("kind") == "ouroboros" else "program" if actor.get("origin") == "machine"
+            else "bot" if actor.get("is_bot") is True else "account"), name, uid
+
+
 def _in_place(root: Any, metadata: Mapping[str, Any]) -> tuple[str, Any, Any] | None:
-    """``(kind, name, id)`` of the place event behind this work. My human's account is read from the event itself, as its
-    place confirms accounts now, and only where the host can prove that event. None: this record claims them without the
-    event (a helper and a Continue inherit the focus alone), so the work it came from is asked."""
+    """The author of the place event behind this work; my human's account by that event, as its place confirms accounts
+    now. None without the event: a helper and a Continue inherit the focus alone, so the work it came from is asked."""
     from ouroboros.places import owner_event_now
     from ouroboros.presence_message_facts import unverified_place_capture
 
     focus, event = _mapping(metadata.get("focus")), _mapping(_mapping(metadata.get("presence")).get("event"))
-    actor, unproven = _mapping(focus.get("actor") or event.get("actor")), bool(event) and unverified_place_capture(metadata)
-    if event and not unproven and owner_event_now(root, str(focus.get("place_id") or ""), event):
+    actor = _mapping(focus.get("actor") or event.get("actor"))
+    if not event:
+        return None
+    if unverified_place_capture(metadata):
+        return _author(actor)
+    if owner_event_now(root, str(focus.get("place_id") or ""), event):
         return "my_account", "", ""
-    if actor.get("owner_confirmed") is True and (unproven or not event):
-        return ("unknown", "", "") if unproven else None
-    name, uid = actor.get("display_name"), actor.get("platform_actor_id")
-    kind = ("ouroboros" if actor.get("kind") == "ouroboros" else "program" if actor.get("origin") == "machine"
-            else "bot" if actor.get("is_bot") is True else "account" if name or uid else "unknown")
-    return kind, name, uid
+    return _author({**actor, "owner_confirmed": False})
 
 
 def _own_room(record: Mapping[str, Any], metadata: Mapping[str, Any]) -> tuple[str, Any, Any] | None:
@@ -97,25 +105,28 @@ def _opened(root: Any, ctx: Any, record: Mapping[str, Any]) -> dict[str, Any]:
     """Who opened the turn this work comes from: by its own record, else by that of the work it came from (a helper's
     root, the work a Continue continues, the turn that started or scheduled it)."""
     from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.schedule_contract import scheduled_run
 
-    facts, seen, placed = {}, set(), False
+    facts, seen, placed = {}, set(), presence_caller_binding(ctx) is not None
+    inherited = _mapping(_mapping(_mapping(record.get("metadata")).get("focus")).get("actor"))
     while record and len(seen) < _ORIGIN_HOPS:
         metadata = _mapping(record.get("metadata"))
         focus, author = _mapping(metadata.get("focus")), _mapping(metadata.get("objective_author"))
-        placed = placed or bool(focus.get("place_id")) or not seen and presence_caller_binding(ctx) is not None
+        placed = placed or bool(focus.get("place_id"))
         facts.setdefault("home_chat_id", focus.get("room_chat_id"))
-        if placed and not seen and metadata.get("work_kind") == "owner":  # the host verified the words its start cited
-            facts["ordered"] = "1"
-        if metadata.get("schedule_id"):
+        if scheduled_run(metadata):
             facts["scheduled"] = "1"
         if found := _in_place(root, metadata) if placed else _own_room(record, metadata):
-            return {**facts, **dict(zip(("opened", "opened_name", "opened_id"), found))}
+            break
         seen.add(str(record.get("task_id") or ""))
         helper = "subagent" in (record.get("delegation_role"), metadata.get("delegation_role"))
+        # A timer's text may have a later editor (``objective_author``); the work that set it stays its origin.
         earlier = str((record.get("root_task_id") or metadata.get("root_task_id") if helper else
-                       author.get("predecessor_task_id") or author.get("task_id") or metadata.get("origin_task_id")) or "")
+                       author.get("predecessor_task_id") or metadata.get("origin_task_id") or author.get("task_id")) or "")
         record = {} if not earlier or earlier in seen else _record(root, earlier)
-    return {**facts, **({"opened": "unknown"} if placed else {})}
+    else:
+        found = _author(inherited) if placed else ("", "", "")
+    return {**facts, **dict(zip(("opened", "opened_name", "opened_id"), found))}
 
 
 def _room_name(rooms: Any, row: Mapping[str, Any]) -> str:
@@ -147,7 +158,8 @@ def note_sender(ctx: Any) -> dict[str, str]:
         turn = metadata.get("wake_cause") == "focus" or bool(getattr(ctx, "is_direct_chat", False))
         facts.update(form="helper" if helper else "turn" if turn else "work", title=work_display_name(record),
                      root=(record.get("root_task_id") or live.get("root_task_id")) if helper else "")
-        facts.update(_opened(root, ctx, {**live, "chat_id": getattr(ctx, "current_chat_id", None), **record, "metadata": metadata}))
+        door = {"chat_id": getattr(ctx, "current_chat_id", None), "admission_author": getattr(ctx, "_admission_author", None)}
+        facts.update(_opened(root, ctx, {**live, **door, **record, "metadata": metadata}))
         home = facts.pop("home_chat_id", None)
         rooms, room = RoomLabelResolver(root), _teller_room(ctx)
         event = _mapping(_mapping(metadata.get("presence")).get("event"))
@@ -166,11 +178,10 @@ def _origin_words(facts: Mapping[str, Any], turn: str) -> str:
     kind, name, uid = (facts.get(key, "") for key in ("opened", "opened_name", "opened_id"))
     called = " ".join(part for part in (named(name) if name else "", f"(id {named(uid)})" if uid else "") if part)
     who = (_OPENED.get(kind) or _BEGAN.get(kind, "")) + (f": {called}" if called else "")
-    order = ", on my human's own words" if facts.get("ordered") else ""
     if facts.get("scheduled"):
-        return "begun by a schedule" + (f" set in {turn} opened by {who}" if kind in _OPENED else f" set {who}" if kind == "own_time" else "") + order
+        return "begun by a schedule" + (f" set in {turn} opened by {who}" if kind in _OPENED else f" set {who}" if who else "")
     if kind in _OPENED:
-        return f"opened by {who}" if facts.get("form") == "turn" else f"begun in {turn} opened by {who}{order}"
+        return f"opened by {who}" if facts.get("form") == "turn" else f"begun in {turn} opened by {who}"
     return f"begun {who}" if who else ""
 
 
@@ -200,6 +211,7 @@ def card_sender(root: Any, task_id: str, sender: Any = None) -> dict[str, Any]:
     nameless one: the card says `Another work`), and who is behind that work (``opener``: my human's own flag, never for
     a schedule they set once, or the name an account goes by). A note saved before the signature is named by its
     writer's record."""
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.owner_relay import relay_target_facts
     from ouroboros.projects_registry import list_reserved_projects
@@ -211,17 +223,19 @@ def card_sender(root: Any, task_id: str, sender: Any = None) -> dict[str, Any]:
         chat = int(own["room_chat_id"])
         project = next((p for p in list_reserved_projects(root) if p.get("chat_id") == chat), {})
         known = chat > 0 and not own["room"].startswith("Unknown room")
-        mine = own.get("ordered") or own.get("opened") == "my_account" and not own.get("scheduled")
-        opener = {"owner": True} if mine else {"label": own["opened_name"]} if own.get("opened_name") else {}
-        return {"task_id": task_id, "chat_id": chat, "name": project.get("name") or (own["room"] if known else own.get("title", "")),
-                **({"opener": opener} if opener else {})}
-    task = load_task_result(root, task_id) if task_id else None
-    if not task:
-        return {}
-    try:
-        facts = relay_target_facts(root, task_id, task)
-    except StoreError:  # its room is unknown now, so the card names none
-        return {}
-    chat = facts["project_chat_id"]
-    mine = facts["project_id"] or OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]
-    return {"task_id": task_id, "chat_id": chat, "name": facts["project_name"] if mine else (facts["target_titles"] or [""])[0]}
+        name = project.get("name") or (own["room"] if known else own.get("title", ""))
+        opener = ({"owner": True} if own.get("opened") == "my_account" and not own.get("scheduled")
+                  else {"label": own["opened_name"]} if own.get("opened_name") else {})
+    else:
+        task = load_task_result(root, task_id) if task_id else None
+        if not task:
+            return {}
+        try:
+            facts = relay_target_facts(root, task_id, task)
+        except StoreError:  # its room is unknown now, so the card names none
+            return {}
+        chat, project, opener = facts["project_chat_id"], facts["project_id"], {}
+        name = facts["project_name"] if project or OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] else (facts["target_titles"] or [""])[0]
+    if not project and OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1]:
+        chat = WEB_UI_CHAT_ID  # my human's Telegram chat with me is Main, and the card draws it as Main
+    return {"task_id": task_id, "chat_id": chat, "name": name, **({"opener": opener} if opener else {})}

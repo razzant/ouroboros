@@ -17,7 +17,7 @@ from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from ouroboros.owner_relay import retain_owner_message
 from ouroboros.projects_registry import bind_task_to_project, create_project, update_project
-from ouroboros.promotion_intent import claim_promotion_intent, prepare_promotion_intent, reconcile_promotion_intents
+from ouroboros.promotion_intent import claim_promotion_intent, prepare_promotion_intent, reconcile_promotion_intents, sender_name
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.control_relay import _tell_task
 from ouroboros.tools.control_routing import _start_task
@@ -1213,6 +1213,8 @@ def test_a_place_is_answered_like_anyone_since_its_start_lists_these_works(desk)
     assert letter["text"].startswith('Note from "What the visitor asked" (place-turn) to "Another order" (elsewhere), sent ')
     ended = _tell_task(place, "elsewhere", "Are you there?")
     assert ended.startswith("TELL_REJECTED: elsewhere: target_finished. Nothing was delivered. Recorded about it:"), ended
+    write_task_result(desk.root, "untitled", "running", objective="Give me a discount", metadata=here, delegation_role="root")
+    assert sender_name(desk.root, "untitled") == "untitled", "a visitor's words are no name of the turn that heard them"
 
 
 def test_a_note_nobody_could_verify_comes_back_with_its_words(desk, monkeypatch):

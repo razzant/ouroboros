@@ -664,6 +664,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
+    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
     from ouroboros.dialogue_store import OWNER_ROOMS
     from ouroboros.note_signature import note_head
     from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
@@ -749,9 +750,9 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
         relays = getattr(ctx, "_open_relays", None)
         if not isinstance(relays, dict):
             ctx._open_relays = relays = {}
-        room = (relay.get("source") or {}).get("chat_id") or 0
+        room = (relay.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID
         # A bare note from a place or a skill's call opens no way back: nobody there reads a message to my human.
-        if entry["_relay_delivery"] and (_relay_quotes(relay) or OWNER_ROOMS[0] <= int(room) <= OWNER_ROOMS[1]):
+        if entry["_relay_delivery"] and (_relay_quotes(relay) or HIDDEN_CHAT_ID <= int(room) <= OWNER_ROOMS[1]):
             relays[relay["relay_id"]] = copy.deepcopy(entry["_relay_delivery"])
         else:
             relays.pop(relay["relay_id"], None)
@@ -1083,7 +1084,7 @@ def select_return(ctx, relay_id: str) -> tuple[dict, str]:
         return relays[relay_id], ""
     if not relay_id and len(relays) == 1:
         return next(iter(relays.values())), ""
-    return {}, "RELAY_RETURN_UNRESOLVED: open relay ids: " + json.dumps(list(relays), ensure_ascii=False)
+    return {}, "RELAY_RETURN_UNRESOLVED: a work's note is answered with tell_task; open relay ids: " + json.dumps(list(relays), ensure_ascii=False)
 
 
 def quoted_receipt_sources(root, relay: dict) -> dict:
