@@ -86,9 +86,6 @@ class ToolCatalog:
     def origins(self) -> Mapping[str, str]:
         return self._origins
 
-    def origin_for(self, name: str) -> str:
-        return str(self._origins.get(str(name), "unknown"))
-
 
 def partition_shadowed_tools(
     tools: Iterable[Mapping[str, Any]],
