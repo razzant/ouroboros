@@ -132,8 +132,8 @@ def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> Optional[Li
         record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
     if (told := (record.get("metadata") or {}).get("told")) is None:
         return None
-    refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref["kind"] == "account"
-                                     for quote in kept_quotes(store, store.get(ref["id"])) or ())]
+    refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref.get("kind") == "account"
+                                     for quote in kept_quotes(store, store.get(ref["id"]) or {}) or ())]
     found = {quote["address"]: {**quote, "kept": [ident, n]} for ident, n in refs  # none on a journal gap
              for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}
     own = {(quote["address"], quote["text"]) for quote in record.get("quotes") or ()}

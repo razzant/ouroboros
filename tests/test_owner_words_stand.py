@@ -562,8 +562,9 @@ def test_nothing_closed_before_the_rule_comes_back_through_a_record_without_it(t
     assert store.select_account(account, replaces=[second], author=shared.MIND, reason="before the rule").ok
     assert write(ctx, "selection", target_id=account, replaces=[second], reason="again")["ok"]
     assert hidden["text"] not in story_of(tmp_path)[1]
-    # A quote kept from a record the journal lost is not drawn, and the start is built all the same.
-    assert kept_quotes(store, {"kind": "telling", "metadata": {"told": {"kept": [["lost", 0], [page, 9]]}}}) == []
+    # A quote kept from a record the journal lost, or an account it lost, is not drawn, and the start is built all the same.
+    assert kept_quotes(store, {"kind": "telling", "metadata": {"told": {"kept": [["lost", 0], [page, 9]]}},
+                               "over": {"tellings": [{"id": "lost", "kind": "account"}]}}) == []
 
 
 # --- what a start asks for -------------------------------------------------------------------------------------------
