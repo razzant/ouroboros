@@ -12,9 +12,10 @@ const keep = (kept, text, what = null) => {
     kept.set(text, what);
     if (kept.size > KEPT) kept.delete(kept.keys().next().value);
 };
-/** The pieces a line is joined of: facts parted by a dot, also where markup left it at the edge, and sentences. A link's
+/** The pieces a line is joined of: facts parted by a dot, also where markup left it at the edge, sentences, and what stands
+ *  between the tags of a sentence with markup (`<1></1>`). A link's
  *  arrow, a sentence's last mark and its capital are no part of the words: the line around a phrase may give it either. */
-const pieces = (text) => keyText(text).replace(/ ↗$/, '').split(/(?:^| )·(?= |$)|(?<=[.!?…:]) /)
+const pieces = (text) => keyText(text).replace(/ ↗$/, '').split(/(?:^| )·(?= |$)|(?<=[.!?…:]) |<\/?\d+>/)
     .map((piece) => piece.trim().replace(/[.!?…:]$/, '').replace(/^\p{Lu}/u, (first) => first.toLowerCase())).filter(Boolean);
 const firstOf = (text) => anyNumbers(pieces(text)[0] || '');
 

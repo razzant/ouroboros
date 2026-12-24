@@ -988,7 +988,7 @@ function bindCardEvents(card, rowServer) {
             const warnings = (data.configuration_warnings || []).join(' ');
             fact = stale() ? ['This server changed while it was tested.', 'warn']
                 : [`The connection works. ${toolCountLabel(Number(data.tool_count || 0))} discovered. No tool was called.`, 'ok'];
-            const more = stale() ? tx('Test again to check what the form holds now.') : warnings;
+            const more = stale() ? { own: 'Test again to check what the form holds now.' } : warnings;
             words = more ? [fmt('{fact} {more}', { fact: { own: fact[0] }, more }), 'warn'] : fact;
         } catch (err) {
             words = fact = [`Test failed${stale() ? ' for an earlier draft' : ''}.`, 'danger', String(err && err.message ? err.message : err)];

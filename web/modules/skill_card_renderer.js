@@ -1,3 +1,4 @@
+import { saidMetaParts } from './harness_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
 // Installed skill cards (Extensions › Skills): one head shared with Browse and the
 // detail sheet (name that opens the sheet, marks, purpose, who line), the switch,
@@ -509,14 +510,14 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const keys = grants.missing_keys || grants.requested_keys || [];
         const permissions = grants.missing_permissions || grants.requested_permissions || [];
         const wants = [keys.length ? 'Wants to use {keys}.' : '', permissions.length ? 'Wants your permission to {permissions}.' : ''].filter(Boolean).join(' ');
-        const phrases = grantPhrases(permissions).map((phrase) => (permissions.includes(phrase) ? phrase : tx(phrase)));
+        const phrases = grantPhrases(permissions).map((phrase) => (permissions.includes(phrase) ? { raw: phrase } : phrase));
         // The same fact the readiness line carries: the grant exists, for an earlier version of the files.
         const earlier = new Set(grants.earlier_grant ? [...(grants.earlier_grant.keys || []), ...(grants.earlier_grant.permissions || [])] : []);
         const share = [...keys, ...permissions].every((item) => earlier.has(item)) ? 'this' : 'some of this';
         const saved = (grants.pending_keys || []).filter((key) => keys.includes(key));
         const note = fmt([earlier.size ? `You granted ${share} to an earlier version of the skill; its files changed since.` : '',
             saved.length ? `{saved} ${saved.length === 1 ? 'is' : 'are'} saved in Settings but not granted to this skill.` : ''].filter(Boolean).join(' '), { saved: saved.join(', ') });
-        trays.push(trayHtml({ sentence: escapeHtml(fmt(wants || 'Wants access you haven’t given yet.', { keys: keys.join(', '), permissions: phrases.join(', ') })), note: escapeHtml(note),
+        trays.push(trayHtml({ sentence: escapeHtml(fmt(wants || 'Wants access you haven’t given yet.', { keys: keys.join(', '), permissions: saidMetaParts(phrases, ', ') })), note: escapeHtml(note),
             actions: smallButton('Grant access', name, 'grant', `data-keys="${escapeHtml([...keys, ...permissions].join(','))}"`) }));
     }
 

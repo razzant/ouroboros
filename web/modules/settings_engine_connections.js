@@ -24,7 +24,7 @@ import { ENGINE_TRUST_KEY, MAC_NAME, THIS_COMPUTER, adoptListing, engineTrustMap
 import { runTestSession, testSessionHtml, testSessionWords, testable } from './computer_test_session.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { installHtml } from './engine_install_card.js';
-import { failureSentence, harnessPresentation } from './harness_presentation.js';
+import { failureSentence, failureValue, harnessPresentation } from './harness_presentation.js';
 import { fmt, fmtInto, tx } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
@@ -931,7 +931,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             }
             NAMES.set(name, labelOf());
         } catch (error) {
-            if (!gone) say({ text: fmt('Not checked: {error}', { error: failureSentence(error) }), tone: 'danger' });
+            if (!gone) say({ text: fmt('Not checked: {error}', { error: failureValue(error) }), tone: 'danger' });
             return;
         } finally {
             busy = false;
@@ -1018,7 +1018,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 && (answer.ok !== true || (answer.state === 'succeeded' && typeof answer.answer === 'string' && answer.answer.trim()))
                 ? answer : { ok: false, message: 'No confirmed answer for this engine and the selected agent. Run a test session again.' };
         } catch (error) {
-            if (current()) asked.outcome = { ok: false, message: fmt('Not confirmed: {error}', { error: failureSentence(error) }) };
+            if (current()) asked.outcome = { ok: false, message: fmt('Not confirmed: {error}', { error: failureValue(error) }) };
         } finally {
             busy = false;
             if (!gone) { setButtonBusy(button, false); paint(); }

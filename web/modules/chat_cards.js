@@ -17,7 +17,7 @@ import { isPlaceChange } from './contributions.js';
 import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { createInlineFit, mountCardApp } from './card_frames.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad, START_SETTLE_MS } from './holds.js';
-import { failureSentence } from './harness_presentation.js';
+import { failureValue } from './harness_presentation.js';
 import { escapeHtmlText as escapeHtml } from './utils.js';
 import { widgetCodeHoldKey } from './widget_card.js';
 import { requestWidgetCards, widgetPublication } from './widget_list.js';
@@ -492,7 +492,7 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         }, (error) => {
             if (!finish(widgetTabs && widgetTabs !== read.list) || !draw) return;
             console.warn('widget list read failed', error);
-            showFallback(record, () => fmt('The widget list could not be read. {error}', { error: failureSentence(error) }), 'danger', true);
+            showFallback(record, () => fmt('The widget list could not be read. {error}', { error: failureValue(error) }), 'danger', true);
         });
     }
 
@@ -633,12 +633,12 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
                 showFallback(record, () => tx('This card is no longer available.'));
             } else if (record.data?.kind === 'components' && record.mounted) {
                 // A failed read did not replace the declaration. Its drafts stay until a new body arrives.
-                write(() => setStatus(record, () => fmt('The card could not be loaded. {error}', { error: failureSentence(error) }), 'danger', true));
+                write(() => setStatus(record, () => fmt('The card could not be loaded. {error}', { error: failureValue(error) }), 'danger', true));
             }
             // The shared failure words (U131); the raw text is the log's.
             else {
                 console.warn('card read failed', error);
-                showFallback(record, () => fmt('The card could not be loaded. {error}', { error: failureSentence(error) }), 'danger', true);
+                showFallback(record, () => fmt('The card could not be loaded. {error}', { error: failureValue(error) }), 'danger', true);
             }
         });
         return read.done;

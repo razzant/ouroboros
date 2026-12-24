@@ -5,7 +5,7 @@ import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { bindOptionPress } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { failureSentence } from './harness_presentation.js';
+import { failureValue } from './harness_presentation.js';
 import { fmt, tr, translateNow } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { taskCancelPending } from './log_events.js';
@@ -816,7 +816,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             try {
                 stored = await getJson(`/api/tasks/${encodeURIComponent(id)}`);
             } catch (exc) {
-                if (exc?.status !== 404) showToast(fmt('Could not refresh task state. {reason}', { reason: failureSentence(exc) }), 'error');
+                if (exc?.status !== 404) showToast(fmt('Could not refresh task state. {reason}', { reason: failureValue(exc) }), 'error');
             }
             if (hasHelperAttempt && !canStopHelper(true)) return;
             // A work's current episode offers that work's controls: Stop reaches every episode root still

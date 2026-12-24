@@ -994,6 +994,7 @@ test('a finished phrase on the page changes its words in place when its translat
         // A word of the page inside a phrase (`own`) is said again with it, in a phrase inside a phrase as well; a name that
         // spells the same word stays a name.
         const state = (name) => fmt('{name}: {state}', { name, state: { own: 'Settings' } });
+        assert.equal(fmt('Kept{note}', { note: { own: false } }), 'Kept', 'no word is no word');
         const add = (...nodes) => { for (const node of nodes) { node.parentElement = page; page.childNodes.push(node); } };
         add(el('p', { title: fmt('Use {name} now', { name: 'Settings' }) }, `${kept} · 3 files`), el('p', {}, `${kept} `, el('strong', {}, 'Settings')),
             el('p', {}, fmt('{line}.{note}', { line: kept, note: ` ${fmt('{name} said no', { name: 'Quill' })}` })), el('p', {}, fmt('{word}', { word: 'Settings' })),
@@ -1055,7 +1056,9 @@ test('the words around a name in a phrase are no phrase of their own: a sentence
     fmt('Moved to {place} by {name}', { place: '<a data-i18n-authored><b>Quill</b></a>', name: 'Bob Reed' });
     const place = (name) => el('a', {}, el('b', {}, name)), marked = place('Quill'), other = place('Carol');
     for (const node of [marked, other]) node.dataset.i18nAuthored = '';
-    createTranslator().applyTo(el('div', {}, el('p', {}, 'Open Costs, then press ', el('strong', {}, 'Check'), '.'), el('button', {}, 'Open'),
+    const link = el('a', {}, 'Quill');
+    link.dataset.i18nAuthored = '';
+    createTranslator().applyTo(el('div', {}, el('p', {}, 'Moved to ', link, ' by Bob Reed'), el('p', {}, 'Open Costs, then press ', el('strong', {}, 'Check'), '.'), el('button', {}, 'Open'),
         el('p', {}, 'Moved to ', marked, ' by Bob Reed'), el('p', {}, 'Moved to', place('Files')), el('p', {}, 'Moved to ', other)));
     assert.deepEqual(pendingMisses().slice(2), ['Open', 'Moved to', 'Files', 'Open Costs, then press <1>Check</1>.'], 'a phrase is asked for by its template; its own words beside a marked name are asked for as they stand');
     applyPayload(EN);

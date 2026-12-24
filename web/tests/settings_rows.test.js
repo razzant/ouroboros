@@ -349,7 +349,7 @@ test('a refusal keeps the typed text and says the server\'s sentence; a value re
     assert.equal(view.line(ALLOWANCE), '', 'an edit of the row ends its result');
     // In another language the page's own reason is said in it, inside the same phrase; the server's stays as it came.
     speak({ ...RUSSIAN, entries: { 'Not saved. {message}': { text: 'Не сохранено. {message}' }, 'Enter a number, {n} or more.': { text: 'Введите число от {n}.' },
-        '{line} Changes made since are not saved yet.': { text: '{line} Новое ещё не сохранено.' } } });
+        '{line}. Changes made since are not saved yet.': { text: '{line}. Новое ещё не сохранено.' } } });
     t.after(() => speak(ENGLISH));
     await view.type(TOTAL, 'abc');
     assert.equal(view.line(TOTAL), 'Не сохранено. Введите число от 0.01.');

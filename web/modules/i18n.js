@@ -397,7 +397,7 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
         if (typeof text === 'string' && !other) chosen = unsigned(text, template);
         else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
-    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => [name, value && typeof value === 'object' && 'own' in value ? tx(value.own, '', { passive }) : value]));
+    const values = Object.fromEntries(Object.entries(params).map(([name, value]) => [name, value && typeof value === 'object' && 'own' in value ? (value.own ? tx(value.own, '', { passive }) : '') : value]));
     const said = fill(chosen, values);
     if (said !== chosen) noteFinished(said, Object.values(values), [key, params, template]);
     return said;

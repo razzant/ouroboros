@@ -15,7 +15,7 @@ import { fmt, tr, tx } from './i18n.js';
 import { taskDoneIsTerminal, taskReasonPhrase } from './log_events.js';
 import { showToast } from './toast.js';
 import { setInlineStatus } from './ui_primitives.js';
-import { failureSentence } from './harness_presentation.js';
+import { failureValue } from './harness_presentation.js';
 
 const NONCE_KEY = 'ouro_continue_nonce:';
 const inFlight = new Set();
@@ -114,7 +114,7 @@ export async function continueTaskAction(taskId, { request = continueTask, stora
         const limit = body.reason_code === 'hard_limit_reached' && body.cause ? taskReasonPhrase(body.cause)
             : REFUSAL_PHRASES[body.reason_code]?.() || '';
         if (!limit) console.warn('Continue not confirmed', exc);
-        toast(limit ? fmt('Continue not confirmed: {reason}', { reason: limit }) : fmt('Continue not confirmed. {reason}', { reason: failureSentence(exc) }), 'error');
+        toast(limit ? fmt('Continue not confirmed: {reason}', { reason: limit }) : fmt('Continue not confirmed. {reason}', { reason: failureValue(exc) }), 'error');
         return '';
     } finally {
         inFlight.delete(id);

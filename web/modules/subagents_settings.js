@@ -296,7 +296,7 @@ function lastReview(row, state) {
  */
 function migrationNote(migration) {
     if (!migration || migration.source === 'history') return { current: '', history: '' };
-    const snapshot = migration.snapshot ? fmt('snapshot {file}', { file: migration.snapshot }) : tx('no snapshot was written');
+    const snapshot = migration.snapshot ? fmt('snapshot {file}', { file: migration.snapshot }) : { own: 'no snapshot was written' };
     if (migration.outcome === 'error') {
         return { current: fmt('Review migration failed: {error}; your lanes were kept; {snapshot}. Mark reviewers here and save to finish.', { error: migration.error || { own: 'reason not recorded' }, snapshot }), history: '' };
     }

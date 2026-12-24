@@ -1051,7 +1051,7 @@ export function saveWords(outcome, saved = 'Saved') {
 }
 // What a Save says to typing that went on past it (#3345): not saved yet; another device's change under it is said, never shown as the value.
 export const sinceWords = (outcome, typed, words = saveWords(outcome)) => (!typed ? words : outcome.state === 'changed_elsewhere'
-    ? { text: 'Not saved. It changed on another device. Discard changes to see it, or save again.', tone: 'warn' } : { ...words, text: fmt('{line} Changes made since are not saved yet.', { line: tx(words.text).replace(/\.?$/, '.') }) });
+    ? { text: 'Not saved. It changed on another device. Discard changes to see it, or save again.', tone: 'warn' } : { ...words, text: fmt('{line}. Changes made since are not saved yet.', { line: { own: words.text.replace(/\.$/, '') } }) });
 
 const rowDomId = (row) => `setting-${row.id}`;
 const NUMBER_RULE = (min, max) => (min !== null && max !== null ? `Enter a number from ${min} to ${max}.`
