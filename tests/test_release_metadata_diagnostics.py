@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -134,6 +135,10 @@ def test_worktree_discovery_reads_the_names_git_holds(candidate):
     moved = {name for name in changed if name.startswith("ЧИТАЙ")}
     assert {"А.py", "две заметки.md", "папка/"} <= changed and "README.md" not in changed
     assert moved == {"ЧИТАЙ -> МЕНЯ.md" if os.name != "nt" else "ЧИТАЙ.md"}
+    if os.name != "nt" and sys.platform != "darwin":  # a name only Linux file systems hold; it stays writable text
+        with open(os.fsencode(repo) + b"/\xff.py", "wb"):
+            pass
+        assert "\ufffd.py" in admission.changed_worktree_paths(repo, strict=True)
     nowhere = repo / "папка" / ".git"
     nowhere.write_text("gitdir: missing\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="git status failed"):

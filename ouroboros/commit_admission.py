@@ -28,8 +28,8 @@ log = logging.getLogger("ouroboros.commit_admission")
 def changed_worktree_paths(
     repo_dir: pathlib.Path, paths: list[str] | None = None, *, strict: bool = False
 ) -> list[str]:
-    """Changed worktree paths under Git's exact names, an untracked folder as one ``dir/`` row; admission and
-    readiness use strict errors instead of empty-on-error."""
+    """Changed worktree paths under the names Git holds (one that is not UTF-8 reads with U+FFFD, as in a packet), an
+    untracked folder as one ``dir/`` row; admission and readiness use strict errors instead of empty-on-error."""
     from ouroboros.git_observation import host_git_env
     from ouroboros.tools.review_helpers import parse_changed_paths_from_porcelain_z
 
@@ -46,7 +46,7 @@ def changed_worktree_paths(
         if strict:
             raise
         return []
-    return parse_changed_paths_from_porcelain_z(result.stdout)
+    return parse_changed_paths_from_porcelain_z(result.stdout.decode("utf-8", "replace"))
 
 
 def _version_sync_due(repo_dir: pathlib.Path, paths: list[str] | None) -> bool:

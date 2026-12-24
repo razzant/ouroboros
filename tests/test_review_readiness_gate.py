@@ -18,26 +18,26 @@ class TestCheckWorktreeReadiness:
         """A clean git worktree should produce a 'no changes' warning."""
         with patch("ouroboros.commit_admission.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
-                returncode=0, stdout="", stderr=""
+                returncode=0, stdout=b"", stderr=b""
             )
             warnings = check_worktree_readiness(tmp_path)
             assert any("no uncommitted changes" in w.lower() for w in warnings)
 
     @pytest.mark.parametrize("porcelain", [
-        " M README.md\n",
-        " M ouroboros/loop.py\n",
-        " M ouroboros/loop.py\n M tests/test_loop.py\n",
+        b" M README.md\0",
+        b" M ouroboros/loop.py\0",
+        b" M ouroboros/loop.py\0 M tests/test_loop.py\0",
     ])
     def test_dirty_worktree_no_warnings(self, tmp_path, porcelain):
         """Changed paths say nothing about coverage, with or without a tests/ edit."""
         def side_effect(cmd, **kwargs):
-            result = MagicMock(returncode=0, stderr="")
+            result = MagicMock(returncode=0, stderr=b"")
             if "status" in cmd and "--porcelain" in cmd:
                 result.stdout = porcelain
             elif "diff" in cmd:
-                result.stdout = "some small diff"
+                result.stdout = b"some small diff"
             else:
-                result.stdout = ""
+                result.stdout = b""
             return result
 
         with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
@@ -50,13 +50,13 @@ class TestCheckWorktreeReadiness:
         as a small one does."""
         def side_effect_for(diff_chars):
             def side_effect(cmd, **kwargs):
-                result = MagicMock(returncode=0, stderr="")
+                result = MagicMock(returncode=0, stderr=b"")
                 if "status" in cmd and "--porcelain" in cmd:
-                    result.stdout = " M bigfile.py\n"
+                    result.stdout = b" M bigfile.py\0"
                 elif "diff" in cmd:
-                    result.stdout = "x" * diff_chars
+                    result.stdout = b"x" * diff_chars
                 else:
-                    result.stdout = ""
+                    result.stdout = b""
                 return result
             return side_effect
 
@@ -70,13 +70,13 @@ class TestCheckWorktreeReadiness:
     def test_version_sync_warning_included(self, tmp_path):
         """Version sync issues from check_worktree_version_sync should be included."""
         def side_effect(cmd, **kwargs):
-            result = MagicMock(returncode=0, stderr="")
+            result = MagicMock(returncode=0, stderr=b"")
             if "status" in cmd and "--porcelain" in cmd:
-                result.stdout = " M VERSION\n"
+                result.stdout = b" M VERSION\0"
             elif "diff" in cmd:
-                result.stdout = "small diff"
+                result.stdout = b"small diff"
             else:
-                result.stdout = ""
+                result.stdout = b""
             return result
 
         with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
@@ -110,9 +110,9 @@ class TestCheckWorktreeReadiness:
         """When paths are provided, only those paths should be checked."""
         selected = ["ouroboros/loop.py", "ouroboros/config.py"]
         def side_effect(cmd, **kwargs):
-            result = MagicMock(returncode=0, stderr="")
+            result = MagicMock(returncode=0, stderr=b"")
             # The selected paths are clean; README.md is dirty outside them.
-            result.stdout = "" if "--" in cmd else " M README.md\n"
+            result.stdout = b"" if "--" in cmd else " M README.md\n"
             return result
 
         with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect) as mock_run:
@@ -124,7 +124,7 @@ class TestCheckWorktreeReadiness:
     def test_returns_list_type(self, tmp_path):
         """check_worktree_readiness must always return a list, never a generator."""
         with patch("ouroboros.commit_admission.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=" M foo.py\n", stderr="")
+            mock_run.return_value = MagicMock(returncode=0, stdout=b" M foo.py\0", stderr=b"")
             result = check_worktree_readiness(tmp_path)
             assert isinstance(result, list), f"Expected list, got {type(result)}"
 
@@ -154,11 +154,11 @@ class TestReadinessGateBlocksBeforeAlreadyFresh:
     def test_clean_worktree_blocked_even_with_prior_fresh(self, tmp_path):
         """No uncommitted changes should return error even if already_fresh would match."""
         def side_effect(cmd, **kwargs):
-            result = MagicMock(returncode=0, stderr="")
+            result = MagicMock(returncode=0, stderr=b"")
             if "status" in cmd and "--porcelain" in cmd:
-                result.stdout = ""  # clean worktree
+                result.stdout = b""  # clean worktree
             else:
-                result.stdout = ""
+                result.stdout = b""
             return result
 
         with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
@@ -172,11 +172,11 @@ class TestReadinessGateBlocksBeforeAlreadyFresh:
 
         def side_effect(cmd, **kwargs):
             call_count[0] += 1
-            result = MagicMock(returncode=0, stderr="")
+            result = MagicMock(returncode=0, stderr=b"")
             if "status" in cmd and "--porcelain" in cmd:
-                result.stdout = ""  # clean
+                result.stdout = b""  # clean
             else:
-                result.stdout = ""
+                result.stdout = b""
             return result
 
         with patch("ouroboros.commit_admission.subprocess.run", side_effect=side_effect):
