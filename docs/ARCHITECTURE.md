@@ -12,6 +12,7 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 - [3. Web UI Pages & Buttons](architecture/03-web-ui-pages-and-buttons.md)
 - [4. Server API Endpoints](architecture/04-server-api-endpoints.md)
 - [5. Supervisor Loop](architecture/05-supervisor-loop.md)
+- [5.1 Holding, Stopping & Finishing Work](architecture/05-1-holding-stopping-finishing.md)
 - [6.1 Agent Core — Loop, Tools & Safety](architecture/06-1-loop-tools-and-safety.md)
 - [6.2 Agent Core — Model Calls, Usage & Budget](architecture/06-2-model-calls-and-budget.md)
 - [6.3 Agent Core — Delegated Subagents & Vendor Maintenance](architecture/06-3-delegation-and-subagents.md)
