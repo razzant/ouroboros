@@ -528,7 +528,9 @@ def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(
     ctx.messages = _messages(IMAGE_A, IMAGE_C)
     assert loop._call_round_model(ctx)[0] is not None
     assert provider.sent == [{DIGEST_A, DIGEST_C}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_C}
-    assert provider.texts[-1].count("with 2 images (HTTP 404") == 2  # neither is called new
+    # The route answered for each of them, so one alone is not asked there either.
+    assert provider.texts[-1].count("this route refused this image earlier in the task (HTTP 404") == 2
+    assert vr.refusal_check(ctx.accumulated_usage, [DIGEST_A], alone=True)(MAIN)
 
 
 @pytest.mark.parametrize("known,seen", [((IMAGE_A, IMAGE_C), set()), ((IMAGE_A,), {DIGEST_A})],

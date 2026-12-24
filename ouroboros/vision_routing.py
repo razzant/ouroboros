@@ -676,7 +676,7 @@ def _unattributed_failure(facts: Mapping[str, Any]) -> str:
     carried = "a request with an image" if images == 1 else f"a request with {images} images"
     if (facts.get("status") or 0) >= 500:
         return f"hit a server error on {carried}, not known to be the cause"
-    return f"refused {carried}" if images > 1 else ""
+    return f"refused {carried}" if images > 1 and facts.get("status") != 404 else ""  # a 404 takes no image at all
 
 
 def refusal_words(facts: Mapping[str, Any]) -> str:
