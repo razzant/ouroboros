@@ -126,6 +126,7 @@ def test_worktree_discovery_reads_the_names_git_holds(candidate):
     untracked folder stays one row, and a status Git refuses is no empty worktree for a strict reader."""
     repo = candidate.repo_dir
     _git(repo, "config", "core.quotepath", "true")
+    _git(repo, "config", "status.showUntrackedFiles", "no")  # a repository's own setting hides no new file
     (repo / "А.py").write_text("value = 1\n", encoding="utf-8")
     (repo / "две заметки.md").write_text("one\n", encoding="utf-8")
     (repo / "папка").mkdir()

@@ -29,14 +29,15 @@ def changed_worktree_paths(
     repo_dir: pathlib.Path, paths: list[str] | None = None, *, strict: bool = False
 ) -> list[str]:
     """Changed worktree paths under the names Git holds (one that is not UTF-8 reads with U+FFFD, as in a packet), an
-    untracked folder as one ``dir/`` row; admission and readiness use strict errors instead of empty-on-error."""
+    untracked folder as one ``dir/`` row, asked by name: a repository's own ``status.showUntrackedFiles=no`` would hide
+    new files. Admission and readiness use strict errors instead of empty-on-error."""
     from ouroboros.git_observation import host_git_env
     from ouroboros.tools.review_helpers import parse_changed_paths_from_porcelain_z
 
     path_args = (["--"] + [str(p) for p in paths]) if paths else []
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "-z"] + path_args,
+            ["git", "status", "--porcelain", "-z", "--untracked-files=normal"] + path_args,
             cwd=str(repo_dir), capture_output=True, timeout=10, env=host_git_env(),
         )
         if result.returncode != 0:
