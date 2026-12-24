@@ -162,14 +162,9 @@ def module_map(root: pathlib.Path, arg: str, manifest, *, list_prefix: ListPrefi
         wants_tests = "tests" in prefix.split("/")
         tests = [p for p in listed if not wants_tests and "tests" in p[len(prefix):].split("/")]
         paths = sorted(p for p in listed if _under(p, prefix) and p not in tests)
-        owners = [key for key in refs if key not in manifest.domains and _under(prefix, key.rstrip("/"))]
         domains = sorted({manifest.modules[p] for p in paths if p in manifest.modules})
-        if owners:
-            manuals = ", ".join(refs[max(owners, key=len)])
-        elif len(domains) == 1:
-            manuals = ", ".join(refs.get(domains[0], ())) or "—"
-        else:
-            manuals = "per domain (module_map domains)" if domains else "—"
+        named = manifest.manuals_for(prefix) or (refs.get(domains[0], ()) if len(domains) == 1 else ())
+        manuals = ", ".join(named) or ("per domain (module_map domains)" if len(domains) > 1 else "—")
         head = [f"{prefix} ({len(paths)} file(s)) | manuals: {manuals}"]
         if tests:
             head.append(f"{len(tests)} file(s) under tests/ left out; name that directory to list them")

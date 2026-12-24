@@ -462,6 +462,22 @@ def test_module_map_answers_through_the_real_registry_on_this_tree(tmp_path, mon
     assert "ouroboros/review.py — " in d06 and "docs/CHECKLISTS.md" in d06
 
 
+def test_a_files_manuals_are_the_same_in_the_read_line_the_diff_pulse_and_the_module_map():
+    """A ``[references]`` row that names one module stands before its domain's row for every reader: the line under
+    a body read and the diff pulse ask ``manuals_for``, ``query_code`` asks ``module_map``."""
+    from ouroboros.code_intelligence_module_map import module_map_rows
+
+    manifest = load_domain_manifest(REPO)
+    named = [key for key in manifest.references if key in manifest.modules]
+    assert named and all(manifest.references[p] != manifest.references[manifest.modules[p]] for p in named)
+    for path in named:
+        assert manifest.manuals_for(path) == manifest.references[path], path
+    assert manifest.manuals_for("ouroboros/review.py") == manifest.references[manifest.modules["ouroboros/review.py"]]
+    for prefix in (*named, "ouroboros/review.py", "build.sh", "web", "web/modules", "scripts/check_domains.py"):
+        head = module_map_rows(REPO, prefix, manifest, list_prefix=lambda p: ([p], []), read_bytes=lambda p: b"")[0]
+        assert head.endswith(f"| manuals: {', '.join(manifest.manuals_for(prefix))}") and manifest.manuals_for(prefix), head
+
+
 def test_module_map_cut_answers_are_typed_incomplete_never_a_complete_zero(tmp_path, monkeypatch):
     from ouroboros import code_intelligence
     from ouroboros.code_intelligence_architecture import ARCHITECTURE_LIMIT_MARKER, load_domain_manifest
