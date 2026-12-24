@@ -220,9 +220,9 @@ def _note_limit_failure(problem: Any) -> None:
     note_limit_failure(problem.get("code") if isinstance(problem, dict) else None, problem)
 
 
-# The install's own control daemon left unanswered before any model create (no status: not a received refusal).
+# The daemon manager's own words before any model create, no refusal of an engine: it did not answer yet, a peer installs it.
 DAEMON_UNANSWERED_CODES = frozenset({"daemon_unreachable", "daemon_not_answering", "daemon_starting",
-                                     "daemon_descriptor_changed"})
+                                     "daemon_descriptor_changed", "runtime_install_in_progress"})
 
 
 def daemon_not_delivered(failure: object) -> bool:
@@ -680,33 +680,33 @@ class _ModelInvocation:
         scope = current_usage_scope()
         self.task_id = scope.task_id if scope else ""
         self.check_control()
-        deadline = time.monotonic() + self.timeout
-        last_error = None
+        from ouroboros.model_concurrency import engine_wait_turn
+        started, noted, last_error = time.monotonic(), None, None
+        deadline = started + self.timeout
         try:
             while True:
-                self.check_control()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                self.check_control()  # an engine that starts or recovers is waited for in turns, so Stop is heard
+                if (remaining := deadline - time.monotonic()) <= 0:
                     raise last_error or ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
+                turn = min(remaining, config.CLAUDEXOR_STARTUP_WAIT_SEC)
                 try:
                     engine = str(self.target.get("connection") or "")
                     self.gateway = (timed("daemon.gateway", metadata_gateway, engine, timeout_sec=remaining) if engine
                                     else timed("daemon.gateway", model_gateway, lambda: ensure_owned_gateway(
-                                        admission_wait_sec=remaining, startup_wait_sec=remaining)))
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                                        admission_wait_sec=min(turn, config.CLAUDEXOR_ADMISSION_WAIT_SEC),
+                                        startup_wait_sec=turn)))
+                    if (remaining := deadline - time.monotonic()) <= 0:
                         raise ClaudexorUnavailable("daemon_not_answering", "Call deadline elapsed before model creation")
                     operations = read_optional_operations(  # two optional evidence flags; refusals are handled below
                         lambda: timed("daemon.operations", self.gateway.operations, timeout_sec=remaining))
                     break
                 except ClaudexorUnavailable as error:
-                    # No model create has been attempted. Wait on this call's
-                    # own transport deadline; received refusals remain refusals.
-                    unanswered = not error.status_code and (error.observation_timeout
-                                                            or error.code in DAEMON_UNANSWERED_CODES)
+                    # No model create was attempted: wait on this call's deadline; a server engine's 503 is a refusal.
+                    unanswered = error.status_code in ((0,) if engine else (0, 503)) and (
+                        error.observation_timeout or error.code in {*DAEMON_UNANSWERED_CODES, "daemon_recovery_only"})
                     if not unanswered or time.monotonic() >= deadline:
                         raise
-                    last_error = error
+                    last_error, noted = error, engine_wait_turn(started, noted, error.code, engine)
                     self.close()
                     time.sleep(min(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC, max(0, deadline - time.monotonic())))
             self.admit_role()  # what this call carries must be consented for the recipient reached
