@@ -15,6 +15,7 @@ import base64
 import concurrent.futures
 import contextlib
 import json
+import logging
 import os
 import pathlib
 import re
@@ -561,6 +562,47 @@ def test_an_install_without_a_password_keeps_its_door_while_its_settings_cannot_
     spoil(install.settings)
     with install.start() as visitor:
         assert _ask(visitor) == 200
+
+
+def test_a_start_keeps_the_answer_before_anybody_visits(install):
+    """A server nobody opened between two starts: its password must not be forgotten with the settings."""
+    install.save("secret")
+    assert server_auth.get_network_auth_startup_warning("0.0.0.0") is None
+    _damage(install.settings)
+    with install.start() as visitor:
+        assert (_ask(visitor), _ask(visitor, x_ouroboros_password="secret")) == (401, 200)
+
+
+def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_configured(install, caplog):
+    said = lambda: [r.message for r in caplog.records if r.levelno >= logging.WARNING and r.name == server_auth.log.name]  # noqa: E731
+    install.save("")
+    assert "without OUROBOROS_NETWORK_PASSWORD" in server_auth.get_network_auth_startup_warning("0.0.0.0")
+    assert not said(), "a healthy start has nothing to say about reading"
+    _damage(install.settings)
+    line = server_auth.get_network_auth_startup_warning("0.0.0.0")
+    assert "could not read its settings" in line and "without OUROBOROS_NETWORK_PASSWORD" not in line
+    assert len(said()) == 1
+    with install.start() as visitor:
+        assert [_ask(visitor) for _ in range(3)] == [200] * 3
+    assert len(said()) == 2, "once when it begins, not at every request"
+
+
+def test_the_closed_page_is_the_builtin_one_whatever_interface_is_chosen(install, tmp_path):
+    """A chosen interface's own sign-in page knows nothing of it: it would ask for a password nothing can check."""
+    from ouroboros.server_web import resolve_web_dir
+
+    (install.root / "state").mkdir(exist_ok=True)
+    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
+    install.settings.write_text("{", encoding="utf-8")
+    own = SimpleNamespace(custom_page=lambda _name: "<p>my own sign-in</p>", appearance_meta=lambda _headers: "",
+                          builtin_dir=resolve_web_dir(pathlib.Path(server_auth.__file__).resolve().parents[1]))
+    gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]), own)
+    with TestClient(gate, client=STRANGER, follow_redirects=False) as visitor:
+        for path in ("/", "/auth/login"):
+            page = visitor.get(path, headers={"accept": "text/html"})
+            assert server_auth.SIGN_IN_CLOSED in page.text and "my own sign-in" not in page.text, path
+        install.save("secret")
+        assert "my own sign-in" in visitor.get("/auth/login", headers={"accept": "text/html"}).text
 
 
 def test_a_running_server_goes_by_what_it_heard_not_by_an_older_kept_answer(install, monkeypatch):

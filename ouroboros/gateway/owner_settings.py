@@ -143,9 +143,8 @@ class SettingsDocumentUnreadable(SettingsPreconditionFailed, SettingsDocumentUnk
 
 
 UNREADABLE_SETTINGS_REFUSAL = (
-    "settings.json exists but could not be read as a settings document, so a write would replace what "
-    "it holds; nothing was written. Repair the file or restore a copy of it, then try again. Moving it away leaves "
-    "Ouroboros without its keys and its network password."
+    "Ouroboros could not read settings.json, so nothing was saved: saving would overwrite what it holds. Repair the file or "
+    "restore a copy of it, then try again. Do not move or delete it: the keys and the network password are in it."
 )
 
 

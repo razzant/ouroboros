@@ -108,17 +108,24 @@ def _keep_answer(digest: str) -> None:
         log.warning("The network sign-in could not keep its last answer in %s", _answer_path(), exc_info=True)
 
 
-def password_in_force(heard: str | None = None) -> str | None:
-    """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says.
+def password_in_force(heard: str | None = None) -> tuple[str | None, Exception | None]:
+    """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says; and
+    the failure where the settings were not read for it. An answer that was read and is not the one ``heard`` is kept.
 
     While the settings cannot be read the last answer decides, the one this server ``heard`` or an earlier one kept:
     who is signed in stays in, the same password signs in, an install that had none keeps its open door. None is the
     first start of this version where a password was in use."""
     try:
-        return password_digest(get_configured_network_password())
-    except Exception:
-        log.debug("The network password could not be read", exc_info=True)
-        return _kept_answer() if heard is None else heard
+        digest = password_digest(get_configured_network_password())
+    except Exception as exc:
+        return (_kept_answer() if heard is None else heard), exc
+    if digest != heard:
+        _keep_answer(digest)
+    return digest, None
+
+
+def _say_unread(failure: Exception) -> None:
+    log.warning("The settings could not be read: sign-in from the network goes by the last answer it kept", exc_info=failure)
 
 
 # Said on the sign-in page and at the start of a server that knows of a password and not which.
@@ -241,10 +248,18 @@ def validate_network_auth_configuration(bind_host: str) -> str | None:
 
 
 def get_network_auth_startup_warning(bind_host: str) -> str | None:
-    if is_loopback_host(bind_host) or (digest := password_in_force()):
+    if is_loopback_host(bind_host):
+        return None
+    digest, unread = password_in_force()  # asked at every start: the answer is kept before anybody visits
+    if unread is not None:
+        _say_unread(unread)
+    if digest:
         return None
     if digest is None:
         return SIGN_IN_CLOSED
+    if unread is not None:
+        return ("Ouroboros could not read its settings. It knew of no network password before, so access stays open to the "
+                "network until they can be read.")
     return (
         "Server is binding to a non-loopback host without OUROBOROS_NETWORK_PASSWORD. "
         "Access will stay open to the network until a password is configured."
@@ -504,7 +519,7 @@ async def _handle_login(scope: Scope, receive: Receive, send: Send, digest: str 
     if request.method == "GET":
         page, form = await _off_loop(functools.partial(
             _sign_in_page, served_ui, request.headers, request.query_params.get("next", "/"), closed,
-            selected=request.query_params.get("builtin") != "1"))
+            selected=not closed and request.query_params.get("builtin") != "1"))  # only the builtin page says why
         await HTMLResponse(page if page is not None else form, headers=_NO_STORE)(scope, receive, send)
         return
     if request.method != "POST":
@@ -746,7 +761,8 @@ class NetworkAuthGate:
         self.served_ui = served_ui
         self.widget_assets = WidgetAssetLeases()
         self._order: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> its resolution lock
-        self._answer: str | None = None  # the last answer heard, handed to the reader to be kept
+        self._answer: str | None = None  # the last answer heard
+        self._unread: Exception | None = None  # why it was not read this time; said once, when it begins
 
     async def _resolve(self) -> str | None:
         """The answer this scope is judged by (``password_in_force``), also the widget-asset epoch, resolved fresh
@@ -757,19 +773,23 @@ class NetworkAuthGate:
         clears it meanwhile cannot send a settings read onto the loop). Otherwise the settings document is read on
         the gate's reader thread while the loop goes on serving. One resolution at a time takes effect, in arrival
         order, under the serving loop's lock and together with the epoch it implies: an older read never lands
-        after a newer one, so the lease epoch never goes back. A changed answer is kept by the reader in the same
-        order, and no scope waits for that write."""
+        after a newer one, so the lease epoch never goes back. The reader keeps a changed answer in the same order."""
         loop = asyncio.get_running_loop()
         lock = self._order.get(loop)
         if lock is None:
             lock = self._order[loop] = asyncio.Lock()
         async with lock:
             env = os.environ.get(NETWORK_PASSWORD_KEY, "").strip()
-            digest = password_digest(env) if env else await _off_loop(functools.partial(password_in_force, self._answer))
-            if digest is not None and digest != self._answer:
-                self._answer = digest
-                with contextlib.suppress(RuntimeError):  # no thread can start: the next change is kept instead
-                    _READER.submit(functools.partial(_keep_answer, digest))
+            if env:
+                digest, unread = password_digest(env), None
+                if digest != self._answer:
+                    with contextlib.suppress(RuntimeError):  # no thread can start: the next change is kept instead
+                        _READER.submit(functools.partial(_keep_answer, digest))
+            else:
+                digest, unread = await _off_loop(functools.partial(password_in_force, self._answer))
+                if unread is not None and self._unread is None:
+                    _say_unread(unread)
+            self._answer, self._unread = digest, unread
             self.widget_assets.password_changed(digest or "")
         return digest
 
@@ -848,7 +868,7 @@ class NetworkAuthGate:
             next_url = _sanitize_next_url(_build_next_url(scope))
             custom, form = await _off_loop(functools.partial(
                 _sign_in_page, self.served_ui, request.headers, next_url, SIGN_IN_CLOSED if digest is None else "",
-                selected=not builtin_setup))
+                selected=digest is not None and not builtin_setup))
             if custom is not None:
                 response = RedirectResponse("/auth/login?" + urlencode({"next": next_url}), status_code=303,
                                             headers=_NO_STORE)
