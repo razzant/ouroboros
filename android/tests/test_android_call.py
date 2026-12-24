@@ -109,6 +109,7 @@ class AndroidCallTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="obo-rpc-") as directory:
             folder = Path(directory) / "out"
             folder.mkdir()
+            (folder / "video.mp4").write_bytes(b"an earlier copy")
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             listener.bind(str(Path(directory) / "socket"))
             listener.listen(1)
@@ -129,10 +130,10 @@ class AndroidCallTest(unittest.TestCase):
         self.assertEqual(files, {"video.mp4": source})
         self.assertEqual(asked, [(at, 2 * 1024 * 1024) for at in (0, 300, 600)])  # an older host has no limit of its own
 
-    def test_a_page_that_fails_leaves_no_partial_file(self):
+    def test_a_page_that_fails_leaves_the_earlier_file_and_no_partial_one(self):
         result, files, _asked = self.read_to(bytes(1000), 300, fail_at=600)
         self.assertEqual(result["error"]["message"], "provider gone")
-        self.assertEqual(files, {})
+        self.assertEqual(files, {"video.mp4": b"an earlier copy"})
 
     def test_output_takes_one_whole_read_and_nothing_else(self):
         for request in ({"method": "content.write", "params": {}}, {"method": "content.read", "params": []},
