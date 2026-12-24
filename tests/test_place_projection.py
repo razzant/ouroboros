@@ -535,7 +535,7 @@ def test_owner_bot_place_does_not_inherit_separate_bot_green_readiness_when_brid
     }), encoding="utf-8")
     (folder / "ui/icon.svg").write_text(SVG, encoding="utf-8")
     skill = load_skill(folder, tmp_path)
-    api = SimpleNamespace(_staged=SimpleNamespace())
+    api = SimpleNamespace(_staged=SimpleNamespace(search_adapters=[]))
     stage_contributions(api, skill, skill.content_hash)
     staged = api._staged
     expected_icon = icon_spec("ui/icon.svg", SVG)
