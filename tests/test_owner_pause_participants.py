@@ -380,14 +380,15 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
     # A reviewer recorded as unable to write is no writer to keep clear of; one without that record may be.
     assert review.endswith("it may still be running; never start a second writer over it")
     assert lines["- run run-critic (codex)"].endswith("no engine terminal observed yet: it may still be running")
-    assert 'delegate_start(retry_of="inv-wait") retrieves it without starting another' in lines["- start inv-wait"]
+    assert ('its start outcome is UNKNOWN; it may still be running; never start a second writer over it; '
+            'delegate_start(retry_of="inv-wait") retrieves it without starting another') in lines["- start inv-wait"]
     assert "custody holds no row for it now: its fate is UNKNOWN" in lines["- run run-missing"]
 
 
 def test_a_terminal_whose_output_custody_still_owes_is_not_reported_as_having_none(tmp_path, monkeypatch):
     """A stopped run whose retained output is still owed to collection says so; one that owes nothing does not."""
     from ouroboros import delegate_custody_current as current, store
-    from ouroboros.external_runs import episode_disclosure
+    from ouroboros.external_runs import episode_disclosure, held_run_lines, observe_task_runs
 
     _engine_offline(monkeypatch)
     _settled_run(tmp_path, "t", "run-owed")  # a retained terminal whose output was not collected yet
@@ -402,6 +403,14 @@ def test_a_terminal_whose_output_custody_still_owes_is_not_reported_as_having_no
     assert "no retained output recorded" not in owed
     none = lines["- run run-none (codex)"]
     assert "no retained output recorded" in none and "not collected yet" not in none
+    # A crash's or a restart's return reads the open rows alone: one the engine already ended is no running writer there.
+    row = {"task_id": "t", "route_id": "codex", "terminal_source": {"sha256": "a" * 64}}
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_custody("run-ended", {"run_id": "run-ended", **row, "terminal_state": "succeeded"}, state=current.HELD)
+        txn.put_custody("run-live", {"run_id": "run-live", "task_id": "t", "route_id": "codex"}, state=current.HELD)
+    said = held_run_lines(observe_task_runs(tmp_path, "t", request_stop=False)).splitlines()
+    assert sorted(filter(None, said)) == ["- run run-ended: ended (succeeded); its output awaits collection",
+                                          "- run run-live: running; never start a second writer over it"]
 
 
 def test_an_unreadable_store_a_record_without_a_list_and_a_long_list_are_disclosed(tmp_path, monkeypatch):
@@ -486,7 +495,8 @@ def test_a_budget_pause_resume_keeps_its_own_census_disclosure(tmp_path, monkeyp
             "be running; never start a second writer over it\n") in text
     # A run that ended waits for its output to be collected: nobody asked it to stop, and it writes nothing more.
     row["external_runs"] = {"runs": [{"run_id": "run-late", "state": "terminal", "stop_outcome": "awaiting_collection"},
-                                     {"run_id": "run-done", "state": "running", "terminal_state": "succeeded"},
+                                     {"run_id": "run-done", "state": "running", "terminal_state": "succeeded",
+                                      "terminal_source": {"sha256": "a" * 64}},
                                      {"run_id": "run-open", "state": "running"}]}
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 2.5}, {"reason": "hard_rail"}, messages)
     assert ("\n- run run-late: terminal; its output awaits collection\n- run run-done: ended (succeeded); its output awaits "

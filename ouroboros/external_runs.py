@@ -487,7 +487,8 @@ def held_run_lines(observation: Dict[str, Any]) -> str:
     for row in (row for row in observation.get("runs") or [] if isinstance(row, dict)):
         state, outcome = str(row.get("state") or ""), str(row.get("stop_outcome") or "")
         if state == EXTERNAL_RUNNING and row.get("terminal_state"):  # an open row whose engine terminal was observed
-            lines += f"\n- {_name(row)}: ended ({row['terminal_state']}); its output awaits collection"
+            lines += (f"\n- {_name(row)}: ended ({row['terminal_state']})"
+                      + ("; its output awaits collection" if row.get("terminal_source") else ""))
             continue
         lines += (f"\n- {_name(row)}: {state}" + ("; its output awaits collection" if outcome == "awaiting_collection" else
                                                   f" (stop outcome: {outcome})" if outcome else "")
@@ -520,9 +521,8 @@ def _participant_line(root: Any, task_id: str, row: Dict[str, Any], runs: Dict[s
         if decision := (pending.get(invocation, {}).get("resume_decisions") or {}).get(reader):
             from ouroboros.delegate_resume import risk_words
             return "; ".join([*facts, f"its start outcome is UNKNOWN; {may_run}", risk_words(decision)])
-        facts.append((f"no run is bound to start {invocation} yet: its start outcome is UNKNOWN; "
-                      + (may_run if foreign else
-                         f'delegate_start(retry_of="{invocation}") retrieves it without starting another'))
+        facts.append((f"no run is bound to start {invocation} yet: its start outcome is UNKNOWN; {may_run}"
+                      + ("" if foreign else f'; delegate_start(retry_of="{invocation}") retrieves it without starting another'))
                      if invocation and invocation in pending else
                      f"custody holds no row for it now: its fate is UNKNOWN; {may_run}")
         return "; ".join(facts)

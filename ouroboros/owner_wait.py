@@ -1035,7 +1035,7 @@ def owner_wait_ended_notice(ctx: Any, checkpoint: dict, reason: str = "timeout",
         from ouroboros.owner_quiz import quiz_states
 
         root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-        block = quiz_states(root, ctx.task_id).get(str((checkpoint or {}).get("quiz_id") or "")) or {}
+        block = quiz_states(root, ctx.task_id, strict=True).get(str((checkpoint or {}).get("quiz_id") or "")) or {}
         if stated := str(block.get("assumption") or "").strip():
             assumption = f"The assumption you stated with it: «{stated}»"
     except Exception:

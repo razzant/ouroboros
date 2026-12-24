@@ -239,7 +239,7 @@ def test_owner_wait_ended_notice_keeps_timeout_as_its_default(tmp_path, monkeypa
     assert timeout == owner_wait_ended_notice(ctx, checkpoint)
     assert "No owner answer arrived within 5 minutes" in timeout["content"]
     assert timeout["content"].endswith("The assumption you stated with it: «keep going».")
-    monkeypatch.setattr("ouroboros.owner_quiz.quiz_states", lambda *_: (_ for _ in ()).throw(OSError("store busy")))
+    monkeypatch.setattr("ouroboros.task_store.read_document", lambda *_a, **_k: (_ for _ in ()).throw(OSError("store busy")))
     unread = owner_wait_ended_notice(ctx, checkpoint)["content"]  # an unread record is no missing assumption
     assert "could not be read; no answer is not consent" in unread and "No assumption was recorded" not in unread
     ended = owner_wait_ended_notice(ctx, checkpoint, "not_answered", woke_by="task mail from peer-1")
