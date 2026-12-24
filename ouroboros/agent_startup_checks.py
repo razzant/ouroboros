@@ -1411,7 +1411,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
         claim_path = pending_path.with_name(f"pending_restart_verify.claimed.{os.getpid()}.json")
         try:
             os.rename(str(pending_path), str(claim_path))
-        except (FileNotFoundError, Exception):
+        except Exception:
             claimed_paths = list(pending_path.parent.glob(
                 f"{pending_path.stem}.claimed.*{pending_path.suffix}"
             ))

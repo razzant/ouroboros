@@ -185,7 +185,7 @@ def enqueue_evolution_task_if_needed() -> None:
         q.disable_evolution_authority("campaign_damaged" if damaged else "bare_flag_disabled",
                                       campaign_id=str(campaign.get("id") or ""))
         text, said = phrase("evolution_campaign_damaged", "Evolution stayed off: its saved campaign can't be read. Restore "
-                            "state/evolution_campaign.json from a copy, or delete that file and use /evolve start."
+                            "state/evolution_campaign.json from a copy or delete that file, then use /evolve start."
                             ) if damaged else phrase(
                             "evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
                             "campaign authority. Use /evolve start to begin a fresh campaign.")
