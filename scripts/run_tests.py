@@ -59,6 +59,10 @@ _DEFER_FALLBACK = ("the deferral could not select the other changes (their scan 
 # `-n`): inherited, it would make the battery's own controller take itself for a worker.
 _OUTER_WORKER_KEYS = ("PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID", "PYTEST_XDIST_WORKER_COUNT")
 _INTERRUPT_EXPORT_SEC, _INTERRUPT_TERM_SEC = 7, 2  # busy xdist workers already spend ~5 s in teardown
+# An xdist worker imports every module of its pass and keeps every test of it to the end. Of the whole suite (3,957 modules,
+# 106,625 tests) that was 1.75 GB a worker before its first test and up to 3 GB at the last, and the four of a 16 GB runner
+# met the memory guard more often than not (#6040).
+_PASS_MODULES = 2000
 # In a pass's evidence directory while its producer (tests/ci_evidence.py) has put no new journal there: the
 # results.json and events.jsonl an earlier session left describe no current one. Spelled once, here, where a
 # selected run sets it aside with an attempt's files; the producer and its readers take it from this file
@@ -364,8 +368,15 @@ def _retain_selected_evidence(root: pathlib.Path) -> None:
     print(f"=== selected: earlier evidence kept with suffix {suffix}", flush=True)
 
 
+def _parts(files) -> dict:
+    """The xdist pass of a selected run by label: whole, or in parts of at most ``_PASS_MODULES`` modules that run one after
+    another, each in workers of its own. Every part takes each n-th module, so that they last about as long."""
+    count = max(1, -(-len(files) // _PASS_MODULES))
+    return {f"parallel-{part + 1}" if part else "parallel": files[part::count] for part in range(count)}
+
+
 def _selected(args, evidence) -> int:
-    from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory, selection_passes
+    from ouroboros.preflight_inventory import inventory_problem, launch_args, read_inventory, repeat_pass, selection_passes
     from ouroboros.preflight_probe import probe_dir, record_admission, write_worker_probe
     from ouroboros.test_selection import select_tests
 
@@ -394,14 +405,15 @@ def _selected(args, evidence) -> int:
     identity = {"github": _github_identity(), "system": _system()}
     record = {**selection.record(), **identity}
     record["inventory"] = {}
-    record["outcomes"] = {"parallel": "skipped", "serial": "skipped"}
+    record["outcomes"] = dict.fromkeys((*_parts(selection.files), "serial"), "skipped")
     output = root / "selection.json"
     output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     print(f"=== selection evidence: {output}", flush=True)
     if args.defer_full and selection.tier == "full":
         fell_back = []
         selection = _defer_full(selection, fell_back)
-        record = {**selection.record(), **identity, "inventory": {}, "outcomes": record["outcomes"], "deferred_full": True,
+        outcomes = dict.fromkeys((*_parts(selection.files), "serial"), "skipped")
+        record = {**selection.record(), **identity, "inventory": {}, "outcomes": outcomes, "deferred_full": True,
                   **({"selection_problem": fell_back[0]} if fell_back else {})}
         output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     code, node = _node_lane(selection.node_tests) if selection.node_tests else _node_lane()  # (): its glob finds none
@@ -421,7 +433,11 @@ def _selected(args, evidence) -> int:
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(probe_dir(root)), previous)))
     try:
         probe = write_worker_probe(root)  # its admission is the one its pass reserves
-        for spec in selection_passes(selection, probe_module=probe, temp_root=root) if code == 0 or args.keep_going else []:
+        passes = selection_passes(selection, probe_module=probe, temp_root=root) if code == 0 or args.keep_going else []
+        if len(parts := _parts(selection.files)) > 1:
+            passes[:1] = [repeat_pass(spec, modules, label, alone=False, temp_root=root)
+                          for spec in passes[:1] for label, modules in parts.items()]
+        for spec in passes:
             command = [sys.executable, "-m", "pytest", *launch_args(spec.args),
                        "--ci-evidence-dir", str(root / spec.label)]
             if probe in command:

@@ -880,7 +880,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
     found = {}  # id -> (pass, why)
     original_phases, confirmed_phases, shared = {}, {}, set()
     calls = record["selection"]["calls"] = {}  # a zero here is a confirmed empty pass
-    for label in ("parallel", "serial"):
+    for label in dict.fromkeys((*outcomes_by_lane, "parallel", "serial")):  # each pass the run named (_parts), and these two
         outcome = outcomes_by_lane.get(label)
         inventory = inventories[label] if isinstance(inventories.get(label), dict) else {}
         session = read_session(evidence / label, session_id=inventory.get("session"))
@@ -1164,7 +1164,7 @@ def command_attribute(args) -> int:
 def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: str = "", attempt: str = "",
                       recheck_unselected: bool = False) -> dict[str, str]:
     """Return passed/xfailed for settled exact IDs, kept for reported or (by default) untouched live IDs; recheck the rest.
-    XFAIL needs both CLI passes' terminal, inventory-bound public coverage to rule out a second test with that ID."""
+    XFAIL needs every CLI pass's terminal, inventory-bound public coverage to rule out a second test with that ID."""
     selection = _read_json((evidence := Path(evidence)) / "selection.json")
     outcome_by_pass = selection.get("outcomes") if isinstance(selection, dict) else None
     wanted, passed, xfailed, spoiled, reported, seen_in_passes = set(ids), set(), set(), set(), set(), Counter()
@@ -1191,7 +1191,7 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
         spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
         reported |= names
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
-               if node not in xfailed or ({"parallel", "serial"} <= covered.keys() and seen_in_passes[node] == 1
+               if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
     ran = {node.split("::", 1)[0] for node in reported}
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (
