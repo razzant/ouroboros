@@ -56,7 +56,7 @@ class UnidentifiedRouteWithheld(OllamaRouteUnsettledError):
 
 def store_checked(root: Any = None) -> Mapping[str, Any]:
     """The store for a DECISION (a send's admission, the migration snapshot, a retirement, Settings' facts):
-    ``{}`` only where there is none (``read_json_strict``). One that exists and cannot be read raises an
+    ``{}`` where there is none, and where a damaged one starts anew. One that was not read raises its
     ``OSError``: the decision defers with it and never proceeds on an imagined empty store.
     Observation writers keep the lenient shared read (``_store``): a mark that cannot be stored tells again."""
     from ouroboros import capability_evidence as ce
@@ -66,7 +66,7 @@ def store_checked(root: Any = None) -> Mapping[str, Any]:
     try:
         return json_snapshot(path, strict=True) or {}
     except (OSError, ValueError):
-        return read_json_strict(path) or {}
+        return read_json_strict(path, anew=True) or {}
 
 
 def _wire_path(path: str) -> str:

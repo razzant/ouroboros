@@ -96,7 +96,8 @@ def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Di
         sig = _stat_sig(path.stat())
         if cached is not None and cached[0] == sig:
             return copy.deepcopy(cached[1])
-        raw = read_json_strict(path) or {}  # one a power loss emptied lost what was said in it: that is not "nothing said"
+        if (raw := read_json_strict(path)) is None:
+            raise FileNotFoundError(path)
         if raw.get("schema_version") != SCHEMA_VERSION or not isinstance(raw.get("routes"), dict):
             raise JsonDamaged(f"{path} is not a store of version {SCHEMA_VERSION}")
     except FileNotFoundError:

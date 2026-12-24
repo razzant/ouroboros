@@ -121,10 +121,10 @@ def test_a_stale_unrelated_snapshot_never_revives_an_older_image_no(tmp_path):
     assert "observed-route" in ce._read(root)["main_windows"]
 
 
-@pytest.fixture(params=["busy", "not read", "damaged"])
+@pytest.fixture(params=["busy", "not read"])
 def held(request, tmp_path, monkeypatch):
     """A store nobody may save to now: another process holds its sidecar (the bounded wait is shortened for the test),
-    a writer's own read of it fails, or its bytes are no store any more."""
+    or a writer's own read of it fails."""
     root = tmp_path / "store"
     monkeypatch.setattr(ce, "_STORE_LOCK_WAIT_SEC", 0.2)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
@@ -134,11 +134,9 @@ def held(request, tmp_path, monkeypatch):
     if request.param == "busy":
         fd = acquire_exclusive_file_lock(sidecar, timeout_sec=1)
         assert fd is not None
-    elif request.param == "not read":
+    else:
         monkeypatch.setattr(pathlib.Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
                             if self == path else real(self, *a, **k))
-    else:
-        path.write_bytes(path.read_bytes()[:-2])
     yield SimpleNamespace(root=root, before=path.read_bytes(), ack=ack)
     if fd is not None:
         release_exclusive_file_lock(sidecar, fd)
@@ -169,13 +167,14 @@ def test_best_effort_observations_skip_a_store_they_cannot_save_to_without_faili
     assert _thread_lock_free()  # each refused acquire gave the process lock back
 
 
-def test_a_store_a_power_loss_emptied_is_a_new_one(tmp_path):
-    """There is nothing in it to protect; a decision reads it as no store and the next observation makes one."""
+@pytest.mark.parametrize("damaged", [b"\0" * 64, b'{"probes": {"fp": {"sta'])
+def test_a_damaged_store_starts_anew(tmp_path, damaged):
+    """What was measured in it is gone and is measured again; held for its sake, a local model would never be asked again."""
     from ouroboros.llm_ollama_guard import store_checked
 
     path = ce._store_path(tmp_path)
     path.parent.mkdir(parents=True)
-    path.write_bytes(b"\0" * 64)
+    path.write_bytes(damaged)
     assert store_checked(tmp_path) == {}
     assert ce._store_evidence(tmp_path, "probes", "fp", {"status": "confirmed"}) is True
     assert store_checked(tmp_path)["probes"]["fp"]["status"] == "confirmed"
