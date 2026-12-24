@@ -190,6 +190,27 @@ def _without_prose(value):
     return [_without_prose(item) for item in value] if isinstance(value, list) else value
 
 
+@pytest.mark.parametrize("profile", ["readonly", "acting"])
+def test_a_helpers_finish_offers_only_what_its_ending_has(tmp_path, profile):
+    """A helper reports to its parent. Silence, a gist for my human, folded words, a review's choice and whose work the
+    final is about belong to a root's ending: the helper's form shows none of them, in no field and no sentence. A call
+    that sends one all the same is answered by the tool as before, never refused as an unknown argument."""
+    from ouroboros.tools.control import GIST_RULE
+
+    registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
+    whole = registry.get_schema_by_name("finish_task")["function"]
+    registry._ctx.task_constraint = _PROFILES[profile]
+    form = registry.get_schema_by_name("finish_task")["function"]
+    assert set(whole["parameters"]["properties"]) - set(form["parameters"]["properties"]) == {
+        "pending_review", "about_work", "silent", "summary", "fold_read"}
+    assert "silent" in whole["description"] and GIST_RULE in whole["description"]
+    said = json.dumps(form)
+    assert not [word for word in ("silent", "summary", "gist", "reviewers", "\\n\\n\\n") if word in said], said
+    assert "a child reports to its parent" in said and "stop: a step is still open" in said
+    result = registry.execute_result("finish_task", {"action": "finish", "answer": "Done.", "summary": "What it did."})
+    assert "unsupported argument" not in result.text, result.text
+
+
 @pytest.mark.parametrize("profile", sorted(_PROFILES))
 def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_path, profile):
     from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom

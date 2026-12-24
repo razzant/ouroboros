@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json  # noqa: F401
 import logging
 import os  # noqa: F401
@@ -346,6 +347,20 @@ def _finish_task_entry() -> ToolEntry:
                 "this gist and the address in place of those rows until a page seals them. My human's words stay "
                 "whole.")},
         }, "required": ["action"]}}, _finish_task)
+
+
+def helper_finish_schema(schema: dict) -> dict:
+    """finish_task as a helper reads it: without the five fields that only a root's ending has and the passages of the
+    lead about them, so its form offers nothing its call would be refused. A call that still sends one is answered as before."""
+    schema = copy.deepcopy(schema)
+    fields = schema["parameters"]["properties"]
+    for name in ("pending_review", "about_work", "silent", "summary", "fold_read"):
+        fields.pop(name, None)
+    fields["rationale"]["description"] = "Required for a stop: what remains, whose step it is, why I end now. My human sees it on the task row."
+    for passage, instead in ((" " + _FINISH_SILENCE, ""), ("\n\n" + GIST_RULE, ""), (
+            "Neither summary nor words beside the call are the answer.", "Words beside the call are not the answer.")):
+        schema["description"] = schema["description"].replace(passage, instead)
+    return schema
 
 
 def _route_inspection_tool_entries() -> List[ToolEntry]:
