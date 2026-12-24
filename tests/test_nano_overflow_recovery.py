@@ -1034,6 +1034,45 @@ def test_a_work_at_its_wall_outlives_an_end_of_the_asked_request_that_is_no_word
         assert [row.mode for row in sent[-2:]] == ["nano", "nano"] and _whole(sent[-1], 4) == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize("covered", [True, False], ids=["it-covers-the-smaller-one", "it-covers-neither"])
+def test_the_price_of_the_whole_request_opens_no_card_while_a_smaller_one_follows(long_work, cards, covered):
+    """The same word about the price, in a work that can ask my human. The money left covers the round's request in Nano: it
+    goes out, and nobody is asked. It covers neither: then one card opens, on the smaller one, and it is that one my human
+    pays for and has sent again."""
+    work = long_work.begin(300_000)
+
+    def turn(size, _kwargs):
+        nano = work.sent[-1].mode == "nano"
+        if size + (8_192 if nano else 65_536) > 300_000 or nano and not covered and not cards:
+            _no_money()
+
+    sent = work.live(turn, *work.readings(4, size=199_000), loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert cards == ([] if covered else ["primary"]) and [row.mode for row in sent[-2:]] == ["nano", "nano"]
+    assert [row.mode for row in sent[4:]].count("nano") == (2 if covered else 3)
+
+
+@pytest.mark.parametrize("window,preferred,words,chosen", [(300_000, "nano", 50_000, True), (80_000, "max", 8_000, True), (300_000, "max", 30_000, False)],
+                         ids=["a-nano-i-chose", "a-small-window", "a-request-cut-to-fit"])
+def test_a_price_is_a_price_where_the_size_is_no_question(long_work, window, preferred, words, chosen):
+    """Nano is the shortest form a work has, and a request whose tool results stepped aside fits in Low. There an answer that the
+    money left does not cover the request is no word about its size: the work ends on it, takes no other form, and no message
+    of my human's leaves the view for it."""
+    work = long_work.begin(window, preferred)
+
+    def turn(size, _kwargs):
+        if text := {1: "alpha ", 2: "bravo "}.get(len(work.sent)):
+            work.incoming.put({"text": text * words, "msg_id": text})
+        if work.refused:
+            _no_money()
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    with pytest.raises(AssertionError, match="never asked for"):
+        work.live(turn, *look, *work.readings(3, chosen, size=window if chosen else 200_000), loop_world.DONE)
+    assert all(row.text.count("alpha ") >= words and row.text.count("bravo ") >= words for row in work.sent[2:])
+    assert work.refused and work.ctx._accumulated_usage["_last_llm_error_kind"] == "quota_exhausted"
+    assert ("nano" in {row.mode for row in work.sent if "[PROVIDER_UNAVAILABLE]" not in row.text}) is chosen
+
+
 def test_a_server_that_counts_exactly_only_the_second_time_has_refused_by_its_own_word(long_work, monkeypatch):
     """The built-in server was busy when this host asked for the count, so an estimate stopped the request; asked with the same
     request again it counts, and refuses before anything is sent. That is the refusal the reads I chose wait for: the shown
