@@ -20,7 +20,7 @@
 - **Lifetime** — every row's Retention cell starts with its class: `[record]` (kept as
   history or authority), `[bounded]` (cannot grow with work: overwritten, capped or rotated)
   or `[disposable: <module.function>]` (a copy, cache or scratch, and the production function
-  that retires it; `none` while nothing does) and, for the server's five retirers, the hold it reports:
+  that retires it; `none` while nothing does) and, for the five retirers, the hold it reports:
   what a pass keeps is a typed fact `{class, count, example, since}` on its `job:<name>` row
   (`maintenance_jobs.record_pass`, written only when it changed; Storage and the mind's `storage` fact
   read it; `storage_removers.PASS_JOBS`). `tests/test_persistence_lifetimes.py` resolves every retirer,
