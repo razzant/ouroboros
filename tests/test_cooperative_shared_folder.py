@@ -15,7 +15,7 @@ import pytest
 
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import read_document
-from ouroboros.tools.control_delegation import SHARED_WORKSPACE, ensure_cooperative_shared_root as shared_root
+from ouroboros.tools.control_delegation import COOPERATIVE_WORKSPACE, ensure_cooperative_shared_root as shared_root
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._shared import configure_test_subagent
 
@@ -166,11 +166,11 @@ def test_a_work_begun_before_addresses_were_kept_keeps_its_folder(place, episode
         row = {**helper, "task_constraint": {**helper["task_constraint"], "write_root": str(root)}}
         write_task_result(place / "data", f"helper-{number}", "completed",
                           **{k: v for k, v in row.items() if k not in ("task_id", "status")})
-    assert SHARED_WORKSPACE not in read_document(place / "data", FIRST)
+    assert COOPERATIVE_WORKSPACE not in read_document(place / "data", FIRST)
     _continue(place, "continued-root", episode)
     answer = shared_root(_worker(place, "continued-root"), "continued-root")
     if found == 1:
-        assert answer == str(folder) == read_document(place / "data", FIRST)[SHARED_WORKSPACE]
+        assert answer == str(folder) == read_document(place / "data", FIRST)[COOPERATIVE_WORKSPACE]
     else:  # the bug had already split this work: which folder goes on is the mind's choice
         assert answer.startswith("⚠️ COOP_WORKSPACE_ERROR") and str(folder) in answer and str(second) in answer
     assert _folders(place) == [folder.name, second.name][:found]

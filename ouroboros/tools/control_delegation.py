@@ -24,7 +24,7 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 
 # The address of the ONE from-scratch git tree a work's cooperative helpers share, on the work's first record.
-SHARED_WORKSPACE = "shared_workspace"
+COOPERATIVE_WORKSPACE = "cooperative_workspace"
 _MINT_LOCK = threading.Lock()  # helpers of one response are scheduled at once: the first mints, the others find its tree
 
 
@@ -700,7 +700,7 @@ def profile_from_task_constraint(task_constraint: Dict[str, Any]) -> str:
 def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = None) -> str:
     """The ONE shared from-scratch git tree of a work's cooperative acting helpers: minted by the first of them
     (``genesis_project.provision_genesis_project``, a durable standalone repo under the projects root, outside
-    repo/ and data/), its address then kept on the work's first record (``SHARED_WORKSPACE``). Every later wave
+    repo/ and data/), its address then kept on the work's first record (``COOPERATIVE_WORKSPACE``). Every later wave
     reads it there, whichever worker schedules it and under a Continue's new root too. Children write into it via
     ``write_surface=external_workspace``; deeper descendants inherit it through ``parent_workspace_root``.
     Returns the tree path, or a ``⚠️`` error string for the LLM.
@@ -745,8 +745,7 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
 
 
 def _coop_error(why: str) -> str:
-    return (f"⚠️ COOP_WORKSPACE_ERROR: {why}; pass write_root explicitly (any Git folder with a commit) or schedule "
-            "read-only children.")
+    return f"⚠️ COOP_WORKSPACE_ERROR: {why}; pass write_root explicitly or schedule read-only children."
 
 
 def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
@@ -768,7 +767,7 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
         record = read_document(data_dir, work_id) or {}
     if not record:
         raise LookupError(f"no stored record of work {work_id!r}")
-    shared = str(record.get(SHARED_WORKSPACE) or "")
+    shared = str(record.get(COOPERATIVE_WORKSPACE) or "")
     if not shared:
         granted, episodes = {}, continuation_ancestry(data_dir, root_id)
         for episode in dict.fromkeys((work_id, *reversed(episodes))):
@@ -797,7 +796,7 @@ def _keep_shared_tree(data_dir: Any, work_id: str, path: str) -> str:
     from ouroboros.task_store import patch_document
 
     return str(patch_document(data_dir, work_id, lambda current: (
-        {**current, SHARED_WORKSPACE: path} if current and not current.get(SHARED_WORKSPACE) else None))[SHARED_WORKSPACE])
+        {**current, COOPERATIVE_WORKSPACE: path} if current and not current.get(COOPERATIVE_WORKSPACE) else None))[COOPERATIVE_WORKSPACE])
 
 
 def resolve_cooperative_write_root(

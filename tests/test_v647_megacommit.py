@@ -323,9 +323,9 @@ def _cooperative_work(tmp_path, monkeypatch, work_id):
 
 def _kept_address(data, work_id):
     from ouroboros.task_store import read_document
-    from ouroboros.tools.control_delegation import SHARED_WORKSPACE
+    from ouroboros.tools.control_delegation import COOPERATIVE_WORKSPACE
 
-    return read_document(data, work_id).get(SHARED_WORKSPACE)
+    return read_document(data, work_id).get(COOPERATIVE_WORKSPACE)
 
 
 def test_ensure_cooperative_shared_root_mints_git_tree(tmp_path, monkeypatch):

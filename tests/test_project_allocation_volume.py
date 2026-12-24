@@ -552,7 +552,7 @@ def test_cooperative_workspace_refuses_a_missing_case_alias_before_git(allocatio
     write_task_result(data, "root", "running", root_task_id="root")
     result = control_delegation.ensure_cooperative_shared_root(SimpleNamespace(task_id="root", drive_root=data), "root")
     assert result.startswith("⚠️ COOP_WORKSPACE_ERROR:") and "WorkRootUnavailable" in result
-    assert not root.exists() and control_delegation.SHARED_WORKSPACE not in read_document(data, "root") and not git_calls
+    assert not root.exists() and control_delegation.COOPERATIVE_WORKSPACE not in read_document(data, "root") and not git_calls
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="managed execution requires a POSIX host")
