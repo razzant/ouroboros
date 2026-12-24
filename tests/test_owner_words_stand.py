@@ -98,7 +98,8 @@ PRESS = {"task_id": "desk0001", "card_id": "card_3a3b3c3d3e3f4041", "request_id"
     ("after lunch", {"text": "after lunch", "late_answer": {"task_id": "t9", "quiz_id": "q7", "answer_snapshot": {
         "task_id": "t9", "quiz": {**ASKED, "answered_after_terminal": True, "answered_index": 0, "comment": "after lunch"}}}}),  # late
     ("no ice", {"text": "Tea\nnote: no ice", "card_press": PRESS}),  # a form's typed field on a living card
-    ("no ice", {"text": "no ice", "kind": "card_input"}),  # the same card in the older forms of its row
+    # The same press in the older forms of its row: by the card's id alone (its fields are read from the card), and without a kind.
+    ("no ice", {"text": "Tea\nnote: no ice", "kind": "card_input", "msg_id": f"card_input:{PRESS['card_id']}:r1"}),
     ("no ice", {"text": "no ice", "card_delivery": {"card_id": PRESS["card_id"], "request_id": "r1"}}),
     ("(file only)", {"text": "(file only)", "text_placeholder": True}),  # a file alone
     (None, {"text": "", "context_source_ref": {"kind": "event", "id": "e1"}}),  # no word at all: the host's frame
@@ -106,9 +107,14 @@ PRESS = {"task_id": "desk0001", "card_id": "card_3a3b3c3d3e3f4041", "request_id"
             "quiz": {**ASKED, "state": "closed", "closed_actor": "owner"}}),  # a card they closed without an answer
 ], ids=["press", "late press", "form", "old form", "older form", "file", "frame", "closed"])
 def test_a_row_that_is_more_than_words_closes_only_by_name(tmp_path, words, row):
+    from ouroboros.card_store import _card_path
     from ouroboros.dialogue_provenance import render_row_text
 
     _install(tmp_path)
+    card = _card_path(tmp_path, PRESS["card_id"])
+    card.parent.mkdir(parents=True, exist_ok=True)
+    card.write_text(json.dumps({"card_id": PRESS["card_id"], "task_id": "desk0001", "title": "Tea", "submissions": [
+        {"request_id": "r1", **PRESS["submission"]}]}), encoding="utf-8")
     row = say(tmp_path, 30, row["text"], **{key: value for key, value in row.items() if key != "text"})
     ctx = ctx_for(tmp_path, "close001")
     read_rows(ctx, 1, row, row)
@@ -216,7 +222,7 @@ def test_an_offer_that_would_close_a_message_without_a_word_about_it_is_refused(
     refused = write(ctx, "decision", target_id=offer, accepted=True, reason="true") if door == "decision" else tell(ctx, text="Seen.", **take)
     # An offer written since keeps the page's quote itself, and so does my own telling; an old one taken by a decision keeps none.
     hidden = [_addr(old)] if (door, offered) == ("decision", "before the rule") else []
-    assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "closes_untold", [_addr(his), *hidden])
+    assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "hides_untold", [_addr(his), *hidden])
     assert sha(his) in open_in(tmp_path, room) and store.holder_of(page) is None
     if door == "telling":  # named by the call that takes the offer, it is told by it
         done = tell(ctx, text="Seen; the gate stays shut.", told=tag(his), **take)
@@ -405,6 +411,10 @@ def test_a_whole_quote_stays_in_view_through_every_level_until_named(tmp_path, t
     third = tell(ctx, text="All of it; Mondays are settled.", over=[holder], told=tag(full))["node_id"]
     text = story_of(tmp_path)[1]
     assert kept_line(full2) in block(text, third) and full["text"] not in text
+    read(ctx, call_id="t", node_id=third)
+    fourth = tell(ctx, text="And once more.", over=[third])["node_id"]  # what the third told does not come back through it
+    text = story_of(tmp_path)[1]
+    assert kept_line(full2) in block(text, fourth) and full["text"] not in text
 
 
 def test_a_part_of_a_message_that_still_stands_is_no_loss(tmp_path):
@@ -454,7 +464,7 @@ def test_an_offer_over_an_account_chosen_anew_does_not_hide_what_the_account_kep
     read(ctx, call_id="offer", node_id=offer)
     if door == "decision":
         refused = write(ctx, "decision", target_id=offer, accepted=True, reason="true")
-        assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "closes_untold", [_addr(second)])
+        assert (refused["ok"], refused["reason"], refused["untold"]) == (False, "hides_untold", [_addr(second)])
         offer = account  # the way the refusal gives: my own telling over what the offer names
         read(ctx, call_id="account", node_id=account)
     top = tell(ctx, text="Both pages.", over=[offer], **({"accept": [offer], "reason": "true"} if door == "telling" else {}))["node_id"]

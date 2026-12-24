@@ -25,8 +25,8 @@ from ouroboros.dialogue_provenance import quote_parts, row_author
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import utc_now_iso
 
-CLOSES_UNTOLD = ("Nothing was written: once taken, the offer closes messages of my human's neither quoted whole in it nor named "
-                 "here; write my own telling over the same rows and records, with told")  # ``memory_coverage.claims``
+HIDES_UNTOLD = ("Nothing was written: once taken, the offer takes from view messages of my human's neither whole in it nor named "
+                "here; write my own telling over the same rows and records, with told")  # ``memory_coverage.claims``
 
 # --- the store, the room, the reply --------------------------------------------------------------
 

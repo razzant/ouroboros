@@ -42,7 +42,7 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import read_revision, record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
-from ouroboros.tools.chronicle_coverage import (CLOSES_UNTOLD, _arg_error, _expand, _published, _quote_resolver, _refused, _room,
+from ouroboros.tools.chronicle_coverage import (HIDES_UNTOLD, _arg_error, _expand, _published, _quote_resolver, _refused, _room,
                                                 host_stamp, opening_refs, page_room_label)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
@@ -341,7 +341,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         root, author, lineage, [*sorted_rows[coverage.READ], *sorted_rows[coverage.GIST], *offered], quotes=quotes, told=told,
         held=held_records, unread=sorted_rows[coverage.UNREAD])
     if loose := [each for each in offered if each in standing]:
-        return _refused(ctx, "closes_untold", CLOSES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
+        return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
     taken = [each for each in taken if each not in offered]
     for room, entries in _by_room(taken).items():
         rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])

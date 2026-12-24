@@ -75,7 +75,7 @@ from ouroboros.tool_capabilities import result_window, tool_result_limit
 from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.chronicle_coverage import (  # noqa: F401  (the tool's import surface: the fallback writer, tests)
-    CLOSES_UNTOLD, _NotActivated, _activated, _arg_error, _existing_store, _expand, _failure, _not_activated, _page_covers_hint,
+    HIDES_UNTOLD, _NotActivated, _activated, _arg_error, _existing_store, _expand, _failure, _not_activated, _page_covers_hint,
     _published, _quote_resolver, _refused, _reply, _room, _root, check_quotes, host_stamp, opening_refs, page_covers,
     page_room_label, record_left)
 from ouroboros.tools.chronicle_telling import write_telling
@@ -254,7 +254,7 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
                             "is accepted only by a focus that read it; read it with memory_read(node_id=…) first",
                             conflict_ids=[item["id"] for item in unread], left={"unread": unread})
         if loose := claims(root, pending, row_lineage(root)):
-            return _refused(ctx, "closes_untold", CLOSES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
+            return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
     if not several:
         result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
         return _published(ctx, result, effect=receipts.fold_receipt(
