@@ -447,7 +447,8 @@ def child_source_hint(exc: BaseException, *, operation: str = "in_place", own_ta
     source, which may lie in this work's own task drive ``own_task_drive``: ``validate_workspace_root``), ``in_place``
     (a child writing the folder itself) or ``delegated`` (a delegated writer, whose results land in the folder); else
     ``""``: every other refusal keeps its own text."""
-    if (git_root := getattr(exc, "git_root", "")) and operation != "delegated":
+    git_root = getattr(exc, "git_root", "")
+    if git_root and git_root == git_root.strip() and operation != "delegated":  # a call's folder is read without its outer spaces
         if held := exc.git_root_holds:  # a home under Git, say: its root is no folder a child can take
             return f". {git_root} overlaps the {held}, so no writing child takes it; a repository of its own (git init) makes the folder a root."
         takes = (f"A worktree child copies the whole repository: workspace_root={git_root}" if operation == "copy" else
