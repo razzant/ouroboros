@@ -353,9 +353,11 @@ def test_the_light_models_own_words_are_no_reading(reply):
     clean verdict, and a FAIL that lost its weight was a passing note. A refusal word inside a finding is a finding."""
     words = "The lock is dropped on the error path; I would not ship this."
     assert canonicalize_session_verdict(words, conformance_passed=False, llm=FakeLLM(reply=reply))[:2] == (words, "unparsed")
-    kept = '[{"item": "UNEXTRACTABLE path", "verdict": "FAIL", "severity": "critical", "reason": "a race"}]'
-    assert canonicalize_session_verdict(words, conformance_passed=False, llm=FakeLLM(reply=kept))[:2] == (
-        kept, "light_model_extraction")
+    kept = {"item": "UNEXTRACTABLE path", "verdict": "FAIL", "severity": "critical", "reason": "a race"}
+    for rows in ([kept], [kept, {"item": "docs", "verdict": "FAIL", "reason": "its weight is lost"}]):  # as in its own list
+        reply = json.dumps(rows)
+        assert canonicalize_session_verdict(words, conformance_passed=False, llm=FakeLLM(reply=reply))[:2] == (
+            reply, "light_model_extraction")
 
 
 def test_words_around_a_fenced_list_go_to_the_light_model_and_stay_words_without_it():
