@@ -8,6 +8,7 @@ pending review. Scripts execute via ``skill_exec``; extensions load through
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -708,15 +709,19 @@ def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoG
         return outcome
     if not requested_keys and not requested_permissions:
         return outcome
-    save_skill_grants(
-        drive_root,
-        skill.name,
-        requested_keys,
-        content_hash=skill.content_hash,
-        requested_keys=requested_keys,
-        granted_permissions=requested_permissions,
-        requested_permissions=requested_permissions,
-    )
+    try:
+        save_skill_grants(
+            drive_root,
+            skill.name,
+            requested_keys,
+            content_hash=skill.content_hash,
+            requested_keys=requested_keys,
+            granted_permissions=requested_permissions,
+            requested_permissions=requested_permissions,
+        )
+    except OSError:  # nothing is granted: what admitted these files stands, and the page asks for the rest
+        log.warning("The grants of %s could not be saved", skill.name, exc_info=True)
+        return outcome
     return AutoGrantOutcome(
         granted=True,
         requested_keys=requested_keys,
@@ -728,7 +733,7 @@ def auto_grant_if_enabled(drive_root: pathlib.Path, skill: LoadedSkill) -> AutoG
 
 def _safe_listdir(root: pathlib.Path, *, strict: bool = False) -> List[pathlib.Path]:
     try:
-        return sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+        return sorted(p for p in root.iterdir() if not p.name.startswith(".") and not _no_folder(p))
     except OSError as exc:
         if strict:
             raise
@@ -740,12 +745,23 @@ def _safe_listdir(root: pathlib.Path, *, strict: bool = False) -> List[pathlib.P
 
 
 def _mode(path: pathlib.Path) -> int:
-    """``st_mode`` of ``path``, 0 when it is absent; any other failure (a permission fault) raises: ``Path.is_file``
-    answers False for one on Python 3.14."""
+    """``st_mode`` of ``path``, 0 when nothing is there, a link that leads only to itself included; any other failure
+    (a permission fault) raises: ``Path.is_file`` answers False for one on Python 3.14."""
     try:
         return path.stat().st_mode
-    except (FileNotFoundError, NotADirectoryError):
-        return 0
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return 0
+        raise
+
+
+def _no_folder(path: pathlib.Path) -> bool:
+    """Whether there is no folder at ``path``. One that cannot be asked, behind a closed folder, is not absent: the walk
+    names it, and costs no other skill its place."""
+    try:
+        return not stat.S_ISDIR(_mode(path))
+    except OSError:
+        return False
 
 
 def _looks_like_skill_dir(path: pathlib.Path) -> bool:
@@ -882,7 +898,7 @@ def _walk_skill_packages(
         return _sanitize_skill_name(path.name) == selected_manifestless_name
 
     out: List[pathlib.Path] = []
-    if claim_name is None and not root.is_dir():
+    if claim_name is None and _no_folder(root):
         return out
     if _looks_like_skill_dir(root):
         # Back-compat: OUROBOROS_SKILLS_REPO_PATH may point at one skill.
@@ -981,7 +997,7 @@ def _skill_location_inventory(
             candidate = pathlib.Path(row["path"]).expanduser().resolve()
         except OSError:
             continue
-        if candidate.is_dir():
+        if not _no_folder(candidate):
             roots.append((candidate, True))
 
     def walk() -> tuple[_SkillLocationCandidate, ...]:
@@ -993,8 +1009,9 @@ def _skill_location_inventory(
                                             include_manifestless_root=include_manifestless_root,
                                             excluded_manifestless_children=excluded_children, listdir=listdir)
             if include_manifestless_root and packages != [root]:  # a connected folder's .agents/skills, as its catalog
-                packages += standard_skill_dirs(root, {_sanitize_skill_name(path.name) for path in packages},
-                                                listdir=listdir or _safe_listdir)
+                packages += standard_skill_dirs(
+                    root, {_sanitize_skill_name(path.name) for path in packages},
+                    skills_in=lambda folder: [p for p in (listdir or _safe_listdir)(folder) if _looks_like_skill_dir(p)])
             for entry in packages:
                 try:
                     resolved = entry.resolve()
