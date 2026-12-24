@@ -58,11 +58,11 @@ class _RoutedOut(RuntimeError):
 class _Refused:
     """An HTTP 200 whose JSON is the provider's error."""
 
-    def __init__(self, error):
-        self.error = error
+    def __init__(self, error, **outer):
+        self.body = {**outer, "error": error}
 
     def model_dump(self):
-        return {"error": copy.deepcopy(self.error)}
+        return copy.deepcopy(self.body)
 
 
 def _other_step():
@@ -169,15 +169,17 @@ def test_a_models_name_is_no_reason_and_the_named_field_beside_it_is(evidence_ro
         assert len(sent) == 1 and not _store(evidence_root)  # not sent again without its reasoning, nothing learned
 
 
-@pytest.mark.parametrize("beside", [{"status": "INVALID_ARGUMENT"}, {"status_code": None}])
-def test_a_word_beside_the_number_of_an_answer_hides_nothing(evidence_root, tmp_path, beside):
-    """An HTTP 200 whose body carries the refusal: its number says it is one, a textual or empty field says nothing."""
+@pytest.mark.parametrize(("outer", "inner"), [
+    ({}, {"status": "INVALID_ARGUMENT"}), ({}, {"status_code": None}), ({"status": 200}, {})])
+def test_a_word_or_a_200_beside_the_number_of_a_refusal_hides_nothing(evidence_root, tmp_path, outer, inner):
+    """An HTTP 200 whose body carries the refusal: its number says it is one, the other fields say nothing."""
     sent = []
 
     def create(**candidate):
         sent.append(copy.deepcopy(candidate))
         if "temperature" in candidate:
-            return _Refused({**beside, "code": 400, "message": "Unsupported parameter: temperature", "param": "temperature"})
+            return _Refused({**inner, "code": 400, "message": "Unsupported parameter: temperature",
+                             "param": "temperature"}, **outer)
         return _Response()
 
     _run(create, _review_payload(), tmp_path, "worded")

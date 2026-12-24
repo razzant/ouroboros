@@ -222,7 +222,8 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
     body = received if isinstance(received, Mapping) else {}
     node = body.get("error") if isinstance(body.get("error"), Mapping) else body
     transport = (getattr(error, "status_code", None), getattr(response, "status_code", None))
-    status = next(_stated(*({"status_code": value} for value in transport), body, node), None)
+    stated = _stated(*({"status_code": value} for value in transport), body, node)
+    status = next((value for value in stated if not 200 <= value < 300), None)  # a 2xx carried the refusal here
     status_conflict = len(_status_claims(transport, body, node)) > 1
     original = _refusal_text(error, received, body, node)
     message = original.lower()
