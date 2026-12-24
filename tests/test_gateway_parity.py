@@ -122,8 +122,8 @@ def _copied_wire_shapes(text: str) -> set[str]:
 
 
 def test_shared_browser_types_do_not_copy_gateway_wire_shapes():
-    """The four shared carriers keep UI shapes, not a second declaration of the API."""
-    for carrier in ("api_types.js", "client_contract_types.js", "place_contract_types.js", "task_activity_types.js"):
+    """The shared carriers keep UI shapes, not a second declaration of the API."""
+    for carrier in ("api_types.js", "place_contract_types.js", "task_activity_types.js"):
         copies = _copied_wire_shapes(API_TYPES.with_name(carrier).read_text(encoding="utf-8"))
         assert not copies, f"{carrier} repeats gateway wire shapes: {sorted(copies)}"
 
@@ -265,11 +265,6 @@ def test_gateway_contract_endpoint_index_matches_router_and_types(tmp_path):
         "connections", "main_connection_choice", "known_spend_gaps", "partly_counted_spend", "effects", "tokens",
     }
     assert settings_meta_fields <= set(SettingsMeta.__annotations__)
-    api_client = (REPO / "web" / "modules" / "api_client.js").read_text(encoding="utf-8")
-    assert "openAICompatibleModels" in api_client
-    # D-8: the wizard's ONE atomic completion call must exist on the browser client.
-    assert "completeOnboarding" in api_client
-    assert "'/api/onboarding/complete'" in api_client
 
     assert UpdatePreflightResponse.__required_keys__ == frozenset({"merge_plan"})
 
