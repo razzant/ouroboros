@@ -522,8 +522,8 @@ def test_a_pass_on_something_else_leaves_the_red_check_red(tmp_path):
     """The same command in another folder, against another text or over another pair of files is another check; the same
     check again, the pair in the other order and a check cut short and rerun are not. The rows a reviewer reads name
     the folder and the pair, so a red beside a green of one command says why."""
-    from ouroboros._outcome_receipts import unreconciled_failed
-    from ouroboros.outcomes import read_verification_receipts, verification_receipt_ledger_row
+    from ouroboros._outcome_receipts import unreconciled_failed, verification_receipt_ledger_row
+    from ouroboros.outcomes import read_verification_receipts
     from ouroboros.tools.verify import _verify_and_record
 
     ctx, work = _ctx(tmp_path)

@@ -419,10 +419,11 @@ def receipt_check_scope(receipt: Dict[str, Any]) -> tuple[str, ...]:
     comparison read. A part the receipt does not state is ``""``: two receipts written before the pair was recorded
     agree as they did, and neither agrees with a receipt that names its pair."""
     binding = receipt.get("resource_binding") if isinstance(receipt.get("resource_binding"), dict) else {}
-    base, folder = str(binding.get("base_path") or ""), str(binding.get("target_path") or "")
+    base, folder = (str(binding.get(key) or "").replace("\\", "/") for key in ("base_path", "target_path"))
+    if base and f"{folder}/".startswith(f"{base}/"):  # a copy of the work moved elsewhere keeps its checks
+        folder = folder[len(base):].strip("/")
     pair = receipt.get("compared_paths") if isinstance(receipt.get("compared_paths"), list) else []
-    return (str(binding.get("root") or ""), str(binding.get("skill_name") or ""),
-            folder[len(base):] if base and folder.startswith(base) else folder,
+    return (str(binding.get("root") or ""), str(binding.get("skill_name") or ""), folder,
             str(receipt.get("expected_match") or ""), str(receipt.get("expected") or ""), *(str(path) for path in pair))
 
 
