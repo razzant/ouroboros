@@ -22,6 +22,7 @@ from ouroboros.marketplace.clawhub import (
     _extract_metadata_openclaw as _extract_metadata_block,
 )
 from ouroboros.marketplace.install_specs import install_specs_hash, normalize_install_specs
+from ouroboros.skill_grant_follow import REQUESTED_WHEN_HELD
 from ouroboros.utils import atomic_write_json, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -297,6 +298,9 @@ def _translate_env_from_settings(
             warnings.append(message)
         else:
             blockers.append(message)
+    if warnings is not None and (held := sorted(REQUESTED_WHEN_HELD.intersection(out))):
+        warnings.append(f"OpenClaw manifest requests {held}, which hold the owner's own tokens. A script or an extension "
+                        "receives them only by the owner's grant and runs without them until then; instructions never do.")
     return out + [key for key in sorted(set(blocked)) if key not in out]
 
 def _render_frontmatter(front: Dict[str, Any]) -> str:

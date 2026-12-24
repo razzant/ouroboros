@@ -13,7 +13,7 @@ import { mountConnectorPlaces } from './connector_places.js';
 import { mountSkillSignIn } from './skill_sign_in.js';
 import { reviewSentence } from './skill_card_renderer.js';
 import {
-    catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, officialMarkHtml, permissionWords, popularityText,
+    catalogWhoHtml, connectsServices, declaredPermissionWords, displayAddress, externalLinkHtml, grantItemLabel, officialMarkHtml, permissionWords, popularityText,
     relativeAge, repoLabel, routeExternalLink, skillOfferChanged, skillTitle, trustSentence, versionText,
 } from './skill_presentation.js';
 
@@ -47,7 +47,7 @@ function usesHtml(detail, item, declared = false) {
         if (word && !words.includes(word)) words.push(word);
     }
     const keys = uses ? uses.filter((use) => use.kind === 'key').map((use) => String(use.id || '')).filter(Boolean) : (item.needs_keys || []);
-    return `<p>${words.length ? words.map(escapeHtml).join(' · ') : 'Nothing beyond its own folder'}</p>${note(`Your keys: ${keys.length ? keys.map(escapeHtml).join(', ') : 'none'}`)}`;
+    return `<p>${words.length ? words.map(escapeHtml).join(' · ') : 'Nothing beyond its own folder'}</p>${note(`Your keys: ${keys.length ? keys.map((id) => escapeHtml(grantItemLabel(id))).join(', ') : 'none'}`)}`;
 }
 
 function authorRepoHtml(item) {

@@ -211,7 +211,7 @@ def key_consumers(drive_root: Any, keys: List[str]) -> List[Dict[str, Any]]:
             status = None
         if not isinstance(status, dict):
             row["grant_unknown"] = True
-        elif status.get("unsupported_for_skill_type"):
+        elif not (skill.manifest.is_script() or skill.manifest.is_extension()):
             row["unsupported"] = True  # an instruction skill receives no Settings key at all
         else:
             row["granted"] = [key for key in reads if key in set(status.get("granted_keys") or [])]
