@@ -681,7 +681,8 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
     for record in (*unresolved, *cosmetic_items):  # only the leftovers the badge reads carry the verdict
         if not record.get("read_only") and _is_details_only_leftover(record):
             record["details_only"] = True
-    unresolved.sort(key=lambda record: not warns_without_review([record]))  # a result keeps the first twenty
+    if len(unresolved) > 20:  # a result keeps the first twenty (``outcomes``): the ones its card names go first
+        unresolved.sort(key=lambda record: not warns_without_review([record]))
     return {
         "unresolved": unresolved,
         "recovered": recovered_items,

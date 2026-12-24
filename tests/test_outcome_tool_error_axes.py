@@ -491,6 +491,13 @@ def test_only_success_with_the_same_file_or_address_clears_an_error(failed, late
         assert found["recovered"][0]["recovered_by_call_index"] == 1 + len(later)
 
 
+def test_a_long_tail_of_failed_reads_never_hides_the_error_the_card_names():
+    reads = [_call("query_data", "error", sql=f"select {n}") for n in range(30)]
+    axes = derive_loop_outcome("Delivered.", {}, {"tool_calls": [*reads, _call("write_file", "error", path="a.py")]})["outcome_axes"]
+    kept = axes["execution"]["unresolved_tool_errors"]
+    assert len(kept) == 20 and kept[0]["tool"] == "write_file" and axes["objective"]["warning"]
+
+
 @pytest.mark.parametrize("answered", [
     {"status": "error", "is_error": True, "result": "provider error"},
     {"status": "timeout", "is_error": True, "tool_result_code": "TOOL_TIMEOUT"},
