@@ -1082,7 +1082,7 @@ def _retain_wave_sources(drive_root: Any, task_id: str, record_id: str, rows: Li
 
 def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict, *, retain=True) -> None:
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
-    if retain and seat.get("raw_text"):
+    if retain and (seat.get("raw_text") or seat.get("status") == "parse_failure"):  # an empty answer keeps an empty source
         pending = seat_open(seat)
         role = "pending" if pending else "response" if seat.get("status") in {*ANSWERED_STATUSES, "parse_failure"} else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(

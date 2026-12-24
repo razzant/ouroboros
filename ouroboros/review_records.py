@@ -615,5 +615,6 @@ def review_failure_summary(row: Mapping[str, Any]) -> str:
     if isinstance(details, dict) and details:
         parts.append(json.dumps(details, ensure_ascii=False, sort_keys=True))
     elif not row.get("reported_cause"):
-        parts.append(str(row.get("error") or row.get("raw_text") or "No cause was recorded."))
+        parts.append(str(row.get("error") or row.get("raw_text") or unvoted_words(row.get("usage")) or (
+            "It returned an empty answer." if row.get("status") == "parse_failure" else "No cause was recorded.")))
     return str(redact_projection(" · ".join(parts)).value)

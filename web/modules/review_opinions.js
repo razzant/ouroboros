@@ -227,7 +227,10 @@ function ledgerRows(view, attempt, format) {
                 : (requested ? 'requested · not reported' : 'model not reported'));
         const sources = list(actor.sources);
         const answerSaved = sources.some(source => source.role === 'response' && source.status === 'retained' && text(source.sha256));
-        const meta = [state.tone === 'error' && state.findings > 1 && findingCount(state.findings), seatLimitText(actor),
+        // Rows a reviewer stated beside its verdict that the gate could not read: Read shows them.
+        const uncounted = actorAnswered(actor) && Object.values(actor.answers || {}).reduce((n, answer) => n + (Number(answer?.uncounted) || 0), 0);
+        const meta = [state.tone === 'error' && state.findings > 1 && findingCount(state.findings),
+            uncounted > 0 && fmt('{n} not counted', { n: uncounted }), seatLimitText(actor),
             actorAnswered(actor) && !answerSaved && tx('full text not saved')].filter(Boolean).join(' · ');
         return seatRow({
             key: `${attempt.id}:${text(actor.slot_id)}`, identity: format.executions?.(actor, { showModel: false }) || '',

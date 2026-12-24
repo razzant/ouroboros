@@ -342,8 +342,7 @@ def whole_answer(raw_text: str, parts: Sequence[str]) -> Optional[Dict[str, Any]
     one is clean only as the contract writes it (``empty_array_is_verified_clean``) or with its closing line."""
     asked, text = tuple(parts), str(raw_text or "")
     if len(asked) != 1 or asked[0] == "coupling":
-        value = _whole_json(text)
-        return two_part_payload({"coupling": value} if isinstance(value, list) and asked == ("coupling",) else value)
+        return _whole_object(text, asked)
     if empty_array_is_verified_clean(text):
         return {asked[0]: []}
     bare = _without_closing_line(text)
@@ -351,6 +350,12 @@ def whole_answer(raw_text: str, parts: Sequence[str]) -> Optional[Dict[str, Any]
     if isinstance(value, dict) and set(value) == {"findings"}:
         value = value["findings"]
     return {asked[0]: value} if isinstance(value, list) and (value or bare != text) else None
+
+
+def _whole_object(text: str, asked: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """Contract B's one object as a whole value; a seat asked ``coupling`` alone may answer the bare matrix."""
+    value = _whole_json(text)
+    return two_part_payload({"coupling": value} if isinstance(value, list) and tuple(asked) == ("coupling",) else value)
 
 
 def _read_rows(entries: Sequence[Any], *, model_label: str, slot_id: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -418,7 +423,7 @@ def _unanswered(part: str, error: str = "") -> Dict[str, Any]:
 def parse_two_part_answer(raw_text: str, parts: Sequence[str], *, model_label: str = "reviewer",
                           slot_id: str = "") -> Optional[Dict[str, Dict[str, Any]]]:
     """Contract B → ``{part: answer}`` for the parts a seat was asked, or None when
-    the response is a non-response (``whole_answer``).
+    the response is a non-response (``_whole_object``).
     ``change: []`` is a clean answer only with ``change_clean: true``; a
     ``coupling`` block that fails the required matrix (``normalize_scope_items``)
     is ``unanswered`` with its ``error`` (its FAIL rows kept as ``discarded``
@@ -427,7 +432,7 @@ def parse_two_part_answer(raw_text: str, parts: Sequence[str], *, model_label: s
     unanswered (``coupling_block_missing``). A seat asked ``coupling`` alone may
     answer the object with only that key or the bare matrix array."""
     asked = [p for p in ("change", "coupling") if p in tuple(parts)]
-    payload = whole_answer(raw_text, asked)
+    payload = _whole_object(raw_text, asked)
     if payload is None:
         return None
     answers: Dict[str, Dict[str, Any]] = {}

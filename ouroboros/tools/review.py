@@ -293,16 +293,13 @@ def _handle_review_block_or_warning(ctx: ToolContext, blocked_msg: str, advisory
     return None
 
 
-# One sentence for every place that hands an author a reviewer whose answer is no vote.
-UNCOUNTED_ANSWER = ("Reviewer seat {seat} answered, but no verdict could be read from its answer, so nothing in it is "
-                    "counted. Read its words and weigh them yourself.")
-
-
 def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Optional[dict] = None) -> tuple[list[str], list[str], list[str], list[dict]]:
     """Parse every seat's answer by the parts it was asked (contract A for a
     packet seat, contract B for a seat asked ``coupling``) and sort the FAIL
     items into critical/advisory findings. Returns ``(critical_fails,
     advisory_warns, errored_models, triad_raw_results)``."""
+    from ouroboros.review_records import unvoted_words
+    from ouroboros.review_seat_outcome import uncounted_said
     from ouroboros.triad_review import emit_review_model_error_events, parse_seat_answers, uncounted_row
 
     plan = row_plan or {}
@@ -340,7 +337,7 @@ def _collect_review_findings(ctx: ToolContext, model_results: list, row_plan: Op
             ))
             continue
         if record.status == "parse_failure":
-            said = UNCOUNTED_ANSWER.format(seat=record.slot_id or record.model_id)
+            said = uncounted_said(record.slot_id or record.model_id, record.raw_text or unvoted_words(record.unvoted))
             advisory_warns.append(f"[{record.model_id}] {said}")
             structured_advisory.append(_review_entry(
                 severity="advisory", item="review_model_parse_failure", reason=said, model=record.model_id))

@@ -15,7 +15,7 @@ from dataclasses import asdict
 from typing import Any, List, Mapping, Optional
 
 from ouroboros.triad_review import (
-    default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape,
+    default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape, uncounted_row,
 )
 
 log = logging.getLogger(__name__)
@@ -795,8 +795,6 @@ def unvoted_shape(seat: Mapping[str, Any]) -> str:
 
 def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
     """One seat's own outcome in words, per question it was asked (the gate's own seat parser), never a verdict."""
-    from ouroboros.triad_review import parse_two_part_answer
-
     state, status, shape = str(seat.get("operation_state") or ""), str(seat.get("status") or ""), unvoted_shape(seat)
     # What a seat's run kept rides the source and votes nothing: a stopped run's partial output, or the final answer and
     # earlier report of a run read without a combined verdict or whose outcome stays unknown (``unvoted_output``).
@@ -831,13 +829,8 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
                    if part in (saved.get("parts") or parts) and isinstance(answer, dict)}
     elif seat.get("outcome"):
         answers = seat["outcome"].get("answers")
-    elif parts == ("result",):  # a result seat answers the findings array (contract A), not the two-part object
-        from ouroboros.triad_review import parse_seat_answers
-
-        answers = (parse_seat_answers({"results": [{**seat, "text": raw}]}, {str(seat.get("slot_id") or ""): parts})
-                   .actor_records[0].answers or None)
     else:
-        answers = parse_two_part_answer(raw, parts) if parts else None
+        answers = parse_seat_answer({**seat, "text": raw}, parts).answers if parts else None
     if not answers:  # its words are kept whole; no paid reading forms a verdict from them here
         return "answered without a verdict read here; its full answer is in the retained source"
     return "; ".join(f"{part} {answer.get('verdict') or answer.get('status')}"
@@ -845,22 +838,38 @@ def room_seat_words(seat: dict[str, Any], saved: Optional[dict] = None) -> str:
                      for part, answer in answers.items()) + (f"; {kept}" if paired and kept else "")  # a final blocker's pair
 
 
+def uncounted_said(seat: Any, words: str) -> str:
+    """The one sentence for every place that hands an author a reviewer whose answer is no vote."""
+    return (f"Reviewer seat {seat} answered, but no verdict could be read from its answer, so nothing in it is counted. "
+            "Read its words, kept in the review record, and weigh them yourself." if words.strip()
+            else f"Reviewer seat {seat} returned an empty answer; there is nothing in it to count or to read.")
+
+
 def uncounted_answers(root: Any, record: Mapping[str, Any], seats: Any = None) -> List[dict]:
-    """Each settled seat (of ``seats``) that answered without a readable verdict: its row and its own words, whole, as
-    the record retained them, or the named gap. They vote nothing; the author reads and weighs them."""
+    """What the settled seats (of ``seats``) wrote that no verdict counts, each its row with one sentence (``said``)
+    and the seat's own ``words``: a whole answer without a readable verdict, as the record retained it (or the named
+    gap), or the rows it stated beside its verdict that the gate could not read. The author weighs them."""
     from ouroboros.review_ledger import read_source, seat_text_source
 
     found = []
     for row in record.get("rows") or []:
-        if not isinstance(row, dict) or row.get("status") != "parse_failure" or (
-                seats is not None and str(row.get("seat_id") or "") not in seats):
+        seat = str(row.get("seat_id") or "") if isinstance(row, dict) else ""
+        if not seat or (seats is not None and seat not in seats):
             continue
-        source = seat_text_source(row)
+        if row.get("status") != "parse_failure":
+            lost = [f"- {item.get('item') or '?'}: {uncounted_row(part, answer, item)}"
+                    for part, answer in (row.get("answers") or {}).items() if isinstance(answer, dict)
+                    for item in answer.get("discarded") or []]
+            if lost:
+                found.append({**row, "said": f"Reviewer seat {seat} also wrote, beside its verdict:", "words": "\n".join(lost)})
+            continue
+        source = seat_text_source(row) or {}
         try:
-            words = read_source(root, str(record.get("task_id") or ""), source).decode("utf-8", "replace") if source else ""
+            words = ("" if source.get("status") == "empty" else "(no text of its answer was saved)" if not source
+                     else read_source(root, str(record.get("task_id") or ""), source).decode("utf-8", "replace"))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             words = f"(its saved answer could not be read: {exc})"
-        found.append({**row, "words": words or "(no text of its answer was saved)"})
+        found.append({**row, "said": uncounted_said(seat, words), "words": words})
     return found
 
 

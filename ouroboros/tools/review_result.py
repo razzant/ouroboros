@@ -719,10 +719,8 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
                              if isinstance(row, dict) and (fresh is None or str(row.get("seat_id") or "") in fresh))
     from ouroboros.review_ledger import ledger_root
     from ouroboros.review_seat_outcome import uncounted_answers
-    from ouroboros.tools.review import UNCOUNTED_ANSWER
 
-    lines += [f"{UNCOUNTED_ANSWER.format(seat=row.get('seat_id'))}\n{row['words']}"
-              for row in uncounted_answers(ledger_root(ctx), record, fresh)]
+    lines += [f"{row['said']}\n{row['words']}".rstrip() for row in uncounted_answers(ledger_root(ctx), record, fresh)]
     if offers := _result_with_stopped_offers(ctx, record, reused=True)["continuable_seats"]:
         lines.append("Stopped reviewers you may continue: review_change(review_reference="
                      + json.dumps({"record_id": record.get("record_id"), "task_id": record.get("task_id"), "surface": "result"})

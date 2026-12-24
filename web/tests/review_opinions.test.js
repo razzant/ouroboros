@@ -196,6 +196,14 @@ test('a reviewer who answered in words reads as answered, with its own words and
     assert.equal(seatStateView({ ...unread, sources: [] }, panel).word, 'unavailable');
 });
 
+test('rows a reviewer stated beside its verdict that nobody could count are numbered on its line', () => {
+    const failed = { ...panel.actors[0], semantic_verdict: 'FAIL', transport_status: 'success', parse_status: 'valid',
+        answers: { change: { status: 'responded', verdict: 'FAIL', findings: 1, critical: 1, uncounted: 2 } } };
+    const html = open(reviewGroupsFromTaskDetail(detail({ actors: [failed, panel.actors[1], panel.actors[2]] })));
+    assert.match(seat(html, failed.slot_id), /<span class="review-seat-meta">[^<]*2 not counted/);
+    assert.doesNotMatch(seat(html, panel.actors[1].slot_id), /[0-9] not counted/);
+});
+
 test('an owed seat reads with the existing wait owners, never a second definition', () => {
     const settled = { record_state: 'settled' };
     const pending = { record_state: 'pending' };

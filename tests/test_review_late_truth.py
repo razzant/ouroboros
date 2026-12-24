@@ -82,6 +82,50 @@ def test_a_refusal_that_quotes_the_contract_is_kept_as_words_and_an_earlier_vers
     assert (old.status, old.answers) == ("responded", saved["answers"])
 
 
+@pytest.mark.parametrize("part", ["result", "skill"])
+def test_what_a_reviewer_wrote_beside_a_counted_objection_reaches_the_author(tmp_path, part):
+    """One critical finding counts. A row that names no item and, of a result, a FAIL of no weight stand beside it:
+    they vote nothing, and the author reads them with the finding; the card says how many there are."""
+    from ouroboros.skill_review_output import render_skill_review_block
+    from ouroboros.tools.review_result import _findings_text
+    from ouroboros.tools.review_skill import legacy_actor_records
+
+    rows = [{"item": "secrets", "verdict": "FAIL", "severity": "critical", "reason": "prints the token"},
+            {"verdict": "FAIL", "severity": "critical", "reason": "writes outside its folder"},
+            {"item": "style", "verdict": "FAIL", "reason": "the headline is wrong"}]
+    policy = {"*": "advisory", "secrets": "critical"} if part == "skill" else None
+    raw = triad_review.parse_seat_answer({"slot_id": "s1", "model": "m", "text": json.dumps(rows)}, [part],
+                                         severity_policy=policy).to_dict()
+    critical, advisory, added = ledger.seat_findings([raw], set())
+    record = ledger.write_record(tmp_path, ledger.build_wave_record({
+        **_facts([raw], surface=part), "critical_findings": critical, "advisory_findings": advisory,
+        "additional_findings": added}, surface=part, drive_root=tmp_path))
+    told = (_findings_text(SimpleNamespace(task_id="task-1", drive_root=tmp_path, budget_drive_root=tmp_path), record)
+            if part == "result" else render_skill_review_block({
+                "skill_name": "demo", "status": "blockers", "record_id": record["record_id"],
+                "findings": [*critical, *advisory], "raw_actor_records": legacy_actor_records(record)}, ledger=tmp_path))
+    assert record["verdict"]["aggregate"] == "FAIL" and "Reviewer seat s1 also wrote, beside its verdict:" in told
+    assert all(told.count(row["reason"]) >= 1 for row in rows)
+    assert _card(record)["answers"][part]["uncounted"] == (1 if part == "skill" else 2)
+
+
+@pytest.mark.parametrize("part", ["result", "skill", "change"])
+def test_an_empty_answer_is_called_empty_and_a_row_that_kept_no_text_is_not(tmp_path, part):
+    """An empty answer lost nothing. A row of an earlier version whose text was not saved must not claim that."""
+    from ouroboros.review_seat_outcome import uncounted_answers
+    from ouroboros.tools.review import _collect_review_findings
+
+    raw = triad_review.parse_seat_answer({"slot_id": "s1", "model": "m", "text": ""}, [part]).to_dict()
+    record = ledger.write_record(tmp_path, ledger.build_wave_record(_facts([raw], surface=part), surface=part, drive_root=tmp_path))
+    [seat] = uncounted_answers(tmp_path, record)
+    assert seat["words"] == "" and "returned an empty answer" in seat["said"] and _card(record)["sources"] == []
+    [older] = uncounted_answers(tmp_path, {**record, "rows": [{**seat, "source_refs": []}]})
+    assert older["words"] == "(no text of its answer was saved)" and "no verdict could be read" in older["said"]
+    ctx = SimpleNamespace()
+    _collect_review_findings(ctx, [{"slot_id": "s1", "model": "m", "text": ""}], {"slot_ids": ["s1"], "parts": [(part,)]})
+    assert "returned an empty answer" in ctx._last_review_advisory_findings[0]["reason"]
+
+
 @pytest.mark.parametrize("cost", [0.125, 0.0, None])
 def test_canonical_pending_settles_late_without_reparse_and_keeps_cost_and_receipt(tmp_path, monkeypatch, cost):
     run, _ctx = _produce(tmp_path, _body(), ["change", "coupling"], cost=cost)
