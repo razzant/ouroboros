@@ -10,7 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { statusMarkHtml } from './status_mark.js';
 import { controlIcon } from './page_icons.js';
 import { chipHtml } from './skill_presentation.js';
-import { tr, tx, fmt, fmtInto } from './i18n.js';
+import { tr, tx, fmt, fmtInto, isEnglish } from './i18n.js';
 import { failureText, normalizeConsciousness, readConsciousness, readConsciousnessFromState, readPlaces } from './consciousness_api.js';
 import { autonomyOf } from './consciousness_autonomy.js';
 import { CHECK_CHIPS, allowanceText, clockText, consciousnessMark, heldWake, modelRouteWords, safetyLevelOf, splitWakes, durationText, sendsAsHtml, usdText, wakePhaseText, wakeFactsText, wakeCheckChip, wakeCheckText, wakeCostText } from './consciousness_words.js';
@@ -88,8 +88,10 @@ export function liveWake(snapshot) {
     return (snapshot.recentWakes || []).find((wake) => wake.live) || null;
 }
 
-// Translate the closed host template before inserting its inert values. Old composed sentences remain display-only.
-const phraseText = (text, notice) => notice ? fmt(notice.template, notice.values) : text;
+// Translate the closed host template before inserting its inert values. Old composed sentences remain display-only; the
+// words saved for this very sentence while it was keyed as a code still answer.
+const phraseText = (text, notice) => !notice ? text
+    : (!isEnglish() && tr(text, text, null, { passive: true })) || fmt(notice.template, notice.values);
 export const coverageText = (snapshot) => phraseText(snapshot?.coverage || '', snapshot?.coverageNotice);
 
 /** A headline the host fills with values (a time, an amount, a wake, a reason), rendered from its template; literal

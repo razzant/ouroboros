@@ -16,6 +16,7 @@ import re
 from typing import Any, Callable, Dict, List
 
 from ouroboros import i18n_memory as memory
+from ouroboros.ui_language import is_english, normalize_language_tag
 from ouroboros.utils import read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -29,15 +30,17 @@ _MANIFEST = (re.compile(r"^[ -]*\w+: +[\"']?([^\s'\"\[{|>].*?)[\"']?$", re.M),) 
 _CODE = re.compile(r"[\w-]+(?:\.[\w-]+)+")  # the name of a row of a closed table: `chat.copy_code`
 _SURE = frozenset({"Settings", "Cancel", "Save"})  # labels every version of the page spells: without them the files are not the page's
 _ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\(.)", re.S)
-# What parts a sentence into the pieces its source spells: a slot, markup and the dot between facts.
+# What parts a sentence into the pieces its source spells: a slot, markup and the dot between facts. A key has slots of its
+# own two forms alone: anything else in brackets there is text ("Main <alice@…>").
 _BETWEEN = re.compile(r"\$\{[^{}]*\}|\{[^{}]*\}|</?[^<>]*>| · ")
+_SLOTS = re.compile(r"\{[A-Za-z_]\w*\}|</?\d+>| · ")
 _NUMBER = re.compile(r"-?\d+(?:[.,:/-]\d+)*")  # a key has a slot where its source may spell a number
 _EDGES = " .,:;…·()[]“”\"'‘’–—-+/%$→›"
 
 
 def _pieces(text: str, between: re.Pattern = _BETWEEN) -> set:
     parts = (part.strip(_EDGES) for part in between.split(memory.key_text(text)))
-    return {part for part in parts if any(map(str.isalpha, part))}
+    return {part for part in parts if any(map(str.isalnum, part))}
 
 
 def _interface_words() -> set:
@@ -71,7 +74,7 @@ def own_words() -> Callable[[str, Dict[str, Any]], bool]:
             key = key[len(memory.CODE_PREFIX):]
             if _CODE.fullmatch(key):
                 return True
-        said = _pieces(memory.split_scope(key)[0])
+        said = _pieces(memory.split_scope(key)[0], _SLOTS)
         return bool(said) and said <= words
     return ours
 
@@ -80,7 +83,7 @@ def settled(doc: Dict[str, Any]) -> bool:
     """Whether the file was cleaned and only versions that keep values out have written it since: ``update_memory`` moves
     the mark's revision with the file's, while a version from before the mark, back after a rollback, moves the file's alone."""
     mark = doc.get(MARK)
-    return isinstance(mark, dict) and mark.get("revision") == doc["revision"]
+    return isinstance(mark, dict) and mark.get("revision") == doc.get("revision")
 
 
 def clean(doc: Dict[str, Any], ours: Callable[[str, Dict[str, Any]], bool]) -> Dict[str, Any]:
@@ -103,14 +106,23 @@ def for_export(doc: Dict[str, Any]) -> Dict[str, Any]:
     return {field: value for field, value in doc.items() if field != "refused"}
 
 
+def _queued_before(drive_root: pathlib.Path, tag: str) -> Dict[str, Dict[str, Any]]:
+    """The rows an older version queued: ``record_missing`` marks its own since values are kept out."""
+    rows = (read_json_dict(memory.pending_path(drive_root, tag)) or {}).get("items")
+    return {key: row for key, row in (rows if isinstance(rows, dict) else {}).items() if isinstance(row, dict) and not row.get("label")}
+
+
 def waiting(drive_root: pathlib.Path) -> List[str]:
-    """The languages on disk that wait for a cleaning; one that cannot be read is left as it is."""
-    docs = {row["language"]: memory.cached_memory(drive_root, row["language"]) for row in memory.list_languages(drive_root)}
-    return [tag for tag, doc in docs.items() if doc is not None and not settled(doc)]
+    """The languages on disk with something an older version wrote; a dictionary that cannot be read is left as it is."""
+    tags = [normalize_language_tag(path.stem) for path in sorted(memory.memory_dir(drive_root).glob("*.json"))
+            if not path.name.endswith(".pending.json")]
+    docs = {tag: memory.cached_memory(drive_root, tag) for tag in tags if not is_english(tag)}
+    return [tag for tag, doc in docs.items() if doc is not None and not (settled(doc) and not _queued_before(drive_root, tag))]
 
 
 def run(drive_root: pathlib.Path, announce: Callable[[str, int], Any]) -> None:
-    """Clean every dictionary that waits for it, its queue first, so that nothing queued before is still bought."""
+    """Clean every dictionary that waits for it, its queue first: of what was queued before only the program's own words
+    are still bought. While those cannot be told the queue made before is let go: a label is asked for again."""
     tags = waiting(drive_root)
     if not tags:
         return
@@ -118,14 +130,17 @@ def run(drive_root: pathlib.Path, announce: Callable[[str, int], Any]) -> None:
         ours = own_words()
     except OSError:
         log.warning("interface dictionaries were not cleaned: the interface's own files cannot be read", exc_info=True)
-        return
+        ours = None
     for tag in tags:
         try:
-            rows = (read_json_dict(memory.pending_path(drive_root, tag)) or {}).get("items")
-            strangers = {key: row.get("context") or {} for key, row in (rows if isinstance(rows, dict) else {}).items()
-                         if isinstance(row, dict) and not ours(key, row)}
-            if strangers:
-                memory.take_pending(drive_root, tag, len(strangers), strangers)
+            before = {key: row.get("context") or {} for key, row in _queued_before(drive_root, tag).items()}
+            taken = memory.take_pending(drive_root, tag, len(before), before) if before else []
+            if ours is None:
+                continue
+            if labels := [(key, {**row, "label": True}) for key, row in taken if ours(key, row)]:
+                memory.requeue_pending(drive_root, tag, labels)
+            if settled(memory.cached_memory(drive_root, tag) or {}):
+                continue
             doc = memory.update_memory(drive_root, tag, lambda current: clean(current, ours))
             log.info("interface dictionary %s: %s entries that are not the program's own words left it", tag, doc[MARK]["removed"])
             announce(tag, doc["revision"])

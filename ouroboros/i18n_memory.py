@@ -874,7 +874,7 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
                 if len(entries) >= MAX_PENDING:
                     dropped += 1
                     continue
-                entries[key] = {"context": context, "first_seen": utc_now_iso(), "count": 1,
+                entries[key] = {"context": context, "first_seen": utc_now_iso(), "count": 1, "label": True,  # i18n_cleanup
                                 **({"panel": True} if panel else {}),
                                 **({"host_template": True} if trusted else {})}
             else:
@@ -890,7 +890,7 @@ def record_missing(drive_root: pathlib.Path, tag: str, items: Iterable[Dict[str,
                 if panel and other and ordinary_row(key, existing):
                     dropped += 1  # a window's request for its own English stays as it is, attempts and all
                     continue
-                existing["count"] = int(existing.get("count") or 0) + 1
+                existing.update(count=int(existing.get("count") or 0) + 1, label=True)
                 if not ordinary_row(key, existing):
                     # Nobody else waits for this row: it is the asker's, and other English starts with no attempts.
                     if other:

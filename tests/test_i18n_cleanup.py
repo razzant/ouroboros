@@ -37,7 +37,8 @@ def test_an_entry_stays_when_the_program_itself_says_every_piece_of_it(ours):
                   "Consciousness per 24 hours", "Consciousness per {n} hours", "code:MyApp.Title", "code:task.headline.done"):
         assert ours(label, {}), label
     for stranger in (*STRANGERS, "$38 of $200", "58% used · resets in 1d", "Alice", "Ian", "Work laptop of Alice", "Alice Quill · Official", "code:Private Alice",
-                     "Next up: alice{n}", "code:Alice", "code:alice@private.test", "14:05"):
+                     "Next up: alice{n}", "code:Alice", "code:alice@private.test", "14:05", "Main <alice@private.test>", "Settings {alice@private.test}",
+                     "Settings · 14:35", "Active · $34.50"):
         assert not ours(stranger, {}), stranger
     # What a bundled skill says it is for, also where its manifest writes that in quotes.
     for skill in ("consilium", "telegram"):
@@ -107,6 +108,23 @@ def test_a_damaged_queue_stops_neither_the_cleaning_nor_the_generator(old, ours,
         assert not STRANGERS & set(memory.load_memory(old, "ru")["entries"]) and cleanup.waiting(old) == []
 
 
+def test_what_an_older_version_queued_after_a_rollback_is_judged_before_it_is_bought(old, ours, monkeypatch):
+    """Its queue moves without its dictionary while no model answers: back on this version only labels are bought."""
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    cleanup.run(old, lambda *_: None)
+    memory.record_missing(old, "ru", [{"key": "Kanban of a hub skill"}])
+    assert cleanup.waiting(old) == [], "what this version queues is a label, whoever wrote the screen it stands on"
+    path = memory.pending_path(old, "ru")
+    queue = json.loads(path.read_text(encoding="utf-8"))
+    row = SAMPLE["queue"]["items"]["Close"]
+    path.write_text(json.dumps({**queue, "items": {**queue["items"], "carol@private.test": row, "Cancel": {**row, "attempts": 1}}}), encoding="utf-8")
+    assert cleanup.waiting(old) == ["ru"]
+    cleanup.run(old, lambda *_: pytest.fail("the dictionary itself did not change"))
+    items = json.loads(path.read_text(encoding="utf-8"))["items"]
+    assert set(items) == {"Close", "code:task.headline.warn", "Kanban of a hub skill", "Cancel"} and items["Cancel"]["attempts"] == 1
+    assert cleanup.waiting(old) == []
+
+
 def test_an_english_interface_cleans_the_dictionary_of_a_language_used_before(old, ours, monkeypatch):
     monkeypatch.setattr(cleanup, "own_words", lambda: ours)
     monkeypatch.setattr(gen, "_WORKER", gen._Worker())
@@ -159,6 +177,7 @@ def test_nothing_is_judged_when_the_programs_own_files_cannot_be_read(old, monke
     was = memory.memory_path(old, "ru").read_bytes()
     cleanup.run(old, lambda *_: pytest.fail("nothing was cleaned"))
     assert memory.memory_path(old, "ru").read_bytes() == was and cleanup.waiting(old) == ["ru"], "the next run tries again"
+    assert memory.pending_count(old, "ru") == 0, "a queue nobody can judge is let go, never bought"
     with _client(old) as client:
         refused = client.get("/api/ui/i18n/export?language=ru")
         assert refused.status_code == 503 and refused.json()["code"] == "memory_busy"
