@@ -1,4 +1,5 @@
 import { ownerMessageBubble } from './chat_history_replay.js';
+import { ownerCommand } from './owner_commands.js';
 import { isPanicFrame } from './panic.js';
 // Owner attachments inside the owner's own chat bubble (docs/DESIGN.md "Chat
 // attachments"): one message, attachments above the caption, whole images
@@ -42,7 +43,7 @@ export function attachmentTail(names) {
  */
 export function composerText(text, names) {
     const words = String(text ?? '');
-    if (words.trim().toLowerCase() === '/restart') return words;
+    if (ownerCommand(words) === '/restart') return words;
     return words + (words ? '\n\n' : '') + attachmentTail(names);
 }
 

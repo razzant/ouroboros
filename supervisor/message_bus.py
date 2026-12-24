@@ -446,8 +446,9 @@ class LocalChatBridge:
         image_b64 = str(image_base64 or "").strip()
         if not clean_text and caption_text:
             clean_text = caption_text
-        # An agent's note is literal text, "/panic" included: only the owner's own command stops everything.
-        if not author and self.panic.request(clean_text, source=source, user_id=user_id, chat_id=chat_id):
+        # Only the owner's own words stop everything: never an agent's note, nor a card's label its author wrote.
+        written_for_them = author or (accepted_source_row or {}).get("card_press")
+        if not written_for_them and self.panic.request(clean_text, source=source, user_id=user_id, chat_id=chat_id):
             return
         if not clean_text and not image_b64 and not (task_metadata or {}).get("chat_attachment_uploads"):
             return  # nothing to say and nothing attached (a file-only message carries uploads)

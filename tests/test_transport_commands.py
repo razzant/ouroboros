@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 
@@ -169,6 +171,44 @@ def test_the_owners_restart_reply_names_commits_landed_over_a_review(tmp_path, m
                                    0, ctx)
     assert ctx.sent == [(1, f"♻️ Restarting.\nCommitted over a FAIL or no verdict: {landed[:12]} (review FAIL: "
                             "critical findings); deployment unconfirmed, as no record yet binds a running process to them.")]
+
+
+@pytest.mark.parametrize("text", ["/restart-notes.md needs edits", "/restart now", "/status endpoint returns 500", "/evolve pause",
+                                  "/evolve status", "/bg start the dev server", "/review the attached contract", "/panic-report.txt", "/tmp/a.pdf"])
+@pytest.mark.parametrize("source,ids", [("web", 1), ("skill:telegram", 42)])
+def test_words_that_only_begin_like_a_command_reach_the_conversation(monkeypatch, text, source, ids):
+    """Every door's grammar is one table (tests/test_owner_commands.py); here its other side: words nobody runs."""
+    import server
+    from supervisor import message_bus
+
+    routed = []
+    ctx = Ctx({"owner_id": 1, "owner_chat_id": 1})  # no external owner is bound: words need no binding
+    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
+    monkeypatch.setattr(server, "_execute_panic_stop", lambda *_a: pytest.fail("a file name stopped everything"))
+    monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, message: routed.append(message["text"]))
+    server._process_bridge_updates(_real_bridge(text, chat_id=ids, user_id=ids, source=source), 0, ctx)
+    assert routed == [text] and ctx.sent == []
+
+
+@pytest.mark.parametrize("mark,text,stops,reaches", [
+    ("late_answer", "/status", 0, True), ("late_answer", "/home/me/data", 0, True), ("card_press", "/restart", 0, True),
+    ("card_press", "/panic", 0, True), ("late_answer", "/panic", 1, False), (None, "/panic", 1, False)])
+def test_an_answer_or_a_cards_label_is_no_command_and_a_typed_panic_still_stops(monkeypatch, mark, text, stops, reaches):
+    """The late path hands both to the owner's ordinary intake (``task_decision.deliver_as_owner_message``)."""
+    import server
+    from ouroboros.owner_commands import read_command
+    from supervisor import message_bus
+
+    stopped, routed = [], []
+    bridge = message_bus.LocalChatBridge()
+    bridge.panic = SimpleNamespace(observe_owner=lambda _state: None, request=lambda said, **_who: (
+        read_command(said).name == "/panic" and not stopped.append(said)))  # the emergency door, an inert recorder
+    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
+    monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, message: routed.append(message["text"]))
+    row = {"text": text, mark: {"task_id": "ended"}} if mark else None
+    bridge.enqueue_local_message(text, accepted_source_row=row)
+    server._process_bridge_updates(bridge, 0, Ctx({"owner_id": 1, "owner_chat_id": 1}))
+    assert (len(stopped), routed) == (stops, [text] if reaches else [])
 
 
 def _real_bridge(*texts, chat_id=1, user_id=1, source="web"):
