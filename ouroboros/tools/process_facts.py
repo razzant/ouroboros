@@ -475,8 +475,10 @@ def _prepare_process_environment(ctx, name, arguments, held, kept):
     except Exception as exc:
         if not file_refs:
             raise
-        # Another error's own words may quote the value.
-        reason = str(exc) if isinstance(exc, ScratchPlaceRefused) else type(exc).__name__
+        # Another error's own words may quote the value; the system's text of its number cannot.
+        number = getattr(exc, "errno", None)
+        reason = str(exc) if isinstance(exc, ScratchPlaceRefused) else type(exc).__name__ + (
+            f": {os.strerror(number)}" if isinstance(number, int) else "")
         return None, _settings_refusal("error", "TOOL_ERROR", (
             f"SECRET_FILES_PREPARATION_FAILED: the command did not run, no private file could be made ({reason})."))
 
