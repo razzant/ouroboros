@@ -622,8 +622,11 @@ def read_scoped_actor_source(ctx: ToolContext, drive_root: Any, ref: dict) -> by
 
 @completed_local_read
 def _handle_live_roots(ctx: ToolContext, limit: int = 20, offset: int = 0, snapshot: str = "", **_kwargs: Any) -> str:
-    """Page the existing host live-root projection without scanning task results."""
-    if _restricted_actor(ctx):
+    """Page the existing host live-root projection without scanning task results. A confirmed place reads it like any
+    root: its start already lists these works."""
+    from ouroboros.tool_access_roots import scoped_read_actor
+
+    if scoped_read_actor(ctx) in {"child", "unverified_place"}:
         # ``ok: false`` is what the registry's result adapter reads as a typed
         # refusal; a bare ``error`` object would be recorded as a successful call.
         return json.dumps({"ok": False, "host_code": "TOOL_FORBIDDEN",

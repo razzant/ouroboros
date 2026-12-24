@@ -196,12 +196,12 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
     assert not {"presence", "presence_binding_authority"} & set(plain_events[0])
     assert plain_events[0]["project_name"] == "Chosen"
 
-    # Work acting for a binding holds no other owner cross-focus view a speaker's promoted root is denied.
+    # Work acting for a binding sees the running works like any root; the retained sources of their focuses stay closed.
     _queue(tmp_path, running=[{"id": "owner-work", "delegation_role": "root", "description": "Owner audit"}])
     owner_root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="owner-root-2",
                              task_metadata={"delegation_role": "root", "root_task_id": "owner-root-2"})
     assert maybe_append_roster_note(owner_root, [], tmp_path) is True  # an owner root sees its peers
-    assert maybe_append_roster_note(root_ctx, [], tmp_path) is False
+    assert maybe_append_roster_note(root_ctx, [], tmp_path) is True
     assert _restricted_actor(root_ctx) and not _restricted_actor(owner_root)
     assert (_scope_authority(root_ctx)[0], _scope_authority(owner_root)[0]) == ("presence", "root")
 

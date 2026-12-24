@@ -306,7 +306,7 @@ def test_the_roster_note_includes_direct_roots_but_skips_subagents_and_discloses
     assert "…and 5 more not shown." in rendered and "roster incomplete" in rendered
     assert 'your note' in rendered
     assert 'selected held owner messages as exact owner words with attachments' in rendered
-    assert "Presence's existing binding and publication boundaries" in rendered
+    assert "a place's publication boundaries" in rendered and "binding" not in rendered
     assert 'never as owner text' not in rendered
 
 
