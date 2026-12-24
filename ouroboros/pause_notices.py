@@ -31,8 +31,8 @@ _LOCK = threading.Lock()
 # sleep. A door joins the ones true of it and adds what it alone knows; none of them tells the mind what to do about it.
 COUNTERS_STAND = "Cumulative spend, rounds and elapsed execution time were NOT reset."
 EFFECTS_STAND = "What the calls above returned stands as recorded; none was run again, and repeating one may repeat its effects."
-TOOLS_ENDED = ("The earlier browser and task-local services ended or are out of reach: what they returned above tells what "
-               "was, not what runs now.")
+TOOLS_ENDED = ("The earlier browser, task-session connections and task-local services ended or are out of reach: what they "
+               "returned above tells what was, not what runs now.")
 FILES_MAY_DIFFER = "Files may have changed since."
 
 

@@ -479,13 +479,16 @@ def passed_reviews_notice(observation: Any) -> str:
             "change this work. Its outcome and cost were unresolved at that grant.") if rows else ""
 
 
-def held_runs(observation: Dict[str, Any]) -> str:
+def held_run_lines(observation: Dict[str, Any]) -> str:
     """A return's list of the delegated runs its task holds, each line on a new one: a start without a run id by its
     invocation; a review that cannot change the work said as that; any other run without a confirmed end as a writer to
     keep clear of. "none" only of a custody that was read."""
     lines = ""
     for row in (row for row in observation.get("runs") or [] if isinstance(row, dict)):
         state, outcome = str(row.get("state") or ""), str(row.get("stop_outcome") or "")
+        if state == EXTERNAL_RUNNING and row.get("terminal_state"):  # an open row whose engine terminal was observed
+            lines += f"\n- {_name(row)}: ended ({row['terminal_state']}); its output awaits collection"
+            continue
         lines += (f"\n- {_name(row)}: {state}" + ("; its output awaits collection" if outcome == "awaiting_collection" else
                                                   f" (stop outcome: {outcome})" if outcome else "")
                   + ("; independent review that cannot change this work" if row.get("independent_review") is True else
@@ -516,7 +519,7 @@ def _participant_line(root: Any, task_id: str, row: Dict[str, Any], runs: Dict[s
     if run is None:
         if decision := (pending.get(invocation, {}).get("resume_decisions") or {}).get(reader):
             from ouroboros.delegate_resume import risk_words
-            return "; ".join([*facts, risk_words(decision)])
+            return "; ".join([*facts, f"its start outcome is UNKNOWN; {may_run}", risk_words(decision)])
         facts.append((f"no run is bound to start {invocation} yet: its start outcome is UNKNOWN; "
                       + (may_run if foreign else
                          f'delegate_start(retry_of="{invocation}") retrieves it without starting another'))

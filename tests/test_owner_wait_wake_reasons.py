@@ -238,7 +238,7 @@ def test_owner_wait_ended_notice_keeps_timeout_as_its_default(tmp_path, monkeypa
     timeout = owner_wait_ended_notice(ctx, checkpoint, "timeout")
     assert timeout == owner_wait_ended_notice(ctx, checkpoint)
     assert "No owner answer arrived within 5 minutes" in timeout["content"]
-    assert timeout["content"].endswith("The assumption you stated with it: keep going.")
+    assert timeout["content"].endswith("The assumption you stated with it: «keep going».")
     monkeypatch.setattr("ouroboros.owner_quiz.quiz_states", lambda *_: (_ for _ in ()).throw(OSError("store busy")))
     unread = owner_wait_ended_notice(ctx, checkpoint)["content"]  # an unread record is no missing assumption
     assert "could not be read; no answer is not consent" in unread and "No assumption was recorded" not in unread
@@ -255,7 +255,7 @@ def test_the_notice_yields_to_rendered_owner_authority_and_to_a_landed_answer(tm
     checkpoint = {"quiz_id": "q1"}
     messages = []
     append_wake_notice(ctx, checkpoint, "model", messages)  # another model is no answer, and nothing else would say so
-    assert "ended after your human's choice of another model for this work, not a confirmed owner answer" in messages.pop()["content"]
+    assert "ended after a decision about this work's model, not a confirmed owner answer" in messages.pop()["content"]
     write_task_message(tmp_path, "peer context", task_id=ctx.task_id, source_task_id="peer-1",
                        provenance="independent_task")
     append_wake_notice(ctx, checkpoint, "mail:peer-1", messages)

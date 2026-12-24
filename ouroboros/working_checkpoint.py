@@ -964,7 +964,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
                                  reason="working_recovery_disclosure", request_stop=False)
     except Exception:
         runs = {"custody_read": "failed", "runs": []}
-    from ouroboros.external_runs import held_runs
+    from ouroboros.external_runs import held_run_lines
     from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED
     boundary = str(handoff.get("boundary") or "")
     opaque = (state.get("working") or {}).get("opaque_values") or []
@@ -978,7 +978,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
         + f". Work after that point may be lost. {COUNTERS_STAND + ' ' if same_id else ''}{EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER}"
         + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result (host rows above)." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
-        + f"\nDelegated runs of {'this task' if same_id else f'task {source_task}'}:{held_runs(runs)}"
+        + f"\nDelegated runs of {'this task' if same_id else f'task {source_task}'}:{held_run_lines(runs)}"
         + ("\nThe host continues none of them by itself." if runs.get("runs") else "")
         + held_review_notice((canonical_data_root(ctx), ctx.drive_root), str(getattr(ctx, "task_id", "") or "")))})
     # A batch rejoins its tool tail; a no-tool post_batch advances to the next

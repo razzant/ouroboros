@@ -1037,7 +1037,7 @@ def owner_wait_ended_notice(ctx: Any, checkpoint: dict, reason: str = "timeout",
         root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
         block = quiz_states(root, ctx.task_id).get(str((checkpoint or {}).get("quiz_id") or "")) or {}
         if stated := str(block.get("assumption") or "").strip():
-            assumption = f"The assumption you stated with it: {stated}"
+            assumption = f"The assumption you stated with it: «{stated}»"
     except Exception:
         assumption = "Whether you stated an assumption with it could not be read; no answer is not consent"
     return {"role": "user", "content": (
@@ -1049,7 +1049,7 @@ def _wake_description(outcome: str, entries: list[dict]) -> str:
     if outcome == "hurry":
         return "an owner hurry request (a request to finish sooner, not an answer)"
     if outcome == "model":
-        return "your human's choice of another model for this work"
+        return "a decision about this work's model"
     sources = sorted({str(row.get("source_task_id") or row.get("kind") or "mail") for row in entries})
     return f"task mail from {', '.join(sources)}" if sources else "unconfirmed input"
 
