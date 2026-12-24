@@ -42,8 +42,8 @@ if TYPE_CHECKING:
 REQUEST_WIRE_USAGE_KEY = "request_wire"
 CUSTOM_RECEIPTS_USAGE_KEY = "_request_wire_custom_receipts"
 
-# What the custom form spells its own way: a tool's kind and envelope, its grammar, the choice's kind. A path inside a
-# tool (its name, description or schema) refuses content both forms carry alike, so the other form cures nothing.
+# What the custom form spells its own way: a tool's kind and envelope, its grammar, the choice's. A path inside a tool
+# (its name, description or schema) refuses content, and the custom description's length is this host's own bound.
 _DIALECT_PATH = re.compile(r"tools(?:\[\d+\]|\.\d+)\.(?:type|function|custom(?:\.format(?:\..*)?)?)"
                            r"|tool_choice\.(?:type|function|custom)")
 _TOOLS_AS_A_WHOLE = re.compile(r"tools(?:\[\d+\]|\.\d+)?|tool_choice")
