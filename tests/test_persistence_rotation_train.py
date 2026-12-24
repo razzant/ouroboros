@@ -13,13 +13,14 @@ archive segments.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
 import pytest
 
 from ouroboros import delegate_custody as custody
-from ouroboros.utils import append_jsonl, iter_jsonl_chain_objects
+from ouroboros.utils import append_jsonl, jsonl_chain_handles
 from supervisor.state import rotate_jsonl_log_if_needed
 
 
@@ -288,7 +289,7 @@ def test_legacy_snapshot_includes_rotated_llm_usage(tmp_path):
     assert hashes["events.jsonl"]  # the chain snapshot was hashed and archived
 
 
-def test_iter_jsonl_chain_objects_chronological(tmp_path):
+def test_a_rotated_chain_reads_in_the_order_it_was_written(tmp_path):
     path = tmp_path / "logs" / "events.jsonl"
     append_jsonl(path, {"i": 0})
     rotate_jsonl_log_if_needed(tmp_path, "events.jsonl", "events", max_bytes=1)
@@ -296,7 +297,8 @@ def test_iter_jsonl_chain_objects_chronological(tmp_path):
     rotate_jsonl_log_if_needed(tmp_path, "events.jsonl", "events", max_bytes=1)
     append_jsonl(path, {"i": 2})
 
-    assert [row["i"] for row in iter_jsonl_chain_objects(path)] == [0, 1, 2]
+    with jsonl_chain_handles(path) as handles:
+        assert [json.loads(line)["i"] for _segment, handle in handles for line in handle] == [0, 1, 2]
 
 
 def test_launcher_stdout_copy_is_size_capped(monkeypatch, tmp_path):

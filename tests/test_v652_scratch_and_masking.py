@@ -187,7 +187,8 @@ def test_verify_and_record_sets_masking_flag_on_receipt(tmp_path, monkeypatch):
     assert rec.get("check_exit_masking") is True
     assert "pipeline_tail" in (rec.get("check_exit_masking_reasons") or [])
     # The author reads it at call time, in run_command's words, not only at the pre-final check.
-    assert "EXIT_MASKING_NOTE: exit_code=0 belongs to the last stage (pipeline_tail)" in out
+    assert "EXIT_MASKING_NOTE: exit_code=0, and the command has a shape that can hide an earlier failure (a pipe into tail)" in out
+    assert "were not recorded" in out
     # clean check: no masking flag, no note
     out = str(registry.execute(
         "verify_and_record",
