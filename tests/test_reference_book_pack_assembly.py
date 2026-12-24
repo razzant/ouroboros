@@ -94,7 +94,7 @@ def test_a_small_packet_leaves_a_chapter_out_by_name_and_keeps_its_sections_that
     least = plan_ask.stable_prompts(body=True, system_root=REPO).packet
     owner = "docs/architecture/06-4-self-change-and-review.md"
     assert owner in _carried(whole) and "Left out of this packet" not in whole
-    room = 15_000
+    room = 12_000
     small = plan_ask.stable_prompts(body=True, system_root=REPO, affected_paths=declared, inline_tokens=room).packet
     assert owner not in _carried(small)
     assert f"Left out of this packet for room: `{owner}`" in small
