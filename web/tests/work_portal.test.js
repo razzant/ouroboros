@@ -338,6 +338,24 @@ for (const [phase, heading, artifacts, cause] of [
     } finally { f.close(); }
 });
 
+test('a portal keeps its own words for an ending it reads as the host does, and takes the host\'s where it has none', () => {
+    const said = 'Модель не дала ответа.', byAgent = 'Stopped by Ouroboros · no longer needed.';
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { [`${CODE_PREFIX}task.cause.provider_unavailable`]: { text: said } } });
+    const stopped = { status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' }, execution: { status: 'cancelled', reason_code: 'cancelled' } },
+        completion_notice: { neutral: false, detail: byAgent, phase: 'cancelled', cause: byAgent, undescribed: [], salvage: '' } };
+    // The copy's axes name a silent provider, so the page says it in the reader's language; who stopped a work they do not name.
+    for (const [extra, line] of [[{}, said], [stopped, byAgent]]) {
+        const f = fixture();
+        try {
+            f.frame(startedAudit);
+            f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
+            f.frame(cutRow('w-1', null, { task_attempt: 1, ...extra }));
+            assert.equal(f.part('w-1', 'live-activity').textContent, line);
+        } finally { f.close(); }
+    }
+    flushMisses(); applyPayload({ language: '', english: true, revision: 0, entries: {} });
+});
+
 for (const [axis, observed, heading] of [['execution', 'degraded', 'Done with warnings'],
     ['review', 'fail', 'Failed']]) test(`bare completed cannot erase a known ${observed} outcome`, () => {
     const f = fixture();

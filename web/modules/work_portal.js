@@ -236,11 +236,13 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
 
     function summary(record, source, view) {
         if (!isPortal(record) || !view.observedOutcome) return view;
-        // Main's copy of an ending states its phase and cause: it does not carry every fact the host read them from.
+        // Main's copy of an ending states its phase and cause: it does not carry every fact the host read them from. The
+        // page's own line, in its reader's language, stands where it read the same outcome and found the cause itself.
         const { phase: told, cause } = endsWork(source) && source.completion_notice || {};
         const observedOutcome = observePortalOutcome(record, source, told || view.observedOutcome);
+        const own = told === view.observedOutcome && view.activityPreview;
         return { ...view, observedOutcome, ...(view.terminal ? taskPresentation(observedOutcome, toldNobody(view)) : {}),
-            ...(observedOutcome === told && cause !== undefined ? { activityPreview: cause } : {}) };
+            ...(observedOutcome === told && !own && cause !== undefined ? { activityPreview: cause } : {}) };
     }
 
     // Replace the live census line with the closing sentence or held cause, as on the finished card. An ending no census
