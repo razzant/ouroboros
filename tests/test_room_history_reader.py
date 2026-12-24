@@ -1133,6 +1133,27 @@ def test_a_cancelled_waiting_request_never_takes_a_build_slot(tmp_path, reader, 
     asyncio.run(exercise())
 
 
+def test_a_page_that_asks_as_the_turn_is_given_back_leaves_with_its_client(tmp_path, reader):
+    reader.bind(tmp_path)
+    reader.ready.set()
+
+    async def gone():
+        return {"type": "http.disconnect"}
+
+    async def exercise():
+        turn = reader._census_turn
+        await turn.acquire()
+        waiting = asyncio.create_task(reader._acquire(turn, None))
+        await asyncio.sleep(0.01)
+        asking = asyncio.create_task(reader._acquire(turn, gone))
+        turn.release()  # the turn is the waiting page's, and the other asks before that page has run
+        with pytest.raises(history_reader.ReaderDisconnected):
+            await asyncio.wait_for(asking, 2)
+        await waiting
+
+    asyncio.run(exercise())
+
+
 def test_http_disconnect_skips_contended_admission_but_not_dispatched_work(tmp_path, reader, monkeypatch):
     import socket
 

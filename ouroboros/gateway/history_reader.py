@@ -110,7 +110,7 @@ class HistoryReader:
         self._server_reads = 0
         self.ready = threading.Event()
         self._slots = asyncio.Semaphore(PARALLEL_READS)
-        self._census_turn = asyncio.Lock()
+        self._census_turn = asyncio.Semaphore(1)  # not a Lock: locked() must also count a page already waiting
         self._unavailable = asyncio.Event()
         self._wait_loop = None
         self._failure = "not_started"
