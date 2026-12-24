@@ -2057,9 +2057,9 @@ Anatomy, top to bottom:
    Shift+Enter breaks the line (§3 "Controls and editable choices"). No option
    ever has to be the least wrong one: the text rides with an option click as
    the owner's remark, or goes alone as the owner's own answer. It uses the
-   card's own ink and surface tokens (never the legacy chat input), is capped
-   by the shared Python↔JS constant (`MAX_DECISION_COMMENT`), and disappears
-   the moment the card settles.
+   card's own ink and surface tokens (never the legacy chat input), takes text
+   of any length, as the chat composer does, and disappears the moment the card
+   settles.
    Origin-local drafts and frozen attempts persist across closure only with a
    persistent browser profile (older private WebViews erase them: Appearance above).
    Restore reads, never resends; storage failure warns to keep/copy words.

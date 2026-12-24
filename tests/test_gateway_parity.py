@@ -6,7 +6,7 @@ carries no JSDoc copy of them. What this file pins:
 - every wire guarantee the old mirror used to carry, read from the Python
   contract itself (fields, requiredness, literal sets, nested shapes);
 - the release-version carrier in ``web/modules/api_types.js`` (RES-15a: it is
-  the RELEASE version, not the ABI version) and the three UI limits that live
+  the RELEASE version, not the ABI version) and the two UI limits that live
   modules import — that file's surviving byte-exact constants;
 - no same-name, field-identical wire copies in the shared browser type carriers.
   A local JSDoc name is not an API claim.
@@ -599,19 +599,8 @@ def test_max_quiz_options_pinned_across_python_and_js():
     assert int(match.group(1)) == _MAX_QUIZ_OPTIONS
 
 
-def test_decision_comment_limit_and_optional_index_pinned_across_python_and_js():
-    """The verbatim-comment cap is ONE number in both languages (the ingress
-    refuses a longer comment instead of truncating it, so the card must not
-    offer to send one — api_types.js keeps the constant), and the request
-    contract must declare option_index as OPTIONAL: an owner's own answer
-    (no option taken) carries no index at all."""
-    from ouroboros.gateway.task_decision import _COMMENT_MAX
-
-    text = API_TYPES.read_text(encoding="utf-8")
-    match = re.search(r"^export const MAX_DECISION_COMMENT = (\d+);", text, flags=re.MULTILINE)
-    assert match, "api_types.js missing MAX_DECISION_COMMENT"
-    assert int(match.group(1)) == _COMMENT_MAX
-
+def test_decision_request_declares_the_option_index_optional():
+    """An owner's own answer (no option taken) carries no index at all."""
     optional = {
         name for name, annotation in DecisionRequest.__annotations__.items()
         if (getattr(annotation, "__forward_arg__", None) or str(annotation)).startswith("NotRequired[")
