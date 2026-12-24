@@ -421,17 +421,18 @@ def test_body_parameter_recovery_stays_on_the_same_custom_rung(monkeypatch):
     assert usage["request_wire"]["ladder_ordinal"] == 1
 
 
-@pytest.mark.parametrize(("param", "message"), [
-    ("tools[0].custom.description", "Invalid 'tools[0].custom.description': string too long."),
-    ("tools[0].function.parameters", "Invalid schema for function 'submit': 'marker' is not of type 'object'."),
-    ("tools[0].custom.name", "Invalid 'tools[0].custom.name': string does not match pattern."),
-    ("tool_choice", "Tool choice 'submit' not found in 'tools' parameter."),
-    ("tools[0]", "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens."),
+@pytest.mark.parametrize(("param", "message", "code"), [
+    ("tools[0].custom.description", "Invalid 'tools[0].custom.description': string too long.", None),
+    ("tools[0].function.parameters", "Invalid schema for function 'submit': 'marker' is not of type 'object'.", None),
+    ("tools[0].custom.name", "Invalid 'tools[0].custom.name': string does not match pattern.", None),
+    ("tool_choice", "Tool choice 'submit' not found in 'tools' parameter.", "invalid_value"),
+    ("tools[0]", "This model's maximum context length is 128000 tokens. However, your messages resulted in 140000 tokens.",
+     None),
 ])
-def test_a_refused_part_of_a_tool_or_of_the_size_is_not_a_refused_form(monkeypatch, param, message):
+def test_a_refused_part_of_a_tool_or_of_the_size_is_not_a_refused_form(monkeypatch, param, message, code):
     """The provider's category of every 400 beside a path: the form is not the reason, so no other form is sent."""
     client = LLMClient(api_key="test")
-    captured = _install_transport(monkeypatch, client, [_DialectError(message, param=param, code=None)])
+    captured = _install_transport(monkeypatch, client, [_DialectError(message, param=param, code=code)])
     with pytest.raises(_DialectError):
         client.chat([{"role": "user", "content": "Use a tool."}], "openai::future-model-without-prefix",
                     tools=_tools(), reasoning_effort="medium")

@@ -295,11 +295,12 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
 
 
 def field_text(message: str, model: Any = "") -> str:
-    """The message without the names that are no field's: the sent model's, with or without its vendor, and any with
-    a hyphen inside (``x-ai/grok-4-fast-reasoning``, ``claude-3.7-sonnet:thinking``), as no request field is spelled."""
+    """The message without what names or describes a model and no field of a request: the sent model's name, with or
+    without its vendor; any name with a hyphen inside (``x-ai/grok-4-fast-reasoning``, ``claude-3.7-sonnet:thinking``),
+    as no request field is spelled; and ``reasoning models``."""
     sent = str(model or "").lower()
-    return re.sub(r"[\w./:-]+", lambda run: " " if run[0].strip(".:-") in (sent, sent.rsplit("/", 1)[-1])
-                  or re.search(r"\w-\w", run[0]) else run[0], message)
+    return re.sub(r"\b(?:reasoning|thinking)\s+models?\b|[\w./:-]+", lambda run: " " if re.search(r"\w-\w|\s", run[0])
+                  or run[0].strip(".:-") in (sent, sent.rsplit("/", 1)[-1]) else run[0], message)
 
 
 def _negated_before(message: str, start: int) -> bool:

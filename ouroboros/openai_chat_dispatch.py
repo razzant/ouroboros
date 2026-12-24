@@ -44,7 +44,8 @@ CUSTOM_RECEIPTS_USAGE_KEY = "_request_wire_custom_receipts"
 
 # What the custom form spells its own way: a tool's kind and envelope, its grammar, the choice's kind. A path inside a
 # tool (its name, description or schema) refuses content both forms carry alike, so the other form cures nothing.
-_DIALECT_PATH = re.compile(r"tools(?:\[\d+\]|\.\d+)\.(?:type|function|custom(?:\.format(?:\..*)?)?)|tool_choice\.type")
+_DIALECT_PATH = re.compile(r"tools(?:\[\d+\]|\.\d+)\.(?:type|function|custom(?:\.format(?:\..*)?)?)"
+                           r"|tool_choice\.(?:type|function|custom)")
 _TOOLS_AS_A_WHOLE = re.compile(r"tools(?:\[\d+\]|\.\d+)?|tool_choice")
 _NAMES_EFFORT = re.compile(r"reasoning|effort")
 _DIALECT_REJECTION_CODES = frozenset({
@@ -118,8 +119,9 @@ def exact_tool_dialect_rejection(refusal: "WireRejection", candidate: "WireCandi
     """Whether the one refusal reader's facts (``request_wire_refusal.read_wire_rejection``) refuse the exact
     function/custom dialect: a bound candidate's, or the dialect name of a request sent outside the wire seam
     (Provider Test's one-shot forms, ``llm_probe``). The custom form is refused by its own path whatever the words, by
-    ``tools`` or ``tool_choice`` as a whole beside a code or a word of refusal, and by the words that name it. The
-    function form gives way to the same tools with reasoning off: its refusal must also speak of the model's effort."""
+    ``tools`` as a whole beside a code or a word of refusal, by ``tool_choice`` beside a word (its bare code may say
+    that the chosen tool is absent), and by the words that name it. The function form gives way to the same tools with
+    reasoning off: its refusal must also speak of the model's effort."""
     from ouroboros.request_wire_refusal import field_text
 
     if refusal.status not in {400, 422}:
@@ -132,7 +134,8 @@ def exact_tool_dialect_rejection(refusal: "WireRejection", candidate: "WireCandi
     if param.startswith(("tools", "tool_choice")):
         own, whole = _DIALECT_PATH.fullmatch(param), _TOOLS_AS_A_WHOLE.fullmatch(param)
         if custom:
-            return own is not None or whole is not None and (refused or refusal.code in _DIALECT_REJECTION_CODES)
+            return own is not None or whole is not None and (
+                refused or param != "tool_choice" and refusal.code in _DIALECT_REJECTION_CODES)
         return (own or whole) is not None and refused and speaks_of_effort
     if (param.startswith("messages") or "tool_call_id" in param or not refused
             or any(marker in message for marker in _HISTORY_ERROR_MARKERS)

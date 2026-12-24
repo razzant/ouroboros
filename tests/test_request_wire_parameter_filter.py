@@ -144,6 +144,7 @@ def test_sampling_stays_where_endpoints_accept_it_and_other_refusals_are_untouch
     (400, "Image input is not supported by x-ai/grok-4-fast-reasoning", False),
     (404, "No endpoints found for example/plus-2025:reasoning.", False),
     (404, "No endpoints found for example/fast.reasoning.", False),  # the sent name itself, no hyphen in it
+    (400, "Image input is not supported for reasoning models", False),
     (400, "include_reasoning is not supported with this model", True),
     (400, "Argument not supported on this model: reasoningEffort", True),
     (400, "x-ai/grok-4-fast-reasoning: parameter reasoning is not supported", True),
