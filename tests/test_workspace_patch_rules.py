@@ -150,9 +150,9 @@ def _files(repo: pathlib.Path, *names: str) -> None:
         (repo / name).write_text("x = 1\n", encoding="utf-8")
 
 
-HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".env~", ".env_backup", ".envrc", ".envrc.local", "prod.env",
+HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".envbak", ".env~", ".env_backup", ".envrc", ".envrc.local", "prod.env",
                           "prod.env.bak", "settings.env.local", "cypress.env.json", "apps/web.env.production.local")
-ORDINARY_LOOK_ALIKES = (".env.j2", ".env.d.ts", ".envoy.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "config/prod.env.js",
+ORDINARY_LOOK_ALIKES = (".env.j2", ".env.d.ts", ".envoy.yaml", ".envoy/cds.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "config/prod.env.js",
                         "environment.py", ".env.example", "prod.env.sample")
 
 
