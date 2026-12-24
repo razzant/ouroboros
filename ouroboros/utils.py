@@ -439,14 +439,15 @@ def atomic_write_json(path: pathlib.Path, payload: Any, *, trailing_newline: boo
     write_text_atomic(pathlib.Path(path), content, fsync=fsync)
 
 
-class JsonUnreadable(OSError, ValueError):
-    """An existing JSON file gave no answer: its bytes could not be read, or hold no JSON object. It is both kinds
-    of error, so a caller's handler for a file it was refused and its handler for a damaged one each meet it."""
+class JsonDamaged(OSError, ValueError):
+    """An existing file was read and holds no JSON object. Both kinds of error, so a caller's handler for a store it
+    cannot use and its handler for a document that is wrong each meet it."""
 
 
 def read_json_strict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
     """The JSON object in ``path``, read afresh; None only where there is none: no file, or one with no bytes or
-    NULs alone, which no writer leaves and a power loss does. Any other answer is ``JsonUnreadable``."""
+    NULs alone, which no writer leaves and a power loss does. A read that fails raises its own ``OSError``: the
+    file may be whole, and the next try may read it. One that finds anything else raises ``JsonDamaged``."""
     try:
         text = read_text_across_replace(path)
         if not text.strip("\0"):
@@ -454,10 +455,10 @@ def read_json_strict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
         data = json.loads(text)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as exc:  # refused, or neither UTF-8 nor JSON
-        raise JsonUnreadable(f"{path} gave no JSON: {exc}") from exc
+    except ValueError as exc:  # neither UTF-8 nor JSON
+        raise JsonDamaged(f"{path} holds no JSON: {exc}") from exc
     if not isinstance(data, dict):
-        raise JsonUnreadable(f"{path} holds a JSON {type(data).__name__}, not an object")
+        raise JsonDamaged(f"{path} holds a JSON {type(data).__name__}, not an object")
     return data
 
 
@@ -466,7 +467,7 @@ def read_json_dict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
     is decided by it and nothing written from it."""
     try:
         return read_json_strict(path)
-    except JsonUnreadable:
+    except OSError:
         log.warning("Failed to parse JSON file %s", path, exc_info=True)
         return None
 
@@ -578,7 +579,7 @@ def update_json_locked(
     Raises ``TimeoutError`` on lock timeout — proceeding unlocked would
     silently reintroduce the exact lost-update class this helper removes.
     Nor is anything written after a read that failed: only a store ``read_json_strict`` finds
-    none of is new, else its ``JsonUnreadable`` comes before the mutator and the bytes stay.
+    none of is new, else its error comes before the mutator and the bytes stay.
     ``strict_existing_dict=False``: a record whose next entry is worth more than a damaged past
     starts anew when it is damaged, never when it was merely not read.
     ``reject_existing_empty_dict``: only absence may initialize a new schema, an empty object not.
@@ -587,8 +588,8 @@ def update_json_locked(
     with json_update_lock(path, timeout_sec=timeout_sec, stale_sec=stale_sec):
         try:
             current = read_json_strict(path)
-        except JsonUnreadable as exc:
-            if strict_existing_dict or isinstance(exc.__cause__, OSError):
+        except JsonDamaged as exc:
+            if strict_existing_dict:
                 raise
             log.warning("%s; it starts anew", exc)
             current = {}

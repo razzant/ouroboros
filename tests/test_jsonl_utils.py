@@ -452,9 +452,10 @@ def test_a_store_that_could_not_be_read_is_never_written_over(tmp_path, monkeypa
     path.write_text('{"earlier": 1}', encoding="utf-8")
     with monkeypatch.context() as patch:
         _refuse_to_read(patch, path)
-        with pytest.raises(utils.JsonUnreadable):
+        with pytest.raises(OSError, match="injected") as refused:
             utils.update_json_locked(path, lambda _current: pytest.fail("the mutator saw an imagined empty store"),
                                      strict_existing_dict=strict)
+    assert not isinstance(refused.value, ValueError), "a passing failure is not damage, and the next try may read"
     assert utils.update_json_locked(path, lambda current: {**current, "next": 2}) == {"earlier": 1, "next": 2}
 
 
