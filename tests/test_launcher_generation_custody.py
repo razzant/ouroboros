@@ -12,6 +12,7 @@ historical v7.6.0 parser accepts it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -74,27 +75,36 @@ def test_a_wrong_birth_is_another_process_and_is_never_signalled(launcher_root, 
 
 
 def test_an_unmeasurable_identity_keeps_the_record_and_blocks(launcher_root, sentinel, monkeypatch):
+    """A launcher that recorded no birth at all left its path, group and command: unread, they settle nothing."""
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel)
-    path.write_text(json.dumps({**json.loads(path.read_text()), "server_path": str(launcher.REPO_DIR / "server.py")}))
-    monkeypatch.setattr("ouroboros.process_custody.process_start_time", lambda _pid: "")
+    path.write_text(json.dumps({**json.loads(path.read_text()), "fingerprint": None,
+                                "server_path": str(launcher.REPO_DIR / "server.py")}))
     monkeypatch.setattr(launcher, "process_command", lambda _pid: "")
     assert launcher._recorded_server_identity(json.loads(path.read_text())) == "unknown"
     assert launcher._cleanup_recorded_server_process("test") == [sentinel.pid]
     assert sentinel.poll() is None and path.exists()
 
 
-@pytest.mark.parametrize("runs_our_server", [True, False])
-def test_a_record_whose_date_cannot_be_compared_is_judged_by_path_group_and_command(launcher_root, sentinel, monkeypatch,
-                                                                                    runs_our_server):
+@pytest.mark.parametrize("lock", ["held by it", "held by another", "free", "absent"])
+def test_a_record_whose_date_cannot_be_compared_is_judged_by_the_data_folders_lock(launcher_root, sentinel, lock):
     """An older launcher in a Russian terminal wrote the birth as a date; opened from the Dock, this one cannot compare
-    it. The start neither waits forever nor signals on the number: the record's own path, group and command decide."""
+    it. The start neither waits forever nor signals on the number. The one server of this folder holds its lock and
+    stamps it: a server of another folder that got the old PID after a reboot, by the same path and command, does not."""
+    from ouroboros.platform_layer import file_lock_exclusive_nb
+    from ouroboros.server_entrypoint import SERVER_LOCK_NAME
+
     launcher, data = launcher_root
     path = _record(launcher, data, sentinel, start_time="четверг, 24 декабря 2026 г. 07:41:59", start_time_boot="")
-    server = str((launcher.REPO_DIR / "server.py").resolve())
-    path.write_text(json.dumps({**json.loads(path.read_text()), "server_path": server}))
-    monkeypatch.setattr(launcher, "process_command", lambda _pid: f"python {server}" if runs_our_server else "node app.js")
-    assert launcher._recorded_server_identity(json.loads(path.read_text())) == ("ours" if runs_our_server else "foreign")
+    stamped = sentinel.pid if lock == "held by it" else os.getpid()
+    if lock != "absent":
+        (data / "state" / SERVER_LOCK_NAME).write_bytes(b"pid=%d\n" % stamped)
+    with contextlib.ExitStack() as held:
+        if lock.startswith("held"):
+            file = held.enter_context(open(data / "state" / SERVER_LOCK_NAME, "rb+"))
+            file_lock_exclusive_nb(file.fileno())
+        assert launcher._recorded_server_identity(json.loads(path.read_text())) == (
+            "ours" if lock == "held by it" else "foreign")
 
 
 def test_a_proven_predecessor_is_stopped_and_its_record_retired(launcher_root, sentinel):

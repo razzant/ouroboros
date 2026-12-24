@@ -179,6 +179,24 @@ def unisolated_test_root(root: pathlib.Path) -> bool:
             and same_location(root, pathlib.Path.home() / "Ouroboros" / "data"))
 
 
+def root_is_served_by(data_dir: pathlib.Path, pid: int) -> bool:
+    """Whether ``pid`` is the server that holds this data root now: the kernel says its lock is held, and the holder's
+    stamp names that PID. A free lock, taken here for an instant and given back, or an unreadable one is no."""
+    from ouroboros.platform_layer import file_lock_exclusive_nb
+
+    try:
+        fd = os.open(str(pathlib.Path(data_dir) / "state" / SERVER_LOCK_NAME), os.O_RDWR | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return False
+    try:
+        file_lock_exclusive_nb(fd)
+    except OSError as exc:
+        return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and os.read(fd, 64).strip() == b"pid=%d" % pid
+    finally:
+        os.close(fd)
+    return False
+
+
 def admit_data_root(data_dir: pathlib.Path, *, wait_sec: float | None = None, reset_launch: ResetLaunch | None = None) -> bool:
     """Hold this process's exclusive admission to ``data_dir`` until the process exits.
 
