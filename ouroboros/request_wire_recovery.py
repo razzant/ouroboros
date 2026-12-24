@@ -83,8 +83,8 @@ from ouroboros.request_wire_receipts import (
     sealed_text_part,
 )
 from ouroboros.request_wire_refusal import (
-    EFFORT_VALUE_PATHS, UNKNOWN_FIELD, VALUE_REFUSAL_CODES, WireRejection, effort_aliases, effort_resend_withheld,
-    is_effort_repair, read_wire_rejection,
+    _PATH, EFFORT_VALUE_PATHS, UNKNOWN_FIELD, VALUE_REFUSAL_CODES, WireRejection, effort_aliases,
+    effort_resend_withheld, is_effort_repair, read_wire_rejection,
 )
 from ouroboros.qwencloud import is_qwencloud_target
 from ouroboros.request_wire_resolution import resolve_wire_actions
@@ -117,7 +117,7 @@ _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
-                               r"|\b(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
+                               r"|(?<![\w:-])(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
 _NON_COMPATIBILITY_4XX = frozenset({401, 402, 403, 408, 409, 425, 429})
 _NON_REASONING_OPTIONAL_FIELDS = tuple(
     field for field in OPTIONAL_REQUEST_FIELDS
@@ -845,8 +845,7 @@ def _classify_action(
     error_tokens = _error_tokens(low)
     value_path = EFFORT_VALUE_PATHS.get(profile.reasoning_carrier, "")
     aliases = effort_aliases(value_path)
-    named_paths = set(re.findall(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*", low))
-    effort_implicated = refused in aliases if refused else bool(aliases & named_paths)
+    effort_implicated = refused in aliases if refused else bool(aliases.intersection(_PATH.findall(low)))
     if effort_implicated and (evidence.enum_unread or (
             evidence.rejected_value is not None and evidence.rejected_value != current_effort)):
         return None
@@ -939,7 +938,9 @@ def _optional_field_drops(payload, evidence, refused, value_implicated, *, carri
             implicated = field in tokens or (field != "stream" and field.replace("_", ".") != field
                                              and field.replace("_", ".") in low)
         else:
-            implicated = any(alias in low for alias in aliases) or (field == "reasoning_effort" and thinking_refused)
+            # A name beside a hyphen is a piece of a longer one (``grok-4-fast-reasoning``), never a field.
+            implicated = (any(re.search(rf"(?<!-){re.escape(alias)}(?!-)", low) for alias in aliases)
+                          or (field == "reasoning_effort" and thinking_refused))
         if not (implicated and _field_is_present(payload, field)):
             continue
         if field != NESTED_REASONING_FIELD and _names_exact_scalar_value(low, payload.get(field)):
@@ -1212,11 +1213,7 @@ def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None, re
         return None
 
 
-def _plan_direct_dialect_retry(
-    error: Any,
-    *,
-    body_error: bool,
-) -> Optional[Dict[str, Any]]:
+def _plan_direct_dialect_retry(evidence: WireRejection) -> Optional[Dict[str, Any]]:
     state = _WIRE_CALL_STATE.get()
     registered = state.current
     if registered is None:
@@ -1228,8 +1225,7 @@ def _plan_direct_dialect_retry(
             target=registered.target,
             source_payload=registered.source_payload,
             current=registered.candidate,
-            error=error,
-            body_error=body_error,
+            refusal=evidence,
         )
         if candidate is None:
             return None
@@ -1445,27 +1441,21 @@ def plan_next_wire_retry(
             return google
     if not isinstance(error, Mapping if body_error else BaseException):
         return None
+    if _context_overflow_evidence(error):
+        return None  # the size recovery's own; no other form of the same request is smaller
     evidence = read_wire_rejection(error, response_body=response_body)
     strict = prework_conflict or functools.cache(
         lambda: _ordinary_prework_conflict(error, evidence.status, envelope, response_body))
-    overflow = _context_overflow_evidence(error)
-    planned = None if overflow else _plan_retry(evidence, error, envelope=envelope, response_body=response_body,
-                                                prework_conflict=strict)
+    planned = _plan_retry(evidence, error, envelope=envelope, response_body=response_body, prework_conflict=strict)
     if planned is not None:
         return planned
-    if (body_error or _shape_refusal(evidence)) and strict():
+    shape = _shape_refusal(evidence)
+    if (body_error or shape) and strict():
         return None
-    dialect_retry = _plan_direct_dialect_retry(
-        error,
-        body_error=body_error,
-    )
-    if dialect_retry is not None:
-        return dialect_retry
-    hint_retry = None if overflow else _plan_retry(evidence, error, envelope=envelope, classify=_classify_hint_refusal)
-    if hint_retry is not None:
-        return hint_retry
-    if overflow:
-        return None
+    planned = (_plan_direct_dialect_retry(evidence) if shape else None) or _plan_retry(
+        evidence, error, envelope=envelope, classify=_classify_hint_refusal)
+    if planned is not None:
+        return planned
     repaired = _nonlearning_optional_retry(current, evidence, target)
     if repaired is None and registered is None and target is not None and _refuses_hint(target, current, evidence):
         return {key: copy.deepcopy(value) for key, value in current.items() if key != "temperature"}

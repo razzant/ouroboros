@@ -402,6 +402,7 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
     connection ends the test as it is; the connection's chosen API never changes."""
     from ouroboros.model_concurrency import model_call_scope
     from ouroboros.openai_chat_dispatch import exact_tool_dialect_rejection
+    from ouroboros.request_wire_refusal import read_wire_rejection
 
     api = str(target.get("api_surface") or "")
 
@@ -429,7 +430,7 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
             return try_form(form, {"api": api, "tool_dialect": rung.tool_dialect,
                                    "effort": rung.effort, "rung": rung.reason_code}), form
         except Exception as refused:
-            if not exact_tool_dialect_rejection(refused, rung.tool_dialect):
+            if not exact_tool_dialect_rejection(read_wire_rejection(refused), rung.tool_dialect):
                 raise
             if index + 1 == len(rungs):
                 raise ProbeToolTestFailed("Tool calls refused by this API",

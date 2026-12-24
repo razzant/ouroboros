@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import Any, Callable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Tuple
 
 from ouroboros.request_wire_contract import (
     DROP_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD, OPTIONAL_REQUEST_FIELDS, PendingWireAction,
@@ -95,7 +95,8 @@ _LISTED_REFUSAL = re.compile(
 _CONTRAST = re.compile(r"\s*,\s*(?:but|though|whereas)\s+" + _ENUM_ITEM.pattern + _LISTED_REFUSAL.pattern)
 _LIST_SEPARATOR = re.compile(r"\s*[,|]\s*")
 _LIST_CONJUNCTION = re.compile(r"\s*(?:,\s*)?\b(?:or|and)\b\s*")
-_PATH = re.compile(r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*")
+# A name beside a hyphen is a piece of a longer one (``grok-4-fast-reasoning``, ``reasoning-7b``), never a field.
+_PATH = re.compile(r"(?<![\w-])[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*(?![\w-])")
 _SEGMENT_END = re.compile(r"[;,\n]|\.\s")
 _RANK_QUALIFIER = re.compile(r"\s+or\s+(?:higher|lower)\b[\s.)\]}]*\Z")
 _MAX_LISTED = 64  # values one clause can list; a longer list reads as unfinished
@@ -154,14 +155,18 @@ def _status_claims(transport: Tuple[Any, ...], *carriers: Any) -> set:
     a stream's sentinel and states none of its own) and every carrier's ``status_code``, ``status`` and ``code``.
     A 422 and a 400 both say the request was refused as invalid: a wrapper's generic input-error code beside the
     other is one claim, so only a status of another kind (a limit, an access answer, a server failure) disagrees."""
-    claims = {value for value in transport if type(value) is int and not 200 <= value < 300}
+    claims = {value for value in transport if type(value) is int and not 200 <= value < 300} | {*_stated(*carriers)}
+    return {400 if claim == 422 else claim for claim in claims}
+
+
+def _stated(*carriers: Any) -> Iterator[int]:
+    """The numeric statuses received objects state, in order; a textual (``INVALID_ARGUMENT``) or null one hides none."""
     for carrier in carriers:
         for key in ("status_code", "status", "code") if isinstance(carrier, Mapping) else ():
             value = carrier.get(key)
             value = int(value) if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value) else value
             if type(value) is int and 100 <= value <= 599:
-                claims.add(value)
-    return {400 if claim == 422 else claim for claim in claims}
+                yield value
 
 
 def _bare_expected(message: str) -> bool:
@@ -217,11 +222,7 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
     body = received if isinstance(received, Mapping) else {}
     node = body.get("error") if isinstance(body.get("error"), Mapping) else body
     transport = (getattr(error, "status_code", None), getattr(response, "status_code", None))
-    status = transport[0] or transport[1] or body.get("status_code", body.get("status", body.get("code")))
-    try:
-        status = int(status) if status is not None else None
-    except (TypeError, ValueError, OverflowError):
-        status = None
+    status = next(_stated(*({"status_code": value} for value in transport), body, node), None)
     status_conflict = len(_status_claims(transport, body, node)) > 1
     original = _refusal_text(error, received, body, node)
     message = original.lower()

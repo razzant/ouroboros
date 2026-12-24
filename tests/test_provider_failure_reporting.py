@@ -631,6 +631,45 @@ def test_classify_llm_exception_distinguishes_retryable_rate_limit():
     assert quota.retry_same_request is False
 
 
+@pytest.mark.parametrize(("status", "words", "kind"), [
+    (503, "The billing service is temporarily unavailable, try again", "provider_transient"),
+    (502, "Upstream answered: forbidden", "provider_transient"),
+    (408, "Request timeout, quota exceeded for this moment", "provider_transient"),
+    (402, "Payment Required", "quota_exhausted"),
+    (None, "insufficient credits on this key", "quota_exhausted"),  # a gateway that sends only a phrase is still read
+    (None, "Error 402: payment required", "quota_exhausted"),
+])
+def test_a_servers_own_failure_is_known_by_its_status_before_any_word(status, words, kind):
+    error = _ProviderError(words, status_code=status) if status else RuntimeError(words)
+    found = classify_llm_exception(error)
+    assert (found.kind, found.retry_same_request) == (kind, kind == "provider_transient")
+
+
+@pytest.mark.parametrize("received", [4021, 4031, 14005, 4121])
+def test_a_byte_count_in_a_broken_connection_is_no_status(received):
+    """The outcome stays unknown, so a possible bill stays open, whatever digits the printout carries."""
+    import httpx
+
+    error = httpx.RemoteProtocolError(f"peer closed connection without sending complete message body (received {received} "
+                                      "bytes, expected 90000)")
+    error.physical_attempt_capture = SimpleNamespace(state="dispatched", provider="openrouter", route_is_loopback=False)
+    assert classify_llm_exception(error).kind == "provider_outcome_unknown"
+
+
+def test_openrouters_moderation_answer_is_a_content_refusal_by_its_field():
+    def refused(metadata):
+        body = {"error": {"code": 403, "message": "The input was flagged for violence", "metadata": metadata}}
+        import httpx
+        import openai
+
+        return classify_llm_exception(openai.PermissionDeniedError("Error code: 403", body=body, response=httpx.Response(
+            403, json=body, request=httpx.Request("POST", "https://openrouter.invalid/api/v1/chat/completions"))))
+
+    assert refused({"reasons": ["violence"], "flagged_input": "a fictional duel", "provider_name": "Example"}).kind == "content_filter"
+    assert refused({"error_type": "refusal"}).kind == "content_filter"
+    assert refused({"provider_name": "Example"}).kind == "auth_error"
+
+
 def test_openrouters_in_flight_budget_answer_is_a_pause_and_every_other_402_stays_a_refusal():
     """OpenRouter answers 402 both when a key cannot pay and when its money is only held by requests still in flight
     ("Retry after your in-flight requests settle"). Its documentation tells the two apart by

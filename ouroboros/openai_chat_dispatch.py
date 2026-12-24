@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import Any, Callable, Dict, Mapping, MutableMapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, MutableMapping, Optional, Sequence, Tuple
 
 from ouroboros.openai_chat_custom import (
     CustomToolProjectionError,
@@ -36,12 +36,17 @@ from ouroboros.request_wire_receipts import (
     observe_wire_semantics,
 )
 
+if TYPE_CHECKING:
+    from ouroboros.request_wire_refusal import WireRejection
+
 REQUEST_WIRE_USAGE_KEY = "request_wire"
 CUSTOM_RECEIPTS_USAGE_KEY = "_request_wire_custom_receipts"
 
+# What the custom form spells its own way: a tool's kind and envelope, its grammar, the choice's kind. A path inside a
+# tool (its name, description or schema) refuses content both forms carry alike, so the other form cures nothing.
+_DIALECT_PATH = re.compile(r"tools(?:\[\d+\]|\.\d+)\.(?:type|function|custom(?:\.format(?:\..*)?)?)|tool_choice\.type")
 _DIALECT_REJECTION_CODES = frozenset({
     "invalid_parameter",
-    "invalid_request_error",
     "invalid_value",
     "unsupported_parameter",
     "unsupported_value",
@@ -107,80 +112,28 @@ def sanitize_function_tools(
     return prepared
 
 
-def _error_facts(value: Any) -> Tuple[int, str, str, str]:
-    """Return status/code/param/message from an exception or body-error response."""
-    status = getattr(value, "status_code", None)
-    body = getattr(value, "body", None)
-    if not isinstance(body, Mapping):
-        try:
-            dumped = value.model_dump()
-        except Exception:
-            dumped = None
-        body = dumped if isinstance(dumped, Mapping) else {}
-    error = body.get("error") if isinstance(body.get("error"), Mapping) else body
-    try:
-        status_code = int(
-            status
-            if status is not None
-            else error.get("status_code") or error.get("status") or error.get("code") or 0
-        )
-    except (TypeError, ValueError):
-        status_code = 0
-    code = str(
-        getattr(value, "code", "")
-        or error.get("code")
-        or error.get("type")
-        or ""
-    ).strip().lower()
-    param = str(
-        getattr(value, "param", "")
-        or error.get("param")
-        or ""
-    ).strip().lower()
-    message = str(
-        getattr(value, "message", "")
-        or error.get("message")
-        or value
-        or ""
-    ).strip().lower()
-    return status_code, code, param, message
-
-
-def exact_tool_dialect_rejection(
-    value: Any,
-    candidate: "WireCandidateManifest | str",
-) -> bool:
-    """Narrow 4xx classifier for the exact function/custom physical dialect: a bound candidate's, or the dialect
-    name of a request sent outside the wire seam (Provider Test's one-shot forms, ``llm_probe``)."""
-    status, code, param, message = _error_facts(value)
-    if status not in {400, 422}:
+def exact_tool_dialect_rejection(refusal: "WireRejection", candidate: "WireCandidateManifest | str") -> bool:
+    """Whether the one refusal reader's facts (``request_wire_refusal.read_wire_rejection``) refuse the exact
+    function/custom dialect: a bound candidate's, or the dialect name of a request sent outside the wire seam
+    (Provider Test's one-shot forms, ``llm_probe``). The words may say so of either form. Of the custom one its own path
+    says so too, and ``tools`` or ``tool_choice`` as a whole beside a code or a word of refusal. The function form gives
+    way to the same tools with reasoning off, so its refusal must speak of the model's effort."""
+    if refusal.status not in {400, 422}:
         return False
+    param, message = refusal.typed_param, refusal.message
     dialect = candidate if isinstance(candidate, str) else candidate.accepted_profile.tool_dialect
-    dialect_word = "custom" if dialect == "openai_chat_custom" else "function"
-    tool_param = bool(
-        param in {"tools", "tool_choice"}
-        or param.startswith(("tools[", "tools.", "tool_choice[", "tool_choice."))
-    )
-    rejection_named = any(
-        marker in message for marker in _DIALECT_REJECTION_MARKERS
-    )
-    if tool_param:
-        return bool(code in _DIALECT_REJECTION_CODES or rejection_named)
-    transcript_param = bool(
-        param == "messages"
-        or param.startswith(("messages[", "messages."))
-        or "tool_call_id" in param
-    )
-    if transcript_param or any(marker in message for marker in _HISTORY_ERROR_MARKERS):
+    custom, refused = dialect == "openai_chat_custom", any(marker in message for marker in _DIALECT_REJECTION_MARKERS)
+    if custom and param.startswith(("tools", "tool_choice")):
+        typed = refused or refusal.code in _DIALECT_REJECTION_CODES
+        return (typed or refusal.code == "invalid_request_error" if _DIALECT_PATH.fullmatch(param) else
+                typed and re.fullmatch(r"tools(?:\[\d+\]|\.\d+)?|tool_choice", param) is not None)
+    if (param.startswith("messages") or "tool_call_id" in param or not refused
+            or any(marker in message for marker in _HISTORY_ERROR_MARKERS)
+            or not custom and not re.search(r"reasoning|effort", f"{param} {message}")):
         return False
-    dialect_named = bool(
-        re.search(rf"\b{dialect_word}\s+(?:tools?|calls?|calling)\b", message)
-        or re.search(
-            rf"\btools?\s+(?:of\s+)?type\s+['\"]?{dialect_word}\b",
-            message,
-        )
-    )
-    return bool(dialect_named and rejection_named)
+    word = "custom" if custom else "function"
+    return bool(re.search(rf"\b{word}\s+(?:tools?|calls?|calling)\b", message)
+                or re.search(rf"\btools?\s+(?:of\s+)?type\s+['\"]?{word}\b", message))
 
 
 def is_direct_openai_ladder_candidate(candidate: WireCandidateManifest) -> bool:
@@ -215,19 +168,12 @@ def plan_direct_openai_dialect_candidate(
     target: Mapping[str, Any],
     source_payload: Mapping[str, Any],
     current: WireCandidateManifest,
-    error: Any,
-    body_error: bool,
+    refusal: "WireRejection",
 ) -> Optional[WireCandidateManifest]:
     """Advance one cognition-preserving rung, or create the final task-local none; that last rung's own refusal ends
     the ladder (the same request is never sent again)."""
-    if not is_direct_openai_ladder_candidate(current) or current.candidate_spec.task_local:
-        return None
-    value = _BodyError({"error": dict(error)}) if body_error and isinstance(
-        error, Mapping
-    ) else error
-    if not isinstance(value, BaseException) or not exact_tool_dialect_rejection(
-        value, current,
-    ):
+    if (not is_direct_openai_ladder_candidate(current) or current.candidate_spec.task_local
+            or not exact_tool_dialect_rejection(refusal, current)):
         return None
     requested = current.requested_effort
     durable = tuple(
@@ -286,15 +232,6 @@ def plan_direct_openai_dialect_candidate(
         applied_actions=(*durable, WireAppliedAction.task_local(adjustment)),
     )
 
-
-class _BodyError(Exception):
-    def __init__(self, body: Mapping[str, Any]):
-        self.body = body
-        error = body.get("error") if isinstance(body.get("error"), Mapping) else {}
-        self.status_code = error.get("status_code") or error.get("status") or error.get("code")
-        self.code = error.get("code")
-        self.param = error.get("param")
-        super().__init__(str(error.get("message") or "provider body error"))
 
 def normalize_direct_openai_completion(
     message: Mapping[str, Any],
