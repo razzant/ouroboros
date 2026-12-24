@@ -100,6 +100,7 @@ def test_only_a_preparatory_start_tells_its_child_to_warm_its_code(monkeypatch):
 
 def _policy_entry(*args, **kwargs):
     """The real worker entry and settings reload, without an agent or provider send."""
+    import os
     from pathlib import Path
 
     from ouroboros import agent, config, extension_loader, subagent_runtime
@@ -113,7 +114,7 @@ def _policy_entry(*args, **kwargs):
             from urllib.request import getproxies_environment
 
             args[2].put(("transport_policy", utils.transport_no_proxy(), utils.in_worker_process(),
-                         sorted(getproxies_environment())))
+                         sorted(getproxies_environment()), os.environ.get("NO_PROXY")))
             errors = []
             snapshot = subagent_runtime.apply_task_start_settings_or_disclose(
                 task["id"], lambda kind, **_facts: errors.append(kind))
@@ -125,12 +126,15 @@ def _policy_entry(*args, **kwargs):
     worker_main(*args, **kwargs)
 
 
-@pytest.mark.parametrize("method, forbidden", [("spawn", False), ("forkserver", False), ("spawn", True)])
-def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path, monkeypatch, method, forbidden):
+@pytest.mark.parametrize("method, forbidden, exceptions", [
+    ("spawn", False, ""), ("forkserver", False, ""), ("spawn", True, ""), ("spawn", True, "runner.lan")])
+def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(
+        tmp_path, monkeypatch, method, forbidden, exceptions):
     """Trap 1 in the child itself: a carrier started by the default start methods (spawn on macOS/Windows,
     forkserver on Linux) keeps the server's proxy policy. Python asks the system for proxies only where the environment
     names nothing (``urllib.request.getproxies``): the word that keeps the policy must not count there, and a child
-    told not to ask must find something named, whichever library looks. #5229: the same child also recovers a shadowed
+    told not to ask must find something named, whichever library looks: the person's own exceptions in both spellings
+    (some programs read the capital one first), else this computer. #5229: the same child also recovers a shadowed
     launch setting on its next task after Undo."""
     import multiprocessing
     import os
@@ -148,6 +152,8 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
         monkeypatch.delenv(name, raising=False)
     if forbidden:
         monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")
+    if exceptions:
+        monkeypatch.setenv("no_proxy", exceptions)
     assert utils.transport_no_proxy() is forbidden  # the server's own policy
     document = tmp_path / "settings.json"
     document.write_text('{"MINIMAX_REGION": "global_en"}', encoding="utf-8")
@@ -177,9 +183,12 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
     try:
         incoming.put({"id": "policy-probe", "type": "task"})
         deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
-        _tag, told, in_worker, named = read_report("transport_policy", deadline)
+        _tag, told, in_worker, named, no_proxy = read_report("transport_policy", deadline)
         assert (told, in_worker) == (forbidden, True)
-        assert "no" in named if forbidden else not any(name.startswith("ouroboros") for name in named)
+        if forbidden:
+            assert "no" in named and no_proxy == (exceptions or "localhost")
+        else:
+            assert not any(name.startswith("ouroboros") for name in named)
         assert read_report("task_region", deadline) == ("task_region", "policy-probe", "global_en", [])
         document.write_text("{}", encoding="utf-8")  # the document after Undo removed the saved choice
         incoming.put({"id": "after-undo", "type": "task"})
