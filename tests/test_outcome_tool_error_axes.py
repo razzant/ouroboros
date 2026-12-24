@@ -514,9 +514,6 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                    id=f"in-the-deliverables-and-at-home-{number}")
       for number, (one, other, where) in enumerate((("out/r.pdf", "r.pdf", "user_files/out"), ("site", ".", "user_files/site"),
                                                     ("r.pdf", "r.pdf", "user_files/."), ("r.pdf", "../r.pdf", "user_files")))),
-    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], meta={"outputs_saved": []}, **_MAKE),
-                 [_call("run_command", "non_zero_exit", registered=True, outputs=["r.pdf"], cmd=["x"], cwd="app", exit_code=1)],
-                 "loud", id="only-a-failed-command-left-it"),
     pytest.param(_call("run_command", "non_zero_exit", registered=True, outputs=["r.csv"], exit_code=-9, **_MAKE),
                  [_call("run_command", registered=True, outputs=["r.csv"], cmd=["x"], cwd="app", meta={"outputs_saved": [0]})],
                  "recovered", id="killed-halfway-then-made-by-another-command"),
@@ -554,6 +551,16 @@ def test_only_success_with_the_same_file_or_address_clears_an_error(failed, late
     assert len(found["recovered"]) + len(left) == 1
     if reading == "recovered":
         assert found["recovered"][0]["recovered_by_call_index"] == 1 + len(later)
+
+
+def test_what_a_failed_command_left_repairs_nothing():
+    """It opened the report, wrote half of it and crashed: a report that never came is still to be named."""
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
+
+    missing = _call("run_command", "artifact_output_error", outputs=["r.pdf"], meta={"outputs_saved": []}, **_MAKE)
+    crashed = _call("run_command", "non_zero_exit", registered=True, outputs=["r.pdf"], cmd=["x"], cwd="app", exit_code=1)
+    found = _classify_tool_errors({"tool_calls": [missing, crashed]})
+    assert not found["recovered"] and warns_without_review(found["unresolved"])
 
 
 def test_a_repair_is_credited_to_the_call_that_made_it():
