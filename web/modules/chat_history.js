@@ -564,8 +564,8 @@ export function createChatHistoryPager({
             const gate = needsWhole ? decision || 'explicit_whole' : !canArrive() ? arrivalGate() : unarrivable().decision;
             return readNewest({ fromReconnect, ...why({ reason, decision: gate, detail }) });
         }
-        return arrivals(fromReconnect, { reason, decision: typeof whole === 'function' ? '' : decision }, current).then(result => started === visit && current() && (result.status === 'applied'
-            || (result.status !== 'disposed' && alive() && readNewest({ fromReconnect, ...why({ reason, detail, ...result.leg }) }))));
+        return arrivals(fromReconnect, { reason, decision: typeof whole === 'function' ? '' : decision }, current).then(result => result.status === 'applied'
+            || (started === visit && current() && result.status !== 'disposed' && alive() && readNewest({ fromReconnect, ...why({ reason, detail, ...result.leg }) })));
     }
 
     function step(direction, tags, options = {}) {
@@ -804,8 +804,9 @@ export function createChatHistoryPager({
             arrival = null;
             queued = null;
         },
-        // A retained room stops reads without releasing its pages or the reader's chain.
+        // A retained room stops reads without releasing its pages or the reader's chain. Says whether that cut arrivals.
         suspend() {
+            const cut = Boolean(arrival || queued);
             visit += 1;
             supersedeWalk();
             pending?.abort.abort();
@@ -813,6 +814,7 @@ export function createChatHistoryPager({
             pending = null;
             arrival = null;
             queued = null;
+            return cut;
         },
         destroy() {
             if (destroyed) return;

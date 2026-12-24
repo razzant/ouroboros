@@ -1715,6 +1715,22 @@ test('a socket that keeps receiving frames is never closed by the watchdog', asy
     }
 });
 
+test("the socket counts as heard within the core's beat, long before the watchdog closes it", async () => {
+    installEnv([{ body: { sha: 'abc' } }]);
+    const h = watchdogHarness();
+    try {
+        h.frame(1_020_000);
+        const heard = [15_000, 15_001, 44_000].map(silent => { h.clock.now = 1_020_000 + silent; return h.ws.heardLately(); });
+        assert.deepEqual(heard, [true, false, false]);
+        h.frame(1_065_000);
+        assert.equal(h.ws.heardLately(), true, 'any frame counts');
+        assert.deepEqual(h.socket.closes, []);
+    } finally {
+        h.restore();
+        await teardown(h.ws);
+    }
+});
+
 test('watchdogCloseReason clamps and rounds into three bounded integers', () => {
     assert.equal(watchdogCloseReason(45000.6, -3, 0), 'silent_ms=45001 tick_gap_ms=0 hidden=0');
     // Each duration stops at the ten digits the core keeps (gateway/ws.py), so a long one is never dropped there.

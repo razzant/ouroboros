@@ -111,7 +111,7 @@ def test_speechless_history_and_direct_resume(direct_server_with_data, engine):
                 resume = turn.locator("[data-resume-run]")
                 resume.wait_for(state="visible")
                 assert resume.inner_text() == "Resume"
-                # The first read lands before the socket opens: Activity unconfirmed until the census over it lands.
+                # A first read that lands before the socket opens says Activity unconfirmed until the census over it lands.
                 expect(turn.locator("[data-live-phase]")).to_have_text("Paused")
                 assert page.locator("#chat-messages").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
                 assert resume.evaluate("el => { const r=el.getBoundingClientRect(); return r.left>=0 && r.right<=innerWidth; }")
