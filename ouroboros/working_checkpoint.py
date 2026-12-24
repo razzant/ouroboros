@@ -606,7 +606,7 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
 
     data, state = read(_recovery_bytes, root, task_id, from_attempt, retain_unavailable=retain_unavailable,
                        expected_sha256=expected_sha256)
-    if (not state or read(final_answer_registered, root, task_id, strict=read is not _read_once)
+    if (not state or read(final_answer_registered, root, task_id, strict=True)
             or read(live_park, root, task_id, from_attempt)):
         return {}
     working = state["working"]
@@ -680,7 +680,7 @@ def _carry_recovery(root: Any, prior: Dict[str, Any], target_id: str, task_id: s
     if (prior.get("id") != task_id or prior.get("_attempt") != attempt
             or not read(recovery_source_for_task, root, prior)
             or read(checkpoint_path(root, task_id, attempt).exists)
-            or read(final_answer_registered, root, task_id, strict=read is not _read_once)):
+            or read(final_answer_registered, root, task_id, strict=True)):
         return {}
     stored = read(load_task_result, pathlib.Path(root), task_id, strict=True) or {}
     mark = stored.get("admitted_dispatch_attempt")

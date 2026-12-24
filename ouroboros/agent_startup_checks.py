@@ -21,6 +21,7 @@ from ouroboros.utils import (
     append_jsonl,
     atomic_write_json,
     read_json_dict,
+    read_json_strict,
     read_text,
     update_json_locked,
     utc_now_iso,
@@ -1030,7 +1031,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
 
     def _reconcile_dangling_campaign_transaction(observed_sha: str) -> None:
         try:
-            snapshot = read_json_dict(campaign_path) or {}
+            snapshot = read_json_strict(campaign_path) or {}
             snapshot_tx = (
                 snapshot.get("active_transaction")
                 if isinstance(snapshot.get("active_transaction"), dict) else {}
@@ -1258,9 +1259,7 @@ def verify_restart(env: Any, git_sha: str) -> None:
             if lock_fd is None:
                 mark_error["reason"] = "state_lock_unavailable"
                 return False
-            campaign = read_json_dict(campaign_path) or {}
-            if not isinstance(campaign, dict):
-                return bool(ok)
+            campaign = read_json_strict(campaign_path) or {}  # not read: the claim waits for a start that can read it
             tx = campaign.get("active_transaction") if isinstance(campaign.get("active_transaction"), dict) else {}
             if not tx:
                 if claim is not None:

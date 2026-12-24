@@ -292,11 +292,17 @@ def project_task_bindings(drive_root: Any, *, strict: bool = False) -> Dict[str,
     return {str(task_id): dict(row) for task_id, row in bindings.items() if isinstance(row, dict)}
 
 
-def all_task_bindings(drive_root: Any) -> Dict[str, int]:
-    """Map task_id -> project chat_id for ALL post-hoc 'Turn into project' bindings:
-    the explicit roots (cursor fingerprints, the census). One bounded read; no
-    per-row lock (a store read transaction is one snapshot)."""
-    return {tid: int(row["chat_id"]) for tid, row in all_task_project_bindings(drive_root).items()}
+def _placement(row: Any) -> tuple[str, int]:
+    """The exact Project id and positive chat a binding places its task in, as its writer stores them, else ``("", 0)``."""
+    pid, cid = (row.get("project_id"), store_bindings.room_address(row.get("project_chat_id"))) if isinstance(row, dict) else ("", 0)
+    return (pid, cid) if isinstance(pid, str) and pid and sanitize_project_id(pid) == pid and cid else ("", 0)
+
+
+def all_task_bindings(drive_root: Any, bindings: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+    """Map task_id -> project chat_id for ALL post-hoc 'Turn into project' bindings: the explicit roots (cursor
+    fingerprints, the census), from the map its caller read (``bindings``) or one bounded read; no registry names."""
+    rows = _map(drive_root, False) if bindings is None else bindings
+    return {str(tid): cid for tid, row in rows.items() if (cid := _placement(row)[1])}
 
 
 def all_task_project_bindings(drive_root: Any, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
@@ -312,10 +318,8 @@ def all_task_project_bindings(drive_root: Any, *, strict: bool = False) -> Dict[
     try:
         names = {row["id"]: row.get("name") or row["id"] for row in _load(drive_root)["projects"]}
         for tid, row in _map(drive_root, strict).items():
-            if not isinstance(row, dict):
-                continue
-            pid, cid = row.get("project_id"), store_bindings.room_address(row.get("project_chat_id"))
-            if isinstance(pid, str) and pid and sanitize_project_id(pid) == pid and cid:
+            pid, cid = _placement(row)
+            if cid:
                 out[str(tid)] = {"project_id": pid, "chat_id": cid, "project_name": str(names.get(pid) or pid)}
     except Exception:
         if strict:
