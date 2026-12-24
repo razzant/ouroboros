@@ -1,7 +1,8 @@
 """Private receipt parsing and reconciliation helpers for typed outcomes.
 
 Verification receipts are written only by ``tools/verify.py``; shell/process tools write
-none. Receipts reconcile by one typed identity key (kind + value), never across kinds.
+none. Receipts reconcile by one typed identity key (kind + value), never across kinds; only a
+red that names nothing at all is cleared by any later pass (``_reconciles``).
 """
 
 from __future__ import annotations
@@ -909,7 +910,8 @@ def unreconciled_failed(
     key differs — a different criterion, a different command, a different observed path
     set, or no key where the red had one — clears neither its own peers nor an unrelated
     red; two failures of the SAME key with no green between them are one red, not two.
-    Advisory only — never a gate."""
+    A red without any key is cleared by any later grounding (``_reconciles``). Advisory
+    only — never a gate."""
     statuses = frozenset(reconciling_statuses)
     return _outstanding(
         receipts,
