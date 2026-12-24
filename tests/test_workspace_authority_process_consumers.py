@@ -151,8 +151,8 @@ def test_a_folder_refusal_says_why_and_offers_only_folders_the_chooser_takes(tmp
     assert set(offered) == {"active_workspace", "system_repo", "task_drive", "artifact_store", "user_files"}, message
     assert str(tmp_path) not in offered.values()
     assert not any(pathlib.Path(offered[root]).exists() for root in ("task_drive", "artifact_store", "user_files")), "advice creates nothing"
-    for path in offered.values():  # a folder nobody has used yet is made: a command can start there
-        binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=path)
+    for name, path in offered.items():  # a name makes a folder nobody has used yet: a command can start there
+        binding = build_resolved_resource_binding(ctx, operation="shell", process_cwd=name)
         assert binding.target_path == pathlib.Path(path) and binding.target_path.is_dir(), message
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")  # nothing is refused there for whose folder it is
     assert "unless it holds" not in shell_cwd_block_message(ctx, "missing")

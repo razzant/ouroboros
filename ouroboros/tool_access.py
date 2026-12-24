@@ -64,8 +64,7 @@ from ouroboros.tool_access_roots import (  # noqa: F401 — re-exported moved su
 from ouroboros.tool_access_user_files import (  # noqa: F401 — re-exported moved surface
     UserFilesPathBlockedError,
     _delegated_capture_read_hint,
-    _subagent_projects_read_hint,
-    expand_user_home, foreign_path_reason,
+    _subagent_projects_read_hint, expand_user_home, foreign_path_reason,
     resolve_user_file_path,
     user_files_path_block_reason,
 )
@@ -456,7 +455,7 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
 
 
 def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "shell", error: Exception | None = None) -> str:
-    """Why a process folder was refused, with the exact folders a command can start in."""
+    """Why a process folder was refused, and the names of the folders a command can start in (a name makes its own)."""
     offered, also = [], ""
     try:
         from ouroboros.tool_access_reads import outside_home_allowed
@@ -464,11 +463,10 @@ def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "
         roots = dict.fromkeys(_side_effect_free_process_roots(ctx, operation))
         offered = [f"{label}={root}" for label, root in roots if label != "user_files"]
         if home := next((root for label, root in roots if label == "user_files"), None):
-            # The bare label is the Deliverables container; the home itself often holds Ouroboros and is refused.
-            container = _deliverables_root()
+            container = _deliverables_root()  # what the name means; the home itself often holds Ouroboros and is refused
             offered += [] if user_files_path_block_reason(ctx, container) else [f"user_files={container}"]
             limited = user_files_path_block_reason(ctx, resource_root_path(ctx, "system_repo"))  # not on Cyber Pro
-            also = (f"; also any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'}"
+            also = (f"; also the path of any existing folder{'' if outside_home_allowed(ctx) else f' under {home}'}"
                     + (", unless it holds or belongs to Ouroboros or keeps credentials" if limited else ""))
     except Exception:
         pass  # what was gathered stays true: a refusal never fails on its own advice
@@ -476,7 +474,7 @@ def shell_cwd_block_message(ctx: Any, cwd: str = "", *, operation: Operation = "
     detail = f" ({type(error).__name__}: {error})" if error is not None else ""
     return (
         f"⚠️ SHELL_CWD_BLOCKED: CWD_BLOCKED: cwd {str(cwd or '.')} was refused for {operation}{detail}. "
-        f"{hint}{also}. Use one of those exact paths as cwd (or root=task_drive/artifact_store/user_files in file tools)."
+        f"{hint}{also}. Use one of those names as cwd (or root=task_drive/artifact_store/user_files in file tools)."
     )
 
 
@@ -567,12 +565,11 @@ def _select_process_target(
         profile=profile, root=reserved_root, operation=operation,  # type: ignore[arg-type]
     ) if reserved_root else None
     if decision is not None and not decision.allow:
-        from ouroboros import work_domain
-
-        own = [root / safe_relpath(normalized) for label, root in _side_effect_free_process_roots(ctx, operation)
-               if label == "active_workspace"]  # a project folder may carry a root's name: ``deliverables/web``
+        from ouroboros.work_domain import is_dir
+        own = next((root / safe_relpath(normalized) for label, root in _side_effect_free_process_roots(ctx, operation)
+                    if label == "active_workspace"), None)  # a project folder may carry a root's name: ``deliverables/web``
         spelled = f". The project's folder of that name is cwd='active_workspace/{normalized}'"
-        raise ValueError(decision.reason + (spelled if own and work_domain.is_dir(own[0]) else ""))
+        raise ValueError(decision.reason + (spelled if own and is_dir(own) else ""))
     include_skill = reserved_root == "skill_payload"
     constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
     if include_skill and constraint and constraint.has_selected_skill:
@@ -604,7 +601,7 @@ def _select_process_target(
             reason = user_files_path_block_reason(ctx, selected)
             if reason:
                 raise ValueError(reason)
-        if materialize and (label in {"task_drive", "artifact_store"} or selected == _deliverables_root()):
+        if materialize and label in {"task_drive", "artifact_store"}:
             try:
                 selected.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -619,7 +616,10 @@ def _select_process_target(
             if label != reserved_root:
                 continue
             if label == "user_files" and not reserved_subdir:
-                return _finish(record, _deliverables_root())
+                deliverables = _deliverables_root()
+                if materialize:
+                    deliverables.mkdir(parents=True, exist_ok=True)
+                return _finish(record, deliverables)
             target = (base / safe_relpath(reserved_subdir or ".")).resolve(strict=False)
             if not path_is_relative_to(target, base):
                 raise ValueError(f"cwd escapes {label}")
