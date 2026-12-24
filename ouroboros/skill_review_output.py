@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from ouroboros.review_execution_projection import api_reply_model, ledger_seat_model
+from ouroboros.review_execution_projection import api_reply_model, ledger_seat_model, light_reading_said
 from ouroboros.skill_review_status import (
     STATUS_BLOCKERS,
     STATUS_CLEAN,
@@ -207,6 +207,7 @@ def render_skill_review_block(
     for actor in raw_actor_records:  # a seat's failed host preparation, by its bare code: beside its verdict, never one
         if said := service_gaps(service_gap_fact(actor).get("service_gap")):  # a saved odd value says nothing
             lines.append(f"Reviewer seat {actor.get('slot_id') or '?'}: {said[0]}")
+    lines += light_reading_said(a for a in raw_actor_records if isinstance(a, dict))
     if error and not _field("pending"):
         lines.append(f"Error: {error}")
     lines.append("")

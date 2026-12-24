@@ -230,6 +230,7 @@ function ledgerRows(view, attempt, format) {
         // Rows a reviewer stated beside its verdict that the gate could not read: Read shows them.
         const uncounted = actorAnswered(actor) && Object.values(actor.answers || {}).reduce((n, answer) => n + (Number(answer?.uncounted) || 0), 0);
         const meta = [state.tone === 'error' && state.findings > 1 && findingCount(state.findings),
+            actor.read_by_light === true && tx('verdict read by the Light model'),
             uncounted > 0 && fmt('{n} not counted', { n: uncounted }), seatLimitText(actor),
             actorAnswered(actor) && !answerSaved && tx('full text not saved')].filter(Boolean).join(' · ');
         return seatRow({
