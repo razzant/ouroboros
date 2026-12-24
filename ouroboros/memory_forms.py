@@ -7,7 +7,7 @@ from collections import defaultdict, deque
 from itertools import groupby
 
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
-from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line
+from ouroboros.memory_view_work import works, work_line, task_gist_line, task_line, told_by_count
 from ouroboros.memory_form_facts import form_counts as form_counts, holding_room as holding_room
 
 LADDER = ("F1", "F6w", "F6g", "F3", "F2", "F4", "F7p", "F5l", "F5", "F5a", "F7", "F7a", "F8", "F8a", "F6a")
@@ -495,7 +495,29 @@ def list_elements(snapshot):
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
 
 
-def mark_reply_protection(lane1, task, replied=-1):
+def last_forms(snapshot):
+    """What the window alone takes, one group after another, where it would else refuse a start (``take_last_forms``): my
+    human's words by count, each beside a reader of every one. In order: the words a Project's root lists though they left
+    the open conversation, and those of my other conversations, one line each; this room's that are shorter than their
+    address, into its range. Never what governs this work or came after my last reply, nor a quote on an account or a
+    telling across conversations (owner, 22 Dec 2026)."""
+    room, theirs = snapshot.room or {}, [key for key, data in conversations.source_index(snapshot).items() if data["owners"]]
+    here = [("F7", r["address"]) for r in room.get("lane1", ()) if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
+    return ([("F7", "told")] if told_by_count(room, {"F7": ("told",)}) else [],
+            [*(("F6a", key) for key in theirs), ("F6a", "owner")] if theirs else [],
+            [*here, ("F7a", str(room["room_id"]))] if here else [])
+
+
+def take_last_forms(groups, taken, physical, level, measure, forced):
+    for group in groups:
+        if measure(level(taken)) <= physical:
+            return
+        forced.update(pair for pair in group if pair not in taken)
+        for pair in group:
+            taken.add(pair)
+
+
+def mark_reply_protection(lane1, task, replied=-1, told=()):
     """Mark this room's rows a view keeps whole by identity, never by position alone: my human's words that govern this
     work (their ref, or without one their exact text), the message that opened it, and their words after my last reply
     are ``immune``; my last reply and every reply of mine those words answer is a ``protected_reply`` (its own stage),
@@ -522,6 +544,8 @@ def mark_reply_protection(lane1, task, replied=-1):
         keys = {k for k in (r.get("ref"), r.get("address"), r.get("text_sha256")) if k}
         r["immune"] = r.get("owner_side", False) and (r["pos"] > max(last, replied) or bool(keys & owner_ids))
         r["carried"] = False  # open rows have no page coverage; a reply alone is not proof of carried commitments
+    for r in told:  # a Project's words I told: those that govern this work never stand by count (``last_forms``)
+        r.update({"immune": True} if {r.get("ref"), r.get("address")} & owner_ids else {})
     targets |= {r["reply_to"] for r in lane1 if r["immune"] and r.get("reply_to")}
     for r in lane1:
         r["protected_reply"] = r["kind"] == "ouroboros" and (r["pos"] == last or r["address"] in targets)
