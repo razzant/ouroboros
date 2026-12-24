@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import subprocess
+import time
 
 import pytest
 
@@ -150,9 +151,9 @@ def _files(repo: pathlib.Path, *names: str) -> None:
         (repo / name).write_text("x = 1\n", encoding="utf-8")
 
 
-HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".env~", ".env_backup", ".envrc", ".envrc.local", "prod.env",
+HELD_ENVIRONMENT_FILES = (".env", ".env.local", ".env-prod", ".envprod", ".envbak", ".env~", ".env_backup", ".envrc", ".envrc.local", "prod.env",
                           "prod.env.bak", "settings.env.local", "cypress.env.json", "apps/web.env.production.local")
-ORDINARY_LOOK_ALIKES = (".env.j2", ".env.d.ts", ".envoy.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "config/prod.env.js",
+ORDINARY_LOOK_ALIKES = (".env.j2", ".env.d.ts", ".envoy.yaml", ".envoy/cds.yaml", ".environment.yml", ".envelopes/a.txt", "app.env.ts", "config/prod.env.js",
                         "environment.py", ".env.example", "prod.env.sample")
 
 
@@ -266,18 +267,22 @@ def test_a_terminal_reads_the_sentence_of_the_card():
 
 
 def test_a_persons_own_old_file_is_not_named_on_every_later_card(tmp_path):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timezone
 
     from ouroboros.headless import write_workspace_patch_artifacts
 
     repo = _genesis_repo(tmp_path / "repo")
-    _files(repo, ".env.local", "made.env")
-    os.utime(repo / ".env.local", (1, 1))
-    began = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    for task, named in (({"started_at": began}, ["made.env"]), ({}, [".env.local", "made.env"])):  # no start: unknown
+    _files(repo, ".env.local")
+    time.sleep(0.05)  # a file system may date a file a few milliseconds late
+    began = datetime.now(timezone.utc).isoformat()
+    time.sleep(0.05)
+    _files(repo, "copied.env", "made.env")
+    os.utime(repo / "copied.env", (1, 1))  # as a copy that keeps its source's date
+    ours = ["copied.env", "made.env"]
+    for task, named in (({"started_at": began}, ours), ({}, [".env.local", *ours])):  # no start on record: unknown
         rows, manifest = write_workspace_patch_artifacts(repo, tmp_path / f"a{len(named)}", task=task)
         assert [row["path"] for row in next(r for r in rows if r["kind"] == "workspace_patch_manifest")["left_out"]] == named
-        assert len(manifest["sensitive_blocked"]) == 2  # the reply and the manifest hold both
+        assert len(manifest["sensitive_blocked"]) == 3  # the reply and the manifest hold them all
 
 
 def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():

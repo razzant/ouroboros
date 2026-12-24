@@ -94,11 +94,12 @@ def _changed_since(root: pathlib.Path, started_at: Any) -> Callable[[str], bool]
 
     def changed(rel: str) -> bool:
         try:
-            return not began or os.lstat(root / rel).st_mtime >= began
+            seen = os.lstat(root / rel)
+            return max(seen.st_mtime, seen.st_ctime) >= began  # a copy can keep the date of its source
         except OSError:
             return True
 
-    return changed
+    return changed if began else lambda _rel: True
 
 
 def _publish_manifest(manifest: Dict[str, Any], path: pathlib.Path, root: pathlib.Path, task: Dict[str, Any]) -> Dict[str, Any]:
