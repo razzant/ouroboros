@@ -507,6 +507,33 @@ def test_a_call_nobody_can_answer_costs_its_task_one_read(env, monkeypatch, appe
         "a host refusal": ("released", None), "nothing": ("dispatched", None)}[appears]
 
 
+def test_a_failed_look_at_one_call_stops_neither_the_others_nor_the_costs(env, monkeypatch):
+    """The short look stands before the part of the pass that keeps one attempt's fault to that attempt."""
+    from ouroboros import claudexor_model_recovery as recovery
+    from ouroboros.terminal_cost_reconciliation import _LAST_UNRESOLVED
+
+    state = {"observed": {}, "published": None, "fault": None, "close": None}
+    monkeypatch.setitem(_LAST_UNRESOLVED, (str(env.root.resolve()), "attempt"), state)
+    _terminal(env)
+    broken, later = _attempt(env, provider="claudexor"), _attempt(env, provider="claudexor")
+    reconcile_abandoned_usage(env.root)
+    assert state["observed"] == dict.fromkeys((broken.attempt_id, later.attempt_id), "receipt_or_terminal_custody_unavailable")
+    read = recovery.read_json_dict
+
+    def denied(path):
+        if broken.attempt_id in str(path):
+            raise PermissionError(13, "denied", str(path))
+        return read(path)
+
+    monkeypatch.setattr(recovery, "read_json_dict", denied)
+    _remote_receipt(env, later, "operation")
+    reconcile_abandoned_usage(env.root)
+    assert (_final(env, later)["state"], _final(env, later)["cost_usd"]) == ("settled", 0.4)
+    assert state["observed"] == {broken.attempt_id: "recovery_failed:PermissionError:EACCES"}
+    with usage_store.read(env.root) as txn:
+        assert "child" not in dict(txn.dirty_owners()), "the task's cost is projected in the same pass"
+
+
 def test_one_inflight_probe_per_attempt(env, monkeypatch):
     import threading
 
