@@ -703,8 +703,11 @@ def stored_list_order_is_final(result: Dict[str, Any]) -> bool:
     """Whether this body's status and ts suffice for filtered-list membership.
 
     Derived by the store writer, never a declaration that the task cannot change.
-    Retry and replica reads, workspace finalization and every nonterminal/unknown
-    status still need the ordinary effective reader. A later body write rederives
+    A retry pointer, workspace finalization and every nonterminal/unknown status
+    still need the ordinary effective reader. A child drive does not: over a settled
+    row no replica changes the status (``canonical_keeps_replica_ending``; another
+    attempt's lends metadata only), and every ended child names one, so counting it
+    made each list read the whole body of each of them. A later body write rederives
     the fact; a pre-projection writer leaves NULL. No external state is consulted.
     The task list and ``body_candidate._recorded_terminal`` answer from the column, so a
     change to this predicate must leave stored rows to be derived again, unless it only turns False into True.
@@ -714,8 +717,6 @@ def stored_list_order_is_final(result: Dict[str, Any]) -> bool:
     if status not in FINAL_STATUSES or (ts is not None and (not isinstance(ts, str) or ts != ts.strip())):
         return False
     if result.get("superseded_by") or result.get("retry_task_id"):
-        return False
-    if not cancellation_blocks_child_result(result) and _child_drive_candidates(result):
         return False
     return _normalize_workspace_artifact_status(result).get("status") == status
 

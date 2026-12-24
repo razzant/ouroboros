@@ -406,6 +406,51 @@ def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional
     return _decode(fetched)
 
 
+def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
+    """Ended rows held uncertain with no retry pointer: an earlier rule left every ended child here for naming its
+    drive, the present one only a row whose workspace capture is unfinished."""
+    from ouroboros.store_hot_facts import LIST_VERSION
+    from ouroboros.task_status import FINAL_STATUSES
+
+    if int(txn.meta("schema_version") or 1) < LIST_VERSION:
+        return []
+    ended = sorted(FINAL_STATUSES)
+    return [row[0] for row in txn.conn.execute(
+        "SELECT task_id FROM tasks INDEXED BY tasks_list_stable WHERE list_stable=0 AND "
+        f"status IN ({','.join('?' * len(ended))}) AND superseded_by IS NULL AND retry_task_id IS NULL{limit}", ended)]
+
+
+def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, _child: bool) -> bool:
+    """One pass over the rows an earlier rule derived (``settle_list_order``); a root without them owes none."""
+    if row.get("state") == "done":
+        return False
+    with open_store(root, write=False) as txn:
+        return bool(_ended_uncertain(txn, " LIMIT 1"))
+
+
+def settle_list_order(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
+    """Derive ``list_stable`` again for those rows, in the maintenance child. No body or ``write_seq`` changes, a
+    racing body writer wins, and a settled row is not selected again: a stopped pass goes on where it stood."""
+    from ouroboros.store_hot_facts import own_document
+    from ouroboros.task_status import stored_list_order_is_final
+
+    with open_store(root, write=False) as txn:
+        ids = _ended_uncertain(txn)
+    items = 0
+    for start in range(0, len(ids), _PAGE // 4):
+        if should_stop():
+            return {"state": "pending", "items": items}
+        with open_store(root, write=False) as txn:
+            page = [(txn.row(task_id, "write_seq"), task_id, txn.body_text(task_id)) for task_id in ids[start:start + _PAGE // 4]]
+        settled = [(seq, task_id) for seq, task_id, body in page
+                   if (document := own_document(task_id, body)[0]) and stored_list_order_is_final(document)]
+        if settled:
+            with open_store(root, write=True) as txn:
+                items += txn.conn.executemany("UPDATE tasks SET list_stable=1 WHERE write_seq=? AND task_id=? "
+                                              "AND list_stable=0", settled).rowcount
+    return {"state": "done", "items": items}
+
+
 def lineage_where(parent: str, root_id: str, *, direct_only: bool,
                   queue_members: Iterable[str] = ()) -> Tuple[str, Tuple[str, ...]]:
     """The ``find_child_tasks`` prefilter as SQL, starting from this parent's children. Anchors: the
