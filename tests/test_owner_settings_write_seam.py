@@ -675,6 +675,22 @@ def test_an_incidental_write_keeps_every_unnamed_saved_value_exactly_as_written(
     assert kept["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "light"  # a value derived from a saved key still lands
 
 
+def test_a_saved_document_is_on_the_disk_before_it_takes_the_old_ones_name(isolated_settings, monkeypatch):
+    """Renamed first, a power loss leaves an empty document: the keys, the password and every choice at once."""
+    from ouroboros import config, utils
+    from ouroboros.gateway import owner_settings
+
+    steps, flush, replace = [], os.fsync, utils.replace_atomic
+    monkeypatch.setattr(os, "fsync", lambda fd: (steps.append("flushed"), flush(fd))[1])
+    monkeypatch.setattr(utils, "replace_atomic", lambda *names, **kw: (steps.append("named"), replace(*names, **kw))[1])
+    for save in (lambda: owner_settings._owner_write_settings({"OUROBOROS_MODEL": "fixture/one"}),
+                 lambda: config.save_settings({**config.load_settings(), "OUROBOROS_MODEL": "fixture/two"})):
+        steps.clear()
+        save()
+        assert steps == ["flushed", "named"]
+    assert json.loads(isolated_settings.read_text(encoding="utf-8"))["OUROBOROS_MODEL"] == "fixture/two"
+
+
 def test_the_commit_boundary_is_only_marked_by_a_real_write(isolated_settings):
     from ouroboros.gateway.owner_settings import (
         CommitBoundary,
@@ -2086,10 +2102,10 @@ def test_paired_agent_settings_use_both_versions_and_one_document_write(isolated
     tokens = owner_settings.setting_tokens(before, keys)
     write, documents = owner_settings.write_text_atomic, []
 
-    def observe_write(path, text):
+    def observe_write(path, text, **kwargs):
         assert path == isolated_settings
         documents.append(json.loads(text))
-        return write(path, text)
+        return write(path, text, **kwargs)
 
     monkeypatch.setattr(owner_settings, "write_text_atomic", observe_write)
     with owner_settings.settings_document_mutation():

@@ -1287,7 +1287,7 @@ def _owner_update_settings(
             with _config._settings_integrity.settings_publication_boundary(
                 drive_root if drive_root is not None else _config.DATA_DIR
             ):
-                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write))
+                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write), fsync=True)
                 committed = to_write
                 if boundary is not None:
                     boundary.commit()

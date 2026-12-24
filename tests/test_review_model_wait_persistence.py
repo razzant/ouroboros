@@ -341,8 +341,8 @@ def test_direct_reviewer_repeat_cannot_refuse_the_original_settings_save(env, mo
         writes, repeats = [], []
         write = owner_settings.write_text_atomic
 
-        def record_write(path, text):
-            write(path, text)
+        def record_write(path, text, **kwargs):
+            write(path, text, **kwargs)
             if path == r.path:
                 writes.append(r.saved_target())
 
@@ -432,8 +432,8 @@ def test_direct_reviewer_original_timeout_does_not_disprove_admitted_repeat(env,
         write, writes = owner_settings.write_text_atomic, []
         document_lock = owner_settings.settings_document_mutation
 
-        def record_write(path, text):
-            write(path, text)
+        def record_write(path, text, **kwargs):
+            write(path, text, **kwargs)
             if path == r.path:
                 writes.append(r.saved_target())
 
@@ -546,8 +546,8 @@ def test_direct_reviewer_settings_replay_across_ingresses(env, monkeypatch, case
                 assert r.saved_target() == OTHER_MODEL  # both the original receipt and any repair roll back
                 raise sqlite3.OperationalError("fixture rolled back reviewer save receipt")
 
-        def write_settings(path, text):
-            write(path, text)
+        def write_settings(path, text, **kwargs):
+            write(path, text, **kwargs)
             writes.append(r.saved_target())
 
         @contextlib.contextmanager
