@@ -18,17 +18,21 @@ let longest = 1;  // pieces in the longest phrase taken in: no longer run of a l
 const pieces = (text) => keyText(text).replace(/ ↗$/, '').split(/(?:^| )·(?= |$)|(?<=[.!?…:]) /)
     .map((piece) => piece.trim().replace(/[.!?…:]$/, '').replace(/^\p{Lu}/u, (first) => first.toLowerCase())).filter(Boolean);
 
-/** `values`: what was filled in. One said alone may spell a label (a place called Settings), so it is not kept.
+/** `values`: what was filled in. One said alone may spell a label (a place called Settings), so it is not kept. A count
+ *  ("3 files") is known by its very text alone: another screen may show such a label without `fmt`, with its own number.
  *  `made`: the arguments of `fmt`, to say the phrase again. */
 export function noteFinished(said, values = [], made = null) {
     const text = keyText(said), again = heard.get(text);
     const kept = again?.kept || [];
     if (!again) {
         const alone = new Set(values.flatMap((value) => asRead(String(value))).map(keyText).filter(Boolean));
+        if (alone.has(text)) return;
+        const worded = [...alone].some((value) => /\p{L}/u.test(value)) || !values.length;
         for (const [at, words] of asRead(said).map(keyText).entries()) {
             if (alone.has(words) || !words) continue;
             if (at && ![...alone].some((value) => words.includes(value))) { keep(between, anyNumbers(words)); continue; }
             const parts = pieces(words);
+            if (!worded && parts.length < 2) continue;
             longest = Math.max(longest, parts.length);
             kept.push(anyNumbers(parts.join(' · ')));
         }
@@ -45,7 +49,7 @@ export function factsOf(text) {
         to = Math.min(facts.length, from + longest);
         while (to > from + 1 && !phrases.has(anyNumbers(pieces(facts.slice(from, to).join(' · ')).join(' · ')))) to -= 1;
         const fact = facts.slice(from, to).join(' · ');
-        said.push({ text: fact, finished: !fact || isFinished(fact) });
+        said.push({ text: fact, finished: !fact || heard.has(fact) || isFinished(fact) });
     }
     return said;
 }

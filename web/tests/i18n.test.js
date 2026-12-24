@@ -1039,6 +1039,16 @@ test('a line of facts is translated and asked for fact by fact, and an entry for
     applyPayload(EN);
 });
 
+test('a count that fmt filled hides no label with another number; the very count is said again with its own template', () => {
+    applyPayload({ ...RU, entries: { '{count} files': { text: 'файлов: {count}' } } });
+    const said = fmt('{count} files', { count: 3 });
+    const page = el('div', {}, el('p', {}, said), el('p', {}, '3 files'), el('p', {}, '5 files'), el('p', {}, `Built in · ${said}`));
+    fmt('{count} files', { count: 3 }, '{count} files');
+    createTranslator().applyTo(page);
+    assert.deepEqual(pendingMisses(), ['{n} files', 'Built in'], 'a translated count is never asked for');
+    applyPayload(EN);
+});
+
 test('the words between two pieces of markup in a phrase are no phrase of their own: a sentence that shares them stays whole', () => {
     applyPayload(RU);
     fmt('Open {place}, then press {key}.', { place: '<b>Quill</b>', key: '<b>Enter</b>' });
