@@ -159,14 +159,13 @@ def cited_units(chapters, units: Iterable[tuple]) -> list:
 
 
 def rest_units(chapters, units: Iterable[tuple], carried: Iterable[str]) -> list:
-    """``(address, text)`` of what a matched chapter says beyond the units already carried, the best matched chapter
-    first and then in the chapter's own order: rules that hold for every change and so name no file."""
-    ranks: dict = {}
-    for (listing, rank, path, _start), _address, _text, _reason in units:
-        if not listing:
-            ranks[path] = min(rank, ranks.get(path, 0))
-    carried = set(carried)
-    return [(address, text) for chapter in sorted(chapters, key=lambda chapter: ranks.get(chapter.source_path, 0))
-            if chapter.source_path in ranks
-            for _start, title, text, _above in sections(chapter)
-            for address in [f"{chapter.source_path}#{title}"] if address not in carried and "\n" in text]
+    """``(address, text)`` of what the matched chapters say beyond the units already carried: rules that hold for every
+    change and so name no file. The chapter with the least left comes first, so that short chapters arrive whole before a
+    long one takes the room; within a chapter its own order stands."""
+    matched = {path for (listing, _rank, path, _start), _address, _text, _reason in units if not listing}
+    carried, rests = set(carried), []
+    for chapter in chapters:
+        if chapter.source_path in matched:
+            rests.append([(address, text) for _start, title, text, _above in sections(chapter)
+                          for address in [f"{chapter.source_path}#{title}"] if address not in carried and "\n" in text])
+    return [unit for rest in sorted(rests, key=lambda rest: sum(len(text) for _address, text in rest)) for unit in rest]
