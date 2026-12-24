@@ -302,7 +302,7 @@ _FINISH_SILENCE = (
 _FINISH_REST = (
     "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
     "limit ends my turn; the work then stands as unfinished, with my rationale. A full window is not such a limit: "
-    "older steps fold, and after a real size refusal the host can renew this work's view. A root's stop can be "
+    "older steps fold, and after a real size refusal the host tries to renew this work's view. A root's stop can be "
     "continued, by my human's Continue or by continue_task, only while its deadline and money limit are not reached: "
     "after a stop at one of them Continue is refused. An ordinary finish or a final reply without this tool cannot be "
     "continued, even when its text calls it partial.\n\nEnding closes the browser, this work's own connections and "
@@ -325,13 +325,13 @@ def _finish_task_entry() -> ToolEntry:
             "answer_sha256": {"type": "string", "description": (
                 "The hash the host named for a whole reply of mine it keeps.")},
             "rationale": {"type": "string", "description": (
-                "Required for a stop (what remains, whose step it is, why I end now) and for pending_review=finish; "
-                "optional over reviewers' findings. My human reads it on the task row.")},
+                "Required for a stop (what remains, whose step it is, why I end now) and when I finish before running "
+                "reviewers answer; optional over their findings. My human sees it on the task row.")},
             "pending_review": {"type": "string", "enum": ["wait", "finish"], "description": (
                 "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
                 "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "
                 "me. A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=...) "
-                "instead, which waits for them at no cost.")},
+                "instead, which waits for them; with read=true it only looks, for free.")},
             "swarm_comparison": {"type": "string", "description": "What helpers changed against working alone."},
             "silent": {"type": "boolean", "default": False, "description": (
                 "With finish: any answer stays my internal note. Only for a wake, a scheduled root without a place, a "

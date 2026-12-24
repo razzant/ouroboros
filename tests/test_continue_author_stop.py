@@ -412,6 +412,7 @@ def test_the_finish_task_schema_names_the_stop_continue_boundary(tmp_path):
     pending = (schema.get("function") or schema)["parameters"]["properties"]["pending_review"]["description"]
     # A stop waits for nothing; the act that waits is the review's own collection, whose answer says what it found.
     assert "A stop waits for nothing: to hear the reviewers first I call review_change(review_reference=...)" in pending
+    assert "no cost" not in pending, "a carried start or a first Light reading is paid (``review_change``'s own words)"
 
 
 def test_the_tool_description_says_what_the_door_admits():
