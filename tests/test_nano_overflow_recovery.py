@@ -478,8 +478,9 @@ def _cut_off(error, state):
 
 
 class _Asked(list):
-    """The models a card asked my human about; ``switch`` is the one they choose there instead (none: Retry)."""
-    switch = ""
+    """The models a card asked my human about; ``switch`` is the one they choose there instead (none: Retry), on the account
+    ``account``; ``chosen`` are choices they made on earlier cards."""
+    switch, account, chosen = "", "", {}
 
 
 @pytest.fixture
@@ -507,13 +508,14 @@ def cards(long_work, monkeypatch):
         with model_wait.task_model_wait_scope(task={"id": loop_world.TASK, "type": "task", "chat_id": 1}, drive_root=ctx.drive_root,
                                               event_queue=long_work.events, worker_slot_held=False) as context:
             context.control_reason, context.pre_dispatch_pause = (lambda **_kw: None), (lambda: None)
+            context.overrides.update(asked.chosen)
 
             def answered(_llm, _error, request, *_args, **_kw):
                 asked.append(request["model"])
                 if not asked.switch:
                     return request
-                context.overrides[request["model_role"]] = {"model": asked.switch, "use_local": False, "model_account_override": ""}
-                return apply_wait_rebind(request, (asked.switch, False, ""), explicit=True)
+                context.overrides[request["model_role"]] = {"model": asked.switch, "use_local": False, "model_account_override": asked.account}
+                return apply_wait_rebind(request, (asked.switch, False, asked.account), explicit=True)
 
             context.wait = answered
             ctx.model_wait_context = context
@@ -1253,6 +1255,37 @@ def test_a_last_step_on_one_account_says_nothing_of_the_same_model_on_another(lo
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
     assert [(row.route.removeprefix("primary-"), row.mode) for row in sent] == [("route", "nano")] + [("on-the-second-account", "low")] * 2
+
+
+@pytest.mark.parametrize("asked", ["the-last-step", "the-way-out-of-nano"])
+def test_the_account_my_human_chose_on_a_card_decides_what_its_window_holds(long_work, cards, monkeypatch, asked):
+    """Settings name one account of my model, and on a card my human chose another one, with another window. The account that
+    serves the work is asked, not the one Settings name: a narrow one it moved to holds the work in Nano alone and gets that
+    very request in that round, never one too long for it; a wide one lets a work out of Nano at once."""
+    from ouroboros import context
+
+    step, routed = asked == "the-last-step", context._context_fit_route
+    windows = {"second": 300_000 if step else 1_000_000}
+    work = long_work.begin(1_000_000 if step else 300_000, words=184_000, mode=None if step else "nano")
+    choice = {"model": "primary", "use_local": False, "model_account_override": "second"}
+    cards.switch, cards.account, cards.chosen = "primary", "second", {} if step else {"main": choice}
+
+    def resolve(task, **kwargs):
+        route, evidence = routed(task, **kwargs)
+        if account := task.get("credential_profile_id"):
+            evidence.window_tokens, evidence.route_fp = windows[account], f"primary-{account}"
+        return route, evidence
+
+    monkeypatch.setattr(context, "_context_fit_route", resolve)
+
+    def turn(size, _kwargs):
+        if step and len(work.sent) > 1 and not cards:
+            _no_money()
+        if cards or not step:
+            assert size + (8_192 if work.sent[-1].mode == "nano" else 65_536) <= windows["second"]
+
+    sent = work.live(turn, *[loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)], loop_world.DONE)
+    assert [(row.route, row.mode) for row in sent[-2:]] == [("primary-second", "nano" if step else "low")] * 2
 
 
 def test_a_retry_of_the_acting_models_own_last_step_is_no_change_of_route(long_work, cards, monkeypatch):

@@ -50,7 +50,7 @@ from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_pr
 from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
 from ouroboros.window_learning import (ASKED, NANO_STEP_KEY, emit_physical_mode as _emit_physical_mode, fit_route_tool_ceiling as _fit_route_tool_ceiling,
                                        HEARD, holds_low_start, in_nano, in_walk, leave_nano, nano_follows, note_nano, only_long, past_estimate, route_schema_trials,
-                                       step_route, stopped_by_size)
+                                       sent_as, step_route, stopped_by_size)
 
 
 log = logging.getLogger("ouroboros.loop")
@@ -855,11 +855,8 @@ def _dispatch_round_model(
 
     waiter = current_model_wait()
     plan = getattr(ctx, "context_fit_plan", None) or getattr(ctx.tools._ctx, "context_fit_plan", None)
-    from ouroboros.model_slots import send_processing_options, task_model_binding
-    role, account = task_model_binding({
-        "model_role": getattr(ctx, "model_role", ""),
-        "task_metadata": getattr(ctx.tools._ctx, "task_metadata", {})},
-        context_fit_plan=plan, overrides=waiter.overrides if waiter else None)
+    from ouroboros.model_slots import send_processing_options
+    role, account = sent_as(ctx, ctx.tools, plan).values()
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
     letter = unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account)) if restricted or carry_letter else None
     defer_wait = getattr(ctx, "defer_resource_wait", None)

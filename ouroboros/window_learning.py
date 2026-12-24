@@ -279,6 +279,17 @@ def stopped_by_size(ctx, plan, mode) -> bool:
             and (not book or excess > book))
 
 
+def sent_as(ctx, tools, plan) -> dict:
+    """The role and the account a request of ``ctx`` goes out with, the one my human chose on a card included."""
+    from ouroboros.model_slots import task_model_binding
+    from ouroboros.model_wait import current_model_wait
+
+    waiter = current_model_wait()
+    role, account = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(tools._ctx, "task_metadata", {})},
+                                       context_fit_plan=plan, overrides=waiter.overrides if waiter else None)
+    return {"model_role": role, "credential_profile_id": account}
+
+
 def last_step(limit_ctx, tools) -> bool:
     """A round its own size stopped above Nano goes again before any other model is asked (``limit_ctx.step_ahead``), as any
     request of it: in a fresh Low view that leaves my human's rows whole, else in Nano, by decision and not by an estimate
@@ -287,13 +298,13 @@ def last_step(limit_ctx, tools) -> bool:
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_renewal import renew_after_refusal
 
-    usage, slot = limit_ctx.accumulated_usage, tools._ctx
+    usage, slot, plan = limit_ctx.accumulated_usage, tools._ctx, tools._ctx.context_fit_plan
     if not getattr(limit_ctx, "step_ahead", False):
         return False
     if not renew_after_refusal(limit_ctx, tools, before_nano=True):
-        usage[NANO_STEP_KEY] = step_route(slot.context_fit_plan)
-        loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
-                                      use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas)
+        usage[NANO_STEP_KEY] = step_route(plan)
+        loop._rebind_context_fit_plan(plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
+                                      use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas, **sent_as(limit_ctx, tools, plan))
         usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)  # only the new request's own refusal counts from here on
     slot._context_overflow_retries, slot._context_overflow_changed = set(), set()  # a pass belongs to the view it walked
     return True
@@ -309,7 +320,7 @@ def leave_nano(ctx) -> None:
     plan = ctx.context_fit_plan
     if ctx.active_context_mode != "nano" or in_walk(ctx) or step_route(plan) == ctx.accumulated_usage.get(NANO_STEP_KEY):
         return
-    route = dict(model=ctx.active_model, use_local=ctx.active_use_local, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")
+    route = dict(model=ctx.active_model, use_local=ctx.active_use_local, **sent_as(ctx, ctx.tools, plan))
     if low_unasked(plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, **route)[1], require_fresh=True)):
         ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
             plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, **route)
