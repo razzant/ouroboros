@@ -1094,7 +1094,7 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
         if isinstance(saved, str):
             return saved
     try:
-        existing = load_task_result(q.DRIVE_ROOT, task_id) or {}
+        existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}  # what the look just kept, or a retry
         publication = ({"_last_word": closing.get("last_word"), "_publication": closing.get("commit_guard")}
                        if closing else _cascade_result_guard(q, task_id, intent, covering_retry_stop=covering_retry_stop))
         stored = write_task_result(

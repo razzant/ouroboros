@@ -234,7 +234,7 @@ def _cancel_result_fields(
             return payload
         if str(artifact_capture or "") == "attempted":
             capture_status = ARTIFACT_STATUS_FAILED
-            capture_error = "Workspace artifact capture did not complete during cancellation teardown."
+            capture_error = "The changes in the task's folder could not be saved when it was stopped."
         elif str(artifact_capture or "") == "owed_no_result":
             # A4: the kill caught a RUNNING workspace task before its durable row
             # existed, so the owed capture could not run safely — a capture
