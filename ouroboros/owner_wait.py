@@ -841,7 +841,7 @@ def owner_pause_resume_notice(ctx: Any, checkpoint: dict, outcome: str, *, cold:
             continue
         state = review_operation_state(str(item.get("owner_id") or ""))
         lines.append(f"- {item.get('surface') or 'review'} operation {item.get('owner_id')}: {state}")
-    reviews = ("Reviewers launched before it kept running:\n" + "\n".join(lines) + "\nYour review tool returned a pending "
+    reviews = ("Reviewers launched before the Pause kept running:\n" + "\n".join(lines) + "\nYour review tool returned a pending "
                "result for them. Calling the same review again with an unchanged subject rejoins or replays that attempt in "
                "this process without a new dispatch; a changed subject is a new review. Nothing was committed, applied or "
                "published after the Pause, and a reviewer whose state is unknown was not resent. " if lines else "")

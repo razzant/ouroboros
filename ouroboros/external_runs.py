@@ -485,8 +485,9 @@ def held_runs(observation: Dict[str, Any]) -> str:
     keep clear of. "none" only of a custody that was read."""
     lines = ""
     for row in (row for row in observation.get("runs") or [] if isinstance(row, dict)):
-        state = str(row.get("state") or "")
-        lines += (f"\n- {_name(row)}: {state}" + (f" (stop outcome: {row['stop_outcome']})" if row.get("stop_outcome") else "")
+        state, outcome = str(row.get("state") or ""), str(row.get("stop_outcome") or "")
+        lines += (f"\n- {_name(row)}: {state}" + ("; its output awaits collection" if outcome == "awaiting_collection" else
+                                                  f" (stop outcome: {outcome})" if outcome else "")
                   + ("; independent review that cannot change this work" if row.get("independent_review") is True else
                      "" if state in {EXTERNAL_STOP_CONFIRMED, "terminal"} else
                      f"; {NO_SECOND_WRITER if state == EXTERNAL_RUNNING else MAY_STILL_RUN}"))

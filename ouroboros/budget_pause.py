@@ -1360,7 +1360,7 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         elif not row.get("external_custody") and (passed := passed_reviews_notice(external_observation)):
             messages.append({"role": "user", "content": passed})
         return
-    kind = "Pause" if row.get("reason") == REASON_OWNER else "budget pause"
+    kind = {REASON_OWNER: "Pause", REASON_SLEEP: "sleep"}.get(row.get("reason"), "budget pause")
     if row.get("reason") == REASON_AUTHORITY:
         from ouroboros.pause_notices import authority_subject
         subject = authority_subject(row.get("cause"))
@@ -1376,8 +1376,8 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
     # Only an automatic return has its own words; a grant saved before grants named their authority was a Resume.
     resumed_by = {"authority_readable": "the saved check succeeded", "sleep_readiness": "its wake condition was met"}.get(
         grant.get("authority"), model_sleep.resumer_words(grant.get("by")) or "an explicit Resume")
-    # A Pause that was not about money names a limit only where this Resume moved one.
-    money = "" if row.get("reason") in {REASON_OWNER, REASON_AUTHORITY} and not refresh.get("refreshed") else (
+    # A return that was not about money names a limit only where this Resume moved one.
+    money = "" if row.get("reason") in {REASON_OWNER, REASON_AUTHORITY, REASON_SLEEP} and not refresh.get("refreshed") else (
         f"; rail: {row.get('rail')}; planning threshold "
         + ("refreshed to $%.2f" % refresh["ceiling_usd"] if refresh.get("refreshed") else f"not refreshed: {refresh.get('reason')}")
         + (f" ({refresh['ceiling_basis']})" if refresh.get("ceiling_basis") else ""))

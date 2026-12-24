@@ -1184,8 +1184,8 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
     if not what:
         if outcome.startswith("task:"):
             _prefix, task_id, status = (outcome.split(":", 2) + ["", ""])[:3]
-            what = (f"task {task_id} reaching {status}" + (" for the task wait you chose" if native else "")
-                    + "; settled is not success")
+            what = (f"task {task_id} reaching {status}" + (" for the task wait you chose" if native else
+                    "; get_task_result holds its result") + "; settled is not success")
         elif outcome.startswith("beacon:"):
             what = f"an attention beacon from task {outcome[7:]}"
         elif outcome.startswith("task_wait:unknown:"):
