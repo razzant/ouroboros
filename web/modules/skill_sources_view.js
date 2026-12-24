@@ -279,7 +279,8 @@ export function createSkillSources({ pane, host, api = skillSourcesApi }) {
         const target = event.target.closest('[data-source-action]');
         if (!target || target.disabled) return;
         const action = target.dataset.sourceAction;
-        const source = [...sourceRows(), ...(host.sourceSnapshot().unusable || [])].find((row) => row.id === target.dataset.sourceId);
+        const unusable = (host.sourceSnapshot().unusable || []).map((row) => ({ ...row, unusable: true }));
+        const source = [...sourceRows(), ...unusable].find((row) => row.id === target.dataset.sourceId);
         try {
             if (action === 'add') {
                 const added = await openAddSourceDialog({ api, suggestions: host.sourceSuggestions?.() || [] });

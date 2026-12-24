@@ -47,8 +47,6 @@ test('Sources keeps a door focused during a pending return read, without taking 
     view.destroy();
 });
 
-// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
-// chevron), Permissions and checks leaves for Settings (↗).
 test('a saved source this version cannot use stands in the list with its reason, and its one act takes it out', async (t) => {
     const { mount, document } = setup(t);
     const unusable = [{ id: '#list', name: 'Saved list of sources', kind: '', error: 'It is <not> a list.' }];
@@ -66,6 +64,7 @@ test('a saved source this version cannot use stands in the list with its reason,
         const pending = mount.fire('click', { target: remove });
         await new Promise((resolve) => setTimeout(resolve, 0));
         const ok = document.body.querySelector('[data-confirm-ok]');
+        assert.match(ok.closest('[role="dialog"]').textContent, /default sources come back, and what the saved list says now is deleted/);
         await ok.closest('[role="dialog"]').parentElement.fire('click', { target: ok });
         await pending;
         assert.deepEqual(removed, ['#list']);
@@ -74,6 +73,8 @@ test('a saved source this version cannot use stands in the list with its reason,
     }
 });
 
+// Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
+// chevron), Permissions and checks leaves for Settings (↗).
 test("Sources' footer doors say where each leads: two stay in Extensions, Permissions leaves", async (t) => {
     const { mount } = setup(t);
     const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
