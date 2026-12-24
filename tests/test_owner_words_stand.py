@@ -519,13 +519,69 @@ def test_a_telling_over_an_account_chosen_anew_keeps_what_the_account_kept_since
         assert first["text"] not in text and text.count(second["text"]) == 1
 
 
-@pytest.mark.parametrize("then", ["a part", "another account"])
-def test_a_quote_an_account_from_before_the_rule_shows_itself_is_carried_on(tmp_path, then):
+@pytest.mark.parametrize("taken", ["by a decision", "in a telling", "an account over a page"])
+def test_a_quote_taken_before_its_sender_was_confirmed_is_carried_by_whose_the_message_is_now(tmp_path, monkeypatch, taken):
+    """The connector writes from the sender's own account, so until it is confirmed the message reads as mine."""
+    from ouroboros.chronicle_import import row_lineage
+    from ouroboros.dialogue_provenance import row_author
+
+    _install(tmp_path)
+    ctx, kid = ctx_for(tmp_path, "close001"), ctx_for(tmp_path, "kid00001", meta=CHILD)
+    mine = say(tmp_path, 30, "Ready.", direction="out")
+    read_rows(ctx, 1, mine, mine)
+    page = write(ctx, "page", covers=span(mine, mine))["node_id"]
+    his = say(tmp_path, 31, "keep both copies", room=777, source="presence:chat", place_id="p", transport={
+        "provider": "chat", "account_id": "post", "conversation_id": "c7", "message": {"id": "m1"},
+        "actor": {"platform_actor_id": "17", "display_name": "Sender", "kind": "user"},
+        "identity": {"sends_as": {"id": "17", "kind": "user", "label": "Sender"}}})
+    speaker = row_author(his, **row_lineage(tmp_path))["kind"]
+    quotes = [{**whole(his)[0], "speaker": speaker}]
+    read(kid, call_id="page", node_id=page)
+    read_rows(kid, 777, his, his)
+    if taken == "an account over a page":
+        lower = write(ctx, "account", sources=[page], quotes=quotes)["node_id"]
+    else:
+        lower = tell(kid, text="The copies.", over=[page, span(his, his, 777)], quotes=quotes)["node_id"]
+    confirmed(monkeypatch)
+    assert (speaker, row_author(his, **row_lineage(tmp_path))["kind"]) == ("ouroboros", "human")
+    read(ctx, call_id="lower", node_id=lower)
+    if taken == "by a decision":
+        assert write(ctx, "decision", target_id=lower, accepted=True, reason="true")["ok"]
+    elif taken == "in a telling":
+        lower = tell(ctx, text="Taken.", over=[lower], accept=[lower], reason="true")["node_id"]
+    else:
+        read_rows(ctx, 777, his, his, "his")
+        sealed = write(ctx, "page", room_id="777", covers=span(his, his), quotes=whole(his))["node_id"]
+        assert write(ctx, "selection", target_id=lower, replaces=[sealed], reason="told once")["ok"]
+    assert sha(his) not in open_in(tmp_path, 777)
+    read(ctx, call_id="again", node_id=lower)
+    top = tell(ctx, text="The month.", over=[lower])["node_id"]
+    assert kept_line(his) in block(story_of(tmp_path)[1], top)
+
+
+def test_a_quote_of_a_row_that_is_gone_is_a_loss_only_where_it_was_my_humans(tmp_path, monkeypatch):
+    from ouroboros import chat_chain
+
+    _install(tmp_path)
+    ctx, his, mine = ctx_for(tmp_path, "close001"), say(tmp_path, 30, "is the hull dry?"), say(tmp_path, 31, "It is dry.", direction="out")
+    read_rows(ctx, 1, his, mine)
+    page = write(ctx, "page", covers=span(his, mine), quotes=[*whole(his), {**whole(mine)[0], "speaker": "ouroboros"}])["node_id"]
+    read(ctx, call_id="page", node_id=page)
+    found, gone = chat_chain.resolve_row, {_addr(his), _addr(mine)}
+    monkeypatch.setattr(chat_chain, "resolve_row", lambda root, address, **kwargs: (
+        (None, {"status": "row_missing"}) if chat_chain.address_text(address) in gone else found(root, address, **kwargs)))
+    assert fact(tmp_path, tell(ctx, text="The hull.", over=[page])) == {"partial": [_addr(his)]}  # no row to ask: the label speaks
+
+
+@pytest.mark.parametrize("then,spelled", [("a part", {}), ("another account", {}), ("a part", {"address": " {address} "}),
+                                          ("a part", {"text": "never on a *Monday*, 0"})], ids=["part", "account", "address", "emphasis"])
+def test_a_quote_an_account_from_before_the_rule_shows_itself_is_carried_on(tmp_path, then, spelled):
     """Page and account both hold the message whole. What the old account only hid stays hidden (the test below)."""
     _install(tmp_path)
     store, ctx = ChronicleStore(tmp_path), ctx_for(tmp_path, "close001")
     page, full, _part = quoted_page(tmp_path, ctx, 0)
-    old = write(ctx, "account", sources=[page], quotes=whole(full))["node_id"]
+    quote = {**whole(full)[0], **{key: value.format(address=_addr(full)) for key, value in spelled.items()}}  # the same row all the same
+    old = write(ctx, "account", sources=[page], quotes=[quote])["node_id"]
     assert store.select_account(old, replaces=[page], author=shared.MIND, reason="before the rule").ok
     if then == "a part":
         top = write(ctx, "part", member_ids=[page], expected_sequence=store.room_head("1"))["node_id"]

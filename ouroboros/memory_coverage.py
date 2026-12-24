@@ -378,13 +378,13 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
     store, lineage, mine, entries = ChronicleStore(root), lineage or {}, author.get("kind") == "mind", list(entries)
     names, said = [str(name).strip() for name in told], [(quote, *judged(root, quote)) for quote in quotes]
     his = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage, every=True)]
-    below = [(quote["kept"], *judged(root, quote)) for record in held if record for over in [store.get(store.holder_of(record["id"]) or "")]
-             for left in [None if over is None or kept_quotes(store, over) is not None else [  # a holder from before this rule: what it
-                 (address_text(each["address"]), each["text"]) for each in over.get("quotes") or ()]]  # shows itself, the rest it hid
+    below = [(quote["kept"], *found) for record in held if record for over in [store.get(store.holder_of(record["id"]) or "")]
+             for left in [None if over is None or kept_quotes(store, over) is not None else {  # a holder from before this rule: the
+                 judged(root, each)[0] for each in over.get("quotes") or ()}]  # messages it quotes itself are in view, the rest it hid
              for quote in (*({**quote, "kept": [record["id"], n]} for n, quote in enumerate(record.get("quotes") or ())),
-                           *(kept_quotes(store, record) or ()))
-             if quote.get("speaker") == "human" and (left is None or (address_text(quote["address"]), quote["text"]) in left)]
-    below = [each for each in below if each[1] and (each[2] is None or whose(each[2][1], each[2][2], lineage) == "his")]
+                           *(kept_quotes(store, record) or ())) for found in [judged(root, quote)]
+             if found[0] and (left is None or found[0] in left) and (  # whose the row is now; its label speaks only for a row that is gone
+                 whose(found[1][1], found[1][2], lineage) == "his" if found[1] else quote.get("speaker") == "human")]
     whole = {address for _quote, address, _entry, words in said if words is not None}
     named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))
              if mine and codes([address]).intersection(names)}

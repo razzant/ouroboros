@@ -634,7 +634,7 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     full = host_stamp(root, read["covers"]["task_ids"], rows=(item.entry for item in items))
     stamps = {entry["task_id"]: entry for entry in full["tasks"]}
     alone = (n for n, item in enumerate(items, 1) if budget is not None and measure(item.line) <= budget)
-    for size in itertools.chain([len(items)], alone):  # where only addresses would fit: up to the first row that fits whole
+    for size in itertools.chain([len(items)] if items else (), alone):  # all that is left; as addresses alone, to the first whole row
         n, addressed, refs = _floor(items[:size], budget, measure,
                                     lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))
         kept = [item for index, item in enumerate(items[:n]) if index not in addressed and not item.address_only]

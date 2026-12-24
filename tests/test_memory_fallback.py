@@ -1137,3 +1137,27 @@ def test_a_part_over_parts_reads_the_quotes_they_keep(tmp_path, monkeypatch, lig
         draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=None)
         assert his["text"] in draft.prompt
         page = mf._publish(tmp_path, store, unit, draft, {"text": "The detour.", "quotes": []}, {}, {}).record["id"]
+
+
+@pytest.mark.parametrize("first", ["refused", "withdrawn"])
+def test_a_run_left_with_their_message_alone_does_not_stop_the_writer_before_the_next_room(tmp_path, monkeypatch, light, first):
+    """After a refused or withdrawn draft of my reply only my human's message is left of the run: nothing left, nothing to write."""
+    alpha, beta = (str(room) for room in shared.world(tmp_path).values())
+    _consciousness(monkeypatch, False)
+    store = ChronicleStore(tmp_path)
+    for room in (alpha, beta):  # what the world holds there is told
+        for entry in mi.open_room_rows(tmp_path, room):
+            _mind_page(tmp_path, room, entry[2], entry[2])
+    shared.append(tmp_path / "logs" / "chat.jsonl",
+                  shared.msg("2026-09-03T00:10:00+00:00", "I look after the gate", chat_id=int(alpha), direction="out", task_id="t9"),
+                  shared.msg("2026-09-03T00:11:00+00:00", "leave it shut", chat_id=int(alpha), client_message_id="a9"),
+                  shared.msg("2026-09-03T00:12:00+00:00", "beta is done", chat_id=int(beta), direction="out", task_id="t9"))
+    trace = _shortage("1", 0, tmp_path, steps={"F6g": 2})
+    trace[mi.VIEW_TRACE_KEY]["floor"].update(folded_rooms=[alpha, beta], newest_addressed_row=None)
+    run = _run(tmp_path, _Light("not json" if first == "refused" else ANSWER), direct=True, trace=trace)
+    assert run.unit.room_id == alpha and run.outcome == ("refused" if first == "refused" else "published")
+    if first == "withdrawn":
+        assert store.decide(run.record_id, False, shared.MIND, "not so").ok
+    llm = _Light()
+    again = _run(tmp_path, llm, direct=True, trace=trace)
+    assert (again.outcome, again.unit.room_id) == ("published", beta) and "leave it shut" not in llm.prompts[0]
