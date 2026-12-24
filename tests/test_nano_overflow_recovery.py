@@ -1012,6 +1012,36 @@ def test_after_a_renewal_every_model_is_judged_anew_by_the_shorter_view(long_wor
     assert (sent[-1].model, sent[-1].mode) == ("small", "low") and "nano" not in {row.mode for row in sent}
 
 
+@pytest.mark.parametrize("ends", ["its-key-has-no-money", "it-refuses-a-field"])
+def test_the_end_names_a_fallback_asked_in_low_and_then_in_nano_once_and_as_sent(long_work, cards, monkeypatch, ends):
+    """The account of the primary is refused. Its only fallback cannot hold the work in Low, which this host sees before it sends
+    anything, and refuses it in Nano. A work that may not ask my human ends there. Its end names that fallback once among
+    those it tried, and never as one that was not sent."""
+    from ouroboros import loop_transport, model_wait, transport_custody
+    from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
+
+    # This bench has no ledger: what its receipts would say of a request this host stopped, and of one that was answered.
+    read = loop_transport.fallback_trial_evidence
+    monkeypatch.setattr(loop_transport, "fallback_trial_evidence", lambda usage, *args, **kwargs: (
+        (True, {"size": usage[SIZE_REFUSAL_KEY]}, {}) if usage["_last_llm_error_kind"] == "context_overflow" else read(usage, *args, **kwargs)))
+    monkeypatch.setattr(transport_custody, "received_terminal_failure", bool)
+    monkeypatch.setattr(model_wait.TaskModelWait, "waits_allowed", property(lambda _self: False))
+    work = long_work.begin(1_000_000, fallbacks=("small",), words=168_000)
+
+    def turn(_size, kwargs):
+        if kwargs["model"] == "small":
+            _no_money() if "money" in ends else _refuse(400, "invalid_request_error", "Unknown parameter: 'reasoning'.")
+        if len(work.sent) > 1:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+
+    with pytest.raises(AssertionError, match="never asked for"):
+        work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert [(row.model, row.mode) for row in work.sent[1:3]] == [("primary", "max"), ("small", "nano")] and work.refused
+    usage = work.ctx._accumulated_usage
+    assert "was not sent" not in usage["terminal_provider_notice"]
+    assert "money" not in ends or usage["resource_refusal"]["fallbacks_tried"] == ["small"]
+
+
 def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work, monkeypatch, no_sleep):
     """My own prose fills the window of the model the work runs on, and its fallback is out of reach. The renewal moves my prose
     aside, so nothing is left to wait for: the model the work runs on was never away, and is asked at once, whatever end the

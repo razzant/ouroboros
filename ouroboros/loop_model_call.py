@@ -270,7 +270,7 @@ def _run_cross_model_fallback_chain(
         if (candidate_call.context_fit_plan is None
                 or getattr(sys.modules.get("ouroboros.loop"), "_call_round_model", _call_round_model) is not _call_round_model):
             announce()
-        tried.append(fallback_model)
+        if index < len(rows): tried.append(fallback_model)
         failure_before, meta_before = accumulated_usage.get("_last_llm_failure"), accumulated_usage.get("_last_llm_call_meta")
         before_size, first_ref = accumulated_usage.get(SIZE_REFUSAL_KEY), len(accumulated_usage.get("llm_call_refs", ()))
         before_capture = _loop().last_physical_attempt_capture()
@@ -293,6 +293,7 @@ def _run_cross_model_fallback_chain(
                 skip = skipped[asked] = {**skip, "route": asked, "model": fallback_model}  # asked again in Nano, a route keeps one row, the last
             elif not mixed:
                 reached = candidate_failure
+                skipped.pop(asked, None)  # its shorter form did go out
                 if candidate_failure:
                     announce()  # one-shot fallback when a stub transport bypasses physical_fit_predicate
             if not (mixed or skip and "words" in skip) or accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
