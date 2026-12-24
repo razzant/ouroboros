@@ -135,6 +135,13 @@ def runtime_owned_roots(ctx: Any) -> list[pathlib.Path]:
     return roots
 
 
+def ouroboros_owns(ctx: Any, target: pathlib.Path) -> bool:
+    """Whether a resolved ``target`` lies in the drives and checkouts Ouroboros itself owns, in any letter case."""
+    access = _tool_access()
+    return any(access.path_is_relative_to(target, root) or access._path_is_relative_to_casefold(target, root)
+               for root in (access.canonical_data_root(ctx), *runtime_owned_roots(ctx)))
+
+
 def user_files_path_block_reason(
     ctx: Any,
     candidate: pathlib.Path,

@@ -49,7 +49,8 @@ TASK_RESULT_REF = "task_result"  # the task's own answer as the retained result
 MAX_FILES = 200
 # Always protected, whatever an author says: model inputs and outputs, history, review, memory, manifests,
 # summaries and patches, chat media and attachments; every ``source_handles`` subtree but raw QA
-# (``test-evidence``, its run records and source recipe excluded) and a proven result-material copy.
+# (``test-evidence``, its run records and source recipe excluded), a proven result-material copy and what a person's
+# own file held before a change (``previous_versions``).
 _PROTECTED_TOP = frozenset({"chat_media", "attachments"})
 _PROTECTED_NAMES = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock", ".scratch_manifest.json",
                               "verification_receipts.jsonl", "verification_ledger.json", "memory_export.json",
@@ -78,7 +79,8 @@ def protected(rel: str) -> str:
     if parts and parts[0] == "source_handles":
         if len(parts) > 2 and parts[1] == "test-evidence":
             return "protected_record" if name in _test_evidence_records() else ""
-        if len(parts) == 3 and parts[1] == "tool_results" and _RESULT_MATERIAL.fullmatch(name):
+        if len(parts) == 3 and (parts[1] == "previous_versions"
+                                or parts[1] == "tool_results" and _RESULT_MATERIAL.fullmatch(name)):
             return ""
         return "protected_source"
     return ""

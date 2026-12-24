@@ -1,0 +1,239 @@
+"""What a person's file held before a file tool changed it stays readable (``ouroboros/previous_versions.py``)."""
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import shutil
+import sys
+
+import pytest
+
+from ouroboros import artifacts
+from ouroboros.contracts.task_constraint import TaskConstraint
+from ouroboros.tools.registry import ToolContext, ToolRegistry
+from tests._workspace_git import git_repository, world_git
+
+WRITERS = ("write_file", "edit_text", "edit_batch", "apply_patch")
+KEPT = re.compile(r"^Previous version of (.+) kept at (.+) \((\d+) bytes\); copying it over the file puts it back$", re.M)
+
+
+@pytest.fixture
+def place(tmp_path, monkeypatch):
+    """``registry(task, workspace=None)`` over one installation with a person's home beside it."""
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "home").mkdir()
+    repo = git_repository(tmp_path / "repo")
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+
+    def registry(task, workspace=None, **extra):
+        made = ToolRegistry(repo_dir=repo, drive_root=tmp_path / "data")
+        made.set_context(ToolContext(
+            repo_dir=repo, system_repo_dir=repo, drive_root=tmp_path / "data", task_id=task,
+            **({"workspace_root": workspace, "workspace_mode": "external"} if workspace else {}), **extra))
+        return made
+
+    return tmp_path, registry
+
+
+def _change(tool, path, old, new, root):
+    """One call that turns the line ``old`` of ``path`` into ``new`` and leaves the file longer, never cut."""
+    return {"write_file": {"root": root, "path": path, "content": f"first\n{new}\n"},
+            "edit_text": {"root": root, "path": path, "old_str": old, "new_str": new},
+            "edit_batch": {"root": root, "edits": [{"path": path, "old_str": old, "new_str": new}]},
+            "apply_patch": {"root": root, "patch": f"*** Update File: {path}\n-{old}\n+{new}\n"}}[tool]
+
+
+@pytest.mark.parametrize("tool", WRITERS)
+def test_a_persons_document_survives_the_first_change_of_a_work(place, tool):
+    """The task kept only the new version of a document outside Git; what the person had was nowhere."""
+    base, registry = place
+    document = base / "home" / "Letters" / "договор.txt"
+    document.parent.mkdir()
+    original = b"\xef\xbb\xbffirst\r\nsecond\r\n"  # a mark and line ends no text tool gives back
+    document.write_bytes(original)
+    if os.name != "nt":
+        document.chmod(0o600)
+    work = registry("monday")
+
+    def change(old, new):
+        result = work.execute_result(tool, _change(tool, "Letters/договор.txt", old, new, "user_files"))
+        assert result.status == "ok" and result.meta["artifact_registered"] is True, result.text
+        return [(pathlib.Path(kept), int(size)) for _path, kept, size in KEPT.findall(result.text)]
+
+    [(kept, size)] = change("second", "second changed")
+    assert kept.read_bytes() == original and size == len(original)
+    assert kept.is_relative_to(base / "data" / "task_results" / "artifacts" / "monday" / "source_handles" / "previous_versions")
+    if os.name != "nt":
+        assert kept.stat().st_mode & 0o777 == 0o600  # a private letter stays private
+    assert change("second changed", "second changed again") == []  # its own version, already the work's result
+    document.write_text("first\nthe person wrote here\n", encoding="utf-8")
+    [(between, _size)] = change("the person wrote here", "the person wrote here, and we added")
+    assert between.read_text(encoding="utf-8") == "first\nthe person wrote here\n"
+    shown = artifacts.collect_task_artifact_records(base / "data", "monday")
+    assert [row["name"] for row in shown] == ["договор.txt"], "a kept version is no result of the task"
+
+    # The next message of a chat is another task: the address still opens, and the copy puts the document back.
+    assert "the person wrote here" in registry("tuesday").execute("read_file", {"path": str(between)})
+    shutil.copy(kept, document)
+    assert document.read_bytes() == original
+
+
+def test_only_what_git_has_committed_needs_no_copy(place):
+    """Asked by content: an empty ``git status`` is no proof when untracked files are hidden by a setting or an edit
+    by ``skip-worktree``, and an outer repository says nothing of an inner one."""
+    base, registry = place
+    project = git_repository(base / "project")
+    for name in ("committed.txt", "changed.txt", "hidden.txt"):
+        (project / name).write_text("first\nsecond\n", encoding="utf-8")
+    (project / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    world_git(project, "add", "-A")
+    world_git(project, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed")
+    world_git(project, "config", "status.showUntrackedFiles", "no")
+    world_git(project, "update-index", "--skip-worktree", "hidden.txt")
+    git_repository(project / "inner")
+    for name in ("changed.txt", "hidden.txt"):
+        (project / name).write_text("first\nsecond\nnot committed\n", encoding="utf-8")
+    for name in ("ignored.txt", "untracked.txt", "inner/mine.txt"):
+        (project / name).write_text("first\nsecond\n", encoding="utf-8")
+    plain = base / "plain"
+    plain.mkdir()
+    (plain / "note.txt").write_text("first\nsecond\n", encoding="utf-8")
+
+    kept = {}
+    for folder, names in ((project, ("committed.txt", "changed.txt", "hidden.txt", "ignored.txt", "untracked.txt",
+                                     "inner/mine.txt")), (plain, ("note.txt",))):
+        result = registry("work-" + folder.name, folder).execute("edit_batch", {"edits": [
+            {"path": name, "old_str": "second", "new_str": "second changed"} for name in names]})
+        assert result.startswith("✅"), result
+        kept.update({pathlib.Path(path).name: pathlib.Path(copy).read_text(encoding="utf-8")
+                     for path, copy, _size in KEPT.findall(result)})
+    assert kept == {"changed.txt": "first\nsecond\nnot committed\n", "hidden.txt": "first\nsecond\nnot committed\n",
+                    "ignored.txt": "first\nsecond\n", "untracked.txt": "first\nsecond\n",
+                    "mine.txt": "first\nsecond\n", "note.txt": "first\nsecond\n"}
+
+
+def test_nothing_is_kept_where_nothing_of_a_persons_is_lost(place, monkeypatch):
+    base, registry = place
+    project = base / "plain"
+    project.mkdir()
+    (project / "log.txt").write_text("first\n", encoding="utf-8")
+    work = registry("quiet", project)
+    results = [work.execute("write_file", {"path": "log.txt", "content": "second\n", "mode": "append"}),
+               work.execute("write_file", {"path": "new.txt", "content": "first\n"}),
+               work.execute("write_file", {"root": "task_drive", "path": "draft.txt", "content": "first\n"}),
+               work.execute("edit_text", {"root": "task_drive", "path": "draft.txt", "old_str": "first", "new_str": "last"})]
+    # An isolated copy: the original stands untouched in the project's own folder.
+    helper = registry("helper", project, task_constraint=TaskConstraint(
+        mode="acting", surface="self_worktree", write_root=str(project)))
+    (project / "log.txt").write_text("first\nsecond\n", encoding="utf-8")
+    results.append(helper.execute("edit_text", {"path": "log.txt", "old_str": "second", "new_str": "second changed"}))
+    # Ouroboros's own record, reached on Cyber Pro as a user file.
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    (base / "data" / "memory").mkdir()
+    (base / "data" / "memory" / "WORLD.md").write_text("first\nsecond\n", encoding="utf-8")
+    results.append(registry("own").execute("edit_text", {
+        "root": "user_files", "path": str(base / "data" / "memory" / "WORLD.md"), "old_str": "second", "new_str": "third one"}))
+    for result in results:
+        assert result.startswith(("✅", "OK")) and "revious version" not in result, result
+    assert not list((base / "data").glob("task_results/artifacts/*/source_handles/previous_versions"))
+
+
+@pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
+@pytest.mark.parametrize("tool", WRITERS)
+def test_a_version_that_cannot_be_kept_stops_the_change_or_is_said(place, monkeypatch, tool, mode):
+    base, registry = place
+    (base / "home" / "note.txt").write_text("first\nsecond\n", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+    real = artifacts.copy_artifact_file
+
+    def full(source, destination, **kwargs):
+        if "previous_versions" in str(destination):
+            raise OSError(28, "No space left on device")
+        return real(source, destination, **kwargs)
+
+    monkeypatch.setattr(artifacts, "copy_artifact_file", full)
+    result = registry("full").execute(tool, _change(tool, "note.txt", "second", "second changed", "user_files"))
+    present = (base / "home" / "note.txt").read_text(encoding="utf-8")
+    assert "could not be kept (OSError: [Errno 28] No space left on device)" in result, result
+    if mode == "advanced":  # as a deletion that cannot keep the file: nothing is lost
+        assert present == "first\nsecond\n" and "Nothing was written" in result, result
+    else:  # there the work decides for itself, and reads what it did not keep
+        assert present == "first\nsecond changed\n" and "PREVIOUS_VERSION_NOT_KEPT" in result, result
+
+
+def test_a_document_a_command_changes_is_kept_before_it_runs(place, monkeypatch):
+    """A spreadsheet or a PDF is changed by a script that declares it as its result; the original was nowhere."""
+    base, registry = place
+    folder = base / "home" / "Reports"
+    folder.mkdir()
+    report = folder / "q3.bin"
+    report.write_bytes(b"\x00as the person left it")
+
+    def run(work, data, tail="", cwd=folder):
+        code = f"open('q3.bin', 'wb').write({data!r}){tail}"
+        return work.execute_result("run_command", {"cmd": [sys.executable, "-c", code], "cwd": str(cwd), "outputs": ["q3.bin"]})
+
+    def kept(result):
+        return [pathlib.Path(copy).read_bytes() for _path, copy, _size in KEPT.findall(result.text)]
+
+    work = registry("monday")
+    changed = run(work, b"\x00first")
+    assert changed.status == "ok" and kept(changed) == [b"\x00as the person left it"], changed.text
+    assert kept(run(work, b"\x00second")) == []  # its own version by now
+    report.write_bytes(b"\x00the person again")
+    failed = run(work, b"\x00half", "; raise SystemExit(3)")
+    assert failed.code == "SHELL_EXIT_ERROR" and kept(failed) == [b"\x00the person again"], failed.text
+
+    # A command is never refused over a copy that could not be made; its result says so.
+    real = artifacts.copy_artifact_file
+
+    def full(source, destination, **kwargs):
+        if "previous_versions" in str(destination):
+            raise OSError(28, "No space left on device")
+        return real(source, destination, **kwargs)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(artifacts, "copy_artifact_file", full)
+        said = run(registry("tuesday"), b"\x00third")
+    assert said.status == "ok" and "PREVIOUS_VERSION_NOT_KEPT" in said.text and report.read_bytes() == b"\x00third", said.text
+
+    # Inside a project under Git a build makes its products again; a plain folder has nobody else to keep them.
+    for name, expected in (("under-git", []), ("plain", [b"\x00built before"])):
+        project = git_repository(base / name) if name == "under-git" else base / name
+        project.mkdir(exist_ok=True)
+        (project / "q3.bin").write_bytes(b"\x00built before")
+        built = run(registry(name, project), b"\x00built again", cwd=project)
+        assert built.status == "ok" and kept(built) == expected, built.text
+
+
+def test_a_failed_replacement_tried_again_evicts_no_distinct_version(place, monkeypatch):
+    """Each try archived the present result under a fresh stamp and trimmed the history to five, so five failures left
+    six copies of one version and none of the others."""
+    base, registry = place
+    ctx = registry("report")._ctx
+    source = base / "home" / "report.txt"
+    for number in range(1, 8):
+        source.write_text(f"version {number}\n", encoding="utf-8")
+        artifacts.copy_file_to_task_artifacts(ctx, source)
+    history = base / "data" / "task_results" / "artifact_versions" / "report" / "report.txt"
+    held = lambda: [path.read_text(encoding="utf-8") for path in sorted(history.iterdir())]  # noqa: E731
+    assert held() == [f"version {number}\n" for number in range(2, 7)]
+
+    real, served = artifacts.copy_artifact_file, artifacts.task_artifact_dir_path(base / "data", "report")
+    source.write_text("version 8\n", encoding="utf-8")
+    with monkeypatch.context() as broken:
+        broken.setattr(artifacts, "copy_artifact_file", lambda origin, target, **kwargs: (
+            real(origin, target, **kwargs) if pathlib.Path(target).parent != served else (_ for _ in ()).throw(OSError("full"))))
+        for _try in range(5):
+            with pytest.raises(OSError):
+                artifacts.copy_file_to_task_artifacts(ctx, source)
+    assert held() == [f"version {number}\n" for number in range(3, 8)]
+    artifacts.copy_file_to_task_artifacts(ctx, source)
+    source.write_text("version 7\n", encoding="utf-8")  # an earlier text again is history, not a repeat
+    artifacts.copy_file_to_task_artifacts(ctx, source)
+    assert held() == ["version 4\n", "version 5\n", "version 6\n", "version 7\n", "version 8\n"]

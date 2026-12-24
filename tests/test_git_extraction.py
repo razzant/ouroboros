@@ -59,7 +59,6 @@ _MOVED_OWNERS = {
     "_CONTENT_OMITTED_PREFIX": git_repo_edit,
     "_check_shrink_guard": git_repo_edit,
     "_repo_write": git_repo_edit,
-    "_str_replace_editor": git_repo_edit,
     "_binding_relative_path": git_vcs_ops,
     "_ff_pull": git_vcs_ops,
     "_git_diff": git_vcs_ops,
