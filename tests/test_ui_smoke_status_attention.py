@@ -377,10 +377,12 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         assert phase_text(failed) == "Working"
         assert_phase_accessibility(failed, "Task", "Working")
         emit_task_done(page, chat_id, failed_root, "failed")
-        wait_for_phase(page, scope_selector, failed_root, "Stopped")
+        # Its record says the result was judged and not accepted (`objective: fail`), which alone reads Failed; the
+        # helper above never got a result and reads Stopped.
+        wait_for_phase(page, scope_selector, failed_root, "Failed")
         assert failed.get_attribute("data-finished") == "1"
-        assert phase_text(failed) == "Stopped"
-        assert_phase_accessibility(failed, "Task", "Stopped")
+        assert phase_text(failed) == "Failed"
+        assert_phase_accessibility(failed, "Task", "Failed")
         # Unknown causes have an honest sentence; their exact recorded code remains
         # accessible by keyboard in the terminal details (#2125).
         assert failed.locator(
