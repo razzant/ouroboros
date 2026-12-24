@@ -51,6 +51,39 @@ def test_has_startup_ready_provider_accepts_any_remote_key_or_local_routing():
     assert not has_startup_ready_provider({"LOCAL_MODEL_SOURCE": "Qwen/Qwen2.5-7B-Instruct-GGUF"})
 
 
+def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
+    """One refused open (a scanner, a full table of open files) and the next try answers with the person's own limits.
+    A file no try reads is said, and the defaults answered then are not called theirs. No file is a new install."""
+    from functools import partial
+
+    from ouroboros import config
+    from ouroboros.server_runtime import UNREAD_SETTINGS, start_settings
+
+    path, left = tmp_path / "settings.json", [0]
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    reader = partial(config.load_settings, migrate=True)  # as the server reads it: behind the lock, so without a retry
+    limits = lambda settings: (settings["TOTAL_BUDGET"], settings["OUROBOROS_RUNTIME_MODE"])  # noqa: E731
+    defaults, said = start_settings(reader)
+    assert said == "" and not path.exists()
+
+    path.write_text('{"TOTAL_BUDGET": 5, "OUROBOROS_RUNTIME_MODE": "light"}', encoding="utf-8")
+    opened = type(path).open
+
+    def refused(self, *args, **kwargs):
+        if self == path and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "in use")
+        return opened(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "open", refused)
+    left[0] = 1
+    settings, said = start_settings(reader)
+    assert (limits(settings), said, left) == ((5, "light"), "", [0])
+    left[0] = 99
+    settings, said = start_settings(reader)
+    assert (limits(settings), said) == (limits(defaults), UNREAD_SETTINGS)
+
+
 def test_consciousness_local_lane_autostarts_but_is_not_startup_ready():
     settings = {
         "LOCAL_MODEL_SOURCE": "Qwen/Qwen2.5-7B-Instruct-GGUF",

@@ -1165,14 +1165,14 @@ def test_a_start_over_settings_that_cannot_be_read_starts_no_work_and_says_why(b
     from starlette.testclient import TestClient
 
     from ouroboros import config, server_liveness
-    from ouroboros.server_runtime import unread_settings
+    from ouroboros.server_runtime import UNREAD_SETTINGS
 
     srv, _root = boot_app
     document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
     monkeypatch.setattr(srv, "BOOT", document)
     monkeypatch.setattr(server_liveness, "BOOT", document)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
-    assert unread_settings() == "", "an install without the file is new"
+    monkeypatch.setattr(srv, "load_settings", config.load_settings)  # the real reader of a start
     if left == "damaged":
         config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
     else:
@@ -1182,13 +1182,13 @@ def test_a_start_over_settings_that_cannot_be_read_starts_no_work_and_says_why(b
     monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: began.append("work on limits nobody chose"))
     with TestClient(srv.app) as client:
         boot = _wait(lambda: (doc := _health(client)["boot"])["phase"] == "failed" and doc)
-        assert boot["error"] == unread_settings() and "settings.json" in boot["error"]
+        assert boot["error"] == UNREAD_SETTINGS
         assert client.get("/api/onboarding").status_code == 204
         assert client.get("/api/state").json()["supervisor_ready"] is False
         # Repaired, then saved in the page: this start pinned the access from the defaults, so only a restart begins work.
         (config.SETTINGS_PATH.unlink if left == "damaged" else config.SETTINGS_PATH.rmdir)()
         config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5}', encoding="utf-8")
-        assert unread_settings() == "" and srv._start_supervisor_if_needed({}) is False
+        assert srv._start_supervisor_if_needed({}) is False
     assert began == []
 
 

@@ -178,9 +178,8 @@ from ouroboros.server_runtime import (
     has_startup_ready_provider,
     needs_local_model_autostart,
     setup_remote_if_configured,
-    start_ws_heartbeat, unread_settings,
+    start_settings, start_ws_heartbeat,
 )
-from ouroboros.settings_integrity import skill_settings
 
 _supervisor_ready = threading.Event()  # a live generation finished init: the API's `supervisor_ready`
 # Init reached ready or `_supervisor_error`. Stop before init is deliberately no outcome:
@@ -1103,7 +1102,8 @@ async def lifespan(app):
         # the provider defaults (task-start projection, Settings GET, onboarding and
         # the context-fit route resolver). Boot must not be a second author of those defaults.
         # Like the wizard, readiness takes operator input, not a previous projection.
-        settings, _, _ = apply_runtime_provider_defaults(skill_settings(lambda: load_settings(migrate=True)))
+        saved, unread = start_settings(partial(load_settings, migrate=True))
+        settings, _, _ = apply_runtime_provider_defaults(saved)
     _apply_settings_to_env(settings)
     served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
@@ -1126,7 +1126,7 @@ async def lifespan(app):
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
         lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set) if live else (lambda: None)
-    BOOT.fail(unread := unread_settings())  # no work on limits nobody chose, until a restart reads them ("": they were read)
+    BOOT.fail(unread)  # no work on limits nobody chose, until a restart reads them ("": they were read)
     startup_provider_ready = has_startup_ready_provider(settings) and not unread
     starts = _supervisor_starts
     if not startup_provider_ready:  # readiness follows the store's publication (store_switch.when_ready below)

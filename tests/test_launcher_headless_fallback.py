@@ -509,7 +509,7 @@ def test_headless_first_run_onboarding_opens_no_window(monkeypatch, capsys):
     assert "browser" in capsys.readouterr().out
 
 
-def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch):
+def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch, tmp_path):
     from ouroboros import launcher_onboarding
 
     monkeypatch.setitem(sys.modules, "webview", None)
@@ -528,7 +528,11 @@ def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch):
     assert launcher_onboarding.prepare_first_run_settings()[1] is True
 
     # Set up long ago, only not read now: "set up Ouroboros" would say that everything is gone, and could not be saved.
-    monkeypatch.setattr(launcher_onboarding, "unread_settings", lambda: "settings.json could not be read")
+    from ouroboros import config
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
+    monkeypatch.setattr(launcher_onboarding, "load_settings", config.load_settings)
     assert launcher_onboarding.prepare_first_run_settings()[1] is False
 
 

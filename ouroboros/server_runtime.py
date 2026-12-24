@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import time
 from typing import Awaitable, Callable
@@ -272,18 +273,21 @@ def needs_local_model_autostart(settings: dict) -> bool:
         return False
 
 
-def unread_settings() -> str:
-    """Why no work may start now: a settings document that is there and cannot be read; ``""`` otherwise. What a person
-    chose in it (access, budget, model, rules, sources of messages) is unknown then, and no default is their choice."""
-    from ouroboros import config
-    from ouroboros.settings_integrity import SettingsDocumentUnknown, read_settings_json_strict
+UNREAD_SETTINGS = (
+    "Ouroboros could not read settings.json, so it did not start to work: your limits, model and rules are in that "
+    "file. Repair it or restore a copy of it in the data folder, then restart Ouroboros.")
 
-    try:
-        read_settings_json_strict(config.SETTINGS_PATH, behind_writer=True)
-    except SettingsDocumentUnknown:
-        return ("Ouroboros could not read settings.json, so it did not start to work: your limits, model and rules are in that "
-                "file. Repair it or restore a copy of it in the data folder, then restart Ouroboros.")
-    return ""
+
+def start_settings(reader) -> tuple[dict, str]:
+    """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
+    chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
+    and no default is their choice: the defaults answered then only serve the pages."""
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
+
+    for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
+        with contextlib.suppress(SettingsDocumentUnknown):
+            return skill_settings(reader, strict=True), ""
+    return skill_settings(reader), UNREAD_SETTINGS
 
 
 def has_startup_ready_provider(settings: dict) -> bool:

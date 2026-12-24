@@ -64,7 +64,7 @@ from ouroboros.gateway.secret_rows import (
 from ouroboros.secret_masking import is_custom_secret_setting_key, looks_masked_settings_secret, mask_settings_secret
 from ouroboros.server_runtime import (
     apply_runtime_provider_defaults, automatic_catalog, classify_runtime_provider_change, has_startup_ready_provider,
-    main_connection_choice, repropose_unedited_catalog, repropose_unedited_slots, settings_read_catalog, unread_settings,
+    main_connection_choice, repropose_unedited_catalog, repropose_unedited_slots, settings_read_catalog,
 )
 from ouroboros.settings_launch_inputs import without_unset
 from ouroboros.settings_setup_contract import SECRET_SETTING_KEYS, build_setup_contract
@@ -1032,10 +1032,8 @@ async def api_onboarding(request: Request) -> Response:
     if (refusal := onboarding_host._reset_interrupted_response(request)) is not None:
         return refusal
 
-    settings, bootstrap = onboarding_host._live_setup(request)
-    if has_startup_ready_provider(settings) or unread_settings():  # nothing to set up anew: the page says why no work starts
-        return Response(status_code=204)
-    return HTMLResponse(render_onboarding_html(bootstrap))
+    bootstrap = onboarding_host._due_setup(request)
+    return Response(status_code=204) if bootstrap is None else HTMLResponse(render_onboarding_html(bootstrap))
 
 
 def _apply_settings_save_side_effects(
