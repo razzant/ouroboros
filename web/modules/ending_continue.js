@@ -64,8 +64,9 @@ export function createEndingRows(onDomWrite) {
     }
 
     return {
-        /** Whether a row stands here for `before`, so a Continue admitted while Main is covered is kept for it. */
-        has: (before) => Boolean(ended.get(key(before))?.row),
+        /** Whether this feed knows `before`, a link of a chain with no row to write on too: a Continue admitted while Main
+         *  is covered is then kept for the row that says where the chain stands. */
+        has: (before) => ended.has(key(before)),
         /** The host's word that `next` continues `before` (a press here, or the socket). */
         continued(before, next) {
             const id = key(before);

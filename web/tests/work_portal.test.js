@@ -3483,6 +3483,24 @@ for (const arrives of ['before Main is covered', 'while Main is covered']) {
     });
 }
 
+test('a Continue of an answered link reaches the chain\'s first row while a Project covers Main', async () => {
+    const f = fixture({ held: true });
+    try {
+        f.state({});
+        f.frame(cutRow('w-1', goesOn));
+        // The first continuation answered: its row in Main is the answer itself, with no end of its own to write on.
+        f.frame(endedRow('w-1-c1', 'done', { role: 'assistant', status: 'completed', content: 'The notes agree.', text: 'The notes agree.',
+            completion_answer: 'The notes agree.', delivery_id: 'project-completion:w-1-c1', ts: '2026-10-10T12:30:00Z' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Done']);
+        f.visible(false);
+        f.emit('log', { chat_id: 0, data: admitted('w-1-c1', 'w-1-c2').data });
+        f.visible(true);
+        await settle();
+        f.state(liveSuccessor({}, 'w-1-c2'));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Working'], 'the last work of the chain, never the link that answered');
+    } finally { globalThis.document.hidden = false; f.close(); }
+});
+
 test('a mounted ending row takes what a later history read says of it: the return of a hidden window reads one', async () => {
     const saved = (offer) => ({ ...cutRow('w-1', offer), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } });
     const history = [saved()];
