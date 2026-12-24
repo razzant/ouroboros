@@ -506,7 +506,7 @@ def shown_material(name: Any, data: Any = None, *, b64: str = "") -> Dict[str, A
 def show_record(ctx: Any, mode: str, material: Any) -> str:
     """The host's line for a send of produced material: what was accepted or queued for delivery, and which reviews
     on record name those exact bytes (``_reviews_naming``), a negative stated in the scope it was read in: this task's
-    recent records, never a helper's. A fact on the existing receipt, never a gate: nothing waits or is refused, and
+    own records, never a helper's. A fact on the existing receipt, never a gate: nothing waits or is refused, and
     every review mode stays as it is. No line for a frame that carries no material or did not go out, nor when task
     review is Off (no result review runs there to name anything). A card can defer resolving its material until
     those checks pass. Its unresolved media is separate from reviews of the bytes it could resolve."""
@@ -530,23 +530,19 @@ def show_record(ctx: Any, mode: str, material: Any) -> str:
     named = [(path_for_prose(str(item.get("name") or "")), str(item["sha256"]), item.get("size")) for item in items]
     found = _reviews_naming(ctx, {digest: name for name, digest, _size in named})
     shown = "; ".join(f"{name}, sha256 {digest[:12]}, {size} B" for name, digest, size in named)
-    reviews = "unknown" if found is None else "; ".join(found) or "none in this task's recent records"
+    reviews = "unknown" if found is None else "; ".join(found) or "none in this task's own records"
     return (f"Host fact: {'accepted' if mode == 'live' else 'queued'} for delivery: {shown}. "
             f"Reviews on record naming these bytes: {reviews}." + (" Other card media bytes: unknown." if unresolved else ""))
 
 
-# The newest result-review rows of the review ledger's hot index one receipt reads (``recent_records``).
-_REVIEW_ROWS = 50
-
-
 def _reviews_naming(ctx: Any, digests: Dict[str, str]) -> Any:
-    """Records of this task that name any of ``digests`` (sha256 -> name), read only: its result reviews among the
-    ledger's newest ``_REVIEW_ROWS`` hot rows, whose retained subject lists each produced file by sha256
-    (``result_material.answer_text``; a helper's records are its own, and archived rows are not read), and its plan
-    asks, which keep each attachment's sha256. ``None`` (unknown) when this task or any of its records could not be
-    read, and on a miss if the bounded read came back full or had a parse gap."""
-    from ouroboros import review_ledger as ledger
+    """Records of this task that name any of ``digests`` (sha256 -> name), read only: its own result reviews
+    (``review_history.task_rows``; a helper's records are its own), whose retained subject lists each produced file by
+    sha256 (``result_material.answer_text``), and its plan asks, which keep each attachment's sha256. ``None``
+    (unknown) when this task or any of its records could not be read, and on a miss beside a gap in the index."""
     from ouroboros.plan_record import load_plan_record
+    from ouroboros.review_history import task_rows
+    from ouroboros.review_ledger import ledger_root
     from ouroboros.tools.review_result import _retained_subject_text
 
     task_id = str(getattr(ctx, "task_id", "") or "")
@@ -557,13 +553,9 @@ def _reviews_naming(ctx: Any, digests: Dict[str, str]) -> Any:
         return label + (" for " + ", ".join(digests[digest] for digest in hashes) if len(digests) > 1 else "")
 
     found = []
-    gaps: set[str] = set()
     try:
-        rows = ledger.recent_records(ledger.ledger_root(ctx), task_id, limit=_REVIEW_ROWS, hot_only=True,
-                                     surface="result", gap_reasons=gaps)
+        rows, gaps = task_rows(ledger_root(ctx), task_id, surface="result")
         for row in rows:
-            if row.get("task_id") != task_id:
-                continue  # a descendant's record: its subject is retained in that task's own store
             text = _retained_subject_text(ctx, str((row.get("subject") or {}).get("diff_sha") or ""))
             if not text:
                 return None
@@ -580,7 +572,7 @@ def _reviews_naming(ctx: Any, digests: Dict[str, str]) -> Any:
     except Exception:
         log.debug("records naming shown bytes unreadable for task %s", task_id, exc_info=True)
         return None
-    return found if found or (not gaps and len(rows) < _REVIEW_ROWS) else None
+    return found if found or not gaps else None
 
 
 def _named_receipt(ctx: Any, evt: Dict[str, Any], mode: str, noun: str) -> str:
