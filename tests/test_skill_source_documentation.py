@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
     ("docs/architecture/13-external-skills-layer.md",
      ("I first read github.com over HTTPS without the GitHub token from my settings",
       "I retry once with that token alone", "Other addresses use the computer's logins",
-      "restores the records if the new files were only partly put in place"),
+      "the start restores the old version, its files and its records"),
      "Git caches in `state/skill_sources/` use host credentials"),
     ("docs/CREATING_SKILLS.md",
      ("Private github.com HTTPS sources", "this computer's git credentials still apply) is refused for authentication",

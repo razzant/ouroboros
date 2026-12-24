@@ -470,7 +470,7 @@ TARGET_ROWS = [  # (touched path, its row in the target's chapter-1 tree, verbat
     ('ouroboros/workspace_admission.py', 'workspace_admission.py — disjoint roots, Project binding, never system-repo fallback (§6 Owner routing verbs; CLI / Headless Boundary)'),
     ('ouroboros/review_slot_cancel.py', 'review_slot_cancel.py — typed cancel outcomes reporting only proof (`ReviewSessionSucceededResultUnavailable`, never "may still be live")'),
     ('web/modules/settings_language.js', 'i18n.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names'),
-    ('web/modules/project_reference.js', 'project_reference.js, task_reference.js — the one way to a Project from any place of the page, and from a page to the card of a task (DESIGN)'),
+    ('web/modules/project_reference.js', 'project_reference.js, task_reference.js — the one way to a Project from anywhere on the page, and from a page to the card of a task (DESIGN)'),
     ('web/modules/model_chooser.js', 'settings_models.js, model_roles.js, model_role_values.js, model_chooser.js — models, roles and web search'),
     ('supervisor/task_admission.py', 'task_admission.py — duplicate-ingress reservation fences before effects (§5)'),
     ('supervisor/schedule_occurrence.py', "schedule_time.py, schedule_occurrence.py — cron/tz, a series' end; at most one root per occurrence"),
