@@ -534,13 +534,13 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
         pin = ""
     elif pin is None and role == actor_role and actor_role != "main":
         if followed := (cognitive or {}).get("follows_role"):
-            from ouroboros.route_choice import live_route_scope
+            from ouroboros.route_choice import following_route, live_route_scope
 
-            if send_route is not None:
-                model, local = send_route
-                with live_route_scope() if settings is None else nullcontext():
-                    pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, settings=settings,
-                                                model=model, use_local=local) or "")
+            with live_route_scope() if settings is None else nullcontext():
+                model, local = (send_route if send_route is not None else (
+                    following_route(followed) if settings is None else following_route(followed, read=lambda k: settings.get(k, ""))))
+                pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, settings=settings,
+                                            model=model, use_local=local) or "")
         else:
             pin = str((cognitive or route).get("credential_profile_id") or "")
     return role, pin

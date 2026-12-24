@@ -470,8 +470,8 @@ def test_type_check_uses_bound_json_and_keeps_admitted_handler_values(tmp_path, 
     registry = _inert_registry(tmp_path, monkeypatch, entry)
     bind, admit = registry_core._presence_bound_args, registry_guards._capability_resource_guard_result
 
-    def bound(ctx, name, args):
-        result, error = bind(ctx, name, args)
+    def bound(ctx, name, args, **kw):
+        result, error = bind(ctx, name, args, **kw)
         if result.get("label") == 7:
             result["label"] = " host "
         return result, error

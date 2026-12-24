@@ -360,9 +360,12 @@ def parse_claudexor_model(model: str) -> tuple[str, str]:
 def subscription_binding_mismatch(actual: RouteParts, owner: RouteParts) -> str:
     """Which subscription boundary separates two parsed routes; the native model may differ."""
     source, _, native = actual.model.partition("=")
+    if not actual.valid or actual.kind != "claudexor" or not source.strip() or not native.strip():
+        return "account_pin_binding_unconfirmed"
+    if owner.kind != "claudexor":
+        return "account_pinned_on_another_engine" if actual.connection else ""
     owner_source, _, owner_native = owner.model.partition("=")
-    if (not actual.valid or not owner.valid or actual.kind != "claudexor" or owner.kind != "claudexor"
-            or not all(value.strip() for value in (source, native, owner_source, owner_native))):
+    if not owner.valid or not owner_source.strip() or not owner_native.strip():
         return "account_pin_binding_unconfirmed"
     if actual.connection != owner.connection:
         return "account_pinned_on_another_engine"

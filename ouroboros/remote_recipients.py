@@ -642,11 +642,13 @@ def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], 
         new, _ = normalize_model_role_options(key, after.get(key))
         chosen = explicit_options.get(key)
         empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
-        edits = {role: empty for role in moved if chosen not in ("", role) and new.get(role) and new[role] == old.get(role)}
+        edits = {role: empty for role in moved if chosen not in ("", role) and new.get(role) and new[role] == old.get(role)
+                 and (key != MODEL_ACCOUNTS_KEY or route(role, before)[0] == "claudexor")}
         if positions and chosen not in ("", "fallback"):
             previous, kept = old.get("fallback", []), list(new.get("fallback", []))
             for i in positions:
-                if i < len(kept) and kept[i] and kept[i:i + 1] == previous[i:i + 1]:
+                if (i < len(kept) and kept[i] and kept[i:i + 1] == previous[i:i + 1]
+                        and (key != MODEL_ACCOUNTS_KEY or (i < len(old_chain) and old_chain[i][0] == "claudexor"))):
                     kept[i] = empty
                     edits["fallback"] = kept
         if edits:

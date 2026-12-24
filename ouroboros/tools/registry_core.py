@@ -1256,9 +1256,8 @@ class ToolRegistry:
             is_mcp = is_mcp_tool_name(name)
         else:
             is_mcp = False
-        _resource_gate = registry_guards._capability_resource_guard_result(
-            self._ctx, name, args, ext_tool, is_mcp)
-        if _resource_gate is not None:
+        if (_resource_gate := registry_guards._capability_resource_guard_result(
+            self._ctx, name, args, ext_tool, is_mcp)) is not None:
             return _resource_gate
         # Cover the full repo-mutating surface explicitly (CODE_TOOLS ∪ _REPO_MUTATION_TOOLS):
         # write_file/edit_text AND shell/process tools (run_command/run_script/
