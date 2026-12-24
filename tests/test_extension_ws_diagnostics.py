@@ -126,6 +126,7 @@ def run_relay_child(tmp_path, status, *, mode="tool", concurrent=False):
         skill, skills_repo, drive = _prepare_extension(tmp_path, "ws_diagnostic", plugin, permissions)
         surface = extension_surface_name(skill.name, "run")
     env = child_env(tmp_path, drive, repo)
+    env.update(http_proxy="http://127.0.0.1:1", no_proxy="")  # a dead proxy: the skill's own host is never behind it
     with relay_endpoint(status) as (bridge, requests):
         env.update(bridge)
         result = runner._run_child(
