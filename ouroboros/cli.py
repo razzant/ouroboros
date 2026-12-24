@@ -323,9 +323,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 value.strip() and not pathlib.Path(value.strip()).is_absolute() for value in (workspace, *args.attach)):
             raise CLIError("Could not verify the newly started server for caller-relative paths. Use absolute "
                            "paths for --workspace and --attach; no task was sent.")
-    disabled_tools = []
-    for raw in args.disable_tools or []:
-        disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
+    disabled_tools = [part.strip() for raw in args.disable_tools or [] for part in str(raw or "").split(",") if part.strip()]
     body = {
         "description": prompt,
         "title": getattr(args, "title", "") or "",
@@ -357,8 +355,7 @@ def _run_command(args: argparse.Namespace) -> int:
         else:
             print(task_id)
         return 0
-    timeout = float(args.timeout or 0)
-    wait_timeout = _deadline_wait_timeout(timeout)
+    wait_timeout = _deadline_wait_timeout(float(args.timeout or 0))
     if args.no_stream:
         if args.jsonl:
             print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
@@ -371,8 +368,7 @@ def _run_command(args: argparse.Namespace) -> int:
     if not args.jsonl:
         from ouroboros.task_finalization import provider_terminal_body, terminal_notice_text
 
-        notice = terminal_notice_text(result)
-        if notice:
+        if notice := terminal_notice_text(result):
             print(provider_terminal_body("", notice), file=sys.stderr)
     undelivered: List[str] = []
 
@@ -397,6 +393,10 @@ def _run_command(args: argparse.Namespace) -> int:
     elif patch is not None:
         text = patch.decode("utf-8", errors="replace")
         print(text, end="" if text.endswith("\n") else "\n")
+    from ouroboros.cli_rooms import safe_text
+    from ouroboros.workspace_patch_rules import left_out_line
+    if not args.jsonl and (left_out := left_out_line(result)):
+        print(safe_text(left_out), file=sys.stderr)
     for problem in undelivered:
         print(f"error: {problem} (task {task_id})", file=sys.stderr)
     return 1 if undelivered else exit_code
