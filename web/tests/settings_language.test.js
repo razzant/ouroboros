@@ -6,6 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { bindLanguageSettings, describeStatus, earlierExportNote, languageBlockHtml, languageOptions, ENGLISH_VALUE, OTHER_VALUE } from '../modules/settings_language.js';
+import { pendingMisses, tx } from '../modules/i18n.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -286,6 +287,8 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     p.importFile.fire('change');
     await settle();
     assert.equal(toasts.at(-1)[1], 'error');
+    assert.match(tx(toasts.at(-1)[0]), /not json/);
+    assert.deepEqual(pendingMisses().filter((key) => /not json/.test(key)), [], 'a refusal may quote the file: it is never asked for');
 
     p.exportButton.fire('click');
     assert.deepEqual(opened, ['/api/ui/i18n/export?language=ru']);

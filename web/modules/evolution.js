@@ -15,7 +15,7 @@ import { apiFetch, readState } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { chooseAndSendReview } from './review_command.js';
-import { fmt, tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 import { showToast } from './toast.js';
 import { statusMarkHtml } from './status_mark.js';
 import { doorSignNode, fluentIcon } from './page_icons.js';
@@ -502,7 +502,7 @@ const everyWords = (value, n = Number(String(value?.[1]).slice(8))) => (n === 1 
 export const whenName = (pair) => ({ off: 'Never', llm: 'After each task', every_n: capital(everyWords(pair)) }[whenMode(pair)]);
 // Checks the count, then writes as the generic writer does. "was" names the old pair, which rides on the name for Undo.
 WRITERS.evolutionWhen = async (row, value, options, undo = value?.pair) => {
-    if (!undo && !CADENCE.test(String(value?.[1]))) return { state: 'refused', effect: '', withheld: '', message: 'Enter a whole number of tasks, 1 or more.', code: 'invalid_value' };
+    if (!undo && !CADENCE.test(String(value?.[1]))) return { state: 'refused', effect: '', withheld: '', message: tx('Enter a whole number of tasks, 1 or more.'), code: 'invalid_value' };
     const outcome = await WRITERS.generic(row, undo ? [isOn(undo[0]), undo[1]] : value, options);
     return outcome.old === undefined ? outcome : { ...outcome, old: Object.assign([whenName(outcome.old)], { pair: outcome.old }) };
 };

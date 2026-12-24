@@ -11,7 +11,7 @@
 import { apiClient } from './api_client.js';
 import { settingsSection } from './settings_controls.js';
 import { showToast } from './toast.js';
-import { applyPayload, currentLanguage, currentPayload, englishTag, fmt, isEnglish, localeDirection, pendingBootRead, pluralSelectMap, setLanguage, tr, tx } from './i18n.js';
+import { applyPayload, asWritten, currentLanguage, currentPayload, englishTag, fmt, isEnglish, localeDirection, pendingBootRead, pluralSelectMap, setLanguage, tr, tx } from './i18n.js';
 
 export const OTHER_VALUE = '__other__';
 export const ENGLISH_VALUE = 'en';
@@ -386,7 +386,7 @@ export function bindLanguageSettings(page, {
             toast(fmt('Imported {added} new and replaced {replaced} translations.', { added: result?.result?.added ?? 0, replaced: result?.result?.replaced ?? 0 }), 'success');
             await reload();
         } catch (error) {
-            toast(error?.body?.error || error?.message || 'The file is not a valid translation memory.', 'error');
+            toast(asWritten(error?.body?.error || error?.message || '') || 'The file is not a valid translation memory.', 'error');  // it may quote the file
         } finally {
             if (importFile) importFile.value = '';
         }

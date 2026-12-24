@@ -43,7 +43,7 @@ WRITERS.wakeRange = (row, value, options) => {
     const settings = settingsSnapshot();
     const range = options.only ? row.keys.map((key, i) => options.only.includes(key) ? value[i] : settings?.[key]) : value;
     if (range?.[1] !== '' && Number(range?.[0]) > Number(range?.[1])) {
-        return { state: 'refused', effect: '', withheld: '', message: 'The shortest wait is above the longest.', code: 'invalid_value' };
+        return { state: 'refused', effect: '', withheld: '', message: tx('The shortest wait is above the longest.'), code: 'invalid_value' };
     }
     // The untouched value participates in validation, not persistence. Its token still protects that comparison.
     const guards = Object.fromEntries(row.keys.filter((key) => settings?._meta?.tokens?.[key]).map((key) => [key, settings._meta.tokens[key]]));

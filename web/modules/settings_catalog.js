@@ -476,12 +476,12 @@ export async function refreshModelCatalog({ button } = {}) {
             return { items: [], errors: [{ provider_id: 'catalog', error: 'stale refresh' }], stale: true };
         }
         const message = err?.name === 'AbortError'
-            ? `Timed out after ${Math.round(MODEL_CATALOG_TIMEOUT_MS / 1000)}s`
+            ? fmt('Timed out after {n}s', { n: Math.round(MODEL_CATALOG_TIMEOUT_MS / 1000) })
             : (err.message || err);
         fillCatalogDatalist({ read_state: 'transport', errors: [{ provider_id: 'catalog', error: String(message) }] });
         setCatalogStatus(
             statusEl,
-            `Model catalog failed: ${message}. This is optional.`,
+            fmt('Model catalog failed: {message}. This is optional.', { message }),
             'warn',
         );
         return { items: [], errors: [{ provider_id: 'catalog', error: String(message) }] };

@@ -19,10 +19,11 @@ import {
     joinMetaParts,
     planLabel,
     sourcePresentation,
+    failureSentence,
     saidMetaParts,
 } from '../modules/harness_presentation.js';
 import { executorModelText } from '../modules/executor_card_facts.js';
-import { overlaid } from './helpers/overlay_page.js';
+import { RUSSIAN, overlaid } from './helpers/overlay_page.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
@@ -439,4 +440,13 @@ test('a line that names a thing among the page\'s words asks for the words one b
         .map((line) => `<p>${line}</p>`).join(''));
     assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Local · Settings · Auto rotation', 'quill · Quill box', 'It stopped. quill: exit 1']);
     assert.deepEqual(asked, ['Local', 'Auto rotation', 'It stopped.']);
+});
+
+test('a failure quoted in a phrase says the page\'s own reason in the interface\'s language and the server\'s as it came', () => {
+    const server = Object.assign(new Error('409'), { status: 409, body: { error: 'quill refused it' } });
+    assert.deepEqual([failureSentence(new TypeError('x')), failureSentence(server)], ["Couldn't reach Ouroboros.", 'Quill refused it.']);
+    const { page, asked } = overlaid(() => [new TypeError('x'), server].map((error) => `<p>${failureSentence(error)}</p>`).join(''),
+        { ...RUSSIAN, entries: { "Couldn't reach Ouroboros.": { text: 'Ouroboros не отвечает.' } } });
+    assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Ouroboros не отвечает.', 'Quill refused it.']);
+    assert.deepEqual(asked, []);
 });

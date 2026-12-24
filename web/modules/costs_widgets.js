@@ -19,7 +19,8 @@ import { apiClient } from './api_client.js';
 import { isPlaceChange, openSkillWidgets } from './contributions.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad } from './holds.js';
 import { controlIcon } from './page_icons.js';
-import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { failureSentence } from './harness_presentation.js';
 import {
     isFramedWidget, renderWidgetCardParts, renderWidgetFacade, setWidgetCardNote, syncWidgetCardControls, widgetCodeHoldKey,
     widgetStartsOnShow,
@@ -228,7 +229,7 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
             } catch (error) {
                 settle();
                 if (!live(record, at) || attempt.declined) return;
-                mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('The widget could not start: {error}', { error: errorWords(error).text }))}</div>`;
+                mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('The widget could not start: {error}', { error: failureSentence(error) }))}</div>`;
                 if (framed) syncWidgetCardControls(node, 'stopped');
             }
         })().finally(() => {
@@ -294,7 +295,7 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
             [data, stored] = await requests.run((controller) => readPlacements(client, controller));
         } catch (error) {
             if (mine !== generation || !shown || error?.name === 'AbortError') return;
-            showLine(`The widgets placed here could not be read. ${errorWords(error).text}`);
+            showLine(fmt('The widgets placed here could not be read. {reason}', { reason: failureSentence(error) }));
             return;
         }
         if (mine !== generation || !shown) return;

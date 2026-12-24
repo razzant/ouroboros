@@ -24,7 +24,7 @@ import { ENGINE_TRUST_KEY, MAC_NAME, THIS_COMPUTER, adoptListing, engineTrustMap
 import { runTestSession, testSessionHtml, testSessionWords, testable } from './computer_test_session.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { installHtml } from './engine_install_card.js';
-import { harnessPresentation } from './harness_presentation.js';
+import { failureSentence, harnessPresentation } from './harness_presentation.js';
 import { fmt, fmtInto, tx } from './i18n.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { controlIcon } from './page_icons.js';
@@ -33,7 +33,7 @@ import { connectionNameFor } from './settings_connections.js';
 import { commitSetting, landed, outcomeLine, readSettings, setButtonBusy, writeConsent, writeEntry } from './settings_controls.js';
 import { HAND_WRITTEN } from './settings_rows.js';
 import { createSilentPeriod } from './silent_period.js';
-import { errorWords, setResult } from './ui_primitives.js';
+import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 export const ENGINE_CONNECTIONS_KEY = 'OUROBOROS_ENGINE_CONNECTIONS';
@@ -360,7 +360,7 @@ export function setEngineEnabled(name, on, label = '') {
 
 export { ENGINE_TRUST_KEY };
 
-const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message });
+const trustRefusal = (code, message) => ({ state: 'refused', effect: 'now', withheld: '', code, message: tx(message) });
 
 /** One write for the checked row and what its check proved (`proven`: the store and SSH principal). `bind_saved_trust`
  *  still checks both against what this installation proves. */
@@ -373,7 +373,7 @@ export async function setEngineTrusted(name, label, proven, { read = readSetting
         fresh = await read();
         rows = fresh?.[ENGINE_CONNECTIONS_KEY];
         if (typeof rows === 'string') rows = JSON.parse(rows);
-    } catch (error) { return trustRefusal('settings_unread', errorWords(error).text); }
+    } catch (error) { return trustRefusal('settings_unread', failureSentence(error)); }
     const trust = engineTrustMap(fresh);
     const tokens = fresh?._meta?.tokens;
     const keys = [ENGINE_CONNECTIONS_KEY, ENGINE_TRUST_KEY];
@@ -400,7 +400,7 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         await save({ [CONFIRMATION_FIELD]: { preview: true, engine: name } });
     } catch (error) {
         preview = recipientsOf(error);
-        if (!preview) return { text: errorWords(error).text, tone: 'danger' };
+        if (!preview) return { text: failureSentence(error), tone: 'danger' };
     }
     if (!preview?.fingerprint) return { text: 'Nothing routes there now that you have not confirmed.', tone: 'muted' };
     const answer = await confirmRecipients({ preview, dialog: ask, doc, title: fmt('What goes to {name}', { name: label }), confirmLabel: 'Confirm' });
@@ -409,7 +409,7 @@ export async function reviewEngineSends(name, label, { ask = openConfirmDialog, 
         await save({ [CONFIRMATION_FIELD]: { ...answer, engine: name } });
         return { text: 'Confirmed: it is sent there from now on.', tone: 'ok' };
     } catch (error) {
-        return { text: recipientsOf(error) ? 'What goes there changed meanwhile: review it again.' : errorWords(error).text,
+        return { text: recipientsOf(error) ? 'What goes there changed meanwhile: review it again.' : failureSentence(error),
             tone: 'danger' };
     }
 }
@@ -931,7 +931,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
             }
             NAMES.set(name, labelOf());
         } catch (error) {
-            if (!gone) say({ text: fmt('Not checked: {error}', { error: errorWords(error).text }), tone: 'danger' });
+            if (!gone) say({ text: fmt('Not checked: {error}', { error: failureSentence(error) }), tone: 'danger' });
             return;
         } finally {
             busy = false;
@@ -1018,7 +1018,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
                 && (answer.ok !== true || (answer.state === 'succeeded' && typeof answer.answer === 'string' && answer.answer.trim()))
                 ? answer : { ok: false, message: 'No confirmed answer for this engine and the selected agent. Run a test session again.' };
         } catch (error) {
-            if (current()) asked.outcome = { ok: false, message: fmt('Not confirmed: {error}', { error: errorWords(error).text }) };
+            if (current()) asked.outcome = { ok: false, message: fmt('Not confirmed: {error}', { error: failureSentence(error) }) };
         } finally {
             busy = false;
             if (!gone) { setButtonBusy(button, false); paint(); }

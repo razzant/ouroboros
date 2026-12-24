@@ -14,6 +14,7 @@
 
 import { escapeHtmlAttr as escapeHtml, escapeHtmlText } from './utils.js';
 import { asWritten, fmt, isEnglish, tx } from './i18n.js';
+import { errorWords } from './ui_primitives.js';
 
 export const HARNESS_MARKS = Object.freeze({
     codex: Object.freeze({
@@ -161,6 +162,12 @@ export function joinMetaParts(parts) {
 /** The page's own words inside a line that also holds someone's: said now, since the overlay leaves such a line alone.
  *  A phrase `fmt` made comes back as it is. */
 export const ownWords = (text) => (isEnglish() ? text : tx(text));
+
+/** Why something failed, inside a phrase: the server's sentence as it said it, the page's own in the interface's language. */
+export const failureSentence = (error) => {
+    const { text, authored } = errorWords(error, { authored: true });
+    return authored ? asWritten(text) : tx(text);
+};
 
 /** `joinMetaParts` for a line where a part names an account, a key, an address or a model: each part says itself (`{ raw }`
  *  is shown as written) and the line is one finished phrase, so the translation memory is asked for the page's words one by

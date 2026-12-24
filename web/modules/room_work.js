@@ -36,7 +36,7 @@ import {
     workMenuActions, workMenuTargetGuard, workMenuTargets, workQuestion, workRowView,
 } from './work_status.js';
 import { noticesBelow, showToast } from './toast.js';
-import { errorWords } from './ui_primitives.js';
+import { failureSentence } from './harness_presentation.js';
 import { motionMs, reducedMotion } from './motion.js';
 import { roomCoversMain } from './layout.js';
 import { closingLine } from './settled_card.js';
@@ -811,8 +811,8 @@ export function createRoomWork({
             try { stored = await fetchTaskDetailStrict(row.episode); } catch (exc) {
                 if (exc?.status !== 404) {
                     console.warn('task state read failed', exc);
-                    const said = errorWords(exc, { authored: true });  // the shared failure words (U131); the raw text is the log's
-                    return void showToast(fmt('Task state did not refresh. {reason}', { reason: said.authored ? said.text : tx(said.text) }), 'error');
+                    // The shared failure words (U131); the raw text is the log's.
+                    return void showToast(fmt('Task state did not refresh. {reason}', { reason: failureSentence(exc) }), 'error');
                 }
             }
             if (intent !== menuIntent || !anchor.isConnected || !currentControls(row)) return;

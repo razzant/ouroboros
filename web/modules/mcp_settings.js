@@ -1267,7 +1267,7 @@ async function importServers(ctx, result) {
         draftUrl: (index) => isServer(mcpServers[index]) ? String(mcpServers[index].url || '') : '',
         onApply: async (entries) => {
             let fresh;
-            try { fresh = await ctx.readSettings(); } catch { return { state: 'refused', message: 'The servers could not be read.' }; }
+            try { fresh = await ctx.readSettings(); } catch { return { state: 'refused', message: tx('The servers could not be read.') }; }
             const list = Array.isArray(fresh[KEY]) ? [...fresh[KEY]] : [];
             for (const entry of entries) {
                 if (entry.action === 'add') { list.push({ ...entry.patch }); continue; }
