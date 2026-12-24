@@ -42,8 +42,8 @@ def _git(repo: pathlib.Path, *args: str, check: bool = True) -> subprocess.Compl
 
 
 def measures_one_change(environ) -> bool:
-    """A pull request or a push to ``ouroboros`` is one change; a push to ``main`` or
-    ``ouroboros-stable`` spans a whole release, which the pairwise rule cannot attribute."""
+    """The merges after a base on ``ouroboros``, or a local run's own base. Any other push, such as a release tag moved to
+    another commit, spans a whole release, which the pairwise rule cannot attribute."""
     return environ.get("GITHUB_EVENT_NAME") != "push" or environ.get("GITHUB_REF") == "refs/heads/ouroboros"
 
 
@@ -85,8 +85,9 @@ def growth_verdict(name: str, base: dict, tip: dict, mode: str, paid: int = 0) -
     by = f"by {after - before} bytes ({before} -> {after})"
     if mode == "approved":
         return True, f"{name} grows {by}; the repository owner allowed it (book-growth label)."
-    moved = sorted(((tip.get(part, 0) - base.get(part, 0), part) for part in {*base, *tip}), key=lambda row: (-abs(row[0]), row[1]))
-    return False, (f"{name} grew {by}: {', '.join(f'{part} {delta:+d}' for delta, part in moved[:8] if delta)}."
+    moved = [(tip.get(part, 0) - base.get(part, 0), part) for part in {*base, *tip}]
+    moved = [f"{part} {delta:+d}" for delta, part in sorted(moved, key=lambda row: (-abs(row[0]), row[1])) if delta]
+    return False, (f"{name} grew {by}: {', '.join(moved[:8])}{f' and {len(moved) - 8} more' if len(moved) > 8 else ''}."
                    f"{f' SYSTEM.md lost {paid} in the same change.' if paid else ''} Pay with text that leaves in the same "
                    "change, as DEVELOPMENT \"Paying down a size cap\" says (the owner's book-growth label on the pull "
                    "request is the only exception).")
@@ -140,6 +141,7 @@ def test_every_book_chapter_fits_one_default_read():
 @pytest.mark.parametrize("base,tip,mode,passes,said", [
     ({"a": 1000}, {"a": 1001}, "", False, "grew by 1 bytes (1000 -> 1001): a +1."),  # an unknown mode is never a pass
     ({"a": 400, "b": 600}, {"a": 900, "c": 580}, "block", False, "(1000 -> 1480): b -600, c +580, a +500."),
+    ({}, {part: 1 for part in "abcdefghij"}, "block", False, "g +1, h +1 and 2 more."),  # a cut list says it is cut
     ({"a": 1000}, {"a": 1480}, "approved", True, "grows by 480 bytes (1000 -> 1480); the repository owner allowed it"),
     ({"a": 1000}, {"a": 100, "b": 900}, "block", True, ""),  # what one part gained another paid
 ])
@@ -283,7 +285,8 @@ def test_growth_base_is_the_event_base_and_nothing_else(tmp_path):
 
 @pytest.mark.parametrize(("environ", "applies"), [
     ({}, True),  # a local run with an explicit base
-    ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/ouroboros-stable"}, False),
+    ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/ouroboros"}, True),
+    ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v7.14.8"}, False),
     ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}, False),
 ])
 def test_the_rule_measures_one_change_not_a_release_range(environ, applies):
