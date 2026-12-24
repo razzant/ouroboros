@@ -5,13 +5,11 @@ same ``_run_shell`` entrypoint:
 
 - ``test_shell_recovery.py``       — string/json/ast cmd recovery, malformed
                                     bracket refusal, env-ref policy, timeout
-- ``test_shell_regex_hint.py``     — grep ``A\\|B`` argv-mode trap detection
-                                    and auto-correct
+- ``test_shell_regex_hint.py``     — a grep pattern reaches grep as given
 - ``test_shell_no_match_semantics.py`` — grep/rg exit-1 without stderr is
                                          "no matches", not SHELL_EXIT_ERROR
 
-The grep regex-hint matrix is collapsed into one parametrize table; the
-recovery + env + timeout suite retains its scenarios (each tests a
+The recovery + env + timeout suite retains its scenarios (each tests a
 distinct branch of the cascade).
 """
 from __future__ import annotations
