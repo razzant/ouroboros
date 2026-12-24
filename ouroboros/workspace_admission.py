@@ -162,7 +162,12 @@ def _check_managed_git_root(address: str, git_root: str,
                             *, git_missing: bool) -> bool:
     if git_root:
         if git_root != address:
-            raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}", git_root=git_root)
+            from ouroboros import work_domain
+            try:  # a call names folders as the service does; a root outside the mappings is none it can name
+                named = str(work_domain.mapped_host_path(git_root))
+            except ValueError:
+                named = ""
+            raise WorkspaceRootError(f"workspace_root must be the git worktree root: {git_root}", git_root=named)
         return True
     stderr = (result.stderr or "") if result is not None else ""
     if git_missing or stderr.strip().startswith("fatal: not a git repository"):
