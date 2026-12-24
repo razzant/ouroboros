@@ -261,7 +261,6 @@ def last_step(limit_ctx, tools) -> bool:
     estimate (owner, 23.12.2026: no work ends or waits because Nano was passed over)."""
     from ouroboros import loop
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
-    from ouroboros.context_budget import REQUIRED_BOOK_UNFIT_KEY
     from ouroboros.context_renewal import renew_after_refusal
 
     usage, slot = limit_ctx.accumulated_usage, tools._ctx
@@ -271,9 +270,8 @@ def last_step(limit_ctx, tools) -> bool:
         usage.pop(NANO_STEP_KEY, None)  # the other models too are judged anew, by the shorter view
     else:
         usage[NANO_STEP_KEY] = [*usage.get(NANO_STEP_KEY, ()), step_route(slot.context_fit_plan)]
-        if REQUIRED_BOOK_UNFIT_KEY not in usage:  # a handbook is its owner's to resolve: that round goes again for its cards alone
-            loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
-                                          use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas)
+        loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,
+                                      use_local=limit_ctx.active_use_local, tool_schemas=limit_ctx.tool_schemas)
         usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)  # only the new request's own refusal counts from here on
     slot._context_overflow_retries, slot._context_overflow_changed = set(), set()  # a pass belongs to the view it walked
     return True
@@ -286,12 +284,13 @@ def nano_follows(usage, plan, mode) -> bool:
 
 def stopped_by_size(usage, plan, mode) -> bool:
     """Whether the round's last failure is this route's own size above Nano, so that its last step is still ahead: nothing is
-    left unknown, and no handbook alone is too much, which is its owner's to resolve."""
+    left unknown, and more is measured to be too much than a handbook this task requires, which is its owner's to resolve."""
     from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
 
+    excess, book = usage.get("_context_capacity_deficit_tokens") or 0, usage.get("_context_required_book_tokens") or 0
     return (usage.get("_last_llm_error_kind") == "context_overflow" and nano_follows(usage, plan, mode)
             and not (usage.get("_pending_transport_outcome") or usage.get(RESTORED_UNKNOWN_ROUND_KEY))
-            and not 0 < (usage.get("_context_capacity_deficit_tokens") or 0) <= (usage.get("_context_required_book_tokens") or 0))
+            and (not book or excess > book))
 
 
 def leave_nano(ctx) -> None:
