@@ -571,16 +571,16 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "pool_empty": ("Review NOT_PERFORMED (history): no row was marked Reviewer; an empty review pool "
                            "now reviews on the Main model alone."),
             "coupling_not_performed": (
-                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['coupling_not_performed']}. {counted}. Only a Reviewer row "
-                "that reads the work itself is asked this question (Settings → Agents); a packet row never is."),
+                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['coupling_not_performed']}. {counted}. The question "
+                "goes only to a seat that reads the work itself, never to a packet row (Settings → Agents)."),
             "change_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['change_unanswered']}. {counted}.",
             "no_counted_reviewers": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['no_counted_reviewers']}.",
             "review_late_result_pending": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
                 "The pending result settles into the ledger when it lands."),
             "result_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. {counted}.",
-            "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}, and the "
-                                 "skill stays pending."),
+            "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}, and "
+                                 "left the skill pending."),
             "critical_findings": "Reviewers found critical issues: critical_findings counts them, include_raw=true adds each seat's answer.",
             "review_quorum": "Not enough reviewers answered; the recorded seat causes follow below.",
             "infra_failure": "An infrastructure failure; block_details_preview holds the recorded cause.",
