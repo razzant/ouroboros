@@ -919,20 +919,25 @@ test('an empty field leaves the send button disabled and sends nothing', async (
     } finally { fx.restore(); }
 });
 
-test('an over-long answer is refused client-side, not truncated', async () => {
-    const fx = fixture();
-    try {
-        const card = fx.decision.buildQuizCard(WS_MSG);
-        const { field, send } = commentParts(card);
-        field.value = 'x'.repeat(2001);
-        field.listeners.get('input')();
-        assert.equal(send.disabled, true, 'the cap is the ingress limit, mirrored');
-        send.click();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        assert.equal(fx.calls.length, 0);
-        assert.match(fx.toasts[0].text, /under 2000 characters/);
-        assert.equal(card.dataset.state, 'open');
-    } finally { fx.restore(); }
+test('a long answer stays whole in the field and goes out whole, alone or with a pressed option', async () => {
+    for (const [words, press] of [['x'.repeat(5000), 'send'], ['😀'.repeat(1500), 'send'], ['x'.repeat(5000), 'option']]) {
+        const fx = fixture();
+        try {
+            const card = fx.decision.buildQuizCard(WS_MSG);
+            const { field, send } = commentParts(card);
+            // A native length limit would cut a paste without a word: the field has none.
+            assert.equal(field.maxLength, undefined);
+            assert.equal(field.getAttribute('maxlength'), null);
+            field.value = words;
+            field.listeners.get('input')();
+            assert.equal(send.disabled, false);
+            if (press === 'send') send.click(); else card.querySelectorAll('.chat-quiz-option')[0].click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.equal(fx.calls.length, 1);
+            assert.equal(JSON.parse(fx.calls[0].init.body).comment, words);
+            assert.equal(card.querySelector('.chat-quiz-answer').textContent, `Owner's answer: ${words}`);
+        } finally { fx.restore(); }
+    }
 });
 
 const pressEnter = (field, init = {}) => {
