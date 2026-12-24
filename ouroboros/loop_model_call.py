@@ -594,7 +594,7 @@ def _rebind_context_fit_plan(
     step = (getattr(tools._ctx, "_accumulated_usage", None) or {}).get(NANO_STEP_KEY)  # a round's last step: its route goes to Nano by decision,
     to_nano, length = step_route(on_route) == step, long_to_nano or bool(step)  # any other bound to a Nano view there is asked beside this length
     walked, begin, held = long_to_nano and not route_is_preference, start_mode, None
-    if start_mode == "nano" != preferred and not (long_to_nano and not walked or to_nano):  # where only its length is in the way: beside this transcript
+    if start_mode == "nano" != preferred and not (long_to_nano or to_nano):  # where only its length is in the way: beside this transcript
         length, (trials, fitted, carried) = length or only_long(plan, on_route), terms("low")
         held = window.usable is not None and holds_low_start(  # a window nobody could read decides nothing: the work keeps its form
             on_route, window, window.total_equivalent, rows=messages if length else None, **fitted)
