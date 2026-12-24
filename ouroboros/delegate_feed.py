@@ -7,16 +7,19 @@ waits, so both are its own here, one owner each (pool-capacity D3), and its jour
 one made for a run:
 
 * **Speech.** A run the body observes, whose task is live (running, queued or asleep, or a direct
-  turn), is followed: one journal read at a time (``gateways.claudexor_run_events``; the compact wait
-  carries no speech) on the run's own transport and thread, so a quiet run's held read delays no other
-  run's words. Each read lasts one observation beat from the run's cursor; its events become one typed
-  record, or consecutive records where skipped seqs would need more gap names than one record carries
-  (``delegate_activity._frames``), each published as the wait published it (``delegate_progress.emit_stream``)
-  and committed only once its frame was handed over. A new body resumes at the last retained range (re-read once: a
-  reader keeps each seq once). After the body records the run's terminal the follow drains the journal to its end. An
-  engine without the stream, or a journal the engine refused for good (``journal_refused``: what it served is
-  shown first, it is never read again), keeps the window view: each detail the body reads gives the record of
-  its new timeline rows (``delegate_progress.emit``).
+  turn), has one stream of its journal open (``gateways.claudexor_run_events``; the compact wait
+  carries no speech) on a transport and thread of its own that only receive. It stays open between beats: an
+  engine takes in one new connection per turn of its loop, so one per run and beat would keep a slow engine
+  silent for everybody. Once per observation beat, and at a journal's end, one pass publishes what arrived
+  (``Feed.show``): a run's events become one typed record, or consecutive records where skipped seqs would need
+  more gap names than one record carries (``delegate_activity._frames``), each handed over by
+  ``delegate_progress.emit_stream``; what the bus did not take is offered again from memory. A stream that broke
+  is opened again after the last seq received, a journal that ended never: until custody records that end the body
+  asks for the run by its address (``Feed.ended``), so it hears it also when its shared watch goes unanswered. A
+  new body resumes at the last retained range (re-read once: a reader keeps each seq once). After the body records
+  the run's terminal the stream is drained to the journal's end. An engine without the stream, or a journal the
+  engine refused for good (``journal_refused``: what it served is shown first, it is never read again), keeps the
+  window view: each detail the body reads gives the record of its new timeline rows (``delegate_progress.emit``).
 * **Engine unreachable.** A pass nothing answered (a socket that carried nothing, never a slow read or
   a refusal) opens one episode; the first answer closes it. Each live task holding an observed run hears
   both once per episode through its own progress channel.
@@ -46,6 +49,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, Optional
 
+from ouroboros.gateways.claudexor_run_events import RunEventsRead, cut_run_events, receive_run_events
 from ouroboros.utils import atomic_write_json
 from supervisor.event_observation import PROGRESS_ANCESTORS_FIELD, progress_ancestors
 
@@ -54,7 +58,6 @@ _TICK_SEC = 3  # the body's observation beat
 _OBSERVATION_CURRENT_SEC = 4 * _TICK_SEC
 
 _UNREACHABLE = "daemon_unreachable"  # the gateway's reason for a read nothing answered (``_observation_reason``)
-_ENDED = "ended"
 _KEPT = ("task_id", "invocation_id", "run_state", "waiting_on_user", "async_questions_only", "answered",
          "reason")  # what a record says
 
@@ -185,9 +188,46 @@ def journal_listed(gateway: Any) -> Optional[bool]:
 
 @dataclass
 class _Cursor:
-    """Where one run's journal was shown to; the window view's last timeline (an engine without the stream)."""
+    """Where one run's window view was shown to and its last timeline (an engine without the stream)."""
     seq: Optional[int] = None
     window: Any = None
+
+
+class _Tail:
+    """One followed run's journal. Its receiver thread writes ``read`` while a stream is open."""
+
+    def __init__(self, entry: Any) -> None:
+        self.entry = entry
+        self.read = RunEventsRead()  # received and not handed over yet
+        self.shown: Optional[int] = None  # the last seq handed over; None before the first opening
+        self.thread: Optional[threading.Thread] = None  # the receiver, alive while its stream is
+        self.response: Any = None  # the open stream
+        self.heard: Optional[int] = None  # the open stream's cursor at the last beat
+        self.left = False
+
+    @property
+    def news(self) -> bool:
+        """Something waits to be published: events, or that the engine refused the journal for good."""
+        return bool(self.read.events) or self.read.problem is not None and not self.read.problem["retryable"]
+
+    @property
+    def closed(self) -> bool:
+        return self.thread is None or not self.thread.is_alive()
+
+    def quiet(self) -> bool:
+        """At a beat: whether the stream was open since the last one and brought nothing."""
+        before, self.heard = self.heard, self.read.through_seq if self.response is not None else None
+        return self.heard is not None and self.heard == before
+
+    def opened(self, response: Any) -> None:
+        self.response = response
+        if self.left:
+            cut_run_events(response)
+
+    def let_go(self) -> None:
+        self.left = True  # first: a stream that opens now is cut by ``opened``
+        if (response := self.response) is not None:
+            cut_run_events(response)
 
 
 class Feed:
@@ -198,7 +238,8 @@ class Feed:
         self.lock = threading.Lock()
         self.held: Dict[str, Any] = {}  # the body's last listing: run id -> ``_Held``
         self.live: Dict[str, Dict[str, Any]] = {}  # the live tasks of the observed and followed runs
-        self.following: Dict[str, str] = {}  # run id -> task id of each follow in flight
+        self.tails: Dict[str, _Tail] = {}  # the followed runs, the body's own thread alone adds and removes them
+        self.beat_at = float("-inf")  # the last beat (``tend``)
         self.windows: Dict[str, _Cursor] = {}
         self.outage: Optional[tuple] = None  # the open episode: (its UTC start, its millisecond stamp)
         self.told: set = set()  # tasks told of the open episode
@@ -211,9 +252,8 @@ class Feed:
     def refresh(self, held: Dict[str, Any]) -> None:
         """The body's latest listing, and the live tasks (with a chat their frames can go to: a worker drops a
         frame without one) of the runs it observes and of those still draining their journal."""
-        with self.lock:
-            wanted = {run.entry.task_id for run in held.values() if run.observe} | set(self.following.values())
-        targets = live_tasks(wanted)
+        targets = live_tasks({run.entry.task_id for run in held.values() if run.observe}
+                             | {tail.entry.task_id for tail in self.tails.values()})
         with self.lock:
             self.held = held
             self.live = {task_id: target for task_id, target in targets.items() if target["chat_id"] is not None}
@@ -283,72 +323,96 @@ class Feed:
                 with self.lock:
                     self.placing[run_id] = runtime.observers.submit(replay_frames, self.root, held[run_id].entry)
 
-    def follow(self, runtime: Any, run_id: str) -> None:
-        """Read one run's journal beat after beat while the body holds it, observes it and its task is live;
-        once its terminal is recorded (or custody let it go), until the journal ends or a beat brings
-        nothing. A beat that could not read, or that the engine ended quiet before its time, waits out
-        the beat: at most one read per run per beat, never a busy loop."""
+    def ended(self, run_id: str) -> bool:
+        """Whether the run's journal said it ended: it is not opened again while the body observes the run."""
+        return (tail := self.tails.get(run_id)) is not None and tail.read.ended
 
-        cursor, transport, entry = _Cursor(), [], None
-        try:
-            while runtime.active:
-                run = self.held.get(run_id)
-                entry = run.entry if run is not None else entry
-                target = self.live.get(entry.task_id) if entry is not None else None
-                if target is None:
-                    return
-                with self.lock:
-                    self.following[run_id] = entry.task_id
-                began = time.monotonic()
-                spoke = self._beat(runtime, entry, target, cursor, transport)
-                if spoke == _ENDED or (spoke is False and (run is None or not run.observe)):
-                    return
-                if not spoke:
-                    runtime.stop.wait(_TICK_SEC if spoke is None else max(0.0, began + _TICK_SEC - time.monotonic()))
-        finally:
-            with self.lock:
-                self.following.pop(run_id, None)
-            for gateway in transport:
-                gateway.close()
+    def tend(self, runtime: Any) -> list:
+        """At each look of the body, after ``refresh``: follow the observed runs of live tasks, let go of a stream
+        nobody needs (its task is over, or its run is no longer observed and a beat brought nothing) and open those
+        that are due. Returns the tails with something to publish: at most once per beat, however often the body
+        looks in between, and a journal's last words at its end."""
+        beat = (now := time.monotonic()) - self.beat_at >= _TICK_SEC
+        if beat:
+            self.beat_at = now
+        for run_id, run in self.held.items():
+            if (run.observe and run_id not in self.tails and run.entry.task_id in self.live
+                    and self._may_open(runtime, run.entry)):
+                self.tails[run_id] = _Tail(run.entry)
+        for run_id, tail in list(self.tails.items()):
+            run = self.held.get(run_id)
+            tail.entry = run.entry if run is not None else tail.entry
+            observed, live = run is not None and run.observe, tail.entry.task_id in self.live
+            quiet = beat and tail.quiet()
+            if tail.read.ended:
+                keep = observed or live and tail.news
+            else:
+                keep = live and not journal_refused(tail.entry) and (observed or tail.news or not quiet)
+            if not keep:
+                tail.let_go()
+                del self.tails[run_id]
+            elif tail.closed and not tail.read.ended and not tail.news and self._may_open(runtime, tail.entry):
+                tail.thread = threading.Thread(target=self._receive, args=(runtime, tail), name="run-speech", daemon=True)
+                tail.thread.start()
+        return [tail for tail in self.tails.values() if tail.news and (beat or tail.read.ended)]
 
-    def _beat(self, runtime: Any, entry: Any, target: Dict[str, Any], cursor: _Cursor, transport: list):
-        """One journal read from the cursor, published: True spoke, False quiet, ``_ENDED``, None unread. A journal
-        the engine refused for good is not read again; what it served is shown first (``emit_stream``), the window
-        view shows the rest. Its retryable refusal is a failed read: the next beat asks again."""
-        from ouroboros import delegate_activity, delegate_progress
+    def _may_open(self, runtime: Any, entry: Any) -> bool:
+        """The run's engine serves its journal, from its own store, and did not leave the run's last observation
+        unanswered: an engine that is down or stands still is asked by the body's watch alone, not by every run."""
+        from ouroboros.execution_domain import run_store_refusal
+
+        gateway = runtime.engine(entry)
+        return (not journal_refused(entry) and journal_listed(gateway) is True
+                and run_store_refusal(gateway, entry) is None and not runtime.unobservable(entry)
+                and runtime.observation(entry.run_id).get("answered") is not False)
+
+    def _receive(self, runtime: Any, tail: _Tail) -> None:
+        """A receiver thread: one opening of the run's journal, on the run's own engine, from the last seq received
+        until it ends, breaks or is let go. It publishes nothing and nobody waits for it."""
+        from ouroboros.delegate_activity import shown_cursor
         from ouroboros.execution_domain import run_gateway, run_store_refusal
-        from ouroboros.gateways.claudexor_metadata import endpoint_generation
-        from ouroboros.gateways.claudexor_run_events import read_run_events
 
-        if journal_refused(entry):
-            return _ENDED
-        ctx = _context(self.root, entry, target, [])
+        entry, gateway = tail.entry, None
         try:
-            if not transport:  # the run's own engine and transport: a held read never waits for another's
-                transport.append(run_gateway(entry, runtime._gateway))
-            if run_store_refusal(transport[0], entry):
-                endpoint = getattr(transport[0], "_endpoint", None)
-                if getattr(endpoint, "descriptor_path", "") and endpoint_generation(endpoint) is None:
-                    transport.pop().close()  # reconnect only after the descriptor changes
-                return None
-            if cursor.seq is None:
-                cursor.seq = delegate_activity.shown_cursor(ctx, entry.task_id, entry.run_id)
-            read = read_run_events(transport[0], entry.run_id, after_seq=cursor.seq, through_seq=None,
-                                   timeout_sec=_TICK_SEC)
+            gateway = run_gateway(entry, runtime._gateway)
+            if tail.shown is None:
+                ctx = SimpleNamespace(task_id=entry.task_id, drive_root=str(self.root), task_metadata={})
+                tail.shown = tail.read.through_seq = shown_cursor(ctx, entry.task_id, entry.run_id)
+            if not tail.left and run_store_refusal(gateway, entry) is None:
+                receive_run_events(gateway, entry.run_id, tail.read, opened=tail.opened)
         except Exception:
-            log.debug("Speech of delegated run %s unread this beat", entry.run_id, exc_info=True)
-            while transport:
-                transport.pop().close()  # the next beat opens a fresh transport, as the observation pass does
-            return None
-        handed = delegate_progress.emit_stream(ctx, entry.run_id, read, after_seq=cursor.seq)
-        if read.events and not handed:
-            # not all handed over (the bus is away, a frame failed): read again after the last one committed, never
-            # ended past it; a journal refused for good ends at the next beat, its unhanded frame left to the replay
-            memo = delegate_activity._memo(entry.task_id, entry.run_id)
-            cursor.seq = max(cursor.seq, int(memo.shown_through or 0))
-            return None
-        cursor.seq = max(cursor.seq, read.through_seq)
-        return _ENDED if read.ended or journal_refused(entry) else bool(read.events)
+            log.debug("Journal of delegated run %s not received; the body opens it again", entry.run_id, exc_info=True)
+        finally:
+            tail.response = None
+            if gateway is not None:
+                gateway.close()
+            if tail.read.ended:
+                runtime.changed.set()  # its last words and its end wait for no beat
+
+    def show(self, runtime: Any, tails: list) -> None:
+        """Publish what the tails received: one pass for all runs, each run's events as one read in order. Only what
+        was handed over leaves memory. A journal the engine refused for good is offered once; the window view replays
+        what its unhanded frame left (``delegate_activity.window_observations``)."""
+        from ouroboros import delegate_activity, delegate_progress
+
+        for tail in tails:
+            entry, target = tail.entry, self.live.get(tail.entry.task_id)
+            if target is None or not runtime.active:
+                continue
+            ended, problem = tail.read.ended, tail.read.problem  # before the events: none can then be missing
+            events = list(tail.read.events)
+            read = RunEventsRead(events, events[-1].seq if events else tail.shown, ended, problem=problem)
+            if delegate_progress.emit_stream(_context(self.root, entry, target, []), entry.run_id, read,
+                                             after_seq=tail.shown):
+                tail.shown = read.through_seq
+            else:  # the bus is away or a frame failed: what follows the last frame committed is offered again
+                tail.shown = max(tail.shown, int(delegate_activity._memo(entry.task_id, entry.run_id).shown_through or 0))
+            del tail.read.events[:sum(event.seq <= tail.shown for event in events)]
+
+    def close(self) -> None:
+        """The body stops: every stream is cut, none is waited for."""
+        while self.tails:
+            self.tails.popitem()[1].let_go()
 
     def window(self, entry: Any, gateway: Any, detail: Dict[str, Any]) -> None:
         """An engine without the run's journal, or a journal it refused for good: the new timeline rows of a

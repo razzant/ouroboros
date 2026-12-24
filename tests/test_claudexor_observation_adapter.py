@@ -139,7 +139,7 @@ def test_an_unread_catalog_answer_remembers_nothing_and_the_next_beat_reaches_th
     assert obs._SUPPORT == {} and run_events._SUPPORT == {}, "nothing remembered of an answer that was not read"
     assert run_events.route_known(gateway, run_events.RUN_EVENTS_OPERATION) is None
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
-    assert run_events.run_events_supported(gateway, timeout_sec=1) is True
+    assert run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1) is True
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
     assert asked.count(("GET", "/v2/operations")) == 2, "asked again once, then the readable catalog is kept"
     assert asked.count(("POST", "/v2/runs/wait-many")) == 1, "one contract probe, remembered as usual"
@@ -152,10 +152,10 @@ def test_an_answer_listing_no_route_is_unread_and_the_same_engine_recovers(tmp_p
     answer lists the routes. The older-catalog control is the remembered absence below."""
     gateway, asked = _wired(tmp_path, monkeypatch, [empty, [WAIT_MANY_ROW, EVENTS_ROW]])
     with pytest.raises(ClaudexorUnavailable) as caught:
-        run_events.run_events_supported(gateway, timeout_sec=1)
+        run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1)
     assert caught.value.code == "malformed_response"
     assert run_events._SUPPORT == {} and run_events.route_known(gateway, run_events.RUN_EVENTS_OPERATION) is None
-    assert run_events.run_events_supported(gateway, timeout_sec=1) is True
+    assert run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1) is True
     assert obs.wait_many_supported(gateway, timeout_sec=1) is True
     assert asked.count(("GET", "/v2/operations")) == 2, "asked again once, then the readable catalog is kept"
 
@@ -164,7 +164,7 @@ def test_a_readable_catalog_without_the_routes_stays_a_remembered_absence(tmp_pa
     plain = [{"method": "POST", "path": "/v2/runs"}, {"id": "get:quota", "method": "GET", "path": "/v2/quota"}]
     gateway, asked = _wired(tmp_path, monkeypatch, [plain])
     assert obs.wait_many_supported(gateway, timeout_sec=1) is False
-    assert run_events.run_events_supported(gateway, timeout_sec=1) is False
+    assert run_events.route_listed(gateway, run_events.RUN_EVENTS_OPERATION, timeout_sec=1) is False
     assert obs.wait_many_supported(gateway, timeout_sec=1) is False
     assert gateway.operations() == plain, "its other operations stay readable to their own readers"
     assert asked == [("GET", "/v2/operations")], "one read, no probe: an older engine's absence is kept"

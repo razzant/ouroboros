@@ -27,7 +27,7 @@ from ouroboros.delegate_capture_attempt import (collection_due, record_attempt, 
 from ouroboros.delegate_directory import is_in_place_run
 from ouroboros.delegate_named_evidence import saved_named_evidence
 from ouroboros.delegate_containment import granted_shape as _shape, hold_to_grant
-from ouroboros.delegate_feed import Feed, announce_working, journal_listed, journal_refused
+from ouroboros.delegate_feed import Feed, announce_working
 from ouroboros.execution_domain import EngineClients, run_gateway, run_store_refusal
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 
@@ -858,10 +858,11 @@ class _Held(NamedTuple):
 
 
 class _Jobs:
-    """The body's physical jobs, each on a thread of its own: their number is the held runs' own (one read,
-    one speech follow and one collection per run, plus the compact passes), never a pool width read from the
+    """The body's physical jobs, each on a thread of its own: their number is the held runs' own (one read
+    and one collection per run, plus the passes for all of them), never a pool width read from the
     worker setting, behind which a quiet run's held read kept the others waiting (R4 D-h). Threads are joined
-    at interpreter exit as the old pool's were (``_join_at_exit``); a follow ends at its next beat then."""
+    at interpreter exit as the old pool's were (``_join_at_exit``). A journal's receiver is no job of these:
+    it holds nothing to finish (``delegate_feed.Feed``)."""
     def __init__(self):
         self.lock, self.threads, self.closed = threading.Lock(), set(), False
 
@@ -909,7 +910,7 @@ class BodyRuntime:
         self.observers = _Jobs()
         self.reads: dict[str, Future] = {}
         self.collections: dict[str, Future] = {}
-        self.feed, self.feeds = Feed(self.root), {}  # the live speech and the engine's reach (``delegate_feed``)
+        self.feed = Feed(self.root)  # the live speech and the engine's reach (``delegate_feed``)
         self.requested: set[str] = set()
         self.collection_failures: dict[str, dict] = {}
         # Each held run's latest dated execution fact, as the last observation read it.
@@ -1035,10 +1036,19 @@ class BodyRuntime:
 
         if is_peer_ref(entry.engine_ref):
             return ("peer", entry.invocation_id, self._peer_link_signature(entry.engine_ref))
-        gateway = self._work.held(entry) if entry.engine_ref else self._observing
+        gateway = self.engine(entry)
         endpoint = getattr(gateway, "_endpoint", None)
         generation = endpoint_generation(endpoint) if endpoint is not None else id(gateway)
         return generation, entry.invocation_id, entry.daemon_store_id
+
+    def engine(self, entry):
+        """The client this run is observed through now, None while none is held."""
+        return self._work.held(entry) if entry.engine_ref else self._observing
+
+    def unobservable(self, entry) -> bool:
+        """This run's engine, as it stands, was found not to answer for it: nothing is asked until that changes."""
+        gap = self.observation_gaps.get(entry.run_id)
+        return gap is not None and gap == self._observation_key(entry)
 
     def _record_peer_observation_lost(self, entry, exc) -> None:
         """Stop polling a peer run whose link was revoked/unknown without equating lost observation to death. Its
@@ -1073,7 +1083,7 @@ class BodyRuntime:
                      or endpoint_generation(getattr(gateway, "_endpoint", None)) is None)):
             self._drop_observer_gateway(gateway)
 
-    _WATCH, _PRIME = "*watch", "*prime"  # the compact passes, keyed beside the per-run reads
+    _WATCH, _PRIME, _SPEECH = "*watch", "*prime", "*speech"  # the passes for all runs, keyed beside the per-run reads
 
     def _observation_refusal(self, entry, gateway):
         if refusal := run_store_refusal(gateway, entry):
@@ -1350,7 +1360,7 @@ class BodyRuntime:
             return
         held = self._held()
         with self.lock:
-            for jobs in (self.reads, self.collections, self.feeds):
+            for jobs in (self.reads, self.collections):
                 for rid, future in list(jobs.items()):
                     if future.done():
                         if not future.cancelled() and (error := future.exception()) is not None:
@@ -1372,7 +1382,7 @@ class BodyRuntime:
             for rid in list(self.collection_failures):
                 if rid not in self.collections and not collection_pending(held[rid].entry if rid in held else None):
                     self.collection_failures.pop(rid, None)
-            watch, ready, compact, gateway = [], None, self._compact_wait, self._observing
+            watch, ready, compact = [], None, self._compact_wait
         self.feed.refresh(held)  # who hears a run speak: one look at the queue, outside this body's lock
         self.feed.place(self, held)  # my human's frames the receipt could not send, once the engine answers
         for run in held.values():
@@ -1380,24 +1390,23 @@ class BodyRuntime:
                 continue
             entry = copy.deepcopy(run.entry)  # every job its own entry: what this body read stays as read
             with self.lock:
-                if run.observe and self.observation_gaps.get(entry.run_id) != self._observation_key(entry):
+                if run.observe and not self.unobservable(entry):
                     previous = self.reads.get(entry.run_id)
                     if previous is not None and not previous.done():
                         pass  # its own read is in flight; asking the wait about it would end the hold at once
-                    elif compact and not entry.engine_ref:  # one compact wait per pass holds the owned engine's runs
-                        watch.append(entry)
+                    elif compact and not entry.engine_ref and not self.feed.ended(entry.run_id):
+                        watch.append(entry)  # one compact wait per pass holds the owned engine's runs
                     else:
                         self._read(entry)
                 if run.collect and (ready if ready is not None else (ready := bool(self.collection_ready()))):
                     previous = self.collections.get(entry.run_id)
                     if previous is None or previous.done():
                         self.collections[entry.run_id] = self.observers.submit(self._collect, entry.run_id)
-                if (run.observe and entry.task_id in self.feed.live and not journal_refused(entry)
-                        and journal_listed(self._work.held(entry) if entry.engine_ref else gateway) is True):
-                    previous = self.feeds.get(entry.run_id)  # one journal read per run, from its own engine
-                    if previous is None or previous.done():
-                        self.feeds[entry.run_id] = self.observers.submit(self.feed.follow, self, entry.run_id)
+        news = self.feed.tend(self)
         with self.lock:
+            speech = self.reads.get(self._SPEECH)
+            if news and (speech is None or speech.done()):
+                self.reads[self._SPEECH] = self.observers.submit(self.feed.show, self, news)
             pass_ = self.reads.get(self._WATCH)
             if watch and (pass_ is None or pass_.done()):
                 self._watched = {entry.run_id for entry in watch}
@@ -1423,6 +1432,7 @@ class BodyRuntime:
                 self.changed.clear()
         finally:
             self.stop.set()
+            self.feed.close()
             # Actual jobs remain owned until their physical return; a caller of
             # close(wait=False) neither joins on the control loop nor forgets them.
             # The observer transport closes first; the join below then lasts at most as long as one
@@ -1467,7 +1477,7 @@ def stop_body_runtime(root, *, wait=False) -> None:
 
 @atexit.register
 def _join_at_exit() -> None:
-    """The interpreter exits: every body's jobs return first, as its old pool's did (a follow at its next beat)."""
+    """The interpreter exits: every body's jobs return first, as its old pool's did."""
     with _RUNTIME_LOCK:
         runtimes = list(_RUNTIMES.values())
     for runtime in runtimes:

@@ -977,9 +977,9 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                              timeout_sec=timeout_sec, headers=metadata.ACCOUNT_CREDITS_DETAIL)
         return body if isinstance(body, dict) else {}
 
-    def open_run_events(self, run_id: str, after_seq: int, timeout_sec: float) -> Any:
-        """``GET /v2/runs/:id/events`` resumed after ``after_seq``: an open SSE stream (``gateways.claudexor_run_events`` reads it)."""
-        return self._client.stream("GET", f"/v2/runs/{run_id}/events", headers={"Last-Event-ID": str(int(after_seq))}, timeout=httpx.Timeout(timeout_sec, connect=min(_CONNECT_TIMEOUT_SEC, timeout_sec)))
+    def open_run_events(self, run_id: str, after_seq: int) -> Any:
+        """``GET /v2/runs/:id/events`` resumed after ``after_seq``: an open SSE stream with no read bound (``gateways.claudexor_run_events`` reads it)."""
+        return self._client.stream("GET", f"/v2/runs/{run_id}/events", headers={"Last-Event-ID": str(int(after_seq))}, timeout=httpx.Timeout(None, connect=_CONNECT_TIMEOUT_SEC))
 
     @timed_phase("custody_daemon_request", within="release_task_runs")
     def get_run_artifact(self, run_id: str, path: str, *, timeout_sec: Optional[float] = None) -> bytes:
