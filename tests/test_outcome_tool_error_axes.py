@@ -79,6 +79,7 @@ def test_advisory_review_cannot_clear_unreviewed_tool_error_warning():
     pytest.param({"tool": "search_code", "status": "error"}, False, "read_only", id="failed-search"),
     pytest.param({"tool": "browse_page", "status": "error"}, False, "read_only", id="failed-page-read"),
     pytest.param({"tool": "github_read", "status": "error"}, False, "read_only", id="failed-github-read"),
+    pytest.param({"tool": "tree_read", "status": "error"}, False, "read_only", id="failed-inert-read"),
     pytest.param({"tool": "write_file", "status": "error"}, True, "", id="unfulfilled-write"),
     pytest.param({"tool": "github_write", "status": "safety_violation"}, True, "", id="send-stopped-by-safety"),
     pytest.param({"tool": "run_command", "status": "non_zero_exit", "exit_code": 1}, False, "details_only", id="failed-command"),

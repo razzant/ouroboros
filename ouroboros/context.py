@@ -464,14 +464,12 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         runtime_mode = get_runtime_mode()
     except Exception:
         runtime_mode = os.environ.get("OUROBOROS_RUNTIME_MODE", "advanced")
-    if not bool(task.get("_is_direct_chat")):
-        # A root consciousness started carries a per-task mode cap (Act/Observe = light) that
-        # the dispatcher enforces: its Runtime block names the mode it actually runs in. The
-        # wake itself is a direct turn and keeps Main's block byte-identical (В31=B).
-        from ouroboros.consciousness_authority import effective_runtime_mode, is_consciousness_origin
+    # A wake and a root consciousness started carry a per-task mode cap (Act/Observe = light) that the dispatcher
+    # enforces: this uncached block names the mode the turn runs in; the prefix shared with Main never does (В31=B).
+    from ouroboros.consciousness_authority import effective_runtime_mode, is_consciousness_origin, task_mode_capped_light
 
-        if is_consciousness_origin(task.get("metadata")):
-            runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
+    if is_consciousness_origin(task.get("metadata")):
+        runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
     runtime_data = {
         "context_captured_at": captured_at or utc_now_iso(),
         "clock_note": _context_clock_note(task),
@@ -574,11 +572,13 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.workspace_copies import workspace_copy_source_is_system
 
         copy_source_is_system = workspace_copy_source_is_system(ctx or env, str(task.get("workspace_root") or ""))
+        no_body_copy = copy_source_is_system and task_mode_capped_light(task.get("metadata"))  # refused whatever the toggle
         runtime_data["capabilities"] = {
             "allow_mutative_subagents": bool(get_allow_mutative_subagents()),
             "mutative_subagent_surfaces": sorted(
                 s for s in VALID_WRITE_SURFACES
                 if get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
+                and not (s == "self_worktree" and no_body_copy)
             ),
             "write_surfaces": sorted(VALID_WRITE_SURFACES),
             "web_search_backend": runtime_setting("OUROBOROS_WEBSEARCH_BACKEND", "auto"),

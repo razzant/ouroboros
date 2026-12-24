@@ -767,7 +767,8 @@ def get_tools() -> List[ToolEntry]:
             "text": {"type": "string", "description": "The letter: the whole assignment, self-contained."},
             "title": {"type": "string", "description": "Optional short title."},
             "cost_ceiling_usd": {"type": "number", "description": "Optional ceiling in USD for the receiver's work; "
-                                 "omitted, the receiver's own per-work limit applies."},
+                                 "omitted: what remains of this work tree's known budget, where it has "
+                                 "one, else the receiver's own per-work limit."},
             "retry_of": {"type": "string", "description": "pending_invocation_id of an unconfirmed letter to the "
                          "same place: lookup-first (binds without re-sending if accepted) and sends only that exact "
                          "recorded letter (same bytes) if not found; omit text/title/cost_ceiling_usd or pass exact "

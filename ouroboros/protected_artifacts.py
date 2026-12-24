@@ -338,7 +338,7 @@ def block_reason_for_path(
                 artifact_id = str(record.get("id") or pathlib.Path(str(raw_path)).name or "protected artifact")
                 return (
                     "⚠️ RESOURCE_POLICY_BLOCKED: task_contract.resource_policy protects "
-                    f"{artifact_id!r}; operation {operation!r} is not allowed for this black-box artifact. "
+                    f"{artifact_id!r}; operation {operation!r} is not allowed for it. "
                     + _nearest_allowed_action(record)
                 )
     return ""
@@ -382,12 +382,14 @@ def _nearest_allowed_action(record: Dict[str, Any]) -> str:
     allow = {str(item).strip() for item in (record.get("allow") or []) if str(item).strip()}
     if not allow and str(record.get("role") or "") == "black_box_reference":
         allow = {"execute"}
-    if "execute" in allow or not allow:
+    if "execute" in allow:
         return (
             "Allowed: EXECUTE it with any arguments and capture its OWN stdout/stderr/exit "
             "(e.g. `artifact ARGS > your_output.txt`, then read your_output.txt). Reading, "
             "copying, hashing, or introspecting the artifact's bytes stays blocked (anti-cheat)."
         )
+    if not allow:  # a list of denials alone (``_operation_denied``): it promises no operation, execution included
+        return f"Denied for it: {', '.join(sorted({str(item).strip() for item in record.get('deny') or [] if str(item).strip()}))}."
     return f"Allowed operations for this artifact: {', '.join(sorted(allow))}."
 
 
