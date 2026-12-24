@@ -64,8 +64,8 @@
     {
       "t": ["Сделайте копию или перенесите данные", "Move to another computer or back up"],
       "p": [
-        "Сначала закройте Ouroboros или остановите [[remote|сервер]]. Скопируйте из `~/Ouroboros` папку `data`, а с ней `projects` и `Deliverables`: в них ваши проекты и готовые файлы. Проекты из других папок скопируйте отдельно.",
-        "Quit Ouroboros or stop the [[remote|server]] first so files do not change mid-copy. From `~/Ouroboros`, copy `data`, and with it `projects` and `Deliverables`: they hold your projects and finished files. Copy projects kept in other folders separately."
+        "Сначала закройте Ouroboros или остановите [[remote|сервер]]. Скопируйте из `~/Ouroboros` папку `data`, а с ней `projects` и `Deliverables`: в них ваши проекты и готовые файлы. Проекты и файлы из других папок скопируйте отдельно.",
+        "Quit Ouroboros or stop the [[remote|server]] first so files do not change mid-copy. From `~/Ouroboros`, copy `data`, and with it `projects` and `Deliverables`: they hold your projects and finished files. Copy projects and files kept in other folders separately."
       ]
     },
     {

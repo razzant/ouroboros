@@ -19,7 +19,7 @@ Published at <https://ouroboros-agent.ai/guide/> (English) and <https://ouroboro
 
 1. Edit the lesson's JSON. Every text is a `[Russian, English]` pair: change both.
    `` `Name` `` marks a control exactly as the interface spells it, `[[lesson|words]]` links to another lesson.
-2. `pnpm --dir site build`, then commit `site/` and `docs/` together: CI builds the site again and compares.
+2. `pnpm --dir site build`, then commit `site/` and `docs/` together: a forgotten build stays unnoticed until CI builds the site again, before a release or on request.
 3. `python scripts/run_tests.py tests/test_public_site_guide.py tests/test_public_site_metadata.py`
 
 Write as a manual does: what the thing is, then what to press. One step is one action and its picture.

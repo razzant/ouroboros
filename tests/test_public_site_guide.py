@@ -1,6 +1,6 @@
 """The user guide of the public site (site/guide, site/src/guide, site/public/guide): both languages name the same controls,
 every step has its picture, and docs/ holds these very texts and pictures. That docs/ is the build of the code as well is
-proven by CI, which builds the site again ("Verify generated Pages output")."""
+proven by CI, which builds the site again on tags and on request ("Verify generated Pages output")."""
 from __future__ import annotations
 
 import hashlib
@@ -99,17 +99,21 @@ def test_docs_hold_the_built_guide():
     assert built == sources | {Path("index.html"), Path("ru/index.html")}
     for path in sources:
         assert (PUBLIC / path).read_bytes() == (DOCS / "guide" / path).read_bytes(), path
-    _, lessons = _guide()
+    files, lessons = _guide()
     bundles = set()
     for number, page, lang, address in ((1, "index.html", "en", "/guide/"), (0, "ru/index.html", "ru", "/guide/ru/")):
         html = (DOCS / "guide" / page).read_text(encoding="utf-8")
         assert f'<link rel="canonical" href="https://ouroboros-agent.ai{address}">' in html, page
         bundles |= set(re.findall(r'"/assets/(guide-[^"]+)"', html))
-        published = {topic["id"]: topic for topic in json.loads(re.search(r'id="guide-data">(.*?)</script>', html, re.S)[1])["topics"]}
+        data = json.loads(re.search(r'id="guide-data">(.*?)</script>', html, re.S)[1])
+        for source, built in ((files["page"]["lead"], "lead"), (files["page"]["sections"], "sections"), (files["terms"], "terms"), (files["say"], "say")):
+            assert _said(source, number) == _said(data[built]), (page, built)
+        assert data["version"] == files["page"]["version"] and 'href="/guide/?en"' in html, page  # "?en": the EN button holds
+        published = {topic["id"]: topic for topic in data["topics"]}
         for name, lesson in lessons.items():
             for text in lesson.keys() - NOT_TEXT - {"keys"}:  # built from the sources as they are now
                 assert _said(lesson[text], number) == _said(published[name][text]), (page, name, text)
-            assert f'href="#/{name}" data-open="{name}"' in html, (page, name, "no card opens it")
+            assert f'<a class="hit" href="#/{name}" data-open="{name}"' in html, (page, name, "no card opens it")
             # and readable without JavaScript, by a search engine too
             article = html.split(f'<article id="/{name}">', 1)[1].split("</article>", 1)[0]
             plain = re.sub(r"\W+", "", unescape(re.sub(r"<[^>]+>", "", article)))

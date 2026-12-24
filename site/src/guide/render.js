@@ -23,7 +23,7 @@ function nav(g) {
   const links = NAV.map(([name, url]) => (url ? `<a href="${url}">${name}</a>` : `<a class="on" href="${homeOf(g.lang)}" aria-current="page">${name}</a>`));
   // "?en" keeps a Russian browser from being sent back
   const languages = ["ru", "en"].map((lang) =>
-    `<a href="${homeOf(lang)}${lang === "en" && g.lang !== "en" ? "?en" : ""}" lang="${lang}" hreflang="${lang}" data-lang="${lang}"${lang === g.lang ? ' aria-current="true"' : ""}>${lang.toUpperCase()}</a>`);
+    `<a href="${homeOf(lang)}${lang === "en" ? "?en" : ""}" lang="${lang}" hreflang="${lang}" data-lang="${lang}"${lang === g.lang ? ' aria-current="true"' : ""}>${lang.toUpperCase()}</a>`);
   return `<nav class="nav" aria-label="Site">
   <a class="brand" href="/">${ICONS.logo}<span>Ouroboros</span></a>
   <div class="links">${links.join("")}</div>

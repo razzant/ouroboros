@@ -138,8 +138,8 @@
   ],
   "know": [
     [
-      "Из подписок для `Main model` сразу подходит только Codex. Claude Code по умолчанию выключен: проверьте, разрешают ли это условия Anthropic для вашего аккаунта, и включите `Claude Code as a Main model source` на его странице в `Settings` → `Accounts and keys`. Cursor и Antigravity не подходят.",
-      "Of the subscriptions, only Codex is ready for `Main model` from the start. Claude Code is off by default: check that Anthropic’s terms allow it for your account, then turn on `Claude Code as a Main model source` on its page in `Settings` → `Accounts and keys`. Cursor and Antigravity do not work there."
+      "Из подписок для `Main model` сразу подходит только Codex. Claude Code по умолчанию выключен: проверьте, разрешают ли это условия Anthropic для вашего аккаунта, включите `Claude Code as a Main model source` на его странице в `Settings` → `Accounts and keys`, нажмите там `Restart Claudexor` и выберите этот источник в `Main model`. Cursor и Antigravity не подходят.",
+      "Of the subscriptions, only Codex is ready for `Main model` from the start. Claude Code is off by default: check that Anthropic’s terms allow it for your account, turn on `Claude Code as a Main model source` on its page in `Settings` → `Accounts and keys`, press `Restart Claudexor` there and choose this source for `Main model`. Cursor and Antigravity do not work there."
     ],
     [
       "Локальную модель GGUF подключают на странице `Settings` → `Models` → `Local model` через кнопку `Start`.",
