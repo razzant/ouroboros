@@ -173,9 +173,9 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
 def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Mapping[str, Any], snapshot: Any = None) -> tuple:
     """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
     open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A read that found
-    a run dates it by the finding: it counts when this copy's own start asked for it, or a start made after the copy was
-    (one handed on in place), never the earlier turn's whose folder this copy took. Their recorded start/cap bound
-    continuation; no new deadline is invented for unbounded or unknown timing."""
+    a run dates it by the finding: it counts when its start names this copy's holder or none, or was made after the copy
+    was (one handed on in place), so never when it names the earlier turn whose folder this copy took. Their recorded
+    start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
