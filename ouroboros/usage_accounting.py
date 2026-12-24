@@ -1257,7 +1257,8 @@ def record_received_attempt(request: AttemptRequest, usage: Dict[str, Any], *, c
     from ouroboros._usage_wait import once_more
     def record():
         with _locked(root) as view:
-            current = None
+            if (current := view.attempt(reservation.attempt_id)) is not None:
+                return  # a first try that landed unseen
             for state in (("reserved", "dispatched") if pending else ("reserved", "dispatched", "settled")):
                 current = view.write({**row, "state": state, **(fields if state == "settled" else {})}, current)
     once_more(record)

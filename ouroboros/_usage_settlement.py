@@ -867,8 +867,9 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
     if reservation.provider == "openrouter":
         evidence.pop("cache_write_ttl", None)  # only the measured send below can supply this source
     pinned = str(reservation.provider or "").lower() == "deepseek"
+    billed_itself = pinned and provider_cost_value(cost_usd) is not None  # it needs no tariff: its row keeps the pin unread
     if pinned:  # the reserved row's pin stays the attempt's evidence; a reply's own price claims are not
-        own, dispatched_at = _pinned_attempt(reservation)
+        own, dispatched_at = ({}, "") if billed_itself else _pinned_attempt(reservation)
         for key in ("tariff_quote", "account_currency", "tariff_pricing"):
             evidence.pop(key, None)
         evidence.update(own)
@@ -978,7 +979,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
         cost_usd=cost,
         cost_final=bool(cost_final and cost is not None),
         cost_estimated=cost is not None and not cost_final,
-        cost_evidence=evidence,
+        **({} if billed_itself else {"cost_evidence": evidence}),
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         cached_tokens=cached_tokens,

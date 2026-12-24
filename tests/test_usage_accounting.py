@@ -418,6 +418,21 @@ def test_a_bill_that_landed_before_the_call_raised_is_returned_as_stored(data_ro
     assert ua.last_physical_attempt_capture().state == "settled" and ua.usage_projection(data_root)["settled_usd"] == 2.0
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_whole_receipt_that_landed_before_the_call_raised_is_written_once(data_root, monkeypatch, pending):
+    """Voice records a receipt with no send of ours before it: its caller gets the reservation, not an accounting error."""
+    from ouroboros import swarm_receipt
+
+    raised = []
+    monkeypatch.setattr(swarm_receipt, "usage_changed", lambda *_a, **_k: raised or (_ for _ in ()).throw(
+        raised.append(1) or OSError("the lock's release failed after COMMIT")))
+    usage = {"prompt_tokens": 10, "completion_tokens": 5}
+    reservation = ua.record_received_attempt(_request(data_root), usage, cost_usd=0.5, pending=pending)
+    [row] = _ledger(data_root)
+    assert raised and row["attempt_id"] == reservation.attempt_id
+    assert (row["state"], row.get("cost_usd"), row["revision"]) == (("dispatched", None, 2) if pending else ("settled", 0.5, 3))
+
+
 def test_a_completed_search_counts_its_bill_when_the_first_write_fails(data_root, monkeypatch):
     from ouroboros import net_transport
     from ouroboros.tools import search
