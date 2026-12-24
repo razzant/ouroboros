@@ -982,19 +982,3 @@ def build_resolved_resource_binding(
         logical_base_path=logical_base_path,
         requested_path=asked if asked != target else None,
     )
-def resolve_resource_path(
-    ctx: Any,
-    *,
-    root: ResourceRoot,
-    path: str,
-    bucket: str = "",
-    skill_name: str = "",
-) -> pathlib.Path:
-    base = resource_root_path(ctx, root, bucket=bucket, skill_name=skill_name)
-    return _resolve_target_in_selected_base(
-        ctx,
-        root=root,
-        base_path=base,
-        path=path,
-        operation="read",
-    )
