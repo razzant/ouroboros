@@ -738,7 +738,7 @@ function cancelProjectPaint(pid, inst) {
 const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestSnapshot: stateSnapshots.latestSnapshot });
 
 // Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
-// changes neither: Main shown in it stays live (chat.js reconciles it quietly once shown), Main away waits to be shown.
+// changes neither: Main shown in it stays live (chat.js draws what it kept once shown), Main away waits to be shown.
 function syncMainLifetime(how = 'return', showEvent) {
     if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
     else if (!document.hidden && mainChat.ws.paused) {
