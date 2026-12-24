@@ -499,12 +499,15 @@ def test_a_budget_pause_resume_keeps_its_own_census_disclosure(tmp_path, monkeyp
             "be running; never start a second writer over it\n") in text
     # A run that ended waits for its output to be collected: nobody asked it to stop, and it writes nothing more.
     row["external_runs"] = {"runs": [{"run_id": "run-late", "state": "terminal", "stop_outcome": "awaiting_collection"},
+                                     {"run_id": "run-read", "state": "terminal", "stop_outcome": "awaiting_collection",
+                                      "output_complete": True},  # only its money is still owed
                                      {"run_id": "run-done", "state": "running", "terminal_state": "succeeded",
                                       "terminal_source": {"sha256": "a" * 64}},
                                      {"run_id": "run-open", "state": "running"}]}
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 2.5}, {"reason": "hard_rail"}, messages)
-    assert ("\n- run run-late: terminal; its output awaits collection\n- run run-done: ended (succeeded); its output awaits "
-            "collection\n- run run-open: running; never start a second writer over it\n") in messages[-1]["content"]
+    assert ("\n- run run-late: terminal; its output awaits collection\n- run run-read: terminal\n- run run-done: ended "
+            "(succeeded); its output awaits collection\n- run run-open: running; never start a second writer over it\n"
+            ) in messages[-1]["content"]
     # Custody nobody could read is no empty list.
     row["external_runs"] = {"runs": [], "custody_read": "failed"}
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 3.0}, {"reason": "hard_rail"}, messages)
