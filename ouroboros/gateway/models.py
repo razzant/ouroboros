@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
-from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
+from ouroboros.net_transport import LOOPBACK_MOUNTS, ExtraCaBundleError, extra_ca_bundle, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
@@ -816,7 +816,7 @@ async def _api_catalog(settings, provider_id, refused):
         errors.append({"provider_id": provider_id or "extra_ca_bundle", "error": str(exc), "stage": "trust", "duration_ms": 0})
         results = []
     else:
-        async with httpx.AsyncClient(timeout=timeout, **verify) as client:
+        async with httpx.AsyncClient(timeout=timeout, mounts=LOOPBACK_MOUNTS, **verify) as client:
             results = await asyncio.gather(*[
                 _load_provider(client, source["id"], loader)
                 for source, loader in specs
@@ -1065,7 +1065,7 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
             if api_key and _endpoint_identity(saved_url) != _endpoint_identity(base_url):
                 return json_error("This server's address changed since its key was saved. Enter its key again "
                                   "to list its models.", 400, code="masked_key_endpoint_changed")
-        async with httpx.AsyncClient(timeout=10.0, **verify_kwargs()) as client:
+        async with httpx.AsyncClient(timeout=10.0, mounts=LOOPBACK_MOUNTS, **verify_kwargs()) as client:
             models = await _fetch_openai_compatible_model_catalog(
                 client, "openai-compatible", "OpenAI-compatible", api_key, base_url, **({"target": target} if target else {})
             )
@@ -1126,7 +1126,7 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
         loader = next((loader for source, loader in _provider_specs(settings) if source["id"] == source_id), None)
         if loader is None:
             return ""
-        async with httpx.AsyncClient(timeout=httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC), **verify_kwargs()) as client:
+        async with httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SEC, mounts=LOOPBACK_MOUNTS, **verify_kwargs()) as client:
             items = await loader(client)
         return str((items[0] if items else {}).get("value") or "").strip()
 
