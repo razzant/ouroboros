@@ -26,6 +26,10 @@
  * portaled there (`data-i18n-authored`).
  */
 import { apiClient } from './api_client.js';
+import { anyNumbers, fillNumbers, keyText, looksVolatile, missKeyFor, numberSlots } from './i18n_keys.js';
+import { factsOf, noteFinished } from './i18n_phrases.js';
+
+export { keyText, missKeyFor };
 
 // NodeFilter.SHOW_TEXT, spelled numerically: the hermetic no-undef walker
 // (web/tests/no_undef.test.js) does not carry NodeFilter in its browser-global list.
@@ -186,22 +190,14 @@ function matchesScope(element, scope) {
     return Boolean(element && typeof element.closest === 'function' && element.closest(scope));
 }
 
-const NUMBER_RE = /^(\D*?)(-?\d+(?:[.,]\d+)?)(\D*)$/;
-
 /**
  * Translate one rendered string, or return it unchanged. Leading/trailing whitespace is
- * preserved around the core; `element` resolves DOM-scoped keys. A string with exactly one
- * number tries its `{n}` template and selects the plural form for that number.
+ * preserved around the core; `element` resolves DOM-scoped keys. A string with numbers tries its
+ * template (`numberSlots`); an only number selects the plural form.
  */
 export function translateString(text, element = null, entries = state.entries) {
     return lookupString(text, element, entries).text;
 }
-
-// A key is the text as the reader sees it: runs of ASCII whitespace (a template literal's line
-// breaks and indentation) collapse to one space, so the same sentence has one key in every
-// source layout and in every client. The memory applies the same rule to reported keys.
-const KEY_WHITESPACE_RE = /[ \t\n\r\f\v]+/g;
-export function keyText(text) { return String(text ?? '').replace(KEY_WHITESPACE_RE, ' ').trim(); }
 
 // A door's sign is drawn after its words, never typed into them (#4373 item 8; page_icons.js doorSignHtml). A memory
 // saved while a door's English still ended in a typed › keeps that mark in its keys and texts: a translation whose
@@ -227,14 +223,6 @@ function withEarlierDoorLabels(entries) {
         entries[bare] = { ...entry, ...(typeof entry.text === 'string' ? { text: unsigned(entry.text, bare) } : {}), ...(forms ? { forms } : {}) };
     }
     return entries;
-}
-
-/** The single-number template a rendered string reports as its miss ("12.3 KB" → "{n} KB"),
- *  or the string itself. One memory entry then covers every value instead of one per value. */
-export function missKeyFor(text) {
-    const core = keyText(text);
-    const numbered = NUMBER_RE.exec(core);
-    return numbered && /\p{L}/u.test(numbered[1] + numbered[3]) ? `${numbered[1]}{n}${numbered[3]}` : core;
 }
 
 /** An entry equal to its source is still found. A usable pin on a preferred fixed template can
@@ -289,14 +277,24 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
     }
     const exact = catalog ? textForKeys(catalog, entries[core]) : textForKeys(atLeast(entries[core], floor), earlier && entries[earlier]);
     if (typeof exact === 'string') return { text: parts[1] + unsigned(exact, core) + parts[3], found: true };
-    const numbered = NUMBER_RE.exec(core);
-    if (numbered) {
-        const key = `${numbered[1]}{n}${numbered[3]}`;
-        const value = Number(numbered[2].replace(',', '.'));
-        const templated = textForKeys(atLeast(entries[key], floor), earlier && entries[earlier.replace(numbered[2], '{n}')], value);
-        if (typeof templated === 'string') return { text: parts[1] + unsigned(templated, key).split('{n}').join(numbered[2]) + parts[3], found: true };
+    const slotted = numberSlots(core);
+    if (slotted) {
+        const { key, values } = slotted;
+        const value = values.length === 1 ? Number(values[0].replace(',', '.')) : undefined;
+        const templated = textForKeys(atLeast(entries[key], floor), earlier && entries[numberSlots(earlier)?.key], value);
+        if (typeof templated === 'string') return { text: parts[1] + fillNumbers(unsigned(templated, key), values) + parts[3], found: true };
     }
     return { text, found: false };
+}
+
+/** As the overlay reads what stands on the page: a string the memory knows whole, else a line fact by fact. */
+function lookupLine(text, element = null) {
+    const whole = lookupString(text, element);
+    const facts = whole.found ? [] : factsOf(text).map((fact) => (fact.finished ? fact : lookupString(fact.text, element)));
+    if (facts.length < 2) return whole;
+    const said = facts.map((fact) => fact.text).join(' · ').trim();
+    return { text: said === keyText(text) ? text : text.replace(/\S(?:[\s\S]*\S)?/, () => said),
+        found: facts.some((fact) => fact.found) && facts.every((fact) => fact.finished || fact.found) };
 }
 
 // ---------------------------------------------------------------------------
@@ -318,23 +316,15 @@ export function withPassiveLookups(fn) {
 /** Test seam: replace the transport (default: POST /api/ui/i18n/missing). */
 export function setMissTransport(fn) { missTransport = typeof fn === 'function' ? fn : missTransport; }
 
-// The memory's own bound on a key (ouroboros/i18n_memory.py MAX_KEY_CHARS): a Settings help
-// paragraph of several sentences is an ordinary key; the gateway refuses anything longer.
-const MAX_KEY_CHARS = 2000;
-
-function looksVolatile(text) {
-    const value = String(text || '').trim();
-    if (!value || value.length > MAX_KEY_CHARS) return true;
-    if (/^[\W\d_]*$/.test(value) || /^(?:https?:\/\/|\/|~\/|[A-Za-z]:\\)/.test(value) || /^\d{4}-\d{2}-\d{2}[T ]/.test(value)) return true;
-    let letters = 0;
-    for (const ch of value) if (/\p{L}/u.test(ch)) letters += 1;
-    return letters < 2;
+/** A rendered string the memory does not know: asked for by its number template, a line fact by fact, unless `fmt` made it. */
+function noteUnknown(text, context, element = null) {
+    for (const { text: fact, finished } of factsOf(text)) if (!finished && !lookupString(fact, element).found) noteMiss(missKeyFor(fact), context);
 }
 
 function noteMiss(key, context = {}) {
     if (passiveLookups || state.english || !key || reportedAtRevision.has(key) || misses.has(key)) return;
     const source = key.startsWith(CODE_PREFIX) ? key : key.split(SCOPE_SEPARATOR)[0];
-    if (!key.startsWith(CODE_PREFIX) && (looksVolatile(source) || state.values.has(keyText(source)))) return;  // already a translation
+    if (!key.startsWith(CODE_PREFIX) && (looksVolatile(source) || state.values.has(anyNumbers(source)))) return;  // already a translation
     misses.set(key, { key, context: { ...context, page: pageContext() } });
     reportedAtRevision.add(key);
     if (misses.size >= MISS_BATCH) flushMisses();
@@ -409,11 +399,9 @@ export function tx(text, sharedCode = '', { passive = false } = {}) {
     if (!source || state.plain) return source;
     let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
     if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
-    const found = textForKeys(code, state.entries[source]);
-    if (typeof found === 'string') return found;
-    if (passive) return source;
-    noteMiss(source, { role: 'host-text' });
-    return source;
+    const { text: said, found } = code ? lookupRenderedString(source, null, state.entries, '', code) : lookupLine(source);
+    if (!found && !passive) noteUnknown(source, { role: 'host-text' });
+    return said;
 }
 
 const PLACEHOLDER_RE = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -438,8 +426,14 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
         if (typeof text === 'string' && !other) chosen = unsigned(text, template);
         else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
-    return fill(chosen, params);
+    const said = fill(chosen, params);
+    if (said !== chosen) noteFinished(said, Object.values(params));
+    return said;
 }
+
+/** Someone's words on their way to the page as a plain string (a server's sentence for an error line): never asked for.
+ *  An element that holds only such words is marked (`data-i18n-authored`) instead. */
+export function asWritten(text) { noteFinished(String(text)); return text; }
 
 /** Exact, passive host sentence lookup. A miss can lock the whole notice to English. */
 export function sentence(english, { code, scope, n } = {}) {
@@ -485,6 +479,9 @@ export function stripExternalLinkDecoration(text) {
     return text.replace(EDGE_ARROWS, (edge) => edge.replace(/[^\p{Bidi_Control}]/gu, ''));
 }
 
+/** A marked piece of a sentence (a name, a path, words its producer already said): its place is in the key, its text is not. */
+const opaque = (slot) => slot.closest?.('[data-i18n-authored],[data-i18n-skip],[data-i18n-fmt]') === slot;
+
 const externalLinkWords = (translated, source) => stripExternalLinkDecoration(translated) + source.slice(source.trimEnd().length);
 
 function isInlineComposite(element) {
@@ -514,7 +511,7 @@ function inlineKey(element, typedExternalArrow = false) {
         else {
             slots.push(child);
             const label = externalLinkLabel(child);
-            const inner = label ? (typedExternalArrow ? externalLinkKey(label.nodeValue) : label.nodeValue.trimEnd())
+            const inner = opaque(child) ? '' : label ? (typedExternalArrow ? externalLinkKey(label.nodeValue) : label.nodeValue.trimEnd())
                 : child.tagName === 'BR' ? '' : [...(child.childNodes || [])].map((n) => n.nodeValue || '').join('');
             key += `<${slots.length}>${inner}</${slots.length}>`;
         }
@@ -545,7 +542,7 @@ function rebuildInline(element, translated, slots, doc) {
         if (slot) {
             const inner = match[2];
             const node = slotTextNode(slot);
-            if (!IMMUTABLE_INLINE.has(slot.tagName) && slot.tagName !== 'BR' && inner && node) {
+            if (!IMMUTABLE_INLINE.has(slot.tagName) && slot.tagName !== 'BR' && inner && node && !opaque(slot)) {
                 node.nodeValue = externalLinkLabel(slot) ? externalLinkWords(inner, node.nodeValue) : inner;
             }
             nodes.push(slot);
@@ -658,10 +655,10 @@ export function createTranslator({
         const key = external ? keyText(externalLinkKey(source)) : source;
         const { text: translated, found } = external
             ? lookupRenderedString(source.trimEnd(), node.parentElement, state.entries, key)
-            : lookupString(source, node.parentElement);
+            : lookupLine(source, node.parentElement);
         const out = external ? (found ? externalLinkWords(translated, source) : source) : translated;
+        if (!found && String(source).trim()) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
         if (out === source) {
-            if (!found && String(source).trim()) noteMiss(missKeyFor(key), { role: roleOf(node.parentElement) });
             delete node.__ouroSrc;
             delete node.__ouroOut;
             if (current !== source) node.nodeValue = source;
@@ -688,10 +685,10 @@ export function createTranslator({
             return;
         }
         const source = chromeAttributeSource(el, attr, current);
-        const { text: out, found } = lookupString(source, el);
+        const { text: out, found } = lookupLine(source, el);
+        if (!found && String(source).trim()) noteUnknown(source, { role: attr }, el);
         if (out === source) {
             if (el.__ouroAttrs) delete el.__ouroAttrs[attr];
-            if (!found && String(source).trim()) noteMiss(missKeyFor(source), { role: attr });
             if (current !== source) el.setAttribute(attr, source);
             return;
         }
@@ -702,8 +699,9 @@ export function createTranslator({
 
     function applyElementAttrs(el) {
         // Inputs are excluded as content but their placeholder/title/aria-label are chrome,
-        // so attributes are gated by the blocked roots only.
-        if (blocked(el)) return;
+        // so attributes are gated by the blocked roots only, and by the mark of an element that names a
+        // person's thing in one (a dialog labelled by its file) while the words inside it are chrome.
+        if (blocked(el) || el.closest?.('[data-i18n-skip-attrs]') === el) return;
         for (const attr of ATTRS) applyAttr(el, attr);
     }
 
@@ -729,13 +727,13 @@ export function createTranslator({
                 el.replaceChildren(...stash.nodes);
                 delete el.__ouroInline;
             } else if (!found && source) {
-                noteMiss(earlier || source, { role: 'inline', tags: slots.length });
+                noteUnknown(earlier || source, { role: 'inline', tags: slots.length });
             }
             return;
         }
         const originals = stash ? stash.nodes : [...el.childNodes];
         const originalSlots = stash ? stash.slots : slots;
-        const originalTexts = stash ? stash.slotTexts : slots.map((slot) => slotTextNode(slot)?.nodeValue ?? null);
+        const originalTexts = stash ? stash.slotTexts : slots.map((slot) => (opaque(slot) ? null : slotTextNode(slot)?.nodeValue ?? null));
         if (stash) el.replaceChildren(...stash.nodes);
         rebuildInline(el, translated, originalSlots, doc);
         el.__ouroInline = { src: source, earlier, out: inlineKey(el).key, text: translated, nodes: originals, slots: originalSlots, slotTexts: originalTexts };
@@ -900,8 +898,8 @@ export function applyPayload(payload) {
     // A door's words saved with a typed sign are shown without it (`unsigned`): that form is a translation too.
     state.values = new Set();
     const known = (text) => {
-        state.values.add(keyText(text));
-        if (TYPED_SIGN_RE.test(text)) state.values.add(keyText(text.replace(TYPED_SIGN_RE, '')));
+        state.values.add(anyNumbers(text));
+        if (TYPED_SIGN_RE.test(text)) state.values.add(anyNumbers(text.replace(TYPED_SIGN_RE, '')));
     };
     for (const entry of Object.values(state.entries)) {
         if (entry && typeof entry.text === 'string') known(entry.text);
