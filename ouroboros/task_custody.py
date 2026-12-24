@@ -1191,9 +1191,9 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("canonical_not_settled")  # only the DURABLE row settles; a projection is not custody
     if not settled_mailbox_cleanup_allowed(current):
         raise _Retained("post_work_open")
-    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
+    from ouroboros.unanswered_owner_mail import owner_words_closed
 
-    if settle_unanswered_owner_words(canonical, task_id, result=current) is None:
+    if not owner_words_closed(canonical, task_id, getattr(live, "words", None), result=current):
         raise _Retained("owner_receipt_owed")  # a declined receipt of words the turn left unanswered: the next pass
     cancelled = cancellation_blocks_child_result(current)
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
@@ -1423,7 +1423,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     canonical = spellings[0]
     tid = validate_task_id(task_id)
     from ouroboros import drive_use
-    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
+    from ouroboros.unanswered_owner_mail import owner_words_closed
 
     drive = pathlib.Path(drive).resolve(strict=False)
     base = drive.parent if drive.parent.name == tid and drive.name == "data" else drive
@@ -1488,7 +1488,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             raise _Retained("generation_closed")
         # Phase A may have secured a late owner row: close its unanswered words before any observation the move carries into Q.
         for item in prepared:
-            if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
+            if not owner_words_closed(canonical, item["task_id"], getattr(live, "words", None)):
                 raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
         refusal = prepared[0].get("refusal_stamp") if rollback else None
 

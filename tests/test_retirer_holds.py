@@ -13,9 +13,9 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List
 
-from ouroboros import maintenance_jobs, server_maintenance, store_import
+from ouroboros import drive_pass, maintenance_jobs, server_maintenance, store_import
 from ouroboros import subagent_worktrees as trees
 from ouroboros.maintenance_jobs import record_pass
 from tests._store_shared import seed_result
@@ -53,13 +53,13 @@ def test_drive_settlement_releases_a_settled_drive_and_holds_a_live_one(tmp_path
         (drive / "scratch.bin").write_bytes(b"s" * 64)
         seed_result(data, task, {"status": "completed", "ts": OLD, "child_drive_root": str(drive)})
 
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     row = maintenance_jobs.job(data, "drive_settlement")
     assert row["released"] == 1 and not (data / "task_drives" / "done").exists() and (data / "task_drives" / "live").is_dir()
     assert [(hold["class"], hold["count"], hold["example"]) for hold in row["holds"]] == [("task_live", 1, "live")]
     assert row["holds"][0]["since"] == row["pass_at"]
 
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     again = maintenance_jobs.job(data, "drive_settlement")
     assert (again["holds"], again["pass_at"], again["released"]) == (row["holds"], row["pass_at"], 1), \
         "a second pass with the same hold set and nothing released writes no pass"
@@ -74,7 +74,7 @@ def test_drive_settlement_does_not_count_a_durable_verdict_twice(tmp_path, monke
     data.mkdir()
     store_import.ensure_current_store(data)
     monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
-    monkeypatch.setattr(server_maintenance, "settlement_verdicts",
+    monkeypatch.setattr(drive_pass, "settlement_verdicts",
                         lambda _root: {"held": {"reason": "task_live"}})
     empty = {"pruned": [], "errors": [], "cursor": "", "arrivals": []}
     def headless_report(*args, **kwargs):
@@ -87,7 +87,7 @@ def test_drive_settlement_does_not_count_a_durable_verdict_twice(tmp_path, monke
 
     monkeypatch.setattr(headless, "prune_headless_task_drives", headless_report)
     monkeypatch.setattr(headless, "prune_task_drives", direct_report)
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     holds = {row["class"]: row["count"] for row in maintenance_jobs.job(data, "drive_settlement")["holds"]}
     assert holds == {"store_busy": 1, "task_live": 1}
 
@@ -119,13 +119,13 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
         return real(root, task_id, *args, **kwargs)
 
     monkeypatch.setattr(drive_pruning, "load_task_result", strict_read)
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     row = maintenance_jobs.job(data, "drive_settlement")
     assert [(hold["class"], hold["example"]) for hold in row["holds"]] == [("store_busy", "busy"), ("task_result_unreadable", "torn")]
     assert (data / "task_drives" / "busy").is_dir()
     assert row["rest"]["direct"] == {"waiting": ["busy", "torn"]}, "retry both drives without a resting basis"
     busy.clear()  # the contention passed
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     row = maintenance_jobs.job(data, "drive_settlement")
     assert not (data / "task_drives" / "busy").exists() and row["released"] == 1
     assert [(hold["class"], hold["example"]) for hold in row["holds"]] == [("task_result_unreadable", "torn")]
@@ -161,18 +161,18 @@ def test_drive_settlement_reads_its_cursor_and_untried_adoptions_back_and_an_unc
         row = maintenance_jobs.job(data, "drive_settlement")
         return row["cursor"]["direct"], row["rest"]["direct"]
 
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert begun == ["a"] and kept() == ("c", {"untried_adoptions": ["b", "c"]})
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert begun == ["a", "b"], "the pass begins with the drive the row carried first"
     assert kept() == ("a", {"untried_adoptions": ["c", "a"]}), "c waits first; the walk went on from c and met a"
     monkeypatch.setattr(drive_pruning, "_ADOPT_PER_PASS_LIMIT", 0)  # no adoption can begin: the list comes to stand
     for _pass in range(2):  # c finds the allowance spent, a waits behind it, the walk meets b; then the same hold again
-        server_maintenance._run_drive_custody_pass()
+        drive_pass.run_pass(data)
     assert kept() == ("b", {"untried_adoptions": ["c", "a", "b"]})
     events = data / "logs" / "events.jsonl"
     row, logged = maintenance_jobs.job(data, "drive_settlement"), events.read_bytes()
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(data)
     assert maintenance_jobs.job(data, "drive_settlement") == row and events.read_bytes() == logged, "an unchanged pass wrote"
     assert begun == ["a", "b"] and all((data / "task_drives" / task).is_dir() for task in ("a", "b", "c"))
 
@@ -204,11 +204,10 @@ def _layout(name: str, young: int, **fields) -> Dict:
             "custody_pending": [{"task_id": f"{name}-rested", "reason": "child_result_unadopted"}], **fields}
 
 
-def _drive_pass(root: pathlib.Path, monkeypatch, headless_report: Dict, direct_report: Dict, *,
-                mailboxes: Optional[Dict] = None) -> List[bytes]:
-    """One real ``_run_drive_custody_pass`` (holds, job row, ``record_pass``, events.jsonl) over two stubbed
+def _drive_pass(root: pathlib.Path, monkeypatch, headless_report: Dict, direct_report: Dict) -> List[bytes]:
+    """One real ``drive_pass.run_pass`` (holds, job row, ``record_pass``, events.jsonl) over two stubbed
     layout reports at a fixed clock; the drive settlement event lines written so far, raw."""
-    from ouroboros import headless, owner_mailbox
+    from ouroboros import headless
 
     def walking(report: Dict) -> Callable:
         def prune(*_args, **kwargs):
@@ -216,15 +215,12 @@ def _drive_pass(root: pathlib.Path, monkeypatch, headless_report: Dict, direct_r
             return report
         return prune
 
-    monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
     monkeypatch.setattr(maintenance_jobs, "utc_now_iso", lambda *_a, **_k: CLOCK)
-    monkeypatch.setattr(server_maintenance, "settlement_verdicts", lambda _root: {
+    monkeypatch.setattr(drive_pass, "settlement_verdicts", lambda _root: {
         "headless-rested": {"reason": "child_result_unadopted"}, "direct-rested": {"reason": "child_result_unadopted"}})
     monkeypatch.setattr(headless, "prune_headless_task_drives", walking(headless_report))
     monkeypatch.setattr(headless, "prune_task_drives", walking(direct_report))
-    monkeypatch.setattr(owner_mailbox, "sweep_settled_owner_mailboxes",
-                        lambda *_a, **_k: mailboxes or {"removed": [], "kept": 0})
-    server_maintenance._run_drive_custody_pass()
+    drive_pass.run_pass(root)
     path = root / "logs" / "events.jsonl"
     lines = path.read_bytes().splitlines() if path.exists() else []
     return [line for line in lines if json.loads(line)["type"] == "headless_task_drive_prune"]
@@ -238,8 +234,8 @@ def test_drive_settlement_event_counts_its_young_drives_and_keeps_every_other_fa
     headless_report = _layout("headless", 7)
     direct_report = _layout("direct", 2, pruned=[{"task_id": "direct-gone", "path": "/drives/direct-gone"}],
                             errors=[{"task_id": "direct-torn", "error": "OSError: torn"}])
-    before, mailboxes = copy.deepcopy([headless_report, direct_report]), {"removed": ["t-mail"], "kept": 1}
-    [line] = _drive_pass(root, monkeypatch, headless_report, direct_report, mailboxes=mailboxes)
+    before = copy.deepcopy([headless_report, direct_report])
+    [line] = _drive_pass(root, monkeypatch, headless_report, direct_report)
     assert [headless_report, direct_report] == before, "the prune's own reports are not changed"
     event, row = json.loads(line), maintenance_jobs.job(root, "drive_settlement")
     for name, original, young in (("headless", headless_report, 7), ("direct", direct_report, 2)):
@@ -253,7 +249,6 @@ def test_drive_settlement_event_counts_its_young_drives_and_keeps_every_other_fa
     assert [(hold["class"], hold["count"]) for hold in row["holds"]] == [
         ("child_result_unadopted", 2), ("parent_not_terminal", 1), ("task_live", 2), ("task_not_terminal", 1)]
     assert row["released"] == 1 and row["errors"] == ["direct-torn: OSError: torn"]
-    assert event["report"]["mailboxes"] == mailboxes
 
 
 def test_drive_settlement_event_does_not_grow_with_its_young_drives(tmp_path, monkeypatch):
@@ -278,7 +273,7 @@ def test_drive_settlement_event_does_not_grow_with_its_young_drives(tmp_path, mo
 
 def test_drive_settlement_event_is_written_when_it_was_before(tmp_path, monkeypatch):
     """Counting young drives leaves the rest law as it was: a pass whose only change is how many drives are young
-    writes nothing; a new hold, an error or a removed mailbox writes the event."""
+    writes nothing; a new hold or an error writes the event."""
     root = _root(tmp_path, "data")
     assert len(_drive_pass(root, monkeypatch, _layout("headless", 100), _layout("direct", 3))) == 1, "the first pass"
     assert len(_drive_pass(root, monkeypatch, _layout("headless", 1000), _layout("direct", 0))) == 1, "only young drives moved"
@@ -288,7 +283,6 @@ def test_drive_settlement_event_is_written_when_it_was_before(tmp_path, monkeypa
     torn = _layout("direct", 0, errors=[{"task_id": "direct-torn", "error": "OSError: torn"}])
     assert len(_drive_pass(root, monkeypatch, busy, torn)) == 3, "an error"
     assert len(_drive_pass(root, monkeypatch, busy, _layout("direct", 0))) == 3, "nothing new"
-    assert len(_drive_pass(root, monkeypatch, busy, _layout("direct", 0), mailboxes={"removed": ["t-mail"], "kept": 0})) == 4
 
 
 # ---- private copies ---------------------------------------------------------------------------------------------
@@ -546,25 +540,26 @@ def test_engine_runtime_prune_releases_an_unpinned_archive_and_holds_a_tree_it_c
 # ---- passes that judged part of their plane, or threw ----------------------------------------------------
 
 def test_drive_settlement_evidence_at_rest_reports_every_retained_verdict(tmp_path, monkeypatch):
-    """Both layouts at rest decode no verdicts; a pass that is evidence all the same (a mailbox it removed) reads
-    them before it writes, so its holds are the retained drives' verdicts, never the part this pass looked at."""
-    from ouroboros import headless, owner_mailbox
+    """Both layouts at rest decode no verdicts; a pass that is evidence all the same (the first to return after one that
+    threw) reads them before it writes, so its holds are the retained drives' verdicts, never the part it looked at."""
+    from ouroboros import headless
 
     data = tmp_path / "data"
     data.mkdir()
     store_import.ensure_current_store(data)
     monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
     verdicts = {"a": {"reason": "child_result_unadopted"}, "b": {"reason": "child_result_unadopted"}}
-    monkeypatch.setattr(server_maintenance, "settlement_verdicts", lambda _root: dict(verdicts))
+    monkeypatch.setattr(drive_pass, "settlement_verdicts", lambda _root: dict(verdicts))
     rested = lambda *args, **kwargs: {"pruned": [], "errors": [], "skipped": [], "cursor": "", "arrivals": [], "rested": True}  # noqa: E731
     monkeypatch.setattr(headless, "prune_headless_task_drives", rested)
     monkeypatch.setattr(headless, "prune_task_drives", rested)
-    monkeypatch.setattr(owner_mailbox, "sweep_settled_owner_mailboxes", lambda *_a, **_k: {"removed": ["t-mail"]})
-    server_maintenance._run_drive_custody_pass()
+    maintenance_jobs.record_threw(data, "drive_settlement", OSError("the last pass"))
+    drive_pass.run_pass(data)
     row = maintenance_jobs.job(data, "drive_settlement")
     assert [(hold["class"], hold["count"]) for hold in row["holds"]] == [("child_result_unadopted", 2)] and row["held"] == 2
     del verdicts["b"]  # one retained drive went: the next evidence reads the verdicts as they stand now
-    server_maintenance._run_drive_custody_pass()
+    maintenance_jobs.record_threw(data, "drive_settlement", OSError("the last pass"))
+    drive_pass.run_pass(data)
     assert [(hold["class"], hold["count"]) for hold in maintenance_jobs.job(data, "drive_settlement")["holds"]] == [
         ("child_result_unadopted", 1)]
 

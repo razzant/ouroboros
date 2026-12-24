@@ -174,7 +174,7 @@ def _maintenance_pass(root, monkeypatch):
     monkeypatch.setattr(maintenance, "DATA_DIR", root)
     monkeypatch.setattr(maintenance, "_periodic_zombie_reconcile", lambda **_kw: None)
     monkeypatch.setattr(maintenance, "_run_reconcile_prunes", lambda *_a: None)
-    monkeypatch.setattr(maintenance, "_run_drive_custody_pass", lambda *_a: None)
+    monkeypatch.setattr(maintenance, "_sweep_settled_mailboxes", lambda *_a: None)
     monkeypatch.setattr(maintenance, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(preparation, "recover_interrupted_preparations", lambda *_a, **_kw: None)
     maintenance._run_periodic_reconcile_sweep([0], latch=SimpleNamespace(release=lambda: None))

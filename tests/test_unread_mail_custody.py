@@ -449,7 +449,7 @@ def test_the_drive_custody_pass_sweeps_the_canonical_mailboxes_the_seam_left(tmp
     assert owner_mailbox.write_owner_message(data, "see the file", TASK, msg_id="late", attachment_manifest=manifest)
     assert owner_mailbox.cleanup_task_mailbox(data, TASK, carry_inputs=False) is False
 
-    sm._run_drive_custody_pass()
+    sm._sweep_settled_mailboxes()
 
     assert not owner_mailbox._mailbox_path(data, TASK).exists()
     custody = load_task_result(data, TASK)["unread_mailbox"]
@@ -457,7 +457,7 @@ def test_the_drive_custody_pass_sweeps_the_canonical_mailboxes_the_seam_left(tmp
     closed = threading.Event()
     closed.set()
     assert owner_mailbox.write_owner_message(data, "again", TASK, msg_id="again", attachment_manifest=manifest)
-    sm._run_drive_custody_pass(closed)
+    sm._sweep_settled_mailboxes(closed)
     assert owner_mailbox._mailbox_path(data, TASK).exists(), "a closed generation unlinks nothing"
 
 
