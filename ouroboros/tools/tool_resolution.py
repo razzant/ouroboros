@@ -163,20 +163,10 @@ def body_relative_path(ctx: Any, item: Any, *, own_body_copy: bool) -> str | Non
     return None
 
 
-def protected_repo_write_paths(ctx: Any, name: str, args: Dict[str, Any],
-                               binding: Any, *, workspace_mode: bool,
-                               acting_system_worktree: bool) -> list[str]:
+def protected_repo_write_paths(ctx: Any, binding: Any, *, acting_system_worktree: bool) -> list[str]:
     """Only members of a mixed binding that land on the body reach the protected gate."""
-    if binding is not None:
-        return [rel for item in _binding_items(binding)
-                if (rel := body_relative_path(ctx, item, own_body_copy=acting_system_worktree)) is not None]
-    root = str(args.get("root") or "active_workspace")
-    if (workspace_mode and not acting_system_worktree) or root not in {"active_workspace", "system_repo"}:
-        return []
-    from ouroboros.tool_access import canonical_repo_relative_path
-
-    return [canonical_repo_relative_path(ctx, root, path)
-            for path in _payload_write_paths(name, args)]
+    return [rel for item in _binding_items(binding)
+            if (rel := body_relative_path(ctx, item, own_body_copy=acting_system_worktree)) is not None]
 
 
 def _root_containing_absolute_path(ctx: Any, name: str, text: str) -> str:
@@ -277,15 +267,11 @@ def _normalize_dispatch_paths(
         return _DispatchPathNormalization()
     root_arg = str(args.get("root") or "")
     if not root_arg and name in _ROOT_ARG_REPO_WRITE_TOOLS:
-        from ouroboros.tool_access_reads import inferred_outside_root
-        op = _TARGET_BINDING_OPERATIONS[name]
-        paths = _payload_write_paths(name, args)
-        selected = {_root_containing_absolute_path(ctx, name, path) or inferred_outside_root(ctx, path, op) or "active_workspace"
-                    for path in paths}
-        if len(selected) > 1:
-            return _DispatchPathNormalization(text=_MIXED_ROOTS_ERROR, required_root="mixed")
-        if selected and next(iter(selected)) != "active_workspace":
-            args["root"] = root_arg = next(iter(selected))
+        selected, mixed = inferred_file_root(ctx, name, None, _payload_write_paths(name, args))
+        if mixed:
+            return _DispatchPathNormalization(text=mixed, required_root="mixed")
+        if selected != "active_workspace":
+            args["root"] = root_arg = selected
     if not root_arg and name in _ROOT_SELECTED_READ_TOOLS:
         from ouroboros.tool_access_reads import inferred_outside_root
         raw_p = str(args.get("path") or args.get("dir") or "")
@@ -364,10 +350,6 @@ def _normalize_dispatch_paths(
         for _key in ("path", "dir"):
             if isinstance(args.get(_key), str) and args[_key]:
                 args[_key] = _registry().normalize_root_relative(workspace, args[_key])
-        if isinstance(args.get("files"), list):
-            for _f in args["files"]:
-                if isinstance(_f, dict) and isinstance(_f.get("path"), str) and _f["path"]:
-                    _f["path"] = _registry().normalize_root_relative(workspace, _f["path"])
     except Exception:
         pass
     return _DispatchPathNormalization(
