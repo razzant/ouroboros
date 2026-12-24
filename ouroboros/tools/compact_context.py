@@ -1166,7 +1166,8 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
             observed = last
     if not isinstance(observed, dict) or expected_view_revision and observed.get("revision") != expected_view_revision:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="Context view mismatch: call compact_context(inspect=true) and use its view_revision. Current context is unchanged."))
+            text="Context view mismatch: call compact_context(inspect=true) and use its view_revision (a receipt's view:... id "
+                 "names a note, for replace_note_ids). Current context is unchanged."))
     if (not isinstance(working_note, str)
             or any(values is not None and (not isinstance(values, list)
                    or not all(isinstance(v, str) and v for v in values))
@@ -1308,11 +1309,11 @@ def get_tools() -> List[ToolEntry]:
                 "description": (
                     "Puts a note of mine in place of finished steps to make room: compact_context(working_note=..., "
                     "keep_last_n=N) keeps my newest N tool turns and folds what can fold before them. Without "
-                    "keep_last_n, fold_last_n or keep_unit_ids no step folds. No helper summarizes for me. The "
-                    "assignment, my human's words with what they cite and messages I sent them stay whole; so do my "
-                    "earlier notes until replace_note_ids names them. Raw evidence remains retrievable: it is saved "
-                    "first. My next request is read without cache from the earliest change on and loses my signed "
-                    "reasoning after it."
+                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. No helper "
+                    "summarizes for me. The assignment, my human's words with what they cite and messages I sent them "
+                    "stay whole; so do my earlier notes until replace_note_ids names them. Raw evidence remains "
+                    "retrievable: it is saved first. My next request is read without cache from the earliest change "
+                    "on and loses my signed reasoning after it."
                 ),
                 "parameters": {
                     "type": "object",
@@ -1321,9 +1322,9 @@ def get_tools() -> List[ToolEntry]:
                             "My account of what leaves the view, kept there as my own note; no card or chat shows it "
                             "as my words. A future reader, my later self, has it without its sources: situation and "
                             "purpose, who decided what and its status within those sources, scope, changes, "
-                            "corrections, open work, inference and gaps labelled; I invent no detail. A later grant "
-                            "or cancellation reaches only its scope, not unaffected branches; a proposal is no "
-                            "approval.")},
+                            "corrections, open work, inference and gaps labelled; I invent no detail. Within its "
+                            "scope a later grant or cancellation replaces the earlier word, an old ban included; "
+                            "unaffected branches stay as they were; a proposal is no approval.")},
                         "keep_last_n": {"type": "integer", "description": (
                             "My newest N tool turns stay, 0 to 20; 0 folds all that can fold. A turn is one reply of "
                             "mine with all its calls and results. Notes and restored sources stay.")},
@@ -1359,14 +1360,13 @@ def get_tools() -> List[ToolEntry]:
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},
                             "remark": {"type": "string"}, "reason": {"type": "string"}},
                             "required": ["remark", "reason"], "additionalProperties": False}, "description": (
-                            "With working_note: my short account of a settled review decision, a finding (#n) or a "
-                            "group of ended answers inspect lists; empty words withdraw it.")},
+                            "With working_note: short accounts of review decisions inspect lists, by the rule it "
+                            "gives.")},
                         "review_transfers": {"type": "array", "items": {"type": "object", "properties": {
                             "source": {"type": "object"}, "operative_spec_sha256": {"type": "string"},
                             "decision_ids": {"type": "array", "items": {"type": "string"}}},
                             "required": ["source", "operative_spec_sha256", "decision_ids"]}, "description": (
-                            "With working_note, for a plan an earlier version saved: attachment decisions its named "
-                            "decisions now carry.")},
+                            "With working_note: an earlier plan's attachments, by the rule inspect gives.")},
                     },
                     "required": [],
                 },

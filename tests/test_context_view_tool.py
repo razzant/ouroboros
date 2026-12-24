@@ -417,7 +417,8 @@ def test_a_note_is_replaced_by_the_id_its_own_receipt_gave(tmp_path, monkeypatch
     record_context_view(ctx, view, [])
     unit_id, = _inspected(ctx, "capsule")
     assert receipt_id.startswith("view:") and unit_id.startswith("unit:")
-    for arguments, said in (({"keep_unit_ids": [unit_id], "replace_note_ids": [receipt_id]}, "either kept or replaced"),
+    for arguments, said in (({"expected_view_revision": receipt_id}, "a receipt's view:... id names a note, for replace_note_ids"),
+                            ({"keep_unit_ids": [unit_id], "replace_note_ids": [receipt_id]}, "either kept or replaced"),
                             ({"replace_note_ids": ["view:unseen"]}, "these are not: ['view:unseen']")):
         assert said in _compact_context(ctx, working_note="Merged.", **arguments)
         assert ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR" and not ctx._pending_compaction

@@ -481,7 +481,9 @@ def test_authored_keep_last_n_keeps_the_exact_requested_tail_without_helper(tmp_
     assert [m["tool_call_id"] for m in llm.calls[-1]["messages"] if m.get("role") == "tool"] == ["read-2", "read-3", "compact"]
 
 
-def test_restore_with_authored_note_retains_original_source_and_checkpoint_identity(tmp_path):
+@pytest.mark.parametrize("note", [{"working_note": ""}, {}], ids=["an-empty-note", "alone"])
+def test_restore_retains_original_source_and_checkpoint_identity(tmp_path, note):
+    """A reviewer gets its folded source back with a note or without one, as Main does and the tool's words say."""
     restored = {}
 
     def compact(kwargs):
@@ -496,7 +498,7 @@ def test_restore_with_authored_note_retains_original_source_and_checkpoint_ident
 
     def restore(kwargs):
         assert not any(m.get("tool_call_id") == "read" for m in kwargs["messages"])
-        return {"tool_calls": [_tool_call("compact_context", {"working_note": "", "restore_unit_refs": [restored]}, "restore")]}
+        return {"tool_calls": [_tool_call("compact_context", {**note, "restore_unit_refs": [restored]}, "restore")]}
 
     llm = UsageReviewer([
         {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
