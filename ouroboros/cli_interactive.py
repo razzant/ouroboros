@@ -225,7 +225,7 @@ class Session:
             self.term.say("Panic was already attempted in this session.", "system")
         else:
             # An older core behind --url still takes any word that begins with /panic as Panic.
-            self.term.say("Nothing was sent: an older Ouroboros would take this for Panic. "
+            self.term.say("Nothing was sent: this can be taken for Panic. "
                           "/panic stops everything; to send these words, begin with another one.", "system")
         self.term.refresh()
         return True
