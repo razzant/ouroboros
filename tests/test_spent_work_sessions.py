@@ -187,6 +187,10 @@ def test_a_body_stopped_before_its_first_call_is_sent_out_again_by_resume(tmp_pa
         restarted()
         resumed = queue.resume_budget_paused_task(task_id)
         assert resumed["ok"] is True, resumed
+    row, stored = workers.PENDING[0], load_task_result(tmp_path, task_id)
+    assert prestart_returned_unsent(row, stored)["dispatch_mark"] == stored["admitted_dispatch_mark"]
+    # A start written since, even under the same mark, may be a body at work: it proves nothing any more.
+    assert prestart_returned_unsent(row, {**stored, "started_at": "2026-12-25T00:00:00+00:00"}) == {}
     _idle_worker(workers, sent)
     workers.assign_tasks()
     assert [task["id"] for task in sent] == [task_id, task_id]
