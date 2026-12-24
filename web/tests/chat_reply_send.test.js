@@ -324,7 +324,7 @@ test('a reply stages the speaker projected by the host rather than its generic d
     } finally { f.close(); }
 });
 
-test('a queued frame belongs to the socket queue until it is written; a bare slash command is no message', async () => {
+test('a queued frame belongs to the socket queue until it is written; a command is no message, a path is one', async () => {
     const f = fixture();
     try {
         f.status = 'queued';
@@ -344,6 +344,10 @@ test('a queued frame belongs to the socket queue until it is written; a bare sla
         assert.deepEqual(f.actions(f.bubbleOf((node) => node.dataset.clientMessageId === command)), [],
             'a command is never offered again');
         assert.equal(f.kept().some((entry) => entry.frame.client_message_id === command), false);
+        await f.send('/tmp/report.pdf explain');
+        const words = f.sent.at(-1).frame.client_message_id;
+        f.fire('close');
+        assert.deepEqual(f.actions(f.bubbleOf((node) => node.dataset.clientMessageId === words)), ['Send again', 'Discard']);
     } finally { f.close(); }
 });
 
