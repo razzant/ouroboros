@@ -262,7 +262,9 @@ def last_step(limit_ctx, tools) -> bool:
     usage, slot = limit_ctx.accumulated_usage, tools._ctx
     if not getattr(limit_ctx, "step_ahead", False):
         return False
-    if not renew_after_refusal(limit_ctx, tools, before_nano=True):
+    if renew_after_refusal(limit_ctx, tools, before_nano=True):
+        usage.pop(NANO_STEP_KEY, None)  # the other models too are judged anew, by the shorter view
+    else:
         usage[NANO_STEP_KEY] = [*usage.get(NANO_STEP_KEY, ()), limit_ctx.active_model]
         if REQUIRED_BOOK_UNFIT_KEY not in usage:  # a handbook is its owner's to resolve: that round goes again for its cards alone
             loop._rebind_context_fit_plan(slot.context_fit_plan, tools, limit_ctx.messages, model=limit_ctx.active_model, start_mode=slot.active_context_mode,

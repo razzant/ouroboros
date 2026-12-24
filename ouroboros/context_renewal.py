@@ -404,7 +404,6 @@ def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False
     from ouroboros.loop_routes import priced_schemas
     from ouroboros.send_clock import pending_clock_row_tokens
     from ouroboros.transcript_prefix import sanction_rewrite
-    from ouroboros.transport_custody import sent_in_round
     from ouroboros.vision_routing import priced_as_sent
 
     usage = limit_ctx.accumulated_usage
@@ -578,7 +577,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False
     kept, verdict = [(checkpoint, (record or {}).get("source"))], []  # the cut's own verdict of the whole view
     # One direct cut of host rows, early words or addresses alone may buy a round between two usable answers of this
     # execution; until the next one, a direct cut spends my work (``HOST_CUT_KEY``).
-    host_cut, redial, paid = False, before_nano and not sent_in_round(usage, limit_ctx.round_idx), []  # a view that never left costs no round
+    host_cut, redial, paid = False, before_nano, []  # a round's last step costs none
     if not record or admission(seed).fits is False:  # a view nothing renews is judged only where a cut could shrink it
         from ouroboros.context_input_selection import _send_pointer_start, helper_owner_rows_in_system, unconsumed_input
 

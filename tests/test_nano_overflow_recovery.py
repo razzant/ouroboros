@@ -983,6 +983,35 @@ def test_a_renewal_of_a_view_that_never_left_costs_no_round(long_work, monkeypat
     assert met and "nano" not in {row.mode for row in sent} and "[ROUND_LIMIT]" not in sent[-1].text
 
 
+def test_nor_does_the_renewal_after_a_request_its_provider_refused(long_work, monkeypatch):
+    """Four rounds are allowed, and the last one is for the answer. Its request goes out, and the provider refuses the size.
+    What stands before my newest note leaves the view, and the renewed one goes out in that same last round, which would have
+    held the request in Nano too: the answer is the work's own, not lost at the limit."""
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "4")
+    work = long_work.begin(300_000)
+    prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 7_000} for n in range(2)]
+    note = loop_world._view("note", working_note="Both cases are weighed. The west one decides.")
+    sent = work.live(lambda size, _kwargs: "Both cases are weighed" in work.sent[-1].text and size > 110_000 and _too_long(), *prose, note, loop_world.DONE)
+    assert sent[-1].mode == "low" and "[ROUND_LIMIT]" not in sent[-1].text and work.refused == []
+
+
+def test_after_a_renewal_every_model_is_judged_anew_by_the_shorter_view(long_work):
+    """My own prose is too long in Low for the model the work runs on and for its fallback. The view is renewed, still in that
+    round, and now the provider of the first refuses it all the same. The fallback was too small for the longer view alone: it
+    is asked in Low again, holds it, and the work goes on there, not in Nano."""
+    work = long_work.begin(300_000, fallbacks=("small",))
+
+    def turn(size, kwargs):
+        renewed = "list-2" in work.sent[-1].text and "list-0" not in work.sent[-1].text
+        if size > 300_000 - 65_536 or kwargs["model"] == "primary" and renewed:
+            _too_long()
+
+    prose = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": "I weigh one more case of my own. " * 8_000} for n in range(3)]
+    sent = work.live(turn, *prose, loop_world.DONE)
+    assert {row.route_fp.split("-")[0] for row in work.refused} == {"primary", "small"}
+    assert (sent[-1].model, sent[-1].mode) == ("small", "low") and "nano" not in {row.mode for row in sent}
+
+
 def test_a_renewed_work_waits_for_no_spare_the_network_could_not_reach(long_work, monkeypatch, no_sleep):
     """My own prose fills the window of the model the work runs on, and its fallback is out of reach. The renewal moves my prose
     aside, so nothing is left to wait for: the model the work runs on was never away, and is asked at once, whatever end the
