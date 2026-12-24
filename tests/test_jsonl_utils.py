@@ -459,7 +459,7 @@ def test_a_store_that_could_not_be_read_is_never_written_over(tmp_path, monkeypa
     assert utils.update_json_locked(path, lambda current: {**current, "next": 2}) == {"earlier": 1, "next": 2}
 
 
-@pytest.mark.parametrize("damaged", [b'{"earlier": 1', b"[1, 2]", b"null", b"\xff\xfe"])
+@pytest.mark.parametrize("damaged", [b'{"earlier": 1', b"[1, 2]", b"null", b"\xff\xfe", b"", b"\0" * 512])  # the last two: a power loss
 def test_a_damaged_store_starts_anew_only_where_its_caller_says_so(tmp_path, damaged):
     path = tmp_path / "store.json"
     path.write_bytes(damaged)
@@ -471,13 +471,8 @@ def test_a_damaged_store_starts_anew_only_where_its_caller_says_so(tmp_path, dam
 
 
 @pytest.mark.parametrize("strict", [True, False])
-@pytest.mark.parametrize("emptied", [None, b"", b"\0" * 512])
-def test_an_absent_store_is_new_for_every_caller_and_so_is_one_a_power_loss_emptied(tmp_path, strict, emptied):
-    """No writer here leaves a file without a byte or full of NULs: nothing is in it to protect, and a store that
-    refused it would refuse for good."""
+def test_an_absent_store_is_new_for_every_caller(tmp_path, strict):
     path = tmp_path / "store.json"
-    if emptied is not None:
-        path.write_bytes(emptied)
     assert utils.read_json_strict(path) is None
     assert utils.update_json_locked(path, lambda current: {**current, "first": 1}, strict_existing_dict=strict,
                                     reject_existing_empty_dict=True) == {"first": 1}

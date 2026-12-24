@@ -87,31 +87,42 @@ def test_identical_registration_leaves_the_manifest_untouched_and_a_change_rewri
     assert manifest.read_bytes() != before
 
 
-@pytest.mark.parametrize("damage", ["unread", "damaged"])
-def test_a_result_list_that_cannot_be_read_keeps_every_earlier_result(tmp_path, monkeypatch, damage):
-    """The next result meets a list it cannot read: it is refused as an ``OSError`` its callers know, and the list
-    still names what was registered before, by this version or an earlier one."""
+@pytest.fixture
+def one_result(tmp_path):
+    """A work whose list names one earlier result, as earlier versions wrote it, and the file of its next one."""
     ctx = SimpleNamespace(drive_root=tmp_path / "data", task_id="results")
     source = tmp_path / "second.txt"
     source.write_text("second")
     root = artifacts.task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=True)
     manifest = root / artifacts._ARTIFACT_MANIFEST
-    manifest.write_text(json.dumps({"schema_version": 1, "artifacts": {"first.txt": {  # as earlier versions wrote it
+    manifest.write_text(json.dumps({"schema_version": 1, "artifacts": {"first.txt": {
         "kind": "user_file", "name": "first.txt", "path": str(root / "first.txt"), "size": 5, "sha256": "aa" * 32,
         "status": "ready", "errors": [], "source_path": "/work/first.txt"}}}))
-    whole = manifest.read_bytes()
+    return ctx, source, root, manifest
+
+
+def test_a_result_list_that_was_not_read_keeps_every_earlier_result(one_result, monkeypatch):
+    """The next result meets a list it cannot read just then: it is refused as an ``OSError`` its callers know, and the
+    list still names what was registered before."""
+    ctx, source, root, manifest = one_result
+    before = manifest.read_bytes()
     with monkeypatch.context() as patch:
-        if damage == "damaged":
-            manifest.write_bytes(whole[:-3])
-        else:
-            patch.setattr(Path, "read_text", lambda *_a, **_k: (_ for _ in ()).throw(OSError("injected")))
-        before = manifest.read_bytes()
+        patch.setattr(Path, "read_text", lambda *_a, **_k: (_ for _ in ()).throw(OSError("injected")))
         for ask in (lambda: artifacts.copy_file_to_task_artifacts(ctx, source),
                     lambda: artifacts.registered_source_capture(ctx, source),
                     lambda: artifacts.store_task_artifact_bytes(ctx.drive_root, ctx.task_id, "third.bin", b"3")):
             with pytest.raises(OSError):
                 ask()
         assert manifest.read_bytes() == before and sorted(p.name for p in root.iterdir()) == [manifest.name], "a stray copy"
-    manifest.write_bytes(whole)
     assert artifacts.copy_file_to_task_artifacts(ctx, source)["name"] == "second.txt"
     assert set(json.loads(manifest.read_text())["artifacts"]) == {"first.txt", "second.txt"}
+
+
+@pytest.mark.parametrize("left", [b"", b'{"schema_version": 1, "artifacts": {"first'])
+def test_a_work_whose_result_list_a_power_loss_cut_still_delivers(one_result, left):
+    """What the list named is gone whatever the host does; a work continued after the restart must not be refused for good."""
+    ctx, source, _root, manifest = one_result
+    manifest.write_bytes(left)
+    assert artifacts.registered_source_capture(ctx, source) is None
+    assert artifacts.copy_file_to_task_artifacts(ctx, source)["name"] == "second.txt"
+    assert set(json.loads(manifest.read_text())["artifacts"]) == {"second.txt"}
