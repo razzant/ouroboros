@@ -331,17 +331,23 @@ def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
     }
 
 
-# What a built-in call acts on, by argument name. The words a call carries are not here: a retry with corrected words is
-# the same act; nor is how much of it a call takes (a commit's ``paths``): a repair takes one file more. The second row
-# only tells two such things apart, and which of a tool's acts was done to it: a comment closes no issue, an answer to
-# one reviewer is none to another. A call addressed under any other name has an address this record does not know, and
-# unknown equals nothing: a gap in the list loses a match, it never invents one.
-_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch", "head",
+# What a built-in call acts on, by argument name; the second row only tells two such things apart. A call addressed under
+# any other name has an address this record does not know, and unknown equals nothing.
+_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
                  "sha", "shas", "task_id", "task_ids", "run_id", "place_id", "destination", "project_id", "topic", "skill",
-                 "id", "service_id", "schedule_id", "source_id", "server", "key", "route")
-_PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope", "action")
-_GITHUB_ACT_ARGS = ("method", "state", "event", "reply_to", "http_method", "graphql")
+                 "id", "service_id", "schedule_id", "source_id", "server", "key")
+_PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
 _CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
+# What a retry may change and stay the same act: its words, its preconditions, its time. Whatever else differs at one
+# address may be the correction or another act done there, and nobody can tell which: no list of acts is kept.
+_RETRY_ARGS = frozenset({"text", "body", "message", "note", "content", "caption", "summary", "description", "reason",
+                         "context", "labels", "expect", "expected_revision", "expected_head_sha", "timeout_sec"})
+
+
+def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
+    """Whether two calls of one tool to one address differ in nothing a retry may not change."""
+    one, two = (row["args"] if isinstance(row.get("args"), dict) else {} for row in (call, later))
+    return all(one.get(key) == two.get(key) for key in {*one, *two} - _RETRY_ARGS)
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
@@ -357,8 +363,7 @@ def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
                   if (found := {key: args[key] for key in keys if args.get(key) not in (None, "", [])})), {})
-    apart = _PLACE_ARGS + (_GITHUB_ACT_ARGS if tool == "github_write" else ())
-    address = {**named, **{key: args[key] for key in apart if args.get(key) not in (None, "")}} if named else {}
+    address = {**named, **{key: args[key] for key in _PLACE_ARGS if args.get(key) not in (None, "")}} if named else {}
     return {} if any(isinstance(part, list) and _listed(part) is None for part in address.values()) else address
 
 
@@ -676,12 +681,13 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 recovered = _video_recovered(item, later, pending_creates, ended_create_waits, refusal_proven)
             elif held:
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)
-            else:  # the same call again; the same address
+            else:  # the same call again; the same act at the same address
                 later_address = addresses[later_idx - 1]
-                again = later_tool == tool and (
-                    bool(address) and address == later_address or wholes[idx] is not None and wholes[idx] == wholes[later_idx - 1])
-                recovered = again and (not registration or bool(later.get("artifact_registered")))
-                indistinct = indistinct or later_tool == tool and not (names_files or address or later_address)
+                there = later_tool == tool and bool(address) and address == later_address
+                recovered = (there and _same_act(item, later) or later_tool == tool and wholes[idx] is not None
+                             and wholes[idx] == wholes[later_idx - 1]) and (not registration or bool(later.get("artifact_registered")))
+                indistinct = indistinct or later_tool == tool and not registration and (
+                    there or not (names_files or address or later_address))
             if recovered:
                 recovered_by = later_idx
                 break
@@ -707,7 +713,7 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
             continue
         unresolved.append(_tool_error_record(item))
         if indistinct and tool not in _ROOT_WRITE_TOOLS:
-            unresolved[-1]["details_only"] = True  # a corrected retry or another act: neither call says where it went
+            unresolved[-1]["details_only"] = True  # a corrected retry or another act: the two calls do not say which
     for record in (*unresolved, *cosmetic_items):  # only the leftovers the badge reads carry the verdict
         if not record.get("read_only") and _is_details_only_leftover(record):
             record["details_only"] = True

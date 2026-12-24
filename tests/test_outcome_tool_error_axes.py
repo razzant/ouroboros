@@ -248,6 +248,8 @@ def test_a_held_call_is_identified_by_its_recorded_address_and_complete_argument
     gh = {"tool": "github_write", "args": {"method": "comment", "repo": "example/demo", "target": 12, "body": "Reviewed."}}
     assert recovered(gh, gh)
     assert not recovered(gh, {**gh, "args": {**gh["args"], "body": "A different comment."}})
+    for tool, args in (("send_file", {"file_path": "/r.pdf"}), ("pr_merge", {"number": 12, "method": "merge"})):
+        assert recovered({"tool": tool, "args": args}, {"tool": tool, "args": args})
 
     name = extension_surface_name("example", "announce")
     declaration = {"skill": "example", "extension_generation": "one", "tool": {
@@ -422,20 +424,20 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("github_write", method="comment", target=12, body="b")], "recovered", id="same-issue-corrected-text"),
     # Two reviewers asked on one pull request: an answer to one is none to the other.
     pytest.param(_call("github_write", "error", method="comment", target=12, reply_to=107, body="a"),
-                 [_call("github_write", method="comment", target=12, reply_to=205, body="b")], "loud", id="another-thread"),
+                 [_call("github_write", method="comment", target=12, reply_to=205, body="b")], "details", id="another-thread"),
     pytest.param(_call("github_write", "error", method="comment", target=12, reply_to=107, body="a"),
                  [_call("github_write", method="comment", target=12, reply_to=107, body="b")], "recovered", id="same-thread"),
-    pytest.param(_call("github_write", "error", method="create_pr", head="fix", base="main", title="a"),
-                 [_call("github_write", method="create_pr", head="fix", base="main", title="b")], "recovered", id="same-new-pull-request"),
+    pytest.param(_call("delegate_answer", "error", run_id="R", interaction_id="q1", answers=["a"]),
+                 [_call("delegate_answer", run_id="R", interaction_id="q2", answers=["b"])], "details", id="another-question"),
+    pytest.param(_call("start_task", "error", project_id="P", title="a"), [_call("start_task", project_id="P", title="b")],
+                 "details", id="another-task-in-one-project"),
     # One tool, several acts on one thing: the comment that says a close was refused is no close.
     pytest.param(_call("github_write", "error", method="update", target=12, state="closed"),
-                 [_call("github_write", method="comment", target=12, body="b")], "loud", id="refused-close-then-a-comment"),
-    pytest.param(_call("github_write", "error", method="update", target=12, state="closed", state_reason="duplicate"),
-                 [_call("github_write", method="update", target=12, state="closed")], "recovered", id="same-close-corrected"),
+                 [_call("github_write", method="comment", target=12, body="b")], "details", id="refused-close-then-a-comment"),
     pytest.param(_call("manage_schedules", "error", action="delete", schedule_id="S"),
-                 [_call("manage_schedules", action="get", schedule_id="S")], "loud", id="refused-deletion-then-a-look"),
+                 [_call("manage_schedules", action="get", schedule_id="S")], "details", id="refused-deletion-then-a-look"),
     pytest.param(_call("pr_merge", "error", number=12, method="squash"),
-                 [_call("pr_merge", number=12, method="merge")], "recovered", id="same-merge-another-way"),
+                 [_call("pr_merge", number=12, method="merge")], "details", id="same-merge-another-way"),
     pytest.param(_call("commit_reviewed", "error", paths=["a.py"], message="m"),
                  [_call("commit_reviewed", paths=["a.py", "b.py"], message="m")], "details", id="wider-commit"),
     pytest.param(_call("github_write", "error", method="comment", target=12, repo="a/b"),
@@ -448,7 +450,7 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
     pytest.param(_call("github_write", "error", method="create_issue", title="x"),
                  [_call("github_write", method="create_issue", title="y")], "loud", id="another-new-issue"),
     pytest.param(_call("schedule_subagent", "error", subagent_id="one", objective="read the log"),
-                 [_call("schedule_subagent", subagent_id="two", objective="read the log")], "recovered", id="same-help-another-helper"),
+                 [_call("schedule_subagent", subagent_id="two", objective="read the log")], "details", id="same-help-another-helper"),
     pytest.param(_call("schedule_subagent", "error", subagent_id="one", objective="read the log"),
                  [_call("schedule_subagent", subagent_id="one", objective="write the page")], "loud", id="another-help"),
     pytest.param(_call("tell_task", "error", task_id="A", note="x"), [_call("tell_task", task_id="B", note="x")],
@@ -519,8 +521,8 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
 ])
 def test_only_success_with_the_same_file_or_address_clears_an_error(failed, later, reading):
     """Someone else's success is no repair: an error is recovered by the same file (whichever editor wrote it, in
-    however many steps), the same address, or the same call again, and stays in the record otherwise. The card warns
-    where the record shows the later success went elsewhere, or that nothing succeeded; not where nobody can tell."""
+    however many steps), the same call again, or the same address with other words, and stays in the record otherwise.
+    The card warns where the later success went elsewhere, or nothing succeeded; not where nobody can tell."""
     from ouroboros.outcomes import _classify_tool_errors, warns_without_review
 
     found = _classify_tool_errors({"tool_calls": [failed, *later]})
