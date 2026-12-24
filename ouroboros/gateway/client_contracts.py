@@ -993,8 +993,8 @@ class FileBrowserListResponse(TypedDict):
 
 
 class FileBrowserReadResponse(TypedDict):
-    """``GET /api/files/read``. ``truncated``: ``content`` is not the file's own text, whole and exact, so it is for
-    viewing and never to be written back; ``read_only`` names why (absent on older cores). An image or PDF carries
+    """``GET /api/files/read``. ``truncated``: ``content`` is for viewing and never to be written back: it is not the whole
+    file or not surely its text; ``read_only`` names why (absent on older cores). An image or PDF carries
     ``media_type`` and a ``content_url`` instead of text."""
 
     root_path: str

@@ -81,7 +81,7 @@ def _get_file_browser_root(request: Request) -> pathlib.Path:
         )
     if not root_dir.is_dir():  # an unplugged disk: another folder in its place would answer to the same paths
         raise ValueError(f"The Files folder is not available: {root_dir}. Connect it and press Refresh, or change "
-                         "OUROBOROS_FILE_BROWSER_DEFAULT (settings.json or the environment).")
+                         "OUROBOROS_FILE_BROWSER_DEFAULT (settings.json or the environment) and restart.")
     return root_dir
 
 
@@ -603,17 +603,18 @@ async def api_files_write(request: Request) -> JSONResponse:
         if created:
             if not payload.get("create"):
                 return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
-            if not resolved.parent.exists():
-                return JSONResponse({"error": f"Parent directory not found: {resolved.parent}"}, status_code=404)
-            if not resolved.parent.is_dir():
+            if not target.parent.exists():
+                return JSONResponse({"error": f"Parent directory not found: {target.parent}"}, status_code=404)
+            if not target.parent.is_dir():
                 return json_error("Parent path is not a directory.", status=400)
         elif not target.is_file():
             return JSONResponse({"error": f"Not a file: {rel_path}"}, status_code=400)
         elif target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS or not _guess_text_file(target):
             return json_error("Only text files can be edited in the browser.", status=400)
 
-        # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay.
-        write_text_atomic(resolved, str(payload.get("content")))
+        # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay. A link
+        # that names no file gives its place to the new one.
+        write_text_atomic(target if created else resolved, str(payload.get("content")))
         rel = _relative_path(root_dir, target)
         return JSONResponse({
             "ok": True,
@@ -774,7 +775,7 @@ async def api_files_transfer(request: Request) -> JSONResponse:
             return JSONResponse({"error": f"Not a directory: {dest_rel}"}, status_code=400)
 
         destination = dest_dir / source.name
-        if destination.exists():
+        if os.path.lexists(destination):  # a link that leads nowhere has the name too
             return _path_exists_error(f"Path already exists: {destination.name}", destination.name)
         try:
             destination.relative_to(root_dir)

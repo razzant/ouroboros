@@ -426,12 +426,19 @@ def test_a_link_that_leads_nowhere_is_deleted_like_the_entry_it_is(monkeypatch, 
     (tmp_path / "old").symlink_to(tmp_path / "gone")
     client = _make_client(tmp_path, monkeypatch)
     [entry] = client.get("/api/files/list").json()["entries"]
-    assert client.post("/api/files/upload", data={"path": "."}, files={"file": ("old", b"x")}).status_code == 409, "its name is taken"
-    assert client.post("/api/files/delete", json={"path": entry["path"], "type": "symlink"}).json()["type"] == "symlink"
-    assert _snapshot(tmp_path) == {} and not os.path.lexists(tmp_path / "old")
-    # Of a link to a folder only the link goes, whether its client calls it a link or, as the list does, a folder.
     (tmp_path / "Work").mkdir()
-    (tmp_path / "Work" / "a.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "Work" / "old").write_text("x", encoding="utf-8")
+    taken = [client.post("/api/files/upload", data={"path": "."}, files={"file": ("old", b"x")})]
+    taken += [client.post("/api/files/transfer", json={"source_path": "Work/old", "destination_dir": ".", "mode": mode}) for mode in ("copy", "move")]
+    assert [answer.status_code for answer in taken] == [409] * 3 and (tmp_path / "old").is_symlink(), "its name is taken"
+    assert client.post("/api/files/delete", json={"path": entry["path"], "type": "symlink"}).json()["type"] == "symlink"
+    assert _snapshot(tmp_path) == {"Work": None, "Work/old": b"x"} and not os.path.lexists(tmp_path / "old")
+    # A client that writes there with `create` gets its file in the link's place, and no folder it did not name.
+    (tmp_path / "old").symlink_to(tmp_path / "nowhere" / "x")
+    assert client.post("/api/files/write", json={"path": "old", "content": "new", "create": True}).status_code == 200
+    assert _snapshot(tmp_path) == {"Work": None, "Work/old": b"x", "old": b"new"} and not (tmp_path / "old").is_symlink()
+    (tmp_path / "old").unlink(), (tmp_path / "Work" / "old").rename(tmp_path / "Work" / "a.txt")
+    # Of a link to a folder only the link goes, whether its client calls it a link or, as the list does, a folder.
     for shown in ("symlink", "dir", None):
         (tmp_path / "link").symlink_to(tmp_path / "Work")
         assert client.post("/api/files/delete", json={"path": "link", "type": shown}).json()["type"] == "symlink"
@@ -499,7 +506,8 @@ def test_a_save_that_cannot_replace_a_read_only_file_leaves_nothing_beside_it(mo
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes and links")
 def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_owner_and_link(monkeypatch, tmp_path):
     """The neighbour is what an earlier core staged its Save in: another file's name, never written or removed. The owner
-    is given back by the one user who can, a container's root over a person's folder."""
+    is given back by the one user who can, a container's root over a person's folder; a member of the file's group, refused
+    that, still leaves the file to the group."""
     text, long = "#!/bin/sh\r\necho 'два\nслова'\n", "a name nearly as long as a disk allows " * 6 + ".txt"
     modes = {"run.sh": 0o755, "private.txt": 0o600, long: 0o640}
     for name, mode in modes.items():
@@ -508,11 +516,17 @@ def test_a_save_writes_the_text_as_sent_and_keeps_the_files_mode_owner_and_link(
     (tmp_path / "link.sh").symlink_to(tmp_path / "run.sh")
     (tmp_path / ".private.txt.editing").write_text("a neighbour's", encoding="utf-8")
     given, owned = [], [(tmp_path / name).stat() for name in modes]
-    monkeypatch.setattr(os, "chown", lambda _path, uid, gid: given.append((uid, gid)))
+
+    def give(_path, uid, gid):
+        given.append((uid, gid))
+        if uid != -1:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "chown", give)
     client = _make_client(tmp_path, monkeypatch)
     for name in ("link.sh", "private.txt", long):
         assert client.post("/api/files/write", json={"path": name, "content": text}).json()["size"] == len(text.encode("utf-8"))
-    assert (tmp_path / "link.sh").is_symlink() and given == [(file.st_uid, file.st_gid) for file in owned]
+    assert (tmp_path / "link.sh").is_symlink() and given == [pair for file in owned for pair in ((-1, file.st_gid), (file.st_uid, -1))]
     assert {name: ((tmp_path / name).read_bytes(), stat.S_IMODE((tmp_path / name).stat().st_mode)) for name in modes} == {
         name: (text.encode("utf-8"), mode) for name, mode in modes.items()}
     assert (tmp_path / ".private.txt.editing").read_text(encoding="utf-8") == "a neighbour's"

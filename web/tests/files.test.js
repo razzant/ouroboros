@@ -168,32 +168,38 @@ test('the Hidden files switch, on, stands beside the filter as the one switch wi
 // (the reader's own part: the same face, measure and spacing); editing and the empty state keep their own roles.
 test('a file read only in part reads as the chat reader\'s Source; a whole text file opens in the editor', async () => {
     const source = readFileSync(new URL('../modules/files.js', import.meta.url), 'utf8');
-    const shown = [];
+    const shown = [], rows = ['server.log', 'where/it/leads.log'].map((path) => ({ dataset: { path }, toggleAttribute(_name, on) { this.unsaved = on; } }));
     let reply = null;
     const context = vm.createContext({
         URLSearchParams, fileIcon: () => '', PAGE_ICONS: {}, viewRequest: 0, draftRevision: 0, previewEl: null,
         document: { createElement: (tag) => new Stub(tag), createTextNode: (text) => ({ nodeType: 3, textContent: text }) },
-        state: { selectedPath: '', editorPath: '', rootPath: '/home/me' }, fetchJson: async () => reply,
+        state: { selectedPath: '', editorPath: '', editorSaving: false, rootPath: '/home/me' }, fetchJson: async () => reply,
         canLeaveEditor: async () => true, say, markNote, sizeLine, escapeHtmlAttr, renderEditor: (text) => ({ editor: text }),
         setPreview: (preview) => shown.push(preview), hideContextMenu() {}, renderList() {}, resetEditorState() {},
-        updateEditorActions() {}, showPane() {},
+        saveBtn: {}, discardBtn: {}, downloadBtn: {}, openExternalBtn: {}, unsavedMark: '', showPane() {},
+        listEl: { querySelectorAll: () => rows },
     });
     // The module's own helpers as written, whatever their names (everything between its imports and its
     // first export), then the one way a file opens.
     const imports = [...source.matchAll(/^import [^;]+;\n/gm)];
     const helpersFrom = imports.at(-1).index + imports.at(-1)[0].length;
     vm.runInContext(source.slice(helpersFrom, source.indexOf('\nexport function filesPageTemplate')), context);
-    vm.runInContext(source.match(/    async function loadFile\(path\) \{[\s\S]+?\n    \}/)[0], context);
+    for (const part of [/    const unsavedPath = [^\n]+/, /    function markUnsaved\(\) \{[\s\S]+?\n    \}/,
+        /    function updateEditorActions\(\) \{[\s\S]+?\n    \}/, /    async function loadFile\(path\) \{[\s\S]+?\n    \}/]) vm.runInContext(source.match(part)[0], context);
     const open = async (data) => {
         Object.assign(context.state, { selectedPath: '', editorPath: '' });
         reply = { path: 'server.log', display_path: '/home/me/server.log', size: 9, is_text: true, ...data };
         await context.loadFile('server.log');
         return shown.at(-1);
     };
-    // The host answers a link with the file it leads to: the row pressed stays the one selected and deleted, and Save goes
-    // to the file whose text stands in the editor.
+    // The host answers a link with the file it leads to: the row pressed stays the one selected, deleted and marked
+    // unsaved, and Save, a button that answers there too, goes to the file whose text stands in the editor.
     await open({ path: 'where/it/leads.log', truncated: false, content: '' });
-    assert.deepEqual([context.state.selectedPath, context.state.editorPath], ['server.log', 'where/it/leads.log']);
+    assert.deepEqual([context.state.selectedPath, context.state.editorPath, context.saveBtn.disabled], ['server.log', 'where/it/leads.log', true]);
+    context.state.editorDirty = true;
+    context.updateEditorActions();
+    assert.deepEqual([context.saveBtn.disabled, rows.map((row) => row.unsaved)], [false, [true, false]]);
+    context.state.editorDirty = false;
     for (const text of ['line 001\n  <b>as written</b>\tand a tab\n', '', ' \n\t ']) {
         const preview = await open({ truncated: true, content: text });
         assert.equal(preview.node.tagName?.toLowerCase(), 'pre', 'the reader\'s Source, never a bare text in the preview');
@@ -238,7 +244,7 @@ test('an edit keeps every line break outside it, whatever breaks the file mixes'
     assert.equal(keepLineBreaks(cut, shown(table), table), table);
     // The same with another edit standing, which no undo touched: the cell comes back with its own break, by undo or by a
     // paste further down; an Enter typed after it is a new row's.
-    const memory = { cut: new Map() };
+    const memory = { cut: [] };
     let text = keepLineBreaks(table, shown(table).replace('id;', 'ID;'), table, memory);
     text = keepLineBreaks(text, shown(text).replace('two\nlines', ''), table, memory);
     assert.equal(keepLineBreaks(text, shown(table).replace('id;', 'ID;'), table, { ...memory, undone: true }), table.replace('id;', 'ID;'));
@@ -246,6 +252,14 @@ test('an edit keeps every line break outside it, whatever breaks the file mixes'
     text = keepLineBreaks(table, shown(table).replace('two\nlines', 'twolines'), table, memory);
     assert.equal(keepLineBreaks(text, shown(text).replace('twolines', 'two\nlines'), table, { ...memory, undone: true }), table);
     assert.equal(keepLineBreaks(text, `${shown(text)}\n`, table, memory), `${text}\r\n`);
+    // Two row ends joined and undone one after the other; and a deletion undone after a Save, when the file read last has
+    // one kind of break left.
+    const joined = { cut: [] }, one = keepLineBreaks(table, shown(table).replace('note\n', 'note'), table, joined);
+    const both = keepLineBreaks(one, shown(one).replace('two\n', 'two'), table, joined);
+    const back = keepLineBreaks(both, shown(one), table, { ...joined, undone: true });
+    assert.deepEqual([back, keepLineBreaks(back, shown(table), 'x', { ...joined, undone: true })], [one, table]);
+    const past = { cut: [] }, saved = keepLineBreaks(table, shown(table).replace('two\nlines', ''), table, past);
+    assert.equal(keepLineBreaks(saved, shown(table), saved, { ...past, undone: true }), table);
     // One stretch replaced anywhere (typing, a paste, a deletion): the text saved reads back as the text shown, and what
     // stands before and after the stretch is the file's own. The generator is seeded, so a failure repeats.
     let seed = 20261224;
@@ -260,6 +274,16 @@ test('an edit keeps every line break outside it, whatever breaks the file mixes'
         const saved = keepLineBreaks(text, shown(before) + put + shown(after));
         assert.equal(shown(saved), shown(before) + put + shown(after), JSON.stringify([text, from, to, put]));
         if (put.startsWith('#')) assert.ok(saved.startsWith(before) && saved.endsWith(after), JSON.stringify([text, from, to, put, saved]));
+        if (/\r(?!\n)/.test(text)) continue;  // a lone \r may come to stand against a \n, where the two would read as one
+        // Several edits undone one by one: each step back is the text as it stood.
+        const cut = [], stood = [text];
+        for (let i = roll(5); i > 0; i -= 1) {
+            const seen = shown(stood.at(-1)), at = roll(seen.length + 1);
+            stood.push(keepLineBreaks(stood.at(-1), seen.slice(0, at) + ['', 'x', '\n', 'a\nb'][roll(4)] + seen.slice(at + roll(12)), text, { cut }));
+        }
+        for (let now = stood.pop(); stood.length; now = stood.pop()) {
+            assert.equal(keepLineBreaks(now, shown(stood.at(-1)), text, { cut, undone: true }), stood.at(-1), JSON.stringify([text, now]));
+        }
     }
 });
 

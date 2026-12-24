@@ -53,6 +53,7 @@ def _files_gateway(page, extra=()):
         "created": [],  # each upload's folder, name and text; a new file's Save is one
         "taken": set(),  # names an upload finds in its folder and is refused for
         "content": {},  # a file's text as another client saved it meanwhile
+        "links": {},  # an entry that is a link, and the file it leads to: a read answers with that one
         "sizes": {},  # explicit byte counts for cases that exercise units
         "folders": {"docs": []},
         "truncated": False,  # the folder listed holds only part of its entries
@@ -85,6 +86,7 @@ def _files_gateway(page, extra=()):
             else:
                 route.fulfill(json=data)
         elif url.path.endswith("/read"):
+            path = fixture["links"].get(path, path)
             if path == "unreadable.txt":
                 route.fulfill(status=403, json={"error": "File is unavailable."})
                 return
@@ -288,7 +290,8 @@ SAVED_ON_ITS_LINE = 'Saved.\x1f#files-preview-status[data-tone="ok"]'
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engine):  # noqa: F811
     """A table as Excel saves it: a mark at the start, rows that end in \\r\\n, a bare \\n inside a cell. A text field
-    keeps only \\n, and what is typed first would land before the mark: one cell changed, everything else as it was."""
+    keeps only \\n, and what is typed first would land before the mark: one cell changed, everything else as it was. The
+    row pressed is a link, and the text goes to the file it was read from."""
     pytest.importorskip("playwright.sync_api")
     from playwright.sync_api import expect, sync_playwright
 
@@ -297,7 +300,8 @@ def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engi
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             fixture = _files_gateway(page)
-            fixture["content"]["sample.txt"] = '\ufeffid;note\r\n1;"two\nlines"\r\n2;"y"\r\n'
+            fixture["links"]["sample.txt"] = "january.csv"
+            fixture["content"]["january.csv"] = '\ufeffid;note\r\n1;"two\nlines"\r\n2;"y"\r\n'
             page.goto(direct_server_with_data["url"] + "/#files", wait_until="domcontentloaded")
             page.locator(".files-entry").filter(has_text="sample.txt").click()
             editor, save = page.locator(".files-editor"), page.locator("#files-save")
@@ -323,8 +327,8 @@ def test_an_edit_saves_every_byte_it_did_not_touch(direct_server_with_data, engi
             expect(editor).to_have_value(whole)
             save.click()
             expect(page.locator("#files-preview-status")).to_have_text("Saved.")
-            assert [write["content"] for write in fixture["writes"]] == [
-                '\ufeffnid;note\r\n1;"two\nmore\nlines"\r\n2;"y"\r\n3\r\n']
+            assert [(write["path"], write["content"]) for write in fixture["writes"]] == [
+                ("january.csv", '\ufeffnid;note\r\n1;"two\nmore\nlines"\r\n2;"y"\r\n3\r\n')]
         finally:
             browser.close()
 

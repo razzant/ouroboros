@@ -180,7 +180,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     let unsavedMark = '';
     const panesShown = () => [sidebarEl, previewEl].filter((pane) => pane.getClientRects().length > 0).length;
     const singlePane = () => panesShown() === 1;
-    const unsavedPath = () => (state.editorDirty && !state.editorIsNew ? state.editorPath : '');
+    const unsavedPath = () => (state.editorDirty && !state.editorIsNew ? state.selectedPath : '');
 
     // On the list alone, the folder's status (a failed read, a copy waiting for Paste, an upload) stands over the list
     // it is about; beside the file it stays under the file's header.
@@ -232,7 +232,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const canSave = visible && (
             state.editorIsNew
                 ? Boolean(state.editorFilename.trim())
-                : state.selectedPath === state.editorPath
+                : Boolean(state.editorPath)
         ) && (state.editorDirty || state.editorIsNew);
         saveBtn.hidden = !visible;
         discardBtn.hidden = !state.editorIsNew;
@@ -313,7 +313,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         textarea.value = content.slice(mark.length);
         textarea.spellcheck = false;
         markField(textarea, 'placeholder', options.isNew ? 'Start typing file contents...' : '');
-        const cut = new Map();
+        const cut = [];
         textarea.addEventListener('input', (event) => {
             draftRevision += 1;
             state.editorValue = mark + keepLineBreaks(state.editorValue.slice(mark.length), textarea.value, state.editorOriginal.slice(mark.length),

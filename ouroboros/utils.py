@@ -286,8 +286,9 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
     try:
         write_temp(tmp)
         if existing is not None:
-            with contextlib.suppress(OSError, AttributeError):  # only root gives a file to another; Windows has no chown
-                os.chown(tmp, existing.st_uid, existing.st_gid)
+            with contextlib.suppress(OSError, AttributeError):  # Windows has no chown; only root gives a file to another,
+                os.chown(tmp, -1, existing.st_gid)              # a member keeps it with its group
+                os.chown(tmp, existing.st_uid, -1)
             with contextlib.suppress(OSError):  # after the owner, whose change clears the special bits 0o7777 keeps
                 os.chmod(tmp, existing.st_mode & 0o7777)
         staged = None
@@ -297,8 +298,9 @@ def _atomic_overwrite(path: pathlib.Path, write_temp: Callable[[pathlib.Path], N
         replace_atomic(tmp, path, **({"publication": publication} if publication else {}))
         return staged
     except Exception:
+        with contextlib.suppress(OSError):  # Windows deletes no read-only file, and it may have taken that mode above
+            os.chmod(tmp, 0o600)
         with contextlib.suppress(OSError):
-            os.chmod(tmp, 0o600)  # Windows deletes no read-only file, and it may have taken that mode above
             tmp.unlink()
         raise
 
