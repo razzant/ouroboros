@@ -1,0 +1,115 @@
+{
+  "id": "remote",
+  "name": ["Сервер, Docker и терминал", "Server, Docker, and terminal"],
+  "sub": [
+    "Запуск Ouroboros без окна на сервере, команды терминала и доступ с других устройств.",
+    "Run Ouroboros without a window on a server, use the terminal, and open it on other devices."
+  ],
+  "min": 4,
+  "what": [
+    "Удалённый доступ — это запуск Ouroboros как сервера без окна программы и работа с ним из терминала или с другого устройства. В домашней сети интерфейс открывается по паролю, а вне дома удобно писать через [[phone|Telegram]] или подключаться по SSH.",
+    "Remote access runs Ouroboros without a window as a server controlled from the terminal or another device. You can open the web app on your local network with a password, chat via [[phone|Telegram]] anywhere, or link computers over SSH."
+  ],
+  "need": [
+    [
+      "Команда `ouroboros`. На macOS её ставит `Install CLI.command` из образа DMG, а на Windows и Linux — `install-ouroboros-cli` из папки `bin`.",
+      "The `ouroboros` command. On macOS, `Install CLI.command` in the DMG installs it. On Windows and Linux, `install-ouroboros-cli` in the `bin` folder installs it."
+    ],
+    [
+      "Пароль для доступа из сети: `Settings` → `Host computer` → `Password`.",
+      "A password for network access: `Settings` → `Host computer` → `Password`."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно запустить Ouroboros на Linux-сервере или в Docker без окна программы.",
+      "You want to run Ouroboros on a Linux server or in Docker without a desktop window."
+    ],
+    [
+      "Удобнее отправлять задачи, смотреть статус и журналы прямо из терминала.",
+      "You prefer starting tasks, checking status, and reading logs from the terminal."
+    ],
+    [
+      "Хочется открыть интерфейс на телефоне, планшете или другом ноутбуке в сети.",
+      "You want to open the web interface on a phone, tablet, or laptop on your network."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Запустите сервер без окна программы", "Run without the desktop app"],
+      "p": [
+        "На сервере или в Docker запустите `ouroboros server` с адресом и портом. Если сервер принимает подключения с других компьютеров, сначала задайте пароль `OUROBOROS_NETWORK_PASSWORD`, иначе доступ будет открыт всем.",
+        "On a server or in Docker, run `ouroboros server` with your host and port. Before allowing connections from other machines, set `OUROBOROS_NETWORK_PASSWORD`, or anyone who can reach the server gets in."
+      ]
+    },
+    {
+      "t": ["Управляйте сервером из командной строки", "Use the command line"],
+      "p": [
+        "Команда `ouroboros` работает с локальным и удалённым сервером (флаг `--url`). Без параметров она открывает чат прямо в терминале, а с параметрами запускает задачи, показывает статус, журналы и расписание.",
+        "The `ouroboros` command works with a local or remote server (the `--url` flag). Without arguments it opens a chat right in the terminal, and with arguments it runs tasks and shows status, logs and schedules."
+      ]
+    },
+    {
+      "t": ["Откройте Ouroboros с другого устройства", "Open Ouroboros from another device"],
+      "p": [
+        "В `Settings` → `Host computer` задайте пароль, выберите `My network` и нажмите `Restart`, чтобы открыть ссылку на другом устройстве. Вне дома используйте [[phone|Telegram]].",
+        "In `Settings` → `Host computer`, save a password, switch to `My network`, and click `Restart` to open the link on another device. Away from home, use [[phone|Telegram]]."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Если процесс запущен с флагом `--host` или настройкой контейнера, эти параметры имеют приоритет над выбором адреса в `Settings` → `Host computer`.",
+      "If Ouroboros was started with `--host` or a container setting, the launch option overrides the choice in `Settings` → `Host computer`."
+    ],
+    [
+      "Для включения режима `My network` пароль нужно сохранить именно в `Settings` → `Host computer`, а не только в переменной запуска.",
+      "Opening to `My network` requires saving the password inside `Settings` → `Host computer`, not passing an environment variable alone."
+    ],
+    [
+      "Удалённым браузерам по умолчанию закрыт просмотр путей на странице `Files`, пока просмотр файлов не разрешат в настройках сервера.",
+      "Remote browsers cannot browse paths on the `Files` page unless file browsing is explicitly enabled in server settings."
+    ],
+    [
+      "На Windows блок `Connections from your other computers` в `Host computer` сам настраивает доступ по SSH (защищённому каналу между компьютерами) и брандмауэр.",
+      "On Windows, `Connections from your other computers` in `Host computer` sets up OpenSSH Server and firewall access for incoming SSH links."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Через прокси страница открывается, но живое соединение не работает",
+        "Behind a proxy, the page loads but never connects live"
+      ],
+      "a": [
+        "Прокси загружает страницу, но обрывает постоянное соединение с сервером. Включите в настройках прокси живое соединение или откройте Ouroboros напрямую в локальной сети.",
+        "The proxy loads the page but drops the live connection. Enable live connection forwarding in your proxy settings, or open Ouroboros directly over your local network."
+      ]
+    },
+    {
+      "q": [
+        "После выбора `My network` не появилась ссылка для других устройств",
+        "No link for other devices appeared after choosing `My network`"
+      ],
+      "a": [
+        "Программа ещё не перезапущена или не смогла определить локальный адрес. Нажмите `Restart`, а если ссылка не появилась, откройте в браузере локальный IP-адрес компьютера и порт 8765.",
+        "Ouroboros has not restarted yet, or local IP detection failed. Click `Restart`, and if no link appears, visit this machine’s local IP address on port 8765."
+      ]
+    },
+    {
+      "q": [
+        "На Windows не проходит быстрая настройка входящего SSH",
+        "Windows quick setup for incoming SSH fails"
+      ],
+      "a": [
+        "Настройки системы блокируют запрос прав администратора или изменён путь ключей SSH. Нажмите `Copy commands` и выполните скопированные команды в PowerShell от имени администратора.",
+        "System policy blocks administrator access or SSH uses custom key settings. Click `Copy commands` and run them in PowerShell as administrator."
+      ]
+    }
+  ],
+  "rel": ["phone", "circles", "data", "help"],
+  "keys": [
+    "консоль, локальная сеть, веб-доступ, тоннель, удалённый сервер, без интерфейса",
+    "tunnel, remote web, daemon, self-hosted, shell access, console mode"
+  ]
+}

@@ -203,32 +203,23 @@ def test_a_sleepers_own_row_reads_through_its_job_once_granted_and_its_grant_ope
                                                                                                tmp_path, by_hand):
     """On the row the queue itself holds, at the moment a worker builds the return's start (the grant issued, the loop
     not yet at it): the view comes from a job, told to read with that row's grant. Asleep without a grant the job is
-    told nothing; and the grant of a sleep opens no Pause of the owner's, pressed after the look."""
-    import time
-
-    from ouroboros import budget_pause, memory_view as mv, memory_view_job as job, owner_pause
+    told nothing; and the grant of a sleep opens no Pause of the owner's."""
+    from ouroboros import budget_pause, owner_pause
+    from tests._memory_view_context import start_view_facts
 
     class Done(Exception):
         pass
 
-    def held(task, *, look_saw_open=False):
-        with monkeypatch.context() as patch:
-            patch.setattr(job, "JOBS_SINCE", time.time())
-            patch.setattr(job, "LAST_JOB", {})
-            if look_saw_open:
-                patch.setattr(job, "_paused", lambda *_a: False)
-            return vars(job.held_view(work.root, task, mv.view_spec_for_task(task, work.root))).get("_job") or {}
-
     work, seen = Sleeper(main_call, monkeypatch, tmp_path), {}
     work.sleeps()
     asleep = {"id": "task-one", "type": "task", "chat_id": 0, "root_task_id": "task-one"}
-    assert "captured_here" in held(asleep), "asleep, no grant: no job reads"
+    assert "captured_here" in start_view_facts(monkeypatch, work.root, asleep), "asleep, no grant: no job reads"
 
     def meanwhile():
         row = dict(work.workers.PENDING[0])
-        seen["granted"] = held(row)
-        owner_pause.install_fence(work.root, "task-one", request_id="pause-after-the-look")
-        seen["paused"] = held(row, look_saw_open=True)
+        seen["granted"] = start_view_facts(monkeypatch, work.root, row)
+        owner_pause.install_fence(work.root, "task-one", request_id="pause")
+        seen["paused"] = start_view_facts(monkeypatch, work.root, row)
         raise Done
 
     try:
