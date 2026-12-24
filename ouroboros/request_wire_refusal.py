@@ -300,8 +300,8 @@ def field_text(message: str, model: Any = "") -> str:
     ``claude-3.7-sonnet:thinking``), as no field is sent so; ``reasoning models``; and a path into the history
     (``messages[1].reasoning``)."""
     sent = str(model or "").lower().partition(":")[0]
-    runs = r"\b(?:reasoning|thinking)\s+models?\b|\b(?:messages|input)(?:[.\[]+\w+\]?)+|[\w./:-]+"
-    return re.sub(runs, lambda run: " " if re.search(r"\w-\w|\s|^(?:messages|input)[.\[]", run[0])
+    runs = r"(\b(?:reasoning|thinking)\s+models?\b|\b(?:body\.)?(?:messages|input)(?:[.\[]+\w+\]?)+)|[\w./:-]+"
+    return re.sub(runs, lambda run: " " if run[1] or re.search(r"\w-\w", run[0])
                   or run[0].strip(".:-").partition(":")[0] in (sent, sent.rsplit("/", 1)[-1]) else run[0], message)
 
 

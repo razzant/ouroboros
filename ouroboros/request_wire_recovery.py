@@ -940,7 +940,7 @@ def _optional_field_drops(payload, evidence, refused, value_implicated, *, carri
         if field in ("reasoning", NESTED_REASONING_FIELD):  # the tier's path, and a server's own name behind a router
             aliases |= {"reasoning.effort", "reasoning_effort", "include_reasoning", "reasoningeffort"}
         if refused:
-            implicated = refused in aliases
+            implicated = refused.removeprefix("body.") in aliases
         elif field in {"stream", "stream_options", "prompt_cache_key"} or carrierless:
             implicated = field in tokens or (field != "stream" and field.replace("_", ".") != field
                                              and field.replace("_", ".") in low)
