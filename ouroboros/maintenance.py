@@ -58,7 +58,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ouroboros import (body_git_store, delegate_capture_job, delegate_pending, delegate_result_taken, dialogue_word_index,
                        evidence_index_retry, historical_retirement, maintenance_jobs, maintenance_retirement,
                        plan_collection_job, record_compression, room_appearances, room_messages, store,
-                       store_checkpoint, subagent_metrics)
+                       store_checkpoint, subagent_metrics, task_store)
 from ouroboros.startup_historical_audit import _REPORT_BYTES, finish_maintenance_job, spawn_maintenance_job
 
 log = logging.getLogger(__name__)
@@ -382,6 +382,7 @@ JOBS: Dict[str, tuple] = {
     "room_messages": (room_messages.due, _resumable("room_messages", "ouroboros.room_messages")),  # dates the history
     "dialogue_words": (dialogue_word_index.due, _resumable("dialogue_words", "ouroboros.dialogue_word_index")),
     "hot_facts": (_hot_facts_due, _hot_facts_run),
+    "list_order": (task_store.list_order_due, _resumable("list_order", "ouroboros.task_store", "settle_list_order")),
     "ended_plan_asks": (plan_collection_job.due, plan_collection_job.run),
     "custody_trash": (_trash_due, _trash_run),  # before retirement: a removed drive's bytecode goes in the same pass
     "child_ref_promotion": (_promotion_due, _promotion_run),  # own lane; settlement keeps a drive it owes
