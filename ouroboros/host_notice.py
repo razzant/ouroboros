@@ -69,7 +69,8 @@ STEPS: Dict[str, str] = {
                             "Otherwise, choose a model with a larger window."),
     "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
                       "requirement."),
-    "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
+    "restore_kept_changes": ("Check that you still need the saved changes and resolve any clashes with your current files "
+                             "before running the Git command that comes with this message."),
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
@@ -577,6 +578,14 @@ def with_instruction(row: Mapping[str, Any], line: str) -> str:
     Details in the window)."""
     instruction = "" if _authored(row) else str(notice_of(row).get("instruction") or "").strip()
     return f"{line}\n\n{instruction}" if line and instruction else line
+
+
+def phrase_only(row: dict) -> dict:
+    """A delivery view without the typed notice (including its step, details and instruction)."""
+    if not (notice := notice_of(row)):
+        return row
+    return {**{key: value for key, value in row.items() if key != "notice"},
+            "text": str(notice.get("phrase") or row.get("text") or "")}
 
 
 def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, record_misses: bool = False,

@@ -15,8 +15,9 @@ import os
 import re
 import stat
 import unicodedata
+from contextlib import suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.machinery import all_suffixes
 from pathlib import Path
 import subprocess
@@ -28,6 +29,7 @@ from ouroboros.confined_files import native_name
 from ouroboros.git_observation import git_output_line, local_git_objects, merge_head_record, nul_git_rows
 from ouroboros.git_selection import BOOT_CHECKOUT_TIMEOUT_SEC
 from ouroboros.platform_layer import IS_WINDOWS
+from supervisor.git_ignore_transition import path_preview
 
 
 ABANDON_INTENT_CLEANUP = "replace_abandon_intent_cleanup_failed"
@@ -353,6 +355,43 @@ def inert_boot_stash(git, repo: Path, stash: str, landed: str | None) -> bool:
         return False
 
 
+@local_git_objects()
+def present_stash_files(git, repo: Path, stash: str) -> frozenset[bytes] | None:
+    """Exact names from the stash's untracked parent the checkout holds, ignored ones too; ``None`` is unknown."""
+    present = set()
+    try:
+        if len(_reader_git(git, "rev-parse", f"{stash}^@").splitlines()) > 2:
+            for raw in nul_git_rows(_reader_git(git, "ls-tree", "-r", "-z", "--name-only", f"{stash}^3")):
+                with suppress(FileNotFoundError, NotADirectoryError):
+                    (repo / os.fsdecode(raw)).lstat()
+                    present.add(raw)
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
+    return frozenset(present)
+
+
+def partial_apply_refusal(
+    before: frozenset[bytes] | None, after: frozenset[bytes] | None,
+) -> tuple[str, list[str] | None]:
+    """Compare around cleanup: failed apply can return files skipped by ``clean -fd`` and ``status``.
+
+    Keep the full Git path bytes as hex for JSON records; None means the inventory was unreadable.
+    """
+    if before is None or after is None:
+        return "Could not verify which untracked files the failed apply put back.", None
+    if not (left := sorted(after - before)):
+        return "", []
+    more = f" and {len(left) - 1} more" if len(left) > 1 else ""
+    preview = path_preview(left[0])
+    note = f"The failed apply put back files that cleanup did not remove: {preview}{more}."
+    if more or preview.endswith("…"):
+        note += (" For the exact Git paths see leftover_stash_paths_hex in this stash's "
+                 "managed_update_stash_restore_failed event in logs/supervisor.jsonl.")
+    return note, [path.hex() for path in left]
+
+
 def stash_recovery_command(stash_sha: str) -> str:
     """The exact command that puts a kept update stash back (Q1=C): the owner's instruction."""
     return f"git stash apply {stash_sha}"
@@ -388,6 +427,10 @@ class StashRestoreResult:
     def complete(self) -> bool:
         return self.status != "incomplete"
 
+    def as_recorded(self, stash_sha: str) -> "StashRestoreResult":
+        """The same facts before their transaction completes: past evidence, no command even if just proved."""
+        return replace(self, note=recorded_stash_note(stash_sha, self.note), manual_apply_safe=False)
+
 
 def stash_recovery_details(tx: Dict[str, Any], note: str) -> str:
     """Name the existing archive in recovery details even when Git put work back."""
@@ -408,6 +451,28 @@ def stash_restore_disclosure(tx: Dict[str, Any], result: StashRestoreResult) -> 
         elif result.manual_apply_safe and tx.get("stash_sha"):
             disclosure.update(stash_command=stash_recovery_command(str(tx["stash_sha"])), stash_interrupted=False)
     return disclosure
+
+
+boot_rollback_disclosure: ContextVar[Dict[str, Any]] = ContextVar("boot_rollback_disclosure")
+
+
+def with_rollback_disclosure(finalize: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """Add a finished rollback's fresh stash facts to the boot result; its doors return only ``(ok, message)``."""
+    token = boot_rollback_disclosure.set(facts := {})
+    try:
+        result = finalize()
+    finally:
+        boot_rollback_disclosure.reset(token)
+    return {**result, **facts} if result.get("rolled_back") is True else result
+
+
+def saved_rollback_disclosure(tx: Dict[str, Any]) -> Dict[str, Any]:
+    """What a finished rollback left for the restored process: its status, never the command it once proved safe."""
+    if tx.get("gate_blocked_reason") != "rollback_restart_pending":
+        return {}
+    note = recorded_stash_note(str(tx.get("stash_sha") or ""), str(tx.get("gate_blocked_detail") or ""))
+    saved = {"stash_note": note, "stash_restore_status": str(tx.get("stash_restore_status") or "")}
+    return {key: value for key, value in saved.items() if value}
 
 
 def rollback_incomplete(tx: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
