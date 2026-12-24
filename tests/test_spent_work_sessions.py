@@ -87,9 +87,12 @@ def test_a_spent_start_sends_nothing_and_blames_no_helper(tmp_path, monkeypatch)
         assert _start(registry)["status"] == "started" and len(engine.creates) == 1
 
 
-def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a_raise(tmp_path, monkeypatch):
-    """Through the worker body: the helper parks as on a refused first model call, unrun and safe to start again."""
-    from ouroboros import agent as agent_module, claudexor_daemon, subagents
+@pytest.mark.parametrize("calls_known", [True, False])
+def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a_raise(tmp_path, monkeypatch, calls_known):
+    """Through the worker body: no session goes out and the helper's own first model call meets the same limit, so its
+    loop takes the pause it took before: safe to start again, or, where a damaged ledger row makes the count of its
+    calls unknown for good, the exact one. A refusal that ended the body here would close such a helper instead."""
+    from ouroboros import agent as agent_module, claudexor_daemon, subagents, usage_store
     import ouroboros.subagent_runtime as runtime
     from tests._delegated_transport_shared import Engine
     from tests.test_model_slot_role_model import _enqueue_through_supervisor
@@ -98,8 +101,13 @@ def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a
     monkeypatch.setattr(agent_module.OuroborosAgent, "_log_worker_boot_once", lambda self: None)
     monkeypatch.setattr("ouroboros.agent.build_llm_messages", lambda **_kw: ([], {}))
     rounds = []
-    monkeypatch.setattr(agent_module, "run_llm_loop", lambda **kw: (
-        rounds.append(kw) or ("the session is out", {}, {"reasoning_notes": [], "tool_calls": []})))
+
+    def first_call(**kw):
+        rounds.append(str(kw["messages"]))
+        if calls_known:  # an unknown count is the loop's own exact pause, which never comes back here as this refusal
+            ua.reserve_attempt(ua.AttemptRequest(model="provider/main", provider="provider", reservation_usd=0.0))
+        return "the session is out", {}, {"reasoning_notes": [], "tool_calls": []}
+    monkeypatch.setattr(agent_module, "run_llm_loop", first_call)
     monkeypatch.setattr(runtime, "current_subagent_alternatives", lambda _exclude: [])
     pinned = _enqueue_through_supervisor(tmp_path / "sched", monkeypatch, executor="harness")
     monkeypatch.setattr(subagents, "route_health", lambda *_a, **_k: ("", ""))
@@ -113,6 +121,8 @@ def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a
                    "drive_root": str(drive), "budget_drive_root": str(drive)})
     _work(drive, "work-a")
     _spend(_scope(drive, "work-a", "work-a", "work-a"), 10.0)
+    if not calls_known:
+        (drive / usage_store.QUARANTINE_REL).write_text("{}\n", encoding="utf-8")
 
     def body():
         agent = agent_module.OuroborosAgent(agent_module.Env(repo_dir=repo, drive_root=drive))
@@ -120,13 +130,18 @@ def test_a_helper_of_a_spent_work_pauses_before_its_session_and_goes_out_after_a
         with ua.usage_scope(_scope(drive, "helper-a", "work-a", "work-a")):
             return agent._handle_task_scoped(dict(pinned))
 
-    [paused] = [event for event in body() if event["type"] == "budget_pause"]
+    events = body()
+    assert engine.creates == [] and len(rounds) == 1
+    assert "configured_session_startup_fault" in rounds[0] and "exhausted for" in rounds[0]
+    if not calls_known:
+        assert not [event for event in events if event["type"] in ("budget_pause", "budget_root_fence")]
+        return
+    [paused] = [event for event in events if event["type"] == "budget_pause"]
     limit = paused["resource_limit"]
     assert (limit["scope"], limit["root_task_id"], limit["replay_safe"]) == ("root", "work-a", True)
-    assert engine.creates == [] and rounds == []
     assert _raise(drive, "work-a", 15.0)["ok"]
     body()
-    assert len(engine.creates) == 1 and len(rounds) == 1
+    assert len(engine.creates) == 1 and "configured_session_started" in rounds[1]
 
 
 @pytest.mark.parametrize("who,scope", [("root", "global"), ("root", "root"), ("helper", "root")])
