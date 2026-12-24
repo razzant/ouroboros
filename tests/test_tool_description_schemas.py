@@ -39,9 +39,9 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     assert "answer" in lead and "answer_sha256" in lead and "summary" in lead
     assert "\n\n" + expected + "\n\n" in schema["function"]["description"]
     field = schema["function"]["parameters"]["properties"]["summary"]
-    assert field["description"].startswith("The gist, as this tool's description says; a held cause takes precedence.")
+    assert field["description"] == "The gist, as said above."
     # Fresh owner-source selection is explained at the held-draft offer, not on every request.
-    selector = {"type": "string", "description": "Exact offered retained or whole held response hash."}
+    selector = {"type": "string", "description": "The hash the host named for a whole reply of mine it keeps."}
     assert schema["function"]["parameters"]["properties"]["answer_sha256"] == selector
     if dialect == "openai_function":
         projected = LLMClient._sanitize_chat_completion_tools([schema])[0]["function"]
