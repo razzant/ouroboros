@@ -196,21 +196,23 @@ def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
 
 def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
     """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in). GigaChat's
-    launch token is access, not a choice: it stands here where nothing else serves, no key, saved or in that same
-    environment, and no Main on this computer; beside one it takes no role by itself (a model that names GigaChat still
-    runs on it)."""
+    launch token is access, not a choice: it stands here where nothing else serves, no key, built-in or named, saved or
+    in that same environment, and no Main on this computer; beside one it takes no role by itself (a model that names
+    GigaChat still runs on it)."""
     from ouroboros.settings_integrity import read_environ
 
     def serving(read: Reader, rows: tuple[dict, ...], launch: bool) -> list[tuple[str, str]]:
         return [(route.kind, route.connection) for route in connection_routes(rows)
                 if connection_configured(route, read, rows, launch=launch)]
 
-    read, rows = settings_view(settings)
-    keyed, environ = serving(read, rows, False), read_environ()
-    local_main = _text(read("USE_LOCAL_MAIN", "")).lower() in {"1", "true", "yes", "on"}
-    if keyed or local_main or serving(lambda key, default="": environ.get(key, default), (), False):
-        return keyed  # a raw document does not show the environment's keys; its reader merges them later
-    return serving(read, rows, True)
+    (read, rows), environ = settings_view(settings), read_environ()
+
+    def merged(key: str, default: Any = "") -> Any:  # the environment's, which a document's reader merges in later
+        return environ.get(key, default) if (value := read(key, None)) in (None, "") else value
+
+    beside = (_text(merged("USE_LOCAL_MAIN")).lower() in {"1", "true", "yes", "on"}
+              or serving(merged, (*rows, *connection_rows(environ.get(CONNECTIONS_KEY))), False))
+    return serving(read, rows, not beside)
 
 
 def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,

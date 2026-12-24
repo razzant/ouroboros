@@ -201,6 +201,11 @@ def test_a_launch_token_makes_only_the_built_in_gigachat_serve_and_is_never_show
     assert shown({"GIGACHAT_CREDENTIALS": "saved-key"}) == {"gigachat": (True, True, "settings")}
     off = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "default", "enabled": False}]}
     assert configured_connections(off) == [] and shown(off) == {"gigachat": (False, True, "environment")}
+    # The environment's key of a connection this document switched off serves nobody, so the token still does.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert configured_connections({}) == []
+    off = {CONNECTIONS_KEY: [{"kind": "anthropic", "name": "default", "enabled": False}]}
+    assert configured_connections(off) == [("gigachat", "")]
 
 
 def test_references_name_rows_whose_connection_cannot_serve():

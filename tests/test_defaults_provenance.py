@@ -807,11 +807,14 @@ def test_each_read_of_an_old_document_takes_the_access_of_its_own_environment(in
         assert _pool_targets(cfg.load_settings()) == ["gigachat::GigaChat-2-Max"]
         with settings_read_environ({}):
             assert _pool_targets(cfg.load_settings())[0] == SHIPPED[0]
-    # A key beside it in that environment keeps the review where it was before the token counted.
-    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
-    beside = _pool_targets(cfg.load_settings())
+    # A key beside it in that environment, built-in or named, keeps the review where it was before the token counted.
+    named = json.dumps([{"kind": "anthropic", "name": "one", "api_key": "k"}])
+    for beside in ({"OPENROUTER_API_KEY": "k"}, {"OUROBOROS_CONNECTIONS": named, "OUROBOROS_MODEL": "anthropic@one::m"}):
+        with settings_read_environ(beside):
+            before = _pool_targets(cfg.load_settings())
+        with settings_read_environ({**beside, "GIGACHAT_ACCESS_TOKEN": "k"}):
+            assert _pool_targets(cfg.load_settings()) == before and len(before) > 1
     monkeypatch.delenv("GIGACHAT_ACCESS_TOKEN")
-    assert beside == _pool_targets(cfg.load_settings()) and len(beside) > 1
     # Where a saved Main names GigaChat, the token alone decides whether it can review.
     _write(install, {"ANTHROPIC_API_KEY": "k", "OUROBOROS_MODEL": "gigachat::GigaChat-2-Max",
                      "OUROBOROS_REVIEW_MODELS": "openai/a,openai/b"})
@@ -1117,14 +1120,14 @@ def _review_rows(settings):
 
 
 def test_a_router_key_beside_a_chosen_direct_main_keeps_the_mains_provider_panel(install, monkeypatch):
-    from ouroboros.provider_models import compute_direct_review_models_fallback, provider_for_model
+    from ouroboros.provider_models import compute_direct_review_seats, provider_for_model
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-unrelated-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-present-key")
     _write(install, {"OUROBOROS_MODEL": "anthropic::claude-opus-5"})
     settings = cfg.load_settings()
-    panel = compute_direct_review_models_fallback("anthropic", "anthropic::claude-opus-5",
-                                                  settings["OUROBOROS_MODEL_LIGHT"])
+    panel = [model for _role, model in compute_direct_review_seats("anthropic", "anthropic::claude-opus-5",
+                                                                   settings["OUROBOROS_MODEL_LIGHT"])]
     assert _pool_targets(settings) == panel and {provider_for_model(model) for model in panel} == {"anthropic"}
     assert [row["effort"] for row in _review_rows(settings)] == ["high"]
     assert _task_start().settings["OUROBOROS_MODEL"] == "anthropic::claude-opus-5"

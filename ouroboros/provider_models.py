@@ -1017,21 +1017,12 @@ def normalize_builtin_choices(settings: dict, keys=None) -> str:
     return ""
 
 
-def compute_direct_review_models_fallback(
-    provider: str,
-    main_model: str,
-    light_model: str = "",
-) -> list[str]:
-    """Compile a direct-provider review panel from declarative role names."""
-    return [model for _role, model in compute_direct_review_seats(provider, main_model, light_model)]
-
-
 def compute_direct_review_seats(
     provider: str,
     main_model: str,
     light_model: str = "",
 ) -> list[tuple[str, str]]:
-    """The same panel as ``(role, model)`` seats, one per declared role: ``role`` is the owner slot a
+    """A direct provider's review panel as ``(role, model)`` seats, one per declared role: ``role`` is the owner slot a
     seat runs (``main``, or ``light`` for a Light of this provider), '' where the provider's shipped
     Light stands in, on Main's connection (a named Main's key pays for its whole panel)."""
     if provider not in DIRECT_PROVIDER_DEFAULTS:
