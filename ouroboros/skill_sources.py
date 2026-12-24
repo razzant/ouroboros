@@ -382,7 +382,7 @@ def sources_problem(settings: Dict[str, Any]) -> str:
     try:
         reasons = [why for _item, _row, why in _judged(_saved_items(settings.get(SOURCES_SETTING)) or []) if why]
     except SkillSourceError as exc:
-        return f"The saved list of sources can't be read, so no source is connected until it is repaired. {exc}"
+        return f"The saved list of sources can't be read, so none of its sources is connected until it is repaired. {exc}"
     return f"Some saved sources can't be used. They stay in the list, and the others work. {' '.join(reasons)}" if reasons else ""
 
 
