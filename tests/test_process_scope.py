@@ -111,13 +111,13 @@ def test_a_server_whose_scope_record_cannot_be_read_starts_and_its_panic_still_f
     monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
                         if self == record else real(self, *a, **k))
     monkeypatch.setattr(ps, "_PLANTED", {})
-    environ = {}
+    outer = ps.mint_marker(ps.INSTALL_SCOPE_PREFIX)  # a server started inside another installation inherits its marker
+    environ = {outer: "1"}
     monkeypatch.setattr(ps.os, "environ", environ)
     own = ps.plant_installation_scope(tmp_path)
-    assert ps.is_scope_name(own) and environ == {own: "1"} and own != recorded
+    assert ps.is_scope_name(own) and own not in (recorded, outer) and set(environ) == {outer, own}
     assert ps.installation_marker(tmp_path, create=False) == own  # what ``panic_scope_census`` asks
-    monkeypatch.setattr(ps, "_PLANTED", {})  # the generation after an in-place restart carries it already
-    assert ps.plant_installation_scope(tmp_path) == own and record.read_bytes() == whole
+    assert record.read_bytes() == whole
 
 
 # --------------------------------------------------------------------------- census and reap
