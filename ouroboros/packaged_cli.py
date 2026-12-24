@@ -18,7 +18,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from functools import partial
 from typing import Iterable, Sequence
@@ -44,6 +43,7 @@ from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, LaunchRoots, bind
 from ouroboros.launcher_bootstrap import (
     BootstrapContext, appimage_extracts_and_runs, bootstrap_repo, embedded_python_env,
 )
+from ouroboros.loopback_http import open_url
 from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV,
     IS_MACOS,
@@ -486,7 +486,7 @@ def _wait_for_ready(base_url: str, runtime: PackagedRuntime, *, explicit_url: bo
 
 def _request_json(url: str, *, timeout: float) -> dict:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with open_url(url, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.URLError as exc:
         raise PackagedCLIError(str(exc)) from exc

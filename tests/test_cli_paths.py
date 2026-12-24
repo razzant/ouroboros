@@ -243,7 +243,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
         posts.append(("ordinary", request.full_url, json.loads(request.data)))
         return io.BytesIO(b'{"task_id":"synthetic"}')
 
-    monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(cli, "open_url", urlopen)
     main = cli.main
     if route == "packaged":
         runtime = packaged_cli.PackagedRuntime(tmp_path / "bundle", tmp_path / "python", tmp_path,

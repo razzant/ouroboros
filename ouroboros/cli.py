@@ -18,6 +18,7 @@ import urllib.request
 from collections import OrderedDict
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
+from ouroboros.loopback_http import open_url
 from ouroboros.utils import json_dumps_utf8
 
 
@@ -96,7 +97,7 @@ class OuroborosHTTPClient:
             method=method.upper(),
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
+            with open_url(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             raise _http_error(exc, self.base_url) from exc
@@ -121,7 +122,7 @@ class OuroborosHTTPClient:
         req = urllib.request.Request(self.base_url + path, method="HEAD" if verify_only else "GET",
                                      headers={"Accept": "application/octet-stream"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with open_url(req, timeout=self.timeout) as resp:
                 if verify_only:
                     if (resp.headers.get("x-ouroboros-artifact-sha256") != verify_only["sha256"]
                             or resp.headers.get("Content-Length") != str(verify_only["size"])):
@@ -144,7 +145,7 @@ class OuroborosHTTPClient:
             data=json.dumps(body).encode("utf-8") if body is not None else None,
             method="POST" if body is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_url(req, timeout=timeout) as resp:
                 yield from _parse_sse_lines(resp)
         except urllib.error.HTTPError as exc:
             raw = _read_http_error(exc, self.base_url)
