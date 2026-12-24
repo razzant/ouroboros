@@ -361,9 +361,11 @@ def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
 
 def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
           builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None,
-          folder_waits: Optional[dict] = None, model_catalog: Optional[tuple] = None) -> Tuple[Any, ...]:
+          folder_waits: Optional[dict] = None, model_catalog: Optional[tuple] = None,
+          spend: Optional[dict] = None) -> Tuple[Any, ...]:
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` and
-    ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
+    ``authors`` and ``spend`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``,
+    ``observed_allowance``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.extension_routing import model_routing_catalog
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
@@ -377,7 +379,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
-        ("consciousness_allowance", observed_allowance(drive_root)),
+        ("consciousness_allowance", observed_allowance(drive_root) if spend is None else spend),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
@@ -452,9 +454,9 @@ class Publisher:
         direct, checkout = _direct_turns_source(), checkout_identities(builtin_dir)
         authors = live_presence_roots(self.drive_root)
         model_catalog = model_routing_catalog()
-        folder_waits: dict = {}
+        folder_waits, spend = {}, observed_allowance(self.drive_root)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
-                      authors=authors, folder_waits=folder_waits, model_catalog=model_catalog),
+                      authors=authors, folder_waits=folder_waits, model_catalog=model_catalog, spend=spend),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
         probed = ("stores", None) not in key and ("usage", None) not in key
         if (held is not None and probed and held.census_reusable and held.key == key
@@ -469,7 +471,7 @@ class Publisher:
         bindings = produced.pop("task_bindings") or {}
         roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
         # A read of the spend that landed since the probe may stand in this body: then the key is not its own.
-        verified = verified and ("consciousness_allowance", observed_allowance(self.drive_root)) in key
+        verified = verified and observed_allowance(self.drive_root) == spend
         with self._lock:
             self._generation += 1
             self.productions += 1
