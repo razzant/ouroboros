@@ -2,7 +2,7 @@
 // Optional questions let work continue under an assumption; required questions
 // wait. Both become records after settlement; confirmed routing becomes an ack.
 import { createQuizSubmission } from './quiz_submission.js';
-import { MAX_DECISION_COMMENT, MAX_QUIZ_OPTIONS } from './api_types.js';
+import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
 import { paintAttachmentOutcome } from './chat_attachments.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
@@ -1008,8 +1008,7 @@ export function createChatDecision({
             if (closeButton && record) { closeButton.remove(); changed = true; }
             else if (closeButton) closeButton.disabled = !answerable || Boolean(String(comment?.value || '').trim());
             if (comment) comment.disabled = !answerable;
-            if (send && comment) send.disabled = !answerable || !String(comment.value || '').trim()
-                || String(comment.value || '').length > MAX_DECISION_COMMENT;
+            if (send && comment) send.disabled = !answerable || !String(comment.value || '').trim();
             const reason = current.closed_reason || card.dataset.closedReason || '';
             if (state === 'closed' && reason) {
                 let line = card.querySelector('.chat-quiz-closed-reason');
@@ -1230,7 +1229,7 @@ export function createChatDecision({
         // A full withheld copy keeps the same geometry. setCardState disables the form until a current read
         // re-enables it, or gives its box to a recorded answer.
         else if (complete && (ANSWERABLE_QUIZ_STATES.includes(quiz.state) || (mirror?.needsValidation && quiz.state === 'unknown')))
-            commentField = appendQuestionReplyControls(card, quiz, { showToast, onDomWrite,
+            commentField = appendQuestionReplyControls(card, quiz, { onDomWrite,
                 submit: text => submitAnswer(card, quiz, null, text),
                 close: reason => submitAnswer(card, quiz, null, reason, setCardState, 'close') });
 

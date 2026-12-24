@@ -18,6 +18,11 @@ final class RuntimeClient {
 
     static String baseUrl() { return "http://localhost:" + port; }
 
+    /** A connection to this phone's own core. A Wi-Fi proxy set without exceptions takes even localhost, Panic included. */
+    static HttpURLConnection open(String url) throws java.io.IOException {
+        return (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
+    }
+
     /** The core took a command but did not confirm it: a Panic still stops, and it must not be resent. */
     static final class Unconfirmed extends java.io.IOException {
         Unconfirmed(String message, Throwable cause) { super(message, cause); }
@@ -38,7 +43,7 @@ final class RuntimeClient {
     }
 
     static JSONObject request(String path, String method, JSONObject payload) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl() + path).openConnection();
+        HttpURLConnection connection = open(baseUrl() + path);
         connection.setConnectTimeout(3000);
         connection.setReadTimeout(5000);
         connection.setRequestMethod(method);
