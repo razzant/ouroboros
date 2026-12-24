@@ -97,7 +97,7 @@ def test_only_informational_steps_tolerate_errors_and_report_missing_uploads():
         assert "outputs.artifact-url == ''" in warning["if"]
         assert "summary.outcome != 'success'" in warning["if"]
         assert "::warning::" in warning["run"] and "$GITHUB_STEP_SUMMARY" in warning["run"]
-    # The coverage decision, the lane manifest and the lane verdict tolerate nothing:
+    # The lane manifest and the lane verdict tolerate nothing:
     # there a failed step is the result.
     for jobname in ("ui-manifest", "ui-smoke"):
         job = _workflow("ui-browser.yml")["jobs"][jobname]
@@ -948,8 +948,9 @@ def _verdict(tmp_path, **results):
 @pytest.mark.parametrize("results, green, said", [
     ({}, True, []),
     ({"SHARD_RESULT": "failure"}, False, ["ui-shard: failure"]),
+    ({"MANIFEST_RESULT": "failure"}, False, ["ui-manifest: failure"]),
     ({"SHARD_RESULT": "skipped", "MANIFEST_RESULT": "skipped"}, False, ["ui-shard: skipped", "ui-manifest: skipped"]),
-], ids=["full-green", "shard-failed", "nothing-ran"])
+], ids=["full-green", "shard-failed", "manifest-failed", "nothing-ran"])
 def test_aggregator_verdict_is_green_only_when_every_job_was(tmp_path, results, green, said):
     code, stdout, summary = _verdict(tmp_path, **results)
     assert code == int(not green), stdout
