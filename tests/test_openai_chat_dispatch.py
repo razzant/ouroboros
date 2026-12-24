@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 from types import SimpleNamespace
 
@@ -437,17 +438,20 @@ def test_a_refused_part_of_a_tool_or_of_the_size_is_not_a_refused_form(monkeypat
     assert [(item["tools"][0]["type"], item["reasoning_effort"]) for item in captured] == [("custom", "medium")]
 
 
-def test_the_form_refused_by_its_own_path_needs_no_word_and_reasoning_goes_only_when_named(monkeypatch):
+@pytest.mark.parametrize(("own", "second", "forms"), [
+    (("Invalid value: 'custom'. Expected 'function'.", "tools[0].type", None),
+     ("function tools are not supported with this model", "tools"), ["custom", "function"]),
+    (("Missing required parameter: 'tools[0].function'.", "tools[0].function", "missing_required_parameter"),
+     ("'tools' is not supported with 'reasoning_effort' for this model", "tools"), ["custom", "function", "none"]),
+])
+def test_the_custom_form_is_refused_by_its_own_path_and_reasoning_goes_only_when_named(monkeypatch, own, second, forms):
     client = LLMClient(api_key="test")
     captured = _install_transport(monkeypatch, client, [
-        _DialectError("Invalid value: 'custom'. Expected 'function'.", param="tools[0].type", code=None),
-        _DialectError("function tools are not supported with this model", param="tools"),
-    ])
-    with pytest.raises(_DialectError, match="function tools are not supported"):
+        _DialectError(own[0], param=own[1], code=own[2]), _DialectError(second[0], param=second[1]), _text_response()])
+    with contextlib.nullcontext() if forms[-1] == "none" else pytest.raises(_DialectError):
         client.chat([{"role": "user", "content": "Use a tool."}], "openai::future-model-without-prefix",
                     tools=_tools(), reasoning_effort="medium")
-    assert [(item["tools"][0]["type"], item["reasoning_effort"]) for item in captured] == [
-        ("custom", "medium"), ("function", "medium")]
+    assert [item["tools"][0]["type"] if item["reasoning_effort"] == "medium" else "none" for item in captured] == forms
 
 
 def test_caller_physical_rail_blocks_none_without_reordering(monkeypatch):
