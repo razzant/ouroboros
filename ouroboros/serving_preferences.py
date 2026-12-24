@@ -16,6 +16,7 @@ Owner decisions 2026-12-05 (1A, 2B):
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -34,8 +35,8 @@ MAX_SERVING_PREFERENCES = 256
 PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
 UNREADABLE = "serving_preferences_unreadable"  # the store is there and says nothing: never "no preferences"
 UNREADABLE_WORDS = ("Saved provider preferences for OpenRouter can't be read, and they may limit who receives your messages, so "
-                    "nothing is sent there. Clear them in Dashboard › Costs › Provider preferences, or repair "
-                    "state/serving_preferences.json.")
+                    "no model is asked there. Clear them in Dashboard › Costs › Provider preferences and tell Ouroboros again "
+                    "what you still want, or repair state/serving_preferences.json.")
 
 log = logging.getLogger(__name__)
 
@@ -131,10 +132,15 @@ def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]
         kept = lambda entry: _owners(entry) or not _usable(entry)  # noqa: E731
         entries = dict(sorted(entries.items(), reverse=True, key=lambda item: (
             kept(item[1]), "" if kept(item[1]) else str(item[1].get("updated_at") or "")))[:MAX_SERVING_PREFERENCES])
+    key = str(path.resolve(strict=False))
+    if not entries:  # nothing saved is no file: an empty one could still be damaged and hold every route
+        with contextlib.suppress(OSError):  # another process reads it just now (Windows): then it is emptied below
+            path.unlink(missing_ok=True)
+            _MEMO.pop(key, None)
+            return
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": SCHEMA_VERSION, "routes": entries}
     atomic_write_json(path, payload, trailing_newline=True, fsync=True)  # a power loss must not empty it: unread, it holds the route
-    key = str(path.resolve(strict=False))
     try:
         _MEMO[key] = (_stat_sig(path.stat()), copy.deepcopy(entries))
     except OSError:

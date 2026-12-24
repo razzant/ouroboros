@@ -760,7 +760,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             const resp = await apiFetch(`/api/route-preferences?route=${encodeURIComponent(route)}`, { method: 'DELETE' });
             const body = await resp.json().catch(() => ({}));
             if (!resp.ok) throw new Error(body?.error || `Could not clear preference (HTTP ${resp.status}).`);
-            if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences);
+            if (Array.isArray(body?.route_preferences)) renderRoutePreferences(body.route_preferences, body.route_preferences_error);
             else loadCosts();
         } catch (error) {
             if (errEl) { errEl.textContent = String(error?.message || error || 'Could not clear preference.'); errEl.hidden = false; }

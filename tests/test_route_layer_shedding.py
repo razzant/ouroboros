@@ -481,7 +481,7 @@ def unread(request, isolated_root):
         path.write_text(whole[:-4] if request.param == "damaged" else "", encoding="utf-8")
     elif request.param == "not read":
         spoil.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
-                      if self == path and path.stat().st_ino == spoiled else real(self, *a, **k))
+                      if self == path and path.exists() and path.stat().st_ino == spoiled else real(self, *a, **k))
     else:
         path.write_text(whole.replace('"schema_version":1', '"schema_version":2'), encoding="utf-8")
     sp._MEMO.clear()
@@ -568,7 +568,7 @@ def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can
         assert unread.path.read_bytes() == before
         assert client.delete("/api/route-preferences", params={"route": "*"}).json()["route_preferences"] == []
         assert "route_preferences_error" not in client.get("/api/cost-breakdown").json()
-    assert json.loads(unread.path.read_bytes()) == {"schema_version": 1, "routes": {}}
+    assert not unread.path.exists(), "nothing saved is no file that could be unreadable again"
 
 
 @pytest.mark.parametrize("later", [
