@@ -28,9 +28,11 @@ cached snapshots, without network and without writing (the Skills list read stay
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import pathlib
+import stat
 import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -308,40 +310,52 @@ def parse_hub_tree(root: pathlib.Path) -> Dict[str, Any]:
 
 
 def _skill_folders(root: pathlib.Path, problems: List[str]) -> Iterable[pathlib.Path]:
+    """The skill folders of a tree: the root itself, else its folders up to two levels down, then ``.agents/skills``.
+    A folder that cannot be read is a named problem, never an empty one, and costs its neighbours nothing."""
+    from ouroboros.skill_loader import _mode
     from ouroboros.skill_sources import standard_skill_dirs
 
-    def has_manifest(path: pathlib.Path) -> bool:
-        return (path / "SKILL.md").is_file() or (path / "skill.json").is_file()
+    named: set[pathlib.Path] = set()
 
-    def listed(folder: pathlib.Path) -> List[pathlib.Path]:  # unreadable: a named problem, never an empty folder
+    def read(folder: pathlib.Path, reading: Callable[[], Any]) -> Any:
         try:
-            return sorted(p for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
+            return reading()
         except OSError as exc:
-            problems.append(f"{folder.relative_to(root).as_posix()}: could not be read ({exc.strerror or exc})")
-            return []
+            if not named & {folder, root}:  # once each, and nothing under a root that is itself closed
+                named.add(folder)
+                name = "this folder" if folder == root else folder.relative_to(root).as_posix()
+                problems.append(f"{name}: could not be read ({exc.strerror or exc})")
+            return None
+
+    def has_manifest(folder: pathlib.Path) -> bool:
+        return bool(read(folder, lambda: any(stat.S_ISREG(_mode(folder / name)) for name in ("SKILL.md", "skill.json"))))
+
+    def listed(folder: pathlib.Path) -> List[pathlib.Path]:
+        found = read(folder, lambda: sorted(p for p in folder.iterdir() if not p.name.startswith(".")))
+        return [p for p in found or [] if stat.S_ISDIR(read(p, functools.partial(_mode, p)) or 0)]
+
+    def skills_in(folder: pathlib.Path) -> List[pathlib.Path]:
+        return [child for child in listed(folder) if has_manifest(child)]
 
     if has_manifest(root):
         yield root
         return
-    for child in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        if child.name in _SKIP_DIRS:
-            continue
-        nested = [child] if has_manifest(child) else sorted(
-            p for p in child.iterdir() if p.is_dir() and not p.name.startswith(".") and has_manifest(p))
-        yield from nested
-    yield from standard_skill_dirs(root, listdir=listed)
+    for child in listed(root):
+        if child.name not in _SKIP_DIRS:
+            yield from [child] if has_manifest(child) else skills_in(child)
+    yield from standard_skill_dirs(root, skills_in=skills_in)
 
 
 def parse_plain_tree(root: pathlib.Path, *, repo_name: str = "",
                      digest_of: Optional[Callable[..., str]] = None) -> Dict[str, Any]:
     """Snapshot of a plain skills repository or folder: every folder with a manifest is a skill, the first
     folder of a name wins and a later one is a problem naming both paths (``digest_of`` reads each release)."""
-    from ouroboros.skill_loader import _sanitize_skill_name
+    from ouroboros.skill_loader import _no_folder, _sanitize_skill_name
 
     entries: List[Dict[str, Any]] = []
     problems: List[str] = []
     seen: Dict[str, str] = {}
-    if not root.is_dir():
+    if _no_folder(root):
         return {"format": "plain", "entries": [], "categories": [], "official": {}, "problems": ["folder is missing"]}
     for folder in _skill_folders(root, problems):
         manifest = read_manifest(folder)
