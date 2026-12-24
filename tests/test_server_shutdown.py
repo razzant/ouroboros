@@ -2356,6 +2356,7 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
     monkeypatch.setattr(server, "has_startup_ready_provider", lambda _s: True)
     monkeypatch.setattr(server, "_supervisor_thread", None)
     monkeypatch.setattr(server, "_supervisor_error", "stale")
+    server.BOOT.reset()
     monkeypatch.setattr(server, "threading", SimpleNamespace(Thread=_Thread, Event=threading.Event))
     server._supervisor_stop.set()
     try:

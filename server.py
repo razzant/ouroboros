@@ -215,9 +215,9 @@ def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: 
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
-    """Start the supervisor once when runtime providers become available."""
+    """Start the supervisor once when runtime providers become available. A failed boot stays failed until a restart."""
     global _supervisor_thread, _supervisor_error, _bootstrap_ok, _supervisor_starts
-    if not has_startup_ready_provider(settings):
+    if not has_startup_ready_provider(settings) or BOOT.phase() == "failed":
         return False
     with _readiness_lock:  # the live check, this generation's claim on readiness and its start: one step (#5136)
         if ((_supervisor_thread and _supervisor_thread.is_alive()) or _exit_signalled.is_set()
@@ -1126,12 +1126,12 @@ async def lifespan(app):
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
         lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set) if live else (lambda: None)
-    _supervisor_error = unread_settings() or None  # a start's failure, said on the page; a later settings save clears it
-    startup_provider_ready = has_startup_ready_provider(settings) and not _supervisor_error
+    BOOT.fail(unread := unread_settings())  # no work on limits nobody chose, until a restart reads them ("": they were read)
+    startup_provider_ready = has_startup_ready_provider(settings) and not unread
     starts = _supervisor_starts
     if not startup_provider_ready:  # readiness follows the store's publication (store_switch.when_ready below)
         _supervisor_init_done.set()
-        log.warning(_supervisor_error or "No supported provider or local routing configured. Supervisor not started.")
+        log.warning(unread or "No supported provider or local routing configured. Supervisor not started.")
 
     boot = SimpleNamespace(host_service_task=None, host_service_server=None, host_service_listener=ExitStack(),
                            peer_door_task=None, peer_door_server=None, peer_door_listener=ExitStack(),
@@ -1164,7 +1164,7 @@ async def lifespan(app):
                 if live:
                     server_boot.recover_dialogue(lifespan_drive_root, REPO_DIR)
                 with _readiness_lock:  # a supervisor a settings save started meanwhile owns readiness (#5136)
-                    if _supervisor_starts == starts and not _supervisor_error:
+                    if _supervisor_starts == starts and not unread:
                         _supervisor_ready.set()
         elif not body_stop.is_set():
             _start_supervisor_if_needed(settings)

@@ -739,6 +739,7 @@ def test_the_generation_thread_itself_waits_for_the_extensions_event(monkeypatch
     monkeypatch.setattr(srv, "_run_supervisor", lambda _settings, *, body_stop: entered.set())
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
     monkeypatch.setattr(srv, "_supervisor_thread", None)
+    srv.BOOT.reset()
     srv._extensions_ready.clear()
     try:
         assert srv._start_supervisor_if_needed({}) is True
@@ -1176,14 +1177,19 @@ def test_a_start_over_settings_that_cannot_be_read_starts_no_work_and_says_why(b
         config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
     else:
         config.SETTINGS_PATH.mkdir()
+    began = []
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
-    monkeypatch.setattr(srv, "_start_supervisor_if_needed", lambda *_a: pytest.fail("work began on limits nobody chose"))
+    monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: began.append("work on limits nobody chose"))
     with TestClient(srv.app) as client:
         boot = _wait(lambda: (doc := _health(client)["boot"])["phase"] == "failed" and doc)
-        assert unread_settings() in boot["error"] and "settings.json" in boot["error"]
+        assert boot["error"] == unread_settings() and "settings.json" in boot["error"]
         assert client.get("/api/onboarding").status_code == 204
-        state = client.get("/api/state").json()
-        assert (state["supervisor_ready"], state["supervisor_error"]) == (False, unread_settings())
+        assert client.get("/api/state").json()["supervisor_ready"] is False
+        # Repaired, then saved in the page: this start pinned the access from the defaults, so only a restart begins work.
+        (config.SETTINGS_PATH.unlink if left == "damaged" else config.SETTINGS_PATH.rmdir)()
+        config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5}', encoding="utf-8")
+        assert unread_settings() == "" and srv._start_supervisor_if_needed({}) is False
+    assert began == []
 
 
 def test_providerless_boot_does_not_prepare_a_transport(boot_app, monkeypatch, fresh_bus):
