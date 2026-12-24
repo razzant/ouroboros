@@ -237,10 +237,12 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     function summary(record, source, view) {
         if (!isPortal(record) || !view.observedOutcome) return view;
         // Main's copy of an ending states its phase and cause: it does not carry every fact the host read them from. The
-        // page's own line, in its reader's language, stands where it read the same outcome and found the cause itself.
+        // page's own line, in its reader's language, stands where it read the same outcome and found the cause itself: a
+        // sentence that only says there is none to name yields to the host's.
         const { phase: told, cause } = endsWork(source) && source.completion_notice || {};
         const observedOutcome = observePortalOutcome(record, source, told || view.observedOutcome);
-        const own = told === view.observedOutcome && view.activityPreview;
+        const own = told === view.observedOutcome && view.activityPreview
+            && !['cause_unrecorded', 'reason_undescribed'].some((code) => view.activityPreview.startsWith(taskReasonPhrase(code).replace(/\.$/, '')));
         return { ...view, observedOutcome, ...(view.terminal ? taskPresentation(observedOutcome, toldNobody(view)) : {}),
             ...(observedOutcome === told && !own && cause !== undefined ? { activityPreview: cause } : {}) };
     }

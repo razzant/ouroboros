@@ -343,8 +343,12 @@ test('a portal keeps its own words for an ending it reads as the host does, and 
     applyPayload({ language: 'ru', english: false, revision: 1, entries: { [`${CODE_PREFIX}task.cause.provider_unavailable`]: { text: said } } });
     const stopped = { status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' }, execution: { status: 'cancelled', reason_code: 'cancelled' } },
         completion_notice: { neutral: false, detail: byAgent, phase: 'cancelled', cause: byAgent, undescribed: [], salvage: '' } };
-    // The copy's axes name a silent provider, so the page says it in the reader's language; who stopped a work they do not name.
-    for (const [extra, line] of [[{}, said], [stopped, byAgent]]) {
+    const wrapUp = 'Stopped from the app (Wrap up).', unanswered = { status: 'failed', reason_code: '',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'owner_requested_finalization' } },
+        completion_notice: { neutral: false, detail: wrapUp, phase: 'cancelled', cause: wrapUp, undescribed: [], salvage: '' } };
+    // The copy's axes name a silent provider, so the page says it in the reader's language; who stopped a work they do not
+    // name, nor that a Wrap up went unanswered: "no description yet" is no words of its own.
+    for (const [extra, line] of [[{}, said], [stopped, byAgent], [unanswered, wrapUp]]) {
         const f = fixture();
         try {
             f.frame(startedAudit);
