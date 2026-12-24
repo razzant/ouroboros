@@ -62,7 +62,9 @@ def joined(framed: Iterable[Frame]) -> Iterator[str]:
     listed, elements, fields = None, 0, 0
     for name, text in framed:
         if name == listed and text is not None:
-            yield ("," if elements else "") + text
+            if elements:
+                yield ","
+            yield text  # itself, never a joined copy: one conversation can be most of the view
             elements += 1
             continue
         head = ("]" if listed is not None else "") + ("," if fields else "{") + json.dumps(name) + ":"
@@ -409,7 +411,11 @@ def main() -> None:
     request, rendered = json.loads(request), []
     def sent(snapshot: mv.MemoryViewSnapshot) -> Iterator[Frame]:
         for name, text in frames(snapshot):
-            out.write(name.encode("ascii") + (b"" if text is None else b"\t" + text.encode("utf-8")) + b"\n")
+            out.write(name.encode("ascii"))
+            if text is not None:
+                out.write(b"\t")
+                out.write(text.encode("utf-8"))
+            out.write(b"\n")
             yield name, text
 
     try:
