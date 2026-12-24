@@ -22,7 +22,7 @@ from typing import Iterator
 # deleted, maybe right now). Never ``observability/``, and never the Project shelves an owner
 # Reset set aside (``projects/.before-reset-*``): they are the owner's record now, no writer
 # of ours works there and nothing automatic removes from them.
-ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results", "opened_files")
+ATOMIC_TEMP_DIRS = ("state", "logs", "memory", "projects", "task_results")
 _ATOMIC_TEMP_PRUNED = (("state", "headless_tasks"), ("state", "review_checkouts"), ("state", "cx"),
                        ("state", "custody_trash"))
 
@@ -67,6 +67,7 @@ def atomic_temp_path(path: pathlib.Path, *, tag: str = "") -> pathlib.Path:
 
 def _atomic_temp_candidates(root: pathlib.Path) -> Iterator[pathlib.Path]:
     yield from root.glob(".*.tmp.*")
+    yield from root.glob("opened_files/.*.tmp.*")  # beside the copies; what stands inside their folders is a person's
     pruned = {root.joinpath(*parts) for parts in _ATOMIC_TEMP_PRUNED}
     for rel in ATOMIC_TEMP_DIRS:
         for current, dirs, files in os.walk(root / rel):  # never follows a symlinked directory

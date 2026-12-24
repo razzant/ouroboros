@@ -1,6 +1,6 @@
 # 3. Web UI Pages & Buttons
 
-I serve desktop, browser, Docker, Telegram, phone and Linux fallback with one build-free SPA: rooms, composer, cards, widgets, dashboard, files, extensions, settings. DESIGN.md: visuals. CLIENT_CONTRACT.md: semantics. Only the host decides placement, outcome, receipts, liveness. What a person edits after Open in the desktop app is in `data/opened_files/`.
+I serve desktop, browser, Docker, Telegram, phone and Linux fallback with one build-free SPA: rooms, composer, cards, widgets, dashboard, files, extensions, settings. DESIGN.md: visuals. CLIENT_CONTRACT.md: semantics. Only the host decides placement, outcome, receipts, liveness. A chat document edited after Open is in `data/opened_files/` or Downloads.
 
 ```
 web/modules/ — selected browser modules (all §3; other owners noted; live list: `module_map`)

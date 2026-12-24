@@ -544,15 +544,19 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         syncLayer(false);
     }
     listen(window, 'ouro:page-shown', (event) => watchPanes(event?.detail?.page === 'files'));
+    listen(window, 'focus', () => { if (panesShown()) void noticeChangedElsewhere(); });
     if (appState?.activePage === 'files') watchPanes(true);
 
-    // A draft kept (owner 2026-11-03) began from `editorOriginal`: shown again, Files says if the file changed meanwhile.
+    // Shown again or back in front, Files reads the open file anew: another program may have saved it meanwhile (Open
+    // externally hands over the file itself). Its new text takes the old one's place; a draft kept (owner 2026-11-03), which
+    // began from `editorOriginal`, stays, and the page says that the file changed under it.
     async function noticeChangedElsewhere() {
         const { editorPath: path, editorOriginal: original } = state;
-        if (!state.editorDirty || state.editorIsNew || !path) return;
+        if (state.editorIsNew || state.editorSaving || !path) return;
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
-        if (!data || state.editorPath !== path || state.editorOriginal !== original || !state.editorDirty) return;
-        if (!data.is_text || data.truncated || (data.content || '') !== original) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
+        if (!data || state.editorPath !== path || state.editorOriginal !== original || (data.is_text && (data.content || '') === original)) return;
+        if (state.editorDirty) showStatus('This file changed after this draft began; Save replaces those changes.', 'warn');
+        else await loadFile(state.selectedPath, true).catch(showError);
     }
 
     // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
@@ -603,9 +607,9 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         }
     }
 
-    async function loadFile(path) {
+    async function loadFile(path, again = false) {
         // The file already in the editor, its draft as it was (on the list alone, its row reopens it).
-        if (state.selectedPath === path && state.editorPath) {
+        if (!again && state.selectedPath === path && state.editorPath) {
             showPane('file', previewEl);
             return;
         }
@@ -648,7 +652,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             shown.readOnly = why.length > 0;
         }
         setPreview(shown);
-        showPane('file', previewEl);
+        if (!again) showPane('file', previewEl);
     }
 
     async function downloadFile(path, { openExternal = false } = {}) {
@@ -859,14 +863,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         renderList();
     });
 
-    newFileBtn.addEventListener('click', async () => {
-        if (!(await canLeaveEditor())) return;
-        createNewFile({ force: true });
-    });
-
-    newDirBtn.addEventListener('click', () => {
-        createDirectory().catch(showPathError);
-    });
+    newFileBtn.addEventListener('click', async () => { if (await canLeaveEditor()) createNewFile({ force: true }); });
+    newDirBtn.addEventListener('click', () => createDirectory().catch(showPathError));
 
     // A new file's draft is dropped whole: nothing was written, so nothing is asked.
     discardBtn.addEventListener('click', () => {

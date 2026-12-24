@@ -241,9 +241,9 @@ test('files opened from chat have their row as soon as a copy stands, counted or
         const drawn = mount.querySelector('[data-storage-place="opened_files"]');
         const button = drawn?.querySelector('[data-opened-files]');
         if (button) await mount.querySelector('[data-storage-places]').fire('click', { target: button });
-        const panel = mount.querySelector('[data-storage-panel]').hidden;
+        const panel = mount.querySelector('[data-storage-panel]').hidden, disks = mount.querySelectorAll('.storage-disk').length;
         storage.destroy();
-        return [drawn?.textContent, Boolean(button), panel];
+        return [drawn?.textContent, Boolean(button), panel, disks];
     };
     const counted = { ...savedCount('2026-11-01T16:12:00Z', []).count, places: [place] };
     for (const bridge of [null, api]) {
@@ -254,10 +254,12 @@ test('files opened from chat have their row as soon as a copy stands, counted or
         assert.deepEqual([button, text.includes('data/opened_files')], [Boolean(bridge), !bridge], 'the button leads there, elsewhere the folder is named');
     }
     assert.deepEqual(shown, [['']], 'the folder of them all');
+    assert.equal((await row({ count: counted, opened_files: false }, api))[0], undefined, 'counted then, all gone since');
     // Opened since the last count, or before any: the row all the same. Nothing opened: no row, and no folder promised.
     for (const count of [undefined, null]) {
-        const [text, button, hidden] = await row(count === null ? { count } : {}, api);
+        const [text, button, hidden, disks] = await row(count === null ? { count } : {}, api);
         assert.match(text, /unknown[\s\S]*after you last opened it\. · Not measured yet\./);
+        assert.equal(disks, 1, 'the free space of the disk is said once');
         assert.deepEqual([button, hidden], [true, false]);
         assert.equal((await row({ ...(count === null ? { count } : {}), opened_files: false }, api))[0], undefined);
     }

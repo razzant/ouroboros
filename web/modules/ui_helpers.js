@@ -139,7 +139,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
     const api = shellBridgeApi(window);
     const bridge = api?.download_file_to_downloads;
     if (bridge) {
-        const result = await bridge(url, filename, Boolean(openExternal));
+        const result = await bridge(canShowOpenedFiles() ? browserUrl || url : url, filename, Boolean(openExternal));  // see openViaHostBridge
         if (!result?.ok) {
             return bridgeRefusalFallback(url, new Error(result?.error || 'desktop download failed'), browserUrl, toast);
         }

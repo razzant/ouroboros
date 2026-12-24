@@ -185,7 +185,7 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
     const helpersFrom = imports.at(-1).index + imports.at(-1)[0].length;
     vm.runInContext(source.slice(helpersFrom, source.indexOf('\nexport function filesPageTemplate')), context);
     for (const part of [/    const unsavedPath = [^\n]+/, /    function markUnsaved\(\) \{[\s\S]+?\n    \}/,
-        /    function updateEditorActions\(\) \{[\s\S]+?\n    \}/, /    async function loadFile\(path\) \{[\s\S]+?\n    \}/]) vm.runInContext(source.match(part)[0], context);
+        /    function updateEditorActions\(\) \{[\s\S]+?\n    \}/, /    async function loadFile\(path, again = false\) \{[\s\S]+?\n    \}/]) vm.runInContext(source.match(part)[0], context);
     const open = async (data) => {
         Object.assign(context.state, { selectedPath: '', editorPath: '' });
         reply = { path: 'server.log', display_path: '/home/me/server.log', size: 9, is_text: true, ...data };

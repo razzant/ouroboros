@@ -117,6 +117,21 @@ def test_whatever_stands_beside_a_copy_keeps_it_and_is_read_once_a_term(shell, m
     assert _prune(shell, days_later=0) == _prune(shell, days_later=6) == (0, 1) and read == []
 
 
+def test_a_document_saved_while_the_cleanup_reads_it_stays(shell, monkeypatch):
+    """An editor saves by putting a new file under the old name: the bytes just read are no longer the ones there."""
+    copy = pathlib.Path(shell.api.open_file_with_default_app(REPORT, "report.docx")["path"])
+    digest = desktop_files._digest
+
+    def overtaken(path):
+        read = digest(path)
+        (path.parent / "saving").write_bytes(b"my words")
+        os.replace(path.parent / "saving", path)
+        return read
+
+    monkeypatch.setattr(desktop_files, "_digest", overtaken)
+    assert _prune(shell) == (0, 1) and copy.read_bytes() == b"my words"
+
+
 def test_what_cannot_be_read_or_is_not_ours_is_never_taken_for_unchanged_or_changed(shell, monkeypatch):
     copy = pathlib.Path(shell.api.open_file_with_default_app(REPORT, "report.docx")["path"])
     (shell.data / "opened_files" / "My empty folder").mkdir()

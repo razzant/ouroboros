@@ -3184,6 +3184,10 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             page.locator(".files-entry").filter(has_text="sample.txt").click()
             editor = page.get_by_role("textbox", name="File contents", exact=True)
             expect(editor).to_have_value("Original file contents\nSecond line\n")
+            # Nothing typed yet: back from another program that saved the file, the page shows what stands in it now.
+            fixture["content"]["sample.txt"] = "Corrected in another program\n"
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+            expect(editor).to_have_value("Corrected in another program\n")
             editor.fill("Draft kept across pages")
             status = page.locator("#files-preview-status")
 

@@ -340,14 +340,14 @@ function barHtml(response, now) {
 
 function placesHtml(response, now, deletedShown = {}) {
     const rowsOf = (places) => placeRows({ places }, response.retention_days ?? 7, response.removers, now);
-    const count = response?.count, counted = count ? rowsOf(count.places) : [];
-    // Files opened since this count, or before any, have their row all the same.
+    // Files opened since this count, or before any, have their row all the same; with the last of them it goes.
+    const count = response?.count, counted = (count ? rowsOf(count.places) : []).filter((row) => row.id !== 'opened_files' || response.opened_files !== false);
     if (response?.opened_files && !counted.some((row) => row.id === 'opened_files')) counted.push(...rowsOf([{ id: 'opened_files', group: 'work', bytes: null, unmeasured: true }]));
     if (!counted.length && !count) return '';
     const rows = groupRows(counted).flatMap((group) => [...group.members].sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1)));
     const middle = Math.ceil(rows.length / 2);
     const deleted = deletedProjectsHtml(count, { placeLabel: (id) => fmt(words({ id }).label), shown: deletedShown, now });
-    return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${diskHtml(response, now)}`;
+    return `<div class="storage-folders">${[rows.slice(0, middle), rows.slice(middle)].map((half) => `<ul>${half.map(memberHtml).join('')}</ul>`).join('')}</div>${deleted}${count ? diskHtml(response, now) : ''}`;
 }
 
 export const freeOf = (response) => response?.free || { state: 'idle', groups: [], run: null, error: null, done: 0, total: 0, pool: null };

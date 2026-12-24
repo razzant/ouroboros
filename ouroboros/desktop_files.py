@@ -55,9 +55,13 @@ def _digest(path: pathlib.Path) -> str:
 
 
 def _unchanged(path: pathlib.Path, digest: str) -> Optional[bool]:
-    """Whether a file still holds the bytes delivered; None when it cannot be read now (another program keeps it)."""
+    """Whether a file still holds the bytes delivered; None when it cannot be read now (another program keeps it). One
+    saved over while it was read here is not the file that was read."""
     try:
-        return stat.S_ISREG(path.lstat().st_mode) and _digest(path) == digest
+        before = path.lstat()
+        same = stat.S_ISREG(before.st_mode) and _digest(path) == digest
+        after = path.lstat()
+        return same and (before.st_ino, before.st_mtime_ns, before.st_size) == (after.st_ino, after.st_mtime_ns, after.st_size)
     except OSError:
         return None
 

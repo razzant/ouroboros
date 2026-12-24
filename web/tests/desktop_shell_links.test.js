@@ -484,6 +484,11 @@ test('an open an older shell refuses degrades to the copy-link handoff; one that
         globalThis.window = bridgeRefusalWindow({ show_file() {}, open_file_with_default_app: failed, download_file_to_downloads: failed }, copied);
         for (const ask of [openViaHostBridge, downloadViaHostBridge]) await assert.rejects(ask('/api/tasks/t/artifacts/a.png', 'a.png'), /nothing was saved/);
         assert.deepEqual(copied, []);
+        // So it is asked at the document's own address: the other follows the Files folder and may lead nowhere by now.
+        const asked = [], answers = async (url) => { asked.push(url); return { ok: true }; };
+        globalThis.window = bridgeRefusalWindow({ show_file() {}, open_file_with_default_app: answers, download_file_to_downloads: answers }, copied);
+        for (const ask of [openViaHostBridge, downloadViaHostBridge]) await ask('/api/files/download?path=a.png', 'a.png', { browserUrl: '/api/tasks/t/artifacts/a.png' });
+        assert.deepEqual(asked, ['/api/tasks/t/artifacts/a.png', '/api/tasks/t/artifacts/a.png']);
         globalThis.window = bridgeRefusalWindow({ download_file_to_downloads: async () => ({ ok: false, error: 'unsupported path' }) }, copied);
         const host = toastDocument();
         globalThis.document = host.doc;
