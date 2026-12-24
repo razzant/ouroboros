@@ -676,7 +676,7 @@ def _unattributed_failure(facts: Mapping[str, Any]) -> str:
     carried = "a request with an image" if images == 1 else f"a request with {images} images"
     if (facts.get("status") or 0) >= 500:
         return f"hit a server error on {carried}, not known to be the cause"
-    return f"refused {carried} and did not say which" if images > 1 else ""
+    return f"refused {carried}" if images > 1 else ""
 
 
 def refusal_words(facts: Mapping[str, Any]) -> str:
@@ -1156,9 +1156,10 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     dispatch. None when that is no such refusal (``image_refusal``) or the retry could
     not leave the host: the round then recovers exactly as before. Otherwise the retry's
     ``(message, cost)``. Auto and Inline only: Caption and Off never send pixels.
-    Left out are the images not known to pass on this route; when each is, a refusal leaves
-    out all of them and a server failure earns no retry. A 404 speaks for the route, no
-    endpoint of it takes such a request any more: all go. What is left out is task memory,
+    Left out are the images not known to pass on this route, or all of them: when each is
+    known, when a 404 speaks for the route (no endpoint of it takes such a request any more),
+    and when a number of images it never answered since may be the reason, not the newest one,
+    which the mind has just opened to see. What is left out is task memory,
     ephemeral while the retry runs: the projection replaces only it (Auto: a caption from
     a route that did not refuse it, else a marker; Inline: a marker) and quotes the
     provider. The retry re-measures the fit and
@@ -1179,9 +1180,11 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
 
     route, images, answered = image_route_key(*binding), refusal.pop("digests"), usage.get(ANSWERED_IMAGES_KEY) or {}
     known = () if refusal["status"] == 404 else answered.get(route) or ()
+    if refusal["status"] < 500 and any(
+            item.get("new") and item["status"] < 500 and len(known) < item["images"]
+            for item in (usage.get(REFUSED_IMAGES_KEY) or {}).get(route, {}).values()):
+        known = ()  # an earlier refusal here had more images than this route has answered with since
     new = images.difference(known)
-    if not new and refusal["status"] >= 500:
-        return None
     left_out = new or images
     facts = {**refusal, "via": "main", "model": str(ctx.active_model or ""), "images": len(images),
              "new": bool(new) if known else None}

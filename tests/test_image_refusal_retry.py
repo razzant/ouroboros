@@ -7,13 +7,13 @@ a 5xx once the ordinary same-request retries used their whole attempt budget,
 earns ONE retry in the same round on the same model, route, account and output
 reserve, with only the images that route has not answered with yet projected as text
 (Auto: a caption from a route that did not refuse them, else a marker; Inline: a
-marker). When it has answered with each, a refusal leaves out all of them and a server
-failure earns no retry. Success keeps that memory for the rest of the task, never on
-disk; failure keeps both errors and learns nothing. Auth, quota, rate limits, policy,
-context overflow, deadlines and unknown outcomes never earn it.
-A VLM or caption refusal is remembered the same way
-without a retry, and a route that refused an image is not offered it again; the mind may
-still ask it about one image alone when the refusal was not certainly that image's own.
+marker). When it has answered with each, when a 404 speaks for the route or when their
+number may be the reason, all of them go. Success keeps that memory for the rest of the
+task, never on disk; failure keeps both errors and learns nothing. Auth, quota, rate
+limits, policy, context overflow, deadlines and unknown outcomes never earn it.
+A VLM or caption refusal is remembered the same way without a retry, and a route that
+refused an image is not offered it again; the mind may still ask it about one image alone
+when the refusal was not certainly that image's own.
 
 Every provider call here is a real physical attempt of its own final candidate
 (reservation, sealing, the dispatch predicate, the ledger): only the provider's
@@ -487,7 +487,7 @@ def test_an_image_the_route_answered_with_stays_when_a_new_one_is_refused(root, 
     assert loop._call_round_model(ctx)[0] is not None
     assert provider.sent == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]  # one repeat, and A is still seen
     assert _left_out(ctx) == {DIGEST_C}
-    assert "with 2 images and did not say which; this one was new since its last answer (HTTP 400" in provider.texts[-1]
+    assert "with 2 images; this one was new since its last answer (HTTP 400" in provider.texts[-1]
     [event] = _events(root, "image_refusal_retry")
     assert (event["request_images"], event["left_out_images"], event["new_since_last_answer"]) == (2, 1, True)
     assert "with 2 images" in progress[0] and "1 of them (new since its last answer)" in progress[0]
@@ -503,7 +503,22 @@ def test_a_refusal_over_images_that_all_passed_before_leaves_out_all_of_them(roo
     provider.answer = _refuse_images()
     assert loop._call_round_model(ctx)[0] is not None
     assert provider.sent == [{DIGEST_A, DIGEST_B}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_B}
-    assert provider.texts[-1].count("did not say which; none of them was new since its last answer") == 2
+    assert provider.texts[-1].count("with 2 images; none of them was new since its last answer") == 2
+
+
+def test_a_limit_on_the_number_of_images_does_not_hide_each_newest_one(root):
+    """A route that takes two at most refuses the third whatever it shows. The first time the new image is left out;
+    the second time their number may be the reason, so all go and the page opened next is seen."""
+    third, fourth = "data:image/png;base64,RERERA==", "data:image/png;base64,RUVFRQ=="
+    provider, ctx = _answered_with(root, IMAGE_A, IMAGE_B)
+    provider.answer = lambda _n, images: _ProviderError(400, "At most 2 images") if len(images) > 2 else "ok"
+    shown = [IMAGE_A, IMAGE_B]
+    for ctx.round_idx, (url, seen) in enumerate([
+            (IMAGE_C, {DIGEST_A, DIGEST_B}), (third, set()), (fourth, {vr._url_digest(fourth)})], 2):
+        shown.append(url)
+        ctx.messages = _messages(*shown)
+        assert loop._call_round_model(ctx)[0] is not None and provider.sent[-1] == seen
+    assert _left_out(ctx) == {DIGEST_A, DIGEST_B, DIGEST_C, vr._url_digest(third)}
 
 
 def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(root):
@@ -513,30 +528,25 @@ def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(
     ctx.messages = _messages(IMAGE_A, IMAGE_C)
     assert loop._call_round_model(ctx)[0] is not None
     assert provider.sent == [{DIGEST_A, DIGEST_C}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_C}
-    assert provider.texts[-1].count("with 2 images and did not say which (HTTP 404") == 2  # neither is called new
+    assert provider.texts[-1].count("with 2 images (HTTP 404") == 2  # neither is called new
 
 
-@pytest.mark.parametrize("known,outcome", [((IMAGE_A, IMAGE_C), "no retry"), ((IMAGE_A,), "answered")],
+@pytest.mark.parametrize("known,seen", [((IMAGE_A, IMAGE_C), set()), ((IMAGE_A,), {DIGEST_A})],
                          ids=["all-known", "one-new"])
-def test_a_spent_server_failure_leaves_out_only_an_image_not_known_to_pass(root, monkeypatch, known, outcome):
-    """A server that fails on images it answered with before failed; it said nothing about them."""
+def test_a_spent_server_failure_is_answered_without_an_image_and_blames_none(root, monkeypatch, known, seen):
+    """A server whose image part broke while its text part lives (a local one started again without its projector)
+    still answers. Which image it was, or whether any, nobody knows, and the words say so."""
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", CAPTIONER)
     progress: list = []
     provider, ctx = _answered_with(root, *known, progress=progress)
     provider.answer = _refuse_images(lambda: _ProviderError(503, "upstream overloaded", "server_error"), only=DIGEST_C)
     ctx.messages = _messages(IMAGE_A, IMAGE_C)
-    msg = loop._call_round_model(ctx)[0]
     both = {DIGEST_A, DIGEST_C}
-    if outcome == "no retry":  # the round recovers like any other failure, and the images come back as pixels
-        assert msg is None and all(images == both for images in provider.sent)
-        assert provider.captions == [] and _events(root, "image_refusal_retry") == [] and progress == []
-        provider.answer, ctx.round_idx = (lambda _n, _images: "ok"), 3
-        assert loop._call_round_model(ctx)[0] is not None and provider.sent[-1] == both and not _left_out(ctx)
-    else:
-        assert msg is not None and provider.sent == [both] * (len(provider.sent) - 1) + [{DIGEST_A}]
-        assert provider.captions == [CAPTIONER] and _left_out(ctx) == {DIGEST_C}
-        assert "not known to be the cause; this one was new since its last answer (HTTP 503" in provider.texts[-1]
-        assert "not known to be the cause (HTTP 503" in progress[0]
+    assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx) == both - seen
+    assert provider.sent == [both] * (len(provider.sent) - 1) + [seen]
+    words = f"not known to be the cause; {'this one' if seen else 'none of them'} was new since its last answer (HTTP 503"
+    assert provider.texts[-1].count(words) == len(both - seen)
+    assert "not known to be the cause (HTTP 503" in progress[0]
 
 
 def test_the_mind_may_ask_about_one_image_of_a_refused_group_alone(root, monkeypatch):
@@ -548,13 +558,16 @@ def test_the_mind_may_ask_about_one_image_of_a_refused_group_alone(root, monkeyp
     assert loop._call_round_model(ctx)[0] is not None and provider.sent == [{DIGEST_A, DIGEST_B}, frozenset()]
     assert _left_out(ctx) == {DIGEST_A, DIGEST_B}
     usage = ctx.accumulated_usage
-    assert provider.texts[-1].count("refused a request with 2 images and did not say which (HTTP 400") == 2
+    assert provider.texts[-1].count("refused a request with 2 images (HTTP 400") == 2
 
-    def ask(url, **answer):
+    def ask(url, model=MAIN, **answer):
         calls = _record_vlm_calls(monkeypatch, **answer)
-        return calls, vision._vlm_query(_vlm_ctx(_accumulated_usage=usage), "Describe.", image_url=url, model=MAIN)
+        return calls, vision._vlm_query(_vlm_ctx(_accumulated_usage=usage), "Describe.", image_url=url, model=model)
 
     assert ask(IMAGE_A) == ([MAIN], "the picture shows a cat")
+    assert ask(IMAGE_A, model="")[0] == [MAIN]  # no route named and no other left
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", CAPTIONER)
+    assert ask(IMAGE_A, model="")[0] == [CAPTIONER]  # a route that has refused nothing goes first
     # A caption is Main's own choice of a route: it never sends the image back to the one that refused the group.
     assert vr.refusal_check(usage, [DIGEST_A])(MAIN) and not vr.refusal_check(usage, [DIGEST_A], alone=True)(MAIN)
     # Asked alone and refused: now it is this image's own refusal, and only this image's.
@@ -571,7 +584,7 @@ def test_a_refused_query_blames_an_image_only_when_it_carried_no_other(root):
     usage: dict = {}
     vr.record_image_refusal(usage, MAIN, [DIGEST_A, DIGEST_B], {"status": 400})
     assert vr.refusal_check(usage, [DIGEST_A], alone=True)(MAIN) == ""
-    assert "a request with 2 images and did not say which" in vr.refusal_check(usage, [DIGEST_A, DIGEST_B])(MAIN)
+    assert "refused a request with 2 images (" in vr.refusal_check(usage, [DIGEST_A, DIGEST_B])(MAIN)
     # One screenshot named in two forms, the transcript's and the prepared one, is still the only image of its call.
     vision._vlm_failure(_vlm_ctx(_accumulated_usage=usage), "VLM_ANALYSIS_FAILED", _child_image_refusal(MAIN), MAIN,
                         [{"url": IMAGE_C}, {"url": URL}])
