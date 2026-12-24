@@ -6,6 +6,7 @@ import json
 import logging
 import pathlib
 import re
+import threading
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 
 # The address of the ONE from-scratch git tree a work's cooperative helpers share, on the work's first record.
 SHARED_WORKSPACE = "shared_workspace"
+_MINT_LOCK = threading.Lock()  # helpers of one response are scheduled at once: the first mints, the others find its tree
 
 
 @dataclass(frozen=True)
@@ -743,7 +745,8 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
 
 
 def _coop_error(why: str) -> str:
-    return f"⚠️ COOP_WORKSPACE_ERROR: {why}; pass write_root explicitly or schedule read-only children."
+    return (f"⚠️ COOP_WORKSPACE_ERROR: {why}; pass write_root explicitly (any Git folder with a commit) or schedule "
+            "read-only children.")
 
 
 def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
@@ -817,7 +820,8 @@ def resolve_cooperative_write_root(
 
         if get_allow_mutative_subagents("external_workspace"):
             key = str((metadata or {}).get("root_task_id") or getattr(ctx, "task_id", "") or "").strip()
-            shared = ensure_cooperative_shared_root(ctx, key, admit)
+            with _MINT_LOCK:
+                shared = ensure_cooperative_shared_root(ctx, key, admit)
             if isinstance(shared, str) and shared.startswith("⚠️"):
                 return "", caller_profile, shared
             effective = shared

@@ -74,6 +74,22 @@ def test_a_later_wave_finds_the_first_waves_files_through_the_published_tool(pla
     assert wave(FIRST + "-other") != built, "another work with the same first letters builds in its own folder"
 
 
+def test_helpers_of_one_response_share_the_first_ones_folder(place, monkeypatch):
+    """``schedule_subagent`` calls of one response run at once: one folder is made, none is made to be removed."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ouroboros import genesis_project
+    from ouroboros.tools.control_delegation import resolve_cooperative_write_root
+
+    mint, minted = genesis_project.provision_genesis_project, []
+    monkeypatch.setattr(genesis_project, "provision_genesis_project", lambda **kwargs: minted.append(1) or mint(**kwargs))
+    with ThreadPoolExecutor(4) as pool:
+        answers = {pool.submit(resolve_cooperative_write_root, _worker(place, FIRST), "external_workspace", "", "",
+                               {"root_task_id": FIRST}) for _ in range(4)}
+    [root] = {answer.result()[0] for answer in answers}
+    assert _folders(place) == [Path(root).name] and len(minted) == 1
+
+
 def test_two_workers_at_once_keep_one_folder_and_remove_the_unused_one(place, monkeypatch):
     from ouroboros import genesis_project
 
