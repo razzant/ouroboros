@@ -141,13 +141,15 @@ def test_terminal_evidence_keeps_patch_named_files_and_ignored_listing_then_rele
     (area / "new_test.py").write_bytes(b"print(1)\n")
     (area / ".cache").mkdir()
     (area / ".cache" / "out.bin").write_bytes(b"\x00\x01")
+    (area / "tools").mkdir()
+    (area / "tools" / "pyvenv.cfg").write_text("home = /usr/bin\n")  # an environment by its marker, not by its name
     (area / rc.EVIDENCE_DIRNAME).mkdir()
     (area / rc.EVIDENCE_DIRNAME / "log.txt").write_text("pytest: 1 failed\n")
     evidence = rc.capture_seat_evidence(data, "task", "op-1")
     assert evidence["status"] == "retained" and not area.exists()
     assert "A\tnew_test.py" in evidence["changed"]
     assert all(".review-drive" not in row for row in evidence["changed"])  # host evidence is not reviewer work
-    assert evidence["ignored_not_retained"] == [".cache/"]
+    assert evidence["ignored_not_retained"] == [".cache/", "tools/"]
     assert [row["path"] for row in evidence["named_evidence"]] == [f"{rc.EVIDENCE_DIRNAME}/log.txt"]
     patch = pathlib.Path(evidence["evidence_dir"], "delta.patch").read_bytes()
     assert b"new_test.py" in patch and b"f.txt" not in patch  # the subject itself is not the reviewer's delta

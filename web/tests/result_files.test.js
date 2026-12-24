@@ -276,11 +276,11 @@ test('the typed capture gap keeps earlier rows out of the ordinary limit even wi
 test('a file left out of the result is named in the Files row, what tools leave behind is not', () => {
     const record = { groupId: TASK, items: [] };
     const manifest = { kind: 'workspace_patch_manifest', name: 'workspace_patch.json', size: 10, status: 'ready',
-        left_out: [...Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: 'why' })),
-            { path: '**/__pycache__/', files: 40, reason: 'env/cache directory' }], left_out_total: 13 };
+        left_out: [...Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: 'why', ...(index === 1 && { files: 2 }) })),
+            { path: '**/__pycache__/', files: 40, reason: 'env/cache directory', tools: true }], left_out_total: 13 };
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
     const html = render(record.items[0].resultArtifacts);
-    assert.match(html, /Not included in the result: a&lt;b&gt;\.env, big1\.bin, .*big7\.bin, … 4 more<\/span>/);
+    assert.match(html, /Not included in the result: a&lt;b&gt;\.env, big1\.bin \(2 files\), .*big7\.bin, … 4 more<\/span>/);
     assert.match(html, /title="[^"]*big8\.bin: why/);
     assert.doesNotMatch(html, /__pycache__/);
     const caches = [{ ...manifest, left_out: manifest.left_out.slice(-1), left_out_total: 1 }];

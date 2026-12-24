@@ -215,18 +215,18 @@ def test_every_skipped_file_is_named_and_what_tools_leave_is_one_row_with_its_co
     repo = _genesis_repo(tmp_path / "repo")
     _files(repo, "src/feature.py", *(f"part{i:02}.env" for i in range(60)),
            *(f"node_modules/pkg{i:02}/index.js" for i in range(12)), *(f"out/part{i}.tmp" for i in range(9)),
-           "src/__pycache__/m.pyc", "tests/__pycache__/m.pyc", ".DS_Store")
+           "src/__pycache__/m.pyc", "tests/__pycache__/m.pyc", ".DS_Store", "export/orders.rdb")
     rows, manifest = write_workspace_patch_artifacts(repo, tmp_path / "artifacts", task={})
     said = format_patch_exclusions(manifest)
-    assert "84 file(s) EXCLUDED" in said and "more (see" not in said
+    assert "85 file(s) EXCLUDED" in said and "more (see" not in said
     assert all(f"part{i:02}.env (dotenv secret)" in said for i in range(60))
-    for kind in ("node_modules/ (12 files: env/cache directory)", "**/*.tmp (9 files: junk artifact)",
-                 "**/__pycache__/ (2 files: env/cache directory)", ".DS_Store (1 file: junk artifact)"):
+    for kind in ("node_modules/ (12 files: env/cache directory)", "out/*.tmp (9 files: junk artifact)",
+                 "**/__pycache__/ (2 files: env/cache directory)", ".DS_Store (junk artifact)", "export/orders.rdb (junk artifact)"):
         assert kind in said, kind
     [row] = [row for row in rows if row["kind"] == "workspace_patch_manifest"]
-    assert (len(row["left_out"]), row["left_out_total"]) == (54, 64)  # fifty of the files, every kind
+    assert (len(row["left_out"]), row["left_out_total"]) == (53, 65)  # fifty of the files, every kind of tools' own
     assert {"path": "part00.env", "reason": "dotenv secret"} in row["left_out"]
-    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory"} in row["left_out"]
+    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory", "tools": True} in row["left_out"]
 
 
 def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
@@ -239,9 +239,12 @@ def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
     assert old["exclude_rules_version"] == 4
     said = format_patch_exclusions(old)
     for name in (".env (dotenv secret)", ".envoy.yaml (dotenv secret)", "app.env.ts (dotenv secret)",
-                 "notes.tmp (1 file: junk artifact)", "env/ (1 file: env/cache directory)", "node_modules/ (12 files: "):
+                 "notes.tmp (junk artifact)", "env/ (env/cache directory)", "node_modules/ (12 files: "):
         assert name in said, name
     assert sum(row.get("files", 1) for row in left_out_rows(old)) == 17
+    # A look-alike that version called junk keeps its own name: it is the very file a reader may be missing.
+    held = {"untracked_excluded": [{"path": path, "reason": f"junk artifact: {path}"} for path in ("src/appendonlydir_a.py", "src/b_coverage.xml")]}
+    assert [row["path"] for row in left_out_rows(held)] == ["src/appendonlydir_a.py", "src/b_coverage.xml"]
 
 
 @pytest.mark.parametrize("name,kept", [

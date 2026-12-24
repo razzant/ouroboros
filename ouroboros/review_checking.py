@@ -690,7 +690,8 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
             _git(area, "diff", "--binary", *compare, env=env, stdout=output)
         changed = _out(_git(area, "diff", "--name-status", *compare, env=env))
         listing = _git(area, "ls-files", "--ignored", "--directory", *untracked, env=env)
-        ignored = (os.fsdecode(raw) for raw in listing.stdout.split(b"\0") if raw)
+        # Git's own list knows folders by name; an environment found by its marker is named beside them.
+        ignored = [*(os.fsdecode(raw) for raw in listing.stdout.split(b"\0") if raw), *(f"{folder}/" for folder in environments)]
     return {"after_tree": after, "patch_sha256": _sha(patch), "patch_bytes": patch.stat().st_size,
             "listing_warning": listing_warning, "patch_retained": True,
             "changed": changed.splitlines(), "ignored_not_retained": [p for p in ignored if pathlib.PurePosixPath(p).parts[0] not in excluded]}

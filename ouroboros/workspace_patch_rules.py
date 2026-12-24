@@ -433,11 +433,12 @@ def saved_file_paths(manifest):
 
 
 def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
-    """What this capture left out by its rules, as a reader needs it named: each file with its reason, then what tools
-    leave behind (their own folders, temporary and system files) one row for each kind with its number of files
-    (``files``), named by its place or, found in several, by its pattern. From the reasons the capture recorded,
-    whichever version wrote them: nothing is decided again. ``held``: files that came as their own results."""
-    held, files, kinds = set(held), [], {}
+    """What this capture left out by its rules, as a reader needs it named: each file with its reason, temporary files
+    of one kind in one folder as one row with their number (``files``), then what tools leave behind (``tools``: their
+    own folders, system files) one row for each kind, named by its place or, found in several, by its pattern. From the
+    reasons the capture recorded, whichever version wrote them: nothing is decided again. ``held``: files that came as
+    their own results."""
+    held, kinds = set(held), {}
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in (manifest or {}).get(key) or ():
             path, reason = (item.get("path"), item.get("reason") or "") if isinstance(item, dict) else (item, "")
@@ -446,21 +447,24 @@ def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
                 continue
             store = next((reason[len(prefix):] for prefix in (_TOP_LEVEL_STORE, _NESTED_STORE)
                           if reason.startswith(prefix)), "")
+            name, kind, place = path.rsplit("/", 1)[-1], path, path
             if store:
                 at = f"/{path}".find(f"/{store}/")
-                kind, place, why = f"{store}/", path if at < 0 else path[:at + len(store)] + "/", "env/cache directory"
+                kind, reason = f"**/{store}/", "env/cache directory"
+                place = path if at < 0 else path[:at + len(store)] + "/"
             elif reason.startswith(_JUNK):
-                name = path.rsplit("/", 1)[-1]
-                kind = name if name in _JUNK_NAMES else "*" + (pathlib.PurePosixPath(name).suffix or name)
-                place, why = path, "junk artifact"
-            else:
-                files.append({"path": path, "reason": reason})
-                continue
-            row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": why})
+                reason = "junk artifact"
+                if name in _JUNK_NAMES:
+                    kind = f"**/{name}"
+                elif name.endswith(_JUNK_SUFFIXES):
+                    kind = f"{path[:-len(name)]}*{pathlib.PurePosixPath(name).suffix or name}"
+            row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": reason})
             row["places"].add(place)
             row["files"] += 1
-    return files + [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else f"**/{kind}",
-                     "files": row["files"], "reason": row["reason"]} for kind, row in kinds.items()]
+    rows = [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else kind, "reason": row["reason"],
+             **({"files": row["files"]} if row["files"] > 1 else {}), **({"tools": True} if kind.startswith("**/") else {})}
+            for kind, row in kinds.items()]
+    return sorted(rows, key=lambda row: "tools" in row)
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:
@@ -493,7 +497,7 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
 
     lines = []
     if excluded:  # every one, however many: a list cut by count once hid the one file that mattered
-        names = [f"{row['path']} ({row['files']} file{'s'[:row['files'] != 1]}: {row['reason']})" if "files" in row else
+        names = [f"{row['path']} ({row['files']} files: {row['reason']})" if "files" in row else
                  f"{row['path']} ({row['reason']})" if row["reason"] else row["path"] for row in excluded]
         lines.append(f"⚠️ {sum(row.get('files', 1) for row in excluded)} file(s) EXCLUDED from this patch by capture "
                      f"policy: {'; '.join(names)}. "

@@ -178,15 +178,16 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// What the host left out of the result by its rules. The person hears of files; what tools leave behind (rows with a
-// count of files) stays in the reply and in the manifest.
+// What the host left out of the result by its rules. The person hears of files; what tools leave behind (their
+// folders, system files) stays in the reply and in the manifest.
 function leftOutHtml({ rows, total }) {
-    const files = rows.filter((row) => !row.files);
+    const files = rows.filter((row) => !row.tools);
+    const name = (row) => artifactNameText(String(row.path)) + (row.files ? ` (${fileCountText(row.files)})` : '');
     if (!files.length) return '';
-    const names = files.slice(0, RESULT_FILE_ROWS).map((row) => artifactNameText(String(row.path)));
+    const names = files.slice(0, RESULT_FILE_ROWS).map(name);
     const more = files.length - names.length + total - rows.length;
     if (more > 0) names.push(fmt('… {count} more', { count: number(more) }));
-    const reasons = files.map((row) => `${artifactNameText(String(row.path))}: ${row.reason}`).join('\n');
+    const reasons = files.map((row) => `${name(row)}: ${row.reason}`).join('\n');
     return `<span class="md-li" title="${escapeHtmlAttr(reasons)}">${escapeHtml(
         fmt('Not included in the result: {names}', { names: names.join(', ') }))}</span>`;
 }
