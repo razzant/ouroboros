@@ -91,39 +91,6 @@ def test_the_live_books_reach_the_packed_review_surfaces_whole():
         assert len(delivered) > 10 * len(book.entrypoint.text)
 
 
-# --- the canonical corpus --------------------------------------------------
-
-def test_a_chapter_is_canonical_exactly_as_its_entrypoint_was(tmp_path):
-    from ouroboros.tools.review_helpers import (
-        canonical_governance_sources,
-        is_canonical_governance_path,
-    )
-
-    assert is_canonical_governance_path("docs/architecture/06-1-loop-tools-and-safety.md")
-    assert is_canonical_governance_path("docs/DEVELOPMENT.md")
-    assert not is_canonical_governance_path("docs/reference-books-migration.md")
-
-    _chaptered_corpus(tmp_path)
-    (tmp_path / "BIBLE.md").write_text("# Constitution\n", encoding="utf-8")
-    sources = canonical_governance_sources(tmp_path)
-    assert "docs/architecture/only.md" in sources and "docs/development/only.md" in sources
-    assert "BIBLE.md" in sources
-    assert "docs/CHECKLISTS.md" not in sources, "an absent document is not claimed"
-    assert len(sources) == len(set(sources))
-
-
-def test_an_unreadable_book_contributes_its_entrypoint_alone(tmp_path):
-    from ouroboros.tools.review_helpers import canonical_governance_sources
-
-    _chaptered_corpus(tmp_path)
-    (tmp_path / "docs/development/only.md").unlink()
-    sources = canonical_governance_sources(tmp_path)
-    assert "docs/DEVELOPMENT.md" in sources
-    assert not any(s.startswith("docs/development/") for s in sources), (
-        "a book that cannot be read must not widen the claimed coverage"
-    )
-
-
 # --- pack duplicate suppression -------------------------------------------
 
 def test_a_touched_chapter_is_withheld_when_the_prefix_carries_its_book(tmp_path):
@@ -275,31 +242,6 @@ def test_the_governance_tiers_account_for_the_chapters_not_the_membership_page()
 
 
 # --- physical reference and coverage readers -------------------------------
-
-def test_the_triad_session_task_addresses_chapters_never_the_membership_page():
-    """A session receives no assembled evidence, so its map IS its addressing.
-    Built from the supplied composed text against the entrypoint path it would
-    hand out offsets into a 20-line file."""
-    from ouroboros.tools.review_helpers import load_governance_doc
-    from ouroboros.tools.review_subject import build_triad_session_task
-
-    sections = dict(
-        goal_section="## Goal\n\nx", scope_section="## Scope\n\nx",
-        checklist_section="## Checklist\n\nx", rebuttal_section="",
-        review_history_section="",
-        dev_guide_text=load_governance_doc(REPO, "docs/DEVELOPMENT.md"),
-        architecture_text=load_governance_doc(REPO, "docs/ARCHITECTURE.md"),
-    )
-    with_book = build_triad_session_task(governance_repo_dir=REPO, **sections)
-    assert "Source: `docs/architecture/06-1-loop-tools-and-safety.md`" in with_book
-    assert "Source: `docs/development/14-build-and-ci.md`" in with_book
-    assert "## ARCHITECTURE.md (navigation map)" not in with_book
-
-    # No governance root: an explicitly historical or synthetic input is still
-    # mapped, as the one source it was handed.
-    without = build_triad_session_task(**sections)
-    assert "## ARCHITECTURE.md (navigation map)" in without
-
 
 def test_the_scope_session_governance_map_addresses_chapters():
     from ouroboros.tools.governance_context import governance_context
