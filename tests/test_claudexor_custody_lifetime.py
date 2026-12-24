@@ -179,7 +179,7 @@ def test_cancel_and_timeout_kill_spares_the_daemon_beside_kept_services(tmp_path
 
 @_POSIX
 def test_stop_and_sparing_refuse_a_row_whose_live_identity_does_not_match(tmp_path, monkeypatch):
-    """A live pid under a daemon row is not a daemon: the recorded command hash must match."""
+    """A live pid under a daemon row is not a daemon: the recorded birth must be this process's."""
     import ouroboros.config as config_mod
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
@@ -191,7 +191,7 @@ def test_stop_and_sparing_refuse_a_row_whose_live_identity_does_not_match(tmp_pa
             tmp_path, pid=stranger.pid, cmd=["sleep"], purpose=claudexor_daemon.CUSTODY_PURPOSE,
             scope="daemon",
         )
-        entry["fingerprint"]["cmd_sha256"] = "0" * 64
+        entry["fingerprint"] = {**process_custody.process_fingerprint(os.getpid()), "cmd_sha256": "0" * 64}
         process_custody._rewrite_ledger(tmp_path, [entry])
         assert process_custody.live_daemon_root_pids(tmp_path) == set()
         assert process_custody.stop_ledgered_processes(
