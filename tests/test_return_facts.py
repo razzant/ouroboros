@@ -117,6 +117,14 @@ def test_activity_elsewhere_gives_facts_and_this_rooms_own_rows_are_not_told(tmp
                "trace_refs": {"forced_finalization": {"control_reason": "deadline", "source": "host"}}},
      "Stopped (cut off, nobody stopped it) {when} (The task could not get a usable model answer, so it could not finish.)"),
     ("finished", {"status": "completed"}, "Done {when}"),
+    # What Main leaves to the card this block leaves to the reader it names; what a Done really lacks stays beside it.
+    ("remarks", {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}, "objective": {
+        "status": "pass", "warnings": ["receipt_absent"], "warning": "receipt_absent"}}}, "Done {when}"),
+    ("delivered", {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final",
+                   "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_bound": True, "attempt": 1},
+                   "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}}},
+     "Done {when} (The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were "
+     "stored.)"),
 ])
 def test_an_ended_work_says_who_or_what_ended_it_beside_my_humans_word(tmp_path, place, task_id, stored, said):
     """A cut-off, my human's Stop and an agent's cancel share one word: the block says which it was, and why, so the

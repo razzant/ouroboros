@@ -455,6 +455,13 @@ def _persons(found: Mapping[str, Any], *, speaking: bool = False) -> set:
             if not speaking or str(held["newest"].row.get("text") or "").strip()}
 
 
+def _said_beside(row: Mapping[str, Any]) -> str:
+    """Why a work ended so, in the host's sentence: a clean Done leaves its technical remarks to the reader named beside
+    it, as Main leaves them to the work's card (``terminal_projection.completion_notice``)."""
+    notice = row.get("completion_notice") if isinstance(row.get("completion_notice"), dict) else {}
+    return "" if notice.get("neutral") and notice.get("phase") == "done" else str(row.get("reason_detail") or "")
+
+
 def _structure(found: Mapping[str, Any]) -> str:
     labels = found["labels"]
     lines = _head(found)
@@ -476,7 +483,7 @@ def _structure(found: Mapping[str, Any]) -> str:
     lines += ["Places since then:", *places] if places else []
     works = [f"- ended: {labels.label(e.row)} · {e.row.get('target_label') or e.row.get('suggested_name') or e.row.get('task_id')}: "
              f"{told_outcome(e.row)} {_when(e.row.get('ts'))}"
-             + (f" ({e.row['reason_detail']})" if e.row.get("reason_detail") else "")
+             + (f" ({why})" if (why := _said_beside(e.row)) else "")
              + (f" «{first_sentence(_words(e.row['wake_summary']))}»" if e.row.get("wake_summary") else "")
              + f"; get_task_result(task_id='{e.row.get('task_id')}')" for e in found["ended"]]
     works += [f"- started: {_title(e.row.get('text'))} {_when(e.row.get('ts'))}; {_reader(e, e)}" for e in found["started"]]
