@@ -51,8 +51,8 @@
 - **Atomic writes** — `utils.atomic_write_json`: compact JSON (`settings.json`: indent 2),
   tmp+rename; orphan temps wait for `temp_sweep`. `json_update_lock` owns the sidecar shared by
   `update_json_locked` and stores with custom load/save. For `update_json_locked` only an absent file is a new
-  store, or one a power loss left empty or full of NULs (`read_json_strict`): one that cannot be read, or is damaged
-  (`JsonDamaged`), refuses the write and keeps its bytes, except the records whose call says that a damaged one
+  store (`read_json_strict`): one that cannot be read, or is damaged (`JsonDamaged`; a power loss can leave one empty
+  or full of NULs), refuses the write and keeps its bytes, except the records whose call says that a damaged one
   starts anew. `utils.append_jsonl`: one compact `machine_json`
   object per line (readers accept spaced rows), O_APPEND plus sidecar lock unless noted. Only opens retry;
   on a write or close error the row stays unconfirmed and the append sink stays silent. A producer may
