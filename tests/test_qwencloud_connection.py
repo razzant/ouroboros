@@ -651,7 +651,7 @@ def test_a_qwencloud_key_sends_to_its_canonical_endpoint_and_follows_no_redirect
     transport = net_transport.remote_httpx_transport()
     follows: list[bool] = []
 
-    def keepalive(async_client: bool = False, *, follow_redirects: bool = True):
+    def keepalive(async_client: bool = False, *, follow_redirects: bool = True, target=None):
         follows.append(follow_redirects)
         return (httpx.AsyncClient if async_client else httpx.Client)(transport=transport, follow_redirects=follow_redirects)
 
