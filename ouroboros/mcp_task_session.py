@@ -39,8 +39,8 @@ Per call the caller keeps the existing gates: Pause admission
 ``mcp_client`` retains, and a per-call hold (``tool_custody.hold_invocation``) so
 the invocation lives until the call's coroutine has ended. Calls are serialized;
 closing, the server's requests and a ``browser_policy`` callback
-(``mcp_browser_guard``) never wait for that lock. A server-answered ``isError`` is
-an ordinary result. A host timeout after the request may have been sent closes the
+(``mcp_browser_guard``) never wait for that lock. A server's own error, ``isError``
+or a protocol error, is an ordinary result. A host timeout after the request may have been sent closes the
 session: the outcome stays unknown and nothing is resent. When a call's own deadline
 closes the session before its request left, the TOOL is reported unsent and the
 TRANSPORT's end only as observed; like a per-call runner through its transport's exit,
@@ -348,6 +348,7 @@ class TaskSession:
 
     def _submit(self, name: str, arguments: Dict[str, Any], sent: threading.Event) -> concurrent.futures.Future:
         future: concurrent.futures.Future = concurrent.futures.Future()
+        self._session.mcp_call_answered = False  # the last call's answer is not this one's (``with_answer``)
 
         async def invoke() -> Any:
             sent.set()  # from here the request may reach the server
@@ -446,7 +447,7 @@ class TaskSession:
                 try:
                     if done.cancelled():
                         error: Optional[BaseException] = (
-                            ConnectionError("the session closed during this call; its outcome is unknown")
+                            with_answer(self._session, ConnectionError("the session closed during this call"))
                             if sent.is_set() else _unsent(TaskSessionUnavailable("the session closed first")))
                         caller.run(exited, None, error)
                     else:

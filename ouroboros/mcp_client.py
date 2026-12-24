@@ -1444,10 +1444,10 @@ class MCPManager:
             ) and not mcp_catalog.call_answered(exc)
 
         def exited(value: Any, error: Optional[BaseException]) -> None:
-            # This invocation's local call is over, whatever its outcome. Only a final response
-            # or a proven no-send ends the remote duty too; nothing is ever resent.
+            # This invocation's local call is over, whatever its outcome. Only the server's answer, even one the
+            # client could not read, or a proven no-send ends the remote duty too; nothing is ever resent.
             record_mcp_call_returned(prefixed_name)
-            if (error is None and value is not None) or unsent(error):
+            if (error is None and value is not None) or mcp_catalog.call_answered(error) or unsent(error):
                 confirmed()
         restarted = ""  # a task session's one host note: this call ran on a new process (mcp_task_session)
         try:

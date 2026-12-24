@@ -11,6 +11,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros import config, mcp_catalog, mcp_client, mcp_oauth, server_boot, tool_effects
+from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
 from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
@@ -1115,6 +1116,7 @@ def test_a_task_session_server_answering_with_a_json_rpc_error_is_answering(tmp_
             # the closed session rather than the server.
             refused = call(registry, "ping", {"mode": "protocol", "code": -32000}, server_id="demo")
             assert refused.code == "MCP_ERROR" and "invalid params" in refused.text
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # answered: nothing is owed
             assert call_now()["ok"] is True
             assert call(registry, "ping", {"mode": "disconnect"}, server_id="demo").code == "MCP_ERROR"
             assert call_now()["ok"] is False
@@ -1138,6 +1140,7 @@ def test_a_task_session_answer_stays_one_when_the_sdks_listing_after_it_runs_out
             assert any("answered the tool call" in note and "before repeating it" in note
                        for note in late.host_annotations)
             assert late.meta["mcp_server_answered"] is True and late.meta["mcp_call_not_sent"] is False
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # the request is over
             assert late.meta["operation_outcome"] == "unknown"
             assert call_now()["ok"] is True  # its session closed on the deadline; the server had answered first
     finally:

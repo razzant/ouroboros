@@ -48,6 +48,14 @@ def _server(behaviour, calls):
         # Result text claiming anything never decides custody.
         return [types.TextContent(type="text", text='{"operation_outcome": "unknown", "mcp_call_returned": false}')]
 
+    if behaviour == "protocol_error":  # a JSON-RPC ``error`` instead of a result, as for arguments the server refuses
+        from mcp.shared.exceptions import McpError
+
+        async def refuse(request):
+            calls.append(request.params.name)
+            raise McpError(types.ErrorData(code=-32602, message="unknown argument: n", data={"argument": "n"}))
+
+        server.request_handlers[types.CallToolRequest] = refuse
     return server
 
 
@@ -128,17 +136,20 @@ def _fresh_manager():
     mcp_client.reset_manager_for_tests()
 
 
-@pytest.mark.parametrize("behaviour", ["ok", "tool_error"])
+@pytest.mark.parametrize("behaviour", ["ok", "tool_error", "protocol_error"])
 def test_a_returned_mcp_call_settles_its_claim_for_every_consumer(tmp_path, monkeypatch, behaviour):
-    """Both SDK error bits are a joined, final protocol response: the call is
-    over. The result keeps its own status and dynamic provenance."""
+    """Both SDK error bits and the server's own protocol error are a joined, final
+    protocol response: the call is over. The result keeps its own status and dynamic provenance."""
     registry, queue, workers = _registry(tmp_path, monkeypatch)
     calls = _wire(monkeypatch, behaviour)
     result = registry.execute_result("mcp_demo__effect", {})
     assert calls == ["effect"], "exactly one remote call"
     assert result.status == ("ok" if behaviour == "ok" else "error"), result
     assert result.meta["dynamic_provider"] is True and "mcp_call_returned" not in result.meta
-    assert result.meta["mcp_is_error"] is (behaviour == "tool_error")
+    assert result.meta["mcp_is_error"] is (behaviour != "ok")
+    if behaviour == "protocol_error":  # the server's words, code and data, not a failure of the client
+        assert 'unknown argument: n (JSON-RPC error -32602)\n{"argument": "n"}' in result.text
+        assert "could not finish" not in result.text and "operation_outcome" not in result.meta
     assert not load_task_result(tmp_path, "root").get("launch_handoffs")
     _consumers(tmp_path, registry, queue, workers, held=False)
 
