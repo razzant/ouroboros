@@ -167,11 +167,11 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
     visible = [entry for entry in snapshot.story if not entry.get('told_by')]
     forms = {}
     for entry in visible:
-        form = ('accounts whole' if entry['kind'] == 'account' else
-                'aggregate' if entry['id'] in gone.get('F5', ()) and gone.get('F5a') else
+        form = ('aggregate' if entry['id'] in gone.get('F5', ()) and gone.get('F5a') else
                 'pointers' if entry['id'] in gone.get('F5', ()) else
                 'first sentence' if entry['id'] in gone.get('F5l', ()) else
-                'retold pointer' if entry['kind'] == 'legacy' and entry['room_id'] in gone.get('F3', ()) else 'whole')
+                'retold pointer' if entry['kind'] == 'legacy' and entry['room_id'] in gone.get('F3', ()) else
+                'accounts whole' if entry['kind'] == 'account' else 'whole')
         forms[form] = forms.get(form, 0) + 1
     add('story', mv.render_story(snapshot, level), '+'.join(forms) or 'whole', len(visible))
     blocks[-1]['forms'] = forms

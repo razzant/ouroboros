@@ -18,11 +18,11 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
-import unicodedata
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.task_pacing import in_task_cost_ceiling_disclosure as _in_task_cost_ceiling
 from ouroboros.config import runtime_setting
+from ouroboros.utils import one_line
 
 log = logging.getLogger(__name__)
 
@@ -239,8 +239,7 @@ def _person_clock(ctx: Any, meta: Dict[str, Any], now: float, carried: Optional[
         return f"{max(0.0, now - at.timestamp()) / 60:.1f} min ago"
 
     # Their name is their own words: one quoted line, bounded, without control characters or the row's ``|``.
-    names = (" ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(actor.get(key) or ""))
-                      .replace("|", "/").split()) for key in ("display_name", "username", "platform_actor_id"))
+    names = (one_line(actor.get(key)).replace("|", "/") for key in ("display_name", "username", "platform_actor_id"))
     who = json.dumps(next(filter(None, names), "a person")[:AUTHOR_LABEL_MAX], ensure_ascii=False)
     calls, mine = message_calls(ctx, str(event.get("conversation_key") or "")), ""
     if getattr(ctx, "_message_address_unknown", False):

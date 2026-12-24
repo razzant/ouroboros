@@ -3009,7 +3009,8 @@ System row (`task_not_started`, `task_start_unconfirmed` for unconfirmed
 admission, or `steer_not_delivered` for steering) in the issuing chat, keyed to
 the named target; for a start of a place's ended turn it stands in Main, led by
 the conversation where it may have been promised (my human's private work is
-named alone). The Project start row
+named alone), as it does for that turn's message that did not arrive: whom it was
+for, its first words, the cause. The Project start row
 appears once the task is really queued. A refusal receipt with neither options
 nor a cause sentence reads «Not routed», never «Choose a target». No client list
 of tool names decides
