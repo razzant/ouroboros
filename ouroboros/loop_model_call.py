@@ -743,7 +743,7 @@ class _RoundModelCallContext:
     unsent_max: Any = None  # my human's Max I asked back, prepared for this call and not yet sent (``loop_routes.UnsentMax``)
     refusal_view: Optional[tuple] = None  # baseline after any unsent local start steps, not the first offer
     last_step: str = ""  # the model the round's last step asks in Nano: nothing in this call asks about its Low again
-    past_estimate: Optional[bool] = None  # True once the provider was asked past this host's own size estimate: its word sizes the rest of the round
+    past_estimate: Optional[str] = None  # the route whose provider was asked past this host's own size estimate: its word sizes the rest of the round
 
 
 def _context_fit_round_id(ctx: _RoundModelCallContext) -> str:
@@ -819,7 +819,8 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
     def admit(request):
         nonlocal refused, admitted_any
         refused = main_context_fit_refusal(request)
-        if refused is not None and getattr(ctx, "past_estimate", None) and refused.get("cause") == "known_window_prediction":
+        if (refused is not None and refused.get("cause") == "known_window_prediction"
+                and getattr(ctx, "past_estimate", None) == getattr(request.physical_context, "route_fp", "")):
             refused = None  # the send past this host's own estimate (``window_learning.past_estimate``) and the retries its refusal sized
         if refused is None:
             admitted_any = True
@@ -1465,6 +1466,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         if retry_msg is None and (sized and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large" or cited_limit_refusal(
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
+        if retry_msg is None and ctx.accumulated_usage.get("_last_llm_error_kind") == "request_too_large":
+            ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"  # of the reply alone: it cuts nothing, and the miss that
+            break  # opened this recovery stays the round's, for a renewal and its last step
         if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
             return (retry_msg, cost, ctx.active_context_mode) if retry_msg is not None else lapse_round_refusal(ctx, cost)
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
@@ -1479,7 +1483,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         if refused or getattr(failed_capture, "state", None) == "settled":
             pending = withhold_media_for_fit(ctx.accumulated_usage, refused)
         if asking:  # the provider refused what only this host's estimate had: its word opens the reads, and judges their retries
-            provider_started, opened, passes = not refused, failed_capture, iter(READ_PASSES)
+            provider_started, opened, passes = getattr(failed_capture, "predicted_free_tokens", None) is None, failed_capture, iter(READ_PASSES)
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         target, slack = _refusal_target(ctx, fit, failed_capture)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit

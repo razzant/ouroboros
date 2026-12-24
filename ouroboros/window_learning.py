@@ -269,8 +269,9 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     ``rounds`` (its passes walked, its changes) forget it, and the steps of those reads open (``READ_PASSES``), once for each
     such refusal. Every retry is strictly smaller by a reading at least, so this ends with the last of them. A single server
     nobody saw refuse a size is not asked (``openai-compatible`` without a native load): one that cuts its history in silence
-    would answer a request it never read whole. An exact local count is that server's own refusal, which the ask does not
-    pass (``loop_model_call._presend_context_fit``)."""
+    would answer a request it never read whole; nor is one asked to take a handbook this task requires where that alone is
+    too much, which is its owner's to resolve (1.11.2026). An exact local count is that server's own refusal, which the ask
+    does not pass (``loop_model_call._presend_context_fit``)."""
     from ouroboros.context_compaction import context_units
     from ouroboros.context_source_view import chosen_read_units
 
@@ -278,7 +279,8 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
     record, window = getattr(plan, "window_record", None), measurement.capacity_total_tokens
     silent = (getattr(plan, "provider", "") == "openai-compatible" and getattr(record, "load", None) is None
               and getattr(getattr(record, "limiting", None), "source", "") != "refusal")
-    if (failed is opened if refused else silent or ctx.past_estimate is not None) or not chosen_read_units(
+    if (failed is opened if refused else silent or ctx.past_estimate == measurement.route_fp
+            or 0 < (measurement.capacity_deficit_tokens or 0) <= measurement.required_book_tokens) or not chosen_read_units(
             ctx.messages, context_units(ctx.messages, scope="tool"), density=measurement.measurement_density,
             usable_input=None if window is None else window - measurement.response_reserve_tokens):
         return ()
@@ -286,7 +288,7 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
         kept.difference_update({key for key in kept if measurement.round_id in (key, key[0])})
     if refused:
         return HEARD
-    ctx.past_estimate = True
+    ctx.past_estimate = measurement.route_fp
     return ASKED
 
 

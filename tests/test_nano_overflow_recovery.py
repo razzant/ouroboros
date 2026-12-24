@@ -775,6 +775,26 @@ def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(lon
     assert [row.mode for row in sent[2:]] == ["nano", "nano"] and all(first in row.text and second in row.text for row in sent[2:])
 
 
+def test_a_server_that_counts_exactly_only_the_second_time_has_refused_by_its_own_word(long_work, monkeypatch):
+    """The built-in server was busy when this host asked for the count, so an estimate stopped the request; asked with the same
+    request again it counts, and refuses before anything is sent. That is the refusal the reads I chose wait for: the shown
+    ones go to their addresses in that round and the work goes on in Low."""
+    from ouroboros import llm_attempt
+
+    judged, seen = llm_attempt.main_context_fit_refusal, set()
+
+    def judge(request):
+        refused, again = judged(request), request.candidate_raw_sha256 in seen
+        seen.add(request.candidate_raw_sha256)
+        return refused if refused is None or not again else {
+            **{key: value for key, value in refused.items() if key != "predicted_free_tokens"}, "cause": "exact_local_count"}
+
+    monkeypatch.setattr(llm_attempt, "main_context_fit_refusal", judge)
+    work = long_work.begin(300_000)
+    sent = work.live(lambda size, _kwargs: size <= 300_000 - 65_536 or _too_long(), *work.readings(5), loop_world.DONE)
+    assert "nano" not in {row.mode for row in sent} and work.lines == [] and 0 < len(_whole(sent[-1], 5)) < 5
+
+
 @pytest.mark.parametrize("chosen,form", [("small", "nano"), ("narrow", "nano"), ("other", "max")],
                          ids=["the-same-one-again", "a-narrower-one", "a-wider-one"])
 def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_my_human_chooses(long_work, monkeypatch, chosen, form):
@@ -882,6 +902,20 @@ def test_a_word_that_breaks_the_last_step_off_finds_the_round_in_the_view_the_st
     monkeypatch.setattr(loop, "_call_round_model", observed)
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
     assert calls[broken[0]] == ("primary", "nano", True) and (sent[-1].model, sent[-1].mode) == ("small", "nano")
+
+
+def test_the_leave_to_go_past_the_estimate_is_the_asked_routes_alone(tmp_path):
+    """It was given to a provider seen to refuse what is too long. A route a wait card puts in its place has given no such
+    sign: past its own estimate nothing goes there, as it might drop the head of my history without a word."""
+    from ouroboros.loop_model_call import _presend_context_fit
+
+    ctx, fit = _ctx(tmp_path), _fit()
+    request = _candidate_request(fit, size=2_000_000)
+    ctx.past_estimate = request.physical_context.route_fp
+    over = replace(request, prompt_tokens_bounded_estimate=500_000)
+    with _presend_context_fit(ctx) as admit:
+        assert admit(over)
+        assert not admit(replace(over, physical_context=replace(over.physical_context, route_fp="the route my human switched to")))
 
 
 @pytest.mark.parametrize("preferred", ["nano", "max", "low"])
