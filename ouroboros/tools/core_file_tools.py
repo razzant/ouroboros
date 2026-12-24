@@ -19,7 +19,6 @@ from ouroboros.contracts.skill_payload_policy import (
     is_skill_owner_state_read_blocked,
     is_skill_owner_state_target as _is_skill_owner_state_target,  # noqa: F401 (core re-export)
 )
-from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path
 from ouroboros.project_facts import filter_out_project_store as _filter_out_project_store
 from ouroboros.project_facts import project_store_access_block as _project_store_access_block
 from ouroboros.protected_artifacts import block_reason_for_path
@@ -31,10 +30,9 @@ from ouroboros.tool_access import (
     build_resolved_resource_binding,
     decide_tool_access,
     normalize_root,
-    normalize_runtime_data_path,
     user_files_path_block_reason,
 )
-from ouroboros.tools.registry import ToolContext, active_repo_dir_for
+from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.arg_feedback import ABSENT, not_text_refusal, read_end_spelling, with_argument_notes
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
 from ouroboros.utils import safe_relpath
@@ -565,16 +563,16 @@ _MEMORY_AT_DRIVE_MEMORY = frozenset({
 def _repo_read(
     ctx: ToolContext,
     path: str,
+    binding: ResolvedResourceBinding,
+    display_path: str,
     max_lines: int = 2000,
     start_line: int = 1,
     start_char: int = 0,
-    display_path: str | None = None,
-    _resolved_binding: ResolvedResourceBinding | None = None,
     extent: Optional[Dict[str, Any]] = None,
     max_chars: Optional[int] = None,
 ) -> str:
     """Read a repo file; root-level memory names return a runtime_data read hint."""
-    target = _resolved_binding.target_path if _resolved_binding is not None else ctx.repo_path(path)
+    target = binding.target_path
     try:
         content = _read_source_text(target, extent)
     except FileNotFoundError:
@@ -599,75 +597,36 @@ def _repo_read(
             code="LEGACY_WARNING",
             text=f"⚠️ NOT_FOUND: file does not exist: {target}",
         ))
-    return _render_line_slice(display_path or path, content, max_lines=max_lines, start_line=start_line,
+    return _render_line_slice(display_path, content, max_lines=max_lines, start_line=start_line,
                               start_char=start_char, extent=extent, max_chars=max_chars)
 
 
-def _repo_list(
-    ctx: ToolContext,
-    dir: str = ".",
-    max_entries: int = 500,
-    _resolved_binding: ResolvedResourceBinding | None = None,
-) -> str:
-    repo_root = (
-        _resolved_binding.base_path
-        if _resolved_binding is not None
-        else active_repo_dir_for(ctx)
-    )
-    target = _resolved_binding.target_path if _resolved_binding is not None else ctx.repo_path(dir)
-    # ctx.repo_path already normalized absolute/redundant-prefix dirs; pass the
-    # resulting root-relative form so _list_dir doesn't re-nest the raw input.
-    try:
-        listed_rel = target.relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
-        listed_rel = dir
-    items = _list_dir(repo_root, listed_rel, max_entries)
+def _repo_list(ctx: ToolContext, binding: ResolvedResourceBinding, max_entries: int = 500) -> str:
+    items = _list_dir(binding.base_path, binding.target_path.relative_to(binding.base_path).as_posix(), max_entries)
     runtime_check = _runtime_data_read_check(ctx, listing=True)
-    items = [item for item in items if not runtime_check(repo_root / item.rstrip("/"))]
+    items = [item for item in items if not runtime_check(binding.base_path / item.rstrip("/"))]
     return json.dumps(items, ensure_ascii=False, indent=2)
-
-
-def _normalize_data_read_path(ctx: ToolContext, path: str) -> str:
-    """Normalize paths that redundantly include the drive root."""
-    return normalize_runtime_data_path(pathlib.Path(ctx.drive_root), path)
 
 
 def _data_read(
     ctx: ToolContext,
     path: str,
+    binding: ResolvedResourceBinding,
+    display_path: str,
     max_lines: int = 2000,
     start_line: int = 1,
     start_char: int = 0,
-    display_path: str | None = None,
-    _resolved_binding: ResolvedResourceBinding | None = None,
     extent: Optional[Dict[str, Any]] = None,
     max_chars: Optional[int] = None,
     end_window: bool = False,
 ) -> str:
-    """Read a drive text file; duplicate drive_root prefixes are stripped."""
-    task_constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    norm = (_resolved_binding.target_path.relative_to(_resolved_binding.base_path).as_posix()
-            if _resolved_binding is not None else _normalize_data_read_path(ctx, path))
+    """Read one admitted runtime-data text file."""
+    target = binding.target_path
+    norm = target.relative_to(binding.base_path).as_posix()
     if (b := _project_store_access_block(norm)):
         return b
-    if _resolved_binding is not None:
-        target = _resolved_binding.target_path
-    elif task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
-        try:
-            target = resolve_payload_path(pathlib.Path(ctx.drive_root), task_constraint, norm)
-        except ValueError as e:
-            return _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="DATA_BLOCKED", text=f"⚠️ DATA_READ_BLOCKED: {e}",
-            ))
-    else:
-        target = ctx.drive_path(norm)
-    state_root = (
-        _resolved_binding.base_path
-        if _resolved_binding is not None
-        else pathlib.Path(ctx.drive_root)
-    )
     if (not _skill_owner_state_read_allowed(ctx)
-            and is_skill_owner_state_read_blocked(target.resolve(strict=False), [state_root.resolve(strict=False)])):
+            and is_skill_owner_state_read_blocked(target.resolve(strict=False), [binding.base_path.resolve(strict=False)])):
         # Owner item A.20: this refusal was the one in the family that shipped WITHOUT
         # the warning marker, so the adapter read a policy denial as a successful read
         # and the model was handed the refusal as if it were file content. The marker
@@ -684,11 +643,9 @@ def _data_read(
         # or read_file end_line is a bounded-view request and must be honored, not swallowed.
         if (_is_cognitive_data_path(norm) and start_raw == 1 and max_raw == 2000 and not end_window
                 and not _coerce_start_char(start_char) and _coerce_max_chars(max_chars) is None):
-            if display_path is None:
-                return content
             full_line_count = max(1, len(content.splitlines()))
             return _render_line_slice(display_path, content, max_lines=full_line_count, start_line=1, extent=extent)
-        return _render_line_slice(display_path or norm, content, max_lines=max_raw, start_line=start_raw,
+        return _render_line_slice(display_path, content, max_lines=max_raw, start_line=start_raw,
                                   start_char=start_char, extent=extent, max_chars=max_chars)
     except FileNotFoundError as exc:
         if norm.replace("\\", "/").startswith("memory/"):
@@ -715,42 +672,16 @@ def _data_read(
         ))
 
 
-def _data_list(
-    ctx: ToolContext,
-    dir: str = ".",
-    max_entries: int = 500,
-    _resolved_binding: ResolvedResourceBinding | None = None,
-) -> str:
-    task_constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
-    norm_dir = (_resolved_binding.target_path.relative_to(_resolved_binding.base_path).as_posix()
-                if _resolved_binding is not None else _normalize_data_read_path(ctx, dir))
+def _data_list(ctx: ToolContext, binding: ResolvedResourceBinding, max_entries: int = 500) -> str:
+    root = binding.base_path
+    rel = binding.target_path.relative_to(root).as_posix() or "."
     # Whole-call block states are FIRST-CLASS tool errors, never ok-shaped
     # one-element JSON listings (v6.54.3, review round 5).
-    if (b := _project_store_access_block(norm_dir)):
+    if (b := _project_store_access_block(rel)):
         return str(b)
-    root, rel = pathlib.Path(ctx.drive_root), dir
-    if _resolved_binding is not None:
-        root = _resolved_binding.base_path
-        try:
-            rel = _resolved_binding.target_path.relative_to(root).as_posix() or "."
-        except ValueError:
-            return _publish_tool_result(ctx, ToolResult(
-                status="blocked",
-                code="DATA_BLOCKED",
-                text="⚠️ DATA_LIST_BLOCKED: resolved target escapes runtime_data root.",
-            ))
-    elif task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
-        try:
-            root = resolve_payload_path(pathlib.Path(ctx.drive_root), task_constraint, dir)
-        except ValueError as e:
-            return _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="DATA_BLOCKED", text=f"⚠️ DATA_LIST_BLOCKED: {e}",
-            ))
-        items = _list_dir(root, ".", max_entries)
-        return json.dumps(items, ensure_ascii=False, indent=2)
     # Drop any projects/<id> entry so a generic root listing never exposes the store, nor peer state (read check).
     hidden = _runtime_data_read_check(ctx, listing=True)
-    items = _filter_out_project_store(norm_dir, _list_dir(root, rel, max_entries))
+    items = _filter_out_project_store(rel, _list_dir(root, rel, max_entries))
     return json.dumps([item for item in items if not hidden(root / item.rstrip("/"))], ensure_ascii=False, indent=2)
 
 
@@ -928,18 +859,15 @@ def _read_file(
         return _publish_tool_result(ctx, ToolResult(status="ok", code="LEGACY_WARNING", text=(
             f"⚠️ NOT_FOUND: {_root_display_path(normalized, opened)} is a directory, not a file. List it:\n"
             f"  {call})")))
-    if normalized in {"active_workspace", "system_repo", "runtime_data"}:
-        reader, display_path = ((partial(_data_read, end_window=_end_window), _root_display_path(normalized, path))
-                                if normalized == "runtime_data" else
-                                (_repo_read, f"{target} (project room)" if binding.source == "project_room"
-                                 else _root_display_path(normalized, opened)))
-        try:
-            rendered = reader(ctx, path, max_lines=max_lines, start_line=start_line, start_char=start_char,
-                              display_path=display_path, _resolved_binding=binding, extent=extent, max_chars=max_chars)
-        except UnicodeDecodeError as exc:
-            return not_text_refusal(ctx, _root_display_path(normalized, path), normalized, path, target, exc, selectors)
-        return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)
     try:
+        if normalized in {"active_workspace", "system_repo", "runtime_data"}:
+            reader, display_path = ((partial(_data_read, end_window=_end_window), _root_display_path(normalized, path))
+                                    if normalized == "runtime_data" else
+                                    (_repo_read, f"{target} (project room)" if binding.source == "project_room"
+                                     else _root_display_path(normalized, opened)))
+            return _stamp_read_view(ctx, target, opened, opened_root, extent, reader(
+                ctx, path, binding, display_path, max_lines=max_lines, start_line=start_line,
+                start_char=start_char, extent=extent, max_chars=max_chars))
         from ouroboros.task_source_views import logical_virtual_path
 
         content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))
@@ -1009,7 +937,7 @@ def _list_files(
             return _tree_list(ctx, binding, depth, str(include), max_entries, max_scan)
         if normalized in {"active_workspace", "system_repo", "runtime_data"}:
             lister = _data_list if normalized == "runtime_data" else _repo_list
-            return lister(ctx, dir=path, max_entries=max_entries, _resolved_binding=binding)
+            return lister(ctx, binding, max_entries)
         if normalized == "user_files":
             items = _list_user_files_dir(ctx, binding.base_path, binding.target_path, max_entries)
             return json.dumps(items, ensure_ascii=False, indent=2)

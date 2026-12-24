@@ -80,7 +80,7 @@ def test_new_external_payload_and_provenance_use_canonical_root_not_child_shadow
     )
 
     payload = parent / "skills" / "external" / "alpha"
-    assert result.startswith("OK: wrote overwrite skill_payload:SKILL.md")
+    assert result.startswith("OK: wrote skill_payload:SKILL.md")
     assert (payload / "SKILL.md").is_file()
     assert (payload / ".self_authored.json").is_file()
     assert (parent / "state" / "skills" / "alpha" / "self_authored.json").is_file()

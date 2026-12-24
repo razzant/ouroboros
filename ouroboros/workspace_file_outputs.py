@@ -839,7 +839,7 @@ def _directory_direct_artifacts(
     return [*outputs, *copies, artifact_record(path, kind="workspace_patch_manifest")], manifest
 
 
-def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, include_preamble=True, versions=None):
+def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, versions=None):
     """Retain known native file postimages in an ordinary folder, without inventorying it.
 
     Called only after successful writes. Capture cannot undo those effects, so a
@@ -889,8 +889,7 @@ def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, 
             unavailable.append(f"{relative}: {type(exc).__name__}: {exc}")
     notes = ([f"{source_tool}: Git ignores these written paths, so no workspace patch carries them; their bytes are "
               "retained here. Files are on disk but NOT committed."] if git_root else
-             [f"{source_tool}: changes are already on disk in the selected folder; no separate patch apply is needed."]
-             if include_preamble else [])
+             [f"{source_tool}: changes are already on disk in the selected folder; no separate patch apply is needed."])
     if captured:
         notes.append("Retained file outputs: " + "; ".join(captured))
     if removed:
