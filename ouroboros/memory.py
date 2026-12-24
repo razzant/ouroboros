@@ -958,7 +958,7 @@ class Memory:
             ("progress.jsonl", "## Recent progress", lambda rows: self.summarize_progress(rows, limit=50), 50,
              lambda n: f"newest 50 rendered of {n} loaded" if n > 50 else ""),
             ("tools.jsonl", "## Recent tools", self.summarize_tools, 20,
-             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only refusals by git or a review and commits kept with failed tests" if n > 10 else ""),
+             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only refused commits and reviews and commits kept with failed tests" if n > 10 else ""),
             ("events.jsonl", "## Recent events", self.summarize_events, 200, lambda n: ""),
         )
 
@@ -991,11 +991,12 @@ class Memory:
     def summarize_tools(self, entries: List[Dict[str, Any]]) -> str:
         """One line per LOGICAL call (#1316): a start with no later row is an
         unknown outcome, a caller whose wait ended is not a failed handler. The newest
-        ten render; of the ten before them only what still binds: a refusal by git or a
-        review, with its words once, and a commit kept with failed tests. An outcome is what the
-        settlement recorded, never a word found in the result: a file that quotes a
-        refusal was read well."""
-        from ouroboros.tool_call_log import HANDLED_TOOL_REFUSALS, logical_calls
+        ten render; of the ten before them only what still binds: a commit that was not made,
+        a refused review and a commit kept with failed tests, each with its words once. An
+        outcome is what the settlement recorded, never a word found in the result: a file that
+        quotes a refusal was read well."""
+        from ouroboros.tool_call_log import logical_calls
+        from ouroboros.tool_capabilities import REVIEWED_MUTATIVE_TOOLS
 
         calls = logical_calls(entries)[-20:]
         lines, said = [], set()
@@ -1024,15 +1025,17 @@ class Memory:
                     status = "·"
             elif "result_preview" in settled:  # Only untyped legacy settlements infer from text.
                 status = "·" if str(settled["result_preview"]).lstrip().startswith("⚠️") else "✓"
-            held = e.get("status") in HANDLED_TOOL_REFUSALS
-            if (e.get("tool_result_meta") or {}).get("post_commit_tests") == "failed":
-                note = " (commit kept, its tests failed)"
-            elif index < len(calls) - 10 and not held:
+            red = (e.get("tool_result_meta") or {}).get("post_commit_tests") == "failed"
+            held = settled is not None and (e.get("status") == "review_blocked"
+                                            or tool in REVIEWED_MUTATIVE_TOOLS and status != "✓")
+            if index < len(calls) - 10 and not (held or red):
                 continue
-            words = short(one_line(e.get("result_preview")), 300) if held else ""
+            if red:
+                note = " (commit kept, its tests failed)"
+            words = short(one_line(e.get("result_preview")), 300) if held or red else ""
             if words and words not in said:
                 said.add(words)
-                note = f": {words}"
+                note += f": {words}"
             lines.append(f"{status} {tool} {hint_str}".strip() + note)
         return "\n".join(lines)
 
