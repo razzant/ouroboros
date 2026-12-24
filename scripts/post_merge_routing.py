@@ -199,8 +199,8 @@ def _size_hint(block: dict) -> str:
                       if nodeid.startswith(SIZE_PREFIX)})
     if not modules:
         return ""
-    later = (" Growth a later merge's `book-growth` label approved still counts against that base: the check stays red "
-             "until what grew is no larger than it was there." if BOOK_BUDGETS in modules else "")
+    later = (" Growth a later merge's `book-growth` label approved still counts against that base: a label added later "
+             "does not close this issue, the test has to pass there without it." if BOOK_BUDGETS in modules else "")
     return (f" The size check measures against `{size_base(block)}`: `OURO_SIZE_RATCHET_BASE_REF="
             f"{size_base(block)} python -m pytest -m size_ratchet {' '.join(modules)}` shows what grew. A size test "
             f"stops being tracked only by passing against that base; a renamed one is taken off by hand.{later}")
