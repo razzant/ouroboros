@@ -395,6 +395,9 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     assert (error, mode) == ("", "self_worktree") and (pathlib.Path(folder) / "a.txt").read_bytes() == b"base\n"
     assert not pathlib.Path(folder).resolve().is_relative_to(data.resolve())  # the child writes outside runtime data
     assert state() == before
+    (copy_ / "part").mkdir()  # a folder of that clone is refused with the clone's root, admitted above as a source
+    inner = admit("self_worktree", str(copy_ / "part"))[3]
+    assert f"workspace_root={copy_.resolve()}, with the subfolder named" in inner and "no writing child takes it" not in inner
     forked = seeded_repository(prepared / "task_drives" / "forked" / "candidate", {"a.txt": b"base\n"})
     assert admit("self_worktree", str(forked), parent="forked")[3] == ""  # its own drive, as its tools address it
     counterpart = seeded_repository(data / "task_drives" / "forked" / "candidate", {"a.txt": b"base\n"})
