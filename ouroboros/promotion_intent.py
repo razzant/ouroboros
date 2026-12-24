@@ -80,8 +80,13 @@ def named_work(tid: str, record: Any) -> str:
 
 
 def sender_name(root: Any, tid: str) -> str:
-    """The work that sent an act, as the letter about it names it: whoever reads it may be its root or its room."""
-    return named_work(tid, load_task_result(root, tid) or {})
+    """The work that sent an act, as the letter about it names it: whoever reads it may be its root or its room. A
+    place's by its title alone: the request of an untitled one is somebody else's words."""
+    from ouroboros.dialogue_provenance import presence_task_binding
+    from ouroboros.owner_relay import work_display_name
+
+    record = load_task_result(root, tid) or {}
+    return named_work(tid, {"title": work_display_name(record)} if presence_task_binding(record) is not None else record)
 
 
 def start_letter(root: Any, intent: dict, reason: Any = "", detail: Any = "", *, unknown: str = "") -> str:
