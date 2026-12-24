@@ -6,11 +6,11 @@ The page, CLI and skills reach me by these routes.
 
 Every request to my server first passes `NetworkAuthGate` in `ouroboros/server_auth.py`. It asks three questions in order. The first can only refuse, the second decides every request with a key or an invitation, and all other requests go on to the third.
 
-**Does the request come from a page of another site?** Any page my human has open can send requests to this computer. `ouroboros/browser_boundary.py` reads `Origin` and `Sec-Fetch-Site` and refuses a foreign page with 403, and its WebSocket with the close code 4403. Foreign is every page whose address differs from the one that receives the request. This includes another port on this computer, a page opened from a file and a sandboxed frame. Requests from this computer are checked too. Display-only files still pass, among them the interface and setup pages, the sign-in form, the widget frame script and the server's loaded copies of skills' files. The CLI and other programs send neither header and pass. The check reduces the danger but does not remove it. If my human reaches the server over plain HTTP under another address than `localhost` or a loopback address, browsers send no such headers with a GET, so a foreign GET looks like one from a program. And if somebody makes the host name of their own site point to this computer (DNS rebinding), their page counts as a page of this server (DEPLOYMENT "The Main Interface and a Separately Hosted One").
+**Does the request come from a page of another site?** Any page my human has open can send requests to this computer. `ouroboros/browser_boundary.py` reads `Origin` and `Sec-Fetch-Site` and refuses a foreign page with 403, and its WebSocket with the close code 4403. A page is foreign if its address differs from the address that receives the request. This includes another port on this computer, a page opened from a file and a sandboxed frame. Requests from this computer are checked too. Display-only files still pass, among them the interface and setup pages, the sign-in form, the widget frame script and the server's loaded copies of skills' files. The CLI and other programs send neither header and pass. The check reduces the danger but does not remove it. If my human reaches the server over plain HTTP under another address than `localhost` or a loopback address, browsers send no such headers with a GET, so a foreign GET looks like one from a program. And if somebody makes the host name of their own site point to this computer (DNS rebinding), their page counts as a page of this server (DEPLOYMENT "The Main Interface and a Separately Hosted One").
 
 **Does it carry the key of a linked Ouroboros?** Another installation of Ouroboros can be linked to mine and send me messages, called letters (§12.1). Its key in `X-Ouroboros-Link` opens the routes under `/api/letters` and nothing else, and a one-time invitation opens only `POST /api/peer-links/introduce`. On this server the key and the invitation count only in a direct connection from this computer; with any other address or a proxy's header the answer is 403. A linked installation on another computer connects to a separate listener, the letters door, which serves only these routes and `POST /api/letters/channel`, found only there (§12.1, `PEER_DOOR_ENDPOINTS`).
 
-**Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). A visitor who comes through a program on this computer looks local, so a proxy here has to send `X-Forwarded-For`, which makes the gate ask. The Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, or if the environment has none and the settings file cannot be read, anyone who reaches the port is let in. A browser signs in once and keeps a signed cookie. A program may send the password with each request instead. A request with neither gets 401, and a WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Four things stay open without a password: `/api/health`, the sign-in page with its files, the script for widget frames, and `/auth/mcp-client.json`, by which the service that signs me in to an MCP server recognises my client (CLIENT_CONTRACT §3).
+**Does it know the password?** This question is asked only if my human has set a network password and the request does not come from a loopback address (`127.0.0.1`, `::1`). A visitor who comes through a program on this computer looks local, so a proxy here has to send `X-Forwarded-For`, which makes the gate ask for the password. The Telegram bridge checks its visitors itself. `OUROBOROS_NETWORK_PASSWORD` in the environment overrides the saved setting; if neither is set, or if the environment has none and the settings file cannot be read, anyone who reaches the port is let in. A browser signs in once and keeps a signed cookie. A program may send the password with each request instead. A request with neither gets 401, and a WebSocket is refused with the code 4401. A browser reports this code and 4403 only as 1006, so a page learns from a request, not from the socket, that it has to sign in. Four things stay open without a password: `/api/health`, the sign-in page with its files, the script for widget frames, and `/auth/mcp-client.json`, by which the service that signs me in to an MCP server recognises my client (CLIENT_CONTRACT §3).
 
 A widget's frame has no session. It reads through a **lease**, an address with a token in it (§3 "Module widget bridge", CLIENT_CONTRACT §11). The gate answers these reads itself and asks none of the three questions, because the token is enough.
 
@@ -24,7 +24,7 @@ That one choice covers `served_ui`, `/`, `/static/*`, the setup page `onboarding
 
 A directory's interface can be broken, so the built-in setup page keeps its own files under `/onboarding/static/`, whatever is served, and `?builtin=1` opens the built-in setup or sign-in page (CLIENT_CONTRACT §2–4). The shared controls that widget authors may use (the author kit, CLIENT_CONTRACT §11) also always come from the built-in interface.
 
-**What a browser may keep.** The main page of the built-in interface names each of its program files by version, `?v=` with 12 hex digits of the file's SHA-256 (`ProgramVersions`); the setup page does not. An import map in the page lists the exact address of every `.js` file. If the version in the address is that of the bytes being sent, the browser may keep the file for a year without asking again (`private, max-age=31536000, immutable`). The bytes are read once and checked, so a change during the request is never cached under a wrong version. Any other built-in file goes out as `private, no-cache, must-revalidate`: it is requested again each time, and an unchanged one costs only a short 304.
+**What a browser may keep.** The main page of the built-in interface names each of its program files by version, `?v=` with 12 hex digits of the file's SHA-256 (`ProgramVersions`); the setup page does not. An import map in the main page lists the exact address of every `.js` file. If the version in the address is that of the bytes being sent, the browser may keep the file for a year without asking again (`private, max-age=31536000, immutable`). The bytes are read once and checked, so a change during the request is never cached under a wrong version. Any other built-in file goes out as `private, no-cache, must-revalidate`: it is requested again each time, and an unchanged one costs only a short 304.
 
 A `.js` or `.mjs` file always goes out as `text/javascript`, whatever the computer's own list of file types says. The type is part of the version and of the ETag, so a copy kept with a wrong type is replaced. For a script a matching date alone never earns a 304.
 
@@ -38,7 +38,7 @@ The interface polls `GET /api/state` for the open questions (`current_questions`
 
 Reading the state searches no conversation and changes no work. An answer to a question goes to `POST /api/decisions`, and Stop, Pause and the rest go to the routes under `/api/tasks/{task_id}/`.
 
-Many pages can ask at once, so `ouroboros/gateway/state_publication.py` reuses one built answer until a source changes or a paused work's deadline passes. It also watches which tasks wait for a busy folder and which models skills offer, so a new model appears although nobody saved Settings.
+Many pages can ask at once, so `ouroboros/gateway/state_publication.py` reuses one built answer until a source changes or a paused work's deadline passes. It also watches which tasks wait for a busy folder and which models skills offer, so a new model appears even if nobody has saved Settings.
 
 This read, the reads and previews of settings, the update status, Recovery's list and the saving of a recovery point, log tails and the schedule list run in separate threads, so a slow disk delays neither other pages nor a Panic.
 
@@ -48,7 +48,7 @@ Each table row is one method and path and says what the call does. `tests/test_d
 
 `ouroboros/gateway/router.py` collects the routes of the interface and the CLI, both WebSockets included, `server.py` adds the page and the static files, and `ouroboros/gateway/host_service.py` builds the routes for skills. For all of these except the routes for skills, the request, the reply and the refusals are declared in `ouroboros/gateway/endpoint_index.py`, and the running server publishes them as `GET /api/contract`. [CLIENT_CONTRACT](../CLIENT_CONTRACT.md) explains how a client should treat the answers.
 
-A **passive** call starts nothing, changes nothing and asks no outside service. An answer of 202 means that the work is recorded or started, not that it is done; where it goes on, a status route says how it ended. The storage routes answer 202 even when they started nothing (`started: false`). `ANY` stands for GET, HEAD, POST, PUT, PATCH and DELETE, `WS` for a WebSocket and `STATIC` for a folder of files. Words such as room, work, helper, Main and Project are explained in §10.
+A **passive** call starts nothing, changes nothing and asks no outside service. An answer of 202 means that the requested action is recorded or started, not that it is done; where the action goes on, a status route says how it ended. The storage routes answer 202 even when they started nothing (`started: false`). `ANY` stands for GET, HEAD, POST, PUT, PATCH and DELETE, `WS` for a WebSocket and `STATIC` for a folder of files. Words such as room, work, helper, Main and Project are explained in §10.
 
 ### Routes: the page, state and first setup
 
@@ -69,7 +69,7 @@ A **passive** call starts nothing, changes nothing and asks no outside service. 
 | GET | `/onboarding` | The setup page of the served interface, or the built-in one, which `builtin=1` always gives |
 | GET | `/api/onboarding` | The built-in setup page, to be shown inside another page. 204 means that access to a model is configured and no setup is needed; it does not mean that the model answers. |
 | GET | `/api/onboarding/bootstrap` | Passive. What a setup page needs to begin |
-| POST | `/api/onboarding/complete` | Saves the whole setup or nothing, then starts what it chose. An error can still come after the write, so the next route has to be read before it is repeated. |
+| POST | `/api/onboarding/complete` | Saves the whole setup or nothing, then starts what it chose. An error can still come after the write, so the next route has to be read before this request is repeated. |
 | GET | `/api/onboarding/complete` | What became of the attempt named by `attempt`, for a page that lost the reply. `saved: null` means unknown, not that nothing was saved. |
 | POST | `/api/onboarding/subagents/preview` | Shows the agents that the unsaved setup would switch on. Saves nothing. |
 | POST | `/api/onboarding/model-catalog` | Lists the models that can be reached with the access details typed into the unsaved setup. Saves nothing. |
@@ -78,12 +78,12 @@ A **passive** call starts nothing, changes nothing and asks no outside service. 
 
 ### Routes: settings and my human's choices
 
-One writer saves settings, whichever route asks (§7). With `POST /api/settings`, `/api/owner/safety-model` and `/api/model-routing` a page can send the tokens of the values it showed. If one of those values has changed since, the save is refused with 409 and nothing is saved. The other routes here do not compare, so the last save wins. After an error, `saved` tells whether the change is on disk: `true` means that only a later step failed, and `null` that the save may still land, so the settings have to be read again before it is repeated. Each route under `/api/owner/` saves one choice of my human. Where a route takes `project_id`, the choice holds for that Project; without `project_id` it holds for Main. Only `chat-model` and `chat-processing` must be told that Main is meant, with `scope: "main_chat"`. The handlers are in `ouroboros/gateway/settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.py`, `github_origin.py`, `models.py`, `model_routing.py` and `route_preferences_api.py`.
+One writer saves settings, whichever route asks (§7). With `POST /api/settings`, `/api/owner/safety-model` and `/api/model-routing` a page can send the tokens of the values it showed. If one of those values has changed since, the save is refused with 409 and nothing is saved. The other routes here do not compare, so the last save wins. After an error, `saved` tells whether the change is on disk: `true` means that only a later step failed, and `null` that the save may still land, so the settings have to be read again before the save is repeated. Each route under `/api/owner/` saves one choice of my human. Where a route takes `project_id`, the choice holds for that Project; without `project_id` it holds for Main. Only `chat-model` and `chat-processing` must be told that Main is meant, with `scope: "main_chat"`. The handlers are in `ouroboros/gateway/settings.py`, `owner_effort.py`, `safety_settings.py`, `settings_secrets.py`, `github_origin.py`, `models.py`, `model_routing.py` and `route_preferences_api.py`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/settings` | The current settings, when a change of each takes effect (`effects`), the tokens for a safe edit (CLIENT_CONTRACT §9) and the sources web search can use (`websearch_sources`). A secret reads back as a placeholder, and a placeholder sent back keeps the stored value. With `websearch_preview=1` the reply says instead which route a search would take now and which skill, if any, would answer it (`extension_source`). |
-| POST | `/api/settings` | Saves the keys it names, except those that have a route of their own. These are skipped, and `ignored_keys` names the right route although the answer is 200. The reply is a receipt: old and new values, where each came from, what waits for a restart, and the revision for the next edit (§7). A request that makes a skill the search source must repeat the `websearch_confirmation_token` of the preview, which ties the choice to the exact address that was shown. |
+| POST | `/api/settings` | Saves the keys it names, except those that have a route of their own. These are skipped and the answer is still 200, but `ignored_keys` names the right route. The reply is a receipt: old and new values, where each came from, what waits for a restart, and the revision for the next edit (§7). A request that makes a skill the search source must repeat the `websearch_confirmation_token` of the preview, which ties the choice to the exact address that was shown. |
 | POST | `/api/settings/secret` | Returns one stored secret in clear text to anyone who may use the app (§3.2). Writes nothing. |
 | GET | `/api/settings/github-origin` | Passive. Where the local copy of my code points, and the saved choice; `HEAD` gives the status without a body |
 | POST | `/api/settings/github-origin` | Connects or creates the GitHub copy of my code after a preview and a confirmation of that destination, or keeps my code local. It pushes nothing. After a timeout the outcome is unknown: GitHub and the local copy have to be looked at before trying again (CLIENT_CONTRACT §9). |
@@ -103,18 +103,18 @@ One writer saves settings, whichever route asks (§7). With `POST /api/settings`
 | POST | `/api/owner/safety-model` | The model that does the Safety check |
 | POST | `/api/owner/safety-rules` | My human's own rules for the Safety check |
 | POST | `/api/owner/capability-ack` | Records that my human accepts an unconfirmed limit on reply length or context size, for one model at one provider. It is not a setting. |
-| GET | `/api/route-observation` | What is known about one model route and its costs, as my tool `inspect_route` shows it. Only `refresh_catalog=true` asks OpenRouter. |
+| GET | `/api/route-observation` | What is known about one model route and its costs, as my tool `inspect_route` shows it. It asks OpenRouter only with `refresh_catalog=true`. |
 | DELETE | `/api/route-preferences` | Forgets the OpenRouter provider I saved as preferred for one route, or for all. Settings stay as they are. |
 
 ### Routes: interface memory, language and the desktop
 
-These choices belong to the installation, so every page and device sees the same ones. The Light model makes missing translations in the background with paid requests: choosing a language other than English starts this, and so do reported phrases, an import and a regeneration. The handlers are in `ouroboros/gateway/contributions.py`, `ui_preferences.py`, `ui_holds.py`, `ui_i18n.py` and `desktop_autostart.py`; `ouroboros/server_web.py` answers `/api/ui/config`.
+The choices behind these routes belong to the installation, so every page and device sees the same ones. The Light model makes missing translations in the background with paid requests: choosing a language other than English starts this, and so do reported phrases, an import and a regeneration. The handlers are in `ouroboros/gateway/contributions.py`, `ui_preferences.py`, `ui_holds.py`, `ui_i18n.py` and `desktop_autostart.py`; `ouroboros/server_web.py` answers `/api/ui/config`.
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/ui/contributions` | What skills add to the interface now: controls, speech providers and offers, with my human's choices about them |
 | GET | `/api/ui/config` | The operator's public `OUROBOROS_UI_PUBLIC_*` values, read once at the start. Every interface gets them, never cached (CLIENT_CONTRACT §2). |
-| GET | `/api/ui/preferences` | Saved preferences of the interface. A page that names the version it holds gets 304 while nothing has changed, and an unchanged file is not parsed again (CLIENT_CONTRACT §9). If the file cannot be read, the answer holds defaults with `unreadable: true`, which nobody chose, and the log gets one warning until it can be read again, though every call tries. |
+| GET | `/api/ui/preferences` | Saved preferences of the interface. A page that names the version it holds gets 304 while nothing has changed, and an unchanged file is not parsed again (CLIENT_CONTRACT §9). If the file cannot be read, the answer holds defaults with `unreadable: true`, which nobody chose, and the log gets only one warning until the file can be read again, though every call tries to read it. |
 | POST | `/api/ui/preferences` | Saves the preferences it names. Other open pages are told only of changes to contributions or pinned models. |
 | POST | `/api/ui/holds` | A page reports skill code or an app card that it held back after a freeze or crash. The host notes this once in the owning room. |
 | GET | `/api/ui/i18n` | The language of the interface and the saved translations. It never makes a translation. |
@@ -123,14 +123,14 @@ These choices belong to the installation, so every page and device sees the same
 | POST | `/api/ui/i18n/import` | Replaces the imported translations with those in a file |
 | GET | `/api/ui/i18n/export` | The translations of one language as a file; English has none and answers 404 |
 | POST | `/api/ui/i18n/regenerate` | Drops the translations a model made and has them made again in the background. My human's own words and imported ones stay. |
-| GET | `/api/desktop/autostart` | Whether the app starts when my human signs in to the computer; `unavailable` with the reason without the desktop app |
+| GET | `/api/desktop/autostart` | Whether the app starts when my human signs in to the computer. Without the desktop app, the answer is `unavailable` with the reason. |
 | POST | `/api/desktop/autostart` | Changes sign-in startup in the operating system, not in a setting, and records it in the owner audit log (`owner_audit`) |
 | GET | `/api/desktop/background` | Whether I keep running when the window is closed; `unavailable` with the reason where the host has no such choice, as on Linux or without the desktop app |
 | POST | `/api/desktop/background` | Saves whether I keep running when the window is closed, as `OUROBOROS_DESKTOP_KEEP_RUNNING` and in the owner audit log |
 
 ### Routes: skills, widgets and skill sources
 
-§13 covers what each gate of a skill proves. Installing, updating, removing, reviewing, granting and switching skills share one queue, so they never clash over files; `GET /api/skills/lifecycle-queue` shows it. A review lets later jobs pass while its models read. The handlers are in `ouroboros/gateway/extensions.py`, `widgets.py`, `widget_assets.py`, `contributions.py`, `marketplace.py`, `skill_sources.py`, `skill_my_skills.py`, `skill_publish.py` and `sign_in.py`.
+§13 covers what each gate of a skill proves. Installing, updating, removing, reviewing, granting and switching skills share one queue, so they never clash over files; `GET /api/skills/lifecycle-queue` shows it. While the models of a review read, later jobs in the queue may go ahead. The handlers are in `ouroboros/gateway/extensions.py`, `widgets.py`, `widget_assets.py`, `contributions.py`, `marketplace.py`, `skill_sources.py`, `skill_my_skills.py`, `skill_publish.py` and `sign_in.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -141,17 +141,17 @@ These choices belong to the installation, so every page and device sees the same
 | GET | `/api/extensions/{skill}/settings_section` | The fields that a loaded skill adds to Settings. For a skill that is not loaded the list is empty. |
 | ANY | `/api/extensions/{skill}/{rest:path}` | The skill's own route (§13). The call first loads a skill that should be running. A page from an earlier load gets 409. |
 | GET | `/api/widgets` | Passive. The live widgets and the cards pinned beside them; never cached (`Cache-Control: no-store`) |
-| POST | `/api/widgets/fault` | A page reports that a widget failed. The size and the number of such rows are limited. |
+| POST | `/api/widgets/fault` | A page reports that a widget failed. These reports are kept as rows, limited in size and number. |
 | GET | `/api/widget-bridge.js` | The script through which a widget's own page talks to the page around it. It is public and grants nothing. |
 | POST | `/api/widgets/asset-leases` | The parent page opens a lease: an address where the frame can only read the widget's files or its skill's routes. It needs no session of my human. It lasts two minutes unless renewed. Only a route lease can be reopened under its old token, until it is revoked or my human signs out. |
 | POST | `/api/widgets/asset-leases/{op}` | Renews or revokes a lease, as `op` says |
 | GET | `/api/skills/daemons` | The companion processes of skills and their state |
-| GET | `/api/skills/lifecycle-queue` | What the queue is doing and what it did last since this server started. A job that is missing after a restart may have ended either way. |
+| GET | `/api/skills/lifecycle-queue` | What the queue is doing and what it did last since this server started. A job that is missing after a restart may have succeeded or failed. |
 | POST | `/api/skills/{skill}/toggle` | Switches a skill on or off. Switching on needs its review and its grants and installs its packages; if the skill then cannot start, a first switch-on is taken back. |
 | POST | `/api/skills/{skill}/delete` | Deletes a skill made on this computer, with its files, grants and sign-ins, for good. It refuses a skill from a source, even one edited here; use `uninstall` (§13). |
 | POST | `/api/skills/{skill}/uninstall` | Removes a skill that was installed from a source or came with me, with its files. Its grants and its sign-ins to services stay (§13). |
-| POST | `/api/skills/{skill}/update` | Takes the source's release: `replace` overwrites the files, `merge` has me join it with local changes, and `keep` skips it. The answer only says what started, not that the update finished. |
-| POST | `/api/skills/{skill}/review` | Has models review the skill's files, which costs money, or joins a running review of them. 200 does not mean that it passed (`status`). A pass also installs the packages and switches on a waiting skill. Naming a stopped review continues only its stopped reviewers, on its recorded files. |
+| POST | `/api/skills/{skill}/update` | Takes the source's release: `replace` overwrites the files, `merge` has me join the release with local changes, and `keep` skips the release. The answer only says what started, not that the update finished. |
+| POST | `/api/skills/{skill}/review` | Has models review the skill's files, which costs money, or joins a running review of them. 200 does not mean that the review passed; `status` tells that. A pass also installs the packages and switches on a waiting skill. Naming a stopped review continues only its stopped reviewers, on its recorded files. |
 | GET | `/api/skills/{skill}/review-history/{job_id}` | One finished review, for its row in the chat. It comes from the review ledger, and for a review older than the ledger from the end of `review_history.jsonl`. |
 | POST | `/api/owner/skills/{skill}/attest-review` | My human accepts the skill instead of a review by models. The checks that need no model still run and can refuse. |
 | POST | `/api/skills/{skill}/grants` | Grants the keys and permissions the request names; the current manifest must ask for each of them. A skill that was waiting for them can be switched on by this. |
@@ -163,7 +163,7 @@ These choices belong to the installation, so every page and device sees the same
 | GET | `/api/marketplace/clawhub/search` | Searches the ClawHub registry over the network |
 | GET | `/api/marketplace/clawhub/info/{slug:path}` | One skill of ClawHub |
 | GET | `/api/marketplace/clawhub/preview/{slug:path}` | Registry data on a ClawHub skill; no files are fetched or checked. |
-| GET | `/api/marketplace/clawhub/installed` | The skills installed from it |
+| GET | `/api/marketplace/clawhub/installed` | The skills installed from ClawHub |
 | GET | `/api/marketplace/ouroboroshub/installed` | The skills installed from the hub, in an older format that no longer changes, for older clients |
 | POST | `/api/marketplace/clawhub/install` | Installs a skill of ClawHub and has models review it, which costs money, unless `auto_review` is false. It answers when all this is done; whether the review passed stands in `review_status`. |
 | POST | `/api/marketplace/clawhub/update/{name}` | Updates a skill installed from ClawHub and has models review it again, which costs money |
@@ -179,7 +179,7 @@ These choices belong to the installation, so every page and device sees the same
 | GET | `/api/skill-catalog/search` | Searches the local copy of what all sources offer and starts a fetch of the sources in the background. ClawHub is asked over the network, and its failure is reported beside the other results. |
 | GET | `/api/skill-catalog/item/{source_id}/{name}` | One offered skill in detail. What the local copy does not hold is fetched first, from the author's repository or from ClawHub. |
 | POST | `/api/skill-catalog/install` | Installs one offered skill and answers with the started job. The skill is switched on as soon as it may run, unless `turn_on_when_ready` is false. If its source is not trusted, models review it first, which costs money. |
-| POST | `/api/sign-in` | One step of a skill's sign-in: begin, complete, cancel, forget the account here or also revoke it at the service. It also saves or removes clients my human registered there. A refused step is still 200, with `ok: false` (§13). |
+| POST | `/api/sign-in` | One step of a skill's sign-in: begin, complete, cancel, forget the account here or also revoke it at the service. It also saves or removes clients my human registered there. A refused step still gets 200, with `ok: false` (§13). |
 | GET | `/api/sign-in/status` | Passive. The accounts that are signed in. If the saved record cannot be read, it answers 503 and never an empty list (§13). |
 ### Routes: the engine, its accounts and remote engines
 
@@ -189,32 +189,32 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 |---|---|---|
 | GET | `/api/claudexor/status` | Whether the engine runs, why it last ended and how much memory it uses (`last_exit`, `memory`, §9), its accounts, and what is known of the models each can use (§3.2). It never starts the engine. If the engine does not answer, the lists are old or empty, and `reads` says so; an empty list then does not mean that there are no accounts. |
 | POST | `/api/claudexor/wake` | Starts the engine if it does not run, then answers like the status. It may first have to install the engine, which can take minutes. |
-| GET | `/api/claudexor/restart` | Shows which runs a restart would end, those of other programs included. An unknown number (`runs.status`) does not mean none (CLIENT_CONTRACT §13). |
+| GET | `/api/claudexor/restart` | Shows which runs a restart would end, those of other programs included. An unknown number of runs (`runs.status`) does not mean that there are none (CLIENT_CONTRACT §13). |
 | POST | `/api/claudexor/restart` | Stops the engine with every run and model request on it, also those of other programs, then starts it again. It needs the `token` of that preview; if what it showed has changed, nothing is stopped and a fresh preview comes back. 200 proves neither step: `restart.stop` says whether the old engine ended, `restart.serving` whether one answers now. After a lost reply, read the status instead of sending it again. |
 | POST | `/api/claudexor/quota/refresh` | Reads the quota of one account, or of all, afresh from the vendor. A request made while the same one is running joins it (§3.2). |
-| POST | `/api/claudexor/account-resets` | Uses up one of the early quota resets that the account it names has left; this cannot be undone (§3.2). The same `Idempotency-Key` with the same body gets the same receipt, so a lost reply never costs a second reset. |
+| POST | `/api/claudexor/account-resets` | Uses up one of the remaining early quota resets of the account named in the request; this cannot be undone (§3.2). The same `Idempotency-Key` with the same body gets the same receipt, so a lost reply never costs a second reset. |
 | GET | `/api/claudexor/account-resets/{operation_id}` | The receipt of that reset (§3.2). While its `state` is `running`, the outcome is still open. |
 | GET | `/api/owner/claudexor/account-credits` | Whether an account may continue on paid credits after its subscription limit, read from a running engine only (CLIENT_CONTRACT §13) |
 | PATCH | `/api/owner/claudexor/account-credits` | My human gives or withdraws that consent for the revision shown. After a lost reply the page reads the consent again instead of repeating the change. |
-| GET | `/api/claudexor/maintenance/harnesses` | The agent programs the engine runs: the version in use, the newest one, what can be done and the last receipt. `checkLatest` is the one exception to passive here: it asks the vendors over HTTPS. |
-| POST | `/api/claudexor/maintenance/operations` | Installs the latest or an exact version of one of them and answers 202 with a handle. The same `Idempotency-Key` with the same body joins the same operation, so the caller keeps both until the outcome is known. A refusal says nothing about an earlier attempt (§6). |
+| GET | `/api/claudexor/maintenance/harnesses` | The agent programs the engine runs: the version in use, the newest one, what can be done and the last receipt. `checkLatest` is the one exception here to the rule that a GET is passive: it asks the vendors over HTTPS. |
+| POST | `/api/claudexor/maintenance/operations` | Installs the latest or an exact version of one of those agent programs and answers 202 with a handle. The same `Idempotency-Key` with the same body joins the same operation, so the caller keeps the key and the body until the outcome is known. A refusal says nothing about an earlier attempt (§6). |
 | GET | `/api/claudexor/maintenance/operations/{operation_id}` | What the engine has recorded of that operation |
-| POST | `/api/claudexor/maintenance/operations/{operation_id}/cancel` | Asks the engine to cancel it. The acknowledgement does not prove that it has ended. |
+| POST | `/api/claudexor/maintenance/operations/{operation_id}/cancel` | Asks the engine to cancel that operation. The acknowledgement does not prove that the operation has ended. |
 | POST | `/api/claudexor/login` | Starts signing an account in. It starts the engine if needed, and if the vendor's program is missing, it installs it first, which can take minutes. Every call may start another sign-in, so it must not be retried blindly. |
 | GET | `/api/claudexor/login/{job_id}` | The state of that sign-in, with the code to enter at the vendor if there is one |
 | DELETE | `/api/claudexor/login/{job_id}` | Cancels a sign-in that is under way |
-| POST | `/api/claudexor/login/{job_id}/input` | Passes on what my human typed for it |
+| POST | `/api/claudexor/login/{job_id}/input` | Passes on what my human typed for that sign-in |
 | POST | `/api/claudexor/login/{job_id}/reconcile` | Settles whether a sign-in whose end is unclear has really ended |
 | DELETE | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Removes one account from the engine. The vendor's own sign-in on this computer may remain; the receipt says so. |
 | PATCH | `/api/claudexor/credential-profiles/{harness}/{profile_id}` | Switches one account on or off |
 | GET | `/api/engine-connections` | The saved engines on other computers with the last known state of each, the sessions this installation has there, and the files that still wait there. It contacts none of these computers. |
 | GET | `/api/engine-connections/ssh-hosts` | The host names in the SSH configuration of this computer |
 | POST | `/api/engine-connections/{name}/check` | Checks whether that engine runs. If no tunnel to it is open, one is opened over SSH and stays open. It never starts an engine. |
-| POST | `/api/engine-connections/{name}/disconnect` | Closes the tunnel at this end; the engine and its runs continue. Later use of that engine, or a session of mine running there, opens it again. |
+| POST | `/api/engine-connections/{name}/disconnect` | Closes the tunnel at this end; the engine and its runs continue. Later use of that engine, or a session of mine running there, opens the tunnel again. |
 | GET | `/api/engine-connections/{name}/catalog` | What one remote engine offers, through a tunnel that is already open. Without a tunnel the answer is `offline`, not an empty list. |
 | POST | `/api/engine-connections/{name}/test-session` | Runs one tiny read-only session on a remote engine. It is a real run and can use up subscription quota, and every call starts another one, so it must not be retried blindly (§6). |
 | POST | `/api/engine-connections/{name}/preflight` | Reads what an install there would find: the folder, the user and the exact build. It installs nothing there, but if the Claudexor command is missing on this computer, it may first be installed here. |
-| POST | `/api/engine-connections/{name}/install` | After my human's press confirms the build that was shown, named by its digest, Claudexor installs itself there without `sudo` and starts nothing |
+| POST | `/api/engine-connections/{name}/install` | Once my human has confirmed with a press the build that was shown, named by its digest, Claudexor installs itself there without `sudo` and starts nothing |
 | POST | `/api/engine-connections/{name}/silent-period` | Sets how long new sessions there go on after they have lost contact with this computer. It is saved only for an engine that my human trusts, and only for the one that was shown (CLIENT_CONTRACT §13). |
 | POST | `/api/remote-sessions/{invocation}/permission` | Changes how long one running session goes on after it has lost contact with this computer. The change holds there only if `outcome` is `set`; an unreachable computer gets it again at the next renewal. After a Stop or Panic it is refused. |
 | POST | `/api/remote-sessions/{invocation}/release-copy` | Gives up the files of one remote session that are still on the other computer, so that the copy there, and those files with it, may be deleted |
@@ -236,8 +236,8 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 | DELETE | `/api/circles/{circle_id}` | Deletes a circle. Its places stay connected and leave the circle. |
 | POST | `/api/letters` | Takes a letter from a linked Ouroboros: work, an answer or a message. One letter id has one outcome, so after a 503 the sender sends the same letter again (§12.1). |
 | GET | `/api/letters/{letter_id}` | The state of that letter, with a question addressed to its sender |
-| GET | `/api/letters/{letter_id}/state` | Only a letter's state, none of its words. All reads of a letter also answer while the link is paused. |
-| GET | `/api/letters/{letter_id}/result` | The result of the work that a letter started, once it is done; until then 409 with its `state`, and for good if the work failed or was cancelled. `result_available: false` means that this link is given no answer now. |
+| GET | `/api/letters/{letter_id}/state` | Only a letter's state, none of its words. All reads of a letter are also answered while the link is paused. |
+| GET | `/api/letters/{letter_id}/result` | The result of the work that a letter started, once it is done; until then it answers 409 with its `state`, and if the work failed or was cancelled, it answers 409 for good. `result_available: false` means that this link is given no answer now. |
 | POST | `/api/letters/{letter_id}/cancel` | The sender stops the work its letter started, with its helpers. It cannot stop my human's work. |
 | POST | `/api/peer-links/invite` | Makes a one-time invitation for another Ouroboros (§12.1) |
 | POST | `/api/peer-links/accept` | Accepts an invitation that my human received; with `preview: true` it only shows it |
@@ -246,24 +246,24 @@ The engine, Claudexor, carries delegated runs and owns the accounts they use. A 
 | GET | `/api/peer-links/door` | The address of the encrypted letters door, if one is running |
 | GET | `/api/peer-links/{link_id}` | The state of one link's pairing |
 | POST | `/api/peer-links/{link_id}/remote-code` | Reads the other side's code, for a link made over SSH |
-| POST | `/api/peer-links/{link_id}/confirm` | My human confirms on this side that both show the same code; before that no letter passes here. The other side needs its own confirmation, which `confirm_remote: true` gives at once for a link made over SSH. |
+| POST | `/api/peer-links/{link_id}/confirm` | My human confirms on this side that both sides show the same code; before that no letter passes here. The other side needs its own confirmation, which `confirm_remote: true` gives at once for a link made over SSH. |
 | POST | `/api/peer-links/{link_id}/revoke` | Ends the link on this side. With `revoke_remote: true` it then also tries to end it on the other side, which works only for a link made over SSH from here; `remote_revoked` says whether it did. |
 | POST | `/api/peer-links/{link_id}/reconnect` | Wakes the connection of a link again and waits a few seconds. 200 does not mean that it is connected; `link` in the answer says how it stands. |
 
 ### Routes: Windows hosting
 
-These routes prepare a Windows computer to be reached from others (§12.1, CLIENT_CONTRACT §11). On other platforms the status answers `supported: false` and changes get 501. A change is made only after my human has approved its **preview**, the server's own description of that one change; §3.2 "Host computer" says who may approve what, and where. The handlers are in `ouroboros/gateway/win_hosting.py` and `win_hosting_passkeys.py`; each change is written to the owner audit log (`owner_audit`).
+These routes prepare a Windows computer to be reached from other computers (§12.1, CLIENT_CONTRACT §11). On other platforms the status answers `supported: false` and changes get 501. A change is made only after my human has approved its **preview**, the server's own description of that one change; §3.2 "Host computer" says who may approve what, and where. The handlers are in `ouroboros/gateway/win_hosting.py` and `win_hosting_passkeys.py`; each change is written to the owner audit log (`owner_audit`).
 
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/windows-hosting/status` | Passive. What is ready, what is missing and what is in progress |
-| POST | `/api/windows-hosting/preview` | Describes one change and changes nothing; good for five minutes. `remote` in the answer says whether a passkey can also approve it. |
+| POST | `/api/windows-hosting/preview` | Describes one change and changes nothing; the preview is good for five minutes. `remote` in the answer says whether a passkey can also approve it. |
 | GET | `/api/windows-hosting/preview/{preview_id}` | Whether one preview has been approved |
 | POST | `/api/windows-hosting/enable` | Switches hosting on or off. Switching on also installs the `ouroboros` command, makes the app start at sign-in and keep running, and opens the letters door; switching off ends only hosting and the door. 200 comes even if a step failed; `steps` says which. |
 | POST | `/api/windows-hosting/setup` | Sets the computer up. It answers 202, and Windows asks once for administrator rights if a step needs them. |
 | POST | `/api/windows-hosting/undo` | Reverses the recorded setup. It answers 202, and Windows asks for administrator rights unless only keys of this account were added. |
 | POST | `/api/windows-hosting/authorize-key` | Authorizes one public key; 202 if the account is an administrator, because Windows must ask first |
-| POST | `/api/windows-hosting/revoke-key` | Removes one key that was added through these routes to the account's own key file. For an administrator account it is refused, because its keys lie in a list that all administrators share; there only Undo or my human can remove one. |
+| POST | `/api/windows-hosting/revoke-key` | Removes one key that was added through these routes to the account's own key file. For an administrator account the removal is refused, because the account's keys lie in a list that all administrators share; there only Undo or my human can remove one. |
 | POST | `/api/windows-hosting/commands` | Gives the same setup as commands to copy. Changes nothing. |
 | GET | `/api/windows-hosting/passkeys` | The passkeys that can approve changes to my human's own keys and passkeys |
 | POST | `/api/windows-hosting/passkeys/register/begin` | Starts registering a passkey for the page's `https` address |
@@ -306,30 +306,30 @@ A press on a work or a card carries an id that the page keeps (`stop_action_id`,
 | POST | `/api/schedules` | Adds a schedule, or changes the one whose `id` it names. Without an `id` every call adds another, so after a lost answer the list has to be read first. |
 | POST | `/api/schedules/{schedule_id}/action` | Pauses (`disable`), withdraws (`delete`) or restores a schedule, with a reason; none of these starts a run now. A refusal is also 200: `ok` and `status` tell. This route is the only way to hand a schedule that I created over to my human (`make_owner`, §5). |
 | DELETE | `/api/schedules/{schedule_id}` | Withdraws a schedule: it starts no new run, a run that has already started goes on, and the schedule can be restored until it is removed for good. A refusal is also 200 (`ok`). |
-| POST | `/api/command` | Runs a command such as `/restart`, or puts a program's note into a room under the program's own name (`author` with `text`). Any other words in `cmd` count as my human's own message in Main. All but Panic are queued, so 200 means accepted and not done. Panic is never queued: `persisted: true` says that it is saved for the next start as well, and after a 503 `panic_unconfirmed` I stop all the same, so it is never sent again. |
+| POST | `/api/command` | Runs a command such as `/restart`, or puts a program's note into a room under the program's own name (`author` with `text`). Any other words in `cmd` count as my human's own message in Main. Every request here except Panic is queued, so 200 means accepted and not done. For Panic, `persisted: true` says that it is saved for the next start as well, and after a 503 `panic_unconfirmed` I stop all the same, so Panic is never sent again. |
 ### Routes: Projects and conversations
 
 A Project is a room with its own works and usually its own folder (§3.1), and every conversation is read by its chat number. The handlers are in `ouroboros/gateway/projects.py`, `history.py`, `chat_receipts.py`, `chat_archive.py`, `chat_search.py` and `recall.py`.
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/projects` | Lists up to 200 Projects, or all of them with `all=1`, or finds one. A registry that cannot be read is an error and never an empty list, but a single unreadable row is only left out. So only `complete: true`, which `all=1` adds, proves that a Project does not exist (CLIENT_CONTRACT §6). |
+| GET | `/api/projects` | Lists up to 200 Projects, or all of them with `all=1`, or finds one. A registry that cannot be read is an error and never an empty list, but a single unreadable row is only left out. So only a list marked `complete: true`, a mark that `all=1` adds, proves that a Project missing from it does not exist (CLIENT_CONTRACT §6). |
 | POST | `/api/projects` | Creates a Project with a new or existing folder, a cloned repository or no folder; if nothing is chosen, its first work makes one. If an active Project already has the name, nothing is created: the answer is that Project, or 409 if a folder or repository was given. |
 | POST | `/api/projects/from-task` | Turns a work into a Project, or returns the one it already has, which a `name` in the request then renames. Without a `name` a model may be asked once for a title; if none comes, the work stays in Main (409). |
 | POST | `/api/projects/{project_id}/update` | Changes the name, the pin or whether the room is closed |
 | POST | `/api/projects/{project_id}/delete` | Starts deleting a Project: it admits no new work and stops running work. The conversation, the folder and my memory stay, but the Project cannot be brought back. |
 | GET | `/api/projects/{project_id}/folder` | Inspects the folder of one Project now, with Git inside its execution environment when the folder is mapped there. It is too expensive to poll for display (DEPLOYMENT "Execution domain"). |
-| POST | `/api/projects/{project_id}/folder` | Gives an existing folder to a Project that has none or whose folder is missing or unusable, or records that it keeps none. A folder that works cannot be changed here (409). No file is moved, and work already admitted keeps its folder. |
+| POST | `/api/projects/{project_id}/folder` | Gives an existing folder to a Project that has none or whose folder is missing or unusable, or records that it keeps none. A usable folder cannot be changed here (409). No file is moved, and work already admitted keeps its folder. |
 | GET | `/api/fs/dirs` | Lists the server's folders and says which are Git repositories, so that a page can choose a folder for a Project even from another device (CLIENT_CONTRACT §6) |
 | GET | `/api/chat/history` | The saved rows of one room, a page at a time |
 | GET | `/api/chat/receipts` | Says which pending messages are now saved, and where (`gateway/chat_receipts.py`, `ChatReceiptsResponse`, CLIENT_CONTRACT §5). A message missing from the answer may still be waiting; it is not proved lost. |
-| GET | `/api/chat/archive` | Reads Main or another room while an unreadable Project registry blocks Main's history; otherwise it answers `not_needed`. It shows only messages surely placed there, so most of my replies are missing. |
-| GET | `/api/chat/search` | Saved messages of one room that may contain the words, newest first; the page decides which really match. One answer covers only a stretch of the room, so an empty one with `has_more` is not the end of the search. |
+| GET | `/api/chat/archive` | Reads Main or another room while an unreadable Project registry blocks Main's history; otherwise it answers `not_needed`. It shows only messages that surely belong to that room, so most of my replies are missing. |
+| GET | `/api/chat/search` | Saved messages of one room that may contain the searched words, newest first; the page decides which really match. One answer covers only a stretch of the room, so an empty one with `has_more` is not the end of the search. |
 | GET | `/api/recall` | Lets a program on this computer find old conversations by words, in every room, without waking me. Only a direct connection from this computer is served, whatever the network password (CLIENT_CONTRACT §5). |
 
 ### Routes: files and uploads
 
-The Files page and its routes work inside one chosen folder, the root. A symbolic link to a file or folder inside the root works like its target when it is listed, read, downloaded or saved. If it is deleted, copied or moved, only the link is, and the target stays. A link that leads outside is listed (`is_symlink: true`), but requests for it or through it are refused. Deleting, copying or moving its folder takes it along only as a link. If no usable root is set, requests from a loopback address, and so also a phone behind the Telegram bridge, get the home folder. Any other request is refused with 400.
+The Files page and its routes work inside one chosen folder, the root. A symbolic link to a file or folder inside the root works like its target when it is listed, read, downloaded or saved. Deleting, copying or moving it affects only the link, and the target stays. A link that leads outside is listed (`is_symlink: true`), but requests for it or through it are refused. Deleting, copying or moving its folder takes it along only as a link. If no usable root is set, requests from a loopback address, and so also a phone behind the Telegram bridge, get the home folder. Any other request is refused with 400.
 
 A file sent into a chat is different: it is stored in `data/uploads` and opened by its stored name (`?upload=<id>`, `chat_uploads.open_upload`), even if the root changes or disappears.
 
@@ -338,7 +338,7 @@ The handlers are in `ouroboros/gateway/files.py`. `tests/test_gateway_parity.py`
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/files/list` | One folder, up to 500 entries. If `truncated` is true, there may be more; `filter` looks through all the names. |
-| GET | `/api/files/read` | The text of a file, for the editor. If `truncated` is true, it is only the beginning, and what is not UTF-8 is replaced by signs; saving such a text back would damage the file. |
+| GET | `/api/files/read` | The text of a file, for the editor. If `truncated` is true, it is only the beginning, and whatever is not UTF-8 is replaced by substitute characters; saving such a text back would damage the file. |
 | GET | `/api/files/content` | A file to display, such as a picture |
 | GET | `/api/files/download` | A file to save, or with `upload` a chat file. |
 | POST | `/api/files/upload` | Uploads a file into a folder; a name that is taken gives 409 |
@@ -355,7 +355,7 @@ Reading never changes the installation. The handlers are in `ouroboros/gateway/c
 
 | Method | Path | What it does |
 |---|---|---|
-| GET | `/api/update/status` | Passive. What is known of my version and of a newer one, with any letter about it. If my checkout cannot be verified, the answer says so (`git_checkout_unverified`) and nothing about an update (§8). |
+| GET | `/api/update/status` | Passive. What is known of my version and of a newer one, with any letter about it. If my checkout cannot be verified, the answer says so (`git_checkout_unverified`) and says nothing about an update (§8). |
 | POST | `/api/update/check` | Fetches and looks for a newer version. A failed check is also 200: only with `check_ok: true` does `available: false` mean that nothing is newer. The background check every 6 hours is separate and continues as before (§5). |
 | POST | `/api/update/preflight` | Tries the merge in a separate copy and says which way it can go |
 | POST | `/api/update/description` | Has me write what the update brings, as one ordinary task |
@@ -366,8 +366,8 @@ Reading never changes the installation. The handlers are in `ouroboros/gateway/c
 | GET | `/api/reset` | The state of a reset of all data (CLIENT_CONTRACT §15) |
 | POST | `/api/reset/v1` | Starts the reset of all data after my human's confirmation, and restarts. 200 means requested: the outcome is in `GET /api/reset`, and the request must never be sent again (CLIENT_CONTRACT §15). |
 | POST | `/api/reset` | The older form of the reset, always refused |
-| GET | `/api/evolution-data` | The history of my versions and how my code and memory grew, from the saved copy; new tags or `force` start one new measurement in the background. Until the first one has ended the list is empty (`cached: false`). |
-| GET | `/api/cost-breakdown` | What was spent in all. `period` adds a view of the last 24 hours, 7 days or 30 days beside these totals and does not narrow them. If the ledger cannot be read, the answer is 503 and the spend is unknown, not zero; a view that alone cannot be read comes with 200 and `available: false` (CLIENT_CONTRACT §15). `route_preferences` lists the provider preferences of routes, also when nothing was spent and with a 503. |
+| GET | `/api/evolution-data` | The history of my versions and how my code and memory grew, from a saved copy; new tags or `force` start one new measurement in the background. Until the first one has ended the list is empty (`cached: false`). |
+| GET | `/api/cost-breakdown` | What was spent in all. `period` adds a view of the last 24 hours, 7 days or 30 days beside these totals and does not narrow them. If the ledger cannot be read, the answer is 503 and the spend is unknown, not zero; if only a view cannot be read, it comes with 200 and `available: false` (CLIENT_CONTRACT §15). `route_preferences` lists the provider preferences of routes, also when nothing was spent and with a 503. |
 | GET | `/api/storage` | Passive. The last count of what fills the disk and the free space now. `count` names the count a page already holds, which is then left out. |
 | POST | `/api/storage/measure` | Starts a full count in a separate process or joins the running one |
 | POST | `/api/storage/measure/cancel` | Ends the running count and keeps the last finished one |
@@ -375,15 +375,15 @@ Reading never changes the installation. The handlers are in `ouroboros/gateway/c
 | POST | `/api/storage/free/measure` | Measures the sizes of that list and nothing else (`StorageFreeMeasureRequest`) |
 | GET | `/api/storage/free/items` | One page of the list: what can go, what stays and why, what my human must decide by hand, and the outcome of each (`StorageFreeItemsResponse`) |
 | POST | `/api/storage/free` | Removes exactly the items, groups or hand-picked files that were shown. Hand-picked ones need `accept_loss: true` and the `version` of the list. 202 can still carry a refusal: read `started` and `reason` (`StorageFreeRequest`). |
-| POST | `/api/storage/free/cancel` | Asks the listing, measuring or removal that `operation` names to stop; without a name, whatever runs. `free.stop` says when it has ended; removals are not undone (`StorageFreeCancelRequest`). |
-| GET | `/api/services/kept` | The services that tasks left running, read at the time of the request, and the ended ones whose files are still to be saved. `complete: false` means that the list may miss one, never that there is none (`KeptServicesResponse`, §9). |
-| POST | `/api/services/kept/{launch_id}/stop` | Stops one service that a task left running, with a reason. 200 does not prove it: `outcome` says what a fresh check found afterwards, and only `stopped` means that it has ended. |
+| POST | `/api/storage/free/cancel` | Asks the listing, measuring or removal that `operation` names to stop; without a name, it asks whatever is running to stop. `free.stop` says when it has ended; removals are not undone (`StorageFreeCancelRequest`). |
+| GET | `/api/services/kept` | The services that tasks left running, read at the time of the request, and the ended ones whose files are still to be saved. `complete: false` means that the list may be missing a service; it never means that there is no service (`KeptServicesResponse`, §9). |
+| POST | `/api/services/kept/{launch_id}/stop` | Stops one service that a task left running, with a reason. 200 does not prove that the service has ended: `outcome` says what a fresh check found afterwards, and only `stopped` means that it has ended. |
 | GET | `/api/logs/{name}` | The last rows of one log |
 | GET | `/api/logs/{name}/raw` | One saved row of a log that is kept as a file (`events`, `tools` or `supervisor`), by the `ref` that `view=compact` of the call above gives. A long row comes in pages; `download=1` gives it whole. |
 
 ### Routes: the local model and MCP servers
 
-An MCP server is a program that offers me tools. A 200 says only that my server carried out the request; `ok` in the answer says whether the MCP server did its part. The handlers are in `ouroboros/gateway/models.py` and `mcp.py`.
+An MCP server is a program that offers me tools. A 200 says only that my own server carried out the request; `ok` in the answer says whether the MCP server did its part. The handlers are in `ouroboros/gateway/models.py` and `mcp.py`.
 
 | Method | Path | What it does |
 |---|---|---|
@@ -391,7 +391,7 @@ An MCP server is a program that offers me tools. A 200 says only that my server 
 | POST | `/api/local-model/start` | Starts the local model. The request stays open while a model is downloaded, and its answer says only that the model is starting; the status then says `ready` or `error`. Dropping the request does not stop the start. |
 | POST | `/api/local-model/stop` | Stops the local model, and cancels an installation of its program that is still running |
 | POST | `/api/local-model/test` | Checks with two short requests whether the local model answers and whether it can call a tool. A failed check is also a 200, with `success: false`. |
-| POST | `/api/local-model/install-runtime` | Starts to install the program it needs, `llama-cpp-python`, and answers at once; the status says how it ended. If none is installed, it takes the version my checks run against (`VERIFIED_RUNTIME_VERSION`, `local_model_launch`). If one is installed, it upgrades to the newest, which my checks may not know. Settings asks my human first; the route does not. |
+| POST | `/api/local-model/install-runtime` | Starts to install the program that the local model needs, `llama-cpp-python`, and answers at once; the status says how it ended. If none is installed, it takes the version my checks run against (`VERIFIED_RUNTIME_VERSION`, `local_model_launch`). If one is installed, it upgrades to the newest, which my checks may not know. Settings asks my human first; the route does not. |
 | GET | `/api/mcp/status` | Each server and what is known about it. It contacts no server, but first takes over changed settings. |
 | POST | `/api/mcp/refresh` | Asks one server or all for their tools and offers me the result. If a server does not answer, I keep the tools it listed last; only `ok`, `complete` and `published` together say that the list is fresh and whole. |
 | POST | `/api/mcp/sign-in` | One step of a sign-in: begin, complete or sign out. After a completed sign-in it also lists the tools; if that fails, the sign-in still holds and `listing` says why. |
@@ -412,13 +412,13 @@ A skill's own process speaks to me through a second listener on this computer (�
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/ui/language` | Grant `inject_chat`. Sets the language of the interface, through the same writer as the page does (`ui_i18n.choose_language`). Only a tag such as `ru` is free: any name or description costs one paid request to the small Light model. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/allocate-internal` | Grant `inject_chat`. Gives the skill the number of a chat between agents, which my human does not see. Another skill can get the same number. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/inject` | Grant `inject_chat`. Delivers a message; in a chat with people I take it for my human's own. A 202 says only that it waits. If the skill gives it an id (`client_message_id`), the same message sent again joins the first; without an id it is a second message (§12). |
-| GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/operations/{operation_ref:path}` | Grant `inject_chat`. The state of one message that the same skill delivered with an id, from waiting to its end. `lost` means that a restart cut it off; its work may already have acted, so it is no reason to send it again (§12). |
+| GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/operations/{operation_ref:path}` | Grant `inject_chat`. The state of one message that the same skill delivered with an id, from waiting to its end. `lost` means that a restart cut the message off; its work may already have acted, so `lost` is no reason to send the message again (§12). |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/cancel` | Grant `inject_chat`. Asks to stop the work that such a message started, and says whether it was stopped, had already ended or could not be confirmed. A message I have not begun yet cannot be taken back: the answer is `cancel_unsupported`, and I still handle it (§12). |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/chat/decision` | Grant `inject_chat`. Passes on my human's answer to a question, through the same code as `POST /api/decisions` (`task_decision.answer_decision`); of two answers the files of the one that counts are kept. Only the bundled Telegram bridge can also attach a file from the reply, or ask what the earlier answer was (`rejoin_decision`). |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/open` | Grant `call_peer`. Admits the skill to a running call; it joins by opening the address in `peer_path`. To start a new call from a place it needs `presence` as well, and one event starts a call only once (§12.1). |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/call/{call_id}/peer` | Grant `call_peer`. The audio and pictures of a call the skill has joined (§12.1). |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Grant `presence`. The state of a place of this connector. |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Grant `presence`. Says right before sending whether a message of mine may still go to my human's own private chat. Changes nothing. |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/place` | Grant `presence`. Asked right before sending, says whether a message of mine may still go to my human's own private chat. Changes nothing. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/turn` | Grant `presence`. Delivers an event from a place. The answer is my words, silence, work still going on, a final refusal or a safe request to resend (§12). |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/delivery` | Grant `presence`. Reports what became of the words I sent into the place: taken by the service, failed or uncertain. If the connector has said that it reports, my words enter the room's history only through this call. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/history` | Grant `presence`. Imports older messages of a place. None of them wakes me. |
@@ -427,7 +427,7 @@ A skill's own process speaks to me through a second listener on this computer (�
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | Delivers a result that arrives after my tool call has ended. The call must be on record. It needs the grant `presence`, except for an unmodified built-in skill that connects no places (§12). |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/accounts` | The skill's accounts at its declared services, with their states (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/token` | A short-lived access token for one of its accounts (§13) |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/handover` | Moves sign-ins that the skill has stored itself into the host's keeping, or reads the receipt of such a move. Not the 200 but the result of each sign-in says whether the host has it; from then on only the host renews it (§13). |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/notify` | Grant `notify_owner`. Leaves my human one signed `skill_notice` System row, which the Telegram bridge also shows. It starts no turn of mine. Every call writes a line of its own, and after a 503 the line may already be there. |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/handover` | Moves sign-ins that the skill has stored itself into the host's keeping, or reads the receipt of such a move. The result of each sign-in, not the 200, says whether the host has that sign-in; once the host has it, only the host renews it (§13). |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/notify` | Grant `notify_owner`. Leaves my human one signed `skill_notice` System row, which the Telegram bridge also shows. It starts no turn of mine. Every call writes a row of its own, and after a 503 the row may already be there. |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/project-notice` | Grant `project_notice`. Leaves one signed System row in the Project it names; with `null` it goes to Main and needs `notify_owner`. The skill's key prevents a repeat from writing a second row. |
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | Grant `presence`. Lets the Official `telegram-bot` connector read and write through my human's own bot, only in the groups my human connected and without seeing the bot's token. Every `telegram-bot` also asks here (`poller`) before it polls a bot of its own (`host_telegram_feed.py`, `telegram_owner_bot.py`). |
