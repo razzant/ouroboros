@@ -19,10 +19,10 @@ one made for a run:
   until custody records that end the body asks for the run by its address (``Feed.ended``), so it hears it also when
   its shared watch goes unanswered. A new body resumes at the last retained range (re-read once: a reader keeps each
   seq once). After the body records the run's terminal the stream stays until the journal's end or a whole beat that
-  brings nothing, broken or not; words in hand when the task is over are offered to its card once more. An engine
-  without the stream, or a journal the engine refused for good (``journal_refused``: what it served is shown first, it
-  is never read again), keeps the window view: each detail the body reads gives the record of its new timeline rows
-  (``delegate_progress.emit``).
+  brings nothing; a broken one is opened once more, and not again unless that brought something, however long the
+  engine took. Words in hand when the task is over are offered to its card once more. An engine without the stream, or
+  a journal the engine refused for good (``journal_refused``: what it served is shown first, it is never read again),
+  keeps the window view: each detail the body reads gives the record of its new timeline rows (``delegate_progress.emit``).
 * **Engine unreachable.** A pass nothing answered (a socket that carried nothing, never a slow read or
   a refusal) opens one episode; the first answer closes it. Each live task holding an observed run hears
   both once per episode through its own progress channel.
@@ -207,7 +207,7 @@ class _Tail:
         self.shown: Optional[int] = None  # the last seq handed over; None before the first opening
         self.thread: Optional[threading.Thread] = None  # the receiver, alive while its stream is
         self.response: Any = None  # the open stream
-        self.heard: Optional[int] = None  # the journal's cursor at the last beat
+        self.heard = self.broke = None  # the journal's cursor at the last beat: of the open stream, of a broken one
         self.left = False
 
     @property
@@ -215,8 +215,12 @@ class _Tail:
         return self.thread is None or not self.thread.is_alive()
 
     def quiet(self) -> bool:
-        """At a beat: whether nothing came since the last one. An opening still unanswered says neither."""
-        before, self.heard = self.heard, self.read.through_seq if self.closed or self.response is not None else None
+        """At a beat: whether an open stream brought nothing since the last one, or a broken one nothing by the opening
+        made for it since, however long its answer took. An opening still unanswered says neither."""
+        if self.closed:
+            before, self.broke, self.heard = self.broke, self.read.through_seq, None
+            return self.broke == before
+        before, self.heard = self.heard, None if self.response is None else self.read.through_seq
         return self.heard is not None and self.heard == before
 
     def opened(self, response: Any) -> None:
@@ -350,8 +354,8 @@ class Feed:
     def tend(self, runtime: Any, run_id: str, run: Any, beat: bool) -> None:
         """One run (None: no longer held), in this order. Publish what arrived: once per beat, but at once a journal's
         last words at its end and those for a task that is over or goes on as its next attempt. Let go of a stream
-        nobody needs: its task is over, custody closed its run as absent, or has the run's end and a whole beat since
-        brought nothing. Open the stream of an observed run of a live task, at once, and after a break or a refusal at
+        nobody needs: its task is over, custody closed its run as absent, or has the run's end and nothing came since
+        (``_Tail.quiet``). Open the stream of an observed run of a live task, at once, and after a break or a refusal at
         the next beat; an ended journal is only kept, while its run is observed (``ended``)."""
         from ouroboros import delegate_custody_current as current
 

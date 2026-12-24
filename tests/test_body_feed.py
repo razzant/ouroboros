@@ -728,6 +728,42 @@ def test_a_run_that_is_gone_is_not_dialled_until_its_task_ends(world, answer, cl
         (run_id, 1) for run_id in ids]
 
 
+@pytest.mark.parametrize("answer", ["gone", "speaks-a-beat-later"])
+def test_an_ended_run_is_asked_once_more_by_an_engine_slower_than_a_beat(world, answer):
+    """Custody has the run's end, its stream broke, and the next opening is answered only after a whole beat. Refused, it
+    was the last one though the parent goes on; opened, it has a beat of its own to bring the last words."""
+    entry = started(world.root, "run-s", "task-s")
+    started(world.root, "run-on", "task-s")  # the parent's other run goes on, so the task is observed
+    _asleep(world, "task-s")
+    journal = Journal()
+    factory = _engine(journal)
+    with _body(world, factory) as (runtime, tick):
+        runtime.collection_ready = lambda: False
+        _knows_the_journal(runtime, factory)
+        _beat(runtime, tick)
+        assert _until(lambda: journal.open_now == 2)
+        journal.drop("run-s")
+        assert body.observe_run(world.root, entry, terminal("run-s"))
+        assert _until(lambda: runtime.feed.tails["run-s"].closed)
+        journal.gone = 404 if answer == "gone" else None
+        for _ in range(4 if answer == "gone" else 1):
+            journal.headers.clear()
+            for _ in range(2):  # the second beat finds the opening unanswered
+                _beat(runtime, tick)
+            journal.headers.set()
+            assert _until(lambda: journal.open_now == 2 or all(
+                tail.closed for run_id, tail in runtime.feed.tails.items() if run_id == "run-s"))
+        if answer != "gone":
+            _beat(runtime, tick)
+            assert journal.shut == []
+            journal.say("run-s", _speech("run-s", 1, "the last words"), end=True)
+            assert _until(lambda: journal.open_now == 1)
+            _beat(runtime, tick)
+        assert set(runtime.feed.tails) == {"run-on"}
+        assert [run_id for run_id, _after in journal.opens].count("run-s") == 2
+    assert [activity["through_seq"] for activity in _activities(world)] == [1] * (answer != "gone")
+
+
 def test_a_new_body_resumes_at_the_last_retained_range_and_a_task_nobody_holds_is_not_read(world):
     started(world.root, "run-r", "task-r")
     _asleep(world, "task-r")
