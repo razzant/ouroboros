@@ -1474,7 +1474,8 @@ def _cancel_subtree_sweep(
         if task_id not in already:
             cancel_order.append(task_id)
         # What runs ends first: a parked task waits unharmed while its folder is saved, a running one works and spends.
-        cancel_order.sort(key=lambda live_id: live_id not in q.RUNNING)
+        parked = {live_id for live_id in cancel_order if live_id not in q.RUNNING}
+        cancel_order.sort(key=parked.__contains__)
         # Fence EVERY id captured in this snapshot before the lock is released:
         # once custody removes them from PENDING/RUNNING, a
         # still-draining schedule event names a parent that no longer exists in the
@@ -1539,6 +1540,9 @@ def _cancel_subtree_sweep(
     outcomes: Dict[str, str] = {}
     cancelled = False
     for live_id in cancel_order:
+        if live_id in parked:  # so do the sessions of those parked, all at once: each folder then takes its time
+            parked = set()
+            _stop_open_tree_runs(q, task_id, cascade_claim)
         # Children first among those that run, then among the rest (cancel_order), each with its own typed
         # result — the parent's success can never mask a child's refusal.
         # deliver=False: the cascade delivers ONE root summary, not N messages.

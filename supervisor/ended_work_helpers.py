@@ -38,6 +38,7 @@ from __future__ import annotations
 import copy
 import logging
 import pathlib
+import time
 from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.cancel_intents import SCOPE_CASCADE
@@ -436,17 +437,47 @@ def _may_have_run(task: Dict[str, Any]) -> bool:
         task.get(key) for key in ("started_at", "execution_owner", "admitted_dispatch_attempt"))
 
 
-def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str) -> str:
-    """The workspace patch of a task that ran, before its cancelled write; raises when the capture is unresolved."""
-    from ouroboros.headless import _workspace_root_from_task, finalize_task_artifacts, task_is_readonly_subagent
+_SESSION_END_POLLS = (1.0, 2.0, 4.0)  # the engine gives a stopped session a second to end, then kills its process
+
+
+def _await_told_sessions(root: pathlib.Path, task_id: str, folder: pathlib.Path) -> None:
+    """A session that writes in the task's folder and was just told to end gets a few seconds for it: its last edits are
+    the work to save. An engine that does not answer is not waited for."""
+    from ouroboros.delegate_directory import live_direct_writers
+    from ouroboros.delegate_terminal import terminal_reconcile_task
+
+    for pause in _SESSION_END_POLLS:
+        if not live_direct_writers(root, task_id, folder):
+            return
+        time.sleep(pause)
+        if not terminal_reconcile_task(root, task_id, audit=False)["outcomes"]:
+            return
+
+
+def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, told: bool = False, running: bool = False) -> str:
+    """The workspace patch of a task that ran, before its cancelled write; raises when the capture is unresolved.
+
+    Where a session of it may still write in the task's own copy nothing is captured (``session_at_work``): the capture
+    would only record a debt, no cancelled task ever pays it, and it would hold that copy on disk for good. The copy's
+    own pass saves its work and frees it. A body stopped at work (``running``) keeps its failed capture (A4)."""
+    from ouroboros.delegate_directory import in_place_writers
+    from ouroboros.headless import (
+        _native_capture_blockers, _workspace_root_from_task, finalize_task_artifacts, task_is_readonly_subagent,
+    )
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import ARTIFACT_TERMINAL_STATUSES
 
-    if not _may_have_run(task) or _workspace_root_from_task(task) is None or task_is_readonly_subagent(task):
+    folder = _workspace_root_from_task(task)
+    if not _may_have_run(task) or folder is None or task_is_readonly_subagent(task):
         return "never_started"
     root = pathlib.Path(q.DRIVE_ROOT)
     if not load_task_result(root, task_id, strict=True):
         return "owed_no_result"
+    if told:
+        _await_told_sessions(root, task_id, folder)
+    writers = {} if running else in_place_writers(root, {**task, "id": task_id})
+    if writers and _native_capture_blockers(root, {**task, "task_id": task_id, "native_capture_pending": writers}):
+        return "session_at_work"
     finalize_task_artifacts(root, {**task, "id": task_id})
     state = str((load_task_result(root, task_id, strict=True) or {}).get("artifact_status") or "").strip().lower()
     if state not in ARTIFACT_TERMINAL_STATUSES:
@@ -454,12 +485,14 @@ def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str) -> str:
     return "attempted"
 
 
-def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False) -> tuple[str, str, str, str]:
+def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False,
+                     told: bool = True) -> tuple[str, str, str, str]:
     """What a stopped task left, saved before its cancelled write wherever the Stop finds it: ``(note, text, path,
     captured)``. Its last text (a helper's parent reads it only on that row), then its folder's changes
     (``_capture_workspace``). The Stop lands whatever the look came to: a failed one leaves the capture's own recorded
     error, or ``attempted`` (files ``failed``, never ``missing``) without one. A row whose capture is ready ran nothing
-    since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``)."""
+    since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``).
+    Its caller has told the task's own sessions to end first (``told``)."""
     from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import _salvage_cancelled_output
 
@@ -467,7 +500,7 @@ def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: boo
     try:
         stored = {} if running else load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
         ready = str(stored.get("artifact_status") or "").startswith("ready")
-        return (*saved, "attempted" if ready else _capture_workspace(q, task, task_id))
+        return (*saved, "attempted" if ready else _capture_workspace(q, task, task_id, told=told, running=running))
     except Exception:
         log.warning("The folder of stopped task %s was not saved", task_id, exc_info=True)
         return (*saved, "attempted")
@@ -478,7 +511,7 @@ def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: 
     from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import _cancel_result_fields
 
-    note, _text, _path, captured = save_before_stop(q, task, task_id)
+    note, _text, _path, captured = save_before_stop(q, task, task_id, told=False)  # a start waits for no engine
     return _cancel_result_fields(task, existing=load_task_result(q.DRIVE_ROOT, task_id) or {}, result=result + note,
                                  artifact_capture=captured)
 
@@ -523,6 +556,8 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     ending stands (the verdict), else its saved text and its folder's changes are kept (``note``, ``captured``). A row
     that never ran (``ran``) owes nothing. ``settles`` False: a covering cascade settles its own claim."""
     from ouroboros.cancel_intents import claim_still_owned
+    from ouroboros.delegate_terminal import terminal_reconcile_task
+    from ouroboros.task_results import STATUS_CANCELLED
     from supervisor.cancel_publication import CANCEL_FAILED
     from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _restore_custody, _settle_intent
 
@@ -538,6 +573,9 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     try:
         if verdict := _ended_by_itself(q, pathlib.Path(q.DRIVE_ROOT), task, task_id, cost_fields, settle):
             return verdict
+        # Its sessions end first, as a running task's do: one may be writing in this very folder.
+        terminal_reconcile_task(pathlib.Path(q.DRIVE_ROOT), task_id, trigger="cancel_publication",
+                                deliberate_terminal=STATUS_CANCELLED, audit=False)
         note, _text, _path, captured = save_before_stop(q, task, task_id)
         error = "claim lost before terminal write"  # that look takes time
         if not (intent or {}).get("request_id") or claim_still_owned(pathlib.Path(q.DRIVE_ROOT), task_id, intent):

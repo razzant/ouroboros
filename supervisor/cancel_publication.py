@@ -246,7 +246,10 @@ def _cancel_result_fields(
             )
         else:
             capture_status = ARTIFACT_STATUS_MISSING
-            capture_error = "Task cancelled before workspace patch finalization."
+            capture_error = ("A session was still at work in this folder when the task was stopped, so its changes are not "
+                             "in the result. They are saved before the folder is removed."
+                             if artifact_capture == "session_at_work" else
+                             "Task cancelled before workspace patch finalization.")
         base: Dict[str, Any] = {}
         if isinstance(existing, dict):
             base.update(existing)
