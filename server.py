@@ -29,6 +29,7 @@ from ouroboros.server_control import (PanicIngress, drain_display_projections, e
                                       _half_of_the_grace_left, finish_consciousness_tick, panic_termination_requested,
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
+from ouroboros.card_store import is_card_press
 from ouroboros.owner_commands import DIALOGUE, read_command
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_begun, stop_owned_work)
@@ -332,7 +333,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
         # recorded author), a card's label its author wrote, a late answer to a question. A typed answer that is Panic stops.
         accepted = msg.get("accepted_source_row") or {}
-        command = DIALOGUE if declared or accepted.get("card_press") else read_command(text)
+        command = DIALOGUE if declared or is_card_press(client_message_id) else read_command(text)
         panic = command.name == "/panic"
         if accepted.get("late_answer") and not panic:
             command = DIALOGUE
