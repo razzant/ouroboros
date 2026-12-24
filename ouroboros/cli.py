@@ -132,6 +132,9 @@ class OuroborosHTTPClient:
             raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot download from Ouroboros server at {self.base_url}: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise StreamInterruptedCLIError(
+                f"download from Ouroboros server at {self.base_url} broke off: {exc or type(exc).__name__}") from exc
 
     def stream_sse(self, path: str, timeout: float = 120.0, *, body: Optional[dict] = None) -> Iterator[Dict[str, Any]]:
         headers = {"Accept": "text/event-stream"}
@@ -376,7 +379,7 @@ def _run_command(args: argparse.Namespace) -> int:
         """One delivery: a failure is named at the end and hides neither the answer nor the other files."""
         try:
             return step(*given, **options)
-        except (CLIError, OSError) as exc:
+        except (CLIError, OSError, ValueError) as exc:
             undelivered.append(str(exc))
 
     patch = None

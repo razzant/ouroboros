@@ -9,6 +9,7 @@ entry point itself plus the benchmark adapters that drive it.
 """
 from __future__ import annotations
 
+import io
 import json
 import importlib.util
 import pathlib
@@ -198,15 +199,25 @@ def test_cli_exports_task_result_posix_names_in_json_and_jsonl(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("jsonl", [False, True])
-@pytest.mark.parametrize("failing", ["no_changes", "patch_folder", "result_folder"])
+@pytest.mark.parametrize("failing", ["no_changes", "download", "patch_folder", "result_folder"])
 def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeypatch, capsys, jsonl, failing):
+    import http.client
+
     from ouroboros import cli
 
     status = "ready_no_changes" if failing == "no_changes" else "ready"
     result = {"status": "completed", "result": "the answer", "artifact_status": status,
               "artifacts": [{"kind": "workspace_patch", "name": "workspace.patch"}]}
-    client = SimpleNamespace(timeout=30.0, base_url="http://127.0.0.1:1", get_bytes=lambda _path: b"diff --git a/a b/a\n",
-                             request=lambda method, *_a, **_kw: {"task_id": "done"} if method == "POST" else result)
+
+    class Body(io.BytesIO):
+        def read(self, *args):
+            if failing == "download":
+                raise http.client.IncompleteRead(b"diff", 900)
+            return super().read(*args)
+
+    client = cli.OuroborosHTTPClient("http://127.0.0.1:1")
+    monkeypatch.setattr(client, "request", lambda method, *_a, **_kw: {"task_id": "done"} if method == "POST" else result)
+    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda *_a, **_kw: Body(b"diff --git a/a b/a\n"))
     monkeypatch.setattr(cli, "_client", lambda *args, **kwargs: client)
     absent = tmp_path / "absent"
     patch = (absent if failing == "patch_folder" else tmp_path) / "result.patch"
@@ -219,7 +230,8 @@ def test_a_run_delivery_that_fails_is_named_and_hides_no_other(tmp_path, monkeyp
     assert saved.exists() is (failing != "result_folder") and patch.exists() is (failing == "result_folder")
     problems = [line for line in said.err.splitlines() if line.startswith("error: ")]
     assert len(problems) == 1 and "task done" in problems[0]
-    assert ("no changes" if failing == "no_changes" else str(patch if failing == "patch_folder" else saved)) in problems[0]
+    assert {"no_changes": "no changes", "download": "broke off", "patch_folder": str(patch),
+            "result_folder": str(saved)}[failing] in problems[0]
 
 
 @pytest.mark.parametrize("command", ["tail", "follow"])

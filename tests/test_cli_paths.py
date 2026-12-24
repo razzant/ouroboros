@@ -350,11 +350,14 @@ class _FinishedRun:
 
 @pytest.fixture
 def folders(tmp_path, monkeypatch):
-    """The folder a person runs the command in, and the managed repository the app's inner command runs in."""
+    """The folder a person runs the command in, and the managed repository the app's inner command runs in, where the
+    versions before this one left the files of their runs."""
     caller, managed = tmp_path / "caller", tmp_path / "managed"
     for folder, words in ((caller, "the caller's words"), (managed, "other words")):
         folder.mkdir()
         (folder / "prompt.txt").write_text(words, encoding="utf-8")
+    for name in ("result.patch", "result.json"):
+        (managed / name).write_text("an older run's", encoding="utf-8")
     server = _FinishedRun()
     monkeypatch.setattr(cli, "_client", lambda *_args, **_options: server)
     monkeypatch.chdir(managed)
@@ -366,6 +369,7 @@ def folders(tmp_path, monkeypatch):
 @pytest.mark.parametrize("packaged", [True, False])
 def test_the_files_of_a_run_are_those_of_the_folder_it_was_called_from(folders, monkeypatch, capsys, packaged):
     caller, managed, server = folders
+    before = {path.name: path.read_bytes() for path in managed.iterdir()}
     if not packaged:
         monkeypatch.delenv("OUROBOROS_PACKAGED_CLI")
         monkeypatch.chdir(caller)
@@ -375,7 +379,7 @@ def test_the_files_of_a_run_are_those_of_the_folder_it_was_called_from(folders, 
     assert (caller / "result.patch").read_bytes() == server.patch
     assert json.loads((caller / "result.json").read_text(encoding="utf-8"))["result"] == "the answer"
     assert capsys.readouterr().out.strip() == "the answer"
-    assert [path.name for path in managed.iterdir()] == ["prompt.txt"], "nothing lands in the app's own folder"
+    assert {path.name: path.read_bytes() for path in managed.iterdir()} == before, "nothing lands in the app's own folder"
 
 
 @pytest.mark.parametrize("flag", ["--prompt-file", "--patch-out", "--result-json-out"])

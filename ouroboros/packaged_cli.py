@@ -60,7 +60,7 @@ from ouroboros.unindexed import bytecode_prefix
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 START_TIMEOUT_SEC = 90.0
-CALLER_DIR_ENV = "OUROBOROS_CLI_CALLER_DIR"  # the folder this command was called from, for the inner CLI's note paths
+CALLER_DIR_ENV = "OUROBOROS_CLI_CALLER_DIR"  # the folder this command was called from, for the file names given to it
 
 
 class PackagedCLIError(RuntimeError):
