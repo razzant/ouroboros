@@ -703,7 +703,7 @@ def test_main_wait_confirms_settings_before_exposing_switch(live_wait, monkeypat
     monkeypatch.setattr(owner_settings, "_owner_update_settings", writer)
     second = {**action, "decision_id": "model_wait:task-one:wait-two", "revision": 2}
 
-    def before_replace(*_):
+    def before_replace(*_args, **_kwargs):
         raise OSError("fixture Settings replace refused")
 
     with monkeypatch.context() as fault:

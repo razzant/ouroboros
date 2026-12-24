@@ -1176,7 +1176,7 @@ def save_settings(
         from ouroboros.utils import write_text_atomic
         with _settings_integrity.settings_publication_boundary(DATA_DIR):
             try:
-                write_text_atomic(SETTINGS_PATH, serialize_settings(settings))
+                write_text_atomic(SETTINGS_PATH, serialize_settings(settings), fsync=True)  # a power loss must not empty it
             except OSError:  # a filesystem that cannot rename a sibling: write in place, same bytes
                 SETTINGS_PATH.write_bytes(serialize_settings(settings).encode("utf-8"))
     finally:
