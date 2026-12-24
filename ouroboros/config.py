@@ -5,6 +5,7 @@ re-exported here: one import surface for settings knowledge.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -12,9 +13,9 @@ import os
 import pathlib
 import re
 import sys
-import time
 from typing import Any, Callable, Mapping, Optional, Sequence  # noqa: F401
 
+from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,
 )
@@ -762,38 +763,18 @@ def _acquire_settings_lock(timeout: float = 2.0) -> Optional[int]:
     # "atomic" a claim the code does not keep. Only READS may proceed unlocked. Under the
     # integrity pin every read is verified and every writer refuses, so nothing is taken
     # (or created) beside a pinned file this process does not own.
-    if _settings_integrity.expected_settings_sha256():
-        return None
-    start = time.time()
     lock_path = _settings_lock_path()
-    while time.time() - start < timeout:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            return fd
-        except FileExistsError:
-            try:
-                if time.time() - lock_path.stat().st_mtime > 10:
-                    lock_path.unlink()
-                    continue
-            except Exception:
-                pass
-            time.sleep(0.01)
-        except Exception:
-            break
+    if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK | os.X_OK):
+        return None  # nor in a folder that is missing or takes no new file: every try would be refused until the timeout
+    # A living holder keeps it however long it takes, a dead one frees it at once. ``stale_sec`` judges only an earlier
+    # version's lock, an empty file that names nobody: that version's own ten seconds.
+    with contextlib.suppress(OSError):  # the folder went away in between
+        return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
     return None
 
 
 def _release_settings_lock(fd: Optional[int]) -> None:
-    if fd is None:  # never acquired; a concurrent writer's lock must stay
-        return
-    try:
-        os.close(fd)
-    except Exception:
-        pass
-    try:
-        _settings_lock_path().unlink()
-    except Exception:
-        pass
+    release_exclusive_file_lock(_settings_lock_path(), fd)
 
 
 # Closed choices a read normalizes so all consumers see the enum: a text outside the set reads the key's default.
@@ -802,6 +783,11 @@ _CLOSED_CHOICES = {
     "OUROBOROS_SUBAGENTS_MODE": normalize_subagents_mode, "OUROBOROS_CONTEXT_MODE": normalize_context_mode,
 }
 _NO_VALUE = object()  # the fallback ``settings_of_document`` passes to tell a text read as written from a typo
+# Text settings whose blank is not the "no": it means Auto, the recommended list or what the launch environment says (the
+# switches among them that ship as "true" or "false" are known by that). Every other blank already is one: no model, no
+# password, no file. There a stored false stays nothing and never becomes a name.
+_BLANK_IS_NOT_NO = frozenset({"OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "GIGACHAT_PROFANITY_CHECK", "OUROBOROS_MAIN_WEB_SEARCH",
+                              "OUROBOROS_STARTER_SKILLS", "OUROBOROS_SKILL_SOURCES"})
 
 
 def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_bounds: bool = True):
@@ -848,9 +834,13 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
             return default if fallback is None else fallback
     if fallback is not None and key in EFFORT_RANGE_KEYS and str(value or "").strip().lower() not in EFFORT_SCALE:
         return fallback  # its range reads an unknown tier as the default (``settings_scales.effort_range``)
-    if key == "OUROBOROS_STANDING_TOOLS" and isinstance(value, (list, tuple)):
-        return ", ".join(str(item or "").strip() for item in value if str(item or "").strip())
-    return str(value or "")
+    if value is None or not value and default not in ("true", "false") and key not in _BLANK_IS_NOT_NO:
+        return ""
+    if key in ("OUROBOROS_STANDING_TOOLS", "OUROBOROS_MODEL_FALLBACKS") and isinstance(value, (list, tuple)):  # comma lists
+        return ", ".join(text for item in value if (text := str(item or "").strip()))
+    if isinstance(value, (bool, list, tuple, dict)):  # as the JSON text its reader takes
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return str(value)
 
 
 def coerce_settings_raw(raw: Any, *, clamp_wake_bounds: bool = True) -> dict:
@@ -1192,7 +1182,7 @@ def save_settings(
         from ouroboros.utils import write_text_atomic
         with _settings_integrity.settings_publication_boundary(DATA_DIR):
             try:
-                write_text_atomic(SETTINGS_PATH, serialize_settings(settings))
+                write_text_atomic(SETTINGS_PATH, serialize_settings(settings), fsync=True)  # a power loss must not empty it
             except OSError:  # a filesystem that cannot rename a sibling: write in place, same bytes
                 SETTINGS_PATH.write_bytes(serialize_settings(settings).encode("utf-8"))
     finally:
@@ -1212,6 +1202,8 @@ def get_mcp_tool_timeout_sec() -> int:
 
 def setting_env_text(key: str, value) -> Optional[str]:
     """How ``apply_settings_to_env`` writes one settings value into an environment; ``None`` removes the key."""
+    if isinstance(value, (bool, list, dict)) or value == 0 and isinstance(SETTINGS_DEFAULTS.get(key), str):
+        value = _coerce_setting_value(key, value)  # a save projects what it was sent: as the next read of the document types it
     if value == "" and (key in EXPLICIT_BLANK_KEYS or key in {"OUROBOROS_RETURN_REASONING", "OUROBOROS_MODEL_FALLBACKS"}):
         return ""  # an effective blank that means something stays present
     if value is None or value == "":
