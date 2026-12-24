@@ -470,7 +470,7 @@ def test_a_file_confirmed_for_deletion_never_takes_a_folder_that_stands_there_by
     ("bom.txt", "\ufeffа\r\nб\nв\rг \ufffd".encode("utf-8"), []),
     # A letter that straddles the 4096th byte of a file with an unlisted extension is still a letter.
     ("journal.log", "x".encode() + "я".encode("utf-8") * 3000, []),
-])
+], ids=lambda value: value if isinstance(value, str) else "-")  # Windows takes no test whose name is as long as these bytes
 def test_a_text_is_offered_for_editing_only_when_it_is_the_files_own(monkeypatch, tmp_path, name, raw, read_only):
     (tmp_path / name).write_bytes(raw)
     data = _make_client(tmp_path, monkeypatch).get("/api/files/read", params={"path": name}).json()
