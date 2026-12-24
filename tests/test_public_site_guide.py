@@ -3,12 +3,15 @@ every step has its picture, and docs/ holds these very texts and pictures. That 
 proven by CI, which builds the site again on tags and on request ("Verify generated Pages output")."""
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import json
 import re
 import shutil
 import subprocess
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -91,6 +94,84 @@ def test_every_step_has_a_picture_and_every_picture_is_published():
             held = {key: sorted(names) for key, names in json.loads(content)["scenes"].items()}
             assert held == {key: names for key, names in entry.items() if key != "v"}, file
     assert {path.stem for path in (PUBLIC / "scenes").glob("*.json")} == index.keys()
+
+
+def _tool(name: str):
+    """A part of site/scripts/screens that needs no browser."""
+    spec = importlib.util.spec_from_file_location(f"guide_screens_{name}", SITE / "scripts" / "screens" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_every_screen_has_a_whole_recipe():
+    """What site/scripts/screens/take.py would trip over without a browser: a published picture (each device, both languages) without
+    a recipe or the other way round, a key or a step it does not know, words in one language, a missing row or file."""
+    index = json.loads((SITE / "src" / "guide" / "scenes.index.json").read_text(encoding="utf-8"))
+    published = {lang: {(file, name) for file, sets in index.items() for name in [*sets.get("any", []), *sets.get(lang, [])]} for lang in ("en", "ru")}
+    tool, folder = _tool("recipes"), SITE / "guide" / "screens"
+    known = tool.read(folder)
+    recipes = {(f"{part}-{device}", name) for part, screens in known.items() for name, recipe in screens.items() for device in recipe["devices"]}
+    assert published["en"] == published["ru"] == recipes | {(f"{tool.BY_HAND}-desk", name) for name in ("idle", "owner", "speak", "notes")}
+
+    def walk(value, where):
+        if isinstance(value, dict):
+            assert len(value.keys() & {"ru", "en"}) != 1, (where, "needs both languages")
+            if value.keys() in ({"file"}, {"file", "name"}):
+                files = value["file"].values() if isinstance(value["file"], dict) else [value["file"]]
+                assert all((folder / name).is_file() for name in files), (where, "names a file that is not there")
+            for words in (value[key] for key in ("you", "ouroboros") if key in value):
+                assert isinstance(words, dict) or not words, (where, "is said in one language")
+        for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+            walk(item, f"{where}.{key}")
+
+    for path in folder.glob("*.json"):
+        walk(json.loads(path.read_text(encoding="utf-8")), path.stem)
+    code = ast.parse((SITE / "scripts" / "screens" / "take.py").read_text(encoding="utf-8"))
+    steps = {node.name: node.args for node in ast.walk(code) if isinstance(node, ast.FunctionDef) and node.name.startswith("do_")}
+    for part, name, recipe in ((part, name, recipe) for part, screens in known.items() for name, recipe in screens.items()):
+        for step in recipe["do"]:
+            asks = steps.get(f"do_{step[0]}")
+            assert asks and (asks.vararg or len(asks.args) == len(step)), (part, name, step, "is no step of the tool, or has a word too few or too many")
+            assert step[0] != "attach" or len(step) > 1 and all("name" in file and file.keys() & {"file", "size"} for file in step[1:]), (part, name, step)
+        for row in (row for rows in recipe.get("rooms", {}).values() for row in rows):
+            said = recipe["talk"].get(row, {}) if isinstance(row, str) else row
+            assert "at" in said and said.keys() & {"you", "ouroboros"}, (part, name, row, "is no row of a chat")
+
+
+class _Texts(HTMLParser):
+    """The exact words of every element, as stage.js reads them."""
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.open: list[list[str]] = [[]]
+        self.seen: set[str] = set()
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("br", "hr", "img", "input", "wbr"):
+            self.open.append([])
+
+    def handle_data(self, data):
+        self.open[-1].append(data)
+
+    def handle_endtag(self, tag):
+        words = "".join(self.open.pop())
+        self.seen.add(words.strip())
+        self.open[-1].append(words)
+
+
+def test_what_a_step_points_at_by_its_words_is_on_a_picture():
+    """visuals.js points at `text:Its words`: after the screens are taken again a renamed control is noticed here.
+    Whether it stands on the very picture of that step only a browser tells."""
+    files = _tool("store").read()[0]
+    code = re.sub(r"^\s*(//|/?\*).*$", "", (SITE / "src" / "guide" / "visuals.js").read_text(encoding="utf-8"), flags=re.M)
+    words = set(re.findall(r'"text:([^"^#]+)', code)) | set(re.findall(r'\bbox\("([^"]+)"', code))
+    assert len(words) > 30
+    for screen in (screen for lang in ("any", "en", "ru") for file in files.values() for screen in file["scenes"].get(lang, {}).values()):
+        if words:
+            words -= _Texts(screen["body"]).seen
+    assert not words
 
 
 def test_docs_hold_the_built_guide():
