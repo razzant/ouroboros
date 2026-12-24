@@ -93,6 +93,34 @@ def test_every_step_has_a_picture_and_every_picture_is_published():
     assert {path.stem for path in (PUBLIC / "scenes").glob("*.json")} == index.keys()
 
 
+def test_every_screen_can_be_taken_again():
+    """Every published screen has a recipe for site/scripts/screens/take.py: whole, in both languages, of steps the tool knows."""
+    index = json.loads((SITE / "src" / "guide" / "scenes.index.json").read_text(encoding="utf-8"))
+    published = {f"{file.split('-')[0]}/{name}" for file, sets in index.items() for key, names in sets.items() if key != "v" for name in names}
+    parts = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in (SITE / "guide" / "screens").glob("*.json")}
+    world = parts.pop("world")
+    recipes = {f"{part}/{name}" for part, recipe in parts.items() for name in recipe["screens"]}
+    assert published - recipes == {"extra/idle", "extra/owner", "extra/speak", "extra/notes"}  # README: not this tool's
+    assert recipes <= published
+
+    def halves(value, where):
+        if isinstance(value, dict):
+            assert len(value.keys() & {"ru", "en"}) != 1, (where, "needs both languages")
+        for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+            halves(item, f"{where}.{key}")
+
+    halves(world, "world")
+    steps = set(re.findall(r"def do_(\w+)", (SITE / "scripts" / "screens" / "take.py").read_text(encoding="utf-8")))
+    for part, recipe in parts.items():
+        halves(recipe, part)
+        talk = world["talk"].keys() | recipe.get("talk", {}).keys()
+        for name, screen in recipe["screens"].items():
+            assert screen.get("like", name) in recipe["screens"], (part, name, "is like no screen")
+            assert {step[0] for step in screen["do"]} <= steps, (part, name, "has a step the tool does not know")
+            missing = [row for rows in screen.get("rooms", {}).values() for row in rows if isinstance(row, str) and row not in talk]
+            assert not missing, (part, name, missing)
+
+
 def test_docs_hold_the_built_guide():
     sources = {path.relative_to(PUBLIC) for path in PUBLIC.rglob("*") if path.is_file()}
     built = {path.relative_to(DOCS / "guide") for path in (DOCS / "guide").rglob("*") if path.is_file()}
