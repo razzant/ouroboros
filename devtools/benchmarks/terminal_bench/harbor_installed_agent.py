@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Any
 
 from devtools.benchmarks.common.manifests import openrouter_key_remaining, repo_provenance, write_json
-from devtools.benchmarks.common.model_slots import container_subagents_setting
+from devtools.benchmarks.common.model_slots import (
+    container_subagents_setting, pin_single_model, read_benchmark_settings, review_pool_projection,
+)
 from devtools.benchmarks.common.result_index import RUNTIME_TRUNCATION_REASON_CODES
 
 try:  # Harbor is an optional benchmark dependency.
@@ -268,6 +270,12 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
         ouroboros_model = str(kwargs.pop("ouroboros_model", ""))
         raw_light = str(kwargs.pop("ouroboros_light_model", "") or "")
         ouroboros_light_model = raw_light or ouroboros_model or "google/gemini-3.5-flash"
+        self._roster_sha256 = kwargs.pop("container_roster_sha256", "")
+        delivery = kwargs.pop("fixed_review_delivery", "")
+        self._fixed_slots = pin_single_model(
+            ouroboros_model, target={}, light_model=ouroboros_light_model, review_delivery=delivery,
+            review_slots=int(kwargs.pop("fixed_review_slots", 1)), review_effort=kwargs.pop("fixed_review_effort", ""),
+        ) if delivery else {}
         leave_server_running_for_verifier = bool(kwargs.pop("leave_server_running_for_verifier", True))
         reasoning_effort = str(kwargs.pop("reasoning_effort", "") or "").strip().lower() or None
         try:
@@ -323,7 +331,7 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
     def _host_settings(self) -> dict[str, Any]:
         from ouroboros.context_mode_compat import normalize_context_mode_compat
 
-        return normalize_context_mode_compat(_json_object(self.host_settings_path))
+        return normalize_context_mode_compat(read_benchmark_settings(self.host_settings_path))
 
     def _container_secret_injection_allowed(self, settings: dict[str, Any]) -> bool:
         value = os.environ.get(_CONTAINER_SECRET_OPT_IN)
@@ -442,11 +450,11 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
             keys.extend(sorted(_SECRET_ENV_KEYS))
         env: dict[str, str] = {}
         for key in keys:
-            value = os.environ.get(key)
+            value = self._fixed_slots.get(key, os.environ.get(key))
             if value is None:
                 value = settings.get(key)
             if value not in (None, ""):
-                env[key] = str(value)
+                env[key] = json.dumps(value) if key == "OUROBOROS_SUBAGENTS" and not isinstance(value, str) else str(value)
         marker_key = "OUROBOROS_CONTEXT_MODE_AUTO_LOW"
         mode_from_env = "OUROBOROS_CONTEXT_MODE" in os.environ
         marker_source = os.environ.get(marker_key) if mode_from_env else settings.get(marker_key)
@@ -464,9 +472,10 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
 
         if self.ouroboros_model:
             env["OUROBOROS_MODEL"] = self.ouroboros_model
-            env["OUROBOROS_SUBAGENTS"] = container_subagents_setting(
-                self.ouroboros_model, env.get("OUROBOROS_SUBAGENTS"),
-            )
+            roster = container_subagents_setting(self.ouroboros_model, env.get("OUROBOROS_SUBAGENTS"))
+            if self._roster_sha256 and sha256(roster.encode("utf-8")).hexdigest() != self._roster_sha256:
+                raise ValueError("OUROBOROS_SUBAGENTS changed: restore the original API review pool or start a new job")
+            env["OUROBOROS_SUBAGENTS"] = roster
         if self.ouroboros_light_model:
             env["OUROBOROS_MODEL_LIGHT"] = self.ouroboros_light_model
         if self.reasoning_effort:
@@ -1222,11 +1231,14 @@ PY
         (self.logs_dir / "instruction.txt").write_text(instruction, encoding="utf-8")
         await environment.upload_file(self.logs_dir / "instruction.txt", "/logs/agent/instruction.txt")
 
-        env = self._container_env()
-        audit["forwarded_settings"] = {key: env.get(key, "") for key in self._RECORDED_FORWARDS}
-        context.metadata = {**(getattr(context, "metadata", None) or {}), **audit}
+        env: dict[str, str] = {}
         reached_terminal_result = False
         try:
+            env = self._container_env()
+            audit["forwarded_settings"] = {key: env.get(key, "") for key in self._RECORDED_FORWARDS}
+            # Forwarded seats, not evidence that review ran or retrieved a file.
+            audit["review_pool"] = review_pool_projection(env.get("OUROBOROS_SUBAGENTS"))
+            context.metadata = {**(getattr(context, "metadata", None) or {}), **audit}
             self._enforce_container_secret_policy(env)
             self._openrouter_credit_preflight(self._host_settings())
             await self._network_preflight(environment, env)

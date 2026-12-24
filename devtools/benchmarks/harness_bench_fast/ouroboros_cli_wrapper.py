@@ -33,12 +33,14 @@ if str(DEFAULT_REPO) not in sys.path:
     sys.path.insert(0, str(DEFAULT_REPO))
 
 from devtools.benchmarks.common.model_slots import (  # noqa: E402
-    fixed_model_actor_snapshot,
+    pin_single_model,
+    read_benchmark_settings,
+    runtime_actor_snapshot,
 )
 from devtools.benchmarks.common.result_index import runtime_terminal_disclosure  # noqa: E402
+from devtools.benchmarks.common.run_roots import caller_settings_path  # noqa: E402
 
 DEFAULT_DATA = DEFAULT_REPO.parent / "data"
-DEFAULT_SETTINGS = DEFAULT_DATA / "settings.json"
 DEFAULT_OUROBOROS_BIN = DEFAULT_REPO.parent / ".venv" / "bin" / "ouroboros"
 
 
@@ -112,11 +114,38 @@ def _ensure_workspace_git_root(workspace: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def launch_actor(model: str, settings_path: pathlib.Path, env: dict[str, str]) -> dict[str, Any]:
+    """Pin the CLI environment, then read it through the same saved settings as a fresh server.
+
+    A saved roster wins over the environment. Keep its actual seats on the measured model;
+    never copy the operator's settings into the run directory or report a shadowed pin.
+    """
+    from ouroboros.config import settings_of_document
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.review_pool_migration import environment_overridable_keys
+    from ouroboros.settings_integrity import settings_read_environ
+
+    document = read_benchmark_settings(settings_path)
+    saved = SUBAGENTS_SETTING not in environment_overridable_keys(document)
+    if saved:
+        env.pop(SUBAGENTS_SETTING, None)  # a shadowed value is not input to the pin
+    pin_single_model(model, target=env)
+    if saved:
+        del env[SUBAGENTS_SETTING]  # leave the catalog on disk; it can exceed an exec environment entry
+    with settings_read_environ(env):
+        settings = settings_of_document(document, present=settings_path.exists())
+    actor = runtime_actor_snapshot(settings, expected_model=model, require_delegation=False)
+    if actor["mismatches"]:
+        raise ValueError("settings conflict with --model; use a dedicated benchmark profile: "
+                         + "; ".join(actor["mismatches"]))
+    return actor
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo-dir", default=str(DEFAULT_REPO))
     parser.add_argument("--data-dir", default=str(DEFAULT_DATA))
-    parser.add_argument("--settings-path", default=str(DEFAULT_SETTINGS))
+    parser.add_argument("--settings-path", default="")
     parser.add_argument("--ouroboros-bin", default=os.environ.get("OUROBOROS_BIN") or str(DEFAULT_OUROBOROS_BIN))
     parser.add_argument("--model", required=True)
     parser.add_argument("--log-root", default="")
@@ -138,10 +167,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     workspace = pathlib.Path.cwd().resolve(strict=False)
-    git_workspace = _ensure_workspace_git_root(workspace)
     repo_dir = pathlib.Path(args.repo_dir).expanduser().resolve(strict=False)
     data_dir = pathlib.Path(args.data_dir).expanduser().resolve(strict=False)
-    settings_path = pathlib.Path(args.settings_path).expanduser().resolve(strict=False)
+    settings_path = caller_settings_path(args.settings_path)
+    env = os.environ.copy()
+    try:
+        fixed_actor = launch_actor(args.model, settings_path, env)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"harness-bench-fast wrapper: {exc}", file=sys.stderr)
+        return 1
+    git_workspace = _ensure_workspace_git_root(workspace)
     task_id = _task_id_from_workspace(workspace)
     log_root = pathlib.Path(args.log_root).expanduser().resolve(strict=False) if args.log_root else data_dir / "bench_logs" / "harness_bench_fast"
     run_id = f"{_safe_slug(task_id)}_{int(time.time())}_{os.getpid()}"
@@ -154,8 +189,6 @@ def main(argv: list[str] | None = None) -> int:
     result_json = log_dir / "ouroboros-task-result.json"
     started = time.time()
 
-    env = os.environ.copy()
-    fixed_actor = fixed_model_actor_snapshot(args.model, target=env, target_is_env=True)
     env.update(
         {
             "OUROBOROS_REPO_DIR": str(repo_dir),
@@ -227,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
             "model_slots": fixed_actor["model_slots"],
             "available_subagents": fixed_actor["available_subagents"],
             "fixed_model_actor": fixed_actor,
+            "profile_evidence": "launch_projection_not_effective_environment",
             "memory_mode": args.memory_mode,
             "returncode": completed.returncode,
             "startup_retries": startup_retries,
