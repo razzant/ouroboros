@@ -520,7 +520,8 @@ def _participant_line(root: Any, task_id: str, row: Dict[str, Any], runs: Dict[s
     if run is None:
         if decision := (pending.get(invocation, {}).get("resume_decisions") or {}).get(reader):
             from ouroboros.delegate_resume import risk_words
-            return "; ".join([*facts, f"its start outcome is UNKNOWN; {may_run}", risk_words(decision)])
+            writes = may_run == MAY_STILL_RUN and not decision.get("successor_of")  # that one asked for reads alone
+            return "; ".join([*facts, *([NO_SECOND_WRITER] if writes else []), risk_words(decision)])
         facts.append((f"no run is bound to start {invocation} yet: its start outcome is UNKNOWN; {may_run}"
                       + ("" if foreign else f'; delegate_start(retry_of="{invocation}") retrieves it without starting another'))
                      if invocation and invocation in pending else

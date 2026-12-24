@@ -89,7 +89,7 @@ def test_exact_resume_observes_the_choice_at_grant_and_consumption(tmp_path, mon
     assert any(REASON in str(m["content"]) and member in str(m["content"]) for m in messages)
     said = "\n".join(str(m["content"]) for m in messages)  # the accepted risk once, with the duty it does not lift
     assert said.count("accepted the unknown outcome of start lost") == 1, said
-    assert "; it may still be running; never start a second writer over it; " in said, said
+    assert "; never start a second writer over it; " in said and said.count("may still be running") == 1, said
     assert not engine.starts and not _rows(tmp_path, custody.STARTED) and not _rows(tmp_path, custody.SETTLED)
 
 
