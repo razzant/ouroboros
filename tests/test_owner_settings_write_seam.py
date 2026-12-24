@@ -758,6 +758,14 @@ def test_a_settings_folder_closed_to_writing_answers_at_once(isolated_settings):
         isolated_settings.parent.chmod(0o755)
 
 
+def test_a_read_never_makes_a_missing_settings_folder_to_lock_in(isolated_settings, monkeypatch):
+    from ouroboros import config as cfg
+
+    missing = isolated_settings.parent / "missing"
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", missing / "settings.json")
+    assert cfg._acquire_settings_lock() is None and not missing.exists()
+
+
 def test_generic_settings_post_reports_a_contended_lock_as_unsaved(monkeypatch,
                                                                    isolated_settings):
     app = _settings_app(monkeypatch, isolated_settings)

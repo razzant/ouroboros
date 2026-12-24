@@ -5,6 +5,7 @@ re-exported here: one import surface for settings knowledge.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -765,10 +766,13 @@ def _acquire_settings_lock(timeout: float = 2.0) -> Optional[int]:
     # integrity pin every read is verified and every writer refuses, so nothing is taken
     # (or created) beside a pinned file this process does not own.
     lock_path = _settings_lock_path()
-    if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK):
-        return None  # nor in a folder that takes no new file: every try would be refused until the timeout
-    # ``stale_sec`` judges only a lock with no owner written in it: an earlier version's, which held its for as long.
-    return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
+    if _settings_integrity.expected_settings_sha256() or not os.access(lock_path.parent, os.W_OK | os.X_OK):
+        return None  # nor in a folder that is missing or takes no new file: every try would be refused until the timeout
+    # A living holder keeps it however long it takes, a dead one frees it at once. ``stale_sec`` judges only an earlier
+    # version's lock, an empty file that names nobody: that version's own ten seconds.
+    with contextlib.suppress(OSError):  # the folder went away in between
+        return acquire_exclusive_file_lock(lock_path, timeout_sec=timeout, stale_sec=10.0, poll_sec=0.01, owner_aware_stale=True)
+    return None
 
 
 def _release_settings_lock(fd: Optional[int]) -> None:
