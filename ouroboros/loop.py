@@ -1174,7 +1174,7 @@ def run_llm_loop(
                 with round_window(), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                     (msg, active_model, active_use_local, context_fit_plan, active_context_mode,
                      transport_wait) = _recover_failed_round(
-                        limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,
+                        limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan, call=model_call,
                         active_context_mode=active_context_mode, emit_progress=emit_progress)
             except ModelWaitInterrupted as error:
                 transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
@@ -1207,9 +1207,9 @@ def run_llm_loop(
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)
             from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
             from ouroboros.context_renewal import renew_after_refusal
-            if msg is None and (renew_after_refusal(limit_ctx, tools) or (free_redial := model_call is not None and (
-                    project_start_input(model_call, last=True) or stand_in_nano(model_call)))):  # owner Q1=A: the same task in a fresh view (a renewal keeps its plan);
-                context_fit_plan, active_context_mode = ctx.context_fit_plan, ctx.active_context_mode  # or, last and redialled in this same round, an unread start's exact pointer, then this work's length in Nano
+            if msg is None and (getattr(limit_ctx, "renewed", False) or renew_after_refusal(limit_ctx, tools) or (
+                    free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
+                context_fit_plan = ctx.context_fit_plan  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
                 free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut: this very round
                 continue
             if msg is None:
@@ -1427,5 +1427,4 @@ from ouroboros.loop_routes import _apply_round_route_overrides, final_request  #
 from ouroboros.loop_routes import bind_round_route, after_mail
 from ouroboros.delivery_facts import settle_repair  # noqa: E402 -- a restored owed repair's row, read first
 from ouroboros.context_input_selection import project_start_input
-from ouroboros.window_learning import stand_in_nano
 from ouroboros.route_choice import initial_round_route as _initial_round_route

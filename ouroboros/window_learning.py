@@ -16,7 +16,7 @@ Route schema trials also price a destination's permitted tool list and ceiling n
 
 It also owns what a window means for the form a running work stands in: whether a route holds a Low start of it
 (``holds_low_start``: only a route that does not may run it in Nano, unless my human chose Nano), when such a work is back in
-Low (``leave_nano``, ``low_unasked``), what is left of a round a size estimate stopped (``past_estimate``, ``stand_in_nano``),
+Low (``leave_nano``, ``low_unasked``), what is left of a round a size estimate stopped (``past_estimate``),
 and how a window's mode is told (the card's checkpoint, my human's one line per Nano period).
 """
 from __future__ import annotations
@@ -242,21 +242,16 @@ def low_unasked(plan, usage, rows) -> bool:
     return record.usable is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room
 
 
-def drawn_again(ctx, **kwargs) -> None:
-    """The acting route's view fitted anew inside this very call, its mode and tool list with it."""
-    from ouroboros import loop
-
-    ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
-        ctx.context_fit_plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
-        start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas,
-        model_role=ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main", **kwargs)
-
-
 def leave_nano(ctx) -> None:
     """The way out of a Nano my human did not choose, asked on the very request about to go, after this round's fold, on the
-    route the work already acts on (another route's rebind asks it by itself)."""
-    if ctx.active_context_mode == "nano" and low_unasked(ctx.context_fit_plan, ctx.accumulated_usage, ctx.messages):
-        drawn_again(ctx, publish=ctx.fallback_source is None)
+    route the work already acts on (another route's rebind asks it by itself), but never of a round's last step."""
+    from ouroboros import loop
+
+    plan, role = ctx.context_fit_plan, ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main"
+    if ctx.active_context_mode == "nano" and not ctx.last_step and low_unasked(plan, ctx.accumulated_usage, ctx.messages):
+        ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
+            plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, publish=ctx.fallback_source is None,
+            model_role=role, model=ctx.active_model, use_local=ctx.active_use_local)
 
 
 ASKED, HEARD = ("past_estimate",), ("provider_refusal",)
@@ -289,24 +284,6 @@ def past_estimate(ctx, failed, fit, opened, *rounds) -> tuple:
         return HEARD
     ctx.past_estimate = True
     return ASKED
-
-
-def stand_in_nano(ctx) -> bool:
-    """The end of the road of a round its own size refusal would end: nothing yields any more, no configured route answered
-    and no renewal helps. The acting route holds a Low start of this work, so its wall kept it in Low; for its length it goes
-    on there in Nano, as it did before that rule: no work ends because Nano was passed over (owner, 23.12.2026). True for the
-    loop's redial of this very round, each of its passes open again; a shorter transcript takes the work back (``leave_nano``)."""
-    from ouroboros import loop
-    from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY, _context_fit_round_id
-
-    usage, plan, slot = ctx.accumulated_usage, ctx.context_fit_plan, ctx.tools._ctx
-    if (usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx or usage.get("_pending_transport_outcome")  # as a renewal reads it
-            or plan is None or plan is not slot.context_fit_plan or "nano" in (ctx.active_context_mode, plan.preferred_mode)):
-        return False
-    drawn_again(ctx, long_to_nano=True)
-    done = loop._context_overflow_retries(slot)
-    done.difference_update({key for key in done if key[0] == _context_fit_round_id(ctx)})
-    return ctx.active_context_mode == "nano"
 
 
 def nano_notice(plan, task_id):
@@ -445,6 +422,6 @@ def learn_window_from_refusal(ctx: Any, loop: Any, candidate=None, round_id: str
         return False
     shown, mode = (ctx.messages[0] if ctx.messages else None), ctx.active_context_mode
     ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
-        plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=mode,
+        plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local, start_mode=mode, last_step=getattr(ctx, "last_step", ""),
         tool_schemas=ctx.tool_schemas, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")
     return ctx.active_context_mode != mode or (bool(ctx.messages) and ctx.messages[0] != shown)

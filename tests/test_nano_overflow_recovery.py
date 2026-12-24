@@ -666,24 +666,171 @@ def test_a_route_that_said_no_is_asked_again_once_its_answers_prove_the_text_lig
     assert len(work.lines) == 1 and "(145,000 tokens) or a wider one holds it in Low: by the counts so far what it starts with" in work.lines[0]
 
 
-def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_work):
-    """My human sends 230,000 tokens into a running work on a primary of 300,000, no other model configured: too long for Low
-    beside the reply, not for Nano. No pass takes my human's words, a renewal never moves the newest of them and there is no
-    chosen read to ask about, so the round would end the work. Its length takes it to Nano there instead, in that very
-    round, their message whole in it, with the line; the next request stays in it, asked about Low no more."""
+@pytest.mark.parametrize("primary,spare,words,answers", [
+    (300_000, 0, 184_000, "primary"), (300_000, 225_000, 184_000, "primary"), (100_000, 200_000, 88_000, "small"),
+    (300_000, 360_000, 240_000, "small")],
+    ids=["nobody-else-to-ask", "the-acting-one-goes-first", "a-wider-one-beside-a-narrow-one", "only-the-wider-one-holds-it"])
+def test_no_work_ends_at_its_own_wall_where_nothing_can_yield_nor_renew(long_work, monkeypatch, primary, spare, words, answers):
+    """My human sends a message into a running work that is too long for Low, beside the reply, on every configured model. No
+    pass takes my human's words, a renewal never moves the newest of them and there is no chosen read to ask about, so the
+    round would end the work. In that very round its length takes it to Nano instead: on the model it runs on where that
+    holds it, else on the first other one that does, the message whole in it, with one line; the next request stays there,
+    asked about Low no more, and nothing was sent that a window could not hold."""
+    monkeypatch.setitem(loop_world.WINDOWS, "small", spare)
+    work = long_work.begin(primary, fallbacks=("small",) if spare else ())
+
+    def turn(size, kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * words, "msg_id": "long"})
+        assert size <= loop_world.WINDOWS[kwargs["model"]] - 8_192
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert [(row.model, row.mode) for row in sent[1:]] == [(answers, "nano")] * 2 and "word " * words in sent[1].text
+    assert "the work itself is too long for that" in work.lines[-1] and f"the window of {answers} " in work.lines[-1]
+    assert sum("runs in Nano" in line for line in work.lines) == (2 if primary == 100_000 else 1)  # that one stood in its window's Nano before
+
+
+def test_the_last_step_goes_by_decision_where_the_estimate_still_says_low_fits(long_work):
+    """My text weighs 1.4 times what this host believes of a new model. By that estimate 150,000 tokens of my human's words
+    and the whole reply go into 300,000 in Low; the provider refuses them, and nothing yields. An estimate that has just
+    been wrong decides no work's end: the round's last step stands the work in Nano all the same, and it is answered."""
     work = long_work.begin(300_000)
 
     def turn(size, _kwargs):
         if len(work.sent) == 1:
-            work.incoming.put({"text": "word " * 184_000, "msg_id": "long"})
-        if size > 300_000 - 8_192:
+            work.incoming.put({"text": "word " * 120_000, "msg_id": "long"})
+        if size * 1.4 + (8_192 if work.sent[-1].mode == "nano" else 65_536) > 300_000:
             _too_long()
 
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
-    assert [row.mode for row in sent] == ["max", "nano", "nano"] and "word " * 184_000 in sent[1].text
-    assert len(work.lines) == 1 and "the work itself is too long for that" in work.lines[0]
-    assert set(refused.rendered_mode for refused in work.refused) == {"max", "low"}
+    assert [row.mode for row in sent][-2:] == ["nano", "nano"] and "word " * 120_000 in sent[-1].text and len(work.lines) == 1
+
+
+def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(long_work):
+    """120,000 tokens of my human's words, a sentence of mine, 90,000 more: too long for Low, not for Nano. A renewal could
+    move the first message to its address and go on in Low. My own work may leave so, their words may not: both messages
+    stay whole, in Nano, to the end."""
+    work, first, second = long_work.begin(300_000), "alpha " * 80_000, "bravo " * 60_000
+
+    def turn(size, _kwargs):
+        if text := {1: first, 2: second}.get(len(work.sent)):
+            work.incoming.put({"text": text, "msg_id": f"m{len(work.sent)}"})
+        assert size <= 300_000 - 8_192
+
+    look = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": f"Step {n}: I look further."} for n in range(3)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert [row.mode for row in sent[2:]] == ["nano", "nano"] and all(first in row.text and second in row.text for row in sent[2:])
+
+
+@pytest.mark.parametrize("chosen,form", [("small", "nano"), ("narrow", "nano"), ("other", "max")],
+                         ids=["the-same-one-again", "a-narrower-one", "a-wider-one"])
+def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_my_human_chooses(long_work, monkeypatch, chosen, form):
+    """The primary is refused for its account, and its only fallback holds this work in Nano alone. That very request meets a
+    key without money: a card opens in it, and my human pays and presses Retry, or chooses another model there. The request
+    is prepared anew inside the same call: for the same model still in Nano, by the step's decision; for another one in the
+    form its own window asks of this length."""
+    from ouroboros import loop, loop_model_call
+
+    monkeypatch.setitem(loop_world.WINDOWS, "narrow", 280_000)
+    calls, dispatch = [], loop._call_round_model
+    monkeypatch.setattr(loop, "_call_round_model", lambda call: calls.append(call) or dispatch(call))
+    work, answered = long_work.begin(1_000_000, fallbacks=("small",), words=160_000), []
+
+    def turn(size, kwargs):
+        if kwargs["model"] == "primary" and len(work.sent) > 1:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if kwargs["model"] == "small" and not answered:
+            step = calls[-1]
+            answered.append((step.last_step, work.sent[-1].mode))
+            loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
+            answered.append((step.active_model, step.active_context_mode))
+        assert size <= loop_world.WINDOWS[kwargs["model"]] - 8_192
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert answered == [("small", "nano"), (chosen, form)] and (sent[-1].model, sent[-1].mode) == (chosen, form)
+
+
+@pytest.fixture
+def cards(long_work, monkeypatch):
+    """The task's real wait context around the loop. Every card it would show my human is answered at once with Retry; here
+    are the models they were asked about."""
+    from ouroboros import loop, model_wait, owner_pause
+
+    for name in ("wait_member_fence", "_control_projection", "member_fence"):
+        monkeypatch.setattr(owner_pause, name, lambda *_args, **_kw: {})
+    run, ctx, asked = loop.run_llm_loop, long_work.ctx, []
+
+    def waiting(**kwargs):
+        inner, ctx.task_lifecycle_bound = kwargs["llm"], False
+
+        class Waitable:
+            def default_model(self):
+                return inner.default_model()
+
+            @model_wait.model_waitable
+            def chat(self, **request):
+                request.pop("model_poll_control", None)
+                return inner.chat(**request)
+
+        with model_wait.task_model_wait_scope(task={"id": loop_world.TASK, "type": "task", "chat_id": 1}, drive_root=ctx.drive_root,
+                                              event_queue=long_work.events, worker_slot_held=False) as context:
+            context.control_reason, context.pre_dispatch_pause = (lambda **_kw: None), (lambda: None)
+            context.wait = lambda _llm, _error, request, *_args, **_kw: asked.append(request["model"]) or request
+            ctx.model_wait_context = context
+            return run(**{**kwargs, "llm": Waitable()})
+
+    monkeypatch.setattr(loop, "run_llm_loop", waiting)
+    return asked
+
+
+def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, monkeypatch):
+    """Both configured models hold this work in Nano alone, so both are asked last. The first has no money left on its key and
+    is kept for a card while the second is still to be asked; the second's account is refused. My human pays and presses
+    Retry: the request goes out as that step's again, in Nano, and is answered."""
+    monkeypatch.setitem(loop_world.WINDOWS, "narrow", 300_000)
+    work = long_work.begin(1_000_000, fallbacks=("small", "narrow"), words=168_000)
+
+    def turn(_size, kwargs):
+        if kwargs["model"] == "narrow" or kwargs["model"] == "primary" and len(work.sent) > 1:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if kwargs["model"] == "small" and not cards:
+            error = RuntimeError("Payment required: this key has no credit left.")
+            error.status_code, error.task_resource_wait_reason = 402, "api_key_billing"
+            raise error
+
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
+
+
+def test_a_word_that_breaks_the_last_step_off_finds_the_round_in_the_view_the_step_left(long_work, monkeypatch):
+    """Two models hold my human's message in Nano at most, the acting one not even there. While the second is asked, my human
+    writes again: the walk ends at once, and the round starts from its top. It starts in the Nano the work stands in by then,
+    not in the plan of the Low it left with Nano's text in its rows."""
+    from ouroboros import loop
+    from ouroboros.loop_llm_call import OWNER_WORDS_WAITING
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 360_000)
+    calls, dispatch, broken = [], loop._call_round_model, []
+    work = long_work.begin(300_000, fallbacks=("small",))
+
+    def observed(call):
+        calls.append((call.active_model, call.active_context_mode, "this task runs in Nano" in json.dumps(call.messages[0])))
+        return dispatch(call)
+
+    def turn(_size, kwargs):
+        if len(work.sent) == 1:
+            work.incoming.put({"text": "word " * 240_000, "msg_id": "long"})
+        if kwargs["model"] == "small" and not broken:
+            broken.append(len(calls))
+            raise ModelWaitInterrupted(OWNER_WORDS_WAITING)
+
+    monkeypatch.setattr(loop, "_call_round_model", observed)
+    sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
+    assert calls[broken[0]] == ("primary", "nano", True) and (sent[-1].model, sent[-1].mode) == ("small", "nano")
 
 
 @pytest.mark.parametrize("preferred", ["nano", "max", "low"])
@@ -734,12 +881,13 @@ def test_a_server_that_may_cut_in_silence_is_not_asked_and_its_work_is_back_in_l
     assert max(sizes) < 300_000 - 8_192 and loop_world.NOTE in sent[-1].text and len(work.lines) == 1
 
 
-@pytest.mark.parametrize("during", ["return", "renewal"])
+@pytest.mark.parametrize("during", ["return", "renewal", "the last step"])
 def test_a_word_of_my_human_that_comes_while_the_view_changes_is_in_the_next_request_and_in_its_helpers(
         long_work, monkeypatch, during):
-    """My human writes in the middle of the work's return to Low, or of a renewal that moves my older prose aside. Neither
-    touches the words: the very next request carries them once, as my human's, and the drain that brought them has handed
-    them to the running helper, which reads them at its own next step as my human's words that reached this work."""
+    """My human writes in the middle of the work's return to Low, of a renewal that moves my older prose aside, or just before
+    a round's last step in Nano. None of them touches the words: the very next request carries them once, as my human's, and
+    the drain that brought them has handed them to the running helper, which reads them at its own next step as my human's
+    words that reached this work."""
     from ouroboros import context_renewal, dialogue_store, loop_model_call
     from ouroboros.contracts.task_contract import build_task_contract
     from ouroboros.owner_mailbox import write_owner_message
@@ -748,7 +896,8 @@ def test_a_word_of_my_human_that_comes_while_the_view_changes_is_in_the_next_req
 
     monkeypatch.setattr(control, "load_settings", lambda: tree._settings(tree._api_row()))
     monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
-    work = long_work.begin(1_000_000 if during == "return" else 300_000, mode="nano" if during == "return" else None)
+    work = long_work.begin(1_000_000 if during == "return" else 300_000, mode="nano" if during == "return" else None,
+                           words=184_000 if during == "the last step" else 0)
     root, ctx, at = work.ctx.drive_root, work.ctx, []
     ctx.event_queue, ctx.task_metadata = work.events, {"root_task_id": loop_world.TASK}
     ctx.task_contract = build_task_contract({"id": loop_world.TASK, "type": "task", "text": "Compare the regions"})
@@ -767,9 +916,9 @@ def test_a_word_of_my_human_that_comes_while_the_view_changes_is_in_the_next_req
     module, name = (loop_model_call, "leave_nano") if during == "return" else (context_renewal, "renew_after_refusal")
     monkeypatch.setattr(module, name, write(getattr(module, name)))
     prose = {**loop_world.call("list_files", {"path": "."}, "list"), "content": "I weigh one more case of my own. " * 8_000}
-    replies = [prose] if during == "return" else [{**prose, "tool_calls": [{**prose["tool_calls"][0], "id": f"list-{n}"}]} for n in range(4)]
+    replies = [prose] if during == "return" else [loop_world.call("list_files", {"path": "."}, "list")] if during == "the last step" else [{**prose, "tool_calls": [{**prose["tool_calls"][0], "id": f"list-{n}"}]} for n in range(4)]
     sent = work.live(lambda *_a: None, *replies, loop_world.DONE)
-    assert "nano" not in {row.mode for row in sent} and len(at) == 1
+    assert ("nano" in {row.mode for row in sent}) is (during == "the last step") and len(at) == 1
     said = [[row for row in request.rows if row["role"] == "user" and WORDS in str(row["content"])] for request in sent]
     first = at[0] + (1 if during == "return" else 0)  # the return's own request was drained before the words came
     assert [len(rows) for rows in said[first - 1:first + 1]] == [0, 1] if first else len(said[0]) == 1

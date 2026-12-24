@@ -890,7 +890,7 @@ def refit_unsent_api(ctx: Any, disposition: Any) -> Any:
     ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
         ctx.context_fit_plan, ctx.tools, ctx.messages, model=ctx.active_model, use_local=ctx.active_use_local,
         start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas, reasoning_effort=ctx.active_effort,
-        model_role=ctx.model_role, publish=getattr(ctx, "fallback_source", None) is None)
+        model_role=ctx.model_role, publish=getattr(ctx, "fallback_source", None) is None, last_step=getattr(ctx, "last_step", ""))
     return _loop()._measure_round_main_fit(ctx, automatic_pass_used=bool(getattr(disposition, "automatic_pass_used", False)))
 
 

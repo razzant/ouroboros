@@ -876,6 +876,13 @@ def _record_llm_call_error(
     return False
 
 
+def owner_words_first(usage: Dict[str, Any], unread: List[str]) -> None:
+    """My human's words that no yield met yet go out with whatever goes next: the round starts again from its top, which drains them."""
+    if not set(unread) <= set(usage.get("_owner_words_met") or ()):
+        usage["_owner_words_met"] = [mark for mark in unread if mark != "direct_incoming"]  # drained
+        raise ModelWaitInterrupted(OWNER_WORDS_WAITING)
+
+
 def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None, *, continuation=None, not_delivered=False) -> bool:
     """Stop at custody fences or the ordinary retry wall. An open wait paces its own redials, except this fresh grant."""
     accumulated_usage = ctx.accumulated_usage
@@ -923,10 +930,9 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None, *, continuati
                 else _sleep_within_deadline(backoff, ctx.deadline_ts, **({"wake_check": fresh} if fresh else {}))):
             return False
         if fresh is not None and fresh():  # woken for them, or out of time: the round start reads them first
-            accumulated_usage["_owner_words_met"] = [mark for mark in unread() if mark != "direct_incoming"]  # drained
             append_jsonl(ctx.drive_logs / "events.jsonl", {"ts": utc_now_iso(), "type": "llm_not_dispatched", "task_id": ctx.task_id,
                          "round": ctx.round_idx, "model": ctx.model, "reason_code": OWNER_WORDS_WAITING, "error_kind": error_kind})
-            raise ModelWaitInterrupted(OWNER_WORDS_WAITING)
+            owner_words_first(accumulated_usage, unread())
         _emit_retry_deadline_exhausted(
             ctx.drive_logs, task_id=ctx.task_id, execution_id=ctx.execution_id,
             round_id=ctx.round_id, round_idx=ctx.round_idx, attempt=ctx.attempt,

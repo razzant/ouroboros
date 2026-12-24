@@ -199,7 +199,7 @@ class ContextFitPlan:
                             books_must_save: bool = False, books_rung: bool = False,
                             nano_tools: _Schemas = None, low_tools: _Schemas = None,
                             tool_frames: _ToolFrames = None, unsent_start: bool = False, long_to_nano: bool = False,
-                            anew: bool = False) -> "ContextFitPlan":
+                            anew: bool = False, to_nano: bool = False) -> "ContextFitPlan":
         """Fit shown bytes; the prepared envelope's raw estimate includes its signed size difference.
 
         ``context_measurement.measure_main_fit`` counts this candidate's messages and tools for its provider and
@@ -223,8 +223,8 @@ class ContextFitPlan:
         ``low_tools`` and ``nano_tools`` are the caller's alternative schema sets, read lazily. A ``tool_frames``
         caller supplies each mode's fitted schemas and their notice rows together; only it adopts the selected pair.
         ``unsent_start``: no request was read yet (``loop_round_limits.start_unread``); start policy still applies.
-        A running text work (``admitted``) nobody put in Nano steps there only where no Low start of it fits (``low_start``) or, at
-        a last try (``long_to_nano``), for its length. ``anew``: walked as a start is, from my whole memory (a return from Nano).
+        A running text work (``admitted``) nobody put in Nano steps there only where no Low start of it fits (``low_start``); for its length
+        in a wrap-up (``long_to_nano``), or whatever is estimated, in a round's last step (``to_nano``). ``anew``: walked as a start is.
         """
         ratio = 1.0 if self.window_basis == "estimator" else ratio
         contents, start, held_cost, rebound_price, low_start = {}, start_mode or self.preferred_mode, None, [], None
@@ -254,7 +254,7 @@ class ContextFitPlan:
             from ouroboros.held_notes import HeldNoteSection
             from ouroboros.tool_policy import select_tool_schemas
 
-            if admitted and known_window and self.preferred_mode != "nano" and not long_to_nano:
+            if admitted and known_window and self.preferred_mode != "nano" and not (long_to_nano or to_nano):
                 low_start = cache(lambda: self.low_start if self.low_start is not None else holds_low_start(self, own, window_tokens, ratio=ratio,
                     output_reserve=output_reserve, tool_schemas=tool_schemas, low_tools=low_tools, tool_frames=tool_frames, reasoning_effort=reasoning_effort))
             shown = self.projection(start)
@@ -275,7 +275,7 @@ class ContextFitPlan:
             if room_if_narrowed and measured > 0:  # narrowing writes the start anyway: a wall's slack with it
                 refused_tokens, slack_tokens = max(int(refused_tokens or 0), measured), max(slack_tokens, room)
             excess, deficit = max(measured, int(refused_tokens or 0)), max(measured, int(refused_tokens or 0) + slack_tokens)
-            walk = deficit > 0 or bool(select_mode)
+            walk = deficit > 0 or bool(select_mode) or to_nano
             if (restoring_held or not walk) and any(isinstance(part, HeldNoteSection) for part in self.core.dynamic_sections):
                 held_cost = _held_request_cost(self.core, start, list(sent), current_messages,
                     provider=self.provider, reasoning_effort=reasoning_effort, base_url=self.route_base_url, api_surface=self.route_api_surface)
@@ -307,7 +307,7 @@ class ContextFitPlan:
                     ordinary_start=(unsent_start or resent_start) and not start_work and ordinary_text_start(
                         self.core, self.view_kind, self.start_nano_base),
                     tellings_only=tellings_only,
-                    carried_price=self.start_index_forms, priced_index_forms=rebound_price, low_start=low_start)
+                    carried_price=self.start_index_forms, priced_index_forms=rebound_price, low_start=low_start, to_nano=to_nano)
                 held_cost = contents[start][1].get("held_note_request_tokens") if contents else None
                 if books_must_save and not contents:  # a rejected trial does not select a mode or publish a view
                     self = sent_plan
@@ -889,7 +889,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                       schema_reference=None, standing_pins: Optional[Tuple[str, ...]] = None,
                       charge_tool_schemas: bool = True, index_forms=None,
                       priced_index_forms: Optional[List[Any]] = None, cold_parts=None, carried_price=None,
-                      low_start: Optional[Callable[[], bool]] = None) -> Tuple[Dict[str, Tuple[List[Dict[str, Any]], Dict, str]], str]:
+                      low_start: Optional[Callable[[], bool]] = None, to_nano: bool = False) -> Tuple[Dict[str, Tuple[List[Dict[str, Any]], Dict, str]], str]:
     """Fit memory once for all Map forms. Charge required DEVELOPMENT at wire admission, after fitting the ordinary view.
     ``retain`` overrides section capture; ``nano_base`` names standing tools; ``resident`` keeps the given names.
     ``charge_tool_schemas`` prices their wire bytes. ``admitted`` selects the running window rather than the start's.
@@ -1081,7 +1081,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
 
     def overflows(fit=floor.NO_VIEW):  # this frame overfills the known window, and not by the work's length alone (``low_start``: a Low start fits it)
         memory = floor.tokens_of(fit.story_chars) + floor.tokens_of(fit.room_chars)
-        return known_window and (spare(fit, section_views(sections[mode], receipts)) if running or held_heads else
+        return to_nano and mode != "nano" or known_window and (spare(fit, section_views(sections[mode], receipts)) if running or held_heads else
             window - reserve - math.ceil((fixed + memory) * ratio)) < 0 and not (mode == "low" and low_start is not None and low_start())
 
     def misses_running_goal(fit):

@@ -369,7 +369,7 @@ def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[st
                       bool(tokens), window or physical.capacity_total_tokens, True, inferred)
 
 
-def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
+def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False) -> bool:
     """Publish the renewal seed for a round that ended in a size refusal; False when renewal cannot help.
 
     The next round's own admission decides what goes out (``_next_round_admission``): the round that would send the
@@ -588,6 +588,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             readers=actor_readers(tools._ctx), fine=ordinary_fine, admission=admission,
             judge=None if record else lambda rows: verdict.append(refused_view(rows)) or verdict[-1],
             standing=words, spent=spent, paid=paid)
+        if cut and before_nano and any(_cut_tier(accounts, (i,), ()) == 5 for i in cut["positions"]):
+            return False  # no word of my human leaves a view while Nano, the round's last step, may still hold them all
         if cut:
             host_cut = not record and paid == [False]
             # The first such cut of an unread owner-Nano start the serving instance refused before sending goes out in
