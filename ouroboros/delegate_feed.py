@@ -365,7 +365,7 @@ class Feed:
         if (beat or tail.read.ended or target != tail.target) and self._publish(tail):
             tail.target = target or tail.target
         words, ended = tail.read.events, tail.read.ended
-        needed = observed or words or not (ended or not entry.terminal_source or beat and tail.quiet())
+        needed = observed or words or not (ended or not entry.terminal_state or beat and tail.quiet())
         if not (ended and observed or target and needed and not journal_refused(entry)):
             tail.let_go()
             self.tails.pop(run_id, None)

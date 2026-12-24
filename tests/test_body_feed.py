@@ -647,10 +647,13 @@ def test_a_run_whose_engine_cannot_serve_its_journal_opens_nothing(world, monkey
         assert made == [] and journal.opens == [] and runtime.feed.tails == {}
 
 
-@pytest.mark.parametrize("reason", ["task-over", "terminal-recorded"])
-def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
+@pytest.mark.parametrize("reason", ["task-over", "terminal-recorded", "stopped-and-settled"])
+def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, monkeypatch, reason):
     """The task is over: at once, also between beats, and the words in hand still go to its card. Custody has the run's
-    end though its journal goes on: once a whole beat after that brings nothing."""
+    end though its journal goes on, or a Stop settled it and the source of that end was not kept: once a whole beat after
+    that brings nothing."""
+    from ouroboros import delegate_custody as custody
+
     entry = started(world.root, "run-s", "task-s")
     _asleep(world, "task-s")
     journal = Journal({"run-s": [_frames([_speech("run-s", 1, "one")])]})
@@ -666,9 +669,13 @@ def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
         if reason == "terminal-recorded":
             body.observe_run(world.root, entry, terminal("run-s"))
             _beat(runtime, tick)  # the silence before custody had the end counts for nothing
+        elif reason == "stopped-and-settled":  # the row leaves the listing with it
+            assert custody.emit(world.root, custody.SETTLED, {"run_id": "run-s", "task_id": "task-s", "state": "cancelled"})
+            monkeypatch.setattr(runtime, "_held", lambda: {})
+            _beat(runtime, tick)
         journal.say("run-s", _speech("run-s", 2, "the last words"))
         assert journal.taken("run-s")
-        if reason == "terminal-recorded":
+        if reason != "task-over":
             _beat(runtime, tick)
             assert journal.shut == []
         else:
