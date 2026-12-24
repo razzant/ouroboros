@@ -234,8 +234,8 @@ def _main_row_gone(settings: dict) -> bool:
 
 
 def _proposal_connection(settings) -> tuple[str, str, str | None]:
-    """``(exclusive direct provider or '', the kind proposals use, its proposal_connection)``; where
-    several named connections leave that None, the serving one Main's route names, if any."""
+    """``(exclusive direct provider or '', the kind proposals use, its proposal_connection)``; where several named
+    connections leave that None, the serving one Main's route names, if any: a local Main's unused id names none."""
     from ouroboros.provider_connections import configured_connections
     from ouroboros.provider_models import parse_model_route, proposal_connection
 
@@ -243,7 +243,7 @@ def _proposal_connection(settings) -> tuple[str, str, str | None]:
     kind = provider or "openrouter"
     name = proposal_connection(kind, settings)
     main = parse_model_route(_setting_text(settings, "OUROBOROS_MODEL"),
-                             use_local=None if _truthy_setting(settings.get("USE_LOCAL_MAIN")) else False)
+                             use_local=_truthy_setting(settings.get("USE_LOCAL_MAIN")))
     if name is None and main.valid and main.kind == kind and (kind, main.connection) in configured_connections(settings):
         name = main.connection  # the owner's Main chose the key; its Light and Fallbacks follow it
     return provider, kind, name
