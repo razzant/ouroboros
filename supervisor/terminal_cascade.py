@@ -52,7 +52,7 @@ def deliver_cascade_summary(
     leaves the intent OPEN so the watchdog can retry.
     """
     try:
-        from ouroboros.cancel_intents import STOP_POLICY_FINALIZE, active_intent, active_intents, stop_policy
+        from ouroboros.cancel_intents import STOP_POLICY_FINALIZE, active_intent, stop_policy
         from ouroboros.observability import preserved_salvage_path
         from ouroboros.owner_stop_receipt import capture_receipt, has_wrap_up_receipt, resolve_receipt_target
         from ouroboros.task_results import load_task_result
@@ -114,8 +114,6 @@ def deliver_cascade_summary(
                 "cascade digest durable-tree enumeration failed for %s",
                 task_id, exc_info=True,
             )
-        if (set(merged) - {task_id, *retry_root_ids}) & set(active_intents(pathlib.Path(drive_root), strict=True)):
-            return False  # another pass is still stopping one of them, its work perhaps being saved: its end belongs here
         children = [
             {"task_id": tid, "outcome": _durable_child_outcome(tid, outcome),
              "salvaged": bool(preserved_salvage_path(pathlib.Path(drive_root), tid))}

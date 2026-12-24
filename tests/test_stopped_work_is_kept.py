@@ -144,9 +144,34 @@ def test_a_restore_that_refuses_a_task_that_ran_keeps_its_edits_and_its_last_tex
     assert "saved by the task" in _patch(env)
 
 
-def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_parked(env, monkeypatch):
+def test_a_shared_folder_is_not_read_while_a_session_of_the_task_still_writes_there(env, tmp_path_factory, monkeypatch):
+    """The session did not end in time: half of an edit under "ready" is worse than the reason and the folder itself."""
+    from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_directory
+    from supervisor import ended_work_helpers
+    from tests._delegated_transport_shared import _LiveRunStub
+
+    fields = _folder(tmp_path_factory)
+    where = fields["workspace_root"]
+    write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
+    assert custody.record_started(env.root, custody.RunCustody(
+        run_id="its-session", task_id=TASK, route_id="r", invocation_id="start", root_task_id=TASK,
+        execution_root=where, target_root=where, resource_ref=delegate_directory.in_place_ref()))
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: _LiveRunStub("its-session"))
+    monkeypatch.setattr(ended_work_helpers, "_SESSION_END_POLLS", (0.0, 0.0))
+    _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    _stop(env)
+    env.q.drive_cancel_intent_scope(TASK)
+    ended = load_task_result(env.root, TASK)
+    assert (ended["status"], ended["artifact_status"]) == ("cancelled", "missing") and not _patch(env), ended
+    assert "still in the folder" in ended["artifact_error"]
+
+
+@pytest.mark.parametrize("claim,done,expected", [
+    ({"request_id": "ci_1"}, (), ["helper", "lead", "(their sessions)", "deeper", "parked"]),
+    (None, ("lead",), ["helper", "deeper", "parked"])], ids=["stop", "wrap-up"])
+def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_parked(env, monkeypatch, claim, done, expected):
     """A folder can take half a minute to save; the running root, and the sessions of those parked, would go on working
-    and spending meanwhile."""
+    and spending meanwhile. A Wrap up lets the root finish: its own sessions go on, and only its helpers are stopped."""
     from supervisor import task_lifecycle
 
     def row(task_id, parent="", depth=0):
@@ -157,8 +182,8 @@ def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_park
     order = []
     monkeypatch.setattr(env.q, "cancel_task_custody", lambda task_id, **_k: order.append(task_id) or env.q.CANCEL_CANCELLED)
     monkeypatch.setattr(task_lifecycle, "_stop_open_tree_runs", lambda *_a: order.append("(their sessions)"))
-    task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set())
-    assert order == ["helper", "lead", "(their sessions)", "deeper", "parked"]
+    task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set(done), cascade_claim=claim)
+    assert order == expected
 
 
 @pytest.mark.parametrize("own_stop", [False, True], ids=["with-the-tree", "stopped-itself-a-moment-before"])
@@ -166,6 +191,7 @@ def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_pat
     """The running root ends first. The watchdog then saw nobody alive and told the tree's one summary, for good, with the
     helper "running" and unsaved, while its folder was still being read."""
     from supervisor import ended_work_helpers, task_lifecycle, task_reaper
+    from supervisor.cancel_publication import CascadeObservation
 
     lead = {"id": "lead", "type": "task", "chat_id": 7, "root_task_id": "lead", "admitted_dispatch": "possible"}
     helper = {**lead, "id": TASK, "parent_task_id": "lead", "delegation_role": "subagent", "depth": 1, **_folder(tmp_path_factory)}
@@ -181,6 +207,9 @@ def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_pat
     def interrupted(q, task, task_id, **kwargs):
         if task_id == TASK:
             passes.append(task_lifecycle.sweep_cancel_intents(now=time.time() + 60))
+            pressed_again = CascadeObservation()
+            assert env.q.drive_cancel_intent_scope("lead", observation=pressed_again) == env.q.CANCEL_FAILED
+            assert pressed_again.episode  # a named wait, never "the stop did nothing" in Logs
             assert ci.active_intent(env.root, "lead") and "cancel_receipt" not in load_task_result(env.root, "lead")
         return save(q, task, task_id, **kwargs)
 

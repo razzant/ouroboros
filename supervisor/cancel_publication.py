@@ -246,10 +246,11 @@ def _cancel_result_fields(
             )
         else:
             capture_status = ARTIFACT_STATUS_MISSING
-            capture_error = ("A session was still at work in this folder when the task was stopped, so its changes are not "
-                             "in the result. They are saved before the folder is removed."
-                             if artifact_capture == "session_at_work" else
-                             "Task cancelled before workspace patch finalization.")
+            capture_error = "Task cancelled before workspace patch finalization."
+            if artifact_capture == "session_at_work":
+                capture_error = ("The end of a session in this folder was not confirmed when the task was stopped, so its "
+                                 "changes are not in the result. They are still in the folder.")
+                payload["native_capture_pending"] = {}  # a cancelled task's owed capture is never made: it only holds the copy
         base: Dict[str, Any] = {}
         if isinstance(existing, dict):
             base.update(existing)
@@ -842,7 +843,7 @@ def _carrier_stamp(meta: dict) -> tuple:
 
 
 _PRODUCER_WAITS = frozenset({"post_task_synthesis", "review_operation", "review_controller_unverified",
-                             "delegated_run", "inline_presence", "inline_executor"})
+                             "delegated_run", "inline_presence", "inline_executor", "helpers_still_stopping"})
 # Best-effort suppression of unchanged diagnostics, not durable state or input to Stop. No I/O under this lock.
 _cascade_wait_lock = Lock()
 _cascade_waits: OrderedDict = OrderedDict()

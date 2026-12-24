@@ -247,7 +247,9 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
     task_id = str(task_id or "").strip()
     if not task_id:
         return False
-    from ouroboros.cancel_intents import INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, settle_intent
+    from ouroboros.cancel_intents import (
+        INTENT_REQUESTED, SCOPE_CASCADE, SETTLED_NOT_FOUND, active_intent, active_intents, settle_intent)
+    from supervisor.terminal_cascade import _cascade_descendant_rows
 
     # An unreadable projection is not an empty tree. Only the ingress can widen
     # a Stop; this driver neither turns a single Stop into a cascade nor drives Close.
@@ -369,6 +371,11 @@ def cancel_task_by_id(task_id: str, *, observation: Optional[CascadeObservation]
                     if task_has_live_ownership(task_id, ownership=reads):
                         return False
                     outcome = SETTLED_NOT_FOUND
+            stopping = set(active_intents(q.DRIVE_ROOT, strict=True)) - {task_id}
+            if stopping and stopping.intersection(_cascade_descendant_rows(pathlib.Path(q.DRIVE_ROOT), task_id)):
+                # Another pass is still stopping one of them, its work perhaps being saved: the one summary tells its end.
+                report_unsettled_cascade(q, task_id, cascade_claim, [], "helpers_still_stopping", observation=observation)
+                return False
             root_intent = active_intent(q.DRIVE_ROOT, task_id, strict=True) or {}
         except Exception:
             log.warning("Cascade completion authority could not be read for %s", task_id, exc_info=True)
@@ -1540,7 +1547,9 @@ def _cancel_subtree_sweep(
     outcomes: Dict[str, str] = {}
     cancelled = False
     for live_id in cancel_order:
-        if live_id in parked:  # so do the sessions of those parked, all at once: each folder then takes its time
+        # So do the sessions of those parked, all at once: each folder then takes its time. A Wrap up (no claim of the
+        # tree) lets the root finish with its own sessions; each parked helper's end there with its own row.
+        if live_id in parked and cascade_claim:
             parked = set()
             _stop_open_tree_runs(q, task_id, cascade_claim)
         # Children first among those that run, then among the rest (cancel_order), each with its own typed

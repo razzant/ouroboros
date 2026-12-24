@@ -437,29 +437,31 @@ def _may_have_run(task: Dict[str, Any]) -> bool:
         task.get(key) for key in ("started_at", "execution_owner", "admitted_dispatch_attempt"))
 
 
-_SESSION_END_POLLS = (1.0, 2.0, 4.0)  # the engine gives a stopped session a second to end, then kills its process
+_SESSION_END_POLLS = (0.0, 1.0, 2.0, 4.0)  # the engine gives a stopped session a second to end, then kills its process
 
 
-def _await_told_sessions(root: pathlib.Path, task_id: str, folder: pathlib.Path) -> None:
-    """A session that writes in the task's folder and was just told to end gets a few seconds for it: its last edits are
-    the work to save. An engine that does not answer is not waited for."""
+def _session_still_writes(root: pathlib.Path, task: Dict[str, Any], task_id: str, *, told: bool) -> bool:
+    """Whether a session of this task may still write in its folder: a capture would read half of an edit. One the Stop
+    just told to end (``told``) gets a few seconds while its engine says that it is ending: its last edits are the work."""
     from ouroboros.delegate_directory import live_direct_writers
     from ouroboros.delegate_terminal import terminal_reconcile_task
+    from ouroboros.headless import _workspace_root_from_task
 
-    for pause in _SESSION_END_POLLS:
-        if not live_direct_writers(root, task_id, folder):
-            return
+    folder = _workspace_root_from_task(task) if _may_have_run(task) else None
+    for pause in _SESSION_END_POLLS if folder is not None and told else ():
         time.sleep(pause)
-        if not terminal_reconcile_task(root, task_id, audit=False)["outcomes"]:
-            return
+        if (not live_direct_writers(root, task_id, folder) or not any(
+                row.get("action") == "left_live" for row in terminal_reconcile_task(root, task_id, audit=False)["outcomes"])):
+            break
+    return folder is not None and bool(live_direct_writers(root, task_id, folder))
 
 
-def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, told: bool = False, running: bool = False) -> str:
+def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, running: bool = False) -> str:
     """The workspace patch of a task that ran, before its cancelled write; raises when the capture is unresolved.
 
-    Where a session of it may still write in the task's own copy nothing is captured (``session_at_work``): the capture
-    would only record a debt, no cancelled task ever pays it, and it would hold that copy on disk for good. The copy's
-    own pass saves its work and frees it. A body stopped at work (``running``) keeps its failed capture (A4)."""
+    Where the end of a session in the task's own copy is not observed nothing is captured (``session_at_work``): the
+    capture would only record a debt, no cancelled task ever pays it, and it would hold that copy on disk for good. The
+    copy's own pass saves its work and frees it. A body stopped at work (``running``) keeps its failed capture (A4)."""
     from ouroboros.delegate_directory import in_place_writers
     from ouroboros.headless import (
         _native_capture_blockers, _workspace_root_from_task, finalize_task_artifacts, task_is_readonly_subagent,
@@ -467,14 +469,11 @@ def _capture_workspace(q: Any, task: Dict[str, Any], task_id: str, *, told: bool
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import ARTIFACT_TERMINAL_STATUSES
 
-    folder = _workspace_root_from_task(task)
-    if not _may_have_run(task) or folder is None or task_is_readonly_subagent(task):
+    if not _may_have_run(task) or _workspace_root_from_task(task) is None or task_is_readonly_subagent(task):
         return "never_started"
     root = pathlib.Path(q.DRIVE_ROOT)
     if not load_task_result(root, task_id, strict=True):
         return "owed_no_result"
-    if told:
-        _await_told_sessions(root, task_id, folder)
     writers = {} if running else in_place_writers(root, {**task, "id": task_id})
     if writers and _native_capture_blockers(root, {**task, "task_id": task_id, "native_capture_pending": writers}):
         return "session_at_work"
@@ -492,15 +491,18 @@ def save_before_stop(q: Any, task: Dict[str, Any], task_id: str, *, running: boo
     (``_capture_workspace``). The Stop lands whatever the look came to: a failed one leaves the capture's own recorded
     error, or ``attempted`` (files ``failed``, never ``missing``) without one. A row whose capture is ready ran nothing
     since (``headless.reopen_capture_at_entry``) and owes no second look; a body stopped at work always does (``running``).
-    Its caller has told the task's own sessions to end first (``told``)."""
+    Its caller has told the task's own sessions to end first (``told``); no folder is read while one still writes there."""
     from ouroboros.task_results import load_task_result
     from supervisor.cancel_publication import _salvage_cancelled_output
 
     saved = _salvage_cancelled_output(q, task, task_id)
     try:
         stored = {} if running else load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
-        ready = str(stored.get("artifact_status") or "").startswith("ready")
-        return (*saved, "attempted" if ready else _capture_workspace(q, task, task_id, told=told, running=running))
+        if str(stored.get("artifact_status") or "").startswith("ready"):
+            return (*saved, "attempted")
+        if _session_still_writes(pathlib.Path(q.DRIVE_ROOT), task, task_id, told=told) and not running:
+            return (*saved, "session_at_work")
+        return (*saved, _capture_workspace(q, task, task_id, running=running))
     except Exception:
         log.warning("The folder of stopped task %s was not saved", task_id, exc_info=True)
         return (*saved, "attempted")
