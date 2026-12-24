@@ -223,8 +223,10 @@ def peer_state_edit_block(ctx: ToolContext, binding: Any, path: str) -> str:
 
 
 def _binding_skill_control_plane_path(binding: Any) -> bool:
-    """Apply the existing payload-sidecar vocabulary to any physical source."""
-
+    """Apply the payload-sidecar vocabulary to a selected skill, wherever its payload physically lies. A person's own
+    ``node_modules`` or ``__pycache__`` under another root is no skill provenance."""
+    if not binding.skill_name:
+        return False
     try:
         relative = binding.target_path.relative_to(binding.base_path)
     except ValueError:

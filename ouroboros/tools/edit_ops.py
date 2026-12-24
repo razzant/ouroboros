@@ -173,7 +173,7 @@ def _line_positions(text: str, needle: str, limit: int = 5) -> List[str]:
         if idx < 0:
             break
         positions.append(f"line {edit_source_line(text, idx)}")
-        start = idx + 1
+        start = idx + len(needle)  # the occurrences str.count counts
     return positions
 
 

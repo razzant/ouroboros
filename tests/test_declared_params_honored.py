@@ -475,6 +475,12 @@ def test_write_file_rejects_omitted_content_but_allows_explicit_empty_string(tmp
     assert empty_batch.status == "error" and empty_batch.code == "TOOL_ARG_ERROR", empty_batch
     assert (ctx.repo_dir / "keep.txt").read_text(encoding="utf-8") == "existing\n"
 
+    # In a batch the item without its content emptied the file it named, as OK.
+    lacking = registry.execute_result("write_file", {"files": [{"path": "new.txt", "content": "n\n"}, {"path": "keep.txt"}]})
+    assert lacking.status == "error" and lacking.code == "TOOL_ARG_ERROR", lacking
+    assert "file 2 has no content" in lacking.text and not (ctx.repo_dir / "new.txt").exists()
+    assert (ctx.repo_dir / "keep.txt").read_text(encoding="utf-8") == "existing\n"
+
     explicit = registry.execute_result("write_file", {"path": "empty.txt", "content": ""})
     assert explicit.status == "ok", explicit
     assert (ctx.repo_dir / "empty.txt").read_text(encoding="utf-8") == ""

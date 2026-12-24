@@ -213,6 +213,13 @@ def _write_file(
         )
         if refusal:
             return refusal
+    items = files or [{"path": path, "content": content}]
+    lacking = [f"file {number} has no {key}" for number, item in enumerate(items, 1) for key in ("path", "content")
+               if item.get(key) is None or key == "path" and not str(item[key]).strip()]
+    if lacking:  # an item written without its content emptied the file it named
+        return publish_no_effect(ctx, argument_refusal(
+            ctx, "TOOL_ARG_ERROR (write_file)", lacking,
+            effect='Nothing was written; pass content="" explicitly for an empty file.'), tool_name="write_file")
     try:
         if _resolved_binding is None and files:
             bindings: ResolvedResourceBinding | tuple[ResolvedResourceBinding, ...] = tuple(
@@ -231,16 +238,12 @@ def _write_file(
         prefix = "SKILL_PAYLOAD_ARG_ERROR" if normalized == "skill_payload" else "WRITE_FILE_ERROR"
         return f"⚠️ {prefix}: {exc}"
     binding_items = bindings if isinstance(bindings, tuple) else (bindings,)
-    items = files or [{"path": path, "content": content}]
     if normalized in {"active_workspace", "system_repo"}:
         refused = next((reason for item, binding in zip(items, binding_items)
                         if (reason := write_block_reason(ctx, binding, str(item.get("path") or "")))), "")
         if refused:
             return publish_no_effect(ctx, f"⚠️ WRITE_FILE_BLOCKED: {refused.rstrip('.')}. Nothing was written.", tool_name="write_file")
-        result = _repo_write(
-            ctx, path=path, content=content, files=files or [], mode=mode, force=force,
-            display_root=normalized, _resolved_binding=bindings,
-        )
+        result = _repo_write(ctx, items, binding_items, mode=mode, force=force, display_root=normalized)
         return with_argument_notes(ctx, result, notes)
     tracker = NonRepoWriteReceipt(ctx, normalized, binding_items)
     results, written, failed = [], 0, False

@@ -290,56 +290,11 @@ class NonRepoWriteReceipt:
         )
 
 
-def _check_shrink_guard(
-    binding: ResolvedResourceBinding,
-    new_content: str,
-    force: bool = False,
-    *,
-    recovery: str = "",
-) -> Optional[str]:
-    """Block likely accidental tracked-file truncation unless force=True.
-
-    ``recovery`` replaces the full-write next step; exact editors pass
-    ``edit_ops.EXACT_EDIT_SHRINK_RECOVERY``."""
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
-
-    if force or mode_has_unrestricted_agency(_git()._current_runtime_mode()):
-        return None
-    from ouroboros import work_domain  # a work file is read, and its Git run, as the work domain
-
-    try:
-        target = binding.target_path
-        file_path = _git()._binding_repo_rel(binding)
-        if not work_domain.exists(target):
-            return None
-        result = work_domain.run(
-            ["git", "ls-files", "--error-unmatch", _git().safe_relpath(file_path)],
-            cwd=str(binding.base_path), capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            return None
-        old_content = work_domain.read_text(target)
-        old_len = len(old_content)
-        new_len = len(new_content)
-        if old_len > 0 and new_len < old_len * 0.7:
-            pct = round(new_len / old_len * 100)
-            return (
-                f"⚠️ WRITE_BLOCKED: new content for '{file_path}' is {pct}% of original "
-                f"({old_len} -> {new_len} chars). This looks like accidental truncation. "
-                + (recovery or "Use edit_text for surgical edits, or pass force=true to confirm "
-                   "intentional rewrite.")
-            )
-    except Exception:
-        pass
-    return None
-
-
-def _check_data_shrink_guard(
-    target: pathlib.Path, new_content: str, force: bool = False, *, recovery: str = ""
-) -> "str | None":
-    """The shrink guard of every place outside the repository lanes: ``_check_shrink_guard`` without its
-    ``git ls-files`` tracking check, since no Git tree holds the file. Skips a target that does not exist (a fresh
-    create is any size). Never raises."""
+def _check_data_shrink_guard(target: pathlib.Path, new_content: str, force: bool = False, *,
+                             recovery: str = "", shown: str = "") -> Optional[str]:
+    """Block a likely accidental truncation unless force=True. A target that does not exist passes (a fresh create is
+    any size). ``recovery`` replaces the full-write next step; exact editors pass ``edit_ops.EXACT_EDIT_SHRINK_RECOVERY``.
+    Never raises."""
     from ouroboros.config import get_runtime_mode
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
@@ -350,85 +305,45 @@ def _check_data_shrink_guard(
     try:
         if not work_domain.exists(target):
             return None
-        old_len = len(work_domain.read_text(target))
-        new_len = len(new_content)
-        if old_len > 0 and new_len < old_len * 0.7:
-            pct = round(new_len / old_len * 100)
-            return (
-                f"⚠️ WRITE_BLOCKED: new content for '{target.name}' is {pct}% of original "
-                f"({old_len} -> {new_len} chars). This looks like accidental truncation. "
-                + (recovery or "Use edit_text for surgical edits, or pass force=true to confirm an "
-                   "intentional rewrite.")
-            )
+        old_len, new_len = len(work_domain.read_text(target)), len(new_content)
     except Exception:
         return None
-    return None
+    if old_len <= 0 or new_len >= old_len * 0.7:
+        return None
+    return (f"⚠️ WRITE_BLOCKED: new content for '{shown or target.name}' is {round(new_len / old_len * 100)}% of original "
+            f"({old_len} -> {new_len} chars). This looks like accidental truncation. "
+            + (recovery or "Use edit_text for surgical edits, or pass force=true to confirm an intentional rewrite."))
 
 
-def _repo_write(ctx: ToolContext, path: str = "", content: str = "",
-                files: Optional[List[Dict[str, str]]] = None,
-                mode: str = "overwrite",
-                force: bool = False,
-                display_root: str = "active_workspace",
-                _resolved_binding: (
-                    ResolvedResourceBinding | tuple[ResolvedResourceBinding, ...] | None
-                ) = None) -> str:
-    """Write file(s) to the repo working directory without committing.
+def _check_shrink_guard(binding: ResolvedResourceBinding, new_content: str, force: bool = False, *,
+                        recovery: str = "") -> Optional[str]:
+    """The shrink guard of the repository lanes: it speaks only for a file Git tracks there."""
+    relative = _git()._binding_repo_rel(binding)
+    refusal = _check_data_shrink_guard(binding.target_path, new_content, force, recovery=recovery, shown=relative)
+    if refusal is None:
+        return None
+    from ouroboros import work_domain  # its Git runs as the work domain
+
+    try:
+        tracked = work_domain.run(["git", "ls-files", "--error-unmatch", _git().safe_relpath(relative)],
+                                  cwd=str(binding.base_path), capture_output=True, text=True)
+    except Exception:
+        return None
+    return refusal if tracked.returncode == 0 else None
+
+
+def _repo_write(ctx: ToolContext, items: List[Dict[str, str]], binding_items: Tuple[ResolvedResourceBinding, ...],
+                *, mode: str = "overwrite", force: bool = False, display_root: str = "active_workspace") -> str:
+    """Write admitted file(s) to a repository working directory without committing.
 
     ``mode="append"`` appends instead of overwriting (#447 D2: write_file declares
     the parameter for every root — dropping it here turned a chunked large-file
     write into an overwrite that destroyed every prior chunk while reporting
     success). An append chunk is not a full file, so the full-file syntax guard,
     the shrink guard, and the overwrite diff do not apply to it."""
-    write_list: List[Dict[str, str]] = []
-    if files:
-        for entry in files:
-            if not isinstance(entry, dict):
-                return publish_no_effect(ctx, "⚠️ WRITE_ERROR: each item in files must be {path, content}.", tool_name="write_file")
-            p = entry.get("path", "").strip()
-            c = entry.get("content", "")
-            if not p:
-                return publish_no_effect(ctx, "⚠️ WRITE_ERROR: every file entry must have a non-empty 'path'.", tool_name="write_file")
-            write_list.append({"path": p, "content": c})
-    elif path and content is not None:
-        write_list.append({"path": path.strip(), "content": content})
-    else:
-        return publish_no_effect(ctx, "⚠️ WRITE_ERROR: provide either (path + content) or files array.", tool_name="write_file")
-
-    if not write_list:
-        return publish_no_effect(ctx, "⚠️ WRITE_ERROR: nothing to write.", tool_name="write_file")
-
-    try:
-        if _resolved_binding is None:
-            binding_items = tuple(
-                _git().build_resolved_resource_binding(
-                    ctx, root=display_root, operation="write", path=e["path"],
-                )
-                for e in write_list
-            )
-        elif isinstance(_resolved_binding, tuple):
-            binding_items = _resolved_binding
-        else:
-            binding_items = (_resolved_binding,)
-        if len(binding_items) != len(write_list):
-            return "⚠️ WRITE_ERROR: resolved target count does not match files."
-    except Exception as exc:
-        return f"⚠️ WRITE_ERROR: could not resolve target: {type(exc).__name__}: {exc}"
-
-    for e, binding in zip(write_list, binding_items):
-        norm = _git().normalize_repo_path(_git()._binding_repo_rel(binding))
-        if (
-            _git()._binding_targets_system_repo(ctx, binding)
-            and _git().is_protected_runtime_path(norm)
-            and not _git().mode_allows_protected_write(_git()._current_runtime_mode())
-            and not _git()._authorized_managed_update_resolver(ctx)
-        ):
-            return _git().protected_write_block_message(
-                path=norm,
-                runtime_mode=_git()._current_runtime_mode(),
-                action="write",
-            )
-        if isinstance(e["content"], str) and e["content"].strip().startswith(_git()._CONTENT_OMITTED_PREFIX):
+    write_list = [{"path": str(item.get("path") or ""), "content": str(item.get("content") or "")} for item in items]
+    for e in write_list:
+        if e["content"].strip().startswith(_git()._CONTENT_OMITTED_PREFIX):
             return (
                 f"⚠️ WRITE_ERROR: content for '{e['path']}' looks like a compaction marker. "
                 "Re-read the file and provide the actual content."

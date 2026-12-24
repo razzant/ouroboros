@@ -58,4 +58,4 @@ def test_edit_text_shrink_blocked_force_bypass(tmp_path):
     blocked = _edit_text(ctx, path="e.txt", old_str="Z" * 200, new_str="z", root="runtime_data")
     assert "WRITE_BLOCKED" in blocked
     forced = _edit_text(ctx, path="e.txt", old_str="Z" * 200, new_str="z", root="runtime_data", force=True)
-    assert forced.startswith("OK")
+    assert forced.startswith("✅")

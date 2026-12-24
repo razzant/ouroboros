@@ -28,3 +28,7 @@ def data_list(ctx, path=".", **kwargs):
 
 def data_write(ctx, path, content, **kwargs):
     return core._write_file(ctx, path=path, content=content, root="runtime_data", **kwargs)
+
+
+def repo_write(ctx, path="", content=None, files=None, **kwargs):
+    return core._write_file(ctx, path=path, content=content, files=files, root="active_workspace", **kwargs)
