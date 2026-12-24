@@ -124,5 +124,5 @@ def test_each_part_answers_for_itself_and_the_pass_for_all(suite, tmp_path, monk
         return
     assert verdict is None and len(ran) == 4
     lanes = _receipt(tmp_path)["lanes"]
-    assert (lanes["parallel_workers"], lanes["parallel_parts"], lanes["serial"]) == (2, 3 if case == "sound" else 2, "passed")
+    assert (lanes["parallel_workers"], lanes["parallel_parts"], lanes["serial"]) == (2, 3, "passed")
     assert ctx._preflight_test_disclosure["empty_lanes"] == []

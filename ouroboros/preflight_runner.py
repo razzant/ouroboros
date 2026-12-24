@@ -892,7 +892,7 @@ def _warm_bytecode(agent_python, worktree, temp_root, evidence, timeout, files=(
     returncode, preview, reap_error = result = _execute_lane(argv, worktree, temp_root, timeout, "warm")
     facts = next((line.removeprefix("WARM_BYTECODE ").strip() for line in preview.splitlines()
                   if line.startswith("WARM_BYTECODE ")), "")
-    record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors}, returncode=returncode,
+    record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors, "peak_rss_bytes": result.peak_rss_bytes}, returncode=returncode,
                 containment_error=reap_error, seconds=round(time.monotonic() - started, 1),
                 facts=json.loads(facts) if facts else None)
     if reap_error:
@@ -1367,7 +1367,7 @@ def _run_hermetic_pytest(
             return _with_retention_notice(warm_error, lanes.unproven, worktree, max_output)
         empty_passes: list[str] = []
         timings: list[tuple[str, float]] = []
-        workers: list[int] = []  # of each part of the xdist pass that ran a test
+        workers: list[Optional[int]] = []  # seen in each part of the xdist pass; None: it ran no test
         # The whole suite's xdist pass goes in parts where the memory does not hold it; the proof names two passes all the same.
         whole = selection.files if selection is not None and selection.tier == "full" else (
             test_files(worktree) if selection is None and pytest_args is None else ())
@@ -1414,10 +1414,10 @@ def _run_hermetic_pytest(
                 red.append((spec, session))
                 said.append(message)
                 lost = lost or _parallelism_lost(spec, probe_module, temp_root, max_output)
-            if returncode == _PYTEST_EXIT_NO_TESTS or (returncode == 0 and collected == 0):
+            if empty := returncode == _PYTEST_EXIT_NO_TESTS or returncode == 0 and collected == 0:
                 empty_passes.append(spec.label)
-            elif spec.parallel:
-                workers.append(len(observed_worker_ids(temp_root)))
+            if spec.parallel:
+                workers.append(None if empty else len(observed_worker_ids(temp_root)))
         settled = None
         if red:
             progress("Tests preflight: red tests are asked once more, then without this change")

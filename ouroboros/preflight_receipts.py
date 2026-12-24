@@ -385,8 +385,8 @@ class GateReceipt:
         installation that moved during the run, an empty parallel lane or fewer
         observed workers than the gate requires (two, or the one admitted) decline; a
         write failure is logged. Neither changes the verdict the runner returns. ``parts``
-        are the workers observed in each part of the xdist pass: the record keeps the fewest
-        and, of a divided pass, how many parts it went in.
+        are the workers observed in each part of the xdist pass (None: it ran no test): the
+        record keeps the fewest and, of a divided pass, how many parts it went in.
         """
         from ouroboros import preflight_runner as pr
         from ouroboros.utils import atomic_write_json, utc_now_iso
@@ -394,7 +394,8 @@ class GateReceipt:
         if self.path is None:
             return
         try:
-            workers, admitted = min(parts, default=0), pr.allocated_worker_count(temp_root)
+            workers = min((count for count in parts if count is not None), default=0)
+            admitted = pr.allocated_worker_count(temp_root)
             reason = ("the parallel pass collected no tests" if "parallel" in empty_passes else
                       f"{workers} observed xdist worker(s)" if workers < min(pr.MIN_PREFLIGHT_WORKERS, admitted) else "")
             if not reason:

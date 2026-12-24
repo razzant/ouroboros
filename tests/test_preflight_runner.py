@@ -2843,7 +2843,7 @@ def test_timeout_keeps_flushed_file_output_without_waiting_for_stdio_eof(tmp_pat
             raise subprocess.TimeoutExpired("pytest", timeout)
 
     class _FakeContainer:
-        token = "OURO_PROC_CONTAINER_fixture"
+        token, peak_rss_bytes = "OURO_PROC_CONTAINER_fixture", 0
 
         def spawn(self, argv, **kwargs):
             order.append("spawn behind" if kwargs.get("background") else "spawn")  # the gate's tree runs behind the owner
@@ -3583,7 +3583,7 @@ def test_pass_returns_observed_reap_and_export_status(tmp_path, monkeypatch, exp
     calls = []
 
     class Container:
-        token = "OURO_PROC_CONTAINER_fixture"
+        token, peak_rss_bytes = "OURO_PROC_CONTAINER_fixture", 3 * 2**30
 
         def spawn(self, *_args, **kwargs):
             calls.append("spawn")
@@ -3607,7 +3607,7 @@ def test_pass_returns_observed_reap_and_export_status(tmp_path, monkeypatch, exp
         code, output, containment = result
         assert code == 0 and output == "observed output\n"
         assert containment == "child could not be proven gone"
-        assert bool(result.evidence_errors) is export_error
+        assert bool(result.evidence_errors) is export_error and result.peak_rss_bytes == 3 * 2**30
         if export_error:
             assert "diagnostic probe unavailable" in result.evidence_errors[0]
         assert calls == ["spawn", "reap", "reap", "close"]
