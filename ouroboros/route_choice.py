@@ -39,12 +39,11 @@ own routing. Failures use the ordinary chain walk.
 
 Processing. A room's own tier is stamped by the same admission into ``metadata.processing``
 (``{"source": "room", "tier": ...}``; a room without one records the decided Default,
-``{"source": "default"}``), and the owner's card act writes ``source: "owner"`` or, for Default,
-the decided Default. The carrier rides beside the lead, independent of it (a model act never
-changes it, a tier act never moves the route); Continue and Resume keep it as stored. Absent (work
-admitted before tiers), the work keeps the default resolution (``model_slots``) and its Continue
-records the decided Default; a separately started root, a promoted one too, reads its destination
-anew. A carrier binds the root's own calls only: a helper captures its tier when it starts.
+``{"source": "default"}``); an owner's card writes ``owner`` or Default. A model act never rewrites
+the tier, and a tier act never moves the route. Continue and Resume keep the admission choice.
+With no carrier (older work, or separate Place work outside its Project's ordinary route),
+``model_slots`` uses the acting role's default resolution and Continue records Default. A separate
+root reads its destination anew. The tier binds only its own calls; a helper captures its own.
 A tier its owner confirmed for one destination (the Main chat's Ultrafast) also carries that destination
 (``route``: ``[model, use_local, account]``) and answers only for a call bound to it (``task_processing``):
 on a fallback, another model or profile given to the work or a moved Main, and for every helper, the default
@@ -431,12 +430,12 @@ def configured_references() -> dict:
 
 
 def lead_snapshot(value: Any) -> Optional[dict]:
-    """Validate the host carrier: a recorded follow, owner choice or Cyber Pro primary."""
+    """Validate the host carrier: a recorded follow (``chosen``: my human's own act), owner choice or Cyber Pro primary."""
     if not isinstance(value, Mapping):
         return None
     source = value.get("source")
     if source == "main":
-        return {"source": "main"}
+        return {"source": "main", **({"chosen": True} if value.get("chosen") is True else {})}
     if (source not in LEAD_SOURCES
             or not isinstance(value.get("model"), str) or not value["model"].strip()
             or not isinstance(value.get("use_local"), bool)):
@@ -558,9 +557,8 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
     Without a room, the owner's work takes the Main chat's own saved model and tier; a schedule
     born there records its follow of Main as before, whatever the chat chose.
 
-    The tier is captured on its own: a root that arrives with its own model (a ``start_task`` model,
-    the owner's words) still takes its room's tier, and a root without a room tier records the
-    decided Default, so a continuation or a retry never reads a later room tier.
+    Other roots take the room's tier even with a named model. Separate Place work takes the
+    Project tier only with its ordinary choice. Continue and retry keep their original tier.
     """
     from ouroboros.composer_cognition import (
         MAIN_REFERENCE, main_chat_choice, ordinary_model_choice, project_model_choice, project_processing_choice,
@@ -572,11 +570,9 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
 
     given = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     canonical_root, actor = _actor_scope(task, drive_root)
-    # A root speaking for a place outside a schedule is autonomous: it takes its Project's model and tier, never the
-    # Main chat's, and is stamped with the recipient it starts on while that place's consent stands there, as a
-    # scheduled one is (``started_recipient(place=True)``), so a later settings change leaves it its own route. A Presence
-    # turn is stamped where it is admitted (``presence_context``); a role-named wake by its own start (``consciousness``).
-    place_root = bool(actor.get("presence") and not actor.get("scheduled") and not task.get("_presence_turn"))
+    place = bool(actor.get("presence") and not task.get("_presence_turn"))
+    # Autonomous Place roots get their own recipient stamp here, like scheduled ones; turns and wakes have their own doors.
+    place_root = place and not actor.get("scheduled")
     if (restricted_return(task)
             or str(task.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
             or str(given.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
@@ -585,8 +581,10 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
             or (task.get("actor_id") == "consciousness" and not actor.get("scheduled") and not place_root)):
         return
     project_id = str(task.get("project_id") or given.get("project_id") or "")
-    # The tier is the first admission's: a resumed or retried step keeps what it carries and never reads the room's
-    # current tier (#2547's rule for the basis), so work admitted before tiers keeps the default resolution.
+    # The new work of a schedule's turn inherits its writer, not its occurrence; do not change its routing authority.
+    separate_place = place_root or (place and bool(project_id) and task.get("source") == "presence_promote"
+                                    and not (given.get("schedule_id") or given.get("schedule_occurrence")))
+    # Only fresh admission captures a tier; older work without one keeps Default (#2547).
     try:
         first = int(task.get("_attempt") or 1) <= 1
     except (TypeError, ValueError):
@@ -594,7 +592,8 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
     from ouroboros.remote_recipients import STARTED_KEY
     lead = not (LEAD_KEY in given or task.get("model")) and (  # a place's work already running stays on Main
         not place_root or bool(project_id) and first and not given.get("continuation"))
-    tier = (lead or not place_root) and PROCESSING_KEY not in given and first  # a place's only with that model
+    named = task_lead(given) if separate_place and project_id and not given.get("continuation") else None
+    tier = (lead or not separate_place or named is not None) and PROCESSING_KEY not in given and first
     stamp = STARTED_KEY not in given and first
     if not (lead or tier or stamp):
         return
@@ -623,12 +622,13 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
         carriers = admission_carriers(choice, copied, project_id, settings, live=not admitted)
         # Routing rules for owner work do not pass to a place's: its consent is judged on the ordinary model.
         metadata.update({key: value for key, value in carriers.items() if not (place_root and key == INTENT_KEY)})
-    if tier:
+    ordinary = ordinary_model_choice(choice)
+    if tier and (named is None or (named["model"], named["use_local"]) == (ordinary.get("model"), ordinary.get("use_local"))):
         # The room's own tier, once: a later change of the room reaches only work admitted after it.
         metadata[PROCESSING_KEY] = ({"source": "room", "tier": own, **bound}
                                     if own else dict(DEFAULT_PROCESSING))
     if stamp:
-        _stamp_started_recipient(task, room, project_id, actor, ordinary_model_choice(choice), settings)
+        _stamp_started_recipient(task, room, project_id, actor, ordinary, settings)
 
 
 def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, actor: Mapping,

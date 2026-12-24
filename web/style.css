@@ -2726,6 +2726,67 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-bubble.assistant .sender { color: var(--assistant-sender); }
 .chat-bubble.system .sender { color: var(--system-sender); }
 
+/* A work's earlier message in Main (earlier_words.js; DESIGN under that name): the shared quiet button, one calm line on
+   the room's paper where the message stood; open, its caret in the message's corner. Each line gives half the feed's
+   gap on either side, so lines stand close to one another: a rule reading the neighbour (`+`) would restyle the whole
+   feed with every row that lands. */
+.chat-bubble.assistant:where(.chat-earlier.is-folded) {
+    width: 100%;
+    margin-block: calc(var(--chat-feed-gap) / -2);
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-inner);
+    background: none;
+    box-shadow: none;
+}
+.chat-earlier.is-folded > :not(.chat-earlier-line),
+.chat-earlier:not(.is-folded) > .chat-earlier-line > :not(.ui-caret) { display: none; }
+.chat-earlier:not(.is-folded) .sender { padding-inline-end: var(--space-5); }
+.chat-earlier:not(.is-folded) > .chat-earlier-line {
+    --control-h: var(--space-5);
+    --control-pad-x: 0;
+    position: absolute;
+    top: 9px;
+    inset-inline-end: var(--space-3);
+    z-index: 3;
+    width: var(--control-h);
+    color: var(--text-meta);
+}
+.chat-earlier.is-folded > .chat-earlier-line {
+    --control-h: 30px;
+    --control-pad-x: 18px var(--space-3);
+    --control-radius: var(--radius-inner);
+    --tone-quiet-hover: var(--room-hover);
+    --focus-accent-border: var(--room-focus);
+    display: grid;
+    grid-template-columns: minmax(38px, max-content) 7px 224px minmax(0, 1fr) var(--space-5);
+    gap: 0 var(--space-2);
+    width: 100%;
+    color: var(--room-ink-quiet);
+    font-weight: 400;
+    line-height: 20px;
+    text-align: start;
+}
+.chat-earlier-time { font-size: var(--type-meta); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chat-earlier-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--room-project); opacity: 0.75; }
+.chat-earlier-dot[data-own] { background: var(--assistant-sender); }
+.chat-earlier-name { font-weight: 500; }
+.chat-earlier-name, .chat-earlier-line:hover > .chat-earlier-words { color: var(--room-ink); }
+.chat-earlier-name, .chat-earlier-words { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-earlier-line > .ui-caret { justify-self: center; opacity: 0.8; }
+@media (pointer: coarse) {
+    .chat-earlier.is-folded > .chat-earlier-line { --control-h: var(--touch-target-min); }
+}
+/* A narrow column (a phone): the address on the first row, the words on the second. */
+@container chatcol (max-width: 620px) {
+    .chat-earlier.is-folded > .chat-earlier-line {
+        --control-h: auto;
+        --control-pad-y: 6px;
+        grid-template-columns: max-content 7px minmax(0, 1fr) var(--space-5);
+    }
+    .chat-earlier-words { grid-area: 2 / 1 / auto / -1; }
+}
+
 .chat-bubble .message {
     font-size: var(--type-section);
     line-height: var(--line-body);
@@ -13906,30 +13967,32 @@ html[data-layout="stack"] .project-panel {
 
 /* Main's open group: a quiet head says the group (count, range and the shared caret,
    which folds it) in a strip the group's first card keeps above its face, and the cards lie joined, a space step apart
-   with their inner corners at the inner radius. */
+   with their inner corners at the inner radius. The head lies on the room's paper, as a work's earlier message does as a
+   line: both keep the room's inks, which the Ouroboros voice around them restates (ui.css). */
 :is(#page-chat, .chat-instance-panel) {
-    --deck-head-ink: var(--text-meta);
-    --deck-head-range-ink: var(--text-secondary);
-    --deck-head-hover: var(--tone-quiet-hover);
-    --deck-head-focus: var(--focus-accent-border);
+    --room-ink: var(--text-meta);
+    --room-ink-quiet: var(--text-secondary);
+    --room-hover: var(--tone-quiet-hover);
+    --room-focus: var(--focus-accent-border);
+    --room-project: var(--project);
 }
 .chat-bubble.chat-relay-note[data-deck-join="first"] {
     --deck-head-room: calc(var(--control-h-sm) + var(--space-1));
 }
 .chat-deck-head.btn {
-    --tone-quiet-hover: var(--deck-head-hover);
-    --focus-accent-border: var(--deck-head-focus);
+    --tone-quiet-hover: var(--room-hover);
+    --focus-accent-border: var(--room-focus);
     position: absolute;
     top: 0;
     inset-inline-start: var(--space-1);
     max-width: calc(100% - var(--space-2));
-    color: var(--deck-head-range-ink);
+    color: var(--room-ink-quiet);
     font-weight: 400;
     font-variant-numeric: tabular-nums;
     user-select: none;
     -webkit-user-select: none;
 }
-.chat-deck-head-count { flex: none; color: var(--deck-head-ink); font-weight: 600; }
+.chat-deck-head-count { flex: none; color: var(--room-ink); font-weight: 600; }
 .chat-deck-head-span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-bubble.assistant.chat-relay-note[data-deck-join="first"] { padding-top: calc(var(--space-3) + var(--deck-head-room)); }
 .chat-bubble.chat-relay-note[data-deck-join="first"] > .chat-relay-face { top: var(--deck-head-room); }

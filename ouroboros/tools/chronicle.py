@@ -293,7 +293,8 @@ def _write_account(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str
     sources = [{"id": ident, "revision": read_at[ident]} if ident and read_at.get(ident) else each
                for each, ident in zip(sources, unversioned)]
     result = store.publish_account(room_id=_room(ctx, root, a["room_id"]), text=a["text"], sources=sources, author=author,
-                                   quotes=a["quotes"] or (), quote_resolver=_quote_resolver(root, row_lineage(root)))
+                                   metadata=chronicle_lead_metadata(), quotes=a["quotes"] or (),
+                                   quote_resolver=_quote_resolver(root, row_lineage(root)))
     return _published(ctx, result, sources=len(sources) if result.ok else None, effect=receipts.fold_receipt(
         result.record, lambda: receipts.account_lines(store, result.record)) if result.ok else None)
 
@@ -1239,7 +1240,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and the marks placed in it after this sequence (the previous page's next_after_seq)."},
         "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row. from/to, task_id and period filter stored order, also used by next: from=. Imported earlier rows appear by send time in the room view and chat_history but retain stored positions here.'},
-        "from": address, "to": address,
+        "from": address, "to": {"type": "string", "description": "The last row's address, in the same form."},
         "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},
@@ -1274,7 +1275,7 @@ def chronicle_tools() -> List[ToolEntry]:
     return [
         ToolEntry("chronicle_write", schema(
             "chronicle_write",
-            LEAD_RULE + "\n\n" + "Write my own chronicle record: tell in one text, in their place, what rows of any rooms and earlier records hold (telling: over, cite; its first sentence is its lead), seal a page over a room's closed arcs, fold adjacent records into a part, keep a note for my future self, correct a record, accept a helper draft or offer or withdraw a draft, my own telling, page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind to accept or reject, tellings too; its part folds only legacy sections and its own drafts, and its telling over any other record is an offer until the mind takes it (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
+            LEAD_RULE + "\n\n" + "Write my own chronicle record: tell in one text, in their place, what rows of any rooms and earlier records hold (telling: over, cite), seal a page over a room's closed arcs, fold adjacent records into a part, keep a note for my future self, correct a record, accept a helper draft or offer or withdraw a draft, my own telling, page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind to accept or reject, tellings too; its part folds only legacy sections and its own drafts, and its telling over any other record is an offer until the mind takes it (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
             write, ["kind"]), _chronicle_write),
         ToolEntry("memory_read", schema(
             "memory_read",

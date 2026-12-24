@@ -31,18 +31,11 @@ UNMARKED = ("written without a verified lead mark: the host could not verify tha
 
 
 def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
-    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``), and a
-    telling's that can stand as its first sentence: one within a single conversation, and a helper's draft whatever
-    its scope (``memory_view_telling.kept_whole``: mine across conversations has no shorter form). Else none."""
+    """The fact line of a record that can stand as its first sentence (a telling, page, part, note or account) and
+    carries no ``metadata.lead_rule`` (``chronicle_lead``). Else none."""
     meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-    if "lead_rule" in meta:
-        return []
-    if record.get("kind") == "telling":
-        from ouroboros.memory_view_telling import scope_of
-
-        helper = (record.get("author") or {}).get("kind") == "helper"
-        return [UNMARKED] if helper or scope_of(record) == "conversation" else []
-    return [UNMARKED] if record.get("kind") in ("page", "part", "note") else []
+    can = record.get("kind") in ("telling", "page", "part", "note", "account")
+    return [UNMARKED] if can and "lead_rule" not in meta else []
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],

@@ -137,6 +137,7 @@ def test_a_reply_without_an_original_pins_nothing(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("decision", "recipient"), [
     ("selected", OTHER), ("still choosing", None), ("recipient replaced", None),
     ("owner chose", OTHER), ("router unavailable", GEMINI), ("ordinary choice moved off this computer", None),
+    ("my own choice after theirs", OTHER),
 ])
 def test_a_reply_to_running_rules_work_pins_only_its_confirmed_primary(chat, monkeypatch, decision, recipient):
     from ouroboros import owner_relay, route_choice, route_rules, routing_policy, task_store, work_reply
@@ -162,6 +163,10 @@ def test_a_reply_to_running_rules_work_pins_only_its_confirmed_primary(chat, mon
             lead = {**ordinary, "source": "owner", "model": OTHER}
             return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: lead},
                     "owner_model": {"request_id": "owner1", "action": "set", "receipts": {"owner1": {"ok": True}}}}
+        if decision == "my own choice after theirs":  # Cyber Pro: the work left the ruled model by my decision, no approval stays
+            return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: {**ordinary, "source": "mind", "model": OTHER}},
+                    route_rules.RESULT_KEY: {"status": "selected", "model": GEMINI, "reason": "Fixture decision"},
+                    "owner_model": {"request_id": "own1", "action": "set", "own": True, "receipts": {"own1": {"ok": True}}}}
         if decision == "router unavailable":
             return {**row, route_rules.RESULT_KEY: {"status": "unavailable", "model": GEMINI, "reason": "Fixture"}}
         if decision == "ordinary choice moved off this computer":

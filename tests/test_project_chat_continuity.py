@@ -241,6 +241,11 @@ def test_api_state_emits_combined_activities_field(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "get_evolution_status_snapshot", lambda **_kwargs: {})
     monkeypatch.setattr(queue_mod, "PENDING", [_root_task("q-root", chat_id=3)])
     monkeypatch.setattr(queue_mod, "RUNNING", {})
+    # The routing decision rides a direct turn's lead (``events._handle_work_lead``): the census carries it, the
+    # legacy direct list keeps the declared ``ActiveDirectTurn`` shape without it.
+    routed = {"status": "selected", "model": "acme/large", "reason": "a synthetic routing decision"}
+    turn = get_direct_activity_registry().register("turn-routed", chat_id=3, client_message_id="cmid-routed")
+    turn.model_routing_result = dict(routed)
     request = Request({
         "type": "http", "method": "GET", "path": "/api/state", "headers": [],
         "query_string": b"", "scheme": "http", "server": ("test", 80),
@@ -250,7 +255,10 @@ def test_api_state_emits_combined_activities_field(tmp_path, monkeypatch):
 
     payload = json.loads(asyncio.run(api_state(request)).body)
 
-    assert payload["active_direct_turns"] == []
+    [direct] = payload["active_direct_turns"]
+    assert direct["activity_id"] == "turn-routed" and "model_routing_result" not in direct
+    census = {row["activity_id"]: row for row in payload["active_chat_activities"]}
+    assert census["turn-routed"]["model_routing_result"] == routed
     managed = [row for row in payload["active_chat_activities"] if row["kind"] == "managed_task"]
     assert [row["activity_id"] for row in managed] == ["q-root"]
     assert managed[0]["phase"] == "queued"
@@ -278,6 +286,9 @@ def test_active_chat_activity_contract_mirrors_direct_turn_shape():
         "run_title",
         # A moved text Presence turn takes the owner's Pause (#2566).
         "presence_pause",
+        # Routing's choice for this work's opening lead is a census fact; the legacy direct list drops it
+        # (checked on the wire in ``test_api_state_emits_combined_activities_field``).
+        "model_routing_result",
     }
     assert {key: value for key, value in fields.items() if key not in additional_keys} == ActiveDirectTurn.__annotations__
     assert set(fields) - set(ActiveDirectTurn.__annotations__) == additional_keys

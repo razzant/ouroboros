@@ -23,6 +23,7 @@ from ouroboros.request_wire_receipts import (
     observe_wire_semantics,
 )
 from ouroboros.usage_accounting import PhysicalAttemptCapture
+from tests._openrouter_wire import isolated as isolated
 from tests.provider_contract_ci import (
     CANARY_CONTINUATION_MAX_TOKENS,
     CANARY_EMPTY_RESPONSE_MAX_ATTEMPTS,
@@ -1014,6 +1015,79 @@ def test_production_custom_none_text_is_semantic_success(monkeypatch):
     assert len(issued) == 1
     assert issued[0].semantic_kind == "chat_message"
     assert_openai_canary_usage(usage, model)
+
+
+@pytest.mark.parametrize(
+    ("call_ids", "leading_opaque"),
+    [
+        pytest.param(["call-b"], False, id="single"),
+        pytest.param(["call-b", "call-a"], False, id="multiple"),
+        pytest.param(["call-b"], True, id="idless-then-tool-bound"),
+    ],
+)
+def test_gemini_stream_details_reach_serialized_continuation(isolated, monkeypatch, call_ids, leading_opaque):
+    """Follow synthetic OpenRouter records through both turns of the real canary."""
+    import httpx
+
+    from ouroboros.llm import LLMClient
+    from tests._openrouter_wire import _socket_wire, chunk, completion, sse
+
+    canary = next(row for row in provider_canary_matrix() if row.canary_id == "openrouter_gemini")
+    nonce = "gemini-replay"
+    arguments = delegate_start_canary_arguments(nonce)
+
+    # Text fragments join even at a repeated index. Opaque records retain
+    # arrival order and individual metadata even when their payloads match.
+    common = {"format": "google-gemini-v1", "index": 0}
+    text = {**common, "type": "reasoning.text"}
+    expected = [{**text, "text": "part one, part two"}]
+    deltas = [
+        {"role": "assistant", "reasoning_details": [{**text, "text": "part one, "}]},
+        {"reasoning_details": [{**text, "text": "part two"}]},
+    ]
+    opaque = {**common, "type": "reasoning.encrypted"}
+    if leading_opaque:
+        expected.append({**opaque, "data": "fixture-0"})
+        deltas.append({"reasoning_details": [expected[-1]]})
+    for index, call_id in enumerate(call_ids):
+        detail_index = index + 1 if leading_opaque else 0
+        detail = {**opaque, "index": detail_index, "id": call_id, "data": f"fixture-{index}"}
+        call = dict(_canonical_canary_call(call_id, arguments), index=index)
+        expected.append(detail)
+        deltas.append({"reasoning_details": [detail], "tool_calls": [call]})
+    frames = sse(
+        *(chunk(delta, model=canary.model) for delta in deltas),
+        chunk(finish="tool_calls", model=canary.model,
+              usage={"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25}),
+    )
+    final = completion(id="gen-next", model=canary.model)
+    final["choices"][0]["message"]["content"] = f"FULL_REGISTRY_CONTINUED_{nonce}"
+    sent = []
+
+    def respond(request):
+        sent.append(json.loads(request.read()))
+        if len(sent) == 1:
+            return httpx.Response(200, content=frames, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=final)
+
+    _socket_wire(monkeypatch, respond)
+    message, _, _, _ = run_provider_contract_canary(
+        LLMClient(api_key="fixture"), canary=canary, tools=full_registry_canary_tools(), nonce=nonce,
+    )
+    assert len(sent) == 2
+    assert sent[0]["stream"] is True
+    assert not sent[1].get("stream")
+    _, assistant, *results = sent[1]["messages"]
+    assert assistant["role"] == "assistant"
+    assert [call["id"] for call in assistant["tool_calls"]] == call_ids
+    assert [(result["role"], result["tool_call_id"]) for result in results] == [
+        ("tool", call_id) for call_id in call_ids
+    ]
+    # Report the failing boundary without dumping opaque fields.
+    if message.get("reasoning_details") != expected:
+        pytest.fail("Gemini reasoning details changed in the normalized stream result")
+    if assistant.get("reasoning_details") != expected:
+        pytest.fail("Gemini reasoning details changed in the serialized continuation")
 
 
 def test_public_chat_builds_full_registry_request_for_every_matrix_row():

@@ -6,8 +6,8 @@ computer to sleep. A request ends with its process and at most ``TERM_SEC`` afte
 lets the computer go. The server's 20 s duty decides when to ask (``supervisor/unfinished_work.py``); the launcher asks
 once at each restart, because the old server's request ended with it.
 
-macOS, Windows and a GNOME session are asked. No other Linux desktop is, nor a server or a container (those do not
-fall asleep). A Windows laptop with Modern Standby ends every such request on battery five minutes after its own sleep
+macOS, Windows and a GNOME session are asked. No other Linux desktop is, nor a server, which does not fall asleep, nor
+the computer under a container, which may and cannot be reached from inside. A Windows laptop with Modern Standby ends every such request on battery five minutes after its own sleep
 time. ``unattended_fact`` tells the mind what holds here.
 """
 
@@ -164,15 +164,20 @@ def _linux_on_mains() -> Optional[bool]:
     return False if "Discharging" in batteries else True if "Charging" in batteries else None
 
 
+# A one-time hour the mind named (a schedule, its own next wake), kept: its receipt says so (owner, 23.12.2026).
+UNTIL_THEN = (" On mains power this computer is asked not to fall asleep until then; if that is long, tell your human so. "
+              "A closed lid still puts it to sleep; keep_awake=false lets it sleep.")
+
+
 def unattended_fact() -> str:
     """What a work left alone for hours meets on this computer: the mind's own words to its human start from it
-    (``context.py`` ``runtime_env.unattended``, beside ``autostart``); "" in a container."""
+    (``context.py`` ``runtime_env.unattended``, beside ``autostart``). Where this module asks nobody, no code can tell a
+    server from a laptop, so the sentence names both; the mind may still ask by its own hand (KDE, a phone)."""
     from ouroboros.platform_layer import is_container_env
 
-    if is_container_env():
-        return ""
     if not supported():
-        return "This computer is not kept awake: it may fall asleep under work. After a reboot I start only with autostart on."
+        return (f"Nothing keeps {'the computer under this container' if is_container_env() else 'this computer'} awake. "
+                "A server never sleeps by itself; a PC, laptop or phone may, and work waits.")
     power = {True: "mains", False: "battery"}.get(on_mains(), "unknown")
     return ("This computer stays awake while work runs; for a one-time hour or keep_awake schedule, only on mains "
             f"(now: {power}). A closed lid, Sleep or reboot stops it; after a reboot I start only with autostart on."

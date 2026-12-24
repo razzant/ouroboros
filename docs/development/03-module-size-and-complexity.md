@@ -24,7 +24,7 @@ Apply SOLID for the body's health (one owner per fact, fewer moving parts):
 - **ISP — Interface Segregation Principle:** depend only on needed capabilities.
 - **DIP — Dependency Inversion Principle:** policy depends on small host-owned contracts, never concrete provider details.
 
-No class hierarchy, DI container, framework surface, numeric score or extra review pass follows; diff size, line count and file count alone are never findings (CHECKLISTS item 11(d), review-only).
+No class hierarchy, DI container, framework surface, numeric score or extra review pass follows; diff size, line count and file count alone are never findings (CHECKLISTS coupling `architecture_fit`, item 11(d) for a packet seat; review-only).
 
 ### Shared behavior and data-flow changes
 

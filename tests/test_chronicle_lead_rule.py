@@ -492,16 +492,17 @@ def test_every_mode_that_shows_an_integrating_focus_the_description_proves_it(tm
         assert rule == (lead.LEAD_RULE_VERSION if shown else None), mode
 
 
-def test_receipts_say_only_of_an_unmarked_page_part_or_note_that_it_was_written_without_the_mark(tmp_path):
+def test_receipts_say_only_of_an_unmarked_record_with_a_lead_that_it_was_written_without_the_mark(tmp_path):
     from ouroboros import memory_fold_receipt as receipts
 
     marked = {"kind": "page", "text": "Lead. Rest.", "metadata": {"lead_rule": 1}}
     assert receipts.unmarked_fact(marked) == [] and "lead sentence alone" in receipts._own_size(marked)
-    for kind in ("page", "part", "note"):
+    for kind in ("telling", "page", "part", "note", "account"):
         line, = receipts.unmarked_fact({"kind": kind, "text": "Lead. Rest.", "metadata": {}})
         assert line.startswith(_UNMARKED) and "call" not in line and "lead sentence alone" not in receipts._own_size(
             {"kind": kind, "text": "Lead. Rest."})
-    assert receipts.unmarked_fact({"kind": "account", "text": "An account.", "metadata": {}}) == []
+    for kind in ("correction", "decision", "selection"):  # no form of these is a first sentence
+        assert receipts.unmarked_fact({"kind": kind, "text": "A correction.", "metadata": {}}) == []
 
 
 def _mcp(tmp_path, monkeypatch, description):

@@ -175,11 +175,13 @@ two parts gets two ranges (`prepared_text`, `continued_text`). A send that keeps
 each stable block as a leading system item and cuts resident memory at its
 declared head gets the same two ranges in two neighbouring items, bound by the
 block's digest.
-On a local route only the send's insertion fact in the sealed manifest
-(`local_notice`) attests the host's notice: a block whose head ends the system
-item and whose rest sits inside the notice gets the same two ranges, and the
-first turn the notice opened is located by that fact alone, never by text that
-reads like a notice. The person's own server, the built-in model, native
+On a local route, and for Gemini on OpenRouter, only the send's insertion fact
+in the sealed manifest (`local_notice`) attests the host's notice: a block whose
+head ends the system item and whose rest sits inside the notice gets the same two
+ranges, and the first turn the notice opened is located by that fact alone, never
+by text that reads like a notice. Gemini's notice is a row of its own after the
+host's closing turn (`message: 3`), so its first turn keeps its own row, and the
+turn's two rows locate none (`joined_turns`). The person's own server, the built-in model, native
 Ollama, GigaChat and direct DeepSeek are sent the system item as one string
 (a native Ollama system message that carries a non-text part is not sent as
 one string and records no ranges);

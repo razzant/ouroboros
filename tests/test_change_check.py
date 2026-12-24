@@ -83,8 +83,11 @@ def test_a_check_ends_with_what_the_change_broke_and_what_was_red_before_it(cli,
     assert code == 1 and reds == {"broken": [LEAF, READ], "before": [FLOOR], "flaky": [], "unsettled": []}
     broken, _heading, before = said.partition("RED WITHOUT THIS CHANGE TOO (1)")
     assert "BROKEN BY THIS CHANGE (2)" in broken and LEAF in broken and FLOOR in before
+    # The last line owns up to what it cannot see: tests/test_group.py reaches leaf.py by another way than an import, so it
+    # was not chosen, and this change breaks it too.
     assert said.rstrip().splitlines()[-1].endswith("2 broken by this change, 1 red before it, 0 red once, 0 not established; "
-                                                   "3 Python tests ran.")
+                                                   f"3 Python tests ran, from 2 of 6 test modules; {test_selection.NOT_CHOSEN}.")
+    assert "test_group" not in said
     assert said.strip() in (tmp_path / "summary.md").read_text(encoding="utf-8")
     # The author's checkout is what it was, and the base tree is gone.
     assert leaf.read_text(encoding="utf-8") == "value = 2\n"
@@ -160,7 +163,7 @@ def test_a_repeat_that_ends_badly_leaves_the_check_unfinished(cli, monkeypatch, 
 def test_named_tests_run_alone_and_an_unknown_name_runs_nothing(cli, capsys):
     (cli.REPO / "leaf.py").write_text("value = 2\n", encoding="utf-8")
     code, reds, said = _ask(cli, capsys, "--base", "HEAD", LEAF)
-    assert code == 1 and reds["broken"] == [LEAF] and FLOOR not in said and "; 1 Python tests ran." in said
+    assert code == 1 and reds["broken"] == [LEAF] and FLOOR not in said and "; 1 Python tests ran, only the named ones." in said
     code, reds, said = _ask(cli, capsys, "--base", "HEAD", "tests/test_group.py::TestGroup", "tests/test_leaf.py::test_gone")
     assert code == 1 and reds["broken"] == ["tests/test_group.py::TestGroup::test_in_it"]
     assert "NOT RUN HERE: tests/test_leaf.py::test_gone: this job has no such test" in said
@@ -173,7 +176,7 @@ def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys):
     code, reds, said = _ask(cli, capsys, "--screens", "--base", "HEAD")
     assert code == 1 and reds["broken"] == ["tests/test_page_browser.py::test_page[webkit]"], said
     assert reds["before"] == ["tests/test_torn_browser.py"]  # a module that imports nowhere here stops none of the others
-    assert FLOOR not in said and "2 Python tests ran" in said
+    assert FLOOR not in said and "2 Python tests ran, only the screens that name a changed file and the sentinels." in said
 
 
 def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests(cli, monkeypatch, capsys):

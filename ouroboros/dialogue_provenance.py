@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.host_notice import mind_text as notice_text, project_notice_skill, project_notice_words, standalone_host_row
+from ouroboros.utils import one_line
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
 # on the canonical row (``declared_author``) and on the turn that row starts (the task's top-level
@@ -24,11 +24,9 @@ PROGRAM_REPLY_SOURCES = ("agent_note", "late_result", "place_machine")
 
 
 def recorded_author(label: Any, *, basis: str = SELF_DECLARED, key_id: str = "") -> dict[str, str]:
-    """The one constructor of a non-owner author record: ``label`` with control and format characters (line breaks,
-    bidirectional overrides) made spaces and runs collapsed, 1 to ``AUTHOR_LABEL_MAX`` characters; ValueError
-    otherwise, never a cut label."""
-    clean = " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in label).split()) \
-        if isinstance(label, str) else ""
+    """The one constructor of a non-owner author record: ``label`` as ``one_line`` has it, 1 to ``AUTHOR_LABEL_MAX``
+    characters; ValueError otherwise, never a cut label."""
+    clean = one_line(label) if isinstance(label, str) else ""
     if not 0 < len(clean) <= AUTHOR_LABEL_MAX:
         raise ValueError(f"author.label must be text of 1 to {AUTHOR_LABEL_MAX} characters")
     if basis not in (SELF_DECLARED, LINK_KEY) or (basis == LINK_KEY) != bool(key_id):
@@ -779,6 +777,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
         return _host_facts_text(entry)
     from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
+    from ouroboros.presence_message_facts import place_revision_note
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
@@ -795,7 +794,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     message = _mapping(transport.get("message"))
     if entry.get("type") == "presence_delivery" and message:
         text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    elif facts := place_message_facts(entry, parent_reader=parent_reader):
+    elif facts := "\n\n".join(filter(None, (place_revision_note(entry), place_message_facts(entry, parent_reader=parent_reader)))):
         text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):

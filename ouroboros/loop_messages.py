@@ -1432,7 +1432,7 @@ def _own_focus_fact(ctx: Any, now: float) -> Tuple[str, str]:
         return "unknown", "own focus unavailable"
     if focus["author_task_id"] != task_id:
         return "absent", ""
-    view = {key: focus[key] for key in ("text", "authored_at", "author_task_id", "source_ref")}
+    view = {key: focus[key] for key in ("text", "authored_at", "author_task_id", "source_ref") if key in focus}
     handle = focus.get("source_handle")
     if handle:
         view["retained_source"] = {"reader": "get_task_result", "task_id": task_id,

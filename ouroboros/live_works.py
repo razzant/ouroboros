@@ -1,8 +1,7 @@
 """One read-only present for new heads, derived from the independent-root roster.
 
 Focus is the model's authored account of its work. It is deliberately distinct
-from the web card's latest visible narration and never supplies routing authority. The source it retained reads
-with ``get_task_result(task_id=<author>, include_focus_source=True, focus_source_sha256=…)``.
+from the web card's latest visible narration and never supplies routing authority.
 
 ``works`` holds one row per listed root: its id, title, room, state, ``started_at``,
 open questions, waiting and hold facts, ``tails`` (what of it still runs) and focus.
@@ -112,15 +111,16 @@ def live_works_present(root, *, exclude=""):
             "queue_snapshot": roster["queue_snapshot"]}
 
 
-_HANDLE_FIXED = {"kind": "task_source", "root": "artifact_store"}  # ``focus._safe_handle`` admits no other values
+_HANDLE_FIXED = {"kind": "task_source", "root": "artifact_store"}  # every retained focus source has these two values
 # The shorter Runtime form states, once, how to read the lines that follow its JSON object.
 WORKS_LINES_HEADING = "Running works (live_works_present.works), one line each"
 WORKS_LINES_LEGEND = (": `- <task_id>` and its facts as key=JSON. chat, project_id and project_name are its room (an "
                       "empty project is left out), started its start; an absent open_questions or waiting is empty; "
-                      "focus is its dated focus whole (focus_at its date, focus_source the reader it names), and "
-                      "focus_sha256 with focus_size the source it retained, read with get_task_result(task_id=<task_id>, "
-                      "include_focus_source=True, focus_source_sha256=<focus_sha256>); every other key stands as the "
-                      "row records it.")
+                      "focus is its dated focus whole (focus_at its date); every other key stands as the row records it.")
+# Said only while a listed work's line dates from a version that kept the source it named (``focus.normalize_focus``).
+_SOURCE_LEGEND = (" focus_source is the reader an older focus names and focus_sha256 with focus_size what it answered then, "
+                  "read with get_task_result(task_id=<task_id>, include_focus_source=True, "
+                  "focus_source_sha256=<focus_sha256>).")
 
 
 def _json(value):
@@ -164,7 +164,9 @@ def works_lines(works):
     when an entry is not a work's row (the list then stays whole in the object)."""
     if not works or not all(isinstance(work, dict) and isinstance(work.get("task_id"), str) for work in works):
         return ""
-    return f"\n\n{WORKS_LINES_HEADING}{WORKS_LINES_LEGEND}\n" + "\n".join(map(work_line, works))
+    sourced = any(isinstance(work.get("focus"), dict) and "source_ref" in work["focus"] for work in works)
+    return (f"\n\n{WORKS_LINES_HEADING}{WORKS_LINES_LEGEND}{_SOURCE_LEGEND if sourced else ''}\n"
+            + "\n".join(map(work_line, works)))
 
 
 def listed_works(text):

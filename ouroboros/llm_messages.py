@@ -43,7 +43,8 @@ SHARED_HEAD_KEY = "_shared_head"
 # The same declaration on the changing block: its ``chars`` leading characters are its head, a blank line joining the
 # rest (``section_floor._system_blocks``): the overview with its revision line, the knowledge index, in a project's room
 # its journal tail and workpad, the DESIGN map. It changes when one of them is written, never with a turn's room, clock
-# or counters. Read by the local-server projection (``split_local_system_prefix``); host-only, like the count.
+# or counters. Read by the local-server projection (``split_local_system_prefix``) and Gemini's
+# (``close_declared_system_prefix``); host-only, like the count.
 STABLE_HEAD_KEY = "_stable_head"
 # The opening of that head every work of the same kind repeats word for word: its ``chars`` leading characters, the blank
 # line after them included, are my overview and the global knowledge navigation. A send cached by explicit breakpoints
@@ -287,7 +288,8 @@ HOST_CONTEXT_NOTICE_AFTER_TASK = (
 # The local-server notice (``split_local_system_prefix``): the knowledge index stays in the system message there, and
 # a small model reads the room's record in a user turn as earlier words, so it names that record as the same message.
 # It opens the task's own user message and closes with the end line it names (``local_notice_end``): a strict template
-# refuses two user turns, and a record or task that quotes an end line must not end it early.
+# refuses two user turns, and a record or task that quotes an end line must not end it early. Gemini on OpenRouter gets
+# the same notice as a row of its own (``close_declared_system_prefix``).
 HOST_CONTEXT_NOTICE_LOCAL = (
     "Host context for this turn: memory, runtime facts and recent activity, rendered by the runtime as a "
     "continuation of the system prompt. Not written by my human and not a message to answer; the message to act on "
@@ -297,6 +299,15 @@ HOST_CONTEXT_NOTICE_LOCAL = (
 LOCAL_NOTICE_END = "[END SYSTEM NOTICE]"
 _LOCAL_LEAD, _LOCAL_TRAIL = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)  # the header around the end line it names
 SYSTEM_PREFIX_SPLIT_PLACEMENTS = ("before_task", "after_task")
+# The completed turn that ends the stable system text for a provider whose cache another request reads only up to such
+# an end (``llm_attempt.gemini_family_route``). The line says whose both rows are, so the mind never takes the mark for
+# words it spoke; the mark is a visible one no reply reads like, since a gateway drops an empty or blank answer.
+PREFIX_CLOSING_TURN: Tuple[Dict[str, Any], ...] = (
+    {"role": "user", "content": (
+        "[SYSTEM NOTICE]\nThe host placed this line and the dot after it so the provider can reuse the context above; "
+        "neither is dialogue, from my human or from me. This turn's changing context follows.")},
+    {"role": "assistant", "content": "\u00b7"},
+)
 
 
 def local_notice_end(*texts: str) -> str:
@@ -316,7 +327,7 @@ def local_notice_head(end: str = LOCAL_NOTICE_END) -> str:
 
 
 def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
-    """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
+    """The host context a local server's send (``split_local_system_prefix``) and Gemini's put before the task, bounded on
     both sides: ``local_notice_head`` naming ``end``, ``body``, then ``end``."""
     return f"{local_notice_head(end)}{body}\n{end}"
 
@@ -472,7 +483,7 @@ def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") 
 
 
 def project_local_system_prefix(
-    messages: List[Dict[str, Any]], *, end: str = "", layered: bool = False,
+    messages: List[Dict[str, Any]], *, end: str = "", layered: bool = False, own_row: bool = False,
 ) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
     """Project a declared leading system message for a local server's message-boundary cache.
 
@@ -503,6 +514,9 @@ def project_local_system_prefix(
     end line, the person's words and the host rows glued after them in the last); its fact adds where each piece of C
     and each glued row stands. A sender passes it only for a route whose template takes several user turns (a strict
     one is decided before, ``local_role_order``) and a window that keeps the reply's floor beside the frames.
+
+    ``own_row``: the notice stays a message of its own before the task's, whose bytes then stay as they were
+    (``close_declared_system_prefix``: a provider that takes adjacent user turns).
     """
     found = _declared_leading(messages)
     if found is None:
@@ -532,7 +546,7 @@ def project_local_system_prefix(
         rows, placed, taken = paged
         return [system, *rows, *rest[1 + taken:]], len(moved), placed
     notice = local_notice(body, end)
-    opened = None if first is None else _opened_by_notice(notice, first.get("content"))
+    opened = None if first is None or own_row else _opened_by_notice(notice, first.get("content"))
     if opened is None:
         rest.insert(0, {"role": "user", "content": notice})
     else:
@@ -540,6 +554,25 @@ def project_local_system_prefix(
     placed = {"message": 1, "part": "alone" if opened is None else opened[1], "chars": len(notice),
               "end": notice.rsplit("\n", 1)[1]}
     return [system, *rest], len(moved), placed
+
+
+def close_declared_system_prefix(
+    messages: List[Dict[str, Any]],
+) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
+    """Project a declared leading system message for a cache read only up to a completed turn (Gemini on OpenRouter).
+
+    ``project_local_system_prefix``'s copy and insertion fact with the notice as a row of its own, and
+    ``PREFIX_CLOSING_TURN`` between the one system message (the declared blocks and the changing block's declared head)
+    and that notice: works with the same tools, governance, memory and head send the same bytes through the closing
+    turn, which the next one's first request can read from the cache while the provider keeps them. The rest of the
+    changing block goes verbatim after them, then every row of the transcript as it was; any shape without a
+    declaration comes back unchanged with ``0``. A pure function of the canonical messages: round N+1's copy extends
+    round N's, and the host's two rows exist in the send copy alone, named to its seal (``llm_attempt._joined_turns``)."""
+    projected, moved, notice = project_local_system_prefix(messages, own_row=True)
+    if notice is None:
+        return messages, 0, None
+    closing = [dict(turn) for turn in PREFIX_CLOSING_TURN]
+    return [projected[0], *closing, *projected[1:]], moved, {**notice, "message": notice["message"] + len(closing)}
 
 
 # The copy a strict chat template accepts (``alternating_turns``): two turns of one role become one with the separator

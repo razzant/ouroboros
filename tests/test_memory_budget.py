@@ -454,7 +454,7 @@ def _assert_round_fact_deletions(ci, sent, physical, meter, capture, spans, **ro
         r" \| window [0-9][^|]+(?= \| )", r" \| target 85,000(?= \| )", r" \| (?:target room|over target) [^|]+(?= \| )",
         r" \| input ~[^|]+(?= \| )", r" \| planned reply cap [^|]+(?= \| )", r" \| predicted free ~[^|]+(?= \| )",
         r"(?<=memory: story )[\d,]+", r"(?<=\) \+ rooms )[\d,]+",
-        r"; shown only by address: [^;]+", r"; held note heads: [\d,]+ tokens stand whole",
+        r"; reduced forms: [^;]+", r"; held note heads: [\d,]+ tokens stand whole",
         *(re.escape(WAITING_CLASSES["drafts"][field]) for field in ("reader", "act")),
     ):
         changed, drops = re.subn(pattern, "", facts["content"])
@@ -547,8 +547,8 @@ def _wire_memory_facts(header, memory):
     lead = f"<size> {sizes[2]}<size>{sizes[4]}"
     lead = re.sub(r"(; resident here, measured )\d{4}-\d\d-\d\d \d\d:\d\d UTC", r"\1<sample>", lead)
     lead = re.sub(r", this room's block [\d,]+(?=;|$)", "", lead)  # an admitted task has a room, the reference does not
-    forms = re.findall(r"; shown only by address: [^;]+|; held note heads: [\d,]+ tokens stand whole", lead)
-    assert forms == list(filter(None, (f"; shown only by address: {shown}" if shown else "", held))), (
+    forms = re.findall(r"; reduced forms: [^;]+|; held note heads: [\d,]+ tokens stand whole", lead)
+    assert forms == list(filter(None, (f"; reduced forms: {shown}" if shown else "", held))), (
         "unexplained shared wire bytes: selected memory forms", forms, memory)
     for form in forms:
         lead = lead.replace(form, "", 1)
@@ -661,7 +661,7 @@ def _compare_shared_wire(ci, sent, physical, meter, capture, spans, *, old_frame
     assert heads > 0
     expected = _wire_frame(ci, meter, meter_model, (floor.view_tokens(spans["story"]),
         floor.view_tokens("\n\n".join(spans[key] for key in ("late_reviews", "marks", "floor_note"))),
-        "1 story pages by first sentence", f"; held note heads: {heads:,} tokens stand whole"), reference=True)
+        "1 story records by first sentence", f"; held note heads: {heads:,} tokens stand whole"), reference=True)
     (page,) = [entry for entry in snapshot.story if entry["id"] == lead_id]
     lead = "\n" + _page_short(page, lead=True)
     (selected,) = [step for step in ("F5", "F5l") if lead_id in receipt["floor"].get("pointer_records", ())

@@ -958,6 +958,31 @@ def test_room_reuse_does_not_hide_a_correction_between_candidates(tmp_path, monk
     assert "NEW LIMIT: the third project is read-only." in selected[1].prompt
 
 
+@pytest.mark.parametrize("kind", ["account", "telling", "page"])
+def test_a_story_record_the_writer_cannot_fold_does_not_hide_the_room_it_can(tmp_path, monkeypatch, light, kind):
+    """A selected account or a telling at its first sentence is a pointer of the view as a page is, and the trace names
+    it. The writer folds neither (they are the mind's), so the room the same view folded gets its draft; a page, which
+    it can fold, goes first as before."""
+    beta, store = str(shared.world(tmp_path)["beta"]), ChronicleStore(tmp_path)
+    _consciousness(monkeypatch, False)
+    if kind == "page":
+        ident = _mind_page(tmp_path, "1", 10, 12)["id"]
+    else:
+        ident = (store.publish_account(room_id="1", text="Told. Whole.", sources=["legacy-b00-r1"], author=shared.MIND) if kind == "account" else
+                 store.publish_telling(room_id="1", text="Told. Whole.", author=shared.MIND, scope={"conversations": ["main"], "across": True},
+                                       rooms={"1": ["row-a"]})).record["id"]
+    trace = {mi.VIEW_TRACE_KEY: {"role": "integrator", "room_id": "1", "floor": {
+        "steps": {"F6w": 2, "F5l": 1}, "window_tokens": 272_000, "mode": "low", "by_budget": 0,
+        "newest_addressed_row": None, "pointer_records": [ident], "folded_rooms": [beta]}}}
+    shortage = mi.shortage_from_trace(trace)
+    assert (shortage.kind, shortage.pointer_records) == ("narrative", (ident,))  # the trace is read whole
+    units = [(unit.kind, unit.room_id) for unit in mf.candidate_units(tmp_path, store, shortage, allow_legacy=False)]
+    assert units and set(units) == {("part", "1") if kind == "page" else ("page", beta)}
+    if kind != "page":
+        run = _run(tmp_path, _Light(), direct=True, trace=trace)
+        assert run.outcome == "published" and [draft["room_id"] for draft in _drafts(tmp_path)] == [beta]
+
+
 @pytest.mark.parametrize("switch,folded", [(False, True), (None, True), (True, True), (False, False)],
                          ids=["off", "unknown", "on", "nothing-folded"])
 def test_a_folded_other_conversation_is_drafted_only_where_consciousness_is_off(tmp_path, monkeypatch, light,

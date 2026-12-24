@@ -636,7 +636,7 @@ class TestPrePushGate:
             _os.environ.pop("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", None)
             assert _resolve_preflight_timeout() is None
             _os.environ["OUROBOROS_PREFLIGHT_TIMEOUT_SEC"] = "600"
-            assert _resolve_preflight_timeout() == 600 and _resolve_preflight_timeout(full=True) is None
+            assert _resolve_preflight_timeout() == 600 and _resolve_preflight_timeout(unbounded=True) is None
         finally:
             if prev is None:
                 _os.environ.pop("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", None)

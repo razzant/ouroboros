@@ -29,8 +29,8 @@ _REVIEW_FACTS = (
 def managed_postcommit_receipt(ctx, commit_message: str, pre_fingerprint: Dict[str, Any],
                                 post_fingerprint: Dict[str, Any]) -> Dict[str, Any]:
     """The receipt a retained managed commit carries to the worker that resumes it: the commit
-    and its binding, the review facts of the wave, and the landing attribution of the review
-    this commit continued over (#3451).
+    and its binding, the widening its author asked of its tests, the review facts of the wave,
+    and the landing attribution of the review this commit continued over (#3451).
 
     Without the last two scalars a resumed worker names no record and no outcome, so the
     landing of that commit is lost (the review record keeps no landing, the counter keeps no
@@ -40,7 +40,7 @@ def managed_postcommit_receipt(ctx, commit_message: str, pre_fingerprint: Dict[s
 
     return {
         "commit_message": commit_message, "pre_fingerprint": pre_fingerprint,
-        "post_fingerprint": post_fingerprint,
+        "post_fingerprint": post_fingerprint, "test_request": getattr(ctx, "_commit_test_request", None),
         "review_context": {
             **{key: getattr(ctx, key, None) for key in _REVIEW_FACTS},
             "_current_review_record_id": str(getattr(ctx, "_current_review_record_id", "") or ""),
@@ -162,6 +162,11 @@ def _resume_managed_commit(ctx, tx, started_at):
     for key, value in context.items():
         if key in _REVIEW_FACTS:
             setattr(ctx, key, value)
+    from ouroboros.test_selection import inherit_widening
+
+    # What either call asked of the tests holds until they end, through one more Pause too.
+    saved["test_request"] = ctx._commit_test_request = inherit_widening(
+        pathlib.Path(ctx.repo_dir), getattr(ctx, "_commit_test_request", None) or {}, saved.get("test_request") or {})
     sha, message = str(tx.get("merge_commit") or ""), str(saved.get("commit_message") or "")
     fingerprints = (saved.get("pre_fingerprint") or {}, saved.get("post_fingerprint") or {})
     lock = _git()._acquire_git_lock(ctx)

@@ -36,6 +36,9 @@ class Bridge:
     def broadcast(self, payload):
         self.frames.append(copy.deepcopy(payload))
 
+    def chat_transport(self, _chat_id):
+        return {}
+
 
 @pytest.fixture
 def host(tmp_path, monkeypatch, request):

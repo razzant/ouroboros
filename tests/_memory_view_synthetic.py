@@ -64,7 +64,7 @@ def pages(count: int, chars: int, room: str = "1") -> List[Dict[str, Any]]:
 
 def placed_pages(count: int, chars: int, room: str = "1") -> List[Dict[str, Any]]:
     """``pages`` as ``memory_view._story_pages`` captures them for the floor: each with its lead rule and its place in
-    the story's order (``floor_order``: covered-period start, then the record's sequence), oldest first."""
+    the story's order (``floor_order``: its newest row, then the record's sequence), oldest first."""
     from ouroboros.chronicle_lead import LEAD_RULE_VERSION
 
     return [dict(page, lead_rule=LEAD_RULE_VERSION, floor_order=[1_000 + i, 100 + i])

@@ -497,7 +497,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             "presentation": os.environ.get("OUROBOROS_PRESENTATION", "").strip() or "web",
             "platform": sys.platform,
             **desktop_runtime_facts(),
-            **({"unattended": fact} if (fact := unattended_fact()) else {}),
+            "unattended": unattended_fact(),
         },
         # The interface language my human chose for this install (OUROBOROS_UI_LANGUAGE):
         # the chrome, the task rows and Telegram render in it; "chosen": false means the

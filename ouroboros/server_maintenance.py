@@ -983,16 +983,17 @@ _PROCESS_STARTED = time.time()
 def _prune_review_checkouts(*, stop_event: Any = None) -> None:
     """Review checking copies live only as long as their review (owner 1A, 2026-10-12).
     Live ownership is asked again for every thread seat; when it cannot be read, nothing is
-    removed. The views pass stays owed to later passes until one completes."""
+    removed. The views pass stays owed to later passes until one completes. A pass judges copies for half its cadence:
+    its last copy and the lap's end take the rest."""
     try:
         from functools import partial
 
-        from ouroboros.review_checking_prune import prune_review_checkouts
+        from ouroboros.review_checking_prune import prune_in_turns
 
         live = partial(_startup_live_task_ids, DATA_DIR, include_pending=True)
         live()
-        report = prune_review_checkouts(
-            DATA_DIR, live, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
+        report = prune_in_turns(
+            DATA_DIR, live, CUSTODY_SWEEP_SEC / 2, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
             stop=lambda: _stop_requested(stop_event))
         if report.get("views_done"):
             _REVIEW_VIEWS_OWED[0] = False
@@ -1326,12 +1327,14 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     layouts = (("headless", prune_headless_task_drives, HEADLESS_TASKS_DIR), ("direct", prune_task_drives, TASK_DRIVES_DIR))
     for key, prune, base in layouts:
         if stop():
-            return
+            break  # what a layout before it did is recorded all the same, and this one's rest stands as it was
         reports[key] = prune(root, live=task_settlement_liveness, guard=lambda: task_settlement_interlock(stop=stop),
                              stop=stop, budget=DRIVE_SETTLEMENTS_PER_PASS, after=cursors.get(key, ""), rested=rested,
                              rest=rests.setdefault(key, {}))
         cursors[key] = str(reports[key].get("cursor") or "")
         looked[base.name] = list(reports[key].get("arrivals") or ())
+    if not reports:
+        return
     moved_map = "map" in loaded and json.dumps(loaded["map"], sort_keys=True) != loaded["before"]
     moved_row = json.dumps([cursors, rests], sort_keys=True) != before or "retained" in row
     if moved_map or moved_row or any(looked.values()):
@@ -1361,8 +1364,7 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
                 if skipped.get("reason") not in ("younger_than_retention", "custody_unchanged"):
                     holds.note(skipped.get("reason"), task_id)
         maintenance_jobs.record_pass(root, "drive_settlement", {**maintenance_jobs.pass_report(released, holds, errors),
-                                                                "headless": _young_counted(reports["headless"]),
-                                                                "direct": _young_counted(reports["direct"]),
+                                                                **{key: _young_counted(report) for key, report in reports.items()},
                                                                 "mailboxes": mailboxes}, event="headless_task_drive_prune")
 
 
