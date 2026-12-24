@@ -1076,7 +1076,7 @@ def test_full_candidate_count_failure_renders_na(tmp_path, monkeypatch):
 def test_review_status_message_names_subject_binding_mismatch():
     """R9: the review-status projection renders a friendly reason for
     review_subject_binding_mismatch instead of echoing the raw token."""
-    from ouroboros.review_evidence import _review_status_message
+    from ouroboros.review_status_projection import _review_status_message
 
     attempt = SimpleNamespace(status="blocked", block_reason="review_subject_binding_mismatch")
     message = _review_status_message({

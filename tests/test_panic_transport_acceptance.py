@@ -36,14 +36,18 @@ def test_non_owner_never_acquires_startup_stop_authority(emergency, pair):
     assert calls == [] and not server_control._restart_stop_requested
 
 
-@pytest.mark.parametrize("text,accepted", [("/panic", True), ("/panic trailing", False)])
-def test_web_startup_uses_existing_callback_compatibility(emergency, text, accepted):
+@pytest.mark.parametrize("text,accepted", [("/panic", True), ("/panic now", True), ("/panic-report.txt", False)])
+def test_web_startup_reads_panic_as_every_door_does(emergency, monkeypatch, text, accepted):
+    """Before a bridge exists the server's own startup callback stops, by the same whole word."""
+    import server
+
     _, calls = emergency
     evidence = {"ingress": "web_ui_ws", "owner_surface": "unknown"}
+    monkeypatch.setattr(server, "_execute_panic_stop", lambda *_args: calls.append("startup stop"))
 
     def startup(command, **kwargs):
         assert kwargs == {"send_kwargs": {"broadcast": False}, "data_dir": None}  # the door's folder (#5015)
-        return (lambda: calls.append("startup stop")) if command == "/panic" else None
+        return server._startup_owner_command(command, **kwargs)
 
     assert server_control.request_panic(None, text, startup_owner_command=startup, evidence=evidence) is accepted
     assert calls == (["startup stop", ("source", evidence)] if accepted else [])
