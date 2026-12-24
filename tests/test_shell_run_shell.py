@@ -438,18 +438,18 @@ class TestMaskedGreenDisclosure:
         assert published.text == text
         return published
 
-    @pytest.mark.parametrize("text, reason", [
-        ("node t.js 2>&1 | tail -5", "pipeline_tail"),
-        ("make test || true", "|| true"),
+    @pytest.mark.parametrize("text, reason, said", [
+        ("node t.js 2>&1 | tail -5", "pipeline_tail", "a pipe into tail"),
+        ("make test || true", "|| true", "|| true or its like"),
+        ("make test || :", "|| true", "|| true or its like"),
     ])
     def test_masked_green_run_command_carries_advisory_note(
-        self, text, reason, tmp_path, fake_subprocess,
+        self, text, reason, said, tmp_path, fake_subprocess,
     ):
         fake_subprocess(stdout="ok", returncode=0)
         ctx = _ctx(tmp_path)
         published = self._published(ctx, lambda: _run_shell(ctx, ["sh", "-c", text]))
-        assert "EXIT_MASKING_NOTE" in published.text
-        assert reason in published.text
+        assert f"EXIT_MASKING_NOTE: exit_code=0, and the command has a shape that can hide an earlier failure ({said})" in published.text
         assert published.status == "ok"
         assert published.meta["exit_code"] == 0
         assert reason in published.meta["exit_masking_reasons"]
