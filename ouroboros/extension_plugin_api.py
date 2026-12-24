@@ -90,6 +90,7 @@ from ouroboros.extension_ui_validation import (
     validate_settings_schema as _validate_settings_schema,
 )
 from ouroboros.gateway.host_service import AUTH_TOKEN_FILENAME
+from ouroboros.loopback_http import open_url
 from ouroboros.node_runtime import (
     skill_node_argv,
 )
@@ -982,7 +983,7 @@ class PluginAPIImpl:
             headers={"Content-Type": "application/json", "x-skill-token": token},
         )
         try:
-            with urllib.request.urlopen(request, timeout=2):  # noqa: S310 - loopback Host Service
+            with open_url(request, timeout=2):
                 return
         except urllib.error.HTTPError as exc:
             reason = "rate_limited" if exc.code == 429 else (
