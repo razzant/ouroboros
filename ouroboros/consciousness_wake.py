@@ -182,16 +182,19 @@ def _wake_cost(row: Dict[str, Any]) -> str:
 
 
 def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
-    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
+    from ouroboros.outcome_ending import stopped_by, told_outcome
+    from ouroboros.project_dialogue import _completion_verdict
     from ouroboros.terminal_time import terminal_time_fact
 
     stamp = _parse_iso(terminal_time_fact(row).get("occurred_at"))
     ago = ago_text(now - stamp) if stamp is not None else "at an unknown time"
     line = f"«{row['wake_summary']}»" if row.get("wake_summary") else "no line"
-    outcome = "Interrupted" if row.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(row, {})]
+    outcome = told_outcome(row)
+    verdict = _completion_verdict(row, {}, include_review_details=False).rstrip(".")
+    cause = f"; cause: {verdict or 'not recorded'}" if stopped_by(row) else ""
     ending = wake_authorship(row)
     shown = "" if ending == "authored" else _shown_reader(row)
-    return (f"{task_id}, {outcome} {ago}{_wake_cost(row)}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"
+    return (f"{task_id}, {outcome} {ago}{cause}{_wake_cost(row)}; its line: {line}; {_ENDING_WORDS[ending]}: «{row.get('result') or ''}»"
             + (f"; retained observation: {shown}" if shown else ""))
 
 
@@ -502,10 +505,11 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     noun = f"child task {task_id} of {parent}" if role == "subagent" and parent else f"task {task_id}"
     outcome, cause = str(row.get("outcome") or status), ""
     if result:  # the card's word and recorded cause (an explicit stop's own reason too), never a bare lifecycle
-        from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, _completion_verdict, outcome_phase
+        from ouroboros.outcome_ending import told_outcome
+        from ouroboros.project_dialogue import _completion_verdict
 
         settled = {**result, "root_phase_checkpoint": {}}  # an open post-task synthesis is not how the work ended
-        outcome = "Interrupted" if result.get("status") == "interrupted" else OUTCOME_PHASE_HEADLINE[outcome_phase(settled, {})]
+        outcome = told_outcome(settled)
         cause = _completion_verdict(settled, {}, include_review_details=False)
     return (f"- {noun} {outcome}{cost_text}{where}, {when}: {title}".rstrip(": ") + summary
             + (f" ({cause})" if cause else "") + opened)

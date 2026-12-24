@@ -741,10 +741,10 @@ for (const chatId of [1, 7]) {
             const failed = { ...row, status: 'failed', root_phase_checkpoint: { post_task_synthesis: 'running' },
                 outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } } };
             fx.census([failed], true);
-            assert.deepEqual(observed(fx)(id), { text: 'Failed', mark: 'dot/failed', secondary: 'Finalizing…',
+            assert.deepEqual(observed(fx)(id), { text: 'Stopped', mark: 'dot/neutral', secondary: 'Finalizing…',
                 finished: '0' });
             fx.census([row], true); // Missing optional metadata cannot erase already observed evidence.
-            assert.equal(observed(fx)(id).text, 'Failed');
+            assert.equal(observed(fx)(id).text, 'Stopped');
             fx.census([{ ...failed, status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' } } }], true);
             assert.deepEqual(observed(fx)(id), { text: 'Stopped', mark: 'dot/neutral', secondary: '',
                 finished: '1' });
@@ -753,7 +753,7 @@ for (const chatId of [1, 7]) {
             const later = `${id}-mounted-after-census`;
             fx.census([{ ...failed, activity_id: later }], true);
             progress(fx, later);
-            assert.equal(observed(fx)(later).text, 'Failed');
+            assert.equal(observed(fx)(later).text, 'Stopped');
             assert.equal(observed(fx)(later).secondary, 'Finalizing…');
         } finally { fx.instance.destroy(); restoreDom(fx.prior); }
     });
@@ -773,7 +773,7 @@ for (const chatId of [1, 7]) {
             fx.census([failed, working], true);
             assert.equal(observed(fx)(id).secondary, 'Finalizing…');
             fx.close();
-            const offline = { text: 'Failed', mark: 'dot/failed', secondary: 'Activity unconfirmed', finished: '0' };
+            const offline = { text: 'Stopped', mark: 'dot/neutral', secondary: 'Activity unconfirmed', finished: '0' };
             assert.deepEqual(observed(fx)(id), offline);
             fx.census([failed, working], true); // A REST answer while the socket is down cannot restore motion.
             assert.deepEqual(observed(fx)(id), offline);
@@ -790,7 +790,7 @@ for (const chatId of [1, 7]) {
             assert.equal(observed(fx)(sibling).mark, 'moving/ink');
             assert.deepEqual(observed(fx)(id), offline);
             fx.census([failed], false);
-            assert.equal(observed(fx)(id).text, 'Failed');
+            assert.equal(observed(fx)(id).text, 'Stopped');
             assert.equal(observed(fx)(id).secondary, 'Finalizing…');
             assert.equal(observed(fx)(sibling).mark, 'ring/ink', 'an omitted row is retained as unknown, not reanimated');
             assert.equal(observed(fx)(settled).text, 'Done');
@@ -874,7 +874,7 @@ for (const firstCarrier of ['narration', 'metrics', 'tool span']) {
     });
 }
 
-for (const [status, label, mark] of [['completed', 'Done', 'dot/ok'], ['failed', 'Failed', 'dot/failed']]) {
+for (const [status, label, mark] of [['completed', 'Done', 'dot/ok'], ['failed', 'Stopped', 'dot/neutral']]) {
     test(`R3 off-screen ${status} card rematerializes with its retained narrative`, async () => {
         const id = 'evicted-root', text = 'Reading the repository before completion';
         const progress = { chat_id: 1, task_id: id, role: 'assistant', is_progress: true, narration: true,

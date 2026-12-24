@@ -122,8 +122,15 @@ CASES = {
         [_row("so", "budget_paused", pause_cause="owner", can_resume=False)], {}, {},
         {"so": ["run-s", {"run_id": "run-q", "invocation_id": "inv-q"}]},
     ),
+    # A settled word beside Finalizing…: a result that was checked and not accepted, and work that was only cut off,
+    # whose stored lifecycle is `failed` too.
     "finalizing_failed": (
-        [_row("f", "finalizing", status="failed", outcome_axes={"lifecycle": {"status": "failed"}})],
+        [_row("f", "finalizing", status="failed",
+              outcome_axes={"lifecycle": {"status": "failed"}, "review": {"status": "fail"}})],
+        {}, {}, {},
+    ),
+    "finalizing_cut_off": (
+        [_row("fc", "finalizing", status="failed", outcome_axes={"lifecycle": {"status": "failed"}})],
         {}, {}, {},
     ),
     "sleeping": (

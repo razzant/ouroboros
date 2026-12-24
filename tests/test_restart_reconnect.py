@@ -228,8 +228,9 @@ def test_task_done_live_summary_distinguishes_typed_failure():
     assert "if (severity === 'error') return 'error';" in source
     assert "if (severity === 'warn') return 'warn';" in source
     assert source.count("taskTerminalPhase(evt)") >= 2
-    assert "const terminal = taskDoneIsTerminal(evt);" in source
-    assert "const presentation = taskPresentation(terminal || outcome === 'error' ? outcome : 'working'," in source
+    assert "const terminal = taskDoneIsTerminal(evt)" in source
+    # A Logs row says how work ended even before its record is terminal, whether its result was rejected or it was cut off.
+    assert "const presentation = taskPresentation(terminal || failed ? taskTerminalPhase(evt) : 'working'," in source
     assert "headline: presentation.headline" in source
 
 
@@ -260,24 +261,24 @@ def test_restart_watchdog_waits_for_uvicorn_exit():
 
 
 def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch, owner_restart_generation):  # noqa: F811 - pytest fixture
-    from types import SimpleNamespace
     import server
+    from ouroboros import config, server_restart
+    from supervisor import message_bus
 
-    from ouroboros import server_restart
-
-    source = _read("ouroboros/server_restart.py")
-    assert "Stopping active task. New settings apply to the next message." in source
-    assert "prepare_owner_restart" in source
-    assert "owner_restart_no_resume" not in source
-    # Checkout gate first (a refusal leaves the server intact), then the durable
-    # no-resume intent, then the owned-work stop, then the owner's stop notice.
-    owner_restart = _read("server.py").split('lowered.startswith("/restart"):', 1)[1].split(
-        'elif lowered == "/review"', 1
-    )[0]
-    assert "_perform_owner_restart(ctx, reply)" in owner_restart
+    # Drive the command through the bridge. test_manual_restart_execution exercises the
+    # stop itself (cancel, kill, reconcile); here the notice must precede the exit.
     flags = tmp_path / "state"
     calls = []
-    ctx = SimpleNamespace(safe_restart=object())
+    message = {"chat": {"id": 1}, "from": {"id": 1}, "text": "/restart"}
+    bridge = SimpleNamespace(get_updates=lambda offset, timeout: [{"update_id": offset, "message": message}])
+
+    def send(_chat_id, text, **kwargs):
+        calls.append((text, kwargs["progress_meta"]["notice"]))
+
+    ctx = SimpleNamespace(
+        consciousness=None, safe_restart=object(), PENDING=[], send_with_budget=send,
+        load_state=lambda: {}, save_state=lambda state: None, update_state=lambda mutate: mutate({}),
+    )
 
     def checked(function, **kwargs):
         assert function is ctx.safe_restart and not flags.exists()
@@ -293,24 +294,22 @@ def test_owner_restart_copy_is_explicit_about_stopped_task(tmp_path, monkeypatch
         assert server_restart._LAST_RETURN_TX["id"] == transaction["transaction_id"]
         assert server_restart._OWNER_STOP_BEGAN.is_set()
         assert not (flags / "panic_stop.flag").exists()
+        assert not (flags / "owner_restart_no_resume.flag").exists()
         calls.append("stopped")
         return ["active-task"]
 
-    def notice(text, _suffix, meta):
-        assert calls == ["checked", "stopped"]
-        assert text == "Stopping active task. New settings apply to the next message."
-        assert meta["notice"] == {"code": "restart_work", "parts": [{"template": text, "values": {}}]}
-        calls.append("notice")
-
-    monkeypatch.setattr(server_restart, "DATA_DIR", tmp_path)
+    for module in (config, server, server_restart):
+        monkeypatch.setattr(module, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "log_chat", lambda *args, **kwargs: None)
     monkeypatch.setattr(server_restart, "_safe_restart_serialized", checked)
     monkeypatch.setattr(server_restart, "_stop_owned_work", stopped)
     monkeypatch.setattr(server_restart, "_request_restart_exit", lambda owner: calls.append(("exit", owner)))
-    assert server._perform_owner_restart(ctx, notice) == (True, "")
-    assert calls == ["checked", "stopped", "notice", ("exit", True)]
-    stop = _read("ouroboros/server_restart.py").split("def _stop_owned_work", 1)[1]
-    assert (stop.index("request_cancel(") < stop.index("ctx.kill_workers(")
-            < stop.index("reconcile_orphaned_runs(") < stop.index("stop_outcome()"))
+    assert server._process_bridge_updates(bridge, 0, ctx) == 1
+    first, *rest = calls
+    assert first[1]["code"] == "restarting"
+    text = "Stopping active task. New settings apply to the next message."
+    notice = {"code": "restart_work", "parts": [{"template": text, "values": {}}]}
+    assert rest == ["checked", "stopped", (text, notice), ("exit", True)]
 
 
 def test_owner_restart_cleanup_disables_second_custody_reconcile(monkeypatch):

@@ -2,9 +2,10 @@
 """Shared single-model benchmark helper.
 
 A single-model benchmark run pins every model slot to one model and gives the
-review pool ``review_slots`` identical packet-delivery seats on that model
-(default 1). The pool is the marked rows of ``OUROBOROS_SUBAGENTS`` — the host
-never multiplies a seat, so N seats are N identical catalog rows written here.
+review pool ``review_slots`` identical seats on that model (default 1), reading
+their subject as an ordinary install's reviewer does. The pool is the marked rows
+of ``OUROBOROS_SUBAGENTS`` — the host never multiplies a seat, so N seats are N
+identical catalog rows written here.
 Three identical reviewers add latency/cost but no diversity, and a single-model
 run cannot achieve reviewer-model diversity anyway; the loud
 ``single_reviewer_no_diversity`` signal stays on. This is a BENCHMARK
@@ -42,6 +43,7 @@ from ouroboros.configured_subagents import (
 )
 from ouroboros.provider_models import provider_for_model
 from ouroboros.reviewer_slot_config import ROUTE_KIND_API as REVIEWER_ROUTE_KIND_API
+from ouroboros.reviewer_slot_config import review_pool_rows
 from ouroboros.route_spec import (
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
@@ -68,9 +70,12 @@ SINGLE_MODEL_SLOT_KEYS = (
 
 BENCHMARK_SUBAGENT_ID = "benchmark-model"
 BENCHMARK_REVIEW_ID_PREFIX = "benchmark-review-"
-BENCHMARK_REVIEW_RECOMMENDATION = (
-    "Fixed-model benchmark reviewer: packet delivery on the measured model"
-)
+BENCHMARK_REVIEW_RECOMMENDATION = "Fixed-model benchmark reviewer on the measured model"
+# The text a packet series' committed settings carry, byte for byte.
+BENCHMARK_PACKET_REVIEW_RECOMMENDATION = "Fixed-model benchmark reviewer: packet delivery on the measured model"
+# For a benchmark that hides host files from the work. A file-reading reviewer brings its own tools, and they
+# inherit neither the task's ``protected_artifacts`` nor its ``disabled_tools`` (``inspection_registry``).
+CLEANROOM_REVIEW_DELIVERY = REVIEW_DELIVERY_PACKET
 # Preserve the active manifest ordering, but compare only actual model-ID slots.
 # Compare a configured Second check without enabling it in pin_single_model.
 _ACTIVE_FIXED_MODEL_KEYS = tuple(
@@ -96,20 +101,58 @@ def _benchmark_actor(model: str) -> ConfiguredSubagent:
     )
 
 
+class InvalidBenchmarkRoster(ValueError):
+    """A roster failed to parse, distinct from unreadable outer settings or a bad model pin."""
+
+
+def _roster(raw: Any) -> ConfiguredSubagents:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return make_configured_subagents(())
+    try:
+        return parse_configured_subagents(raw)
+    except ValueError as exc:
+        raise InvalidBenchmarkRoster(str(exc)) from exc
+
+
+def read_benchmark_settings(path: pathlib.Path | None) -> dict[str, Any]:
+    """An absent file contributes no settings. A broken file is not an empty profile."""
+    if not path:
+        return {}
+    try:
+        settings = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(settings, dict):
+        raise ValueError("benchmark settings must be a JSON object")
+    return settings
+
+
+def _reviewers(config: ConfiguredSubagents) -> tuple[ConfiguredSubagent, ...]:
+    # As in reviewer_slot_config._pool_rows. Keep the actual catalog rows for forwarding,
+    # including their route options. The list-level switch governs delegation alone.
+    return tuple(row for row in config.items if row.enabled and row.review_eligible)
+
+
+def declared_review_delivery(raw: Any) -> str:
+    """Repeat packet only for a nonempty, unanimously packet active API panel."""
+    declared = {row.delivery for row in _reviewers(_roster(raw)) if row.route.kind == ROUTE_KIND_API_MODEL}
+    return REVIEW_DELIVERY_PACKET if declared == {REVIEW_DELIVERY_PACKET} else ""
+
+
 def _benchmark_review_rows(
-    model: str, review_slots: int, review_effort: str, review_models: Sequence[str] = (),
+    model: str, review_slots: int, review_effort: str, review_models: Sequence[str] = (), review_delivery: str = "",
 ) -> tuple[ConfiguredSubagent, ...]:
     """``review_slots`` identical review-pool seats on the measured model — or
     one seat per model of an explicit ``review_models`` panel (a benchmark whose
     methodology declares a different-model panel, e.g. GAIA ``--review-models``).
 
-    Every seat is an ``api_model`` row marked review-eligible with PACKET delivery:
-    a retrieving seat (a session, or native tool rounds) is a different delivery
-    class even on the measured model — it reads the subject itself, pays for its
-    own episode and evidences coverage differently — so it is not the packet
-    panel every published number was produced with. The rows are minted by the
-    benchmark compiler (``minted_from``), never authored by an owner, which is
-    also what lets them share the actor row's engine under the save rule.
+    Every seat is an ``api_model`` row marked review-eligible. Without a
+    ``review_delivery`` it states none, so the product's default applies and the
+    benchmark measures the review an ordinary install runs. A caller names one to
+    repeat a series (``declared_review_delivery``) or to keep a cleanroom
+    (``CLEANROOM_REVIEW_DELIVERY``). The rows are minted by the benchmark
+    compiler (``minted_from``), never authored by an owner, which is also what
+    lets them share the actor row's engine under the save rule.
     """
     target = str(model or "").strip()
     if not target:
@@ -118,14 +161,16 @@ def _benchmark_review_rows(
     targets = [str(m or "").strip() for m in review_models if str(m or "").strip()]
     if not targets:
         targets = [target] * max(1, int(review_slots))
+    recommendation = (BENCHMARK_PACKET_REVIEW_RECOMMENDATION if review_delivery == REVIEW_DELIVERY_PACKET
+                      else BENCHMARK_REVIEW_RECOMMENDATION)
     return tuple(
         ConfiguredSubagent(
             subagent_id=f"{BENCHMARK_REVIEW_ID_PREFIX}{index}",
-            recommended_use=BENCHMARK_REVIEW_RECOMMENDATION,
+            recommended_use=recommendation if seat_model == target else "Benchmark reviewer on an alternate model",
             route=RouteSpec(ROUTE_KIND_API_MODEL, seat_model),
             effort=effort,
             review_eligible=True,
-            delivery=REVIEW_DELIVERY_PACKET,
+            delivery=review_delivery,
             minted_from=MINTED_FROM_FACTORY_DEFAULT,
         )
         for index, seat_model in enumerate(targets, start=1)
@@ -134,18 +179,18 @@ def _benchmark_review_rows(
 
 def single_model_subagents_setting(
     model: str, *, review_slots: int = 1, review_effort: str = "",
-    review_models: Sequence[str] = (),
+    review_models: Sequence[str] = (), review_delivery: str = "",
 ) -> str:
     """Canonical Available-subagents value for a fixed-model run: the one
-    measured API actor plus ``review_slots`` identical packet review seats (or
-    the explicit ``review_models`` panel, one packet seat per model)."""
+    measured API actor plus ``review_slots`` identical review seats (or the
+    explicit ``review_models`` panel, one seat per model)."""
     rows = (_benchmark_actor(model),
-            *_benchmark_review_rows(model, review_slots, review_effort, review_models))
+            *_benchmark_review_rows(model, review_slots, review_effort, review_models, review_delivery))
     return serialize_configured_subagents(make_configured_subagents(rows))
 
 
 def disabled_subagents_setting(
-    model: str = "", *, review_slots: int = 1, review_effort: str = "",
+    model: str = "", *, review_slots: int = 1, review_effort: str = "", review_delivery: str = "",
 ) -> str:
     """Canonical explicit-off value, optionally retaining the measured actor row.
 
@@ -158,39 +203,46 @@ def disabled_subagents_setting(
     """
     rows: tuple[ConfiguredSubagent, ...] = ()
     if str(model or "").strip():
-        rows = (_benchmark_actor(model), *_benchmark_review_rows(model, review_slots, review_effort))
+        rows = (_benchmark_actor(model),
+                *_benchmark_review_rows(model, review_slots, review_effort, review_delivery=review_delivery))
     return serialize_configured_subagents(make_configured_subagents(rows, enabled=False))
 
 
-def fixed_model_roster_mismatches(config: ConfiguredSubagents, model: str) -> list[str]:
+def fixed_model_roster_mismatches(
+    config: ConfiguredSubagents, model: str, review_delivery: str = "", *, require_delegation: bool = True,
+) -> list[str]:
     """Why a parsed roster is NOT the exact fixed-model contract for ``model``.
 
-    The actor row must be the canonical one-model API actor; every marked row
-    (the review pool) must be an ``api_model`` packet seat on the measured model.
-    Empty list means the roster is the contract (any seat count).
+    The canonical one-model API actor must be present even when the run permits
+    switching delegation off. Each enabled marked row
+    (the review pool) must be an ``api_model`` seat on the measured model, and of
+    ``review_delivery`` where the benchmark requires one. Empty list means the
+    roster is the contract (any seat count; ``review_pool`` records the delivery).
     """
     target = str(model or "").strip()
     actor = tuple(row for row in config.items if not row.review_eligible)
     expected = make_configured_subagents((_benchmark_actor(target),))
     mismatches: list[str] = []
-    if not config.enabled or configured_subagents_dict(make_configured_subagents(actor)) != configured_subagents_dict(expected):
+    if (require_delegation and not config.enabled) or configured_subagents_dict(
+        make_configured_subagents(actor)
+    ) != configured_subagents_dict(expected):
         mismatches.append(
             f"{SUBAGENTS_SETTING}: runtime does not expose the exact one-model "
             f"API actor for {target!r}"
         )
-    pool = [row for row in config.items if row.review_eligible]
+    pool = _reviewers(config)
     if not pool:
-        mismatches.append(f"{SUBAGENTS_SETTING}: runtime lacks the fixed-model review pool (no marked row)")
+        mismatches.append(f"{SUBAGENTS_SETTING}: runtime lacks the fixed-model review pool (no enabled marked row)")
     for row in pool:
-        if row.route.kind != ROUTE_KIND_API_MODEL or row.delivery == "native" or row.route.target_id != target:
-            route_kind = (
-                "agent_session" if row.route.kind == ROUTE_KIND_AGENT_SESSION
-                else "native_tool_rounds" if row.delivery != REVIEW_DELIVERY_PACKET
-                else REVIEWER_ROUTE_KIND_API
-            )
+        if row.route.kind != ROUTE_KIND_API_MODEL or row.route.target_id != target:
             mismatches.append(
-                f"{SUBAGENTS_SETTING}: review seat {row.subagent_id!r} routes via {route_kind} "
-                f"to {row.route.target_id!r}; expected {REVIEWER_ROUTE_KIND_API} packet delivery on {target!r}"
+                f"{SUBAGENTS_SETTING}: review seat {row.subagent_id!r} routes via {row.route.kind} "
+                f"to {row.route.target_id!r}; expected {ROUTE_KIND_API_MODEL} on {target!r}"
+            )
+        elif review_delivery and row.delivery != review_delivery:
+            mismatches.append(
+                f"{SUBAGENTS_SETTING}: review seat {row.subagent_id!r} has {row.delivery} delivery; "
+                f"this benchmark requires {review_delivery}"
             )
     return mismatches
 
@@ -198,41 +250,52 @@ def fixed_model_roster_mismatches(config: ConfiguredSubagents, model: str) -> li
 def container_subagents_setting(model: str, host_raw: Any) -> str:
     """The roster a one-model benchmark CONTAINER runs, derived from the host's.
 
-    A host roster that already IS the fixed-model contract for ``model`` (the
-    ``--all-model`` launcher wrote it) is forwarded verbatim, seat count and
-    effort included. Otherwise the container gets the canonical actor plus the
-    host pool's API seats (an agent-session seat structurally cannot run in a
+    The launcher's disabled_tools controls delegation in the container, independently
+    of the host's list-level switch. Keep the canonical actor and the host pool's
+    enabled API seats (an agent-session seat structurally cannot run in a
     task container: no harness CLI/daemon, no harness credentials in the
-    forwarded env — see ``host_pool_session_targets``), and one packet seat on
-    the measured model when the host configured no API seat at all.
+    forwarded env — see ``host_pool_session_targets``), and one seat on the
+    measured model, reading as the product does by default, when the host
+    configured no API seat at all.
     """
     target = str(model or "").strip()
-    raw = str(host_raw or "").strip()
-    if raw:
-        config = parse_configured_subagents(raw)
-        if not fixed_model_roster_mismatches(config, target):
-            return serialize_configured_subagents(config)
-        api_seats = tuple(
-            row for row in config.items
-            if row.review_eligible and row.route.kind == ROUTE_KIND_API_MODEL
-        )
-        if api_seats:
-            return serialize_configured_subagents(
-                make_configured_subagents((_benchmark_actor(target), *api_seats))
-            )
-    return single_model_subagents_setting(target)
+    config = _roster(host_raw)
+    api_seats = tuple(row for row in _reviewers(config) if row.route.kind == ROUTE_KIND_API_MODEL)
+    # Rebuilding an already pinned roster preserves seat ids, effort and delivery;
+    # in particular it never forwards a disabled seat or a session route.
+    rows = (_benchmark_actor(target), *(api_seats or _benchmark_review_rows(target, 1, "")))
+    return serialize_configured_subagents(make_configured_subagents(rows))
 
 
 def host_pool_session_targets(host_raw: Any) -> list[str]:
     """The host review pool's agent-session seats, as their ``harness[=model]``
     targets in row order — the seats a task container cannot run."""
-    raw = str(host_raw or "").strip()
-    if not raw:
-        return []
-    config = parse_configured_subagents(raw)
     return [
-        row.route.target_id.strip() for row in config.items
-        if row.review_eligible and row.route.kind == ROUTE_KIND_AGENT_SESSION
+        row.route.target_id.strip() for row in _reviewers(_roster(host_raw))
+        if row.route.kind == ROUTE_KIND_AGENT_SESSION
+    ]
+
+
+def review_pool_projection(raw: Any) -> list[dict[str, Any]]:
+    """A container receives just the roster, never the host's computer assignments."""
+    return _project_pool({SUBAGENTS_SETTING: raw})
+
+
+def _project_pool(settings: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Resolve the seats on the supplied settings plane before recording their routes."""
+    return [
+        {
+            "subagent_id": row.subagent_id,
+            "route": route_spec_dict(
+                RouteSpec(ROUTE_KIND_AGENT_SESSION if row.is_session else ROUTE_KIND_API_MODEL,
+                          row.target_id, row.profile_id, engine=row.engine),
+                api_kind=REVIEWER_ROUTE_KIND_API,
+                pin_key="profile_id",
+            ),
+            "effort": row.effort,
+            "delivery": "session" if row.is_session else row.delivery,
+        }
+        for row in review_pool_rows(settings)
     ]
 
 
@@ -258,6 +321,8 @@ def runtime_actor_snapshot(
     *,
     expected_model: str,
     expected_light_model: str = "",
+    review_delivery: str = "",
+    require_delegation: bool = True,
 ) -> dict[str, Any]:
     """Normalize and compare the actor exposed by a target runtime's settings.
 
@@ -338,28 +403,18 @@ def runtime_actor_snapshot(
     parse_error = ""
     try:
         config, _normalized = normalize_configured_subagents(settings.get(SUBAGENTS_SETTING))
+        projection = configured_subagents_dict(config)
+        mismatches.extend(fixed_model_roster_mismatches(
+            config, model, review_delivery, require_delegation=require_delegation))
+        review_pool = _project_pool(settings)
     except ValueError as exc:
         parse_error = str(exc)
         mismatches.append(f"{SUBAGENTS_SETTING}: runtime value invalid: {exc}")
     else:
-        projection = configured_subagents_dict(config)
-        mismatches.extend(fixed_model_roster_mismatches(config, model))
-        review_pool = [
-            {
-                "subagent_id": row.subagent_id,
-                "route": route_spec_dict(
-                    RouteSpec(row.route.kind, row.route.target_id, row.route.credential_profile_id),
-                    api_kind=REVIEWER_ROUTE_KIND_API,
-                    pin_key="profile_id",
-                ),
-                "effort": row.effort,
-                "delivery": (
-                    "session" if row.route.kind == ROUTE_KIND_AGENT_SESSION
-                    else row.delivery or "native"
-                ),
-            }
-            for row in config.items if row.review_eligible
-        ]
+        for row, seat in zip(_reviewers(config), review_pool):
+            actual = seat["route"]["target_id"]
+            if row.route.target_id == model and actual != model:
+                mismatches.append(f"{SUBAGENTS_SETTING}: review seat {row.subagent_id!r} runs on {actual!r}; expected {model!r}")
     return {
         "model": actual_model,
         "model_slots": active_model_slots,
@@ -373,33 +428,34 @@ def runtime_actor_snapshot(
 
 
 def configured_subagents_snapshot(
-    settings_path: pathlib.Path | None = None,
+    settings_path: pathlib.Path | Mapping[str, Any] | None = None,
     *,
     env_overrides: bool = True,
     exact_model: str = "",
+    review_slots: int = 1,
+    review_effort: str = "",
 ) -> dict[str, Any]:
     """Canonical non-secret run-manifest projection of the effective actor list.
 
-    ``exact_model`` is the post-CLI-override authority used by fixed-model launchers.
+    ``exact_model`` is the post-CLI-override authority used by fixed-model launchers;
+    the settings file (or an already admitted template) then only says whether
+    its reviewers were declared packet.
     Otherwise resolution mirrors ``model_slot_snapshot``: environment first for a
     same-process server, settings only for a fresh container. Invalid present config
     raises rather than letting a benchmark record an invented empty/default list.
     """
+    settings = settings_path if isinstance(settings_path, Mapping) else read_benchmark_settings(settings_path)
     if exact_model:
-        raw: Any = single_model_subagents_setting(exact_model)
+        raw: Any = single_model_subagents_setting(
+            exact_model, review_slots=review_slots, review_effort=review_effort,
+            review_delivery=declared_review_delivery(settings.get(SUBAGENTS_SETTING)))
     else:
-        settings: dict[str, Any] = {}
-        if settings_path and pathlib.Path(settings_path).exists():
-            loaded = json.loads(pathlib.Path(settings_path).read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise ValueError("benchmark settings must be a JSON object")
-            settings = loaded
         raw = os.environ.get(SUBAGENTS_SETTING) if env_overrides else None
         if raw is None:
             raw = settings.get(SUBAGENTS_SETTING)
     if raw in (None, ""):
         return {}
-    return configured_subagents_dict(parse_configured_subagents(raw))
+    return configured_subagents_dict(_roster(raw))
 
 
 def pin_single_model(
@@ -409,6 +465,7 @@ def pin_single_model(
     target: Optional[MutableMapping[str, str]] = None,
     *,
     light_model: str = "",
+    review_delivery: str = "",
 ) -> MutableMapping[str, str]:
     """Pin every execution route to ``model``, except an explicit Light helper.
 
@@ -417,12 +474,13 @@ def pin_single_model(
 
     ``target=None`` mutates ``os.environ`` (host-subprocess path, e.g. Terminal-Bench);
     pass a settings dict to update it instead (e.g. SWE-bench Pro ``derive_run_settings``).
-    ``review_slots`` identical packet review seats ride the roster; ``review_effort``
-    (when non-empty) is written only on each seat. Returns
-    the mutated mapping. A single configured reviewer is intentionally loud
+    ``review_slots`` identical review seats ride the roster, by ``review_delivery``, else as the
+    mapping's own roster declares; ``review_effort`` (when non-empty) is written only on each
+    seat. Returns the mutated mapping. A single configured reviewer is intentionally loud
     (``single_reviewer_no_diversity``); this helper does not suppress that.
     """
     sink: MutableMapping[str, str] = os.environ if target is None else target
+    delivery = review_delivery or declared_review_delivery(sink.get(SUBAGENTS_SETTING))
     sink.pop("OUROBOROS_MODEL_HEAVY", None)
     sink.pop("USE_LOCAL_HEAVY", None)
     for key in SINGLE_MODEL_SLOT_KEYS:
@@ -437,6 +495,7 @@ def pin_single_model(
     )
     sink[SUBAGENTS_SETTING] = single_model_subagents_setting(
         model, review_slots=review_slots, review_effort=review_effort,
+        review_delivery=delivery,
     )
     # Lane-era carriers a previous pin may have left behind are not execution
     # authorities any more; drop them so the forwarded contract is the roster alone.
@@ -452,8 +511,10 @@ def fixed_model_actor_snapshot(
     light_model: str = "",
     review_slots: int = 1,
     review_effort: str = "",
+    review_delivery: str = "",
     target: Optional[MutableMapping[str, str]] = None,
     target_is_env: bool = False,
+    roster_default: Any = None,
 ) -> dict[str, Any]:
     """Compile one execution mapping and return its complete manifest-safe actor.
 
@@ -463,16 +524,20 @@ def fixed_model_actor_snapshot(
     when a root manifest needs the contract but a child wrapper owns execution.
     """
     sink: MutableMapping[str, str] = {} if target is None else target
+    if SUBAGENTS_SETTING not in sink and roster_default is not None:
+        review_delivery = review_delivery or declared_review_delivery(roster_default)
     pin_single_model(
         model,
         review_slots=review_slots,
         review_effort=review_effort,
         target=sink,
         light_model=light_model,
+        review_delivery=review_delivery,
     )
-    # An environment-only launch cannot supply the owner's disk-authored Second check.
+    # An environment-only launch forwards neither the disk-authored Second check nor host placement.
     snapshot = runtime_actor_snapshot(
-        {k: v for k, v in sink.items() if k not in SAFETY_RECHECK_KEYS} if target_is_env else sink,
+        {k: v for k, v in sink.items() if k not in SAFETY_RECHECK_KEYS and k != "OUROBOROS_SUBAGENT_COMPUTERS"}
+        if target_is_env else sink,
         expected_model=model,
         expected_light_model=light_model,
     )

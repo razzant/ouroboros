@@ -88,10 +88,10 @@ def _log(task_id, kind, ts, **extra):
     return ("log", {"chat_id": 1, "data": {"type": kind, "task_id": task_id, "ts": ts, **extra}})
 
 
-def _done(task_id, ts, status="completed", **extra):
+def _done(task_id, ts, status="completed", axes=None, **extra):
     return _log(task_id, "task_done", ts, status=status, task_terminal_status=status,
-                outcome_axes={"lifecycle": {"status": status}, "execution": {"status": "ok" if status == "completed" else "failed"}},
-                **extra)
+                outcome_axes={"lifecycle": {"status": status},
+                              "execution": {"status": "ok" if status == "completed" else "failed"}, **(axes or {})}, **extra)
 
 
 def _ended(task_id, ts, **extra):

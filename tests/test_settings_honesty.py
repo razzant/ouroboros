@@ -777,6 +777,7 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     from ouroboros import config
     from ouroboros.gateway import settings
     from ouroboros.remote_session_policy import SILENT_PERIODS_KEY
+    from ouroboros.routing_policy import SETTINGS_KEY as ROUTING_KEY
     from ouroboros.settings_setup_contract import SECRET_SETTING_KEYS
     from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY, OWNER_CAP_KEY, setting_effect
 
@@ -793,9 +794,12 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     shown = response.json()
     meta = shown.pop("_meta")
     # The silent periods' raw subject bindings are not shown; their effective seconds are (`engine_silent_periods`),
-    # and the key keeps its token and effect for its own writer.
+    # and the key keeps its token and effect for its own writer. The model-routing profile is a private approval
+    # record withheld from the body: the generic metadata still covers its key (a secret gets no token), while its
+    # own writer, POST /api/model-routing, checks a separate revision.
     assert SILENT_PERIODS_KEY not in shown and isinstance(meta["engine_silent_periods"], dict)
-    listed = {**shown, SILENT_PERIODS_KEY: None}
+    assert ROUTING_KEY not in shown
+    listed = {**shown, SILENT_PERIODS_KEY: None, ROUTING_KEY: None}
     assert set(config.SETTINGS_DEFAULTS) <= listed.keys()
     # And the local-only Fallback choice, which a Models Save may write before the document holds it.
     assert meta["effects"] == {key: setting_effect(key) for key in (*listed, LOCAL_FALLBACK_ONLY_KEY)}
@@ -894,9 +898,9 @@ def test_settings_ui_save_flow_pins():
         assert retired not in shell, retired
     assert "cmd: '/restart'" in (root / "chat_activity.js").read_text(encoding="utf-8")
 
-    # Reviewers are catalog rows marked Reviewer; their editor carries the standing hint.
-    subagents_js = " ".join((root / "subagents_settings.js").read_text(encoding="utf-8").split())
-    assert "a task that is already running keeps the reviewers it started with" in subagents_js
+    # Reviewers are catalog rows marked Reviewer; the list that draws them carries the standing hint.
+    agents_js = " ".join((root / "agents_list_view.js").read_text(encoding="utf-8").split())
+    assert "a task that is already running keeps the reviewers it started with" in agents_js
 
     # A Costs limit is a setting row: a write in flight is its control, disabled and busy; no "Saving…" is drawn.
     costs_js = (root / "costs.js").read_text(encoding="utf-8")

@@ -605,6 +605,23 @@ test('isCardConvertible fails closed; leavesMain names only work no conversation
         null,
     ]) assert.equal(leavesMain(kept), false);
 
+    // Silent work of these starts that was cut off reads Stopped, or lost the files beside its answer: the card stays in
+    // Main with its cause, whatever the word's colour.
+    for (const [code, axes, word] of [
+        ['provider_unavailable', { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } }, 'cancelled'],
+        ['presence_attempt_lost', { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'presence_attempt_lost' } }, 'cancelled'],
+        ['final_message', { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, artifacts: { status: 'missing' } }, 'warn'],
+    ]) {
+        const sum = taskTerminalSummary({ task_id: 'own-wake', status: axes.lifecycle.status, reason_code: code, quiet_effective: true, outcome_axes: axes });
+        assert.equal(sum.phase, word, code);
+        assert.ok(sum.body, `${code}: its cause`);
+        const classes = new Set(['chat-live-phase', sum.phase]);
+        const cut = makeRec({ initiator: 'consciousness', phaseEl: { classList: { contains: (name) => classes.has(name) } } });
+        noteOrigin(cut, sum);
+        assert.equal(cut.quietEffective, true);
+        assert.equal(leavesMain(cut), false, `${code} keeps its card`);
+    }
+
     // A detail-only warning (receipt_absent, verification_red_unreconciled, children_undecided) and
     // previous_revision_accepted keep the line of an ordinary card, yet are no material cause: they hold no silent one.
     for (const warning of ['receipt_absent', 'verification_red_unreconciled', 'children_undecided']) {

@@ -8,7 +8,7 @@ when no issue confirmed its red, retires per-leg issue rows and files returning 
 revert or schedule; GitHub uses only the job's GITHUB_TOKEN. `base` runs on the stdlib-only window interpreter;
 Git, Ruff and tests run as subprocesses.
 
-`scripts/run_tests.py --selected --keep-going --evidence-dir DIR` writes selection.json and both passes' results.json
+`scripts/run_tests.py --selected --keep-going --evidence-dir DIR` writes selection.json and each pass's results.json
 and events.jsonl (tests/ci_evidence.py). Steps add base, growth, classification (retry/, size/), attribution (probes/)
 and routing JSON (recheck/, recheck-size/). post_merge_window.py owns the shared range and attempt hand-over.
 """
@@ -51,7 +51,7 @@ LINT_ARGS = ("check", "--select", "F", "--output-format", "json", "--exit-zero")
 SIZE_DECLARATIONS = (r"^[[:space:]]*@pytest\.mark\.size_ratchet([^[:alnum:]_]|$)",
                      r"^[[:space:]]*pytestmark[[:space:]]*[:=].*pytest\.mark\.size_ratchet([^[:alnum:]_]|$)")
 ZERO_SHA = "0" * 40
-# Retry, probe and re-check sessions keep the per-test bound of both selected passes
+# Retry, probe and re-check sessions keep the per-test bound of the selected passes
 # (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS). On Linux SIGALRM fails only the hung test;
 # on Windows the thread method ends the session, whose journal still names the test that was
 # running. Either way a hang ends as a named failure instead of the job's timeout, and a module
@@ -880,7 +880,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
     found = {}  # id -> (pass, why)
     original_phases, confirmed_phases, shared = {}, {}, set()
     calls = record["selection"]["calls"] = {}  # a zero here is a confirmed empty pass
-    for label in ("parallel", "serial"):
+    for label in dict.fromkeys((*outcomes_by_lane, "parallel", "serial")):  # each pass the run named (run_tests.py `_parts`), and these two
         outcome = outcomes_by_lane.get(label)
         inventory = inventories[label] if isinstance(inventories.get(label), dict) else {}
         session = read_session(evidence / label, session_id=inventory.get("session"))
@@ -921,7 +921,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
                                                  all(value == "success" for value in outcomes_by_lane.values())):
         record["problems"].append("the battery outcome disagrees with its passes (read the inventory/floor diagnostics)")
     if not record["problems"] and not any(calls.values()):
-        record["problems"].append("both selected passes collected zero tests")
+        record["problems"].append("the selected passes collected zero tests")
     record["selection_executed"] = not record["problems"] and not record["not_run"]
     findings = lint() if lint is not None else {}
     record["lint_checked"] = lint is not None and findings is not None
@@ -1164,7 +1164,7 @@ def command_attribute(args) -> int:
 def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: str = "", attempt: str = "",
                       recheck_unselected: bool = False) -> dict[str, str]:
     """Return passed/xfailed for settled exact IDs, kept for reported or (by default) untouched live IDs; recheck the rest.
-    XFAIL needs both CLI passes' terminal, inventory-bound public coverage to rule out a second test with that ID."""
+    XFAIL needs every CLI pass's terminal, inventory-bound public coverage to rule out a second test with that ID."""
     selection = _read_json((evidence := Path(evidence)) / "selection.json")
     outcome_by_pass = selection.get("outcomes") if isinstance(selection, dict) else None
     wanted, passed, xfailed, spoiled, reported, seen_in_passes = set(ids), set(), set(), set(), set(), Counter()
@@ -1191,7 +1191,7 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
         spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
         reported |= names
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
-               if node not in xfailed or ({"parallel", "serial"} <= covered.keys() and seen_in_passes[node] == 1
+               if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
     ran = {node.split("::", 1)[0] for node in reported}
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (

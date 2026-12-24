@@ -23,13 +23,32 @@ from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_REPLY_CITATION_KE
 WHOLE_REPLY_CHARS, WHOLE_REPLY_HEAD, WHOLE_REPLY_TAIL = 8192, 2048, 4096  # a replied row whole, else its two ends
 
 
+def quote_context(reply: Mapping, cited=False) -> str:
+    """A held Reply beside relayed words or in a schedule's prior source. Only the host's letter
+    reading belongs here; serializing its capture as well would repeat the words and expose a private key."""
+    from ouroboros import peer_letter_reply
+
+    if peer_letter_reply.is_key(reply.get("address")):
+        return peer_letter_reply.quote_context(reply, cited)
+    shown = {key: value for key, value in reply.items() if not (cited and key == "text")}
+    return ("\n[Host reference: the message these owner words reply to; context, not the owner's words"
+            + ("; its words stand in its Reply source row above]\n" if cited is True else "]\n")
+            + json.dumps(shown, ensure_ascii=False) + (f"\n{cited}" if isinstance(cited, str) and cited else ""))
+
+
 def captured_selection(drive_root, row: dict, reply=None) -> dict:
     """A selected passage's source, carried by the accepting host or read at its exact address without waiting."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.chat_references import delivery_reply, has_source, reply_target
     from ouroboros.store import acquisition_budget
 
     stored = row.get("reply_to")
-    if not (isinstance(stored, dict) and stored.get("excerpt")):
+    if not isinstance(stored, dict):
+        return {}
+    if peer_reply.is_key(stored.get("address")):
+        with acquisition_budget(0):
+            return peer_reply.target(drive_root, delivery_reply(stored, reply))
+    if not stored.get("excerpt"):
         return {}
     reference = delivery_reply(stored, reply)
     if reference.get("source_author") and reference.get("row_sha256") and reference.get("text"):
@@ -125,9 +144,12 @@ def reply_source_text(target: Mapping[str, Any], *, reader: Optional[tuple] = No
     row whole (``[Reply source from …]``), each with the files the row names and the delivery outcome of each it lost;
     "" for a program's message, a card or a work, and for a row with neither words nor files. Past the cap only a
     ``reader`` this model can make (``source_reader``) leaves the middle out."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.chat_uploads import retained_attachments_note
 
     address, text = str(target.get("address") or ""), target.get("text")
+    if peer_reply.is_key(address):
+        return peer_reply.source_text(target)  # a physical row reader names the card, not these exact part words
     text = text if isinstance(text, str) else ""
     if target.get("program_source") or not address or not target.get("excerpt") and _row_chat(address) is None:
         return ""
@@ -149,7 +171,9 @@ def shown_target(target: Mapping[str, Any], root: Any) -> Mapping[str, Any]:
     (``delegate_message_store.placement_text``), whichever reading holds its words (``reply_target``'s, or a live
     frame's reference read for its source): a Project lifecycle notice shows its authored answer, under Ouroboros
     (``chat_references.project_answer_text``); the target itself keeps the stored notice the checks read."""
-    if root is None or target.get("excerpt") or not target.get("text"):  # a passage, or no words read: as it is
+    from ouroboros import peer_letter_reply as peer_reply
+
+    if root is None or target.get("excerpt") or not target.get("text") or peer_reply.is_key(target.get("address")):
         return target
     from ouroboros.chat_chain import resolve_row
     from ouroboros.chat_references import project_answer_text
@@ -171,12 +195,15 @@ def session_target(target: Mapping[str, Any], root: Any) -> Mapping[str, Any]:
     A capture may prove both words and author, or just words. A legacy capture's display label proves neither. An
     unread original stays owed even when its proved words ride by value. Work/program locators are unchanged.
     """
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.chat_references import reply_target
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, _authored, captured_reply_author
     from ouroboros.dialogue_provenance import PROGRAM_REPLY_SOURCES
     from ouroboros.owner_relay import SOURCE_AVAILABLE
 
     address = target.get("address")
+    if peer_reply.is_key(address):
+        return peer_reply.target(root, target)
     if not _row_chat(str(address or "")) or target.get("program_source") in PROGRAM_REPLY_SOURCES:
         return target
     captured = {**target, "ref": address}
@@ -222,12 +249,13 @@ def session_reply_rows(rows: list, root: Any, roots: Any = None, *, views: Any =
     A first request's tail shares its compiled block's already prepared Reply views. A Continue can use the compiled
     order's capture if today's read fails. Selected passages, card answers and program locators keep their readers.
     """
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
     from ouroboros.owner_words import REPLY_TARGET
     from ouroboros.owner_relay import SOURCE_AVAILABLE
 
     def shown(row):
-        if row.get("source") != REPLY_TARGET or row.get("reply_view") or not _row_chat(row.get("ref") or ""):
+        if row.get("source") != REPLY_TARGET or row.get("reply_view") or not _row_chat(row.get("ref") or "") and not peer_reply.is_key(row.get("ref")):
             return row
         if prepared and (view := prepared.get(row["ref"])):
             return _with_reply_view(row, view)
@@ -235,6 +263,10 @@ def session_reply_rows(rows: list, root: Any, roots: Any = None, *, views: Any =
         if SOURCE_AVAILABLE not in source:
             return row  # the work order already uses a locator for programs
         held = (views.get(row["ref"]) or {}) if isinstance(views, dict) else {}
+        if peer_reply.is_key(row["ref"]):
+            if peer_reply.captured({**held, "ref": row["ref"]}) and not peer_reply.captured(source):
+                source = session_target({**held, "ref": row["ref"], "address": row["ref"]}, None)
+            return _with_reply_view(row, _reply_view(source))
         if not source[SOURCE_AVAILABLE] and (held.get(SOURCE_AVAILABLE) is True or AUTHORED_SOURCE in held):
             reading = session_target({**held, "address": row["ref"]}, None) if AUTHORED_SOURCE in held else held
             if reading[SOURCE_AVAILABLE] or reading.get("text") and not source.get("text"):
@@ -246,9 +278,9 @@ def session_reply_rows(rows: list, root: Any, roots: Any = None, *, views: Any =
 
 
 def _with_reply_view(row, view):
-    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, PEER_CAPTURE
 
-    return {**{key: value for key, value in row.items() if key not in ("attachments", AUTHORED_SOURCE)}, **view}
+    return {**{key: value for key, value in row.items() if key not in ("attachments", AUTHORED_SOURCE, PEER_CAPTURE)}, **view}
 
 
 def apply_session_reply_views(rows: list, views: Any) -> list:
@@ -287,18 +319,27 @@ def refresh_compiled_reply_rows(ctx: Any, rows: list, views: Any, *, evidence: d
     A frozen complete view keeps its bytes. For an incomplete or legacy view an exact read wins; on a miss all
     retained copies can prove words, but neither an address nor those words prove the original was read now.
     """
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, captured_reply_author
     from ouroboros.owner_relay import SOURCE_AVAILABLE
     from ouroboros.owner_words import REPLY_TARGET, _data_root
 
     copies, selected = {}, {}
     for row in rows:
-        if row.get("source") == REPLY_TARGET and not row.get("reply_view") and _row_chat(row["ref"]):
+        if row.get("source") == REPLY_TARGET and not row.get("reply_view") and (_row_chat(row["ref"]) or peer_reply.is_key(row["ref"])):
             copies.setdefault(row["ref"], []).append(row)
     views = views if isinstance(views, dict) else {}
     root, roots = None, None
     for address, linked in copies.items():
         view = {**(views.get(address) or {}), "ref": address}
+        if peer_reply.is_key(address):
+            held = next((copy for copy in (view, *linked) if peer_reply.captured(copy)), None)
+            if held is None and roots is None:
+                root, roots = _data_root(ctx), held_reply_roots(ctx)
+            read = peer_reply.target(None if held is not None else (roots.get(address) or root),
+                                     {**(held or linked[0]), "address": address})
+            selected[address] = _reply_view(read)
+            continue
         if view.get(SOURCE_AVAILABLE) is True:
             author = captured_reply_author(view)
             if author or AUTHORED_SOURCE not in view:  # also a completed empty, file-only or non-author view
@@ -328,10 +369,12 @@ def work_order_reply_views(task: Mapping[str, Any]) -> Any:
 
 
 def _reply_view(source):
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
     from ouroboros.owner_relay import SOURCE_AVAILABLE
 
-    return {key: source[key] for key in ("text", "author", "attachments", AUTHORED_SOURCE, SOURCE_AVAILABLE) if key in source}
+    return ({key: source[key] for key in ("text", "author", "attachments", AUTHORED_SOURCE, SOURCE_AVAILABLE) if key in source}
+            | peer_reply.context_facts(source))
 
 
 def capture_work_order_reply_views(rows: list, root: Any, roots: Any = None) -> dict:
@@ -344,10 +387,14 @@ def capture_work_order_reply_views(rows: list, root: Any, roots: Any = None) -> 
 
 def _reference(target: Mapping[str, Any]) -> str:
     """A short line naming the row a Reply answers whose words already stand in an intact source row above."""
+    from ouroboros.peer_letter_reply import is_key, locator, source_header
+
+    if is_key(target.get("address")):
+        return source_header(target) + " (Host: the quoted lines stand under this stamp above.)"
     words = " ".join(str(target.get("text") or "").split())
     author = target.get("author") or target.get("author_label") or "author not recorded"
     shown = words if len(words) <= 160 else words[:159].rstrip() + "…"  # a Reply's one-line preview
-    return (f"[My human's words below reply to {author} at {target.get('address')}; its words stand in the Reply "
+    return (f"[My human's words below reply to {author} at {locator(target)}; its words stand in the Reply "
             "source row above] " + json.dumps(shown, ensure_ascii=False))
 
 
@@ -363,6 +410,7 @@ def append_reply_source(messages: list, ctx: Any, target: Any, root: Any = None,
     this work's); ``opening``: the run's opening words, whose source the opening's own row
     (``context.build_runtime_section``) or a restored transcript may already hold, gain it only if they lack it.
     Returns the row that holds the replied row's words, or None."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.chat_chain import _row_chat_id
     from ouroboros.dialogue_provenance import excerpt_citation, program_reply_text
 
@@ -373,17 +421,18 @@ def append_reply_source(messages: list, ctx: Any, target: Any, root: Any = None,
     if program := program_reply_text(target, root=root, owner_row=owner_row, room=room):
         return None if quoted else append_reply_citation(messages, program, owner=owner)
     citation = excerpt_citation(target)
-    if not target.get("excerpt") and target.get("source_available") is False and (address := target.get("address")):
+    peer = peer_reply.is_key(target.get("address"))
+    if not peer and not target.get("excerpt") and target.get("source_available") is False and (address := target.get("address")):
         messages.append({"role": "user", "content": f"[Host fact: Reply source unavailable at {address}.]"})
         return None  # a locator alone did not deliver a source row
-    if not (citation or owner and listed or _lost_file(target)):
+    if not (peer or citation or owner and listed or _lost_file(target)):
         return None
     target = shown_target(target, root)
     reader = source_reader(ctx, target, room)
     if not (words := reply_source_text(target, reader=reader)):
         return None
     before, text = len(messages), target.get("text")  # a passage's full source and its whole row are one row's words
-    other = reply_source_text({**target, "excerpt": not target.get("excerpt")}, reader=reader) if text else ""
+    other = reply_source_text({**target, "excerpt": not target.get("excerpt")}, reader=reader) if text and not peer else ""
     source = append_reply_citation(messages, words, owner=owner, also=other)
     reused = len(messages) == before
     if quoted or opening and reused:
@@ -469,7 +518,7 @@ def append_opening_reply(messages: list, ctx: Any, target: Any = None) -> None:
     at its start: taken only for the very row and passage the reference names, never another row's. A whole Reply its
     acceptance could not read (``unresolved``) is read anew at its exact row address alone, as a live frame reads one
     again (``owner_relay.with_reply_source``): once the store answers, that row rides in; the corpus keeps its entry."""
-    from ouroboros.chat_references import exact_row_address, reply_target
+    from ouroboros.chat_references import exact_row_address, has_source, reply_target
 
     metadata = getattr(ctx, "task_metadata", None)
     if not owner_opening(ctx, metadata):
@@ -480,9 +529,9 @@ def append_opening_reply(messages: list, ctx: Any, target: Any = None) -> None:
         reference, target = {key: value for key, value in reference.items() if key != "unresolved"}, None
     if target is None:
         target = reply_target(root, reference)
-        for entry in () if target.get("text") else getattr(ctx, "_owner_directives", None) or ():
+        for entry in () if has_source(target) else getattr(ctx, "_owner_directives", None) or ():
             saved = entry.get("reply_to") if isinstance(entry, Mapping) and entry.get("source") == "initial_user" else None
-            if (isinstance(saved, Mapping) and saved.get("text") and saved.get("address") == reference.get("address")
+            if (isinstance(saved, Mapping) and has_source(saved) and saved.get("address") == reference.get("address")
                     and saved.get("excerpt") == reference.get("excerpt")):
                 target = saved
     if isinstance(target, Mapping) and not target.get("program_source"):
