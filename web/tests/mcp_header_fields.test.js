@@ -7,6 +7,7 @@ import {
     headerKeepsSavedValues, headerSubmission, keptHeaderNames, renderHeaderFields, serverIdentity, settleHeaderRows, validateHeaderFields,
 } from '../modules/mcp_header_fields.js';
 import { endpointChange } from '../modules/mcp_import_dialog.js';
+import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
 import { buttonsIn } from './helpers/button_html.js';
 
 class El {
@@ -330,4 +331,18 @@ test('a header a Save stored is a saved one once read back, though its value was
         assert.deepEqual(credentialPayload(server).headers, { 'X-Example': 'synthetic-second' }, 'the next Save sends the newer value');
         assert.deepEqual(keptHeaderNames(server), [], 'a typed value is never taken for the stored mask');
     }
+});
+
+test('a refusal names a header and a server as written: only its sentence is asked for', async (t) => {
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    t.after(() => applyPayload({ language: '', english: true, revision: 0, entries: {} }));
+    const renamed = mount({ ...saved(), headers: { 'X-Quill': MASK } }, 'docs');
+    await renamed.type(1, 'name', 'X-Other');
+    const moved = mount({ ...saved(), id: 'elsewhere', headers: { 'X-Quill': MASK } }, 'quill_docs');
+    const said = [...renamed.errors(), ...moved.errors()];
+    assert.ok(said.includes('The saved value belongs to header X-Quill. Restore that name, or enter a new value.'));
+    assert.ok(said.some((line) => line.startsWith('The saved value belongs to server quill_docs.')));
+    said.forEach((line) => tx(line));
+    assert.deepEqual(pendingMisses().sort(), ['The saved value belongs to header {header}. Restore that name, or enter a new value.',
+        'The saved value belongs to server {server}. Restore its Server ID, or enter the value again.']);
 });

@@ -841,3 +841,13 @@ for (const [leg, before, away, expected] of [
         } finally { say('en'); await flushMisses(); }
     });
 }
+
+test('a page named after its server says that name as written in the head; a page of the section’s own keeps its label', async t => {
+    const w = sectionWorld(t, { wide: true });
+    const lead = () => w.section.page.querySelector('[data-extensions-lead-name]');
+    await w.section.open('tools', { map: true }); await settle();
+    assert.deepEqual([lead().textContent, lead().hasAttribute('data-i18n-authored')], ['MCP servers', false]);
+    await w.section.open('tools/settings'); await settle();
+    w.contexts.get('tools/settings').setLiteralTitle('Settings');
+    assert.deepEqual([lead().textContent, lead().hasAttribute('data-i18n-authored')], ['Settings', true]);
+});

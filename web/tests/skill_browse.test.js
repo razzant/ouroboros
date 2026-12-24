@@ -9,6 +9,7 @@ import {
     shelfItems, sortCatalogItems,
 } from '../modules/skill_browse.js';
 import { domDouble } from './dom_double.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
@@ -316,7 +317,7 @@ test('a card: name opens the sheet, Official only on endorsed entries, unknown p
     const community = renderBrowseCard(item('ouroboros-community/whoop-health'), { state: { status: '', action: '' } });
     assert.doesNotMatch(community, /data-official-mark/);
     assert.match(community, /<div class="skills-card-facts">▲ 20 votes · 2 key fields<\/div>/, 'the catalog says nothing of them: what it reads is counted, not called a need');
-    assert.match(community, /Ouroboros Community · by kuznetsoffandrey · updated [^<·]+</);
+    assert.match(community, /<span data-i18n-authored>Ouroboros Community<\/span> · by kuznetsoffandrey · updated [^<·]+</);
     assert.doesNotMatch(renderBrowseCard(item('ouroboros-community/happy_farm'), { state: { status: '', action: '' } }), /updated/,
         'an entry without a date says none');
     assert.match(renderBrowseCard(item('ouroboros-community/old_tool'), { state: { status: '', action: '' } }), />No data</);
@@ -863,4 +864,19 @@ test('a legacy registry copy of unknown origin tied by its source row and full s
         browse.repaintStates();
         assert.equal(pane.querySelector('[data-browse-action="installed"]'), null, 'another source row is no tie');
     } finally { browse.destroy(); restore(); }
+});
+
+test('a card’s row names a skill, a source and an error as written and asks for the phrases around them alone', (t) => {
+    const page = overlayPage(t);
+    const quill = { ...item('ouroboros-community/whoop-health'), name: 'quill', title: 'Settings', owner: 'quill-owner', source_name: 'Quill source' };
+    const states = [browseCardState(quill), browseCardState(quill, { failure: 'quill is offline' }), browseCardState({ ...quill, withdrawn: true }),
+        browseCardState({ ...quill, installed: { state: 'name_taken', source_name: 'Quill other' } }, { listed: false })];
+    const cards = states.map((state) => page.draw(renderBrowseCard(quill, { state })));
+    assert.equal(cards[0].querySelector('.skills-card-name').textContent, 'Settings', 'a skill may be called Settings');
+    assert.match(cards[1].textContent, /Couldn’t install quill from Quill source[\s\S]*quill is offline Nothing was installed\./);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Couldn’t install {name} from {source}', '{error} Nothing was installed.', 'Withdrawn by {source}', 'You have another “{name}” (from {source})', 'Try again', 'by {owner}']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
 });

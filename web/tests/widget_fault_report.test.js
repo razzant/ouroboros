@@ -44,6 +44,7 @@ async function mounted({ inline = null, board = null } = {}) {
     const mount = card.querySelector('[data-widget-mount]');
     const dispose = await mountModuleWidget(mount, TAB, TAB.render, null, null, inline, board);
     const frame = mount.querySelector('iframe');
+    assert.ok(frame.hasAttribute('data-i18n-skip-attrs'), 'a frame is titled by its widget\u2019s name, as written');
     frame.contentWindow = { postMessage() {} };
     const joined = joinFrame(frame, (event) => window.emit('message', event));
     const nonce = joined.nonce;

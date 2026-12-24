@@ -10,7 +10,7 @@
 // page module failed (host_modules.js) stays off, with its reason, until its skill's revision changes or the page
 // reloads. `runContributionAction` performs a placed control's verb; no verb sends anything as the owner.
 import { apiClient, jsonPost } from './api_client.js';
-import { fmt, tr } from './i18n.js';
+import { asWritten, fmt, tr } from './i18n.js';
 import { showToast } from './toast.js';
 import { boundedText } from './utils.js';
 
@@ -315,7 +315,7 @@ export async function runContributionAction(item, { draft = null, row = null, no
         if (action.then === 'clear_draft' && sent !== null && draft?.text() === sent) draft.clear();
         const said = typeof reply?.notice === 'string' && reply.notice.trim() ? reply.notice.trim()
             : fmt('{label}: done.', { label });
-        notice(boundedText(said, 300), 'ok');
+        notice(asWritten(boundedText(said, 300)), 'ok');
         return true;
     } catch (error) {
         notice(fmt('{label} did not work: {reason}', { label, reason: boundedText(error?.message || error || 'unknown error', 200) }),

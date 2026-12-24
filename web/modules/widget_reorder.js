@@ -14,6 +14,7 @@
    the cards; keyboard reorder through the handle follows the key order. */
 
 import { haptic } from './haptics.js';
+import { fmt } from './i18n.js';
 import { isCoarsePointer, onLayoutChange } from './layout.js';
 import { widgetKey } from './widget_list.js';
 import { applyMasonry } from './masonry.js';
@@ -99,7 +100,7 @@ const titleOf = (card) => card?.querySelector?.('.widgets-card-title strong')?.t
 
 /** What the live region says of the card `key` (its node `card`) once moved to the key order `order`, by any path. */
 export function widgetPlaceWords(key, card, order) {
-    return `${titleOf(card)}: place ${order.indexOf(key) + 1} of ${order.length}`;
+    return fmt('{widget}: place {place} of {total}', { widget: titleOf(card), place: order.indexOf(key) + 1, total: order.length });
 }
 
 // A press on a card's head (mouse or pen) or its move handle becomes a carry after this much travel; a press on a
@@ -284,7 +285,7 @@ export function bindWidgetCardReorder(list, currentOrder, onOrderChange, board =
         inputs.board.carry(start.key, origin);
         follow(event);
         scrollWhileCarrying();
-        announce(`Moving ${titleOf(start.card)}: release to put it there, Escape to put it back`);
+        announce(fmt('Moving {widget}: release to put it there, Escape to put it back', { widget: titleOf(start.card) }));
     };
     const end = (commit) => {
         const done = carry;
@@ -298,7 +299,7 @@ export function bindWidgetCardReorder(list, currentOrder, onOrderChange, board =
         inputs.board.carry('', null);
         if (moved) inputs.onOrderChange(done.order);
         glideTimer = setTimeout(() => list.removeAttribute('data-widget-arranging'), GLIDE_MS);
-        announce(moved ? placeWords(done.card, done.order) : `${titleOf(done.card)} stays in place`);
+        announce(moved ? placeWords(done.card, done.order) : fmt('{widget} stays in place', { widget: titleOf(done.card) }));
     };
     // Leaving the page, or the carried card leaving the board, puts the card back: nothing is saved and nothing goes
     // on listening or scrolling (`cancelWidgetCardCarry`).
@@ -524,7 +525,7 @@ export function createWidgetWidths(list, options) {
                 console.warn('Failed to save widget size', err);
                 unsaved = saving;
                 failed = true;
-                announce(`Size not saved: ${err?.message || err}`, 'error');
+                announce(fmt('Size not saved: {error}', { error: err?.message || err }), 'error');
             })
             .finally(() => {
                 saving = null;

@@ -28,6 +28,7 @@ import { assertWidgetsList, requestWidgetListPayload, widgetCardSignature, widge
 import { boardFrameGeometry } from './widget_module.js';
 import { sortTabsByWidgetOrder } from './widget_reorder.js';
 import { forgetWidgetSessionState, frameFitAfter, frameRequest, mountTabInto } from './widgets.js';
+import { fmt } from './i18n.js';
 
 export const COSTS_PAGE = 'costs';
 // A widget that waits for Start rests as its icon and title, not as tall as a frame it is not running.
@@ -227,7 +228,7 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
             } catch (error) {
                 settle();
                 if (!live(record, at) || attempt.declined) return;
-                mount.innerHTML = `<div class="skills-load-error">${escapeHtml(`The widget could not start: ${errorWords(error).text}`)}</div>`;
+                mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('The widget could not start: {error}', { error: errorWords(error).text }))}</div>`;
                 if (framed) syncWidgetCardControls(node, 'stopped');
             }
         })().finally(() => {

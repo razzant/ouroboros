@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { createTask, skillPublishPreflight } from '../modules/api_client.js';
 import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import {
     buildSkillPublishTask,
     runSkillPublishFlow,
@@ -362,4 +363,20 @@ test('the destination the owner chose reaches the preflight and the task, and is
         ['/api/skills/demo/publish-preflight', JSON.stringify({ destination })],
         ['/api/skills/demo/publish-preflight', '{}'],
     ]);
+});
+
+test('the confirmation keeps the skill, the repository and the check’s own words as written; the task is told in English', (t) => {
+    const page = overlayPage(t, { entries: { 'The files passed the check. Ouroboros checks them once more, opens the publication request and posts its link in chat.': { text: 'Проверка пройдена.' } } });
+    const quill = { skill: 'Settings', repository: 'quill/hub', snapshot_hash: 'quillhash', findings: [{ path: 'quill/a.py', line: 3, reason: 'quill leaks' }] };
+    const { dialog } = skillPublishDialogModel(preflight('ready', { ...quill, summary: 'Publication preflight is ready.' }));
+    page.draw(`<h3>${dialog.title}</h3><p data-i18n-fmt="confirm.body">${dialog.body}</p>${renderConfirmDialogDetails(dialog.details, dialog.composed)}`);
+    assert.equal(dialog.title, 'Ready to publish: Settings', 'a skill may be called Settings');
+    assert.match(dialog.body, /Проверка пройдена\.\n\nEverything in the skill's folder goes to quill\/hub; whoever can read that repository can see it\.$/);
+    const refused = skillPublishDialogModel(preflight('hard_block', { ...quill, summary: 'The source Quill is pinned.' })).dialog;
+    page.draw(`<h3>${refused.title}</h3>${renderConfirmDialogDetails(refused.details, refused.composed)}`);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Everything in the skill\'s folder goes to {repository}; whoever can read that repository can see it.', 'Ready to publish', 'Can’t publish',
+        'Publication preflight is ready.', 'Destination', 'Finding {n}', 'Publish']) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.match(buildSkillPublishTask(preflight('ready', quill)).description, /Everything in the skill's folder goes to quill\/hub; whoever can read/);
 });

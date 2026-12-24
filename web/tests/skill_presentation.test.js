@@ -3,9 +3,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { overlayPage } from './helpers/overlay_page.js';
+
 import {
-    catalogNeedsText, catalogWhoHtml, chipHtml, declaredPermissionWords, factsText, officialMarkHtml, officialPromise, permissionWords, popularityText, relativeAge,
-    routeExternalLink, skillDoorNameHtml, sourceAboutText, statusHtml, trayHtml, trustSentence, trustValueText, versionText,
+    catalogNeedsText, catalogWhoHtml, chipHtml, connectsText, declaredPermissionWords, factsText, officialMarkHtml, officialPromise, permissionWords, popularityText, relativeAge,
+    publicationDisclosure, quotingWords, repositoryName, routeExternalLink, skillDoorNameHtml, sourceAboutText, sourceAddressText, statusHtml, trayHtml, trustSentence, trustValueText, versionText,
 } from '../modules/skill_presentation.js';
 import { doorSignHtml, fluentIcon } from '../modules/page_icons.js';
 import { renderSubmissionHistory } from '../modules/utils.js';
@@ -70,11 +72,12 @@ test('the who line names source, author, the author repository and the update ag
     // A pointer entry's `author_repo` is the author's repository; `repo_url` is the source's own and stays out of the line.
     const html = catalogWhoHtml({ source_name: 'Ouroboros Community', owner: 'l1nkberry', repo_url: 'https://github.com/razzant/OuroborosHub',
         author_repo: 'https://github.com/CrossRead/scholion', updated_at: new Date(Date.now() - 2 * 86400_000).toISOString() });
-    assert.equal(html, 'Ouroboros Community · by l1nkberry · <a class="skills-link" href="https://github.com/CrossRead/scholion" target="_blank" rel="noopener noreferrer" data-skill-external>CrossRead/scholion '
+    assert.equal(html, '<span data-i18n-authored>Ouroboros Community</span> · by l1nkberry · '
+        + '<a class="skills-link" href="https://github.com/CrossRead/scholion" target="_blank" rel="noopener noreferrer" data-skill-external data-i18n-authored>CrossRead/scholion '
         + `<span class="external-link-mark" aria-hidden="true">${fluentIcon('arrow-up-right', 14, 'regular')}</span></a> · updated 2 days ago`);
-    assert.equal(catalogWhoHtml({ source_name: 'Ouroboros', owner: 'razzant', repo_url: 'https://github.com/razzant/OuroborosHub' }), 'Ouroboros · by razzant',
+    assert.equal(catalogWhoHtml({ source_name: 'Ouroboros', owner: 'razzant', repo_url: 'https://github.com/razzant/OuroborosHub' }), '<span data-i18n-authored>Ouroboros</span> · by razzant',
         'a hosted entry has no author repository; no date is said when the host gives none');
-    assert.equal(catalogWhoHtml({ source_name: 'Ouroboros', owner: '' }), 'Ouroboros', 'an unknown author is omitted, never «by unknown»');
+    assert.equal(catalogWhoHtml({ source_name: 'Ouroboros', owner: '' }), '<span data-i18n-authored>Ouroboros</span>', 'an unknown author is omitted, never «by unknown»');
     assert.equal(catalogWhoHtml({ source_id: 'builtin' }), 'Comes with the app · updates with Ouroboros');
     assert.doesNotMatch(catalogWhoHtml({ source_name: 'X', author_repo: 'javascript:alert(1)' }), /href/);
 });
@@ -197,4 +200,26 @@ test('an external link press goes through the host opener during the gesture', (
     assert.equal(prevented, true);
     assert.deepEqual(opened, ['https://github.com/x/y']);
     assert.equal(routeExternalLink({ target: { closest: () => null } }), false);
+});
+
+test('a source, an author, an address and a quoted message stand as written; the phrase around each is what is asked for', (t) => {
+    const page = overlayPage(t);
+    const policy = { name: 'Settings', url: 'https://github.com/quill/skills', trust: 'trusted', confirmed: true };
+    const said = [trustSentence(policy), trustSentence(policy, { detail: true }), officialPromise(policy), connectsText({ connects: ['Quill Chat'] }),
+        quotingWords('Not saved. quill refused it', 'quill refused it'),
+        quotingWords(publicationDisclosure(undefined, 'https://github.com/quill/skills.git'), repositoryName('https://github.com/quill/skills.git'), 'repository')];
+    assert.equal(said[0], 'Installs without review while you trust Settings', 'a source may be called Settings');
+    const root = page.draw(said.map((line) => `<p>${line}</p>`).join('') + `<div>${catalogWhoHtml({ source_name: 'Settings', owner: 'quill',
+        author_repo: 'https://github.com/quill/own', updated_at: '2026-10-12T10:00:00Z' })}</div>`);
+    assert.deepEqual(root.querySelectorAll('p').map((node) => node.textContent), said, 'each stays as it was said');
+    assert.match(root.querySelector('div').textContent, /^Settings · by quill · quill\/own  · updated /);
+    assert.equal(sourceAddressText({ url: 'https://github.com/quill/skills', ref: 'main', path: 'team' }), 'github.com/quill/skills at main · folder team');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Installs without review while you trust {source}', 'Installs without review while you trust the {source} source.', 'Connects {services}', 'Not saved. {message}',
+        'Everything in the skill\'s folder goes to {repository}; whoever can read that repository can see it.', 'by {owner}', 'updated {n} months ago']) assert.ok(asked.includes(key), `${key} is asked for`);
+    // The app's own name for its source is a label, inside a phrase too; the publish task quotes the disclosure to the agent in English.
+    trustSentence({ ...policy, name: 'Built in' });
+    assert.ok(page.asked().includes('Built in'));
+    assert.equal(publicationDisclosure(false), "Everything in the skill's folder becomes public.");
 });

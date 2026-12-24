@@ -3,6 +3,8 @@ import { previewMcpImport } from './api_client.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { SHELL_ICONS } from './page_icons.js';
+import { fmt } from './i18n.js';
+import { authored } from './skill_presentation.js';
 
 const TRANSPORT_LABELS = { streamable_http: 'Streamable HTTP', sse: 'SSE', stdio: 'Local process (stdio)' };
 
@@ -22,21 +24,20 @@ export function endpointChange(fromUrl, toUrl) {
     return { from: from.origin, to: to.origin, sameOrigin: from.origin === to.origin };
 }
 
-function detail(text) {
-    return text ? `<span class="mcp-tool-desc">${escapeHtml(text)}</span>` : '';
-}
+const detailHtml = (html) => (html ? `<span class="mcp-tool-desc">${html}</span>` : '');
+const detail = (text) => detailHtml(escapeHtml(text));
 
 function headerLines(entry) {
     const legacy = entry.legacy_header ? String(entry.legacy_header).toLowerCase() : '';
-    const label = (name) => (name.toLowerCase() === legacy ? `${name} (saved single token)` : name);
+    const label = (name) => (name.toLowerCase() === legacy ? fmt('{header} (saved single token)', { header: name }) : name);
     const changes = entry.header_changes;
     if (!changes) {
-        return entry.action === 'add' && entry.header_names?.length ? [`Headers: ${entry.header_names.join(', ')}`] : [];
+        return entry.action === 'add' && entry.header_names?.length ? [fmt('Headers: {names}', { names: entry.header_names.join(', ') })] : [];
     }
     const lines = ['The file’s headers replace this server’s whole header list.'];
-    if (changes.added.length) lines.push(`Adds: ${changes.added.join(', ')}`);
-    if (changes.replaced.length) lines.push(`Replaces: ${changes.replaced.map(label).join(', ')}`);
-    if (changes.removed.length) lines.push(`Removes: ${changes.removed.map(label).join(', ')}`);
+    if (changes.added.length) lines.push(fmt('Adds: {names}', { names: changes.added.join(', ') }));
+    if (changes.replaced.length) lines.push(fmt('Replaces: {names}', { names: changes.replaced.map(label).join(', ') }));
+    if (changes.removed.length) lines.push(fmt('Removes: {names}', { names: changes.removed.map(label).join(', ') }));
     if (entry.unreadable_headers) lines.push('Removes the unreadable saved header list.');
     if (!changes.added.length && !changes.replaced.length && !changes.removed.length) lines.push('No headers remain.');
     return lines;
@@ -49,31 +50,32 @@ function renderEntry(entry, number, { checked, draftUrl }) {
     const target = endpoint(entry.patch?.url);
     const where = entry.transport === 'stdio'
         ? (entry.arg_count ? `${entry.arg_count} argument${entry.arg_count === 1 ? '' : 's'}` : '')
-        : (target ? target.origin : '');
-    const summary = [entry.server_id ? `Server ID ${entry.server_id}` : '', TRANSPORT_LABELS[entry.transport] || '', where]
+        : (target ? authored(target.origin) : '');
+    const summary = [entry.server_id ? `Server ID ${authored(entry.server_id)}` : '', TRANSPORT_LABELS[entry.transport] || '', where]
         .filter(Boolean).join(' · ');
     const change = entry.action === 'update' && Object.hasOwn(entry.patch || {}, 'url')
         ? endpointChange(draftUrl(entry.index), entry.patch.url) : null;
     const kept = change && !entry.header_changes ? (entry.kept_header_names || []) : [];
-    const lines = (items, tone) => (items || []).map((text) => `<span class="settings-inline-status" data-tone="${tone}">${
+    // The host's problems and warnings quote the file's names; the address line is said whole below.
+    const lines = (items, tone) => (items || []).map((text) => `<span class="settings-inline-status" data-tone="${tone}" data-i18n-authored>${
         escapeHtml(text.charAt(0).toUpperCase() + text.slice(1))}</span>`).join('');
     const id = `mcp-import-entry-${number}`;
     const title = blocked
-        ? `<strong>${escapeHtml(entry.source_name)}</strong>`
+        ? `<strong data-i18n-authored>${escapeHtml(entry.source_name)}</strong>`
         : `<label class="mcp-import-choice" for="${id}"><input class="ui-checkbox" type="checkbox" id="${id}" data-mcp-import-select="${number}" ${checked ? 'checked' : ''}>
-            <strong>${escapeHtml(entry.source_name)}</strong></label>`;
+            <strong data-i18n-authored>${escapeHtml(entry.source_name)}</strong></label>`;
     return `<li class="mcp-import-entry">
         <span class="mcp-import-entry-head">${title}
             <span class="mcp-server-status mcp-server-status-${chip[0]}">${escapeHtml(chip[1])}</span></span>
-        ${detail(summary)}
+        ${detailHtml(summary)}
         ${headerLines(entry).map(detail).join('')}
-        ${detail(entry.env_names?.length ? `Environment: ${entry.env_names.join(', ')}` : '')}
+        ${detail(entry.env_names?.length ? fmt('Environment: {names}', { names: entry.env_names.join(', ') }) : '')}
         ${detail(entry.patch?.task_session === true ? 'task_session: a task’s calls share one running server process until its tool loop ends, instead of one process per call.' : '')}
         ${detail(entry.patch?.browser_policy === true ? 'browser_policy: that process gets a private local address and token to ask Ouroboros’s browser rules about its requests. It does not limit the process otherwise.' : '')}
-        ${detail(entry.action === 'update' ? `Fields supplied: ${Object.keys(entry.patch || {}).filter((key) => !['auth_header', 'auth_token'].includes(key)).join(', ')}` : '')}
-        ${detail(entry.unsupported_keys?.length ? `Not imported: ${entry.unsupported_keys.join(', ')}` : '')}
-        ${change ? lines([`Address ${change.sameOrigin ? `changes on ${change.to}` : `changes from ${change.from} to ${change.to}`}.${
-            kept.length ? ` Saved values of ${kept.join(', ')} stay and go to the new address.` : ''}`], 'warn') : ''}
+        ${detail(entry.action === 'update' ? fmt('Fields supplied: {names}', { names: Object.keys(entry.patch || {}).filter((key) => !['auth_header', 'auth_token'].includes(key)).join(', ') }) : '')}
+        ${detail(entry.unsupported_keys?.length ? fmt('Not imported: {names}', { names: entry.unsupported_keys.join(', ') }) : '')}
+        ${change ? lines([fmt(`Address ${change.sameOrigin ? 'changes on {to}' : 'changes from {from} to {to}'}.${
+            kept.length ? ' Saved values of {names} stay and go to the new address.' : ''}`, { ...change, names: kept.join(', ') })], 'warn') : ''}
         ${lines(entry.problems, 'danger')}${lines(entry.warnings, 'warn')}
     </li>`;
 }
@@ -188,15 +190,16 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
                 }));
                 const count = selected.size;
                 const blocked = entries.length - count;
-                const ignored = (data.ignored_keys || []).length ? ` Other top-level keys are not imported: ${data.ignored_keys.join(', ')}.` : '';
-                setStatus(!entries.length ? `The ${data.wrapper || 'mcpServers'} object is empty.${ignored}`
-                    : `${count} of ${entries.length} server${entries.length === 1 ? '' : 's'} can be applied`
-                        + `${blocked ? `; ${blocked} need${blocked === 1 ? 's' : ''} changes first` : ''}.${ignored}`,
+                const ignored = (data.ignored_keys || []).length ? ' Other top-level keys are not imported: {names}.' : '';
+                setStatus(fmt(!entries.length ? `The {wrapper} object is empty.${ignored}`
+                    : `{count} of {n} server${entries.length === 1 ? '' : 's'} can be applied`
+                        + `${blocked ? `; {blocked} need${blocked === 1 ? 's' : ''} changes first` : ''}.${ignored}`,
+                { wrapper: data.wrapper || 'mcpServers', count, n: entries.length, blocked, names: (data.ignored_keys || []).join(', ') }),
                 count && !blocked ? 'ok' : 'warn');
                 syncApply();
             } catch (error) {
                 if (settled || ticket !== request) return;
-                setStatus(`Preview failed: ${error?.message || error}`, 'danger');
+                setStatus(fmt('Preview failed: {error}', { error: error?.message || error }), 'danger');
             }
         }
         text.addEventListener('input', invalidate);

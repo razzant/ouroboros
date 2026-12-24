@@ -161,7 +161,7 @@ export function createHostModules({ store, draft = null, win = globalThis.window
             signal: controller.signal,
             providers: Object.freeze({ register: (kind, impl) => registerProvider(rec, kind, impl) }),
             notice(text) {
-                if (live(rec)) notice(`${item.skill_label || item.skill}: ${boundedText(String(text ?? ''), 300)}`, 'info');
+                if (live(rec)) notice(fmt('{name}: {text}', { name: item.skill_label || item.skill, text: boundedText(String(text ?? ''), 300) }), 'info');
             },
             draft: Object.freeze({ insert: (text) => live(rec) && Boolean(draft?.insert(String(text ?? ''))) }),
             // The skill's own stylesheet, named beside the module as an import is: on the page with it, gone with it.

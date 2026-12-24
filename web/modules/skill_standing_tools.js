@@ -1,6 +1,8 @@
 // Per-skill "Schemas from task start" control, backed by the install-wide OUROBOROS_STANDING_TOOLS setting.
 // Writes exclusively through settings_controls.js (commitSetting) so the one-writer invariant holds.
 import { commitSetting, landed, outcomeLine, readSettings } from './settings_controls.js';
+import { fmt } from './i18n.js';
+import { quotingWords } from './skill_presentation.js';
 import { rowById } from './settings_rows.js';
 
 let _writeChain = Promise.resolve();
@@ -98,16 +100,16 @@ export async function handleStandingToggle(target, { onSaved, onConflict, showTo
         if (typeof onSaved === 'function') onSaved({ name, pinToken: pinToken || name, wantsStanding, set: res.set });
         if (typeof showToast === 'function') {
             if (res.outcome?.state === 'saved_then_failed' && res.line?.text) {
-                showToast(`${name}: ${res.line.text}`, 'warn');
+                showToast(fmt('{name}: {outcome}', { name, outcome: quotingWords(res.line.text, res.outcome.message) }), 'warn');
             } else {
-                showToast(`${name}: ${wantsStanding ? 'schemas loaded from task start (Low/Max, next task)' : 'schemas on demand via call_tool (next task)'}`, 'ok');
+                showToast(fmt(wantsStanding ? '{name}: schemas loaded from task start (Low/Max, next task)' : '{name}: schemas on demand via call_tool (next task)', { name }), 'ok');
             }
         }
         return;
     }
     if (failed) {
         const tone = failed.outcome?.state === 'changed_elsewhere' ? 'warn' : 'danger';
-        if (typeof showToast === 'function') showToast(`${name}: ${failed?.message || failed}`, tone);
+        if (typeof showToast === 'function') showToast(fmt('{name}: {error}', { name, error: quotingWords(failed.message, failed.outcome ? failed.outcome.message : failed.message) }), tone);
         if (failed.outcome?.state === 'changed_elsewhere' && typeof onConflict === 'function') onConflict();
     }
 }
