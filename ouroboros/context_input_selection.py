@@ -818,7 +818,13 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
 
     def again(text: str, **options: Any) -> Tuple[Any, str]:
         with another_pass():  # a repeat by design, not work done again (``context_health`` names only the latter)
-            return fit(text, **options)
+            try:
+                return fit(text, **options)
+            except MinimumViewUnfit as refused:
+                try:  # each input beside my human's standing messages by address, then beside their count
+                    return fit(text, last_forms=True, **options)
+                except MinimumViewUnfit:
+                    raise refused from None
 
     if not unfit.physical or unfit.required_book_tokens:
         raise unfit
@@ -849,14 +855,16 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             (contents, mode), counted = walked[-1], forms.exact_view[1]
             system, facts, data = contents[mode]
             return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}
-    refused = None
-    for wake in wake_projection_inputs(task):
+    refused, wakes = None, wake_projection_inputs(task)
+    # A wake's shorter deliveries by address; then by count, the whole input first: it becomes a pointer only when that fails.
+    for text, by_count in (*((wake, False) for wake in wakes), (user_content_json, True), *((wake, True) for wake in wakes)):
         try:
-            contents, mode = again(wake)
+            with another_pass():
+                contents, mode = fit(text, last_forms=by_count)
         except MinimumViewUnfit as exc:
-            refused = exc
+            refused = refused if by_count else exc
             continue
-        return contents, mode, dict.fromkeys(contents, wake)
+        return contents, mode, {} if text is user_content_json else dict.fromkeys(contents, text)
     if refused is not None:
         if preferred != "nano":
             raise refused

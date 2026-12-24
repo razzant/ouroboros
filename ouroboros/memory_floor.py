@@ -574,12 +574,13 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                     kept: mv.FloorLevel = mv.FULL_VIEW, saving: int = 0,
                     measure: Optional[Callable[[mv.FloorLevel], int]] = None,
                     floor: Optional[frozenset] = None, floor_bound: Optional[int] = None,
-                    keeps: frozenset = frozenset(), final: bool = False) -> mv.FloorLevel:
+                    keeps: frozenset = frozenset(), final: Optional[int] = None) -> mv.FloorLevel:
     """One ordered walk, then give back new cuts that fit. Previously chosen forms stay selected. A level is priced
     from the snapshot's pieces (``render_view_for_mode``'s ``measure``, by default its story and room characters).
     ``floor``: the stages this walk may take for its bound (``keeps``: steps it may not take at all); any other form
     is taken only while the view exceeds ``floor_bound`` (the window's own start bound), never with no such bound,
-    and a target's count (``by_budget``) never names it. ``final``: no later frame is left (Nano), so ``last_forms`` serve."""
+    and a target's count (``by_budget``) never names it. ``final``: every other form was refused, so ``last_forms`` free the window's bound
+    and what the refusal itself still asks (its number, 0 where it gave none)."""
     table = _elements(snapshot)
     elements = table.priced
     work_prices = WorkPrices(snapshot.room or {}, elements, view_tokens)
@@ -688,8 +689,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                     taken.discard(form)
                     if marked:
                         forced.discard(form)
-    if final and physical is not None:
-        take_last_forms(table.last, taken, physical, level, measure, forced)
+    if final is not None and physical is not None:
+        take_last_forms(table.last, taken, min(physical, measure(kept) - final), level, measure, forced)
     return level(taken)
 
 
@@ -1126,7 +1127,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                          max_room: Optional[Mapping[str, Any]] = None, stated_window_tokens: Optional[int] = None,
                          shortest: bool = False, level: Optional[mv.FloorLevel] = None,
                          report_nano_miss: bool = False, start_saving: int = 0, telling_only: bool = False,
-                         telling_floor: bool = False, request_limit: Optional[int] = None,
+                         telling_floor: bool = False, request_limit: Optional[int] = None, final: Optional[int] = None,
                          prices: Optional[Dict[Any, Any]] = None, choose_level: Optional[Callable] = None) -> ViewFit:
     """One mode's projection, the floor decided once.
 
@@ -1216,7 +1217,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
     priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
     walk = dict(kept=select(kept or inherited_level(snapshot)), measure=priced,
-                floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None, final=mode == "nano")
+                floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None, final=final)
     if telling_only:  # TELLING_STAGES also prices openings and conversation forms that omit untold words.
         level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=priced, floor=ORDINARY_STAGES, saving=math.inf)
     elif shortest and level is None:  # A saving no form can pay takes every form in walk order; no physical bound

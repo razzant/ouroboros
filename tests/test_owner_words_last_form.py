@@ -1,24 +1,31 @@
 """A start is refused only for what has no address. Where a small window cannot hold even the addresses of my human's
-standing messages, they stand by count beside a reader that returns each of them: there alone, and never what this work
-is governed by. Each start here is the one the host sends; no test calls a model or the network."""
+standing messages, they stand by count beside a reader that returns each of them: last of all, once a start would be
+refused or a refused request has nothing else to yield, and never what this work is governed by. Each start and send here
+is the host's own; no test calls a model or the network."""
 from __future__ import annotations
 
 import bisect
 import dataclasses
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context_fit as cf, memory_floor as mf, memory_reading as reading, memory_view as mv
+from ouroboros import context_fit as cf, memory_floor as mf, memory_forms, memory_reading as reading, memory_view as mv
 from ouroboros.chat_chain import row_address
 from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.held_notes import HeldNoteSection
 from ouroboros.memory_view_conversation_forms import drawn_whole
+from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, _quote_resolver
 from tests import _memory_inventory_shared as shared, _memory_scale_fixture as scale
+from tests._context_source_fixtures import _tool
 from tests.test_chronicle_telling import ctx_for, sha, whole
 from tests.test_context_fit_walk_equality import _core, _env, resolver
+from tests.test_context_local_density import (_exact, _first_turn, _flat, _instance, _one_notice, _own_wake, _start,
+                                              _task_tools, _uniform, routes)  # noqa: F401
 from tests.test_memory_reading_follows_delivery import read
 from tests.test_memory_view_room import _addr, _view, MAIN_TASK
 from tests.test_memory_view_telling import span
@@ -55,14 +62,19 @@ def newest(root, room, words):
     return row
 
 
-def start(root, room, window=80_000, *, mode="nano", captured=None, **more):
+def core_for(root, task, captured=None, *, notes=(), **change):
+    core = _core(root, connections=2000, snap=dataclasses.replace(captured) if captured else _view(root, task)[0])
+    return dataclasses.replace(core, dynamic_sections=(*core.dynamic_sections, *notes), **{
+        "user_content_json": json.dumps(task["text"], ensure_ascii=False) if "text" in task else core.user_content_json, **change})
+
+
+def start(root, room, window=80_000, *, mode="nano", captured=None, notes=(), **more):
     """The next start of this room: ``(its captured view, the plan, the text it sends)``, or the refusal raised."""
     task = {**MAIN_TASK, "chat_id": int(room), **more}
-    snapshot = dataclasses.replace(captured) if captured else _view(root, task)[0]
-    core = _core(root, connections=2000, snap=snapshot)
+    core = core_for(root, task, captured, notes=notes)
     plan = cf.build_context_fit_plan(_env(core), core, task, preferred_mode=mode, tool_schemas=scale.tools(),
                                      route_resolver=resolver(window))
-    return snapshot, plan, json.dumps(plan.messages_for(plan.initial_mode), ensure_ascii=False)
+    return core.memory_view, plan, json.dumps(plan.messages_for(plan.initial_mode), ensure_ascii=False)
 
 
 def rows_read(ctx, room, bounds):
@@ -98,7 +110,20 @@ def test_hundreds_of_standing_messages_end_no_start_and_each_is_read_by_the_line
     assert len(lines) == 1, [line[:200] for line in lines]
     assert {_addr(row) for row in his} <= reached(ctx_for(tmp_path, "reader01"), lines[0])
     assert last["text"] in text and str(row_address(last)["row_sha256"])[:12] in text  # after my last reply: whole
-    assert re.search(r"1 lines/45\d sources", text.split("### Physical floor", 1)[1])  # and the floor note counts them
+    note = text.split("### Physical floor", 1)[1]
+    assert re.search(r"1 lines/45\d sources", note) and "owner addresses" not in note  # the floor note counts them, once
+
+
+def test_the_one_line_counts_a_conversation_the_walk_had_left_standing_too(tmp_path):
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 40)
+    snapshot = _view(tmp_path, MAIN_TASK)[0]
+    table, first = mf._elements(snapshot), snapshot.conversations[0]["key"]
+    taken = memory_forms.Selection(table, {("F6a", first)}, aggregates=mf._LIST_FORMS)
+    memory_forms.take_last_forms(table.last, taken, 0, lambda chosen: chosen.level(memory_forms.LADDER),
+                                 lambda level: mf.tokens_of(mv.room_chars(snapshot, level)), set())
+    text = mv.render_room(snapshot, taken.level(memory_forms.LADDER))
+    assert "40 messages of my human's I have not told, 2 rooms" in text and "(words, 500 chars" not in text
 
 
 def test_a_count_no_shorter_than_the_words_it_replaces_is_given_back(tmp_path, monkeypatch):
@@ -207,3 +232,98 @@ def test_what_stands_by_count_is_read_by_nobody_and_closes_nothing(tmp_path):
     reading.note_view(ctx)
     refused = json.loads(_chronicle_write(ctx, kind="telling", text="All of it.", over=[span(his[0], his[-1], rooms["alpha"])]))
     assert (refused["ok"], refused["reason"]) == (False, "not_read")
+
+
+# The order: each other form first, on the start's way out (``rescued_start``) and on a refused request's (``memory_rest``).
+
+def by_count(text):
+    return [int(n) for n in re.findall(r"(\d+) messages of my human's I have not told", text)]
+
+
+def test_a_held_note_steps_to_its_reader_before_any_message_goes_by_count(tmp_path):
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 110)
+    head = HeldNoteSection("held_topic", "## Held note\n\n" + "What this work is about. " * 400, topic="topic", revision="r1",
+                           window_label="[Held note topic, version r1]", source_chars=10_000)
+    text = start(tmp_path, "1", notes=(head,))[2]
+    assert "Head omitted at the physical window's emergency floor" in text and text.count("(words, 500 chars)") == 36 and not by_count(text)
+
+
+@pytest.mark.parametrize("density", [0.97, 1.02], ids=["it admits the addresses", "it refuses them"])
+def test_a_local_start_asks_its_servers_exact_count_before_any_message_goes_by_count(routes, monkeypatch, tmp_path, density):  # noqa: F811
+    """The estimate refuses the view with its addresses by some hundred tokens (owner, 15.11 and 28.11)."""
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 360)
+    _instance(monkeypatch, _exact(_uniform(counted := [], density), window=80_000), window=80_000)
+    core = core_for(tmp_path, MAIN_TASK)
+    plan = _start(_env(core), core, MAIN_TASK, routes[0], tools=scale.tools())()
+    shown, text = plan.projection("nano"), _flat(plan.messages_for("nano"))
+    assert len(counted) == 1 and shown.user_content_json is None
+    assert (by_count(text), text.count("(words, 500 chars)"), "exact_view_tokens" in shown.memory_facts) == (
+        ([], 120, True) if density < 1 else ([360], 0, False))
+
+
+@pytest.mark.parametrize("mode", ["nano", "max"])
+@pytest.mark.parametrize("events, shown_by", [(20, "whole"), (900, "projection")])
+def test_a_wake_starts_with_the_most_of_its_observation_that_fits_beside_the_count(tmp_path, events, shown_by, mode):
+    """A wake is what tells the standing messages: where it stopped, their number would only grow."""
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], 450)
+    task = {**MAIN_TASK, "id": "wake0001", "text": "Look around."}
+    _own_wake(events)(SimpleNamespace(drive_root=tmp_path), task)
+    _snapshot, plan, text = start(tmp_path, "1", mode=mode, **task)
+    shown = plan.projection(plan.initial_mode).user_content_json
+    assert by_count(text) == [450] and shown == (None if shown_by == "whole" else json.dumps(
+        task["metadata"]["wake_observation"]["projection_text"], ensure_ascii=False))
+
+
+@pytest.mark.parametrize("many, chars, sent", [(450, 8_000, ("whole", [450])), (450, 60_000, ("pointer", [450])), (40, 60_000, ("pointer", []))])
+def test_a_long_message_becomes_a_pointer_only_where_the_count_left_it_no_room(tmp_path, many, chars, sent):
+    rooms = install(tmp_path)
+    said(tmp_path, [rooms["alpha"], rooms["beta"]], many)
+    _snapshot, plan, text = start(tmp_path, "1", text="A pasted line of text. " * (chars // 23))
+    shown = plan.projection("nano").user_content_json
+    assert ("whole" if shown is None else "pointer" if "[Exact task input source]" in shown else shown, by_count(text)) == sent
+
+
+def turn(routes, monkeypatch, root, many, tokens, rows=(), **change):  # noqa: F811
+    """A turn of Main through the product's own loop on a local stub: ``(what its start showed, what it sent)``.
+    ``rows``: what stands after the start already."""
+    _one_notice(monkeypatch)
+    rooms, task, window = install(root), {**MAIN_TASK, "type": "task", "text": "Continue in this room."}, 88_000
+    said(root, [rooms["alpha"], rooms["beta"]], many)
+    env = SimpleNamespace(drive_root=root, repo_dir=root / "repo")
+    env.repo_dir.mkdir()
+    _instance(monkeypatch, _exact(tokens, window=window), window=window)
+    plan = _start(env, core_for(root, task, **change), task, routes[0], window=window,
+                  tools=initial_tool_schemas(_task_tools(env, task), context_mode="nano"))()
+    planned = _flat(plan.messages_for("nano"))
+    answer, usage, [sent], _passes, _ctx = _first_turn(env, task, plan, monkeypatch, rows=rows)
+    assert answer == "Reply.", usage.get("_last_llm_error")
+    return planned, _flat(sent["messages"])
+
+
+@pytest.mark.parametrize("over", [20, 600])
+def test_a_first_send_its_server_refuses_goes_out_again_with_the_count(routes, monkeypatch, tmp_path, over):  # noqa: F811
+    """An address costs a real tokenizer more than its estimate: the start fits, its first send is ``over`` tokens over
+    (by fewer than the clock line its next send adds, the request still looks as if it fits)."""
+    density, plain = [], _uniform([], 1.0)
+
+    def tokens(payload):
+        density[:] = density or [(88_000 - 8_192 + over) / plain(payload)]
+        return round(plain(payload) * density[0])
+    planned, sent = turn(routes, monkeypatch, tmp_path, 250, tokens)
+    assert not by_count(planned) and by_count(sent) == [250]
+
+
+def test_a_work_captured_again_after_a_restart_goes_on_with_the_count(routes, monkeypatch, tmp_path):  # noqa: F811
+    """No estimate refuses its capture (``held_note_resume``), so it stands over the window until the request is refused."""
+    planned, sent = turn(routes, monkeypatch, tmp_path, 360, _uniform([], 1.0), held_note_resume={"entries": []})
+    assert not by_count(planned) and by_count(sent) == [360]
+
+
+def test_an_unread_result_yields_before_any_message_goes_by_count(routes, monkeypatch, tmp_path):  # noqa: F811
+    result = _tool(text="A line of the long output.\n" * 1_600)
+    planned, sent = turn(routes, monkeypatch, tmp_path, 250, _uniform([], 1.0), result)
+    assert "A line of the long output" not in sent and not by_count(sent)
+    assert planned.count("(words, 500 chars)") == sent.count("(words, 500 chars)") == 83

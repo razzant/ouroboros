@@ -192,7 +192,7 @@ class ContextFitPlan:
                             slack_tokens: int = 0, room_if_narrowed: bool = False,
                             admitted: bool = False, reasoning_effort: str = "",
                             restoring_held: bool = False, telling_floor: bool = False, tellings_only: bool = False,
-                            choose_level: Optional[Callable] = None,
+                            choose_level: Optional[Callable] = None, last_forms: bool = False,
                             books_must_save: bool = False, books_rung: bool = False,
                             nano_tools: _Schemas = None, low_tools: _Schemas = None,
                             tool_frames: _ToolFrames = None, unsent_start: bool = False) -> "ContextFitPlan":
@@ -200,7 +200,7 @@ class ContextFitPlan:
 
         ``context_measurement.measure_main_fit`` counts this candidate's messages and tools for its provider and
         reasoning effort, excluding the reply. Withholding an image can shrink the prepared input.
-        A requested saving alone does not establish pressure on held owner words or notes.
+        A requested saving alone does not establish pressure on held owner words or notes (``last_forms``: words by count, last of all).
         ``choose_level``: my forms at a restore (``FormReplay``): its walk or held note refit prices each cut with them.
         ``slack_tokens`` asks room beyond the measured or refused excess: memory and ordinary host forms may pay it,
         a whole-or-outline section never (``memory_floor._host_steps``).
@@ -299,7 +299,7 @@ class ContextFitPlan:
                                    if telling_floor and deficit > 0 and not refit else None), unsent_start=unsent_start,
                     ordinary_start=(unsent_start or resent_start) and not start_work and ordinary_text_start(
                         self.core, self.view_kind, self.start_nano_base),
-                    tellings_only=tellings_only,
+                    tellings_only=tellings_only, last_forms=last_forms,
                     carried_price=self.start_index_forms, priced_index_forms=rebound_price)
                 held_cost = contents[start][1].get("held_note_request_tokens") if contents else None
                 if books_must_save and not contents:  # a rejected trial does not select a mode or publish a view
@@ -885,7 +885,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                       running_limit: Optional[int] = None, books_must_save: bool = False, books_rung: bool = False,
                       nano_tools: _Schemas = None, low_tools: _Schemas = None, tool_frames: _ToolFrames = None,
                       unsent_start: bool = False, ordinary_start: bool = False, tellings_only: bool = False,
-                      choose_level: Optional[Callable] = None,
+                      choose_level: Optional[Callable] = None, last_forms: bool = False,
                       schema_reference=None, standing_pins: Optional[Tuple[str, ...]] = None,
                       charge_tool_schemas: bool = True, index_forms=None,
                       priced_index_forms: Optional[List[Any]] = None, cold_parts=None, carried_price=None
@@ -1067,7 +1067,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         forms = section_views(sections[mode], receipts) if forms is None else forms
         price = measure(mode, sent, forms)
         return view(mode, sent, forms, window, boundary, saving=owed(price, window, reserve), fixed=price,
-                    kept=None if kept is None else held, level=level,
+                    kept=None if kept is None else held, level=level, final=max(0, asked - slack) if last_forms and mode == "nano" else None,
                     start_saving=start_saving, telling_floor=telling_floor, request_limit=running_goal(window, reserve) if running or telling_floor else None)
 
     def spare(fit, forms):

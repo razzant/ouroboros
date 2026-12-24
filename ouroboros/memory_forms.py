@@ -496,11 +496,11 @@ def list_elements(snapshot):
 
 
 def last_forms(snapshot):
-    """What the window alone takes, one group after another, where it would else refuse a start (``take_last_forms``): my
+    """What a request takes last of all, one group after another, where it would else be refused (``take_last_forms``): my
     human's words by count, each beside a reader of every one. In order: the words a Project's root lists though they left
     the open conversation, and those of my other conversations, one line each; this room's that are shorter than their
-    address, into its range. Never what governs this work or came after my last reply, nor a quote on an account or a
-    telling across conversations (owner, 22 Dec 2026)."""
+    address, into its range. Never what governs this work, what came after my last reply in this room's open conversation,
+    or a quote on an account or a telling across conversations (owner, 22 Dec 2026)."""
     room, theirs = snapshot.room or {}, [key for key, data in conversations.source_index(snapshot).items() if data["owners"]]
     here = [("F7", r["address"]) for r in room.get("lane1", ()) if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
     return ([("F7", "told")] if told_by_count(room, {"F7": ("told",)}) else [],
