@@ -314,12 +314,16 @@ def _video_recovered(item: Dict[str, Any], later: Dict[str, Any], pending_create
     return _video_request_id(item.get("args")) == attempt
 
 
+def _listed(value: Any) -> list | None:
+    """A list argument as the call gave it: None where the log cut it, or where a refused call gave something else."""
+    cut = not isinstance(value, list) or any(isinstance(item, dict) and "_truncated" in item for item in value)
+    return None if cut else value
+
+
 def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
     """Lowercased file basenames declared in a write call's ``path`` and ``files[]``."""
     candidates = [args.get("path")]
-    candidates.extend(
-        (entry or {}).get("path") for entry in (args.get("files") or []) if isinstance(entry, dict)
-    )
+    candidates.extend(entry.get("path") for entry in _listed(args.get("files")) or [] if isinstance(entry, dict))
     return {
         pathlib.PurePath(str(candidate or "")).name.lower()
         for candidate in candidates
@@ -329,13 +333,14 @@ def _user_file_basenames(args: Dict[str, Any]) -> set[str]:
 
 # What a built-in call acts on, by argument name. The words a call carries are not here: a retry with corrected words is
 # the same act; nor is how much of it a call takes (a commit's ``paths``): a repair takes one file more. The second row
-# only tells two such things apart. A call addressed under any other name has an address this record does not know, and
+# only tells two such things apart, and which of a tool's acts was done to it: a comment closes no issue, an answer to
+# one reviewer is none to another. A call addressed under any other name has an address this record does not know, and
 # unknown equals nothing: a gap in the list loses a match, it never invents one.
-_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch",
+_ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "target", "number", "pr_number", "branch", "head",
                  "sha", "shas", "task_id", "task_ids", "run_id", "place_id", "destination", "project_id", "topic", "skill",
-                 "id", "service_id", "schedule_id", "source_id", "server", "key")
-_PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
-_ACT_ARGS = ("action", "method", "state", "event")  # one tool, several acts: a comment closes no issue, a look deletes none
+                 "id", "service_id", "schedule_id", "source_id", "server", "key", "route")
+_PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope", "action")
+_GITHUB_ACT_ARGS = ("method", "state", "event", "reply_to", "http_method", "graphql")
 _CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
 
 
@@ -352,28 +357,38 @@ def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
         return {}
     named = next((found for keys in (_ADDRESS_ARGS, _CREATED_ARGS)
                   if (found := {key: args[key] for key in keys if args.get(key) not in (None, "", [])})), {})
-    apart = _PLACE_ARGS if tool == "pr_merge" else _PLACE_ARGS + _ACT_ARGS  # a merge's method is only the way of it
-    return {**named, **{key: args[key] for key in apart if args.get(key) not in (None, "")}} if named else {}
+    apart = _PLACE_ARGS + (_GITHUB_ACT_ARGS if tool == "github_write" else ())
+    address = {**named, **{key: args[key] for key in apart if args.get(key) not in (None, "")}} if named else {}
+    return {} if any(isinstance(part, list) and _listed(part) is None for part in address.values()) else address
 
 
 def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """``(named, written)``: the files one call names for its effect and those its own receipt says stand as it left
     them, each beside the root it was named under. An editor names them in ``path``, ``files[]``, ``edits[]`` or its
-    patch, and none where the log cut that list or patch; a command, in its declared outputs, which carry no root."""
+    patch; a command, in its declared outputs, which stand in its own folder. A list the log cut names nothing."""
+    from ouroboros.tool_access_types import _ALL_ROOTS
     from ouroboros.tools.edit_ops import patch_target_paths
 
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     meta = call.get("tool_result_meta") if isinstance(call.get("tool_result_meta"), dict) else {}
-    where, paths = "", args.get("outputs") if isinstance(args.get("outputs"), list) else []
+    left: List[str] = []
     if str(call.get("tool") or "") in _ROOT_WRITE_TOOLS:
         root = meta.get("logical_root") or args.get("root") or "active_workspace"
-        where = "/".join(str(part) for part in (root, args.get("bucket"), args.get("skill_name")) if part)
-        rows = [row for key in ("files", "edits") for row in (args.get(key) or []) if isinstance(row, dict)]
-        paths = [] if any("_truncated" in row for row in rows) else [
-            args.get("path"), *(row.get("path") for row in rows), *patch_target_paths(str(args.get("patch") or ""))]
-    left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()]
-    if left and meta.get("resolved_root"):  # however the other call spelled the file
-        left += [f"{meta['resolved_root']}/{rel}" for rel in left]
+        lists = [_listed(args[key]) for key in ("files", "edits") if args.get(key) is not None]
+        paths = [] if None in lists else [
+            args.get("path"), *(row.get("path") for rows in lists for row in rows or () if isinstance(row, dict)),
+            *patch_target_paths(str(args.get("patch") or ""))]
+        left = [str(rel) for key in ("changed_paths", "unchanged_paths") for rel in meta.get(key) or ()]
+        if left and meta.get("resolved_root"):  # however the other call spelled the file
+            left += [f"{meta['resolved_root']}/{rel}" for rel in left]
+    else:
+        folder = str(args.get("cwd") or "").replace("\\", "/")
+        root, _, inside = folder.partition("/")
+        if root not in _ALL_ROOTS:
+            root, inside = "active_workspace", folder
+        paths = [posixpath.join(inside, path.strip().replace("\\", "/")) for path in _listed(args.get("outputs")) or []
+                 if isinstance(path, str) and path.strip()]
+    where = "/".join(str(part) for part in (root, args.get("bucket"), args.get("skill_name")) if part)
     named, written = ({(where, posixpath.normpath(path.strip().replace("\\", "/"))) for path in listed
                        if isinstance(path, str) and path.strip()} for listed in (paths, left))
     return named, written
@@ -535,12 +550,13 @@ def safety_overridden(llm_trace: Dict[str, Any]) -> bool:
 
 def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     calls = [item for item in (llm_trace.get("tool_calls") or []) if isinstance(item, dict)]
+    failed = any(item.get("is_error") for item in calls)  # a clean record compares nothing
     unresolved: List[Dict[str, Any]] = []
     recovered_items: List[Dict[str, Any]] = []
     cosmetic_items: List[Dict[str, Any]] = []
     ignored_items: List[Dict[str, Any]] = []
     policy_denials: List[Dict[str, Any]] = []
-    files, addresses, wholes = ([read(call) for call in calls] for read in (_call_files, _call_address, _whole_args))
+    files, addresses, wholes = ([read(call) for call in calls if failed] for read in (_call_files, _call_address, _whole_args))
     for idx, item in enumerate(calls):
         if item.get("status") == HOST_INTERRUPTED:
             ignored_items.append(_tool_error_record(item))  # neither a tool failure nor evidence of success
@@ -633,9 +649,10 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                     if (invocation := _video_wait_ended_invocation(later)) is not None:
                         ended_create_waits.add(invocation)
             if owed:
-                landed = _landed_files(later, *files[later_idx - 1], registered=registration)
-                owed = {(root, path) for root, path in owed
-                        if not any(path == there and (not root or not at or root == at) for at, there in landed)}
+                owed = owed - _landed_files(later, *files[later_idx - 1], registered=registration)
+                if not owed and not held and not video_error:  # by a call that itself failed on another file too
+                    recovered_by = later_idx
+                    break
             # The typed per-call fact that the mind's repeat let this call past Safety over a DANGEROUS reading
             # (``safety_overridden``) retires the hold whatever the tool then answered: a later failure or an unknown
             # delivery stays that call's own record. A SUSPICIOUS repeat carries no such fact.
@@ -659,11 +676,11 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 recovered = _video_recovered(item, later, pending_creates, ended_create_waits, refusal_proven)
             elif held:
                 recovered = later_tool == tool and held_identity is not None and held_identity == _held_call_identity(later)
-            else:  # every owed file, by whichever call left it; the same call again; the same address
+            else:  # the same call again; the same address
                 later_address = addresses[later_idx - 1]
                 again = later_tool == tool and (
                     bool(address) and address == later_address or wholes[idx] is not None and wholes[idx] == wholes[later_idx - 1])
-                recovered = names_files and not owed or again and (not registration or bool(later.get("artifact_registered")))
+                recovered = again and (not registration or bool(later.get("artifact_registered")))
                 indistinct = indistinct or later_tool == tool and not (names_files or address or later_address)
             if recovered:
                 recovered_by = later_idx

@@ -420,6 +420,13 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("github_write", method="comment", target=15, body="b")], "loud", id="another-issue"),
     pytest.param(_call("github_write", "error", method="comment", target=12, body="a"),
                  [_call("github_write", method="comment", target=12, body="b")], "recovered", id="same-issue-corrected-text"),
+    # Two reviewers asked on one pull request: an answer to one is none to the other.
+    pytest.param(_call("github_write", "error", method="comment", target=12, reply_to=107, body="a"),
+                 [_call("github_write", method="comment", target=12, reply_to=205, body="b")], "loud", id="another-thread"),
+    pytest.param(_call("github_write", "error", method="comment", target=12, reply_to=107, body="a"),
+                 [_call("github_write", method="comment", target=12, reply_to=107, body="b")], "recovered", id="same-thread"),
+    pytest.param(_call("github_write", "error", method="create_pr", head="fix", base="main", title="a"),
+                 [_call("github_write", method="create_pr", head="fix", base="main", title="b")], "recovered", id="same-new-pull-request"),
     # One tool, several acts on one thing: the comment that says a close was refused is no close.
     pytest.param(_call("github_write", "error", method="update", target=12, state="closed"),
                  [_call("github_write", method="comment", target=12, body="b")], "loud", id="refused-close-then-a-comment"),
@@ -480,7 +487,16 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
     pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
                  [_call("run_command", registered=True, cmd=["x"], cwd="app", outputs=["z.pdf"])], "loud", id="another-output"),
     pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
-                 [_call("run_script", registered=True, script="cp", outputs=["r.pdf"])], "recovered", id="same-output-registered"),
+                 [_call("run_script", registered=True, script="cp", cwd="app", outputs=["./r.pdf"])], "recovered",
+                 id="same-output-registered"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
+                 [_call("run_command", registered=True, cmd=["make"], cwd="site", outputs=["r.pdf"])], "loud",
+                 id="same-output-name-in-another-folder"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], cmd=["make"], cwd="user_files/out"),
+                 [_call("write_file", registered=True, root="user_files", path="out/r.pdf")], "recovered",
+                 id="same-output-by-an-editor"),
+    pytest.param(_call("run_command", "artifact_output_error", outputs=["a", {"_truncated": "... 1 more items"}], cmd=["x"]),
+                 [_call("run_command", registered=True, outputs=["a"], cmd=["y"])], "loud", id="outputs-the-log-cut"),
     pytest.param(_call("run_command", "artifact_output_error", outputs=["r.pdf"], **_MAKE),
                  [_call("write_file", path="r.pdf")], "loud", id="same-output-only-written"),
     pytest.param(_call("run_command", "non_zero_exit", exit_code=-9, **_MAKE),
@@ -513,6 +529,26 @@ def test_only_success_with_the_same_file_or_address_clears_an_error(failed, late
     assert len(found["recovered"]) + len(left) == 1
     if reading == "recovered":
         assert found["recovered"][0]["recovered_by_call_index"] == 1 + len(later)
+
+
+def test_a_repair_is_credited_to_the_call_that_made_it():
+    """The second batch failed on another file, but what the first still owed landed with it, not with the read after."""
+    first = _call("edit_batch", "error", meta={"changed_paths": ["a.py"]}, edits=_ABC[:2])
+    second = _call("edit_batch", "error", meta={"changed_paths": ["b.py"]}, edits=_ABC[1:])
+    for tail in ([], [_call("query_data", sql="select 1")]):
+        axis = derive_loop_outcome("Done.", {}, {"tool_calls": [first, second, *tail]})["outcome_axes"]["execution"]
+        assert [row["recovered_by_call_index"] for row in axis["recoveries"]] == [2], axis
+        assert len(axis["unresolved_tool_errors"]) == 1
+
+
+@pytest.mark.parametrize("wrong", [{"edits": 1}, {"files": 3}, {"files": ["a.py"]}, {"outputs": 5}])
+def test_a_refused_call_with_a_wrong_argument_breaks_no_record(wrong):
+    from ouroboros.post_task_synthesis import build_trace_summary
+
+    tool = "run_command" if "outputs" in wrong else "write_file" if "files" in wrong else "edit_batch"
+    for status in ("argument_error", "root_required_user_files"):
+        trace = {"tool_calls": [_call(tool, status, **wrong), _call("query_data", sql="select 1")]}
+        assert derive_loop_outcome("Done.", {}, trace)["outcome_axes"] and build_trace_summary(trace)
 
 
 def test_a_long_tail_of_failed_reads_never_hides_the_error_the_card_names():
