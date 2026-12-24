@@ -153,7 +153,11 @@ jobs:
         timeout-minutes: 300  # inside the job's, so that the evidence of a run cut here is still kept
         run: |
           set -f  # a name with a bracket or a star is a name
-          python scripts/run_tests.py --whose --defer-full --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
+          # These compare the text of every source with a list, so no import leads the selection to them. Of the 58 merges
+          # that broke something from 14 to 23 December, 6 broke one of them, seen only after the merge (owner's choice, 2026-12-24).
+          beside=(--test-reason "it reads every source as text, so no import leads to it")
+          for census in module_handle_extraction code_shape_facts persistence_inventory; do beside+=(--extra-test "tests/test_$census.py"); done
+          python scripts/run_tests.py --whose --defer-full "${beside[@]}" --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
       - name: Run the change's screens; what is red runs again, then on the starting commit
         if: ${{ matrix.leg == 'screens' }}
         timeout-minutes: 300

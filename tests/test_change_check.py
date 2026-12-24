@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -179,11 +180,12 @@ def test_a_changes_screens_run_and_answer_the_same_way(cli, capsys):
     assert FLOOR not in said and "2 Python tests ran, only the screens that name a changed file and the sentinels." in said
 
 
-def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests(cli, monkeypatch, capsys):
+def test_a_file_that_escalates_to_the_whole_suite_still_runs_its_own_tests_and_those_asked_beside_them(cli, monkeypatch, capsys):
     monkeypatch.setattr(test_selection, "_CUTOVER", {"leaf.py"})
     (cli.REPO / "leaf.py").write_text("value = 2\n", encoding="utf-8")
-    code, reds, said = _ask(cli, capsys, "--defer-full", "--base", "HEAD")
-    assert code == 1 and LEAF in reds["broken"] and "must not collect" not in said
+    beside = ("--extra-test", "tests/test_group.py", "--test-reason", "no import leads to it")  # as the workflow asks
+    code, reds, said = _ask(cli, capsys, "--defer-full", *beside, "--base", "HEAD")
+    assert code == 1 and {LEAF, "tests/test_group.py::TestGroup::test_in_it"} <= set(reds["broken"]) and "must not collect" not in said
     assert "NOT RUN HERE: the whole suite" in said and "leaf.py: body cutover/recovery changed" in said
 
 
@@ -252,3 +254,11 @@ def test_every_leg_asks_whose_a_red_is_against_the_same_base():
     runs = [step["run"] for step in STEPS["check"].values() if "run_tests.py" in step.get("run", "")]
     assert len(runs) == 2 and all('--whose' in run and '--base "$BASE"' in run and "$TESTS" in run for run in runs)
     assert "browser_select.py --base" in STEPS["plan"]["Name the starting commit and what to run"]["run"]
+
+
+def test_the_censuses_no_import_leads_to_run_beside_the_affected_tests():
+    (run,) = [step["run"] for step in STEPS["check"].values() if "--defer-full" in step.get("run", "")]
+    (named,) = re.findall(r"for census in ([\w ]+); do", run)
+    assert named.split() == ["module_handle_extraction", "code_shape_facts", "persistence_inventory"]
+    assert all((ROOT / f"tests/test_{census}.py").is_file() for census in named.split())  # a missing one would stop every check
+    assert '"${beside[@]}"' in run
