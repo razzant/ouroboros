@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import drive_pass, headless, maintenance, maintenance_jobs, store_import, task_custody, task_results
+from ouroboros import drive_pass, headless, maintenance, maintenance_jobs, store, store_import, task_custody, task_results
 from ouroboros.store import StoreBusy
 from supervisor import queue, queue_transitions, workers
 from tests._store_shared import seed_result
@@ -65,11 +65,11 @@ class _Child:
 
 
 @contextlib.contextmanager
-def _lane(root, *, closing=lambda: False):
+def _lane(root, *, closing=lambda: False, **started):
     """The lane's thread answering one child; the child's own end of the channel is the test's thread."""
     child, ended = _Child(), []
     lane = threading.Thread(target=lambda: ended.append(drive_pass.serve(
-        child, lambda process: process.signalled.set(), root=root, closing=closing)), daemon=True)
+        child, lambda process: process.signalled.set(), root=root, closing=closing, **started)), daemon=True)
     lane.start()
     child.lane, child.ended = lane, ended
     try:
@@ -90,7 +90,8 @@ def _settle(root, task, drive, server):
 def test_a_real_child_moves_what_ended_and_keeps_what_this_process_knows_to_live(root):
     from tests.test_evidence_packs import REPO
 
-    done = _finished(root, "done")
+    done, read = _finished(root, "done"), _finished(root, "read")
+    task_results.write_task_result(read, "read", "completed", ts=OLD)  # a store of its own, which this process reads
     works = _finished(root, "works")
     helper = _finished(root, "helper", root_task_id="lead", parent_task_id="lead")
     seed_result(root, "lead", {"status": "completed", "ts": OLD})
@@ -102,12 +103,14 @@ def test_a_real_child_moves_what_ended_and_keeps_what_this_process_knows_to_live
     lanes.trash._owed = False
     assert not lanes.drives.owed(), "only the reconcile sweep asks for a pass"
     lanes.request(lane=drive_pass.LANE)
-    assert lanes.drives.tick(root, REPO, owed_only=True)
-    lanes.drives._thread.join(240)
+    with store.open_store(read, write=False):  # a lease of this process, unseen by the child's own pool
+        assert lanes.drives.tick(root, REPO, owed_only=True)
+        lanes.drives._thread.join(240)
     assert not lanes.drives._thread.is_alive() and lanes.live_children() == []
-    assert not done.exists() and works.is_dir() and helper.is_dir()
+    assert not done.exists() and works.is_dir() and helper.is_dir() and read.is_dir()
     row = maintenance_jobs.job(root, "drive_settlement")
-    assert row["released"] == 1 and [(hold["class"], hold["count"]) for hold in row["holds"]] == [("related_work_active", 2)], row
+    assert row["released"] == 1 and [(hold["class"], hold["count"]) for hold in row["holds"]] == [
+        ("related_work_active", 2), ("store_busy", 1)], row
     events = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     [event] = [entry for entry in events if entry["type"] == "headless_task_drive_prune"]
     assert [entry["task_id"] for entry in event["report"]["headless"]["pruned"]] == ["done"]
@@ -119,7 +122,7 @@ def test_a_real_child_moves_what_ended_and_keeps_what_this_process_knows_to_live
     lanes.request(lane=drive_pass.LANE)
     assert lanes.drives.tick(root, REPO, owed_only=True)
     lanes.drives._thread.join(240)
-    assert not works.exists() and not helper.exists(), "nothing kept them once this process said so"
+    assert not any(drive.exists() for drive in (works, helper, read)), "nothing kept them once this process let go"
 
 
 def _nothing(_root):
@@ -178,6 +181,23 @@ def test_the_lock_is_the_lanes_between_enter_and_leave(root):
             assert server("another") is None, "nothing is read from the store under it"
         assert queue._queue_lock.acquire(timeout=10)
         queue._queue_lock.release()
+
+
+@pytest.mark.parametrize("vanishes", [False, True])
+def test_the_server_opens_no_store_of_a_drive_about_to_move(root, vanishes):
+    drive = _finished(root, "helper")
+    task_results.write_task_result(drive, "helper", "completed", ts=OLD)
+    with _lane(root) as (child, server):
+        server._ask("drain", base=str(drive.parent))
+        with pytest.raises(StoreBusy):
+            task_results.load_task_result(drive, "helper", strict=True)
+        if vanishes:
+            child.questions.close()
+            child.gone.set()
+            child.lane.join(30)
+        else:
+            server._ask("undrain")
+        assert task_results.load_task_result(drive, "helper", strict=True)["status"] == "completed"
 
 
 @pytest.mark.parametrize("end", ["it vanishes", "it keeps the lock"])
@@ -242,6 +262,130 @@ def test_a_child_that_was_asked_to_end_is_no_failure(root):
     assert "last_error" not in (maintenance_jobs.job(root, "drive_settlement") or {})
 
 
+def test_a_generation_that_closes_between_two_answers_ends_its_child(root):
+    stopping = []
+    with _lane(root, closing=lambda: bool(stopping)) as (child, server):
+        assert server("helper") is False and not child.signalled.wait(1.5)
+        stopping.append(True)  # the child copies, or checks under the lock: it asks nothing now
+        assert child.signalled.wait(30)
+
+
+def test_a_pass_ends_when_the_owner_changes_how_long_works_are_kept(root, monkeypatch):
+    """The child has the days it was started with: a longer wait chosen meanwhile must reach the drives it has not moved."""
+    from ouroboros.retention import get_gc_retention_days
+
+    monkeypatch.setenv("OUROBOROS_GC_RETENTION_DAYS", "1")
+    drive = _finished(root, "helper")
+    with _lane(root, days=get_gc_retention_days()) as (child, server):
+        assert server("helper") is False and not server.over() and not child.signalled.is_set()
+        monkeypatch.setenv("OUROBOROS_GC_RETENTION_DAYS", "7")
+        assert _settle(root, "helper", drive, server)["reason"] == "generation_closed" and drive.is_dir() and server.over()
+        assert child.signalled.wait(30), "nor may it go on where it asks nothing"
+        child.gone.set()
+        child.lane.join(30)
+    assert "last_error" not in (maintenance_jobs.job(root, "drive_settlement") or {}), "asked to end: no failure"
+
+
+def test_a_question_too_long_for_the_channel_holds_its_own_drive_alone(root, monkeypatch):
+    held, done = (_finished(root, name, root_task_id=tree, parent_task_id=tree) for name, tree in (("a", "wide"), ("b", "lead")))
+    seed_result(root, "lead", {"status": "completed", "ts": OLD})
+    seed_result(root, "wide", {"status": "completed", "ts": OLD, "superseded_by": "x" * 3000})
+    monkeypatch.setattr(drive_pass, "LINE_BYTES", 2500)
+    with _lane(root) as (_child, server):
+        drive_pass.run_pass(root, live=server, guard=server.guard, stop=server.over)
+    assert held.is_dir() and not done.exists()
+
+
+def test_a_pass_that_failed_is_owed_until_one_ends(root):
+    (root / "task_drives").mkdir()
+    task_results.write_task_result(root, "first", "completed", result="the terminal-write counter begins")
+    drive_pass.run_pass(root)
+    drive_pass.run_pass(root)
+    assert maintenance.due(root, lane=drive_pass.LANE) == [], "both layouts rest"
+    task_results.write_task_result(root, "answered", "completed", result="a message of the owner's, answered")
+    assert maintenance.due(root, lane=drive_pass.LANE) == [], "a work without a drive starts no process"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("ouroboros.task_store.DRIVE_RETENTION_BATCH", 0)
+        assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"], "many of them do: a pass records its place"
+    (root / "task_drives" / "worked").mkdir()
+    task_results.write_task_result(root, "worked", "completed", result="done")
+    assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"]
+    drive_pass.run_pass(root)
+    drive_pass.run_pass(root)
+    assert maintenance.due(root, lane=drive_pass.LANE) == [], "it is young: its day is recorded"
+    maintenance_jobs.record_threw(root, "drive_settlement", drive_pass.DrivePassInterrupted("its report was lost"))
+    assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"]
+    assert maintenance.run_job(root, "drive_settlement") == {"state": "done", "items": 0}
+    assert "last_error" not in maintenance_jobs.job(root, "drive_settlement")
+    assert maintenance.due(root, lane=drive_pass.LANE) == []
+
+
+def test_every_job_run_by_hand_leaves_the_pass_to_the_process_that_can_prove_a_work_dead(root, monkeypatch):
+    drive = _finished(root, "done")
+    monkeypatch.setattr(queue, "INITIALIZED", False)
+    maintenance_jobs.record(root, "drive_settlement", state="done", holds=[], cursor={"headless": "lead/one"})
+    before = maintenance_jobs.job(root, "drive_settlement")
+    assert "drive_settlement" not in maintenance.run(root)["jobs"]
+    assert maintenance_jobs.job(root, "drive_settlement") == before and drive.is_dir()
+
+
+def test_a_wait_that_breaks_off_is_no_exit(root, monkeypatch):
+    broken = [OSError("lost wait"), OSError("lost again")]
+    with _lane(root) as (child, server):
+        real = child.wait
+        monkeypatch.setattr(child, "wait", lambda: (_ for _ in ()).throw(broken.pop()) if broken else real(), raising=False)
+        server._ask("enter")
+        child.questions.close()
+        assert not queue._queue_lock.acquire(timeout=1.5) and not broken, "given back though the child may still be running"
+        child.gone.set()
+        assert queue._queue_lock.acquire(timeout=30)
+        queue._queue_lock.release()
+
+
+def test_a_family_of_any_size_is_asked_in_parts(root, monkeypatch):
+    """Each part is one line within the bound; a row beyond the family that two parts read keeps its first reading."""
+    monkeypatch.setattr(drive_pass, "FAMILY_ROWS", 2)
+    names = ["lead", *(f"helper-{index}" for index in range(4))]
+    for name in names:
+        seed_result(root, name, {"status": "completed", "ts": OLD, **({} if name == "lead" else {"root_task_id": "lead", "parent_task_id": "lead"})})
+    queue.RUNNING["helper-3"] = {"task": {"id": "helper-3"}}
+    with _lane(root) as (_child, server):
+        asked, real = [], server._ask
+        monkeypatch.setattr(server, "_ask", lambda what, **facts: asked.append(what) or real(what, **facts))
+        rows = {name: task_results.load_task_result(root, name, strict=True, signed=True) for name in names}
+        alive, outside = server.family(rows)
+    assert asked == ["family"] * 3 and outside == {}
+    assert alive == {**dict.fromkeys(names, False), "helper-3": True}
+
+
+def test_a_second_grant_is_refused(root):
+    """The queue lock is reentrant for the lane's thread: a second ``enter`` would need two ends, and gets one."""
+    with _lane(root) as (_child, server):
+        with server.guard():
+            with pytest.raises(RuntimeError, match="already"):
+                server._ask("enter")
+        assert queue._queue_lock.acquire(timeout=10)
+        queue._queue_lock.release()
+
+
+def test_a_look_that_fails_is_seen_and_a_damaged_rest_is_walked_again(root, monkeypatch):
+    from ouroboros import drive_pruning
+
+    _finished(root, "done")
+    maintenance_jobs.record(root, "drive_settlement", rest={"headless": "torn", "direct": {}})
+    assert maintenance.due(root, lane=drive_pass.LANE) == ["drive_settlement"]
+
+    def fails(*_args):
+        raise ValueError("no basis")
+
+    monkeypatch.setattr(drive_pruning, "layout_basis", fails)
+    lane = maintenance.MaintenanceChild(drive_pass.LANE)
+    lane.request()
+    assert lane.tick(root, Path.cwd(), owed_only=True)
+    lane._thread.join(60)
+    assert maintenance_jobs.job(root, "drive_settlement")["last_error"]["class"] == "ValueError"
+
+
 def test_a_child_that_cannot_start_is_seen_where_a_pass_that_threw_is(root, monkeypatch):
     def refused(*_args, **_kwargs):
         raise OSError("no more processes")
@@ -286,14 +430,14 @@ def test_a_server_that_is_gone_ends_the_pass_wherever_it_stands(root):
     with _lane(root) as (child, _server):
         assert _settle(root, "helper", drive, Dying(child.answers, child.questions))["status"] == "removed"
     whole = list(asked)
-    assert whole.count("enter") == 1 and whole[whole.index("enter"):] == ["enter", "leave"], "the lock's one answer says it all"
+    assert whole.count("enter") == 1 and whole[whole.index("enter"):] == ["enter", "leave", "undrain"], "the lock's one answer says it all"
     for limit in range(len(whole)):
         asked.clear()
         drive = _finished(root, "helper", root_task_id="lead", parent_task_id="lead")
         with _lane(root) as (child, _server):
             with pytest.raises(SystemExit):
                 _settle(root, "helper", drive, Dying(child.answers, child.questions))
-        assert drive.exists() or limit == len(whole) - 1, f"moved without {whole[limit]}"
+        assert drive.exists() or limit > whole.index("enter"), f"moved without {whole[limit]}"
         task_custody.shutil.rmtree(drive.parent, ignore_errors=True)
 
 
@@ -367,6 +511,38 @@ def test_a_row_beyond_the_family_that_the_probe_read_is_compared_at_the_barrier(
     late.clear()
     with _lane(root) as (_child, server):
         assert _settle(root, "helper", drive, server)["status"] == "removed"
+
+
+def test_a_relative_the_probe_read_before_the_family_named_it_is_compared_too(root, monkeypatch):
+    """The server's probe reads the sibling for the helper; a write comes; the family then reads the sibling as it is now.
+    The helper's verdict rests on the older row."""
+    drive = _finished(root, "helper", root_task_id="lead", parent_task_id="lead")
+    for relative, links in (("lead", {}), ("sibling", {"root_task_id": "lead", "parent_task_id": "lead"})):
+        seed_result(root, relative, {"status": "completed", "ts": OLD, **links})
+    real, writes = queue_transitions.task_settlement_liveness, [None]
+
+    def probe(task, *, ownership=None):
+        if ownership is not None and task == "helper" and "sibling" not in ownership.stamps:
+            ownership.load("sibling")
+            if writes:
+                writes.pop()
+                task_results.write_task_result(root, "sibling", "completed", note="late")
+        return real(task, ownership=ownership)
+
+    monkeypatch.setattr(queue, "task_settlement_liveness", probe)
+    with _lane(root) as (_child, server):
+        assert _settle(root, "helper", drive, server)["reason"] == "canonical_changed" and drive.is_dir()
+        assert _settle(root, "helper", drive, server)["status"] == "removed", "the next attempt reads them all anew"
+
+
+@pytest.mark.parametrize("ending", [b'{"status":"completed","jobs":{}}', b'{"status":"over","jobs":{}}\n'], ids=["cut", "unknown"])
+def test_a_report_that_is_none_is_a_failure(root, ending):
+    with _lane(root) as (child, _server):
+        child.questions.write(ending)
+        child.questions.close()
+        child.gone.set()
+        child.lane.join(30)
+    assert maintenance_jobs.job(root, "drive_settlement")["last_error"]["class"] == "DrivePassInterrupted"
 
 
 def test_what_the_pass_logs_reaches_the_servers_log(root, caplog):

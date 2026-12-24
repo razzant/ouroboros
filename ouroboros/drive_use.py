@@ -742,7 +742,7 @@ class DriveUse:
                     proof.scopes.get(path) != stamp for path, stamp in first.scopes.items() if path not in first.shared):
                 return Use(reason=PROCESS_PENDING)
             if self.moving and self.server is not None:
-                self.server.about_to_move(drive, occupants, proof)
+                self.server.about_to_move(occupants, proof)
             return proof
         except (OSError, ValueError, TypeError, AttributeError, KeyError, StoreError) as exc:
             return Use(reason="store_busy" if isinstance(exc, StoreBusy) else PROCESS_UNKNOWN)
@@ -863,7 +863,8 @@ class DriveUse:
                 or signatures(self.root, proof.stamps, tree_ids=proof.trees, txn=txn) != proof.stamps):
             return "canonical_changed"
         if beyond := self._outside if self._ownership is None else self._ownership.stamps:
-            extra = beyond.keys() - proof.stamps.keys()  # review control links can address outside the family
+            # Review control links can address outside the family; a row read there before the family named it counts as read.
+            extra = [task for task, stamp in beyond.items() if task not in proof.stamps or proof.stamps[task] != stamp]
             latest = signatures(self.root, extra, txn=txn)
             if any(latest.get(task) != beyond[task] for task in extra):
                 return "canonical_changed"

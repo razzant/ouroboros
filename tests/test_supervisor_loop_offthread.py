@@ -23,6 +23,7 @@ re-read before every step. Every guard below is pinned in both directions.
 from __future__ import annotations
 
 import os
+import pathlib
 import threading
 import time
 from types import SimpleNamespace
@@ -913,6 +914,9 @@ def test_a_slow_reconcile_block_never_holds_the_loop_tick(quiet_tick, monkeypatc
         return 2
 
     _quiet_reconcile_steps(monkeypatch, sm, done, heal=slow_heal)
+    left = pathlib.Path(sm.DATA_DIR) / "state" / "custody_staging" / "gone-0123456789ab"
+    left.mkdir(parents=True)
+    os.utime(left, (1, 1))
     marker = [0.0]
     try:
         started = time.monotonic()
@@ -936,6 +940,7 @@ def test_a_slow_reconcile_block_never_holds_the_loop_tick(quiet_tick, monkeypatc
     from ouroboros import maintenance
 
     assert maintenance.child.drives._owed, "the pass over finished drives is a lane's, asked for at the end of each block"
+    assert not left.exists(), "staging a killed settlement left goes by its age, whatever the layouts rest on"
 
 
 def test_history_sized_steps_stay_off_the_cancel_sweep(quiet_tick, monkeypatch):

@@ -55,11 +55,21 @@ def _rests(rest: Dict[str, Any], basis: Dict[str, Any], cutoff: float) -> bool:
 
 
 def layout_at_rest(parent: pathlib.Path, base: pathlib.Path, rest: Dict[str, Any]) -> bool:
-    """Whether a pass over this layout would find nothing to do, from its inputs alone (no listing)."""
+    """Whether a pass over this layout would find nothing to do, from its inputs alone (no listing): rows written terminal
+    elsewhere (every answered message is one) cost one indexed read, not a pass, until so many of them have gathered
+    that a pass should record how far it looked."""
     from ouroboros.retention import age_cutoff
+    from ouroboros.task_store import DRIVE_RETENTION_BATCH
 
+    if not base.is_dir():
+        return True
     days = _resolve_retention_days(None)
-    return not base.is_dir() or _rests(rest, layout_basis(parent, base, days), age_cutoff(days, None))
+    basis, cutoff = layout_basis(parent, base, days), age_cutoff(days, None)
+    if (_moved_inputs(rest.get("basis"), basis) == {"terminal"}
+            and int(basis["terminal"] or 0) - rest["basis"]["terminal"] <= DRIVE_RETENTION_BATCH
+            and not _changed_drives(base, parent, rest["basis"]["terminal"])):
+        basis = rest["basis"]
+    return _rests(rest, basis, cutoff)
 
 
 def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:

@@ -9,7 +9,8 @@ over its own stdin and stdout, one JSON line a question and one an answer:
 - ``live`` (one work), ``family`` (the works of a family, with the signed rows the child read) and ``queued``: the
   supervisor's probe and the queue's memory;
 - ``words``: closes a work's unanswered owner words, a receipt only the queue's own process may write;
-- ``release``: closes that process's cached store handles under a drive about to move;
+- ``drain`` and ``undrain``: that process closes its cached store handles under a drive about to move and opens none there
+  until its move or refusal, as this one does (a handle in use there refuses the move: ``store_busy``);
 - ``enter`` and ``leave``: the queue lock, which the lane's thread holds for the child between the two; taking it answers
   what the drive's last checks ask. A child that ends meanwhile, or keeps it past ``HOLD_SEC``, is ended, and the lock is
   given back only after its exit: a process that is gone moves nothing.
@@ -33,7 +34,8 @@ from typing import Any, BinaryIO, Callable, Dict, Iterator, Optional, Tuple
 log = logging.getLogger(__name__)
 NAME, LANE = "drive_settlement", "drives"
 HOLD_SEC = 60.0  # a child that keeps the queue lock this long hangs, and is ended: its last checks take well under a second
-LINE_BYTES = 16 * 1024 * 1024  # one question or answer: a family's signed rows are the largest
+LINE_BYTES = 16 * 1024 * 1024  # one question or answer: the signed rows of a family are the largest ...
+FAMILY_ROWS = 256  # ... a thousand works' in several questions
 
 
 # ---- the pass --------------------------------------------------------------------------------
@@ -62,10 +64,14 @@ def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _rests_of(row: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}
+
+
 def run_pass(root: Any, *, live: Any = None, guard: Any = None, stop: Callable[[], bool] = lambda: False) -> int:
     """Settle terminal child and direct drives past retention (consider cancelled helpers early) through
     ``task_custody.settle_child_drive``, at most ``DRIVE_SETTLEMENTS_PER_PASS`` attempts per layout and pass, continuing
-    from the previous pass's cursor; crashed-settlement staging is swept first. Returns how many drives left. LIVE is the
+    from the previous pass's cursor. Returns how many drives left. LIVE is the
     supervisor's probe and GUARD its ownership interlock: this process's own, unless the pass runs apart from the queue
     (``QueueServer``). The cursor and each layout's rest (``drive_pruning.layout_basis``: the layout directory, the
     terminal-write counter, the server generation, the retention setting, the release, plus the earliest retention instant
@@ -80,15 +86,13 @@ def run_pass(root: Any, *, live: Any = None, guard: Any = None, stop: Callable[[
     from ouroboros.headless import (DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR,
                                     prune_headless_task_drives, prune_task_drives)
     from ouroboros.drive_pruning import forget_arrivals
-    from ouroboros.task_custody import sweep_custody_leftovers
     from supervisor.queue import task_settlement_interlock, task_settlement_liveness
 
     root = pathlib.Path(root)
     live, guard = live or task_settlement_liveness, guard or (lambda: task_settlement_interlock(stop=stop))
-    sweep_custody_leftovers(root)
     row = maintenance_jobs.job(root, NAME) or {}
     cursors = {key: str(value or "") for key, value in (row.get("cursor") or {}).items()}
-    rests = {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}
+    rests = _rests_of(row)
     before = json.dumps([cursors, rests], sort_keys=True)
     legacy = row.get("retained")  # an older body kept the verdicts on this row: they move to their own once
     loaded: Dict[str, Any] = {"map": dict(legacy), "before": ""} if isinstance(legacy, dict) else {}
@@ -149,16 +153,21 @@ def run_pass(root: Any, *, live: Any = None, guard: Any = None, stop: Callable[[
 class QueueServer:
     """The process that serves the queue, as the pass's child asks it: the pass's ``live`` probe, and its ``guard``."""
 
+    _NOTHING: Dict[str, Any] = {"occupants": [], "trees": [], "family": []}
+
     def __init__(self, answers: BinaryIO, questions: BinaryIO) -> None:
         self._answers, self._questions, self._parent = answers, questions, os.getppid()
         # As the last answer said: its generation is closing, and the start's import of inherited process records still
         # runs. Before the first one, nothing says that import has ended.
         self.closing, self.importing = False, True
-        self._last: Dict[str, Any] = {}  # what the last checks of the drive about to move will ask ...
+        self._last: Dict[str, Any] = dict(self._NOTHING)  # what the last checks of the drive about to move will ask ...
         self._held: Optional[Dict[str, Any]] = None  # ... and what was said of it as the lock was taken
 
     def _say(self, message: Dict[str, Any]) -> None:
-        self._questions.write(json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n")
+        line = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(line) > LINE_BYTES:  # the server would end the pass over it, each time at the same drive: that drive waits alone
+            raise ValueError(f"a question of {len(line)} bytes")
+        self._questions.write(line)
         self._questions.flush()
 
     def _ask(self, what: str, **facts: Any) -> Any:
@@ -181,7 +190,9 @@ class QueueServer:
 
     def over(self) -> bool:
         """The pass's ``stop``, asked again right before each move: the server closes, or is gone. A server that dies once it
-        gave its lock says nothing more, but an orphan has another parent at once (on Windows its Job ends the child)."""
+        gave its lock says nothing more, but an orphan has another parent at once. (Windows keeps the old number. There, and
+        in the instant after this look, the store's write lock is what a next server waits for: it is held through the
+        move, and every way to put this family to work again writes a row.)"""
         return self.closing or os.getppid() != self._parent
 
     def __call__(self, task_id: str) -> Optional[bool]:
@@ -191,9 +202,13 @@ class QueueServer:
 
     def family(self, rows: Dict[str, tuple]) -> Tuple[Dict[str, Optional[bool]], Dict[str, tuple]]:
         """``{task: liveness}`` of these works by the rows read here, and the stamps of other rows the probe read."""
-        said = self._ask("family", rows=rows)
-        return ({**dict.fromkeys(rows, False), **said["alive"]},
-                {task: tuple(stamp) if stamp is not None else None for task, stamp in said["outside"].items()})
+        alive: Dict[str, Optional[bool]] = dict.fromkeys(rows, False)
+        outside: Dict[str, Any] = {}
+        for start in range(0, len(rows), FAMILY_ROWS):
+            said = self._ask("family", rows=dict(list(rows.items())[start:start + FAMILY_ROWS]))
+            alive.update(said["alive"])
+            outside = {**said["outside"], **outside}  # the first reading of a row stands
+        return alive, {task: tuple(stamp) if stamp is not None else None for task, stamp in outside.items()}
 
     def queued(self, trees: Any, tasks: Any, fresh: bool) -> bool:
         trees, tasks = sorted(trees), sorted(tasks)
@@ -204,12 +219,20 @@ class QueueServer:
     def words(self, task_id: str) -> Optional[int]:
         return self._ask("words", task=str(task_id))
 
-    def about_to_move(self, drive: pathlib.Path, occupants: Any, proof: Any) -> None:
-        """A move of DRIVE is proven. The server closes its cached store handles there: one left open keeps the write-ahead
-        log this process has to see folded. What the drive's last checks will ask is kept, so that taking the lock answers
-        it: everybody else waits for each question more, and none is asked with the store's own write lock in hand."""
+    def about_to_move(self, occupants: Any, proof: Any) -> None:
+        """What the last checks of a proven move will ask, kept so that taking the lock answers it: everybody else waits for
+        each question more, and none is asked with the store's own write lock in hand."""
         self._last = {"occupants": list(occupants), "trees": sorted(proof.trees), "family": sorted(proof.stamps)}
-        self._ask("release", drive=str(drive))
+
+    @contextlib.contextmanager
+    def drained(self, base: pathlib.Path) -> Iterator[None]:
+        """The server's half of ``store_connections.drained_connections_under``: its pool is its own. Entered before the
+        mover looks at the store: a handle idling there keeps open the write-ahead log this process has to see folded."""
+        self._ask("drain", base=str(base))
+        try:
+            yield
+        finally:
+            self._ask("undrain")
 
     @contextlib.contextmanager
     def guard(self) -> Iterator[bool]:
@@ -217,7 +240,7 @@ class QueueServer:
         try:
             yield self._held["allowed"]
         finally:
-            self._held = None
+            self._held, self._last = None, dict(self._NOTHING)
             self._ask("leave")
 
     def report(self, line: str) -> None:
@@ -253,19 +276,24 @@ def attach() -> QueueServer:
     return _SERVER
 
 
-def due(root: pathlib.Path, row: Dict[str, Any], _facts: Any, _child: bool) -> bool:
-    """A layout of drives does not rest (``drive_pruning.layout_at_rest``: its inputs alone, no listing)."""
+def due(root: pathlib.Path, row: Dict[str, Any], _facts: Any, child: bool) -> bool:
+    """A layout of drives does not rest (``drive_pruning.layout_at_rest``: its inputs alone, no listing), or the last pass
+    failed: only one that ends clears that. A process that neither serves the queue nor has one to ask (every job, run by
+    hand) could prove nothing dead: it leaves the pass, and what the last one found, alone."""
     from ouroboros.drive_pruning import HEADLESS_TASKS_DIR, TASK_DRIVES_DIR, layout_at_rest
+    from supervisor.queue import owns_live_queue
 
-    rests = row.get("rest") or {}
-    return not all(layout_at_rest(root, root / base, rests.get(key) or {})
-                   for key, base in (("headless", HEADLESS_TASKS_DIR), ("direct", TASK_DRIVES_DIR)))
+    if child and _SERVER is None and not owns_live_queue(root):
+        return False
+    rests = _rests_of(row)
+    return "last_error" in row or not all(layout_at_rest(root, root / base, rests.get(key, {})) for key, base in (
+        ("headless", HEADLESS_TASKS_DIR), ("direct", TASK_DRIVES_DIR)))
 
 
-def run(root: pathlib.Path, _should_stop: Callable[[], bool]) -> Dict[str, Any]:
+def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     server = _SERVER
-    moved = run_pass(root) if server is None else run_pass(
-        root, live=server, guard=server.guard, stop=server.over)
+    moved = run_pass(root, stop=should_stop) if server is None else run_pass(
+        root, live=server, guard=server.guard, stop=lambda: should_stop() or server.over())
     return {"state": "done", "items": moved}
 
 
@@ -297,15 +325,17 @@ class _Asked:
         self._root, self.closing = root, closing
         self._live, self._use = task_settlement_liveness, DriveUse(root, task_settlement_liveness)
         self._lock: Optional[contextlib.ExitStack] = None
+        self._drained: Optional[contextlib.ExitStack] = None
         self._since: Optional[float] = None  # when the child was given the lock it has now
         self._over = threading.Event()
         threading.Thread(target=self._watch, args=(functools.partial(signal, process),), name="drive-pass-watch",
                          daemon=True).start()
 
     def _watch(self, end: Callable[[], None]) -> None:
+        """End a child that hangs with the lock, and one whose generation closed: between two answers it cannot see that."""
         while not self._over.wait(min(1.0, HOLD_SEC)):
             since = self._since
-            if since is not None and time.monotonic() - since > HOLD_SEC:
+            if self.closing() or since is not None and time.monotonic() - since > HOLD_SEC:
                 end()
 
     def live(self, task: str) -> Optional[bool]:
@@ -343,15 +373,26 @@ class _Asked:
             return None  # a bus this process is taking down proves no answer absent: owed, the next generation's pass asks
         return settle_unanswered_owner_words(self._root, task, bridge=try_get_bridge())  # open surfaces see it at once
 
-    def release(self, drive: str) -> None:
-        from ouroboros.store_connections import close_connections_under
+    def drain(self, base: str) -> None:
+        from ouroboros.store_connections import drained_connections_under
 
-        close_connections_under(pathlib.Path(drive), idle_only=True)
+        if self._drained is not None:
+            raise ValueError("another drive's handles are still kept out")
+        with contextlib.ExitStack() as entering:
+            entering.enter_context(drained_connections_under(pathlib.Path(base)))
+            self._drained = entering.pop_all()
+
+    def undrain(self) -> None:
+        held, self._drained = self._drained, None
+        if held is not None:
+            held.close()
 
     def enter(self, occupants: Any = (), trees: Any = (), family: Any = ()) -> Dict[str, Any]:
         """Take the queue lock for the child, and say under it what its drive's last checks ask of this process."""
         from supervisor.queue import task_settlement_interlock
 
+        if self._lock is not None:
+            raise ValueError("the child has the queue lock already")  # a second grant would outlive the one ``leave``
         with contextlib.ExitStack() as entering:
             allowed = entering.enter_context(task_settlement_interlock(stop=self.closing))
             entering.callback(setattr, self, "_since", None)
@@ -367,24 +408,45 @@ class _Asked:
             held.close()
 
     def close(self) -> None:
-        self.leave()
-        self._over.set()
+        try:
+            self.leave()
+        finally:
+            self.undrain()
+            self._over.set()
 
 
-_ASKED = frozenset({"live", "family", "queued", "words", "release", "enter", "leave"})
+def _gone(process: Any) -> int:
+    """The child's exit code, once it has one: whatever breaks the wait off is no exit, and the queue lock may hang on it."""
+    pause = 0.5
+    while True:
+        try:
+            return process.wait()
+        except Exception:
+            pause = min(60.0, pause * 2)
+            log.warning("Drive pass: the end of its child %s could not be read yet", getattr(process, "pid", "?"), exc_info=True)
+            time.sleep(pause)
 
 
-def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, closing: Callable[[], bool]) -> Tuple[bytes, int]:
+_ASKED = frozenset({"live", "family", "queued", "words", "drain", "undrain", "enter", "leave"})
+
+
+def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, closing: Callable[[], bool],
+          days: Optional[int] = None) -> Tuple[bytes, int]:
     """Answer the lane's child until its report: ``read_job_report``'s sibling for a child that asks while it works. A torn,
     stray or oversized line ends the child, and what it was moving stays as its last finished step left it. A child that
-    ended without a report, unasked, is a fact on the job's row, as a pass that threw is (Dashboard -> Storage)."""
+    ended without a report, unasked, is a fact on the job's row, as a pass that threw is (Dashboard -> Storage). DAYS is the
+    retention the child was started with, a copy in its environment: once the owner's setting is another, its pass is over
+    and the next one starts with that."""
     from ouroboros import maintenance_jobs
+    from ouroboros.maintenance import _report_fields
     from ouroboros.owned_shutdown import inherited_import_running
+    from ouroboros.retention import get_gc_retention_days
     from ouroboros.startup_historical_audit import read_job_lines
     from ouroboros.store import StoreBusy
 
     ended, report = _CLOSING, [b""]
-    asked = _Asked(process, signal, root, lambda: closing() or ended())
+    asked = _Asked(process, signal, root,
+                   lambda: closing() or ended() or days is not None and get_gc_retention_days() != days)
 
     def heard(raw: bytes) -> None:
         message = json.loads(raw)
@@ -394,7 +456,7 @@ def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, cl
             log.log(int(message["log"][0]), "Drive pass: %s", message["log"][1])
             return
         if "status" in message:
-            report[0] = raw
+            report[0] = raw if raw.endswith(b"\n") else b""
             return
         what = message.pop("ask", None)
         if what not in _ASKED:
@@ -415,12 +477,15 @@ def serve(process: Any, signal: Callable[[Any], None], *, root: pathlib.Path, cl
         exit_code = read_job_lines(process, heard, signal, line_bytes=LINE_BYTES)
     except Exception:  # the child is gone, or what it wrote is no line of this channel
         log.debug("Drive pass channel ended early", exc_info=True)
-        signal(process)
-        exit_code = process.wait()
+        report[0] = b""
+        with contextlib.suppress(Exception):
+            signal(process)
+        exit_code = _gone(process)
     finally:
         asked.close()  # it has exited: nothing it began under the lock can go on
         with contextlib.suppress(OSError):
             process.stdin.close()
-    if not report[0] and not asked.closing():
+    fields = _report_fields(report[0])
+    if not (asked.closing() or fields and (fields["status"] != "failed" or NAME in fields["jobs"])):
         maintenance_jobs.record_threw(root, NAME, DrivePassInterrupted(f"exit {exit_code}"))
     return report[0], exit_code

@@ -438,6 +438,7 @@ def _setup_job(name, data, monkeypatch):
     elif name == "drive_settlement":
         from tests._store_shared import seed_result
 
+        monkeypatch.setattr("supervisor.queue.owns_live_queue", lambda _root: True)
         monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
         drive = data / "task_drives" / "ended"
         drive.mkdir(parents=True)

@@ -800,6 +800,8 @@ class MaintenanceChild:
                     with maintenance_jobs.lock_observation() as observed, store.acquisition_budget(0):
                         names = due(data_root, **select)
                 except Exception as exc:
+                    if lane == drive_pass.LANE and not _contention(exc):
+                        maintenance_jobs.record_threw(data_root, drive_pass.NAME, exc)
                     if retry:  # a look the store refused keeps its retry window
                         self.retry_look()
                     held = maintenance_jobs.observe_refusal(exc) or observed
@@ -814,8 +816,10 @@ class MaintenanceChild:
                     args["extra_env"] = body_git_store.child_env()
                 read = read_job_report
                 if lane == drive_pass.LANE:  # this child asks the queue's process while it works
+                    from ouroboros.retention import get_gc_retention_days
+
                     args["stdin"] = subprocess.PIPE
-                    read = functools.partial(drive_pass.serve, root=data_root, closing=self._ending)
+                    read = functools.partial(drive_pass.serve, root=data_root, closing=self._ending, days=get_gc_retention_days())
                 process = self._spawn(data_root, repo_dir, **args)
                 fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending, read)
                 if self._stopped.is_set():  # nothing more after Stop or Panic
@@ -928,7 +932,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--lane", choices=LANES, default=None)  # no lane: every job (a manual run)
     parser.add_argument("--dialogue-only", action="store_true")
     args = parser.parse_args(argv)
-    os.environ["OUROBOROS_DATA_DIR"] = str(pathlib.Path(args.data_root).resolve())
+    root = pathlib.Path(args.data_root)  # the drives lane compares recorded paths with it, as its server spells it
+    os.environ["OUROBOROS_DATA_DIR"] = str(root if args.lane == drive_pass.LANE else root.resolve())
     # Roots are bound before importing readers that capture config globals.
     from ouroboros.process_custody import adopt_session_id, start_parent_lifeline
 

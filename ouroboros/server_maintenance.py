@@ -1172,6 +1172,9 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
         replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
+        from ouroboros.task_custody import sweep_custody_leftovers
+
+        sweep_custody_leftovers(pathlib.Path(DATA_DIR))  # staging a killed settlement left; its age wakes no pass
         _sweep_settled_mailboxes(stop_event)
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
             from ouroboros import drive_pass
