@@ -532,9 +532,8 @@ def _restricted_actor(ctx: ToolContext) -> bool:
     return scoped_read_actor(ctx) in {"child", "place", "unverified_place"}
 
 
-_FOCUS_REFUSAL = ("⚠️ TOOL_FORBIDDEN (retained focus source): restricted actors have no cross-focus "
-                  "catalogue; focus/review source selectors are not available to them; a confirmed "
-                  "place's own focus stays with its conversation")
+_FOCUS_REFUSAL = ("⚠️ TOOL_FORBIDDEN (retained focus source): focus/review source selectors are not available "
+                  "to a helper or a place; a confirmed place's own focus stays with its conversation")
 
 
 def _focus_artifact_homes(target: pathlib.Path, roots, category: pathlib.Path):

@@ -344,8 +344,8 @@ def _get_task_result(
             # written from, and recent_tasks strips the line itself.
             # The identifier register records TOOL_FORBIDDEN as a typed policy
             # block (the same spelling project_journal and live_roots publish).
-            return ("⚠️ TOOL_FORBIDDEN (get_task_result): restricted actors have no cross-focus "
-                    "catalogue; focus/review source selectors are not available to them")
+            return ("⚠️ TOOL_FORBIDDEN (get_task_result): focus/review source selectors are not available "
+                    "to a helper or a place")
         if isinstance(data, dict) and "focus" in data:
             # The same ceiling on every projection of the record: the authority
             # view copies top-level fields, so focus leaves before it is built.
