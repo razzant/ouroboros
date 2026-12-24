@@ -10,7 +10,7 @@ web/modules/ — selected browser modules (all §3; other owners noted; live lis
   voice_controls.js, dictation_chooser.js, read_aloud.js — dictation mic, "+" → Add dictation…, Read aloud (DESIGN "Voice controls")
   page_header.js, ui_interactions.js, scroll_fade.js — header/tabs/segmented-choice; dialog/menu/popup binders; scroll-edge fade (§3 Navigation)
   utils.js — shared utilities
-  i18n.js, i18n_keys.js, i18n_phrases.js, settings_language.js — chrome-only translation overlay and its key rules (numbers are slots; a phrase `fmt` filled is never a label); chat prose, logs, code and owner names never walked (§3 Settings)
+  i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — chrome-only translation overlay and its key rules (numbers are slots; a phrase `fmt` filled is never a label); chat prose, logs, code and owner names never walked (§3 Settings)
   chat_decision.js, question_presentation.js, secret_hitl.js, main_waiting.js, panic_recovery.js, chat_render_batch.js, task_phase_chip.js — decision/question cards, secret forms, Panic recovery, keyed timeline patches, phase chips
   chat_history.js, chat_history_reveal.js, chat_history_replay.js, chat_preview.js, chat_reading_position.js, layout_batch.js, chat_row_sleep.js, chat_row_placement.js, room_archive.js — paging/replay, preview, reading position, batched reads, row sleep, child words vs notices, read-only archive (§3 Timeline ownership)
   delegated_activity.js — executor activity and preview gaps (§6)

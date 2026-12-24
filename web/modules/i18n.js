@@ -27,8 +27,10 @@
  */
 import { apiClient } from './api_client.js';
 import { anyNumbers, fill, fillNumbers, keyText, looksVolatile, missKeyFor, numberSlots } from './i18n_keys.js';
-import { factsOf, isFinished, madeOf, noteFinished } from './i18n_phrases.js';
+import { makePluralRules } from './i18n_locale.js';
+import { betweenMarkup, factsOf, madeOf, noteFinished } from './i18n_phrases.js';
 
+export { engineKnowsLocale, localeDirection, pluralSelectMap } from './i18n_locale.js';
 export { keyText, missKeyFor };
 
 // NodeFilter.SHOW_TEXT, spelled numerically: the hermetic no-undef walker
@@ -117,42 +119,6 @@ export function languageStats() { return state.stats; }
 export function knownLanguages() { return state.languages.slice(); }
 /** The last gateway payload applied (GET /api/ui/i18n or a language POST), or null before boot. */
 export function currentPayload() { return state.payload; }
-
-/** `ltr` | `rtl` when the engine knows the tag's script direction, else `` (unknown). */
-export function localeDirection(tag) {
-    try {
-        const locale = new Intl.Locale(String(tag || ''));
-        // No likely script: an invented or unknown language, for which Intl would only guess `ltr`.
-        if (!locale.maximize().script) return '';
-        const info = typeof locale.getTextInfo === 'function' ? locale.getTextInfo() : locale.textInfo;
-        return info && (info.direction === 'rtl' || info.direction === 'ltr') ? info.direction : '';
-    } catch { return ''; }
-}
-
-/** Whether this engine has CLDR data for `tag`. An invented or unknown language has none, and
- *  Intl would otherwise answer silently with the default locale's rules. */
-export function engineKnowsLocale(tag) {
-    try { return Intl.PluralRules.supportedLocalesOf([String(tag || '')]).length > 0; } catch { return false; }
-}
-
-function makePluralRules(tag) {
-    if (!tag || typeof Intl === 'undefined' || typeof Intl.PluralRules !== 'function' || !engineKnowsLocale(tag)) return null;
-    try { return new Intl.PluralRules(tag); } catch { return null; }
-}
-
-/** `{map: {"0": "other", …}, period, categories}` for a tag, as the memory stores it so Python
- *  (which has no Intl) can select the same plural form. Null when the engine does not know the tag. */
-export function pluralSelectMap(tag) {
-    const rules = makePluralRules(tag);
-    if (!rules) return null;
-    const map = {};
-    for (let n = 0; n <= 100; n += 1) map[String(n)] = rules.select(n);
-    let periodic = true;
-    for (let n = 101; n <= 200 && periodic; n += 1) if (rules.select(n) !== map[String(n % 100)]) periodic = false;
-    let categories = ['other'];
-    try { categories = rules.resolvedOptions().pluralCategories || categories; } catch { /* keep */ }
-    return { map, period: periodic ? 100 : null, categories };
-}
 
 // ---------------------------------------------------------------------------
 // lookup
@@ -287,11 +253,12 @@ function lookupRenderedString(text, element, entries = state.entries, earlier = 
     return { text, found: false };
 }
 
-/** A phrase `fmt` made, and any phrase inside it, in the words the memory holds now; any other text as it is. */
+/** A phrase `fmt` made, any phrase inside it and the page's own words in it (`own`), as the memory says them now; any
+ *  other text as it is. */
 function sayAgain(text) {
-    const [key, params, template] = madeOf(text) || [];
-    return key === undefined ? text : fmt(key, Object.fromEntries(Object.entries(params).map(([name, value]) => [name,
-        typeof value === 'string' && keyText(value) !== text ? sayAgain(value) : value])), template);
+    const core = text.trim(), [key, params = {}, template, own = {}] = madeOf(core) || [];
+    const again = ([name, value]) => [name, own[name] ? tx(own[name]) : typeof value === 'string' && keyText(value) !== keyText(core) ? sayAgain(value) : value];
+    return key === undefined ? text : text.replace(core, () => fmt(key, Object.fromEntries(Object.entries(params).map(again)), template).trim());
 }
 
 /** As the overlay reads what stands on the page: a string the memory knows whole, else a line fact by fact. */
@@ -403,12 +370,29 @@ export function catalogChrome(render) {
  */
 export function tx(text, sharedCode = '', { passive = false } = {}) {
     const source = keyText(text);
-    if (!source || state.plain) return source;
+    if (!source || state.plain) return handed(source, source);
     let code = sharedCode ? state.entries[CODE_PREFIX + sharedCode] : undefined;
     if (code && !PINNED[code.provenance] && keyText(code.source) !== source) code = undefined;
     const { text: said, found } = code ? lookupRenderedString(source, null, state.entries, '', code) : lookupLine(source);
     if (!found && !passive) noteUnknown(source, { role: 'host-text' });
+    return handed(said, source);
+}
+
+// The words `tx` answered last: a phrase takes them next, and a value of it among them is the page's own word.
+const answered = [];
+function handed(said, source) {
+    if (said) answered.push({ said, source });
+    if (answered.length > 8) answered.shift();
     return said;
+}
+/** Which values of a phrase `tx` just said, by name: each in the English it was asked in, to be said again with it. */
+function ownWordsOf(params) {
+    const own = {};
+    for (const [name, value] of answered.length ? Object.entries(params) : []) {
+        const at = answered.findLastIndex((word) => word.said === value);
+        if (at >= 0) own[name] = answered.splice(at, 1)[0].source;
+    }
+    return own;
 }
 
 /** A composed string: the translated template (plural form by `params.n`) or `template`,
@@ -418,7 +402,7 @@ export function tx(text, sharedCode = '', { passive = false } = {}) {
 export function fmt(key, params = {}, template = key, { passive = false } = {}) {
     let chosen = template;
     if (!state.plain) {
-        const entry = state.entries[key];
+        const entry = key.startsWith(CODE_PREFIX) ? codeEntry(key.slice(CODE_PREFIX.length), template) : state.entries[key];
         const text = entryText(entry, params.n);
         const english = typeof entry?.source === 'string' ? entry.source
             : key.startsWith(CODE_PREFIX) ? template : key.split(SCOPE_SEPARATOR)[0];
@@ -428,7 +412,7 @@ export function fmt(key, params = {}, template = key, { passive = false } = {}) 
         else if (!passive) noteMiss(key, { source: template, params: Object.keys(params), ...(other ? { stale: true } : {}) });
     }
     const said = fill(chosen, params);
-    if (said !== chosen) noteFinished(said, Object.values(params), [key, params, template]);
+    if (said !== chosen) noteFinished(said, Object.values(params), [key, params, template, ownWordsOf(params)]);
     return said;
 }
 
@@ -483,6 +467,9 @@ export function stripExternalLinkDecoration(text) {
 /** A marked piece of a sentence (a name, a path, words its producer already said): its place is in the key, its text is not. */
 const opaque = (slot) => slot.closest?.('[data-i18n-authored],[data-i18n-skip],[data-i18n-fmt]') === slot;
 
+/** The words of a phrase that `fmt` filled with marked names, as the page holds them: beside those names, never a label. */
+const besideNamed = (element, text) => [...(element?.childNodes || [])].some((node) => node.nodeType === ELEMENT_NODE && opaque(node)) && betweenMarkup(text);
+
 const externalLinkWords = (translated, source) => stripExternalLinkDecoration(translated) + source.slice(source.trimEnd().length);
 
 function isInlineComposite(element) {
@@ -492,7 +479,7 @@ function isInlineComposite(element) {
     for (const child of element.childNodes) {
         if (child.nodeType === TEXT_NODE) {
             if (String(child.nodeValue).trim()) textCount += 1;
-            if (isFinished(textSource(child))) return false;  // `fmt` made it: what stands beside it is another phrase
+            if (madeOf(textSource(child))) return false;  // `fmt` made it: what stands beside it is another phrase
         } else if (child.nodeType === ELEMENT_NODE) {
             if (!INLINE_TAGS.has(child.tagName)) return false;
             if (child.tagName !== 'BR' && child.childNodes && !externalLinkLabel(child)
@@ -659,7 +646,7 @@ export function createTranslator({
             ? lookupRenderedString(source.trimEnd(), node.parentElement, state.entries, key)
             : lookupLine(source, node.parentElement);
         const out = external ? (found ? externalLinkWords(translated, source) : source) : translated;
-        if (!found && String(source).trim()) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
+        if (!found && String(source).trim() && !besideNamed(node.parentElement, source)) noteUnknown(key, { role: roleOf(node.parentElement) }, node.parentElement);
         if (out === source) {
             delete node.__ouroSrc;
             delete node.__ouroOut;
@@ -728,7 +715,7 @@ export function createTranslator({
             if (stash) {
                 el.replaceChildren(...stash.nodes);
                 delete el.__ouroInline;
-            } else if (!found && source) {
+            } else if (!found && source && !besideNamed(el, source)) {
                 noteUnknown(earlier || source, { role: 'inline', tags: slots.length });
             }
             return;
@@ -925,7 +912,7 @@ export function applyPayload(payload) {
     if (state.plain) {
         if (translator) {
             translator.disconnect();
-            translator.restore(document.body);
+            backToEnglish(document.body);
         }
     } else {
         translator = translator || createTranslator();
@@ -943,11 +930,14 @@ export function applyPayload(payload) {
     return state;
 }
 
+/** The overlay's own words go back to their source, and phrases their producers said in the last language are said again. */
+function backToEnglish(root) { translator.restore(root); translator.applyTo(root); }
+
 /** Chrome put under <body> and measured at once (a menu placed against its row): the overlay translates it now, as its own,
  *  not at the next frame. A `returning` control also takes back what an English switch missed while it was out. */
 export function translateNow(root, { returning = false } = {}) {
     if (!state.plain && translator && root) translator.applyTo(root);
-    else if (returning && translator && root) translator.restore(root);
+    else if (returning && translator && root) backToEnglish(root);
 }
 
 /** Recheck a small mounted control whose scope can change without a mutation the overlay observes. */

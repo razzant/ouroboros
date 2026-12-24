@@ -14,7 +14,7 @@ import { startFailureCause, startingStatus } from '../modules/host_starting_stat
 import {
     applyPayload, catalogLabel, createTranslator, currentPayload, englishTag, entryText, flushMisses, fmt, fmtInto, isEnglish,
     localeDirection, lookupString, missKeyFor, pendingMisses, pluralSelectMap, setLanguage, setMissTransport, tr, translateString, tx,
-    patchChromeAttribute, patchChromeText, sentence,
+    patchChromeAttribute, patchChromeText, sentence, translateNow,
     CODE_PREFIX, EXCLUDE_SELECTOR, SCOPE_SEPARATOR, SKIP_ROOTS, USER_CONTENT,
 } from '../modules/i18n.js';
 
@@ -974,31 +974,48 @@ test('a finished phrase is known as the page reads it back and in a line of piec
     const facts = `${fmt('{name} · seen {when}', { name: 'Bob Reed', when: '2 days ago' })} · 5 tasks`, edge = ` · ${fmt('Run by {name}', { name: 'Bob Reed' })}`;
     // Sentences parted by a space, as a toast or a question over several paragraphs joins them.
     const sentences = `Could not save. ${fmt('Stopped {name}. Its log is kept.', { name: 'Dr. Quill' })}\n\nNothing else changed.`;
+    // The line around a phrase may close it with a stop or open with its capital.
+    const closed = `${fmt('kept by {name}', { name: 'Carol Reed' })}. ${fmt('{name} left', { name: 'dan quill' }).replace('d', 'D')}.`;
     // A value said alone may spell a label, inside markup too ("Sources" above).
     fmt('{word}', { word: 'Accept' });
     createTranslator().applyTo(el('div', {}, el('span', {}, 'Show Alice\'s "lab" & co'), el('span', {}, 'Confirmed in the room of ', el('b', {}, el('span', {}, '…'))),
-        el('span', { title: line }, 'Read only'), el('span', { title: facts }, edge), el('p', {}, sentences), el('button', {}, 'Accept'), el('button', {}, 'Sources')));
-    assert.deepEqual(pendingMisses(), ['Show {name}', 'Confirmed in the room of {name}', 'Opened {when} by {name}', '{name} · seen {when}', 'Run by {name}', 'Stopped {name}. Its log is kept.', 'Read only', 'Accept', 'Sources',
+        el('span', { title: line }, 'Read only'), el('span', { title: facts }, edge), el('p', { title: closed }, sentences), el('button', {}, 'Accept'), el('button', {}, 'Sources')));
+    assert.deepEqual(pendingMisses(), ['Show {name}', 'Confirmed in the room of {name}', 'Opened {when} by {name}', '{name} · seen {when}', 'Run by {name}', 'Stopped {name}. Its log is kept.', 'kept by {name}', '{name} left', 'Confirmed in the room of', 'Read only', 'Accept', 'Sources',
         '{n} files', 'read only', '{n} tasks'], 'the page\'s own facts beside a finished phrase are still asked for');
     applyPayload(EN);
 });
 
 test('a finished phrase on the page changes its words in place when its translation arrives or the language changes', () => {
-    applyPayload({ ...RU, entries: { Settings: { text: 'Настройки' } } });
-    const kept = fmt('Kept by {name}', { name: 'Settings' });
-    const page = el('div', {}, el('p', { title: fmt('Use {name} now', { name: 'Settings' }) }, `${kept} · 3 files`),
-        el('p', {}, `${kept} `, el('strong', {}, 'Settings')), el('p', {}, fmt('{line}. {note}', { line: kept, note: 'Quill said no' })), el('p', {}, fmt('{word}', { word: 'Settings' })));
-    const shown = () => [text(page.childNodes[0]), page.childNodes[0].getAttribute('title'), text(page.childNodes[1]), text(page.childNodes[1].childNodes[1]), text(page.childNodes[2])];
-    createTranslator().applyTo(page);
-    assert.deepEqual(shown(), ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Настройки', 'Kept by Settings. Quill said no'],
-        'a phrase beside a tag is no part of one sentence with it');
-    applyPayload({ ...RU, revision: 2, entries: { 'Kept by {name}': { text: 'Хранит {name}' }, 'Use {name} now': { text: 'Взять {name}' }, '{n} files': { text: 'файлов: {n}' } } });
-    for (let pass = 0; pass < 2; pass += 1) createTranslator().applyTo(page);
-    assert.deepEqual(shown(), ['Хранит Settings · файлов: 3', 'Взять Settings', 'Хранит Settings ', 'Settings', 'Хранит Settings. Quill said no'],
-        'a phrase inside a phrase too, and a name in it stays');
-    applyPayload(EN);
-    createTranslator().applyTo(page);
-    assert.deepEqual(shown(), ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Settings', 'Kept by Settings. Quill said no']);
+    const page = el('div', {});
+    return withBrowser(page, () => {
+        applyPayload({ ...RU, entries: { Settings: { text: 'Настройки' } } });
+        const kept = fmt('Kept by {name}', { name: 'Settings' });
+        // The page's own words among a phrase's values are said again too, in a phrase inside a phrase as well; a name that
+        // spells one of them stays a name.
+        const state = (name) => fmt('{name}: {state}', { name, state: tx('Settings') });
+        const add = (...nodes) => { for (const node of nodes) { node.parentElement = page; page.childNodes.push(node); } };
+        add(el('p', { title: fmt('Use {name} now', { name: 'Settings' }) }, `${kept} · 3 files`), el('p', {}, `${kept} `, el('strong', {}, 'Settings')),
+            el('p', {}, fmt('{line}.{note}', { line: kept, note: ` ${fmt('{name} said no', { name: 'Quill' })}` })), el('p', {}, fmt('{word}', { word: 'Settings' })),
+            el('p', {}, fmt('{when}, {line}', { when: tx('Now'), line: state('Quill') })), el('p', {}, state('Settings')));
+        const shown = () => [text(page.childNodes[0]), page.childNodes[0].getAttribute('title'), text(page.childNodes[1]), text(page.childNodes[1].childNodes[1]),
+            text(page.childNodes[2]), text(page.childNodes[4])];
+        applyPayload({ ...RU, entries: { Settings: { text: 'Настройки' } } });
+        assert.deepEqual(shown(), ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Настройки', 'Kept by Settings. Quill said no', 'Now, Quill: Настройки'],
+            'a phrase beside a tag is no part of one sentence with it');
+        const next = { ...RU, revision: 2, entries: { 'Kept by {name}': { text: 'Хранит {name}' }, 'Use {name} now': { text: 'Взять {name}' }, '{n} files': { text: 'файлов: {n}' },
+            Settings: { text: 'Параметры' }, Now: { text: 'Сейчас' } } };
+        for (let pass = 0; pass < 2; pass += 1) applyPayload(next);
+        assert.deepEqual(shown(), ['Хранит Settings · файлов: 3', 'Взять Settings', 'Хранит Settings ', 'Параметры', 'Хранит Settings. Quill said no', 'Сейчас, Quill: Параметры'],
+            'a phrase inside a phrase too, and a name in it stays');
+        assert.equal(text(page.childNodes[5]), 'Settings: Параметры');
+        // Back to English, also for a control that was out of the page meanwhile.
+        const away = page.childNodes.pop();
+        applyPayload(EN);
+        translateNow(away, { returning: true });
+        assert.deepEqual([...shown(), text(away)], ['Kept by Settings · 3 files', 'Use Settings now', 'Kept by Settings ', 'Settings', 'Kept by Settings. Quill said no',
+            'Now, Quill: Settings', 'Settings: Settings']);
+        assert.deepEqual(pendingMisses(), []);
+    });
 });
 
 test('a line of facts is translated and asked for fact by fact, and an entry for the whole line still answers first', () => {
@@ -1019,6 +1036,18 @@ test('a line of facts is translated and asked for fact by fact, and an entry for
     applyPayload({ ...RU, revision: 2, entries: { 'Built in': { text: 'Встроенный' }, 'read only': { text: 'только чтение' } } });
     createTranslator().applyTo(page);
     assert.equal(text(row), 'Встроенный · 3 files · только чтение');
+    applyPayload(EN);
+});
+
+test('the words between two pieces of markup in a phrase are no phrase of their own: a sentence that shares them stays whole', () => {
+    applyPayload(RU);
+    fmt('Open {place}, then press {key}.', { place: '<b>Quill</b>', key: '<b>Enter</b>' });
+    fmt('Moved to {place} by {name}', { place: '<a data-i18n-authored><b>Quill</b></a>', name: 'Bob Reed' });
+    const place = (name) => el('a', {}, el('b', {}, name)), marked = place('Quill');
+    marked.dataset.i18nAuthored = '';
+    createTranslator().applyTo(el('div', {}, el('p', {}, 'Open Costs, then press ', el('strong', {}, 'Check'), '.'), el('button', {}, 'Open'),
+        el('p', {}, 'Moved to ', marked, ' by Bob Reed'), el('p', {}, 'Moved to', place('Files'))));
+    assert.deepEqual(pendingMisses().slice(2), ['Open', 'Moved to', 'Files', 'Open Costs, then press <1>Check</1>.'], 'the phrase itself is not asked for beside the name it was filled with');
     applyPayload(EN);
 });
 

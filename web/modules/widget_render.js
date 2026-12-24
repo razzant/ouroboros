@@ -13,7 +13,7 @@ import { cleanExtensionRoute } from './api_client.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { chartConfig, formatNumber, getPath, renderChartDataTable, renderTableCell } from './widget_chart.js';
 import { applyChartTheme, paintChartSeries } from './theme_palette.js';
-import { asWritten, fmt } from './i18n.js';
+import { fmt } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml, renderMarkdownSafe } from './utils.js';
 import { normalizeTone, renderSafeField } from './ui_helpers.js';
 
@@ -128,17 +128,17 @@ export function renderWidgetJson(value, label = 'JSON') {
     return `<details class="widget-json"><summary>${name}</summary><pre class="scroll-fade-y" data-widget-scroll-region="${name}"><code>${escapeHtml(JSON.stringify(value, null, 2))}</code></pre></details>`;
 }
 
-/** The line under an action's control. What the skill's route answered (`data`) is its own words, never asked of the
- *  translator; `own`: the page says it itself. */
+/** The line under an action's control. What the skill's route answered (`data`) is its own words, shown as written;
+ *  `own`: the page says it itself. */
 export function actionFeedbackOf(outcome, data = {}, own = false) {
     const answer = outcome === 'error' ? data.error : data.message;
-    return { status: outcome, message: answer ? (own ? answer : asWritten(answer))
-        : outcome === 'error' ? 'Action failed.' : outcome === 'loading' ? 'Working…' : 'Completed.' };
+    return { status: outcome, authored: Boolean(answer) && !own,
+        message: answer || (outcome === 'error' ? 'Action failed.' : outcome === 'loading' ? 'Working…' : 'Completed.') };
 }
 function renderActionFeedback(componentState, key) {
     const feedback = componentState[`feedback:${key}`];
     if (!feedback) return '';
-    return `<div class="widget-status ui-status" data-widget-feedback="${escapeHtml(key)}" data-state="${escapeHtml(feedback.status)}" data-tone="${normalizeTone(feedback.status)}" role="status" aria-live="polite">${escapeHtml(feedback.message)}</div>`;
+    return `<div class="widget-status ui-status" data-widget-feedback="${escapeHtml(key)}" data-state="${escapeHtml(feedback.status)}" data-tone="${normalizeTone(feedback.status)}" role="status" aria-live="polite"${feedback.authored ? ' data-i18n-authored' : ''}>${escapeHtml(feedback.message)}</div>`;
 }
 
 function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '') {

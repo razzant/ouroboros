@@ -3,32 +3,38 @@
  *  that stands there whole they say again when its template's translation arrives (i18n.js). */
 import { anyNumbers, asRead, keyText } from './i18n_keys.js';
 
-const KEPT = 5000;  // a page open for weeks lets the oldest go
+const KEPT = 20000;  // a few megabytes at most: a page open for weeks lets go of what was said longest ago
 const phrases = new Map();  // without their numbers: a clock adds one phrase and not one a minute
-const heard = new Map();    // the very strings taken in, each with what `fmt` was given: a repaint says the same ones again
-const keep = (kept, text, made = null) => {
+const between = new Map();  // a phrase's own words between two pieces of markup ("Open <b>…</b>"): they may spell a label
+const heard = new Map();    // the very strings taken in: what `fmt` was given, and the phrases kept for each
+const keep = (kept, text, what = null) => {
     kept.delete(text);
-    kept.set(text, made);
+    kept.set(text, what);
     if (kept.size > KEPT) kept.delete(kept.keys().next().value);
 };
 let longest = 1;  // pieces in the longest phrase taken in: no longer run of a line's pieces can be one
 /** The pieces a line is joined of: facts parted by a dot, also where markup left it at the edge, and sentences. A link's
- *  arrow is no part of its words. */
-const pieces = (text) => keyText(text).replace(/ ↗$/, '').split(/(?:^| )·(?= |$)|(?<=[.!?…:]) /).map((piece) => piece.trim()).filter(Boolean);
+ *  arrow, a sentence's last mark and its capital are no part of the words: the line around a phrase may give it either. */
+const pieces = (text) => keyText(text).replace(/ ↗$/, '').split(/(?:^| )·(?= |$)|(?<=[.!?…:]) /)
+    .map((piece) => piece.trim().replace(/[.!?…:]$/, '').replace(/^\p{Lu}/u, (first) => first.toLowerCase())).filter(Boolean);
 
 /** `values`: what was filled in. One said alone may spell a label (a place called Settings), so it is not kept.
  *  `made`: the arguments of `fmt`, to say the phrase again. */
 export function noteFinished(said, values = [], made = null) {
-    const text = keyText(said);
-    if (heard.has(text)) return;
-    keep(heard, text, made);
-    const alone = new Set(values.flatMap((value) => asRead(String(value))).map(keyText));
-    for (const words of asRead(said)) {
-        if (alone.has(keyText(words))) continue;
-        const parts = pieces(words);
-        longest = Math.max(longest, parts.length);
-        keep(phrases, anyNumbers(parts.join(' · ')));
+    const text = keyText(said), again = heard.get(text);
+    const kept = again?.kept || [];
+    if (!again) {
+        const alone = new Set(values.flatMap((value) => asRead(String(value))).map(keyText).filter(Boolean));
+        for (const [at, words] of asRead(said).map(keyText).entries()) {
+            if (alone.has(words) || !words) continue;
+            if (at && ![...alone].some((value) => words.includes(value))) { keep(between, anyNumbers(words)); continue; }
+            const parts = pieces(words);
+            longest = Math.max(longest, parts.length);
+            kept.push(anyNumbers(parts.join(' · ')));
+        }
     }
+    keep(heard, text, again || { made, kept });
+    for (const phrase of kept) keep(phrases, phrase);
 }
 
 /** The facts of a line joined by a dot, each looked up and asked for by itself; those one finished phrase holds stay
@@ -44,11 +50,17 @@ export function factsOf(text) {
     return said;
 }
 
+/** Whether a text is all words that stood between the marked names of a phrase (`<1></1>` where the name stands). */
+export function betweenMarkup(text) {
+    const words = String(text).split(/<\/?\d+>/).map(keyText).filter((part) => /\p{L}/u.test(part));
+    return words.length > 0 && words.every((part) => between.has(anyNumbers(part)));
+}
+
 /** What `fmt` was given for this very text; nothing for any other. */
-export const madeOf = (text) => heard.get(keyText(text)) || null;
+export const madeOf = (text) => heard.get(keyText(text))?.made || null;
 
 /** Whether `fmt` made this text, or pieces that stand next to each other in it. */
-export function isFinished(text) {
+function isFinished(text) {
     const line = pieces(text);
     for (let from = 0; from < line.length; from += 1) {
         for (let to = from + 1; to <= Math.min(line.length, from + longest); to += 1) {

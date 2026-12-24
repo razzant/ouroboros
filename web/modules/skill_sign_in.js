@@ -50,10 +50,10 @@ const choicesKey = (service) => JSON.stringify([bindingKey(service), list(servic
 /** A fixed sentence by its code with its `{name}` values filled: plain text, or HTML that keeps each value as written. `fmt`
  *  fills it, so the page's translator knows the sentence, and in HTML the words around a value, as already said. */
 function words(code, english, values = {}, asHtml = false) {
-    const said = String(tr(`skills.sign_in.${code}`, english));
-    if (!asHtml) return fmt(said, values, said, { passive: true });
-    const places = Object.fromEntries(Object.keys(values).map((key) => [key, `<${key}>`])), template = escapeHtml(said);
-    return fmt(template, places, template, { passive: true }).replace(/<(\w+)>/g, (_place, key) => authored(values[key]));
+    const key = `code:skills.sign_in.${code}`;
+    if (!asHtml) return fmt(key, values, english);
+    const places = Object.fromEntries(Object.keys(values).map((name) => [name, `<${name}>`]));
+    return fmt(key, places, english).split(/(<\w+>)/).map((part, at) => (at % 2 ? authored(values[part.slice(1, -1)]) : escapeHtml(part))).join('');
 }
 const html = (code, english, values) => words(code, english, values, true);
 /** A step with no usable provider answer: nothing to rely on, so one status read by its attempt, and its one-time code is never sent again. */
