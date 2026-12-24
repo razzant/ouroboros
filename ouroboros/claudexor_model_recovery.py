@@ -308,6 +308,24 @@ def _received_reply(raw: str | None, attempt_id: str, operation_state, dispatch_
     return observed_model_result(result, attempt_id, operation_state, image=image, dispatch_state=dispatch_state)
 
 
+def nothing_to_recover(drive_root, row: dict) -> bool:
+    """Nobody can answer for this attempt of a task yet: no response is kept, and its request names neither an operation
+    nor a credit approval. ``recover_model_attempt`` returns None on these facts, whoever owns the task; the sender
+    writes both files beside the ledger that holds the row, so two small local looks tell when one appears. A look that
+    fails decides nothing: the reader itself meets the fault and names it for this attempt alone."""
+    from ouroboros.observability import call_manifest_path
+
+    task_id, attempt_id = str(row.get("task_id") or ""), str(row.get("attempt_id") or "")
+    try:
+        if host_refused_create(row, attempt_id) or call_manifest_path(
+                drive_root, task_id, f"{attempt_id}_model_response").exists():
+            return False
+        request = read_json_dict(call_manifest_path(drive_root, task_id, f"{attempt_id}_model_request")) or {}
+    except (OSError, ValueError):
+        return False
+    return not request.get("operation_id") and not request.get("creditApproval")
+
+
 def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None, owned=None, credit_only=False):
     """Read retained receipts offline; without terminal facts (custody's ``TERMINAL_STATES``, ``interrupted`` too),
     read the exact operation. Missing/live/unknown custody defers, unknown dispatch abandons at unknown price; never
