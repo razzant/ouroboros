@@ -697,8 +697,10 @@ def artifact_store_path_block_reason(
     path: pathlib.Path,
     *,
     base_path: pathlib.Path | None = None,
+    runtime_mode: str = "",
 ) -> str:
-    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode."""
+    """Return a block reason for task-artifact control/provenance paths; a returned file keeps its bytes in any mode.
+    ``runtime_mode`` is the mode the writing work acts under, else the install's."""
 
     from ouroboros.config import get_runtime_mode
     from ouroboros.delegate_folder_results import returned_file_block
@@ -718,7 +720,7 @@ def artifact_store_path_block_reason(
         parts = (str(path),)
     if base_path is not None and len(parts) == 1 and (held := returned_file_block(pathlib.Path(base_path), parts[0])):
         return held
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if mode_has_unrestricted_agency(runtime_mode or get_runtime_mode()):
         return ""
 
     if any(part in {_ARTIFACT_MANIFEST, _ARTIFACT_MANIFEST + ".lock", SCRATCH_MANIFEST_NAME}

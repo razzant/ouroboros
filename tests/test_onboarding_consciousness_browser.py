@@ -47,9 +47,9 @@ OFFLINE = {
 }
 MOCK_MODEL = "openai-compatible::mock-model"
 STEP = "[data-consciousness-step]"
-LIMITS = ("While it's on Autonomy: Acts. Also acts on its own: starts work, runs commands, speaks and acts in places. It "
-          "does not change itself. Up to $15.00 a day in recorded spending. Subscription quota is separate. At most 2 of "
-          "its own tasks at once.")
+LIMITS = ("While it's on Autonomy: Acts. Also acts on its own: starts work, runs commands, speaks and acts in places. Its "
+          "tools do not change its own code or settings; a command it runs still can. Up to $15.00 a day in recorded "
+          "spending. Subscription quota is separate. At most 2 of its own tasks at once.")
 # The step's words are the host's (consciousness_view.first_run_words, owner 15.11, 5A): its question leads as its copy,
 # and each position says what it does while the owner is away.
 STEP_TEXT = (f"Off {FIRST_RUN['off']} {FIRST_RUN['offAway']} On {FIRST_RUN['on']} {FIRST_RUN['onAway']} {LIMITS} "

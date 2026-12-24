@@ -431,6 +431,16 @@ def effective_runtime_mode(install_mode: str, task_metadata: Any) -> str:
     return str(install_mode)
 
 
+def task_runtime_mode(ctx: Any) -> str:
+    """The mode the running work acts under: the install's, narrowed by the work's own cap.
+
+    What this work may CHANGE of Ouroboros asks here. How far the install's file tools reach, what they read and the
+    guards against a slip of the hand follow the install and ask ``get_runtime_mode()``."""
+    from ouroboros.config import get_runtime_mode
+
+    return effective_runtime_mode(get_runtime_mode(), getattr(ctx, "task_metadata", None))
+
+
 def is_observe_origin(task_metadata: Any) -> bool:
     """Whether this task runs under a consciousness wake at the Observe level.
 
