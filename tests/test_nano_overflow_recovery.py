@@ -464,6 +464,22 @@ def _too_long():
     _refuse(400, "context_length_exceeded", "Your input exceeds the context window of this model.")
 
 
+def _cut_off(error, state):
+    """The network's own failure: the request never left (``released``), or its answer was lost (``unresolved``)."""
+    error.attempt_state = state
+    raise error
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """The pauses between a call's attempts and a round's own wait pass at once, and the provider is there again after them."""
+    from ouroboros import loop_llm_call, loop_transport
+
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_kw: True)
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a, **_kw: False)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {"kind": "upstream_http", "status_code": 200})
+
+
 @pytest.mark.parametrize("preferred", ["max", "low"])
 def test_a_work_found_in_nano_is_in_low_at_its_very_next_request_and_can_ask_for_max_there(long_work, preferred):
     """A work an earlier body left in Nano on a wide window, as an update finds it: nobody has asked yet whether this route
@@ -778,6 +794,36 @@ def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(lon
     look = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": f"Step {n}: I look further."} for n in range(3)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert [row.mode for row in sent[2:]] == ["nano", "nano"] and all(first in row.text and second in row.text for row in sent[2:])
+
+
+@pytest.mark.parametrize("spare", [False, True], ids=["alone", "beside-one-spare"])
+@pytest.mark.parametrize("times", [1, 3], ids=["once", "three-times"])
+@pytest.mark.parametrize("fault", ["the-network-is-away", "the-answer-is-lost", "the-server-is-busy", "too-many-requests"])
+def test_the_last_steps_request_waits_and_repeats_like_any_request_of_the_round(long_work, monkeypatch, no_sleep, fault, times, spare):
+    """The round's last step asks the model the work runs on in Nano, for two long messages of my human that fit there alone,
+    and that request meets a fault that says nothing of its size. It is this round's own request: repeated in its call, or
+    waited for, as any other, and never the reason to cut their words for a Low view or to end the work."""
+    import httpx
+
+    faults = {"the-network-is-away": lambda: _cut_off(httpx.ConnectError("All connection attempts failed"), "released"),
+              "the-answer-is-lost": lambda: _cut_off(httpx.ReadError("the socket died after dispatch"), "unresolved"),
+              "the-server-is-busy": lambda: _refuse(503, "overloaded", "The server is overloaded, try again."),
+              "too-many-requests": lambda: _refuse(429, "rate_limit_exceeded", "Rate limit reached, slow down.")}
+    monkeypatch.setitem(loop_world.WINDOWS, "small", 300_000)
+    work, met = long_work.begin(300_000, fallbacks=("small",) if spare else ()), []
+    first, second = "alpha " * 86_667, "bravo " * 73_333
+
+    def turn(size, kwargs):
+        if text := {1: first, 2: second}.get(len(work.sent)):
+            work.incoming.put({"text": text, "msg_id": f"m{len(work.sent)}"})
+        assert size <= 300_000 - 8_192
+        if work.sent[-1].mode == "nano" and kwargs["model"] == "primary" and len(met) < times:
+            met.append(size)
+            faults[fault]()
+
+    look = [{**loop_world.call("list_files", {"path": "."}, f"list-{n}"), "content": f"Step {n}: I look further."} for n in range(2)]
+    sent = work.live(turn, *look, loop_world.DONE)
+    assert met and {row.mode for row in sent[2:]} == {"nano"} and all(first in row.text and second in row.text for row in sent[2:])
 
 
 @pytest.mark.parametrize("ends", ["a-short-failure", "a-word-about-the-reply-alone"])

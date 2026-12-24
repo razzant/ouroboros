@@ -218,12 +218,17 @@ def work(tmp_path, monkeypatch, request):
                                               profile=fit.profile, account=getattr(fit, "dispatch_account", ""),
                                               rows=rows, system=rows[0], text=json.dumps(rows[1:], ensure_ascii=False),
                                               told=told))
-                reply = next(replies)
+                reply, state = next(replies), "settled"
                 try:
                     message = reply(kwargs) if callable(reply) else deepcopy(reply)
+                except Exception as error:  # a request that never left, or whose answer was lost, says so itself
+                    state = getattr(error, "attempt_state", state)
+                    error.physical_attempt_capture = ua.PhysicalAttemptCapture(
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts)
+                    raise
                 finally:  # an answer and a refusal both settle their attempt, as the ledger does
                     ua.adopt_physical_attempt_capture(ua.PhysicalAttemptCapture(
-                        attempt, request.model, request.provider, "settled", "canonical_json_v1", **facts))
+                        attempt, request.model, request.provider, state, "canonical_json_v1", **facts))
                 return message, {"prompt_tokens": f.tokens(kwargs), "completion_tokens": 10, "cost": 0.0, "provider": "openai"}
 
         loop.run_llm_loop(messages=messages, tools=registry, llm=Provider(), initial_effort="medium",

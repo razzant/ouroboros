@@ -99,6 +99,14 @@ def _fallback_rows(source, model, slot=None):
     return plan, rows, None if schemas is None else list(schemas), mode
 
 
+def _disclose_unknown(usage: Dict[str, Any], target: List[Dict[str, Any]], lead: str) -> None:
+    """A NEW generation after an eligible unknown outcome names the unknown attempt it follows; each caller says what it sends."""
+    from ouroboros.loop_transport import append_unknown_recovery_input
+
+    if usage.get("_pending_transport_outcome") or str(usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown":
+        append_unknown_recovery_input(target, usage, dict(usage.get("_pending_transport_outcome") or {}), lead=lead, continuation="configured_route")
+
+
 def _run_cross_model_fallback_chain(
     *, llm, ctx, tools, messages, active_model, active_use_local, tool_schemas,
     active_effort, max_retries, drive_logs, task_id, round_idx, event_queue,
@@ -110,11 +118,10 @@ def _run_cross_model_fallback_chain(
     one (an accepted operation still readable) or a spent deadline stops the walk. After a typed Codex
     denial no unknown attempt of the round is recovered or redialed: the walk asks only other routes, and an unknown outcome
     left in the round ends it; otherwise the round's own outage or unknown outcome keeps its wait when no route answers.
-    Ahead of any card or wait stands one last step (owner, 23.12.2026: no work ends or waits because Nano was passed over): where no renewal
-    helps, each route too long above Nano goes in Nano, by decision, the acting one first (``sized``: the round's own call its size stopped)."""
+    Ahead of any card or wait: where no renewal helps, each route too long above Nano goes in Nano, by decision (owner, 23.12.2026), the
+    acting one first, as the round's own call its size stopped (``sized``): with its attempts, its waits and its end."""
     from ouroboros.failure_classification import RecoveryRoutes, attempts_per_model, fallback_attempt_announcer, unheld_account
-    from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
-                                          fallback_trial_evidence)
+    from ouroboros.loop_transport import fallback_last_attempt_words, fallback_reason_text, fallback_trial_evidence
     from ouroboros.model_slots import kept_route_binding, local_lane_label, route_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.route_health import API_KEY_WAIT_REASONS
@@ -122,12 +129,6 @@ def _run_cross_model_fallback_chain(
     from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
     from ouroboros.primary_route_observation import (_prepared_binding, failure_facts, fallback_adoption_text, fallback_route_words,
         own_call_record, route_facts_text, settle_unsent_walk, turn_reason)
-
-    def _disclose_unknown(target: List[Dict[str, Any]], lead: str) -> None:
-        # A NEW generation after an eligible unknown outcome names the unknown attempt it follows; each caller says what it sends.
-        if accumulated_usage.get("_pending_transport_outcome") or str(accumulated_usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown":
-            append_unknown_recovery_input(target, accumulated_usage, dict(accumulated_usage.get("_pending_transport_outcome") or {}),
-                                          lead=lead, continuation="configured_route")
 
     def _asks_owner() -> bool:  # the eligible refusal still has to clear the walk's custody checks
         reason = deferred.fact.get("transport_reason", "") if deferred is not None else ""
@@ -203,7 +204,7 @@ def _run_cross_model_fallback_chain(
             drive_logs=drive_logs, task_id=task_id, round_idx=round_idx, event_queue=event_queue,
             accumulated_usage=accumulated_usage, task_type=task_type, active_use_local=use_local,
             active_context_mode=mode, drive_root=pathlib.Path(drive_logs).parent,
-            attempt_cap=1 if recovering_output else attempt_cap, model_role=role, emit_progress=emit_progress,
+            attempt_cap=1 if recovering_output else None if own else attempt_cap, model_role=role, emit_progress=emit_progress,
             defer_resource_wait=defer, output_recovery_fallback=recovering_output,
             fallback_is_primary=is_primary, fallback_source=source if is_primary is not None else None,
             fallback_trial=trial, fallback_predecessor=predecessor, fallback_entry_failure=entry_failure,
@@ -258,7 +259,7 @@ def _run_cross_model_fallback_chain(
         reason = str(accumulated_usage.get("_last_llm_error_kind") or "")
         previous = (f" after the request to {skipped[-1]['route']} was not sent." if skip else
                     fallback_reason_text(accumulated_usage, previous_model, previous_use_local, entry=not tried, fresh=fresh))
-        _disclose_unknown(messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
+        _disclose_unknown(accumulated_usage, messages, "The previous attempt ended without a usable answer; the host is trying a configured alternative.")
         rest, last = [*rows, *long][index + 1:], binding[0] if index >= len(rows) else ""
         defer = (recovering_output or task_type == "presence" or _own_wait() or _asks_owner()
                  or _route_follows(sendable_routes(accumulated_usage, rest, waiter, round_idx, recovery)))
@@ -315,9 +316,13 @@ def _run_cross_model_fallback_chain(
         adopted = msg is not None or (not recovering_output and accumulated_usage.get("_last_llm_error_kind") == output_recovery.KIND
                                       and not accumulated_usage.get("_pending_transport_outcome"))
         if adopted or own:
-            own_call = own_call_record(accumulated_usage, msg is not None, meta_before, failure_before)
-            active_model, active_use_local, context_fit_plan, active_context_mode = adopt(
-                candidate_call, candidate_mode, own_call, answered=msg is not None, fresh=fresh, own=own)
+            active_model, active_use_local, context_fit_plan, active_context_mode = adopt(candidate_call, candidate_mode, own_call_record(
+                accumulated_usage, msg is not None, meta_before, failure_before), answered=msg is not None, fresh=fresh, own=own)
+            if own and not adopted and accumulated_usage.get("_last_llm_error_kind") != "context_overflow":  # it said nothing of size: the round goes on from this end
+                accumulated_usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)
+                entry = deciding = round_cause()
+                entry_failure, kept = entry["failure"], turn_reason(accumulated_usage)
+                own.step_end = entry_kind = str(entry["restored"]["_last_llm_error_kind"] or "")
             source, primary_context_usage, acting_fields = acting_view()
         if adopted:
             break
@@ -344,7 +349,7 @@ def _run_cross_model_fallback_chain(
     if msg is None and kept_entry and _asks_owner() and not fenced:
         # Retry the refusal's route; the primary might already have failed permanently.
         resumed = ask_kept(deferred, quota_held, waiter, accumulated_usage, round_idx) or {}
-        _disclose_unknown(messages, "The previous attempt ended without a usable answer; "
+        _disclose_unknown(accumulated_usage, messages, "The previous attempt ended without a usable answer; "
                                     "the host is preparing another request after the owner's answer.")
         # Rebind before measurement; the pre-wait account's capacity is not evidence for a new account.
         failed = deferred_candidate
@@ -454,6 +459,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
             round_idx=limit_ctx.round_idx, event_queue=limit_ctx.event_queue, accumulated_usage=usage,
             task_type=limit_ctx.task_type, emit_progress=emit_progress, context_fit_plan=context_fit_plan,
             active_context_mode=active_context_mode, routes=rows if allowed else [], sized=sized, renew=renew)
+        kind = getattr(sized, "step_end", "") or kind
         outstanding = usage.get("_pending_transport_outcome") or pending
         exhausted = usage.get("_last_llm_error_kind") == "llm_output_exhausted"
         if (msg is None and not _walk_fenced(ctx, usage) and (outstanding or not exhausted)
