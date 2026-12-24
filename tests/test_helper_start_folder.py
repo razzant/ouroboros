@@ -12,6 +12,7 @@ from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.contracts.task_constraint import TaskConstraint
 from ouroboros.subagent_work_order import compile_external_work_order
 from ouroboros.subagents import delegated_run_shape
+from ouroboros.tool_access import resource_root_path
 from ouroboros.tools.delegate_integration import _mutation_authority
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from supervisor.events_subagent_admission import _resolve_subagent_constraint
@@ -210,8 +211,14 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
         for more in ({}, {"workspace_root": "italy"}):  # a relative name is read from my own folder in both fields
             assert start("italy", **more).status == "ok"
             assert registry._ctx.pending_events[-1]["task_constraint"]["write_root"] == str(plain / "italy")
-    reader = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(corner)})
-    assert reader.status == "ok" and registry._ctx.pending_events[-1]["workspace_root"] == str(corner)
+    else:  # a clone in my own task drive is a lawful copy source: its corner is answered like any other
+        clone = resource_root_path(registry._ctx, "task_drive") / "clone"
+        (clone / "docs").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", str(clone)], check=True, capture_output=True)
+        assert f"workspace_root={clone}" in start(clone / "docs").text and start(clone).status == "ok"
+    for unused in ({}, {"write_root": "~no_such_user/x"}):  # a reader's write_root names nothing
+        reader = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(corner), **unused})
+        assert reader.status == "ok" and registry._ctx.pending_events[-1]["workspace_root"] == str(corner), reader
     # My human's home under Git (dotfiles) holds Ouroboros too: its root is no folder a child can take, so it is not offered.
     subprocess.run(["git", "init", "--quiet", str(_repo.parent)], check=True, capture_output=True)
     alone = start(plain / "italy")

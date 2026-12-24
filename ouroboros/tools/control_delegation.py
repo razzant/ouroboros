@@ -753,12 +753,14 @@ def writer_folder_refusal(ctx: Any, folder: Any, *, copy: bool) -> str:
     the call, it costs no failed child."""
     from ouroboros.body_candidate import serving_repo_dir_for
     from ouroboros.delegate_custody import custody_root
+    from ouroboros.tool_access import resource_root_path
     from ouroboros.workspace_admission import child_source_hint, inspect_workspace_root
 
     if ctx is None or not folder:
         return ""
     try:
-        inspect_workspace_root(folder, system_repo_dir=serving_repo_dir_for(ctx), drive_root=custody_root(ctx))
+        inspect_workspace_root(folder, system_repo_dir=serving_repo_dir_for(ctx), drive_root=custody_root(ctx),
+                               copy_source_area=resource_root_path(ctx, "task_drive") if copy else None)
     except Exception as exc:  # noqa: BLE001 -- only the one definite geometry answers here; admission meets the rest
         if git_root := getattr(exc, "git_root", ""):
             return (f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {folder} lies inside the Git worktree {git_root}, so no writing "
