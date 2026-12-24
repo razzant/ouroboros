@@ -479,9 +479,8 @@ def test_tool_enablement_distinguishes_total_refusal_from_partial_effect(invoke,
 
 
 @pytest.mark.parametrize("handler", ["_list_available_tools", "_enable_tools"])
-def test_unbound_discovery_is_unavailable(invoke, monkeypatch, handler):
+def test_unbound_discovery_is_unavailable(invoke, handler):
     from ouroboros.tools import tool_discovery
-    monkeypatch.setattr(tool_discovery, "_registry", None)
     assert invoke(getattr(tool_discovery, handler)).code == "LEGACY_UNAVAILABLE"
 
 
