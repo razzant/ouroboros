@@ -2004,7 +2004,7 @@ export function createChatInstance({
             const changed = drawTextBubble.reconcile(prior, text, role, { markdown, isProgress, meta, legacyKey, opts });
             rowReceipts?.drew(prior, arguments);
             noteBubbleKeys(prior);
-            return chatDecision.renderRoutingDecision(prior, opts.chatAnnotation) || changed || placed;
+            return chatDecision.renderRoutingDecision(prior, opts.chatAnnotation, false, opts.readOrder) || changed || placed;
         }
         if (prior) {
             const revised = drawTextBubble.revise(prior, text, role, { markdown, isProgress, meta, legacyKey, opts });
@@ -2016,7 +2016,7 @@ export function createChatInstance({
         if (matched) {
             // A later version keeps its first row's place; that bubble holds its history row (holdsHistory).
             const placed = opts.reply?.version_of ? stampVersion(matched, opts.reply, opts.historyId) : recordBubble(matched);
-            chatDecision.renderRoutingDecision(matched, opts.chatAnnotation);
+            chatDecision.renderRoutingDecision(matched, opts.chatAnnotation, false, opts.readOrder);
             const changed = drawTextBubble.reconcile(matched, text, role, { markdown, isProgress, meta, legacyKey, opts, adopt: true });
             rowReceipts?.drew(matched, arguments);
             noteBubbleKeys(matched);

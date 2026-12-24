@@ -2213,6 +2213,32 @@ for (const chatId of [1, 2]) test(`room ${chatId}: hidden routing receipts only 
     // The quiet read can start in this turn; its result is held back until after these assertions.
 });
 
+// The picker "where to send these words" comes live, over a page asked for before it: that page's row knows of no route
+// yet and takes nothing away. A page asked for after it does.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: a page older than a live routing receipt leaves its picker`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId });
+    await until(() => r.instance.hasPaintedHistory());
+    const cmid = r.send('Where to?');
+    const address = `row:${chatId}@${ts(2)}#abcd00000002`;
+    r.pushUser(cmid, 'Where to?', 2, { row_address: address });
+    r.rawWs.emit('chat', { ...r.rows.at(-1), history_id: undefined, history_position: undefined });
+    const picker = () => r.messages.querySelector('.chat-routing-card');
+    const older = r.hold('newest');
+    r.setHeard(false); r.setHidden(true); r.setHidden(false); r.setHeard(true);
+    await until(() => r.reads.length === 2);
+    const receipt = { annotation_type: 'routing_ack', chat_id: chatId, client_message_id: cmid, source_row_address: address,
+        status: 'needs_manual_target', routing_token: 'route-token', options: [{ label: 'Main' }, { label: 'Project' }] };
+    r.rawWs.emit('message_annotation', receipt);
+    const shown = picker();
+    assert.ok(shown, 'the choice is offered');
+    older(); await quiet();
+    assert.equal(picker(), shown, 'the older page leaves it');
+    r.rows[r.rows.length - 1] = { ...r.rows.at(-1), chat_annotation: { ...receipt, status: 'routed', action: 'route_to_project', target_label: 'Garden' } };
+    r.setHeard(false); r.setHidden(true); r.setHidden(false);
+    await until(() => !picker());
+    assert.match(r.messages.querySelector('.msg-routing-annotation').textContent, /Routed to project/);
+});
+
 // A text revision changes the address digest, not the append's physical identity. A different row at the same
 // timestamp keeps its own identity. The revised text owns the original node, even across a repeat of the first frame.
 for (const hidden of [true, false]) test(`Main: a host notice corrected before its first read keeps one node (${hidden ? 'hidden' : 'shown'})`, async (t) => {
