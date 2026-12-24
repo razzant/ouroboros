@@ -124,12 +124,14 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         // A Main work writing where the reader is also in Main: the board's phrase, never `Main → Main`.
         const name = fromMain ? (inMain ? tr('chat.relay.another_main_work', 'Another Main work') : 'Main')
             : saved || tr('chat.relay.another_work', 'Another work');
+        // A place's work: whose event began it, as the host confirmed the account or as that account calls itself.
+        const opener = sender?.opener?.owner === true ? tr('places.account.you', 'you') : String(sender?.opener?.label || '').trim();
         const time = formatTime(row?.ts) || null;
         return {
             quoted, chatId: Number(sender?.chat_id),
             words: String(row?.text ?? bubble.querySelector(':scope > .message')?.textContent ?? '').trim(),
             summary: String(relay.summary || '').trim(),
-            name, kind: fromMain ? 'main' : 'project', time: time?.short || '', when: time?.full || '',
+            name, opener, kind: fromMain ? 'main' : 'project', time: time?.short || '', when: time?.full || '',
             // The work the note was written for, as the host stamped it (new rows; an old row says `this work`).
             targetId: String(target?.task_id || ''), targetTitle: String(target?.title || '').trim(),
             room: `${fromMain ? MAIN_CHAT : Number(sender?.chat_id) || ''}|${saved}`,
@@ -177,7 +179,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         const act = control('chat-relay-act btn btn-default btn-sm', '');
         act.hidden = true;
         side.append(time, act);
-        head.append(from, extra, dest, side);
+        head.append(from, ...(note.opener ? [node('span', 'chat-relay-opener', `· ${note.opener}`)] : []), extra, dest, side);
         bubble.__relayNote.head = { from, extra, to, time, act };
         // Only a host-resolved Project gets a reference. A missing/failed lookup stays an honest plain name.
         // Cache per room feed, and cancel pending reads when that feed is disposed.

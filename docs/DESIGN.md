@@ -2353,7 +2353,8 @@ value, never that card's token), narrower than a reply (680 px, 72 % of a wide c
 full width in a narrow panel and on a phone), the object radius, the rest shadow. Its head
 is an address: the sender (a Project's reference built by `project_reference.js`; `Main`
 from a work's room; `Another Main work` when a Main work writes where the reader is also
-in Main; `Another work` for a note saved before rooms were recorded), a decorative arrow,
+in Main; a place's own room name, then `· you` or the name of the account whose event began
+that work; `Another work` for a note saved before rooms were recorded), a decorative arrow,
 the receiver (`this work` in a work's room; in Main the work's display name, its
 suggested name else its title, as the host stamped it when the note was written, so a
 renamed work keeps the old name on old notes; `this work` for rows before the stamp or a

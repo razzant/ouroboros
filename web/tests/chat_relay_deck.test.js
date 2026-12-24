@@ -294,7 +294,14 @@ test('the sender reads by room: Main from a work\'s room, Another Main work insi
         const named = f.note('named', { sender: { name: 'Claudexor 478', chat_id: 52601710 } });
         f.row('break');
         const old = f.note('old', { sender: { task_id: 'missing-task' }, source: { chat_id: 42 } });
+        f.row('break');
+        // A place's work names its chat and whose event began it: `you` by the host's flag alone, else the account's name.
+        const opened = (opener) => f.note('from a chat', { sender: { name: 'Telegram · Admin', chat_id: 1167918579300, opener } });
+        const [mine, guest, unnamed] = [{ owner: true, label: 'Someone' }, { owner: 'yes', label: 'Kate' }, undefined].map(opened);
         await settle();
+        assert.deepEqual([mine, guest].map((el) => [f.from(el).textContent, el.querySelector('.chat-relay-opener').textContent]),
+            [['Telegram · Admin', '· you'], ['Telegram · Admin', '· Kate']]);
+        assert.equal(unnamed.querySelector('.chat-relay-opener'), null, 'an unnamed author adds no word');
         assert.equal(f.from(main).textContent, 'Main');
         assert.equal(main.dataset.kind, 'main');
         assert.equal(f.from(unknown).textContent, 'Another work', 'never an invented room');
