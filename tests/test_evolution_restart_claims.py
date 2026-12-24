@@ -99,6 +99,33 @@ def test_boot_restart_verifies_exact_v2_claim_only_after_new_generation(
     assert not marker.exists()
 
 
+def test_a_restart_claim_waits_for_a_campaign_that_was_not_read(tmp_path, monkeypatch):
+    """One failed read at the start: the claim must not settle as if the cycle it proves had never been."""
+    from pathlib import Path
+
+    from ouroboros import agent_startup_checks, process_custody
+    from supervisor import evolution_lifecycle
+
+    campaign, tx = _active_transaction(tmp_path)
+    sha = "7" * 40
+    claim = {"campaign_id": campaign["id"], "transaction_id": tx["transaction_id"], "task_id": tx["task_id"],
+             "commit_sha": sha}
+    assert evolution_lifecycle.record_evolution_commit(**claim)["ok"] is True
+    marker = tmp_path / "state" / "pending_restart_verify.json"
+    marker.write_text(json.dumps({"expected_sha": sha, "evolution_claim": claim}), encoding="utf-8")
+    monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "next-server")
+    env = SimpleNamespace(drive_path=lambda name: tmp_path / name, drive_root=tmp_path, repo_dir=tmp_path)
+    stored, real = evolution_lifecycle._evolution_campaign_path(), Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == stored else real(self, *a, **k))
+        agent_startup_checks.verify_restart(env, sha)
+    assert marker.is_file(), "the only proof of this restart was dropped"
+    agent_startup_checks.verify_restart(env, sha)
+    assert not marker.exists()
+    assert evolution_lifecycle._read_evolution_campaign()["transaction_history"][-1]["cycle_outcome"] == "absorbed"
+
+
 def test_boot_restart_rejects_mismatched_claim_without_loser_bypass(
     tmp_path, monkeypatch,
 ):

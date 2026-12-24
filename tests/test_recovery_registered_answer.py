@@ -211,6 +211,26 @@ def test_a_refused_finalization_write_keeps_the_job_for_the_next_health_tick(qen
     assert load_task_result(qenv.drive, tid)["status"] == "running"
 
 
+def test_a_crashed_works_saved_rounds_wait_for_an_outbox_that_was_not_read(tmp_path, monkeypatch):
+    """Whether its answer is owed is unknown then: "nothing to continue" would start the hours again from the request."""
+    from pathlib import Path
+
+    from ouroboros.working_checkpoint import checkpoint_path, prepare_recovery
+
+    write_task_result(tmp_path, "crashed", "running", chat_id=1, task_attempt=1)
+    checkpoint_path(tmp_path, "crashed", 1, create=True).write_text(json.dumps({
+        "task_id": "crashed", "task_attempt": 1,
+        "working": {"boundary": "post_batch", "seq": 7, "saved_at": "2026-12-24T10:00:00Z"}}), encoding="utf-8")
+    assert td.register_pending_delivery(tmp_path, _event("another-work"))
+    registry, real = tmp_path / "state" / "terminal_deliveries.json", Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == registry else real(self, *a, **k))
+        with pytest.raises(OSError):  # supervisor.worker_health keeps the job for its next look
+            prepare_recovery(tmp_path, "crashed", from_attempt=1, cause="worker_crash")
+    assert prepare_recovery(tmp_path, "crashed", from_attempt=1, cause="worker_crash")["seq"] == 7
+
+
 def test_registered_answer_reads_the_outbox_never_the_result_prose(tmp_path):
     from ouroboros.working_checkpoint import registered_answer
 
