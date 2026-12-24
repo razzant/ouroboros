@@ -221,10 +221,14 @@ function accountsHtml(place, ui) {
     // A confirmation saved without a name shows the provider's name its senders here carry (username or display name), else the id.
     const seen = new Map(place.accountCandidates.map((account) => [account.actorId, account.label]));
     const named = (account) => account.label || seen.get(account.actorId) || account.actorId;
+    // One person confirmed for several of the connector's accounts has a row for each: only then a row names its account.
+    const scope = ({ actorId, accountId }) => (place.ownerAccounts.filter((other) => other.actorId === actorId).length < 2 ? ''
+        : ` · ${accountId ? fmt('for account {account}', { account: `<span data-i18n-authored>${escapeHtml(accountId)}</span>` })
+            : escapeHtml(tr('places.account.every', 'for every account'))}`);
     const rows = place.ownerAccounts.map((account) => `<div class="harness-account-row place-account">
             <div class="harness-account-main"><strong data-i18n-authored>${escapeHtml(named(account))}</strong></div>
-            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: shortDate(account.confirmedAt) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}</div>
-            <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" aria-label="Not my account: remove ${escapeHtml(named(account))}">Remove</button></div>
+            <div class="harness-account-meta">${escapeHtml([tr('places.account.you', 'you'), account.confirmedAt ? fmt('confirmed on {date}', { date: shortDate(account.confirmedAt) }) : tr('places.account.confirmed', 'confirmed')].join(' · '))}${named(account) !== account.actorId ? ` · <span data-i18n-authored>${escapeHtml(account.actorId)}</span>` : ''}${scope(account)}</div>
+            <div class="harness-account-actions"><button type="button" class="btn btn-danger btn-sm" data-place-act="revoke" data-actor="${escapeHtml(account.actorId)}" data-account="${escapeHtml(account.accountId)}" aria-label="Not my account: remove ${escapeHtml(named(account))}">Remove</button></div>
         </div>`).join('');
     // Confirmed in another place of this bot or app: it counts here too, and is removed where it was confirmed.
     const own = new Set(place.ownerAccounts.map((account) => account.actorId));
@@ -426,7 +430,7 @@ export function modelSuggestions(data, { tierPriced = true } = {}) {
 }
 
 /** The one write a press on the sheet asks for, as the contract's change; null when it needs no write. */
-export function placeChangeFor(action, place, { value = '', fact = '', note = '', actor = '', actorLabel = '', drafts = {} } = {}) {
+export function placeChangeFor(action, place, { value = '', fact = '', note = '', actor = '', actorLabel = '', account = '', drafts = {} } = {}) {
     const facts = place.wakes.map((item) => item.fact);
     switch (action) {
     case 'state': return value && value !== place.state ? { state: value } : null;
@@ -445,7 +449,7 @@ export function placeChangeFor(action, place, { value = '', fact = '', note = ''
         const id = String(drafts.actorId || '').trim();
         return id ? { confirm_owner_account: { platform_actor_id: id, label: String(drafts.actorLabel || '').trim() } } : null;
     }
-    case 'revoke': return actor ? { revoke_owner_account: actor } : null;
+    case 'revoke': return actor ? { revoke_owner_account: { platform_actor_id: actor, account_id: account } } : null;
     case 'save-folder': return { working_folder: String(drafts.folder ?? place.workingFolder).trim() };
     case 'save-model': return { model: String(drafts.model ?? place.model).trim() };
     case 'circle': return value !== (place.circle?.id || '') ? { circle_id: value } : null;
@@ -472,7 +476,13 @@ const DONE_WORDS = {
     'add-suggestions': () => tr('places.wake.added_suggestions', 'Suggested kinds added.'),
     'keep-wakes': () => tr('places.wake.kept', 'Current choice kept.'),
     'add-note': () => 'Note added.', 'remove-note': () => 'Note removed.', confirm: () => 'Confirmed as you.',
-    'confirm-typed': () => 'Confirmed as you.', revoke: () => 'Removed from your accounts.',
+    'confirm-typed': () => 'Confirmed as you.',
+    // The person may still be the owner here: for another account of the connector, or by another place's confirmation.
+    revoke: (place, _circles, { actor }) => {
+        const elsewhere = (place.sharedOwnerAccounts || []).find((account) => account.actorId === actor);
+        return place.ownerAccounts.some((account) => account.actorId === actor) ? tr('places.account.removed_one', 'Removed; still yours for another account.')
+            : elsewhere ? fmt('Removed here; still yours, confirmed in {place}.', { place: elsewhere.placeLabel }) : 'Removed from your accounts.';
+    },
     'save-folder': () => 'Folder saved.',
     // A cleared field says what the place inherits from now on.
     'save-model': (place, circles) => (place.model ? 'Model saved.' : inheritedModelWords(place, circles).done),
@@ -666,7 +676,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
             if (field && !(field in ui.drafts)) delete writtenOn[field];
             if (action === 'confirm-typed' && !ui.drafts.actorId && !ui.drafts.actorLabel) ui.adding = false;
             ui.conflict = false;
-            ui.status = { [key]: { text: DONE_WORDS[action](current, ui.circles), tone: 'ok' } };
+            ui.status = { [key]: { text: DONE_WORDS[action](current, ui.circles, options), tone: 'ok' } };
         } catch (error) {
             if (failed(error, key) && field && field in ui.drafts && current) writtenOn[field] = current.revision;
         } finally {
@@ -778,7 +788,7 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         }
         if (act === 'disconnect') { void askDisconnect(); return; }
         await write(act, { fact: button.dataset.fact || '', note: button.dataset.note || '',
-            actor: button.dataset.actor || '', actorLabel: button.dataset.actorLabel || '' });
+            actor: button.dataset.actor || '', actorLabel: button.dataset.actorLabel || '', account: button.dataset.account || '' });
     });
     paint();
     if (!ui.circles) void loadList();
@@ -808,7 +818,7 @@ function focusKeyOf(node) {
     if (room) return `[data-place-room="${room.dataset.placeRoom}"]`;
     const act = node.closest?.('[data-place-act]');
     if (act) {
-        const extra = ['fact', 'note', 'actor'].map((name) => act.dataset[name] ? `[data-${name}="${CSS.escape(act.dataset[name])}"]` : '').join('');
+        const extra = ['fact', 'note', 'actor', 'account'].map((name) => act.dataset[name] ? `[data-${name}="${CSS.escape(act.dataset[name])}"]` : '').join('');
         return `[data-place-act="${act.dataset.placeAct}"]${extra}`;
     }
     const draft = node.closest?.('[data-place-draft]');

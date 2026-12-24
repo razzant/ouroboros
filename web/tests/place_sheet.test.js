@@ -280,9 +280,40 @@ test('This is my account uses the existing confirm writer with the sending id, l
     assert.equal(body.querySelector('[data-place-act="confirm"]'), null);
     assert.equal(body.querySelector('[data-place-act="revoke"]').dataset.actor, sendingAccount.id);
     body.querySelector('[data-place-act="revoke"]').click(); await settled();
-    assert.deepEqual(writes[1].change, { revoke_owner_account: sendingAccount.id, expected_revision: 5 });
+    assert.deepEqual(writes[1].change, { revoke_owner_account: { platform_actor_id: sendingAccount.id, account_id: '' }, expected_revision: 5 });
     assert.doesNotMatch(body.textContent, /It writes here as you/);
     assert.ok(body.querySelector('[data-place-act="confirm"]'));
+});
+
+test('Remove names the pressed confirmation, and its answer says when the person still counts', async (t) => {
+    const { document } = statusSheetDom(t);
+    const own = (...accounts) => accounts.map((account_id) => ({ platform_actor_id: 'anton', label: 'Anton', account_id }));
+    const shared = [{ platform_actor_id: 'anton', label: 'Anton', account_id: '', place_label: 'Sales' }];
+    for (const [left, elsewhere, said] of [
+        [own('work'), [], /Removed; still yours for another account\./],
+        [[], shared, /Removed here; still yours, confirmed in Sales\./],
+        [[], [], /Removed from your accounts\./],
+    ]) {
+        const writes = [];
+        const sheet = openPlaceSheet(identityPlace({ account_id: '', source: null, owner_accounts: own('work', 'home') }), { update: async (id, change) => {
+            writes.push(change);
+            return identityPlace({ account_id: '', source: null, revision: 5, owner_accounts: left, shared_owner_accounts: elsewhere });
+        } });
+        const body = document.body.querySelector('[data-place-body]');
+        const rows = body.querySelectorAll('[data-place-act="revoke"]');
+        assert.deepEqual(rows.map((row) => row.dataset.account), ['work', 'home']);
+        assert.match(body.textContent, /for account work[\s\S]*for account home/, 'two rows of one person are told apart');
+        rows[1].click(); await settled();
+        assert.deepEqual(writes, [{ revoke_owner_account: { platform_actor_id: 'anton', account_id: 'home' }, expected_revision: 4 }]);
+        assert.match(body.textContent, said);
+        sheet.close();
+    }
+});
+
+test('a row names its account only where one person has several', () => {
+    const at = (...accounts) => placeSheetBodyHtml({ ...slack, ownerAccounts: accounts.map((accountId) => ({ actorId: 'U1', label: 'Anton', confirmedAt: '', accountId })) });
+    for (const accountId of ['T1', 'T2', '']) assert.doesNotMatch(at(accountId), /for account|for every account/);
+    assert.match(at('', 'T2'), /for every account[\s\S]*for account <span data-i18n-authored>T2</);
 });
 
 test('place and connector normalization keep labels and Safety without projected identity or confirm flags', () => {
@@ -1057,7 +1088,8 @@ test('each press asks for exactly one contract change, never a guess', () => {
     assert.deepEqual(placeChangeFor('confirm-typed', slack, { drafts: { actorId: ' U02 ', actorLabel: '' } }),
         { confirm_owner_account: { platform_actor_id: 'U02', label: '' } });
     assert.equal(placeChangeFor('confirm-typed', slack, { drafts: {} }), null);
-    assert.deepEqual(placeChangeFor('revoke', slack, { actor: 'U01ANTON' }), { revoke_owner_account: 'U01ANTON' });
+    assert.deepEqual(placeChangeFor('revoke', slack, { actor: 'U01ANTON', account: 'T1' }),
+        { revoke_owner_account: { platform_actor_id: 'U01ANTON', account_id: 'T1' } });
     assert.deepEqual(placeChangeFor('save-folder', slack, { drafts: { folder: ' ~/work/acme-2 ' } }), { working_folder: '~/work/acme-2' });
     assert.deepEqual(placeChangeFor('save-folder', slack, {}), { working_folder: '~/work/acme' });
     assert.deepEqual(placeChangeFor('save-model', mail, { drafts: { model: '' } }), { model: '' }, 'empty uses the consciousness model');
