@@ -212,7 +212,7 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
         clone = resource_root_path(registry._ctx, "task_drive") / "clone"
         (clone / "docs").mkdir(parents=True)
         subprocess.run(["git", "init", "--quiet", str(clone)], check=True, capture_output=True)
-        assert f"workspace_root={clone}" in start(clone / "docs").text and start(clone).status == "ok"
+        assert f"workspace_root={clone}," in start(clone / "docs").text and start(clone).status == "ok"
     reader = registry.execute_result("schedule_subagent", {**args, "workspace_root": str(corner)})
     assert reader.status == "ok" and registry._ctx.pending_events[-1]["workspace_root"] == str(corner)
     # My human's home under Git (dotfiles) holds Ouroboros too: its root is no folder a child can take, so it is not offered.
