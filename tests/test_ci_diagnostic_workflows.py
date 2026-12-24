@@ -609,7 +609,7 @@ OFFICIAL, FORK, TAG = "razzant/ouroboros", "someone/private-copy", "refs/tags/v7
 ])
 def test_release_floor_is_the_last_canary_step_and_enforces_only_on_an_official_release_tag(
         tmp_path, monkeypatch, event, ref, repository, flag):
-    from tests.test_platform_ci_events import _value
+    from tests._ci_workflow import workflow_value
 
     job = _workflow(CANARY)["jobs"]["integration-test"]
     floor = job["steps"][-1]
@@ -622,7 +622,7 @@ def test_release_floor_is_the_last_canary_step_and_enforces_only_on_an_official_
     produced = re.search(r'--junitxml=("[^"]+")', _steps(CANARY, "integration-test")["provider_tests"]["run"])
     assert floor["run"] == ("python -m tests.provider_release_floor "
                             f'--junit {produced.group(1)} --summary "$GITHUB_STEP_SUMMARY" $FLOOR_ENFORCE')
-    assert _value(floor["env"]["FLOOR_ENFORCE"], event=event, ref=ref, repository=repository) == flag
+    assert workflow_value(floor["env"]["FLOOR_ENFORCE"], event=event, ref=ref, repository=repository) == flag
     # The real shell passes the flag as its own argument, or no argument at all, and keeps the reader's exit.
     monkeypatch.setenv("FLOOR_ENFORCE", flag)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))

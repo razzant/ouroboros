@@ -204,7 +204,7 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
     waiter = getattr(ctx, "model_wait_context", None)
     overrides = getattr(waiter, "overrides", None) or {}
     task = {"task_metadata": metadata}
-    role, pin = task_model_binding(task, context_fit_plan=plan, overrides=overrides)
+    role = task_model_binding(task, context_fit_plan=plan)[0]
     choice = getattr(ctx, "route_choice", None)
     followed = follows(choice)
     # Older parents can carry only the fit role; current parents record the
@@ -219,12 +219,13 @@ def _inherited_cognition(ctx: Any, settings: dict) -> dict:
         role, pin = followed, None
         model, local = following_route(role)
     elif primary and primary.get("model"):
-        role, pin = task_model_binding(task, overrides=overrides)
         model, local = str(primary["model"]), bool(primary.get("use_local"))
+        role, pin = task_model_binding(task, overrides=overrides, send_route=(model, local))
     else:
         live = overrides.get(role) or {}
         model = str(live.get("model", getattr(ctx, "active_model", "") or metadata.get("model") or ""))
         local = bool(live.get("use_local", getattr(ctx, "active_use_local", metadata.get("use_local_model", False))))
+        _, pin = task_model_binding(task, context_fit_plan=plan, overrides=overrides, send_route=(model, local))
     if pin is None:
         pin = model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model, use_local=local)
     if provider_for_model(model, use_local=local) != "claudexor":

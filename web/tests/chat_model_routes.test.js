@@ -342,3 +342,50 @@ test('the line about a route\'s chat template says the fact, its date and only t
     assert.equal(said([]).textContent, '');
     assert.equal(said(undefined).textContent, '');
 });
+
+test('a saved Claude model is unavailable only after a current source read omits it', () => {
+    const raw = { model: 'claudexor::claude=claude-opus-5-6[1m]' };
+    const codex = { id: 'codex', label: 'Codex', credentialHarness: 'codex' };
+    const claude = { id: 'claude', label: 'Claude', credentialHarness: 'claude' };
+    const known = mergeModelCatalog({}, { model_sources: [codex, claude], items: [] });
+    const say = (catalog) => describeRoute(buildModelIndex({ catalog }), raw);
+    assert.equal(say(known).available, null, 'offered source allows a custom ID');
+    const removed = mergeModelCatalog(known, { model_sources: [codex], items: [] });
+    assert.equal(say(removed).available, false);
+    assert.match(say(removed).sourceLabel, /not offered/);
+    for (const evidence of [{ model_sources: [], items: [] },
+        { read_state: 'partial', model_sources: [codex], items: [] },
+        { read_state: 'transport', errors: [{ error: 'offline' }] }]) {
+        const uncertain = say(mergeModelCatalog(known, evidence));
+        assert.equal(uncertain.available, null);
+        assert.doesNotMatch(uncertain.sourceLabel, /not offered/);
+    }
+});
+
+test('an API failure cannot retain a positively omitted Claude source or turn an unread source into an omission', () => {
+    const raw = { model: 'claudexor::claude=kept' };
+    const codex = { id: 'codex', label: 'Codex' }, claude = { id: 'claude', label: 'Claude Code' };
+    const earlier = mergeModelCatalog({}, { model_sources_complete: true, model_sources: [codex, claude], items: [
+        { value: raw.model, availability: 'available' }, { value: 'openrouter::old' },
+    ] });
+    const current = { items: [], errors: [{ provider_id: 'openrouter', error: 'Catalog could not be read' }] };
+    const say = (catalog) => describeRoute(buildModelIndex({ catalog }), raw);
+    for (const model_sources of [[codex], []]) {
+        const merged = mergeModelCatalog(earlier, { ...current, model_sources_complete: true, model_sources });
+        assert.equal(merged.sources_read_state, 'ok');
+        assert.deepEqual(merged.model_sources, model_sources);
+        assert.deepEqual(merged.items.map((row) => row.value), ['openrouter::old']);
+        assert.equal(say(merged).available, false);
+        assert.equal(say(merged).route.model, raw.model);
+        assert.match(say(merged).sourceLabel, /not offered/);
+    }
+    for (const failure of [current, { items: [{ value: 'openrouter::new' }], errors: [] }]) {
+        const merged = mergeModelCatalog(earlier, { ...failure, model_sources_complete: false, model_sources: [] });
+        assert.notEqual(merged.sources_read_state, 'ok');
+        assert.deepEqual(merged.model_sources, [codex, claude]);
+        assert.equal(say(merged).route.model, raw.model);
+        assert.equal(say(merged).listed, true, 'previous suggestion survives without asserting it is available');
+        assert.equal(say(merged).available, null);
+        assert.doesNotMatch(say(merged).sourceLabel, /not offered/);
+    }
+});

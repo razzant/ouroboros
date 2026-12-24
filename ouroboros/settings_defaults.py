@@ -92,6 +92,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # PEM file with CA certificates ADDED to the default trust bundle for every
     # first-party provider call and HTTPS MCP connection (net_transport); "" = defaults only.
     "OUROBOROS_EXTRA_CA_BUNDLE": "",
+    # Claude Code as a model source of the engine Ouroboros starts (claudexor_model_source.py; a flag).
+    "OUROBOROS_CLAUDE_MODEL_SOURCE": "false",
     "ANTHROPIC_API_KEY": "",
     "MINIMAX_API_KEY": "",
     "MINIMAX_REGION": "",

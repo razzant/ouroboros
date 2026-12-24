@@ -1,0 +1,187 @@
+{
+  "id": "project",
+  "name": ["Проекты", "Projects"],
+  "sub": [
+    "Отдельный чат для одной темы: со своей историей, рабочей папкой и настройками.",
+    "A separate chat for one topic, with its own history, working folder and settings."
+  ],
+  "min": 4,
+  "what": [
+    "Проект — это отдельный чат для одной темы или большой задачи. У него своя история сообщений, свои настройки и, если нужно, рабочая папка на диске. Память Ouroboros и лимиты расходов общие для всех проектов.",
+    "A project is a separate chat for one topic or one large piece of work. It has its own message history, its own settings and, if you need one, a working folder on your disk. Ouroboros’s memory and your spending limits are shared by all projects."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Вы работаете с кодом или документами, которые лежат в одной папке.",
+      "You work with code or documents that are kept in one folder."
+    ],
+    [
+      "Тема займёт много сообщений: исследование, поездка, подготовка запуска.",
+      "A topic will take many messages: research, a trip, a product launch."
+    ],
+    [
+      "Для этой работы нужна другая модель или другие настройки.",
+      "The work needs a different model or different settings."
+    ],
+    [
+      "Вы хотите, чтобы вся переписка и файлы по теме были в одном месте.",
+      "You want all messages and files on the topic in one place."
+    ]
+  ],
+  "table": {
+    "title": ["Чем проект отличается от Main", "How a project differs from Main"],
+    "head": [
+      ["", ""],
+      ["Main (главный чат)", "Main"],
+      ["Проект", "Project"]
+    ],
+    "rows": [
+      [
+        ["Для чего", "Purpose"],
+        [
+          "Разовые вопросы и задачи, обзор всех проектов",
+          "One-off questions and tasks, an overview of all projects"
+        ],
+        ["Одна тема или одна большая задача", "One topic or one large piece of work"]
+      ],
+      [
+        ["История сообщений", "Message history"],
+        ["Своя", "Its own"],
+        ["Своя у каждого проекта", "Each project has its own"]
+      ],
+      [
+        ["Рабочая папка", "Working folder"],
+        ["Нет", "None"],
+        [
+          "По желанию: новая, существующая или репозиторий Git",
+          "Optional: a new folder, an existing one or a Git repository"
+        ]
+      ],
+      [
+        ["Модель, Context, Effort, Subagents", "Model, Context, Effort, Subagents"],
+        ["Свои настройки", "Its own settings"],
+        [
+          "Копируются из Main при создании, потом меняются отдельно",
+          "Copied from Main when the project is created, then changed separately"
+        ]
+      ],
+      [
+        ["Память", "Memory"],
+        ["Общая", "Shared"],
+        ["Общая и дополнительно заметки проекта", "Shared, plus the project’s own notes"]
+      ],
+      [
+        ["Лимиты расходов и навыки", "Spending limits and skills"],
+        ["Общие", "Shared"],
+        ["Общие", "Shared"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Создайте проект", "Create a project"],
+      "p": [
+        "Нажмите плюс рядом с полем `Find a project` в боковой панели. Откроется окно `New project`. Введите название в поле `Name`.",
+        "Click the plus next to `Find a project` in the sidebar. The `New project` window opens. Type a name in the `Name` field."
+      ]
+    },
+    {
+      "t": ["Выберите рабочую папку", "Choose a working folder"],
+      "p": [
+        "В рабочей папке Ouroboros читает и меняет файлы проекта. Выберите один из четырёх вариантов и нажмите `Create project`.",
+        "The working folder is where Ouroboros reads and changes the project’s files. Choose one of the four options and click `Create project`."
+      ],
+      "list": [
+        [
+          ["`No folder`", "`No folder`"],
+          [
+            "без папки. Подходит для переписки и исследований, папку можно добавить позже",
+            "no folder, good for conversations and research. You can add a folder later"
+          ]
+        ],
+        [
+          ["`New folder`", "`New folder`"],
+          [
+            "Ouroboros создаст новую папку с репозиторием Git",
+            "Ouroboros creates a new folder with a Git repository"
+          ]
+        ],
+        [
+          ["`Existing folder…`", "`Existing folder…`"],
+          [
+            "папка, которая уже есть на компьютере, например с вашим кодом",
+            "a folder that is already on the computer, such as your code"
+          ]
+        ],
+        [
+          ["`Clone from Git…`", "`Clone from Git…`"],
+          ["Ouroboros скачает репозиторий по ссылке", "Ouroboros downloads a repository from its URL"]
+        ]
+      ]
+    },
+    {
+      "t": ["Пишите в чате проекта", "Write in the project chat"],
+      "p": [
+        "Откройте проект в боковой панели и пишите так же, как в Main. Ход задач, ответы и файлы остаются в чате проекта. В Main приходят только вопросы, которые ждут вашего ответа, и итоги задач, переданных в проект из Main.",
+        "Open the project in the sidebar and write as you do in Main. Task progress, answers and files stay in the project chat. Main receives only questions waiting for your answer and results of tasks handed over from Main."
+      ]
+    },
+    {
+      "t": ["Измените настройки проекта", "Change the project settings"],
+      "p": [
+        "Над полем ввода выберите модель, `Subagents`, `Context` и `Effort`. Изменения действуют только в этом проекте. Что означает каждая настройка, описано в уроке [[composer|«Модель, Context и Effort»]].",
+        "Above the message field, choose the model, `Subagents`, `Context` and `Effort`. The changes apply to this project only. Each setting is explained in [[composer|Model, Context and Effort]]."
+      ]
+    },
+    {
+      "t": ["Перенесите задачу из Main", "Move a task from Main"],
+      "p": [
+        "Если задача в Main оказалась большой, нажмите на её карточке `Turn into project`. Ouroboros создаст проект и перенесёт туда задачу со всей историей. В Main останется ссылка на проект.",
+        "If a task in Main turns out to be large, click `Turn into project` on its card. Ouroboros creates a project and moves the task there with its full history. A link to the project stays in Main."
+      ]
+    },
+    {
+      "t": ["Переименуйте, закрепите или удалите проект", "Rename, pin or delete a project"],
+      "p": [
+        "Нажмите `⋯` в строке проекта. `Pin` закрепляет проект вверху списка, `Rename…` переименовывает его, `Working folder…` меняет рабочую папку. `Delete project…` останавливает задачи проекта и убирает его из списка.",
+        "Click `⋯` in the project’s row. `Pin` keeps the project at the top of the list, `Rename…` changes its name and `Working folder…` sets another folder. `Delete project…` stops the project’s tasks and removes it from the list."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "В рабочей папке Ouroboros может читать, менять файлы и запускать команды.",
+      "In the working folder Ouroboros can read and change files and run commands."
+    ],
+    [
+      "Удаление проекта не затрагивает рабочую папку, репозиторий Git и историю сообщений: они остаются на диске.",
+      "Deleting a project keeps the working folder, the Git repository and the message history on disk."
+    ],
+    [
+      "Несколько проектов могут работать одновременно. Две задачи в одной и той же папке выполняются по очереди.",
+      "Several projects can work at the same time. Two tasks in the same folder run one after the other."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["`Clone from Git…` сообщает об ошибке входа", "`Clone from Git…` reports a sign-in error"],
+      "a": [
+        "На компьютере, где работает Ouroboros, нет доступа к репозиторию. Настройте ключ SSH или вход в Git. Другой способ: скачайте репозиторий сами и выберите `Existing folder…`.",
+        "The computer where Ouroboros runs has no access to the repository. Set up an SSH key or a Git sign-in. Or clone the repository yourself and choose `Existing folder…`."
+      ]
+    },
+    {
+      "q": ["Ouroboros не находит папку проекта", "Ouroboros cannot find the project folder"],
+      "a": [
+        "Папку переместили или удалили. Откройте `⋯` → `Working folder…` и выберите её заново.",
+        "The folder was moved or deleted. Open `⋯` → `Working folder…` and choose it again."
+      ]
+    }
+  ],
+  "rel": ["main", "work", "composer", "ex-bug"],
+  "keys": [
+    "воркспейс, рабочее пространство, папка, репозиторий, отдельный чат, тред, рум, комната",
+    "workspace, repo, repository, thread, room, separate chat"
+  ]
+}

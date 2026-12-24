@@ -357,6 +357,23 @@ def parse_claudexor_model(model: str) -> tuple[str, str]:
     return source.strip(), native_model.strip()
 
 
+def subscription_binding_mismatch(actual: RouteParts, owner: RouteParts) -> str:
+    """Which subscription boundary separates two parsed routes; the native model may differ."""
+    source, _, native = actual.model.partition("=")
+    if not actual.valid or actual.kind != "claudexor" or not source.strip() or not native.strip():
+        return "account_pin_binding_unconfirmed"
+    if owner.kind != "claudexor":
+        if actual.connection:
+            return "account_pinned_on_another_engine"
+        return "account_pinned_on_another_source" if source.strip() == "claude" else ""
+    owner_source, _, owner_native = owner.model.partition("=")
+    if not owner.valid or not owner_source.strip() or not owner_native.strip():
+        return "account_pin_binding_unconfirmed"
+    if actual.connection != owner.connection:
+        return "account_pinned_on_another_engine"
+    return "account_pinned_on_another_source" if source.strip() != owner_source.strip() else ""
+
+
 def claudexor_engine(model: str, *, use_local: bool | None = None) -> str:
     """The named remote engine a Claudexor route runs on ("" for the owned engine or another kind)."""
     route = parse_model_route(model, use_local=use_local)

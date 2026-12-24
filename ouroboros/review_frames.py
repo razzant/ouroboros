@@ -427,10 +427,11 @@ def frames_for_send(executor: Any) -> list:
     to the last user turn as label and image pairs when the route takes images, otherwise (or after a provider
     refused them, ``executor._frames_refused``) a plain statement of what it could not open and why. What is said
     to be attached is what the route's own preparation left as an image (``prepare_route_images``); a frame whose
-    image it replaced is named with that reason. When a frame's image goes, the image blocks the packet itself
-    carried pass that preparation too, each block once; the count and the notes are the authored frames' alone, and
-    a request without frames goes as it is. The prompt record keeps the text messages; ``executor._frames_sent``
-    says whether any pixels go."""
+    image it replaced is named with that reason. The preparation runs once over the packet's own image blocks and the
+    frames' together, as the one request the route receives, so a count limit takes the oldest first and the
+    frames' count and notes follow what it left; they are the authored frames' alone, and a request without frames
+    goes as it is. The prompt record keeps the text messages; ``executor._frames_sent`` says whether any pixels
+    go."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.review_native_images import route_image_gap
     from ouroboros.vision_image_limits import prepare_route_images
@@ -443,48 +444,48 @@ def frames_for_send(executor: Any) -> list:
     last = max((i for i, message in enumerate(messages) if message.get("role") == "user"), default=None)
     if not frames or last is None:
         return messages
-    gap, blocks, notes = getattr(executor, "_frames_refused", "") or route_image_gap(slot), [], []
-    packet_images = sum(
-        1 for message in messages if isinstance(message.get("content"), list)
-        for block in message["content"] if _is_image(block)
-    )
-    loaded_frames: list[tuple[dict[str, Any], bytes | None, str]] = []
+    gap, notes, pending = getattr(executor, "_frames_refused", "") or route_image_gap(slot), [], []
     for frame in frames:
-        reason = gap
-        raw_bytes: bytes | None = None
+        reason, raw = gap, None
         if not reason:
             try:
-                raw_bytes = read_actor_source_bytes(exhibit["data_root"], exhibit["task_id"], frame["ref"])
+                raw = read_actor_source_bytes(exhibit["data_root"], exhibit["task_id"], frame["ref"])
             except (OSError, ValueError) as exc:
                 reason = f"the frozen copy could not be read ({type(exc).__name__})"
-        loaded_frames.append((frame, raw_bytes, reason))
-    readable_count = sum(1 for _, rb, rsn in loaded_frames if rb is not None and not rsn)
-    combined_many = (packet_images + readable_count) > 20
-    for frame, raw, reason in loaded_frames:
-        parts = []
-        if not reason and raw is not None:
-            image = {"type": "image_url", "image_url": {"url": f"data:{frame['media_type']};base64,"
-                                                               + base64.b64encode(raw).decode("ascii")}}
-            parts = prepare_route_images(
-                [{"role": "user", "content": [image]}], slot.model, many_images_override=combined_many,
-            )[0]["content"]
-            if not any(_is_image(part) for part in parts):  # the preparation left its reason in the image's place
-                reason = " ".join(str(part.get("text") or "") for part in parts) or "the route's image preparation left no image"
         if reason:
             notes.append(WORDING["sent_gap"].format(label=_label(frame), reason=reason))
             continue
-        executor._frames_sent = True
-        blocks += [{"type": "text", "text": WORDING["sent_image"].format(label=_label(frame), sha256=frame["sha256"])}, *parts]
+        pending.append((frame, {"type": "text", "text": WORDING["sent_image"].format(label=_label(frame), sha256=frame["sha256"])},
+                        {"type": "image_url", "image_url": {"url": f"data:{frame['media_type']};base64,"
+                                                                   + base64.b64encode(raw).decode("ascii")}}))
+    content = messages[last].get("content")
+    head = content if isinstance(content, list) else [{"type": "text", "text": str(content or "")}]
+    sent_messages, prepared_head, blocks = messages, head, []
+    if pending:
+        # The packet's own images and the frames' are one request to the route: its preparation sees them together,
+        # once, so a count limit (Claude Code's 20 per conversation) takes the oldest first, the packet's before the
+        # frames', and each frame's label stays beside whatever the preparation left of its image.
+        tailed = [*head, *(part for _, label, image in pending for part in (label, image))]
+        prepared = prepare_route_images([*messages[:last], {**messages[last], "content": tailed}, *messages[last + 1:]], slot.model)
+        labels, segments = {id(label) for _, label, _image in pending}, []
+        first = next(at for at, part in enumerate(prepared[last]["content"]) if id(part) in labels)  # a text block passes as it is
+        for part in prepared[last]["content"][first:]:
+            segments.append([]) if id(part) in labels else segments[-1].append(part)
+        for (frame, label, _image), kept in zip(pending, segments):
+            if any(_is_image(part) for part in kept):  # what is said to be attached is what the preparation left as an image
+                executor._frames_sent = True
+                blocks += [label, *kept]
+            else:  # the preparation left its reason in the image's place
+                reason = " ".join(str(part.get("text") or "") for part in kept) or "the route's image preparation left no image"
+                notes.append(WORDING["sent_gap"].format(label=_label(frame), reason=reason))
+        if executor._frames_sent:  # with no pixel sent, the packet's own blocks are not this surface's to prepare
+            sent_messages, prepared_head = prepared, prepared[last]["content"][:first]
     sent = sum(1 for block in blocks if _is_image(block))
     tail = [WORDING["sent_heading"], WORDING["sent_count"].format(sent=sent, frozen=len(frames))]
     if notes:
         tail += [WORDING["sent_gaps"], *notes]
-    if executor._frames_sent:
-        messages = prepare_route_images(messages, slot.model, many_images_override=(packet_images + sent) > 20)
-    content = messages[last].get("content")
-    head = content if isinstance(content, list) else [{"type": "text", "text": str(content or "")}]
-    return [*messages[:last], {**messages[last], "content": [*head, {"type": "text", "text": "\n".join(tail)}, *blocks]},
-            *messages[last + 1:]]
+    return [*sent_messages[:last], {**sent_messages[last], "content": [*prepared_head, {"type": "text", "text": "\n".join(tail)}, *blocks]},
+            *sent_messages[last + 1:]]
 
 
 def send_with_frames(executor: Any, send: Callable[[], Any]) -> Any:

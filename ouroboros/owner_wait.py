@@ -1407,7 +1407,7 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
         {"model_role": (getattr(preview, "active_role_override", None) or getattr(preview, "_switch_role", None)
                         or state.get("context_model_role")),
          "task_metadata": preview.task_metadata}, context_fit_plan=getattr(preview, "context_fit_plan", None),
-        overrides=preview.model_wait_context.overrides)
+        overrides=preview.model_wait_context.overrides, send_route=(preview.active_model, preview.active_use_local))
     load_window = _saved_native_load_window(ctx, state)
     return {"model": preview.active_model, "use_local_model": preview.active_use_local,
             "model_role": role, "task_metadata": preview.task_metadata, "credential_profile_id": account,

@@ -1,0 +1,159 @@
+{
+  "id": "phone",
+  "name": ["Telegram: бот и мини-приложение", "Telegram: bot and Mini App"],
+  "sub": [
+    "Личный бот и мини-приложение в Telegram для работы с телефона.",
+    "Your personal Telegram bot and Mini App for using Ouroboros on your phone."
+  ],
+  "min": 4,
+  "what": [
+    "Ouroboros можно писать из Telegram через личного бота. В том же чате открывается мини-приложение (`Mini App`) с полным интерфейсом проектов, расходов и настроек.",
+    "You can message Ouroboros from Telegram through a personal bot. The same chat opens `Mini App` with the full interface for projects, costs and settings."
+  ],
+  "need": [
+    [
+      "Аккаунт в Telegram и приложение на телефоне или компьютере (в веб-версии `Mini App` не работает).",
+      "A Telegram account and the Telegram app on your phone or computer (`Mini App` does not work in Telegram Web)."
+    ],
+    [
+      "Включённый компьютер и настройка, при которой Ouroboros не выключается после закрытия окна.",
+      "Ouroboros running on your computer and set to stay on when the window closes."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно писать Ouroboros, отправлять фото или файлы и получать ответы с телефона.",
+      "You want to message Ouroboros, send photos or files and get replies from your phone."
+    ],
+    [
+      "Нужно ответить на карточку с вопросом или срочно всё остановить командой `/panic`.",
+      "You want to answer a question card or stop all work remotely with `/panic`."
+    ],
+    [
+      "Нужно открыть проекты, расходы и настройки внутри `Mini App`.",
+      "You want to open projects, costs and settings inside `Mini App`."
+    ]
+  ],
+  "table": {
+    "title": ["Бот и мини-приложение в Telegram", "Telegram bot and Mini App"],
+    "head": [
+      ["", ""],
+      ["Telegram-бот", "Telegram bot"],
+      ["Mini App", "Mini App"]
+    ],
+    "rows": [
+      [
+        ["Для чего", "Purpose"],
+        ["Быстрая переписка, файлы и срочные команды", "Quick chat, files and urgent commands"],
+        [
+          "Полный интерфейс Ouroboros с проектами и настройками",
+          "Full Ouroboros interface with projects and settings"
+        ]
+      ],
+      [
+        ["Что можно делать", "What you can do"],
+        [
+          "Писать, отправлять файлы, отвечать на вопросы, `/panic`",
+          "Send text and files, answer questions, run `/panic`"
+        ],
+        [
+          "Открывать проекты, `Dashboard`, `Costs` и `Settings`",
+          "Browse projects, `Dashboard`, `Costs` and `Settings`"
+        ]
+      ],
+      [
+        ["Как открыть", "How to open"],
+        ["Обычный чат с вашим ботом в Telegram", "The regular chat with your bot in Telegram"],
+        ["Кнопка `Ouroboros` внизу чата с ботом", "The `Ouroboros` button at the bottom of chat"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Создайте бота через @BotFather", "Create a bot with @BotFather"],
+      "p": [
+        "Откройте `@BotFather` в Telegram, отправьте `/newbot` и выберите имя. В ответ придёт токен (пароль бота от BotFather): скопируйте его.",
+        "Open `@BotFather` in Telegram, send `/newbot` and pick a name. Copy the bot token (the bot’s password from BotFather) from the reply."
+      ]
+    },
+    {
+      "t": ["Сохраните токен бота", "Save the bot token"],
+      "p": [
+        "В `Settings` → `Accounts and keys` вставьте токен в строку `TELEGRAM_BOT_TOKEN`. В мастере настройки вставьте его в `Phone via Telegram`, нажмите `Check` и отсканируйте QR-код.",
+        "In `Settings` → `Accounts and keys`, paste the token into `TELEGRAM_BOT_TOKEN`. In the setup wizard, paste it into `Phone via Telegram`, click `Check` and scan the QR code."
+      ]
+    },
+    {
+      "t": ["Включите навык и напишите боту", "Enable the skill and message the bot"],
+      "p": [
+        "В `Settings` → `Extensions` откройте `Telegram`, нажмите `Grant access`, включите навык и первым напишите боту: он ответит `Connected`. В мастере достаточно нажать `Start` в чате с ботом.",
+        "In `Settings` → `Extensions`, open `Telegram`, click `Grant access`, turn it on and message the bot first so it replies `Connected`. In the setup wizard, tap `Start` in the bot chat."
+      ]
+    },
+    {
+      "t": ["Откройте Mini App из чата бота", "Open the Mini App from chat"],
+      "p": [
+        "После привязки внизу чата появится кнопка `Ouroboros`. Нажмите её в приложении Telegram, чтобы открыть `Mini App` со всеми проектами и настройками.",
+        "After pairing, `Ouroboros` appears at the bottom of the bot chat. Tap it in the Telegram app to open `Mini App` with your projects and settings."
+      ]
+    },
+    {
+      "t": ["Настройте уведомления навыка Telegram", "Set up notifications in Skills"],
+      "p": [
+        "Если вы подключали бота без мастера, откройте `Settings` → `Extensions` → `Skills`. В настройках `Telegram` можно включить уведомления о завершении задач или вписать `Telegram Chat ID`.",
+        "If you paired without the setup wizard, open `Settings` → `Extensions` → `Skills`. In `Telegram` settings, you can turn on task finish alerts or enter `Telegram Chat ID`."
+      ],
+      "extra": true
+    }
+  ],
+  "know": [
+    [
+      "Ответ на сообщение конкретного проекта в Telegram сразу отправляется в чат этого проекта.",
+      "Replying to a project message in Telegram sends your reply straight into that project."
+    ],
+    [
+      "Голосовые звонки и диктовка не работают в `Mini App`: пользуйтесь программой на компьютере или браузером.",
+      "Voice calls and dictation do not work in `Mini App`: use the desktop app or a browser."
+    ],
+    [
+      "Уведомления о завершении задач при настройке через мастер включены сразу, а при ручной выключены.",
+      "Task finish notifications are on by default after wizard setup and off after manual setup."
+    ],
+    [
+      "Отправьте боту `/menu`, чтобы получить кнопки с состоянием, задачами и фоновой работой.",
+      "Send `/menu` to the bot to get buttons for status, tasks and background work."
+    ],
+    [
+      "На телефоне проведите по чату вправо, чтобы открыть боковую панель, и смахните сообщение влево, чтобы ответить на него.",
+      "On a phone, swipe right across the chat to open the sidebar, and swipe a message left to reply to it."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Бот просит ссылку владельца вместо привязки", "Bot asks for the owner link instead of pairing"],
+      "a": [
+        "Осталась неиспользованная ссылка из мастера настройки. Откройте её или впишите свой числовой ID в `Telegram Chat ID` в настройках `Telegram` (`Settings` → `Extensions`).",
+        "A setup link is still waiting. Open it to finish pairing, or enter your numeric ID in `Telegram Chat ID` under `Settings` → `Extensions` → `Telegram`."
+      ]
+    },
+    {
+      "q": ["Бот молчит и не отвечает на сообщения", "The bot does not reply to messages"],
+      "a": [
+        "Компьютер выключен, навык `Telegram` не включён или этот токен используется в другой программе. Проверьте `Settings` → `Extensions` → `Skills` и не делите токен между программами.",
+        "Your computer is off, `Telegram` is disabled or the token is used elsewhere. Check `Settings` → `Extensions` → `Skills` and keep one token per app."
+      ]
+    },
+    {
+      "q": ["Мини-приложение не открывается", "Mini App fails to open"],
+      "a": [
+        "Веб-версия Telegram не открывает `Mini App`, или временно недоступен туннель. Откройте приложение Telegram на телефоне или компьютере либо пишите боту в обычный чат.",
+        "Telegram Web does not support `Mini App`, or the tunnel is temporarily down. Open the Telegram app on your phone or computer, or use the regular bot chat for now."
+      ]
+    }
+  ],
+  "rel": ["places", "circles", "remote", "start"],
+  "keys": [
+    "телега, тг, мобильный, смартфон, удалёнка, оповещения, мессенджер",
+    "tg, mobile, remote, smartphone, alerts, messenger, companion"
+  ]
+}

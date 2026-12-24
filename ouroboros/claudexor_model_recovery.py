@@ -12,6 +12,7 @@ import logging
 import time
 
 from ouroboros._usage_response import ModelResponse, provider_cost_value, stamp_physical_timing
+from ouroboros.claudexor_model_source import refused_by_size
 from ouroboros.context_budget import CONTEXT_OVERFLOW_CODES
 from ouroboros.credit_admission_evidence import (
     FIELD as CREDIT_ADMISSIONS, OPERATION as CREDIT_OPERATION, from_dispatch, host_refused_create, raw_fields,
@@ -126,7 +127,7 @@ def result_rejection(result: dict, operation_state: str | None) -> str | None:
     """One chat terminal test for delivery, density and the live or recovered receipt."""
     problem = result.get("problem") or {}
     if (result.get("outcome") == "failed" or operation_state == "cancelled"
-            or not isinstance(problem, dict) or processing_failure(result)):
+            or not isinstance(problem, dict) or processing_failure(result) or refused_by_size(result)):
         return "operation"
     return None if isinstance(result.get("message"), dict) else "message"
 
@@ -166,6 +167,8 @@ def operation_receipt(result: dict, operation_state: str | None, *, dispatch_sta
         cause = "response_rejected"
     elif substitution_fact(result):
         return {"outcome": "failed", "cause": "model_substituted"}
+    elif refused_by_size(result):
+        cause = "context_overflow"
     else:
         if result_rejection(result, operation_state) is None:
             message = result["message"]

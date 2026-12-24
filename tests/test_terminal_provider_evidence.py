@@ -219,12 +219,15 @@ def test_server_terminal_phrases_offer_only_closed_text_on_send_and_regenerate(c
     monkeypatch.setattr(ui_i18n, "_LANGUAGE_HOOKS", [])
     raw = "Synthetic provider evidence /private/only-in-details"
     unsent = {FALLBACK_PRESEND_SIZE_KEY: {"skipped": [{"route": "synthetic-private-route", "words": raw}]}}
+    taken = {FALLBACK_PRESEND_SIZE_KEY: {"skipped": [  # the engine accepted it: no "not sent" beside the incident
+        {"route": "synthetic-private-route", "words": raw, "ended": f"did not start generation. {raw}"}]}}
     base = {"failure_code": "provider_transient", "attempt_custody_state": "unresolved", "attempt_end_known": True}
     overload = {"status_code": 503, "provider_code": "overloaded_error"}
     cases = (
         (overload, {}, "provider_overloaded", "The model provider reported overload."),
         ({"status_code": 503}, unsent, "provider_server_error",
          "The model provider returned a server error. The last alternative was not sent."),
+        ({"status_code": 503}, taken, "provider_server_error", "The model provider returned a server error."),
         ({"status_code": 503, "diagnostic_vendor_type": "server_overloaded",
           "provider_display": {"_last_llm_provider_message": raw}}, {}, "provider_overloaded",
          "The provider reported server overload."),
@@ -243,6 +246,7 @@ def test_server_terminal_phrases_offer_only_closed_text_on_send_and_regenerate(c
         cause = terminal_display_cause(usage, None)
         phrase = intro + " Any files written so far are preserved."
         assert notice.splitlines()[0] == "⚠️ " + phrase
+        assert ("ended" in str(usage)) == ("\nAlternative synthetic-private-route did not start generation." in notice)
         for origin in ("host_notice", "host_salvage"):
             before = len(chat.frames)
             result = "Exact saved model output" if origin == "host_salvage" else notice

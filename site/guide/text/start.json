@@ -1,0 +1,172 @@
+{
+  "id": "start",
+  "name": ["Установка и первый запуск", "Installation and first launch"],
+  "sub": [
+    "Загрузка, мастер настройки и подключение первой модели.",
+    "Download, setup wizard and connecting your first model."
+  ],
+  "min": 5,
+  "what": [
+    "Установка Ouroboros занимает около пяти минут. Сначала вы ставите программу на macOS, Windows или Linux. Затем мастер за семь шагов подключает языковую модель, задаёт уровень доступа и лимиты расходов.",
+    "Installing Ouroboros takes about five minutes. First you install the app on macOS, Windows or Linux. Then a seven-step setup wizard connects a language model and sets the access level and spending limits."
+  ],
+  "need": [
+    [
+      "Компьютер с macOS 12+ (Apple silicon), Windows x64 или Linux x86_64.",
+      "macOS 12+ on Apple silicon, Windows x64 or Linux x86_64."
+    ],
+    [
+      "Аккаунт ChatGPT с доступом к Codex, API-ключ (например, OpenRouter или OpenAI) или файл локальной модели GGUF.",
+      "A ChatGPT account with Codex access, an API key (for example from OpenRouter or OpenAI) or a local GGUF model file."
+    ]
+  ],
+  "when": [
+    [
+      "Вы устанавливаете Ouroboros на компьютер впервые.",
+      "You are installing Ouroboros on your computer for the first time."
+    ],
+    [
+      "Вы переустанавливаете программу и хотите сохранить данные и память.",
+      "You are reinstalling the app and want to keep your data and memory."
+    ],
+    [
+      "Вы сбросили настройки и запускаете мастер заново.",
+      "You reset settings and are running the setup wizard again."
+    ]
+  ],
+  "table": {
+    "title": ["Установка на разных системах", "Installation by platform"],
+    "head": [
+      ["Система", "System"],
+      ["Что скачать", "What to download"],
+      ["Как установить", "How to install"]
+    ],
+    "rows": [
+      [
+        ["macOS (Apple silicon)", "macOS (Apple silicon)"],
+        ["Образ DMG или Homebrew", "DMG image or Homebrew"],
+        [
+          "Перенесите `Ouroboros.app` из DMG в `Applications` или поставьте через `brew install --cask`",
+          "Drag `Ouroboros.app` from the DMG to `Applications`, or use `brew install --cask`"
+        ]
+      ],
+      [
+        ["Windows x64", "Windows x64"],
+        ["Установщик .exe или архив ZIP", ".exe installer or portable ZIP"],
+        [
+          "Запустите .exe или распакуйте ZIP и откройте Ouroboros.exe",
+          "Run .exe or extract ZIP and run Ouroboros.exe"
+        ]
+      ],
+      [
+        ["Linux x86_64", "Linux x86_64"],
+        ["Установщик .deb, .rpm или AppImage", ".deb, .rpm installer or AppImage"],
+        [
+          "Установите .deb или .rpm либо разрешите запуск AppImage",
+          "Install .deb or .rpm, or make AppImage executable"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Скачайте и установите программу", "Download and install the app"],
+      "p": [
+        "Скачайте установщик для вашей системы и поставьте программу по таблице выше. После первого запуска откроется мастер настройки из семи шагов.",
+        "Download the installer for your system and install Ouroboros using the table above. Opening the app launches a seven-step setup wizard."
+      ]
+    },
+    {
+      "t": ["Подключите аккаунт или ключ", "Connect an account or key"],
+      "p": [
+        "На шаге `Accounts` проще всего войти в Codex (аккаунт ChatGPT с Codex). Без подписки откройте `API keys and local models`, вставьте API-ключ с сайта OpenRouter или OpenAI и нажмите `Continue`.",
+        "On `Accounts`, the easiest option is signing in to Codex (a ChatGPT account with Codex). Without a subscription, open `API keys and local models`, paste an API key from OpenRouter or OpenAI and click `Continue`."
+      ]
+    },
+    {
+      "t": ["Проверьте основную модель", "Check the main model"],
+      "p": [
+        "На шаге `Models` проверьте поле `Main Model`: эта модель отвечает в чате. Остальные роли заполняются автоматически, можно сразу нажать `Continue`.",
+        "On `Models`, check `Main Model`, which answers in chat. The remaining roles are filled in automatically, so click `Continue`."
+      ]
+    },
+    {
+      "t": ["Выберите уровень доступа", "Choose the access level"],
+      "p": [
+        "На шаге `Access` (уровень доступа) заранее выбран `Advanced`. Подробнее об уровнях написано в уроке [[access|«Права доступа и проверки»]]. Выбор можно поменять позже в настройках, а пока нажмите `Continue`.",
+        "On `Access`, `Advanced` is preselected. Each level is explained in [[access|Access and safety checks]]. You can change this later in settings, so click `Continue`."
+      ]
+    },
+    {
+      "t": ["Настройте фоновую работу и навыки", "Set Consciousness and skills"],
+      "p": [
+        "На шаге `Consciousness` (фоновая работа) заранее выбрано `Also on its own`. На шаге `Skills` отмечены базовые навыки и есть карточка Telegram: оставьте нужное и идите дальше.",
+        "On `Consciousness`, `Also on its own` is preselected for background work. On `Skills`, starter skills are checked and the Telegram card appears here. Keep what you need and go on."
+      ]
+    },
+    {
+      "t": ["Проверьте лимиты и запустите", "Review limits and launch"],
+      "p": [
+        "На шаге `Limits` для API-ключей заданы потолки ($200 всего и $50 на задачу): это ограничение, а не списание, а подписки не учитываются. На `Review` можно выбрать язык интерфейса и нажать `Start Ouroboros`.",
+        "On `Limits`, defaults are $200 total and $50 per task: these are API spending caps, not charges, and subscriptions do not count. On `Review`, pick your display language and click `Start Ouroboros`."
+      ]
+    },
+    {
+      "t": ["Подключите свою модель", "Use your own model"],
+      "p": [
+        "Этот шаг необязателен. На `Accounts` откройте `API keys and local models`: свой сервер моделей задаётся в `Custom OpenAI-compatible servers`, а локальный файл GGUF — в `Local model settings`.",
+        "This step is optional. On `Accounts`, open `API keys and local models`: add a custom model server under `Custom OpenAI-compatible servers` or a GGUF file under `Local model settings`."
+      ],
+      "extra": true
+    }
+  ],
+  "know": [
+    [
+      "Подписки Claude Code, Cursor и Antigravity помечены в мастере `Agents`: при первом запуске они подходят для субагентов, но не для `Main Model`.",
+      "Claude Code, Cursor and Antigravity subscriptions are marked `Agents` in the wizard: at first launch they work for subagents, but not for `Main Model`."
+    ],
+    [
+      "Если фоновая работа `Consciousness` включена в мастере, по умолчанию действуют потолок $15 за последние 24 часа по API-ключам и ограничение не больше двух своих задач одновременно.",
+      "When turned on in setup, `Consciousness` defaults to a $15 limit per rolling 24 hours for API calls and up to two own tasks at once."
+    ],
+    [
+      "Не запускайте программу из открытого образа DMG на macOS и из нераспакованного архива ZIP на Windows.",
+      "Do not launch Ouroboros directly from a mounted macOS DMG or an unextracted Windows ZIP."
+    ],
+    [
+      "Данные и память хранятся в папке `~/Ouroboros`, поэтому переустановка программы их не удаляет.",
+      "Your data and memory live in `~/Ouroboros`, so reinstalling the app does not delete them."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["macOS не открывает `Ouroboros.app`", "macOS refuses to open `Ouroboros.app`"],
+      "a": [
+        "Система блокирует приложение из интернета. Откройте `System Settings` → `Privacy & Security` и нажмите `Open Anyway`.",
+        "macOS blocks apps downloaded from the internet. Open `System Settings` → `Privacy & Security` and click `Open Anyway`."
+      ]
+    },
+    {
+      "q": ["Кнопка `Continue` на шаге `Accounts` не нажимается", "`Continue` on `Accounts` stays disabled"],
+      "a": [
+        "При первом запуске Claude Code и Cursor подходят только для субагентов и проверок. Для старта войдите в Codex или добавьте API-ключ в `API keys and local models`.",
+        "At first launch, Claude Code and Cursor work only for subagents and reviews. To continue, sign in to Codex or add an API key under `API keys and local models`."
+      ]
+    },
+    {
+      "q": [
+        "После нажатия `Start Ouroboros` настройка не завершается или выдаёт ошибку",
+        "`Start Ouroboros` fails or does not finish"
+      ],
+      "a": [
+        "Если программа пишет, что результат сохранения неизвестен, нажмите `Check status`. Если не удалось подобрать субагентов, нажмите `Skip agent defaults` на шаге `Review` и настройте их позже.",
+        "If the save result is unknown, click `Check status`. If default subagents could not be set up, click `Skip agent defaults` on `Review` and configure them later."
+      ]
+    }
+  ],
+  "rel": ["tour", "models", "access", "appearance"],
+  "keys": [
+    "инсталлятор, дистрибутив, билд, релиз, распаковка, конфигурация, приветствие, инициализация, быстрый старт",
+    "onboarding, binary, archive, unpack, initial config, quickstart, welcome, bootstrap, launch guide"
+  ]
+}

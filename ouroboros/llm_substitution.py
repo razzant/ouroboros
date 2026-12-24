@@ -298,7 +298,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
-    A role's pin is read for the route sent (``model_role_option`` with ``model``): a pin is its engine's own.
+    A role's pin belongs to its configured source on its engine (``model_role_option`` with the actual send model).
     """
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
