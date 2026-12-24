@@ -496,7 +496,7 @@ from ouroboros.loop_routes import (_FirstContactHint, adopt_ordinary_first_conta
 _walk_fenced = walk_fenced  # the loop's historical name for ``loop_routes.walk_fenced``
 
 
-def _route_now(plan: Any, tools: ToolRegistry, *, model: str, use_local: bool, role: str, model_route: Optional[Dict[str, Any]] = None,
+def _route_now(plan: Any, tools: ToolRegistry, *, model: str, use_local: bool, model_role: str, model_route: Optional[Dict[str, Any]] = None,
                credential_profile_id: Optional[str] = None, preferred: bool = False, load: Optional[Dict[str, Any]] = None) -> Tuple[Dict, Any]:
     """The route a view is to go out on and what is known of its window now (a failed read is asked again after ten minutes)."""
     from ouroboros.capability_evidence import carried_model_route
@@ -511,7 +511,7 @@ def _route_now(plan: Any, tools: ToolRegistry, *, model: str, use_local: bool, r
         "use_local_model": use_local,
         "task_metadata": metadata,
         "delegation_role": metadata.get("delegation_role"),
-        "model_role": role,
+        "model_role": model_role,
         "model_route": model_route if model_route is not None else carried_model_route(plan, model),
         "credential_profile_id": credential_profile_id, **({"model_route_preferred": True} if preferred else {}),
     }
@@ -563,7 +563,7 @@ def _rebind_context_fit_plan(
     shown_mode = start_mode or getattr(plan, "initial_mode", None)
     previous = plan  # the plan acting until now: its model and provider, and the only count a rebind carries on
     plan, start_mode = held_primary_view(tools._ctx, plan, start_mode, model=model, use_local=use_local, role=role)
-    route, evidence = _route_now(plan, tools, model=model, use_local=use_local, role=role, model_route=model_route,
+    route, evidence = _route_now(plan, tools, model=model, use_local=use_local, model_role=role, model_route=model_route,
                                  credential_profile_id=credential_profile_id, preferred=route_is_preference, load=load_window_binding)
     plan, start_mode = first_contact_route(plan, start_mode, route, tools._ctx, messages)  # an unsent start hint
     # Account/server changes have their own anchors and durable window observations.
@@ -821,7 +821,7 @@ def _presend_context_fit(ctx: _RoundModelCallContext | None = None, admitted: Op
         nonlocal refused, admitted_any
         refused = main_context_fit_refusal(request)
         if (refused is not None and refused.get("cause") == "known_window_prediction"
-                and getattr(ctx, "past_estimate", None) == getattr(request.physical_context, "route_fp", "")):
+                and getattr(ctx, "past_estimate", None) == getattr(getattr(request, "physical_context", None), "route_fp", "")):
             refused = None  # the send past this host's own estimate (``window_learning.past_estimate``) and the retries its refusal sized
         if refused is None:
             admitted_any = True
@@ -1018,7 +1018,7 @@ def _dispatch_round_model(
         ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
             ctx.context_fit_plan, ctx.tools, ctx.messages, model=ctx.active_model,
             use_local=ctx.active_use_local, start_mode=ctx.active_context_mode,
-            tool_schemas=ctx.tool_schemas, model_role=role, model_route=observed, last_step=ctx.last_step,
+            tool_schemas=ctx.tool_schemas, model_role=role, model_route=observed, last_step=getattr(ctx, "last_step", ""),
             credential_profile_id=(waiter.overrides.get(role, {}).get("model_account_override") if waiter else None),
             publish=getattr(ctx, "fallback_source", None) is None)
     emit_model_substitution(ctx.accumulated_usage, task_id=ctx.task_id,
@@ -1085,7 +1085,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     ctx.messages[:] = prepared
     ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
         ctx.context_fit_plan, ctx.tools, ctx.messages, model=model, use_local=use_local,
-        start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas, last_step=ctx.last_step,
+        start_mode=ctx.active_context_mode, tool_schemas=ctx.tool_schemas, last_step=getattr(ctx, "last_step", ""),
         model_role=role, model_route=observed or {},
         credential_profile_id=kwargs.get("model_account_override"), publish=getattr(ctx, "fallback_source", None) is None)
     ctx.active_model, ctx.active_use_local, ctx.model_role = model, use_local, role

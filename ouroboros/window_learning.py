@@ -254,13 +254,13 @@ def leave_nano(ctx) -> None:
     from ouroboros.capability_evidence import is_known
     from ouroboros.loop_model_call import _route_now
 
-    plan, route = ctx.context_fit_plan, dict(model=ctx.active_model, use_local=ctx.active_use_local)
-    role = ctx.model_role or getattr(plan, "model_role", "") or "main"
-    if ctx.active_context_mode == "nano" and not ctx.last_step and low_unasked(
-            plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, role=role, **route)[1], require_fresh=True)):
+    if ctx.active_context_mode != "nano" or getattr(ctx, "last_step", ""):
+        return
+    plan = ctx.context_fit_plan
+    route = dict(model=ctx.active_model, use_local=ctx.active_use_local, model_role=ctx.model_role or getattr(plan, "model_role", "") or "main")
+    if low_unasked(plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, **route)[1], require_fresh=True)):
         ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
-            plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, publish=ctx.fallback_source is None,
-            model_role=role, **route)
+            plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, publish=ctx.fallback_source is None, **route)
 
 
 ASKED, HEARD = ("past_estimate",), ("provider_refusal",)
@@ -309,22 +309,22 @@ def nano_notice(plan, task_id):
     """English and notice of a work a window keeps in Nano though my human chose another mode (owner, 23.12.2026)."""
     from ouroboros.host_notice import context_mode_term, phrase
 
-    template = ("Task {task_id} runs in {nano}, the reduced form, until the window of {model} ({window} tokens) or a wider one "
-                "holds it in {low}: by the counts so far " + ("the work itself is too long for that" if plan.low_start else
-                "what it starts with, your message included, leaves no room for the work there") + ". Your setting stays {chosen}.")
-    terms = {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(plan.preferred_mode)}
     limit = getattr(plan.window_record, "boundary", None) or plan.window_tokens
-    return phrase("window_nano", template, terms=terms, task_id=task_id, model=plan.model, window=f"{limit:,}",
+    why = ("how large that window is could not be read yet" if not limit else "by the counts so far the work itself is too long for that"
+           if plan.low_start else "by the counts so far what it starts with, your message included, leaves no room for the work there")
+    template = ("Task {task_id} runs in {nano}, the reduced form, until the window of {model}" + (" ({window} tokens)" if limit else "")
+                + " or a wider one holds it in {low}: " + why + ". Your setting stays {chosen}.")
+    terms = {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(plan.preferred_mode)}
+    return phrase("window_nano", template, terms=terms, task_id=task_id, model=plan.model, **({"window": f"{limit:,}"} if limit else {}),
                   **{slot: term["text"] for slot, term in terms.items()})
 
 
 def note_nano(ctx) -> None:
     """After an answered request: my human's one line while a window keeps works of a chat in a Nano they did not choose. It
-    goes where the work lives now, his Main, its Project's room or his own bound chat; for any other room (another person's, a
-    hidden one) to his primary chat. The shared file alone opens a period, with the first such answer on a model, and closes
-    it, with any answer above Nano there; it stands beside the Low periods (``context_view_facts.low_start_episode``), and
-    neither closes the other. A work told of its stretch once, by its own line or an open period, is not told again; a line
-    nobody queued is tried after the next answer. A trial nobody answered says nothing. Never raises."""
+    goes where the work lives now, their Main, its Project's room or their own bound chat, else (another person's, a hidden room)
+    to their primary chat. The shared file alone opens a period, with the first such answer on a model, and closes it, with any
+    answer above Nano there; no Low period (``context_view_facts.low_start_episode``) closes it. A work told of its stretch once,
+    by its line or an open period, is not told again; a line nobody queued is tried after the next answer. Never raises."""
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.context_view_facts import LOW_START_EPISODE
     from ouroboros.preflight_receipts import canonical_data_root

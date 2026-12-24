@@ -220,12 +220,12 @@ def test_a_failing_outbox_never_fails_the_start_and_keeps_the_episode_closed(tmp
 # --- a window's Nano ----------------------------------------------------------------------------------------------
 
 def _answered(root, mode="nano", *, preferred="max", model="opus", room="1", task="rootA", role="integrator", long=False,
-              slot=None, core=True, at=1):
+              slot=None, core=True, at=1, window=300_000):
     """One answered request of a work on ``model``, as the round hands it over."""
     from ouroboros.window_learning import note_nano
 
     plan = SimpleNamespace(core=object() if core else None, preferred_mode=preferred, model=model, low_start=long,
-                           window_record=None, window_tokens=300_000,
+                           window_record=None, window_tokens=window,
                            projection=lambda _mode: SimpleNamespace(memory_facts={"role": role, "room_id": room}))
     slot = slot or SimpleNamespace(task_metadata={"budget_drive_root": str(root)}, drive_root=root / "drive", task_attempt=None)
     note_nano(SimpleNamespace(context_fit_plan=plan, tools=SimpleNamespace(_ctx=slot), active_context_mode=mode, task_id=task,
@@ -234,18 +234,19 @@ def _answered(root, mode="nano", *, preferred="max", model="opus", room="1", tas
 
 
 @pytest.mark.parametrize("preferred", ["max", "low"])
-@pytest.mark.parametrize("long,why", [
-    (False, "what it starts with, your message included, leaves no room for the work there"), (True, "the work itself is too long for that")])
-def test_a_work_a_window_keeps_in_nano_says_why_and_what_ends_it(tmp_path, sent, preferred, long, why):
-    """For a chosen Max and a chosen Low, with the model and its window named, as the count it is; the notice carries the same
-    line as one translatable template with its closed mode names."""
+@pytest.mark.parametrize("window,long,why", [
+    (300_000, False, "by the counts so far what it starts with, your message included, leaves no room for the work there"),
+    (300_000, True, "by the counts so far the work itself is too long for that"), (0, True, "how large that window is could not be read yet")])
+def test_a_work_a_window_keeps_in_nano_says_why_and_what_ends_it(tmp_path, sent, preferred, window, long, why):
+    """For a chosen Max and a chosen Low, with the model and its window named, as the count it is, or that nobody knows it; the
+    notice carries the same line as one translatable template with its closed mode names."""
     from ouroboros.host_notice import context_mode_term
 
     chosen = preferred.capitalize()
-    _answered(tmp_path, preferred=preferred, long=long)
+    _answered(tmp_path, preferred=preferred, long=long, window=window)
     [(root, event)] = sent
-    assert event["text"] == ("Task rootA runs in Nano, the reduced form, until the window of opus (300,000 tokens) or a wider one holds "
-                             f"it in Low: by the counts so far {why}. Your setting stays {chosen}.")
+    assert event["text"] == (f"Task rootA runs in Nano, the reduced form, until the window of opus{' (300,000 tokens)' if window else ''} or a "
+                             f"wider one holds it in Low: {why}. Your setting stays {chosen}.")
     notice = event["progress_meta"]["notice"]
     assert notice["template"].format_map(notice["values"]) == event["text"] and notice["code"] == "window_nano"
     assert notice["terms"] == {"nano": context_mode_term("nano"), "low": context_mode_term("low"), "chosen": context_mode_term(preferred)}

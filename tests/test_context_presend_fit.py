@@ -394,7 +394,7 @@ def test_size_terminal_distinguishes_prediction_from_provider_failure(main_call,
 def test_the_one_send_past_an_estimate_never_passes_an_exact_count(main_call, monkeypatch, cause, goes):
     """The last step of a round full of reads I chose sends past this host's own estimate once
     (``window_learning.past_estimate``). A server's exact count of the very request is no estimate: it stays a refusal
-    before a byte is sent, as without that step, where an estimate is one too."""
+    before a byte is sent, as without that step or on another route than the asked one, where an estimate is one too."""
     import contextlib
     from types import SimpleNamespace
 
@@ -403,8 +403,8 @@ def test_the_one_send_past_an_estimate_never_passes_an_exact_count(main_call, mo
 
     ctx, *_ = main_call
     monkeypatch.setattr(llm_attempt, "main_context_fit_refusal", lambda _request: {"cause": cause})
-    request = SimpleNamespace(candidate_raw_sha256="", prompt_tokens_bounded_estimate=1)
-    for ctx.past_estimate, admitted in ((True, goes), (False, False), (None, False)):
+    request = SimpleNamespace(candidate_raw_sha256="", prompt_tokens_bounded_estimate=1, physical_context=SimpleNamespace(route_fp="asked"))
+    for ctx.past_estimate, admitted in (("asked", goes), ("another", False), (None, False)):
         with contextlib.suppress(PhysicalAttemptPreconditionFailed), loop_model_call._presend_context_fit(ctx) as admit:
             assert admit(request) is admitted
 
