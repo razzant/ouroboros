@@ -481,7 +481,8 @@ def test_authored_keep_last_n_keeps_the_exact_requested_tail_without_helper(tmp_
     assert [m["tool_call_id"] for m in llm.calls[-1]["messages"] if m.get("role") == "tool"] == ["read-2", "read-3", "compact"]
 
 
-def test_restore_with_authored_note_retains_original_source_and_checkpoint_identity(tmp_path):
+@pytest.mark.parametrize("beside", [{"working_note": ""}, {}], ids=["with_a_note", "alone"])
+def test_a_restore_retains_original_source_and_checkpoint_identity(tmp_path, beside):
     restored = {}
 
     def compact(kwargs):
@@ -496,7 +497,7 @@ def test_restore_with_authored_note_retains_original_source_and_checkpoint_ident
 
     def restore(kwargs):
         assert not any(m.get("tool_call_id") == "read" for m in kwargs["messages"])
-        return {"tool_calls": [_tool_call("compact_context", {"working_note": "", "restore_unit_refs": [restored]}, "restore")]}
+        return {"tool_calls": [_tool_call("compact_context", {**beside, "restore_unit_refs": [restored]}, "restore")]}
 
     llm = UsageReviewer([
         {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
@@ -515,7 +516,7 @@ def test_restore_with_authored_note_retains_original_source_and_checkpoint_ident
 def test_native_discloses_unsupported_options_and_applies_the_valid_note(tmp_path):
     args = {"working_note": "The exact source remains recoverable.", "keep_unit_ids": [],
             "schema_names": ["read_file"], "review_notes": [{"note": "unsupported"}],
-            "review_transfers": [{"source": "unsupported"}]}
+            "review_transfers": [{"source": "unsupported"}], "view_address": ["memory:unsupported"]}
     llm = _ScriptedLLM([
         {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
         {"tool_calls": [_tool_call("compact_context", args, "compact")]},
@@ -525,7 +526,7 @@ def test_native_discloses_unsupported_options_and_applies_the_valid_note(tmp_pat
     result = executor.execute()
     visible = _tool_result(llm.calls[-1], "compact")
     assert "Not applied by native review" in visible
-    assert all(key in visible for key in ("schema_names", "review_notes", "review_transfers"))
+    assert all(key in visible for key in ("schema_names", "review_notes", "review_transfers", "view_address"))
     assert executor._view_receipt["status"] == "applied" and result.usage["native_view_changes"] == 1
     assert args["working_note"] in str(llm.calls[-1]["messages"])
     assert llm.calls[-1]["tools"] == llm.calls[0]["tools"]
