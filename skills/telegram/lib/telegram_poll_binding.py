@@ -245,23 +245,6 @@ async def _owner_panic_behind_groups(api, client, updates, cursor, pinned_chat, 
     return False
 
 
-def forwarded_control(text: str) -> str:
-    """Which forwarded commands server.py handles globally. The host still checks authority."""
-    text = text.strip().lower()
-    return next((verb for verb in ("/bg", "/evolve", "/status", "/restart") if text.startswith(verb)),
-                "/review" if text == "/review" or text.startswith("/review ") else "")
-
-
-def forwarded_starts_work(text: str) -> bool:
-    """Which forwarded controls start work. Match server.py's effect cases, not its authority."""
-    verb = forwarded_control(text)
-    if verb in ("/bg", "/evolve"):
-        parts = text.lower().split(None, 2)
-        action = parts[1] if len(parts) > 1 else ""
-        return action in ("start", "on", "1") if verb == "/bg" else action not in ("off", "stop", "0")
-    return verb in ("/review", "/restart")
-
-
 async def handle_poll_batch(api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode,
                             lang, *, authorize, is_panic, on_message, on_callback, on_group=None,
                             group_period=None, panic_is_current=None, is_mind_switch=None,
