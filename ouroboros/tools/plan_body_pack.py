@@ -29,6 +29,7 @@ from ouroboros.tools.governance_context import (
 
 CONTRACT_CHAPTERS = (BODY_INVARIANTS_CHAPTER, "docs/architecture/11-frozen-contracts-v1.md")
 HANDBOOK_FOLDER = "docs/development/"
+LISTING = "-module-directory.md"  # a list of files is no chapter to read whole: its rows that name a declared file ride
 
 
 class PlanPacketError(ValueError):
@@ -62,9 +63,9 @@ class BookSource:
 def _body_path(root: pathlib.Path, declared: Any) -> str:
     """A declared path as the body's repository spells it, a folder with its slash; ``""`` for what names no place in it.
 
-    A plan may name a file of a candidate or a clone by its full path, so its place is the longest tail that begins at a
-    top entry of the installed body: one that exists here, else one whose folder does. A pattern stands for the folder it
-    begins in, and a new name without a suffix is a folder too: its bare word would match half of the books."""
+    A plan may name a file of a candidate or a clone by its full path: its place here is the tail that begins at a top
+    entry of the installed body and lacks the fewest parts here. A pattern stands for the folder it begins in, and a new
+    name without a suffix is a folder too: its bare word would match half of the books."""
     from ouroboros.tools.plan_evidence import _split_selector
     from ouroboros.tools.plan_spec import _is_path_locator
 
@@ -72,14 +73,16 @@ def _body_path(root: pathlib.Path, declared: Any) -> str:
     parts = [part for part in locator.split("/") if part not in ("", ".")] if _is_path_locator(locator) else []
     fixed = list(itertools.takewhile(lambda part: not set("*?[") & set(part), parts))
     if not fixed:
-        return ""
-    top = {entry.name for entry in root.iterdir()}
+        return f"{'/'.join(parts)}/" if parts else ""
+    top, absolute = {entry.name for entry in root.iterdir()}, pathlib.PurePath(locator).is_absolute()
+
+    def lacking(tail: str) -> int:  # ``os.path`` answers False where the filesystem refuses the name itself (over-long)
+        here = tail.split("/")
+        return next(at for at in range(len(here) + 1) if os.path.exists(root.joinpath(*here[:len(here) - at])))
+
     tails = ["/".join(fixed[at:]) for at, part in enumerate(fixed) if part in top]
-    # ``os.path`` answers False where the filesystem refuses the name itself (over-long)
-    placed = ([tail for tail in tails if os.path.exists(root / tail)]
-              or [tail for tail in tails if os.path.isdir((root / tail).parent)] or tails)
-    absolute = pathlib.PurePath(locator).is_absolute()
-    path = placed[0] if placed else "/".join(fixed[-1:] if absolute else fixed)
+    placed = min(tails, key=lacking) if tails and (absolute or fixed[0] not in top) else "/".join(fixed) if tails else ""
+    path = placed or "/".join(fixed[-1:] if absolute else fixed)
     named = "." in path.rsplit("/", 1)[-1] or os.path.isfile(root / path)
     if absolute and not placed and not named:
         return ""  # the root of some checkout, or a place outside every one
@@ -115,7 +118,8 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
                 for (listing, *_order), address, text, why in units for path, title in [address.split("#", 1)]]
     first = Counter(found[0] for found in owners.values() if found)
     others = Counter(manual for found in owners.values() for manual in found[1:] if manual not in first)
-    whole = [path for path, _count in (*first.most_common(), *others.most_common()) if path not in CONTRACT_CHAPTERS]
+    whole = [path for path, _count in (*first.most_common(), *others.most_common())
+             if path not in CONTRACT_CHAPTERS and not path.endswith(LISTING)]
     chosen = [source(path, chapters[path].text, f"{'owns' if path in first else 'also covers'} "
                      f"{first.get(path) or others[path]} of the declared files",
                      parts=tuple(part for part in sections if part.path == path)) for path in whole]
@@ -136,6 +140,8 @@ def plan_sources(root: pathlib.Path, architecture: Any, handbook: Any, manifest:
         gaps.append(f"These files also have manuals of their own, not carried here: {listed(beside)}.")
     if not paths:
         gaps.append("This ask declares no file of the body, so no chapter was chosen for it.")
+    elif not chosen and not unowned:
+        gaps.append("No chapter was chosen for this ask: the books describe none of the files it declares.")
     return tuple(floor), tuple(chosen), gaps
 
 
@@ -169,9 +175,11 @@ class BodyPack:
     def reads(self, copies: Optional[Mapping[str, str]] = None) -> str:
         """For a seat with tools; ``copies`` maps the names of ``books`` to where a managed work engine reads them."""
         from ouroboros.context_layout import design_navigation
-        from ouroboros.reference_books import body_map
+        from ouroboros.reference_books import BODY_MAP_READER, body_map
 
         copies, root = copies or {}, None if copies else self.root
+        # the map's own line names ``read_file``, which a hosted session does not have: the words before it say where to read
+        books = body_map(self.architecture, self.handbook)[0].text.replace(f"{BODY_MAP_READER}\n\n", "")
 
         def rows(sources: Iterable[BookSource]) -> str:
             return "".join(f"- {source.address(root, copies)}: {source.why}\n" for source in sources if not source.excerpt)
@@ -190,7 +198,7 @@ class BodyPack:
                    + ", ".join(f"`{path}`" for path in copies.values()) + ". The other documents the map names are not here: "
                    "name the one you lack, and the author can attach it to the next ask."
                    if copies else f"Its paths lie under `{self.root}`.")
-                + f"\n\n{body_map(self.architecture, self.handbook)[0].text}\n\n---\n\n"
+                + f"\n\n{books}\n\n---\n\n"
                 + design_navigation(self.design, source=copies.get("DESIGN.md", "docs/DESIGN.md") if copies
                                     else str(self.root / "docs/DESIGN.md"))
                 + "\n\nRead relevant original DESIGN sections with your own tools.\n")

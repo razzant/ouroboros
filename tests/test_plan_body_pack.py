@@ -23,7 +23,7 @@ BOOKS = {
                              "- [11. Frozen Contracts](architecture/11-frozen-contracts-v1.md)\n"),
     OWNER: "# 5. Loop\n\nHow a turn runs.\n\n## Turns\n\n" + "A turn ends once, and only its owner ends it.\n" * 4_000,
     "docs/architecture/06-other.md": "# 6. Other\n\nAnother part.\n\n## Beside\n\nIt calls `ouroboros/loop.py` twice.\n\n## Apart\n\nNOT NEEDED.\n",
-    "docs/architecture/10-key-invariants.md": "# 10. Key Invariants\n\nThe rules.\n\n1. ONE OWNER RULE.\n",
+    "docs/architecture/10-key-invariants.md": "# 10. Key Invariants\n\nThe rules.\n\n1. ONE OWNER RULE.\n" + "A reason stands beside its rule.\n" * 1_000,
     "docs/architecture/11-frozen-contracts-v1.md": "# 11. Frozen Contracts\n\nThe contracts.\n\n## Shapes\n\nA FROZEN SHAPE.\n",
     "docs/DEVELOPMENT.md": "# Change\n\nHow.\n\n## Chapters\n\n- [Naming](development/01-naming.md)\n",
     "docs/development/01-naming.md": "# Naming\n\nPlain names.\n",
@@ -76,7 +76,7 @@ def test_each_seat_gets_the_chapters_of_the_declared_file_as_its_own_window_hold
 def test_a_long_talk_never_takes_the_chapters_from_a_continued_seat(council, monkeypatch):
     """The second question leaves no room for the first one beside the chapters: the seat goes out fresh with the same
     pack, byte for byte, and never keeps the old talk in place of the rules."""
-    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda _model, **_binding: SizedWindow(200_000))
+    monkeypatch.setattr(reviewer_window, "reviewer_context_window", lambda _model, **_binding: SizedWindow(220_000))
     substrate = council.install({"wide": CLEAN})
     ctx = council.make_ctx(active_workspace=False)
     _write(ctx, affected_paths=["ouroboros/loop.py"], ask=["wide"], reason="one module", message="first " + "a" * 80_000)
@@ -96,6 +96,25 @@ def test_a_later_revision_that_declares_another_file_changes_what_the_council_re
     assert OWNED in second and "NOT NEEDED." not in second
     shared = first[:first.index("## What the books say about the files this plan declares")]
     assert second.startswith(shared)  # what every plan carries stays one cached prefix
+
+
+@pytest.mark.parametrize("lacks, says", [
+    ("ouroboros/domains.toml", "The table of owning chapters could not be read"),
+    ("docs/development/01-naming.md", "The engineering handbook `docs/DEVELOPMENT.md` could not be assembled"),
+    ("docs/architecture/10-key-invariants.md", "This body's Architecture holds no `docs/architecture/10-key-invariants.md`."),
+])
+def test_an_install_whose_books_lack_something_is_asked_and_told(council, lacks, says):
+    (council.system / lacks).unlink()
+    entry = council.system / "docs/ARCHITECTURE.md"
+    if lacks.startswith("docs/architecture/"):  # another body's book: it never listed that chapter
+        entry.write_text("".join(line for line in entry.read_text(encoding="utf-8").splitlines(True) if "10-key" not in line),
+                         encoding="utf-8", newline="\n")
+    substrate = council.install({"wide": CLEAN, "narrow": CLEAN, "reader": CLEAN})
+    _write(council.make_ctx(active_workspace=False), affected_paths=["ouroboros/loop.py"], ask="council")
+    request = substrate.calls[0]["request"]
+    wide, reader = _user_text(request.slot_messages["wide"][0]["content"]), request.slot_session_tasks["reader"]
+    assert says in wide and says in reader
+    assert "A FROZEN SHAPE." in wide and "11-frozen-contracts-v1.md`: every plan for the body is held to it" in reader
 
 
 def test_an_ask_whose_book_cannot_be_assembled_calls_nobody_and_writes_nothing(council):

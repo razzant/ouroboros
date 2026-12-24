@@ -89,6 +89,14 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
     fresh = reads("ouroboros/plan/")
     assert "No chapter owns `ouroboros/plan/`." in fresh and "Start here" not in fresh and reads("ouroboros/plan") == fresh
     assert "This ask declares no file of the body" in reads("/Users/x/Ouroboros/repo")
+    skills = "docs/architecture/13-external-skills-layer.md"
+    assert owned(skills) in reads("/home/u/ouroboros/skills/my_skill/SKILL.md") and owned(skills) in reads("skills/my_skill/SKILL.md")
+    assert "No chapter owns `web/scripts/new.js`" not in reads("web/scripts/new.js") and "`scripts/new.js`" not in reads("web/scripts/new.js")
+    assert "No chapter owns `**/*.py/`." in reads("**/*.py", "ouroboros/loop.py")  # a choice of nothing is told
+    assert "the books describe none of the files it declares" in reads("tests/test_not_written_yet.py")
+    listing = "docs/architecture/01-module-directory.md"  # every change that adds a module edits it: no chapter to read whole
+    assert listing not in reads(listing, "ouroboros/tools/plan_packet.py").split("## Body map", 1)[0]
+    assert listing not in _carried(_prompts(listing, "ouroboros/tools/plan_packet.py").packet())
     assert "No chapter owns `ouroboros/" in reads(f"ouroboros/{'x' * 300}.py")  # a name the filesystem refuses is no failure
     planning = "docs/architecture/06-5-planning-memory-and-skills.md"  # by the file's own row, before its domain's
     assert owned(planning) in reads("ouroboros/tools/plan_packet.py") and planning not in reads(
