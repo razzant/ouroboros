@@ -1056,17 +1056,19 @@ def test_a_fallback_asked_after_my_own_last_step_has_the_work_in_low_with_its_ne
     assert [(row.model, row.mode) for row in sent[-3:]] == [("primary", "nano"), ("small", "nano"), ("small", "low")]
 
 
-@pytest.mark.parametrize("counts,form", [(1.0, "low"), (1.35, "nano")], ids=["as-this-host-believes", "a-third-more-than-it-believes"])
-def test_a_work_that_stands_in_nano_is_asked_of_another_model_in_nano_first(long_work, monkeypatch, counts, form):
+@pytest.mark.parametrize("counts,form,picked", [(1.0, "low", False), (1.35, "nano", False), (1.35, "nano", True)],
+                         ids=["as-this-host-believes", "a-third-more-than-it-believes", "picked-on-the-card-of-a-fallback"])
+def test_a_work_that_stands_in_nano_is_asked_of_another_model_in_nano_first(long_work, cards, monkeypatch, counts, form, picked):
     """230,000 tokens of my human's words keep the work in Nano on its own model, whose account is then refused for good. The one
-    other model has 400,000 tokens. By this host's estimate they hold the work in Low, but its provider may count a third
-    more, and refuses without a number: asked in Low the work would end there, with no form left to try in that round. It is
-    asked in Nano and answers. The next request asks for Low by itself and has it, or stays in Nano by the count just proved."""
+    other model has 400,000 tokens, or my human picks it on the card of a fallback without money. By this host's estimate
+    they hold the work in Low, but its provider may count a third more, and refuses without a number: asked in Low the work
+    would end there, with no form left to try in that round. It is asked in Nano and answers. The next request asks for Low
+    by itself and has it, or stays in Nano by the count just proved."""
     from ouroboros.context_measurement import estimate_context_prompt_tokens
 
     size_of = lambda kwargs: int(counts * estimate_context_prompt_tokens(kwargs["messages"], kwargs["tools"], provider="openrouter", reasoning_effort="medium"))
     monkeypatch.setitem(loop_world.WINDOWS, "other", 400_000)
-    work = long_work.begin(300_000, fallbacks=("other",))
+    work, cards.switch = long_work.begin(300_000, fallbacks=("small" if picked else "other",)), "other"
     work.tokens = lambda kwargs: size_of(kwargs) if kwargs["model"] == "other" else 100
 
     def turn(_size, kwargs):
@@ -1074,12 +1076,15 @@ def test_a_work_that_stands_in_nano_is_asked_of_another_model_in_nano_first(long
             work.incoming.put({"text": "word " * 184_000, "msg_id": "long"})
         if kwargs["model"] == "primary" and len(work.sent) > 2:
             _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if kwargs["model"] == "small":
+            _no_money()
         if kwargs["model"] == "other" and size_of(kwargs) + (8_192 if work.sent[-1].mode == "nano" else 65_536) > 400_000:
             _too_long()
 
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(4)]
     sent = work.live(turn, *look, loop_world.DONE)
-    assert [(row.model, row.mode) for row in sent[1:]] == [("primary", "nano")] * 2 + [("other", "nano")] + [("other", form)] * 2
+    asked = [("primary", "nano")] * 2 + [("small", "nano")] * picked + [("other", "nano")]
+    assert [(row.model, row.mode) for row in sent[1:]] == asked + [("other", form)] * 2 and cards == ["small"] * picked
 
 
 def test_a_renewal_in_low_comes_before_any_other_model(long_work):
