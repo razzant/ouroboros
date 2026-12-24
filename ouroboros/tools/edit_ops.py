@@ -25,10 +25,9 @@ task artifact; a failed capture refuses the patch before any effect.
 
 Both target the seven writable roots of ``edit_text`` and ask the one rule of
 where a file tool may write (``core_secret_paths.write_block_reason``) about the
-physical target they bound. Because their paths
-ride inside the payload rather than a ``path`` arg, the dispatch gates in
-``registry.py`` read them back out through ``_payload_write_paths`` so the
-acting-subagent and protected-write fences apply identically. A final Python or
+physical target they bound; the dispatch gates judge the same bound targets.
+Their paths ride inside the payload rather than a ``path`` arg, so the dispatcher
+infers an omitted root from them through ``_payload_write_paths``. A final Python or
 JSON parse failure on a repo lane is reported after the write, never a refusal.
 
 ``locate_edit_miss`` is the one bounded diagnosis all three exact editors attach
@@ -616,10 +615,10 @@ def _parse_patch(patch: str) -> Tuple[List[_FileOp], str]:
 def patch_target_paths(patch: str) -> List[str]:
     """Every file path a patch addresses, derived from the REAL parser.
 
-    The dispatch protected-path gate needs the same targets the handler will
-    write. Deriving them from ``_parse_patch`` (rather than a second header
-    scanner) is what keeps the gate from drifting: a parse failure returns no
-    paths, and the handler refuses that patch before any write.
+    The dispatcher binds the same targets the handler will write. Deriving them
+    from ``_parse_patch`` (rather than a second header scanner) is what keeps the
+    two from drifting: a parse failure returns no paths, and the handler refuses
+    that patch before any write.
     """
 
     ops, err = _parse_patch(patch or "")
