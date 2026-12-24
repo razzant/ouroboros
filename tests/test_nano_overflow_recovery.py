@@ -1154,13 +1154,13 @@ def test_a_server_that_counts_exactly_only_the_second_time_has_refused_by_its_ow
     assert "nano" not in {row.mode for row in sent} and work.lines == [] and 0 < len(_whole(sent[-1], 5)) < 5
 
 
-@pytest.mark.parametrize("chosen,form", [("small", "nano"), ("narrow", "nano"), ("other", "max")],
+@pytest.mark.parametrize("chosen,form", [("small", ["nano"]), ("narrow", ["low", "nano"]), ("other", ["max"])],
                          ids=["the-same-one-again", "a-narrower-one", "a-wider-one"])
 def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_my_human_chooses(long_work, monkeypatch, chosen, form):
     """The primary is refused for its account, and its only fallback holds this work in Nano alone. That very request meets a
     key without money: a card opens in it, and my human pays and presses Retry, or chooses another model there. The request
-    is prepared anew inside the same call: for the same model still in Nano, by the step's decision; for another one in the
-    form its own window asks of this length."""
+    is prepared anew inside the same call: for the same model still in Nano, by the step's decision; for another one in Low or
+    Max, and where its window is too narrow for this length there, in Nano right after it."""
     from ouroboros import loop, loop_model_call
 
     monkeypatch.setitem(loop_world.WINDOWS, "narrow", 280_000)
@@ -1176,11 +1176,12 @@ def test_a_card_answered_inside_the_last_step_keeps_the_work_alive_on_whatever_m
             answered.append((step.active_model, work.sent[-1].mode))
             loop_model_call._reprepare_waiting_main(step, {"model": chosen, "use_local": False, "model_role": step.model_role})
             answered.append((step.active_model, step.active_context_mode))
-        assert size <= loop_world.WINDOWS[kwargs["model"]] - 8_192
+        elif size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > loop_world.WINDOWS[kwargs["model"]]:
+            _too_long()
 
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
-    assert answered == [("small", "nano"), (chosen, form)] and (sent[-1].model, sent[-1].mode) == (chosen, form)
+    assert answered == [("small", "nano"), (chosen, form[0])] and (sent[-1].model, sent[-1].mode) == (chosen, form[-1])
 
 
 def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, monkeypatch):
@@ -1200,25 +1201,32 @@ def test_a_card_after_the_walk_asks_the_last_step_once_more(long_work, cards, mo
     assert cards == ["small"] and [(row.model, row.mode) for row in sent[2:]] == [("small", "nano"), ("narrow", "nano"), ("small", "nano")]
 
 
-@pytest.mark.parametrize("window,form", [(285_000, "nano"), (350_000, "low"), (1_000_000, "max")])
-def test_a_model_chosen_on_the_card_after_the_walk_gets_the_form_that_holds_this_length(long_work, cards, monkeypatch, window, form):
-    """The account of the primary is refused, one wide fallback has no money left and the account of the other is refused too. On
-    the card my human chooses a third model. No pass and no other model follows its request, so it goes out at once in the
-    fullest form its window holds this very work in, and the work goes on there."""
-    monkeypatch.setitem(loop_world.WINDOWS, "far", 1_000_000)
-    monkeypatch.setitem(loop_world.WINDOWS, "chosen", window)
-    work, cards.switch = long_work.begin(1_000_000, fallbacks=("other", "far"), words=168_000), "chosen"
+@pytest.mark.parametrize("asks,answer,window,counts,form", [
+    ("other", "chosen", 285_000, 1.0, "nano"), ("other", "chosen", 350_000, 1.0, "low"), ("other", "chosen", 350_000, 1.2, "nano"),
+    ("other", "chosen", 1_000_000, 1.0, "max"), ("other", "Retry", 350_000, 1.2, "nano"),
+    ("primary", "chosen", 285_000, 1.0, "nano"), ("primary", "chosen", 350_000, 1.2, "nano")])
+def test_the_model_a_card_after_the_walk_leaves_works_on_in_the_fullest_form_it_holds(
+        long_work, cards, monkeypatch, asks, answer, window, counts, form):
+    """One model has no money left and the accounts of all the others are refused. My human chooses another model on the card, or
+    pays and presses Retry. Its window may be too small for this work in Low, or its provider counts more in it. The work acts
+    on that model now, so its own last step holds the work in Nano, and my human is asked once."""
+    chosen = "chosen" if answer == "chosen" else asks
+    for name, size in {"far": 1_000_000, "other": 1_000_000, chosen: window}.items():
+        monkeypatch.setitem(loop_world.WINDOWS, name, size)
+    work, cards.switch = long_work.begin(1_000_000, fallbacks=("other", "far"), words=168_000), answer.removeprefix("Retry")
 
     def turn(size, kwargs):
-        if kwargs["model"] == "other":
-            _no_money()
-        if kwargs["model"] == "far" or len(work.sent) > 1 and kwargs["model"] == "primary":
-            _refuse(401, "invalid_api_key", "This account may not use the model.")
-        if size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > loop_world.WINDOWS[kwargs["model"]]:
+        model, reply = kwargs["model"], 8_192 if work.sent[-1].mode == "nano" else 65_536
+        if model != chosen or not cards:
+            if model == asks and len(work.sent) > 1:
+                _no_money()
+            if model != "primary" or len(work.sent) > 1:
+                _refuse(401, "invalid_api_key", "This account may not use the model.")
+        elif size * counts + reply > window:
             _too_long()
 
     sent = work.live(turn, loop_world.call("list_files", {"path": "."}, "list"), loop_world.DONE)
-    assert cards == ["other"] and (sent[-1].model, sent[-1].mode) == ("chosen", form)
+    assert cards == [asks] and (sent[-1].model, sent[-1].mode) == (chosen, form)
 
 
 def test_a_last_step_on_one_account_says_nothing_of_the_same_model_on_another(long_work, cards, monkeypatch):

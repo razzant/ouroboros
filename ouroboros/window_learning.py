@@ -284,6 +284,16 @@ def nano_follows(usage, plan, mode) -> bool:
     return "nano" not in (mode, getattr(plan, "preferred_mode", "nano")) and step_route(plan) not in usage.get(NANO_STEP_KEY, ())
 
 
+def stopped_by_size(usage, plan, mode) -> bool:
+    """Whether the round's last failure is this route's own size above Nano, so that its last step is still ahead: nothing is
+    left unknown, and no handbook alone is too much, which is its owner's to resolve."""
+    from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY
+
+    return (usage.get("_last_llm_error_kind") == "context_overflow" and nano_follows(usage, plan, mode)
+            and not (usage.get("_pending_transport_outcome") or usage.get(RESTORED_UNKNOWN_ROUND_KEY))
+            and not 0 < (usage.get("_context_capacity_deficit_tokens") or 0) <= (usage.get("_context_required_book_tokens") or 0))
+
+
 def leave_nano(ctx) -> None:
     """The way out of a Nano my human did not choose, asked on the very request about to go, after this round's fold, on the
     route the work already acts on (another route's rebind asks it by itself), but never of a round's last step."""
