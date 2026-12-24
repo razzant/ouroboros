@@ -43,13 +43,14 @@ def test_review_blocked_commit_end_to_end_not_an_effect():
     # End-to-end: the real REVIEW_BLOCKED / GIT_ERROR commit_reviewed text maps to a
     # non-OK status via _extract_result_metadata, so the effect gate excludes it and
     # a blocked/failed commit never triggers a false required review.
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
+    from ouroboros.tools.tool_result import LegacyTextResultAdapter
 
     for txt in (
         "⚠️ REVIEW_BLOCKED (attempt 1): Critical issues found by reviewers.\nCommit has NOT been created.",
         "⚠️ GIT_ERROR (commit): hook rejected the commit.",
     ):
-        is_err = _is_tool_execution_failure(True, txt)
+        is_err = _typed_execution_failure(True, LegacyTextResultAdapter.from_text("commit_reviewed", txt))
         meta = _extract_result_metadata("commit_reviewed", txt, is_err)
         assert meta.get("status") != "ok"
         call = {"tool": "commit_reviewed", "is_error": is_err, **meta}

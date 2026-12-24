@@ -104,18 +104,11 @@ def test_catalog_exports_the_three_tools_once_without_an_author_field():
             assert parameters["additionalProperties"] is False and "author" not in parameters["properties"]
 
 
-def test_integrating_mind_writes_pages_and_presence_reads_and_marks_only():
-    from ouroboros.tool_capabilities import (
-        COGNITIVE_MEMORY_TOOL_NAMES, CORE_TOOL_NAMES, READ_ONLY_PARALLEL_TOOLS, UNTRUNCATED_TOOL_RESULTS,
-        tool_result_limit,
-    )
+def test_a_memory_read_stands_pages_itself_and_runs_beside_other_reads_unlike_a_write():
+    from ouroboros.tool_capabilities import CORE_TOOL_NAMES, READ_ONLY_PARALLEL_TOOLS, tool_result_limit
 
     assert "memory_read" in CORE_TOOL_NAMES
-    assert {"memory_read", "memory_mark"} <= COGNITIVE_MEMORY_TOOL_NAMES
-    assert "chronicle_write" not in COGNITIVE_MEMORY_TOOL_NAMES
-    # Only the short mark receipt is never cut; a read pages itself under its own cap.
-    assert "memory_mark" in UNTRUNCATED_TOOL_RESULTS
-    assert not {"chronicle_write", "memory_read"} & UNTRUNCATED_TOOL_RESULTS
+    # A read pages itself under its own cap.
     assert tool_result_limit("memory_read") == 80_000 > tool_result_limit("chronicle_write")
     assert "memory_read" in READ_ONLY_PARALLEL_TOOLS
     assert not {"chronicle_write", "memory_mark"} & READ_ONLY_PARALLEL_TOOLS

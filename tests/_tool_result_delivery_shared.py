@@ -117,6 +117,21 @@ def result_row(call_id, tool, result, *, args=None, is_error=False, meta=None, t
     return row
 
 
+def first_show(drive_root, tool, result, args=None, *, window=None, reserve=None, typed=None):
+    """One result through Main's measured first show: the delivered row, whose ``result`` is what the mind reads and
+    whose ``result_partial`` is set only where that was cut. The default frame is the smallest window Main promises to
+    work in, so a text whole in it is whole in every larger one. ``typed``: its producer's own typed result."""
+    from ouroboros.context_budget import MAIN_WINDOW_PROMISED, NANO_MIN_HEADROOM_TOKENS
+    from ouroboros.tool_result_delivery import project_tool_result_batch
+
+    fit = measured_fit(window=window or MAIN_WINDOW_PROMISED,
+                       reserve=NANO_MIN_HEADROOM_TOKENS if reserve is None else reserve)
+    (row,), _receipt = project_tool_result_batch(
+        [result_row("first-show", tool, result, args=args, typed=typed)], [], [], drive_root=pathlib.Path(drive_root),
+        task_id="first-show", policy="measured_frame", fit_candidate=fit)
+    return row
+
+
 def deliver(ctx, rows, fit, messages=None):
     from ouroboros.loop_tool_execution import process_tool_results
 

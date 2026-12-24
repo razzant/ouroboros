@@ -2,12 +2,18 @@ import json
 
 import pytest
 
-from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
 from ouroboros.tools.tool_result import (
     LegacyTextResultAdapter,
     ToolResult,
     _compose_execute_result_result,
 )
+
+
+def _fails(tool, text):
+    """Whether a handler's plain text is recorded as a failed call: the registry types it once through its text
+    adapter, and the loop reads the published code."""
+    return _typed_execution_failure(True, LegacyTextResultAdapter.from_text(tool, text))
 
 
 def test_dead_claude_code_result_branches_have_no_production_emitters():
@@ -95,11 +101,11 @@ def test_get_tool_timeout_follows_the_handlers_own_child_timeout(monkeypatch):
 
 
 def test_review_blocked_is_not_treated_as_tool_failure():
-    assert not _is_tool_execution_failure(True, "⚠️ REVIEW_BLOCKED: reviewers unavailable")
+    assert not _fails("commit_reviewed", "⚠️ REVIEW_BLOCKED: reviewers unavailable")
 
 
 def test_domain_errors_are_not_treated_as_tool_failures():
-    assert not _is_tool_execution_failure(True, "⚠️ GIT_ERROR (commit): hook rejected commit")
+    assert not _fails("commit_reviewed", "⚠️ GIT_ERROR (commit): hook rejected commit")
 
 
 def test_native_review_and_git_codes_preserve_legacy_status_without_text_authority():
@@ -114,8 +120,8 @@ def test_native_review_and_git_codes_preserve_legacy_status_without_text_authori
         text="git refusal text without a marker",
     )
 
-    assert not _is_tool_execution_failure(True, review.text, review)
-    assert not _is_tool_execution_failure(True, git.text, git)
+    assert not _typed_execution_failure(True, review)
+    assert not _typed_execution_failure(True, git)
     # T1 §A.17: both refusals get their own outcome bucket; is_error stays false,
     # so a blocked commit is still not a reviewable effect.
     assert _extract_result_metadata(
@@ -136,7 +142,7 @@ def test_binding_result_mappings_preserve_legacy_loop_classification():
     )
     for tool, text, status, code, is_error, legacy_status in cases:
         typed = LegacyTextResultAdapter.from_text(tool, text)
-        actual_error = _is_tool_execution_failure(True, text)
+        actual_error = _typed_execution_failure(True, typed)
         assert (typed.status, typed.code) == (status, code)
         assert actual_error is is_error
         assert _extract_result_metadata(tool, text, actual_error)["status"] == legacy_status
@@ -149,31 +155,31 @@ def test_typed_safety_composition_no_longer_masks_the_underlying_failure():
         "⚠️ AUTO_ROUTED_TO_ACTIVE_WORKSPACE: fixture",
         "⚠️ SAFETY_WARNING: inspect",
     )
-    is_error = _is_tool_execution_failure(True, typed.text)
+    is_error = _typed_execution_failure(True, typed)
 
     # T1 §A.7: a safety warning glued to the FRONT of a failure used to record the
     # whole call as clean, on any tool. The wrapper now reveals what it wraps, and
     # the typed code it already carried is what the trace says.
     assert (typed.status, typed.code) == ("error", "TOOL_ERROR")
     assert typed.meta == {"route_note": True, "safety_warning": True}
-    assert is_error is True
+    assert is_error is True and _fails("apply_patch", typed.text)  # the composed text alone reads the same
     assert _extract_result_metadata("apply_patch", typed.text, is_error)["status"] == "error"
 
 
 def test_executor_failures_are_still_tool_failures():
-    assert _is_tool_execution_failure(False, "anything")
-    assert _is_tool_execution_failure(True, "⚠️ TOOL_ERROR (repo_commit): boom")
-    assert _is_tool_execution_failure(True, "⚠️ TOOL_TIMEOUT (run_shell): exceeded 120s")
+    assert _typed_execution_failure(False, LegacyTextResultAdapter.from_text("read_file", "anything"))
+    assert _fails("commit_reviewed", "⚠️ TOOL_ERROR (repo_commit): boom")
+    assert _fails("run_command", "⚠️ TOOL_TIMEOUT (run_shell): exceeded 120s")
 
 
 def test_shell_and_protected_failures_are_treated_as_tool_failures():
-    assert _is_tool_execution_failure(
-        True,
+    assert _fails(
+        "run_command",
         "⚠️ SHELL_EXIT_ERROR: command exited with exit_code=1.\n\nSTDERR:\nboom",
     )
     core = "⚠️ CORE_PROTECTION_BLOCKED: edit_text attempted to modify protected files."
 
-    assert _is_tool_execution_failure(True, core)
+    assert _fails("edit_text", core)
     assert _extract_result_metadata("edit_text", core, True)["status"] == "protected_blocked"
 
 
@@ -200,7 +206,7 @@ def test_the_skill_payload_control_branch_is_gone_because_nothing_emits_it():
     # A payload-control refusal, were one ever written again, still classifies as a
     # coarse block rather than falling through to a silent success.
     text = "⚠️ SKILL_PAYLOAD_CONTROL_BLOCKED: edit_text attempted to modify sidecars."
-    assert _is_tool_execution_failure(True, text)
+    assert _fails("edit_text", text)
     assert _extract_result_metadata("edit_text", text, True)["status"] == "blocked"
 
 
@@ -230,13 +236,13 @@ def test_runtime_policy_blocks_are_semantic_tool_failures():
         ("write_file", "⚠️ ROOT_REQUIRED_ACTIVE_WORKSPACE: pass root='active_workspace'.", "root_required_active_workspace"),
     ]
     for tool, text, status in cases:
-        assert _is_tool_execution_failure(True, text), text
+        assert _fails(tool, text), text
         assert _extract_result_metadata(tool, text, True)["status"] == status
 
     # T1 §A.11 (owner batch #4): the cognitive redirect is the one member of this
     # family that stops being an error — it names a better tool, it does not refuse.
     cognitive = "⚠️ COGNITIVE_TOOL_REQUIRED: use update_identity for memory/identity.md."
-    assert not _is_tool_execution_failure(True, cognitive)
+    assert not _fails("write_file", cognitive)
     assert _extract_result_metadata("write_file", cognitive, False)["status"] == "ok"
 
 
@@ -415,7 +421,7 @@ def test_loop_keeps_legacy_process_status_and_error_buckets(
 
 def test_shell_regex_autocorrect_success_is_not_tool_failure():
     result = "⚠️ SHELL_REGEX_AUTO_CORRECTED: converted grep backslash-escaped alternation\nexit_code=0\nSTDOUT:\nmatch"
-    assert not _is_tool_execution_failure(True, result)
+    assert not _fails("run_command", result)
     assert _extract_result_metadata("run_command", result, False)["status"] == "ok_autocorrected"
 
 
@@ -424,7 +430,7 @@ def test_shell_regex_autocorrect_with_artifact_error_still_fails():
         "⚠️ SHELL_REGEX_AUTO_CORRECTED: converted grep backslash-escaped alternation\n"
         "⚠️ ARTIFACT_OUTPUT_ERROR: command appears to write user_files outputs without declaring outputs=[...]."
     )
-    assert _is_tool_execution_failure(True, result)
+    assert _fails("run_command", result)
     assert _extract_result_metadata("run_command", result, True)["status"] == "artifact_output_error"
 
 
@@ -435,7 +441,7 @@ def test_shell_regex_autocorrect_nonzero_still_fails():
     )
     # T1 §A.13: still a failure, and now named by the inner result's own first
     # line rather than by the wrapper's family.
-    assert _is_tool_execution_failure(True, result)
+    assert _fails("run_command", result)
     assert _extract_result_metadata("run_command", result, True)["status"] == "non_zero_exit"
 
 
@@ -525,21 +531,15 @@ def test_a_tool_that_reports_its_own_failure_is_not_recorded_as_success():
     server and then worked blind through 500-ing screenshots that all read as successes.
     The ⚠️-prefix convention only covers core-composed results; extension tools answer
     with JSON, so the failure has to be read from the payload."""
-    from ouroboros.loop_tool_execution import (
-        _extract_result_metadata,
-        _is_tool_execution_failure,
-    )
-    from ouroboros.tools.tool_result import LegacyTextResultAdapter
-
     fail = '{"ok": false, "error": "/screenshot failed: HTTPError: 500"}'
     ok = '{"ok": true, "path": "/x/shot.png"}'
     assert LegacyTextResultAdapter.from_text("ext_1_r_x_screenshot", fail).code == "TOOL_REPORTED_FAILURE"
-    assert _is_tool_execution_failure(True, fail) is True
+    assert _fails("ext_1_r_x_screenshot", fail) is _fails("run_command", fail) is True
     assert _extract_result_metadata("ext_1_r_x_screenshot", fail, False)["status"] == "tool_reported_failure"
     # Success and non-JSON prose are untouched.
     for benign in (ok, "plain text output", "", '["ok", false]', '{"ok": "false"}'):
         assert LegacyTextResultAdapter.from_text("ext_1_r_x_screenshot", benign).code != "TOOL_REPORTED_FAILURE", benign
-        assert _is_tool_execution_failure(True, benign) is False, benign
+        assert _fails("ext_1_r_x_screenshot", benign) is _fails("run_command", benign) is False, benign
     # A core ⚠️ result keeps its own typed status, not the new one.
     assert _extract_result_metadata("run_command", "⚠️ SHELL_EXIT_ERROR: 1", True)["status"] == "non_zero_exit"
 

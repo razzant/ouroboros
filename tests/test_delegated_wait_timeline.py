@@ -17,13 +17,13 @@ from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture 
 )
 
 
-def test_a_verbose_timeline_tail_fits_a_wakes_payload_whole():
+def test_a_verbose_timeline_tail_fits_a_wakes_payload_whole(tmp_path):
     """`timeline_tail` carries harness-authored text — three fields, each bounded at 300 chars, twelve rows — beside
-    a known question set; the whole payload still fits the result, so the generic truncator never cuts the JSON
+    a known question set; the whole payload still fits the result, so the first show never cuts the JSON
     mid-structure and the model gets something it can parse."""
     from ouroboros.delegate_progress import present_payload
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     limit = tool_result_limit("delegate_wait")
     verbose = [{"title": "T" * 400, "type": "Y" * 400, "severity": "S" * 400} for _ in range(12)]
@@ -35,8 +35,8 @@ def test_a_verbose_timeline_tail_fits_a_wakes_payload_whole():
 
     raw = json.dumps(payload, ensure_ascii=False, indent=2)
     assert len(raw) <= limit, len(raw)
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw, \
-        "the generic truncator had to cut a payload the sizing claimed would fit"
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw, \
+        "the first show had to cut a payload the sizing claimed would fit"
     assert json.loads(raw) == payload, "the model received unparseable JSON"
     assert len(payload["timeline_tail"]) == 12, "the tail keeps its full bounded self; the questions yield room"
     assert len(payload.get("pending_interactions") or []) + payload["interactions_omitted"] == 8

@@ -920,14 +920,14 @@ def _giant_header_row(iid="int-1", header_chars=50_000):
 
 
 @pytest.mark.parametrize("n_rows", [2, 3])
-def test_expiry_payload_with_giant_headers_fits_and_parses(n_rows):
+def test_expiry_payload_with_giant_headers_fits_and_parses(tmp_path, n_rows):
     """F2 (two fable lenses + sol #4; probes 24 459 / 51 719 chars vs 15 000):
     harness-authored scalars beyond question/options — a 50k header — pushed the
     'bounded' expiry projection past the tool budget, where the EXTERNAL
     truncator severed the JSON mid-structure. Both branches (no_progress and
     progress) must ship a payload that fits whole and round-trips."""
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     rows = [_giant_header_row(iid=f"int-{i}") for i in range(n_rows)]
     limit = tool_result_limit("delegate_wait")
@@ -936,7 +936,7 @@ def test_expiry_payload_with_giant_headers_fits_and_parses(n_rows):
     payload = _expiry_payload(rows, advances=0)
     raw = json.dumps(payload, ensure_ascii=False, indent=2)
     assert len(raw) <= limit, len(raw)
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw
     assert json.loads(raw) == payload
     assert payload["status"] == "no_progress"
     shown = len(payload.get("pending_interactions") or [])
@@ -946,7 +946,7 @@ def test_expiry_payload_with_giant_headers_fits_and_parses(n_rows):
     payload = _expiry_payload(rows, advances=6)
     raw = json.dumps(payload, ensure_ascii=False, indent=2)
     assert len(raw) <= limit, len(raw)
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw
     assert json.loads(raw) == payload
     assert payload["status"] == "progress"
     assert payload["timeline_tail"], "the run's timeline survived beside the questions"
@@ -1037,8 +1037,8 @@ def test_immediate_branch_drops_even_the_last_unfittable_row(tmp_path, monkeypat
     truncator untouched, and it round-trips."""
     import ouroboros.delegate_interactions as interactions
     from ouroboros.gateways.claudexor import pending_interactions
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     # One max-shape row whose BOUNDED projection alone exceeds the budget:
     # three shown questions, each with a whole-riding 2 500-char question_id
@@ -1056,7 +1056,7 @@ def test_immediate_branch_drops_even_the_last_unfittable_row(tmp_path, monkeypat
     raw = interactions._waiting_on_user_payload(ctx, "run-1", "running", 5, pending)
     limit = tool_result_limit("delegate_wait")
     assert len(raw) <= limit, len(raw)
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw
     out = json.loads(raw)
     assert out["status"] == "waiting_on_user"
     assert out["pending_interactions"] == []

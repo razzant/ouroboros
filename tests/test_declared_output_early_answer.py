@@ -59,10 +59,10 @@ def _run(registry, tool, cwd, outputs, *lines):
 
 
 def _trace_item(tool, args, result):
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _typed_execution_failure, _typed_result_metadata
 
-    is_error = _is_tool_execution_failure(True, result.text, result, fn_name=tool)
-    meta = _extract_result_metadata(tool, result.text, is_error, result)
+    is_error = _typed_execution_failure(True, result)
+    meta = _typed_result_metadata(tool, result.text, is_error, result)
     return {"tool": tool, "args": args, "is_error": is_error, "status": meta.get("status"),
             "artifact_registered": bool(meta.get("artifact_registered")), "result": result.text}
 

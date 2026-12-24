@@ -851,9 +851,9 @@ def test_large_pending_questions_fit_and_are_retrievable_with_complete_refusal(
     from pathlib import Path
     from ouroboros.delegate_interactions import _delegate_message
     from ouroboros.gateways.claudexor import pending_interactions
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
     from ouroboros.tools.core import _read_file
+    from tests._tool_result_delivery_shared import first_show
 
     if shape == "many_questions":
         rows = [_message_question(f"int-{i}", f"Question {i}: " + "Q" * 1700) for i in range(18)]
@@ -868,7 +868,7 @@ def test_large_pending_questions_fit_and_are_retrievable_with_complete_refusal(
     stub = _install(monkeypatch, _QuestionStub(detail={"pendingInteractions": rows}))
     out = _delegate_message(ctx, "run-1", "steer", message_id=_retained_message(ctx, "m-large"))
     assert len(out.text) <= tool_result_limit("delegate_message")
-    assert _truncate_tool_result(out.text, "delegate_message", {}) == out.text
+    assert first_show(tmp_path, "delegate_message", out.text)["result"] == out.text
     payload = json.loads(out.text)
     assert (payload["status"], payload["reason"], payload["message_id"]) == (
         "not_active", "interaction_pending", "m-large")
@@ -887,7 +887,7 @@ def test_large_pending_questions_fit_and_are_retrievable_with_complete_refusal(
         assert complete[key] == payload[key]
     read_args = {key: value for key, value in delivery["read_next"].items() if key != "tool"}
     view = _read_file(ctx, **read_args)
-    delivered = _truncate_tool_result(view, "read_file", read_args)
+    delivered = first_show(tmp_path, "read_file", view, read_args)["result"]
     from ouroboros.tools.core_file_tools import delivered_source_prefix
 
     # The readonly nanny can read the entire source; line numbers are display, not source.
@@ -994,12 +994,12 @@ def test_complete_published_refusal_envelope_fits_with_huge_receipt_and_observat
     from pathlib import Path
     from ouroboros import delegate_interactions as interactions
     from ouroboros.delegate_shared import SUBSTRATE_REFUSAL_CODE
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
     from ouroboros.tools.delegate import get_tools
     from ouroboros.tools.tool_result import (
         _install_tool_result_sidecar, _published_tool_result, _restore_tool_result_sidecar,
     )
+    from tests._tool_result_delivery_shared import first_show
 
     rid, mid, aid = "run-" + "R" * 20_000, "message-" + "M" * 20_000, "attempt-" + "A" * 20_000
     question = {**_message_question("int-" + "I" * 20_000),
@@ -1037,7 +1037,7 @@ def test_complete_published_refusal_envelope_fits_with_huge_receipt_and_observat
     assert published is not sentinel and published.text == text
     assert published.code == SUBSTRATE_REFUSAL_CODE
     assert len(text) <= tool_result_limit("delegate_message")
-    assert _truncate_tool_result(text, "delegate_message", {}) == text
+    assert first_show(tmp_path, "delegate_message", text)["result"] == text
     payload = json.loads(text)
     assert payload["status"] == "not_active" and payload["reason"] == "interaction_pending"
     assert payload["accepted"] is False and payload["ok"] is False
