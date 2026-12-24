@@ -15,7 +15,7 @@ from tests.test_invocation_ownership import claims, owner, run
 @pytest.mark.parametrize("code,status", [("OWNER_OPERATION_REFUSED", "blocked"),
                                         ("TOOL_ADMISSION_UNAVAILABLE", "unavailable")])
 def test_text_refusal_roundtrip_keeps_execution_failure(code, status):
-    from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+    from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
     from ouroboros.store import StoreBusy
     from ouroboros.tools.tool_result import LegacyTextResultAdapter, launch_refusal_result
 
@@ -26,7 +26,7 @@ def test_text_refusal_roundtrip_keeps_execution_failure(code, status):
     for tool in ("knowledge_read", "mcp_demo__effect"):
         restored = LegacyTextResultAdapter.from_text(tool, original.text)
         assert restored.code == code and restored.status == status
-        assert _is_tool_execution_failure(True, original.text, fn_name=tool) is True
+        assert _typed_execution_failure(True, restored) is True
         assert _extract_result_metadata(tool, original.text, True)["status"] == status
 
 

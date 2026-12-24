@@ -412,7 +412,8 @@ class TestAnalyzeScreenshotTool(unittest.TestCase):
 
     def test_analyze_screenshot_failure_is_tool_error_prefixed(self):
         from ouroboros.tools.vision import _analyze_screenshot
-        from ouroboros.loop_tool_execution import _extract_result_metadata, _is_tool_execution_failure
+        from ouroboros.loop_tool_execution import _extract_result_metadata, _typed_execution_failure
+        from ouroboros.tools.tool_result import LegacyTextResultAdapter
 
         ctx = self._make_ctx(with_screenshot=True)
         with patch("ouroboros.tools.vision._get_llm_client") as mock_get_client, \
@@ -425,7 +426,7 @@ class TestAnalyzeScreenshotTool(unittest.TestCase):
             result = _analyze_screenshot(ctx, prompt="Describe the UI.")
 
         self.assertTrue(result.startswith("⚠️ VLM_ANALYSIS_FAILED"))
-        self.assertTrue(_is_tool_execution_failure(True, result))
+        self.assertTrue(_typed_execution_failure(True, LegacyTextResultAdapter.from_text("analyze_screenshot", result)))
         self.assertEqual(_extract_result_metadata("analyze_screenshot", result, True)["status"], "vlm_error")
 
 

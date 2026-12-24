@@ -64,15 +64,15 @@ def test_the_spilled_waiting_payload_keeps_the_continuation(tmp_path):
     """The bounded/spilled preview sheds question rows and the advances ride-along,
     never the route fact."""
     from ouroboros.gateways.claudexor import pending_interactions
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     rows = [_pending_row(iid=f"int-{i}", question="Q" * 4_000) for i in range(6)]
     pending = pending_interactions({"pendingInteractions": rows})
     raw = _waiting_on_user_payload(_wait_ctx(tmp_path), "run-1", "running", 5, pending)
 
     assert len(raw) <= tool_result_limit("delegate_wait")
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw
     out = json.loads(raw)
     assert out["status"] == "waiting_on_user"
     assert out["interactions_delivery"]["complete"] is False  # the spilled branch

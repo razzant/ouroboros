@@ -34,8 +34,8 @@ def test_a_large_delegated_result_is_delivered_whole_or_declared_partial(tmp_pat
     returns up to 256 KiB. The 15k head-truncation cut it mid-string and destroyed the
     JSON, so a large review came back as an unparseable fragment that still looked like
     a verdict. The payload now bounds ITSELF and the remainder is a readable artifact."""
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     import ouroboros.tools.delegate as delegate
     from ouroboros.gateways import claudexor as gw
@@ -58,8 +58,8 @@ def test_a_large_delegated_result_is_delivered_whole_or_declared_partial(tmp_pat
     delegate._CUSTODY.clear()
 
     limit = tool_result_limit("delegate_wait")
-    assert len(raw) <= limit, "the producer must fit the budget the truncator applies"
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw, "outer truncation must not fire"
+    assert len(raw) <= limit, "the producer must fit its own page"
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw, "the first show must not cut it"
     payload = json.loads(raw)          # the fatal symptom: this used to be unparseable
 
     delivery = payload["output_delivery"]
@@ -974,8 +974,8 @@ def test_the_progress_payload_survives_a_verbose_harness_too(tmp_path, monkeypat
     """The sibling surface of the terminal payload: a harness-supplied timeline title is
     unbounded, and twelve long ones push a wake's PROGRESS payload past the same cap, where
     head-truncation severs the same JSON."""
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     import ouroboros.tools.delegate as delegate
     from ouroboros.gateways import claudexor as gw
@@ -995,7 +995,7 @@ def test_the_progress_payload_survives_a_verbose_harness_too(tmp_path, monkeypat
     raw = delegate._read_run(_nanny_ctx(tmp_path), "run-1", 1)
     delegate._CUSTODY.clear()
     assert len(raw) <= tool_result_limit("delegate_wait")
-    assert _truncate_tool_result(raw, "delegate_wait", {}) == raw
+    assert first_show(tmp_path, "delegate_wait", raw)["result"] == raw
     payload = json.loads(raw)
     assert payload["status"] == "progress"
     # P34R.5: the bound is the SHARED disclosed contract, not a hand-rolled slice —

@@ -414,7 +414,6 @@ def test_registered_on_every_contract_surface_and_takes_no_lease_of_its_own():
         ACTING_SUBAGENT_TOOL_NAMES,
         CORE_TOOL_NAMES,
         LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-        UNTRUNCATED_TOOL_RESULTS,
     )
     from ouroboros.tools import control
 
@@ -429,7 +428,7 @@ def test_registered_on_every_contract_surface_and_takes_no_lease_of_its_own():
     # No outer window of its own: the request, the executor's deadline clamp and Stop (its mail or the turn's intent) bound it.
     assert entry.timeout_sec is None
     for surface in (CORE_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-                    ACTING_SUBAGENT_TOOL_NAMES, UNTRUNCATED_TOOL_RESULTS, _DEADLINE_CLAMPED_TOOLS):
+                    ACTING_SUBAGENT_TOOL_NAMES, _DEADLINE_CLAMPED_TOOLS):
         assert "await_messages" in surface
     assert TOOL_POLICY["await_messages"] == POLICY_SKIP
     assert "await_messages" not in _PER_CALL_TIMEOUT_TOOLS  # its own window bounds it, not a per-call override

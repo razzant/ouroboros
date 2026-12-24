@@ -2515,7 +2515,7 @@
   "tests/test_mcp_client.py::test_manager_refresh_populates_tools_and_status": [
    2332
   ],
-  "tests/test_mcp_registry_integration.py::test_list_non_core_tools_names_an_unpinned_server_and_not_a_pinned_one": [
+  "tests/test_mcp_registry_integration.py::test_the_catalog_marks_an_unpinned_server_not_loaded_and_a_pinned_one_loaded": [
    2332
   ],
   "tests/test_mcp_server_identity.py::test_an_old_raw_name_and_its_new_explicit_slug_are_both_refused": [

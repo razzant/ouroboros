@@ -1,4 +1,4 @@
-"""LLM-loop tool execution: dispatch, timeouts, truncation, live logs."""
+"""LLM-loop tool execution: dispatch, timeouts, first-show delivery, live logs."""
 
 from __future__ import annotations
 
@@ -33,12 +33,12 @@ from ouroboros.tool_capabilities import (
     FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response, load_tool_call_arguments,
     REVIEWED_MUTATIVE_TOOLS,
     STATEFUL_BROWSER_TOOLS,
-    requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
+    routing_action_for_tool, completion_control_call, substantive_tool_calls,
 )
 from ouroboros.tool_policy import call_label, miss_form, miss_label
 from ouroboros.tool_result_delivery import (
-    FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
-    source_reader, split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
+    FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch,
+    source_reader, typed_result_facts, with_delivery_note, with_producer_source,
 )
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
 from ouroboros.tools.registry import ToolRegistry
@@ -331,30 +331,6 @@ def _deadline_clamped_timeout(tools: ToolRegistry, tool_name: str, base_timeout:
     return deadline_clamped_timeout_sec(getattr(tools, "_ctx", None), base_timeout)
 
 
-def _truncate_tool_result(
-    result: Any,
-    tool_name: str = "",
-    tool_args: Optional[Dict[str, Any]] = None,
-    source_ref: Optional[Dict[str, Any]] = None,
-    *,
-    allowance_chars: Optional[int] = None,
-) -> str:
-    """Compatibility renderer: the whole text unless a measured allowance is given.
-
-    The per-name cap and the name/path exemptions are retired: what a result may
-    occupy is decided per batch from the measured frame (``tool_result_delivery``).
-    A caller holding only text and the chars this result may show renders the
-    same head+tail view Main delivers, with ``source_ref`` as its exact source
-    (``{}``/``None`` discloses a failed persistence); the call's own head/tail
-    request in ``tool_args`` shapes the split.
-    """
-    if allowance_chars is None:
-        return str(result)
-    text = reader_text(result)
-    head, tail = split_allowance(int(allowance_chars), requested_result_view(tool_args), len(text))
-    return render_result_view(text, head_chars=head, tail_chars=tail, tool_name=tool_name, source_ref=source_ref)[0]
-
-
 def _deliver_tool_results(
     ctx: Any,
     results: List[Dict[str, Any]],
@@ -402,24 +378,6 @@ def _typed_execution_failure(tool_ok: bool, tool_result: ToolResult | None) -> b
     if not isinstance(tool_result, ToolResult):
         return False
     return TOOL_CODE_SPECS[tool_result.code].status != "ok"
-
-
-def _is_tool_execution_failure(
-    tool_ok: bool,
-    result: Any,
-    tool_result: ToolResult | None = None,
-    *,
-    fn_name: str = "",
-) -> bool:
-    """Compatibility wrapper for text-only callers (old name and signature).
-
-    The loop itself holds the dispatcher's published ``ToolResult`` and reads
-    ``_typed_execution_failure`` directly (ABI-6(b): no re-adaptive branch on
-    the hot path); a caller holding only text gets the ONE adapter's reading,
-    so it sees the same classification the loop records."""
-    if not isinstance(tool_result, ToolResult):
-        tool_result = LegacyTextResultAdapter.from_text(fn_name, str(result or ""))
-    return _typed_execution_failure(tool_ok, tool_result)
 
 
 def _extract_result_metadata(
