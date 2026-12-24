@@ -295,7 +295,7 @@ def _vlm_failure(ctx: Any, label: str, error: BaseException, model: str, images:
     model, refusal, digests = refusal_identity(error, model, prepared_digests)
     if refusal is not None:
         record_image_refusal(getattr(ctx, "_accumulated_usage", None), model, digests,
-                             {**refusal, "via": "vlm", "model": str(model or "")})
+                             {**refusal, "via": "vlm", "model": str(model or ""), "images": 1})  # a call sends one
     status = getattr(capture, "provider_status_code", None) or getattr(error, "status_code", None)
     meta = {
         "model": str(model or ""),
@@ -338,7 +338,8 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
     candidates (active -> vision -> light -> main -> fallback): a confirmed yes
     first, then an unknown; a confirmed no and our own lanes that cannot carry
     images are passed over. A route that refused one of ``images`` earlier in
-    this task is passed over too, even when it was named explicitly. Work its
+    this task is passed over too, even when it was named explicitly; one image
+    alone may go where a refusal was not certainly its own. Work its
     routing rules keep on this computer (``route_rules.here_only``) asks only the
     owner's switch on its own card, or a requested model or vision slot that runs
     here: no other model off this computer."""
@@ -352,7 +353,8 @@ def _vlm_route(client: Any, requested_model: str = "", *, ctx: Any = None,
             prepared = prepare_query_images(images, model)
         except (OSError, ValueError) as exc:  # this route's known limits cannot carry the image
             return f"this image could not be prepared for the route's known limits: {exc}"
-        check = refusal_check(getattr(ctx, "_accumulated_usage", None), query_image_digests(prepared))
+        check = refusal_check(getattr(ctx, "_accumulated_usage", None), query_image_digests(prepared),
+                              alone=len(prepared) == 1)
         return check(model) if check else ""
     wait = current_model_wait()
     override = wait.overrides.get("vision") if wait is not None else None

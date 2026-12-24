@@ -1376,8 +1376,8 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
                         or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):
         return lapse_round_refusal(ctx, cost)  # neither an expended timeout repeat nor a host veto admits image/size retries
-    from ouroboros.vision_routing import retry_refused_image_round  # the capture is read right after the send
-    retried = None if msg is not None else retry_refused_image_round(ctx, _loop().last_physical_attempt_capture())
+    from ouroboros.vision_routing import settle_round_images  # the capture is read right after the send
+    retried = settle_round_images(ctx, msg, _loop().last_physical_attempt_capture())
     if retried is not None:
         msg, retry_cost = retried
         cost = float(cost or 0.0) + float(retry_cost or 0.0)
