@@ -12,6 +12,7 @@ import pytest
 from ouroboros import memory_floor as mf, memory_inventory as mi, memory_view as mv
 from ouroboros.chat_chain import format_address
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.memory_fold_receipt import owner_lines
 from ouroboros.memory_view_account import kept_quotes
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read
 from tests import _memory_inventory_shared as shared
@@ -95,17 +96,22 @@ PRESS = {"task_id": "desk0001", "card_id": "card_3a3b3c3d3e3f4041", "request_id"
     ("after lunch", {"text": "after lunch", "type": "quiz_answer", "direction": "system", "task_id": "t9",
                      "quiz": {**ASKED, "answered_index": 0, "comment": "after lunch"}}),  # a choice beside a comment
     ("after lunch", {"text": "after lunch", "late_answer": {"task_id": "t9", "quiz_id": "q7", "answer_snapshot": {
-        "task_id": "t9", "quiz": {**ASKED, "answered_index": 0, "comment": "after lunch"}}}}),  # the same, answered late
+        "task_id": "t9", "quiz": {**ASKED, "answered_after_terminal": True, "answered_index": 0, "comment": "after lunch"}}}}),  # late
     ("no ice", {"text": "Tea\nnote: no ice", "card_press": PRESS}),  # a form's typed field on a living card
     ("(file only)", {"text": "(file only)", "text_placeholder": True}),  # a file alone
-], ids=["press", "late press", "form", "file"])
+    (None, {"text": "", "context_source_ref": {"kind": "event", "id": "e1"}}),  # no word at all: the host's frame
+    (None, {"text": "", "type": "quiz_closed", "direction": "system", "task_id": "t9",
+            "quiz": {**ASKED, "state": "closed", "closed_actor": "owner"}}),  # a card they closed without an answer
+], ids=["press", "late press", "form", "file", "frame", "closed"])
 def test_a_row_that_is_more_than_words_closes_only_by_name(tmp_path, words, row):
+    from ouroboros.dialogue_provenance import render_row_text
+
     _install(tmp_path)
-    row = say(tmp_path, 30, row.pop("text"), **row)
+    row = say(tmp_path, 30, row["text"], **{key: value for key, value in row.items() if key != "text"})
     ctx = ctx_for(tmp_path, "close001")
     read_rows(ctx, 1, row, row)
     quoted = tell(ctx, text="They answered.", over=[span(row, row)], quotes=[
-        {"address": _addr(row), "text": words, "speaker": "human"}])
+        {"address": _addr(row), "text": words or render_row_text(row).strip(), "speaker": "human"}])
     assert quoted["ok"] or quoted["reason"] == "quote_mismatch"
     assert sha(row) in open_in(tmp_path)
     assert tell(ctx, text="They chose, and it is done.", over=[span(row, row)], told=tag(row))["ok"]
@@ -214,7 +220,7 @@ def test_a_telling_of_one_project_stays_in_its_conversation_though_it_names_a_me
 
 # --- the answer ------------------------------------------------------------------------------------------------------
 
-def test_the_answer_lists_what_stays_open_newest_first_within_its_size_with_one_example(tmp_path):
+def test_the_answer_lists_what_stays_open_newest_first_within_its_size_with_one_example(tmp_path, monkeypatch):
     from ouroboros.tool_capabilities import tool_result_limit
     from tests.test_memory_reading_follows_delivery import _append
 
@@ -231,6 +237,11 @@ def test_the_answer_lists_what_stays_open_newest_first_within_its_size_with_one_
     assert f"- and {120 - len(listed)} more in the same stretches" in lines
     [form] = [line for line in lines if "chronicle_write(kind='telling'" in line]
     assert form.count("row:") == 1 and _addr(rows[0]) in form  # one example, never a list to paste back
+    # A list that cannot be read back never turns the saved write into an error.
+    record = ChronicleStore(tmp_path).records(kinds=["telling"])[-1]
+    with monkeypatch.context() as broken:
+        broken.setattr(mi, "open_candidate_rows", lambda *_a: (_ for _ in ()).throw(OSError("busy")))
+        assert owner_lines(tmp_path, record)[-1] == "their openings could not be read back (OSError)"
     # A telling that leaves nothing open lists nothing and offers no form.
     mine = say(tmp_path, 59, "Good night.", direction="out")
     read_rows(ctx, 1, mine, mine, "mine")
