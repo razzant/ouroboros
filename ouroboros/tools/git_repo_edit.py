@@ -366,8 +366,8 @@ def _check_shrink_guard(binding: ResolvedResourceBinding, new_content: str, forc
     from ouroboros import work_domain  # its Git runs as the work domain
 
     try:
-        tracked = work_domain.run(["git", "ls-files", "--error-unmatch", "--", _git().safe_relpath(relative)],
-                                  cwd=str(binding.base_path), capture_output=True, text=True)
+        tracked = work_domain.run(["git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--",
+                                   _git().safe_relpath(relative)], cwd=str(binding.base_path), capture_output=True, text=True)
     except Exception:
         return None
     return refusal if tracked.returncode == 0 else None

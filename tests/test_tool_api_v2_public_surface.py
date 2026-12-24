@@ -718,8 +718,8 @@ def test_write_file_batch_partial_failure_is_semantic_failure(tmp_path, monkeypa
 
     # A target no tool may write refuses the call before its first write, as in a repository.
     refused = batch(("ok.html", "<p>ok</p>"), (".artifact_manifest.json", "{}"))
-    assert refused.startswith("⚠️ WRITE_FILE_BLOCKED: .artifact_manifest.json: "), refused
-    assert "Nothing was written" in refused and not (shelf / "ok.html").exists()
+    assert refused.startswith("⚠️ WRITE_FILE_BLOCKED: artifact_store path blocked: "), refused
+    assert refused.endswith("(.artifact_manifest.json). Nothing was written.") and not (shelf / "ok.html").exists()
 
     # What only the landing can tell stays per item: the others stand, and the call fails as that item failed.
     assert batch(("long.txt", "x" * 200)).startswith("OK:")
