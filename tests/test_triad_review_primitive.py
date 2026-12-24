@@ -152,6 +152,8 @@ def test_quorum_and_degraded_reasons_follow_the_responsive_seats():
 
     assert parsed.quorum_met is True
     assert parsed.degraded_reasons == ["DEGRADED: m3=error (quorum still met)"]
+    parsed.actor_records[2].additional = True  # an added adviser is no seat of the panel: its failure weakens nothing
+    assert parsed.quorum_met is True and parsed.degraded_reasons == []
 
 
 def test_responsive_identity_is_the_stable_slot_when_model_label_drifts():
