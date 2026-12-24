@@ -1360,6 +1360,30 @@ def test_server_read_is_in_the_handoff_and_restart_census(tmp_path, reader, monk
     asyncio.run(exercise())
 
 
+def test_a_page_waiting_for_the_queue_refuses_no_store_switch(tmp_path, reader, monkeypatch):
+    from supervisor.queue import _queue_lock
+
+    reader.bind(tmp_path)
+    reader.ready.set()
+
+    def capture(*_):
+        with _queue_lock:
+            return {}
+
+    monkeypatch.setattr(history_live, "capture", capture)
+    monkeypatch.setattr(history_reader, "_HANDOFF_SECONDS", 0)
+
+    async def exercise():
+        with _queue_lock:
+            waiting = asyncio.create_task(reader.read(tmp_path.resolve(), selectors(), pytest.fail))
+            assert not (await asyncio.wait({waiting}, timeout=0.3))[0]
+            handoff, refusal = await asyncio.to_thread(reader.prepare_handoff, tmp_path.resolve())
+            assert handoff is not None and refusal == "" and not waiting.done()
+        assert (await waiting)[0] == 503, "the switch was given the store: the page opens none"
+
+    asyncio.run(exercise())
+
+
 def test_cancelled_inline_history_is_counted_with_the_decoded_kind(tmp_path, reader, monkeypatch):
     from ouroboros.gateway.history_attribution import drain, recorded
 

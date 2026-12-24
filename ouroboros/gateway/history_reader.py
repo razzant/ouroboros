@@ -364,6 +364,14 @@ class HistoryReader:
                 self._server_reads -= 1
                 self._lock.notify_all()
 
+    def _capture(self, root, selectors, capture, census):
+        if census:  # before the counted lease: a page that only waits for Q holds no store, so no store switch waits for it
+            from supervisor.queue import _queue_lock
+
+            with _queue_lock:
+                pass
+        return self._server_read(root, capture, root, selectors)
+
     def _fallback(self, root, inline, reason):
         return self._server_read(root, self._read_inline, root, inline, reason)
 
@@ -462,7 +470,7 @@ class HistoryReader:
 
         started = time.perf_counter()
         try:
-            live = await asyncio.to_thread(self._server_read, root, capture, root, selectors)
+            live = await asyncio.to_thread(self._capture, root, selectors, capture, census)
         except ReaderSwitching:
             raise
         except Exception as exc:
