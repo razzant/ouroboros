@@ -1,0 +1,155 @@
+{
+  "id": "swarm",
+  "name": ["Субагенты и режим Swarm", "Subagents and Swarm mode"],
+  "sub": [
+    "Деление сложных задач между несколькими моделями и настройка их ролей.",
+    "Splitting large tasks across multiple models and choosing which agents help."
+  ],
+  "min": 4,
+  "what": [
+    "Субагенты — это другие модели, которым Ouroboros поручает части большой задачи. Переключатель `Subagents` задаёт, работает ли Ouroboros без субагентов (`Off`), зовёт их по ситуации (`Auto`) или запускает сразу группой (`Swarm`).",
+    "Subagents are other models that handle parts of a large task for Ouroboros. The `Subagents` control chooses whether Ouroboros works without subagents (`Off`), calls them when helpful (`Auto`) or runs them in parallel (`Swarm`)."
+  ],
+  "need": [
+    [
+      "Подключённый аккаунт или API-ключ в `Settings` → `Accounts and keys`.",
+      "At least one connected account or API key in `Settings` → `Accounts and keys`."
+    ],
+    [
+      "Включённые субагенты в `Settings` → `Agents` для режимов `Auto` и `Swarm`.",
+      "Subagents enabled and saved in `Settings` → `Agents` for `Auto` and `Swarm`."
+    ]
+  ],
+  "when": [
+    [
+      "Задача большая, и её части удобно выполнять или проверять параллельно.",
+      "A task is large and its parts can be researched, written or checked in parallel."
+    ],
+    [
+      "Вы хотите снизить расход и выполнить простую задачу без субагентов (`Off`).",
+      "You want lower cost and a simple task handled without subagents (`Off`)."
+    ],
+    [
+      "Нужно назначить отдельные подписки или модели под код, поиск и проверки.",
+      "You want to assign specific subscriptions or models for coding, research and reviews."
+    ]
+  ],
+  "table": {
+    "title": ["Режимы переключателя `Subagents`", "Modes in the `Subagents` control"],
+    "head": [
+      ["Режим", "Mode"],
+      ["Что делает", "What it does"],
+      ["Когда выбирать", "When to choose"],
+      ["Расход", "Cost"]
+    ],
+    "rows": [
+      [
+        ["`Off`", "`Off`"],
+        [
+          "Работает без субагентов, но итог может оценить проверяющая модель",
+          "Runs without subagents, while a reviewing model may still check"
+        ],
+        ["Простые задачи или строгий лимит расходов", "Simple tasks or strict spending limits"],
+        ["Минимальный: без лишних субагентов", "Lowest: no extra subagents"]
+      ],
+      [
+        ["`Auto`", "`Auto`"],
+        [
+          "Сам решает, когда позвать субагентов для работы и проверки",
+          "Decides when subagents and reviews will help"
+        ],
+        ["Обычные задачи среднего размера", "Everyday medium-sized tasks"],
+        ["Умеренный: по ситуации", "Moderate: when needed"]
+      ],
+      [
+        ["`Swarm`", "`Swarm`"],
+        [
+          "Запускает субагентов и проверяющие модели параллельно",
+          "Runs parallel subagents and reviewing models across steps"
+        ],
+        ["Крупные задачи, где нужна перекрёстная проверка", "Large tasks that need broad cross-checking"],
+        ["Высокий: много моделей сразу", "Higher: many models at once"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Выберите режим в `Subagents`", "Choose a mode in `Subagents`"],
+      "p": [
+        "Откройте `Subagents` над полем ввода и выберите один из трёх режимов. Настройка действует только для этого чата, а уже запущенные субагенты закончат свою работу.",
+        "Open `Subagents` above the message field and choose one of the three modes. The setting applies to this chat only and lets already running subagents finish."
+      ]
+    },
+    {
+      "t": ["Отправьте большую задачу", "Send a large task"],
+      "p": [
+        "Напишите крупное поручение в режиме `Auto` или `Swarm`. На карточке задачи появятся строки субагентов: нажмите на любую строку, чтобы открыть карточку этого субагента.",
+        "Send a large request in `Auto` or `Swarm` mode. Subagent rows appear on the task card, and clicking any row opens that subagent’s own card."
+      ]
+    },
+    {
+      "t": ["Откройте общий список `Team`", "Open the `Team` list"],
+      "p": [
+        "Чтобы увидеть всех субагентов сразу, нажмите кнопку `Team` со счётчиком на карточке задачи. Откроется общий список, где удобно переключаться между участниками.",
+        "Click the `Team` button with the member count on the task card to view every subagent at once. From that list you can open and switch between participants."
+      ]
+    },
+    {
+      "t": ["Получите один общий результат", "Get one combined result"],
+      "p": [
+        "Когда субагенты и проверяющие модели закончат свою часть работы, итоговый ответ появится на карточке главной задачи. Отчёт каждого участника остаётся в его карточке.",
+        "Once subagents and reviewing models finish their parts, one combined result appears on the main task card. Each participant’s findings stay on its own card."
+      ]
+    },
+    {
+      "t": ["Настройте список в `Settings` → `Agents`", "Configure agents in `Settings` → `Agents`"],
+      "p": [
+        "Откройте `Settings` → `Agents`. Здесь перечислены модели, которым Ouroboros может поручать части работы. Выключите лишние или добавьте новую кнопкой `Add agent`.",
+        "Open `Settings` → `Agents`. This page lists the models Ouroboros can delegate parts of a task to. Turn off any you do not want, or add a new one with `Add agent`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Режим `Off` в `Subagents` убирает субагентов, но проверяющие модели с отметкой `Reviewer` могут оценивать итог и тоже расходуют API-лимит или квоту.",
+      "Setting `Subagents` to `Off` skips subagents, while models marked `Reviewer` may still check results and use API budget or quota."
+    ],
+    [
+      "Новые проекты при создании один раз копируют режим `Subagents` из Main, а потом настраиваются отдельно.",
+      "New projects copy Main’s `Subagents` mode once when created, then keep their own setting."
+    ],
+    [
+      "Внешние агенты (сессии Claude Code, Codex, Cursor и Antigravity) по умолчанию получают доступ ко всей системе, но в `Settings` → `Agents` его можно сузить до рабочей папки или режима только для чтения.",
+      "External agents (Claude Code, Codex, Cursor and Antigravity sessions) default to full system access, which you can narrow in `Settings` → `Agents` to the workspace folder or read-only."
+    ],
+    [
+      "Подключение подписок Claude Code, Codex, Cursor и Antigravity описано в уроке [[agents|«Claude Code, Codex, Cursor и Antigravity»]].",
+      "Connecting Claude Code, Codex, Cursor and Antigravity is covered in [[agents|Claude Code, Codex, Cursor, and Antigravity]]."
+    ],
+    [
+      "Для трудного решения попросите созвать совет: навык `Council` спросит несколько моделей и принесёт вам варианты.",
+      "For a hard decision, ask for a council: the `Council` skill asks several models and brings you the options."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Нельзя переключить `Subagents` из режима `Off`", "Cannot switch `Subagents` away from `Off`"],
+      "a": [
+        "Субагенты выключены или ещё не настроены. Откройте `Settings` → `Agents` и включите переключатель `Subagents` вверху страницы.",
+        "Subagents are turned off or not set up yet. Open `Settings` → `Agents` and turn on the `Subagents` switch at the top of the page."
+      ]
+    },
+    {
+      "q": ["Настройки агентов не сохраняются", "Agent settings refuse to save"],
+      "a": [
+        "Не выбрана ни одна проверяющая модель или добавлены две одинаковые строки. Включите хотя бы одну модель с отметкой `Reviewer` или уберите дубликат.",
+        "No reviewing model is enabled, or two rows use the exact same setup. Enable at least one `Reviewer` row or remove the duplicate."
+      ]
+    }
+  ],
+  "rel": ["work", "composer", "agents", "models"],
+  "keys": [
+    "оркестрация, делегирование, критики, ревьюеры, команда, воркеры, помощники, кооперация, мультимодель",
+    "orchestration, critics, crew, workers, helpers, multi-agent, consensus, parallel run, roster"
+  ]
+}

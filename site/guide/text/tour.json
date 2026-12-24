@@ -1,0 +1,299 @@
+{
+  "id": "tour",
+  "name": ["Интерфейс: что где находится", "Interface overview"],
+  "sub": [
+    "Устройство рабочего окна Ouroboros: чаты, проекты, виджеты и настройки.",
+    "Layout of the Ouroboros workspace: chats, projects, widgets and settings."
+  ],
+  "min": 3,
+  "what": [
+    "Слева в окне Ouroboros находятся список проектов и значки страниц, справа — открытый чат или страница. В этом уроке описано, что где расположено и для чего нужна каждая кнопка.",
+    "The Ouroboros window has a project list and page icons on the left and the open chat or page on the right. This lesson describes where things are and what each button does."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Вы открыли Ouroboros впервые и хотите понять, где что находится.",
+      "You opened Ouroboros for the first time and want to see where things are."
+    ],
+    [
+      "Вам нужно проверить состояние работы, открыть настройки или остановить все задачи.",
+      "You need to check work status, open settings or stop all running work."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Изучите левую боковую панель", "Explore the left sidebar"],
+      "p": [
+        "Слева расположены список проектов и полоса значков для перехода по страницам программы. В самом низу панели указан номер версии для проверки обновлений.",
+        "On the left are the projects column and an icon rail for opening app pages. At the bottom of the column sits the version number to check for updates."
+      ],
+      "list": [
+        [
+          ["`Find a project`", "`Find a project`"],
+          ["поиск проектов по названию", "search projects by name"]
+        ],
+        [
+          ["`+` (`New project`)", "`+` (`New project`)"],
+          ["кнопка создания нового проекта", "creates a new project"]
+        ],
+        [
+          ["`Main Chat` (`Ouroboros`)", "`Main Chat` (`Ouroboros`)"],
+          ["открывает Main (главный чат) и показывает статус", "opens Main Chat and shows live status"]
+        ],
+        [
+          ["Список проектов", "Projects list"],
+          ["закреплённые и недавние проекты", "pinned and recent projects"]
+        ],
+        [
+          ["`Circles`", "`Circles`"],
+          [
+            "круги (общие правила для внешних чатов вроде Telegram)",
+            "circles (shared rules for external chats like Telegram)"
+          ]
+        ],
+        [
+          ["`Files`", "`Files`"],
+          [
+            "просмотр и правка файлов (по умолчанию открыта домашняя папка)",
+            "file browser and editor (your home folder by default)"
+          ]
+        ],
+        [
+          ["`Widgets`", "`Widgets`"],
+          ["доска закреплённых карточек и виджетов навыков", "board of pinned cards and skill widgets"]
+        ],
+        [
+          ["`Dashboard`", "`Dashboard`"],
+          [
+            "задачи, журналы, фоновая работа, расходы, обновления, место на диске и код",
+            "tasks, logs, background work, costs, updates, storage and code"
+          ]
+        ],
+        [
+          ["`Settings`", "`Settings`"],
+          [
+            "все настройки моделей, доступа, интерфейса и системы",
+            "settings for models, access, interface and system"
+          ]
+        ]
+      ]
+    },
+    {
+      "t": ["Проверьте панель над чатом", "Check the bar above the chat"],
+      "p": [
+        "Над перепиской в Main расположены кнопки состояния, управления и расходов. В проекте на этой панели видны только статус, фоновая работа (`Consciousness`) и `Panic`.",
+        "Above Main Chat sit status, control and spending buttons. A project panel shows only the status badge, `Consciousness` and `Panic`."
+      ],
+      "list": [
+        [
+          ["Значок статуса (`Online`)", "Status badge (`Online`)"],
+          ["состояние работы, список задач и поиск по чату", "live state, task list and chat search"]
+        ],
+        [
+          ["Значок `Consciousness`", "`Consciousness` badge"],
+          [
+            "время следующего пробуждения и меню фоновой работы",
+            "next wake time and background work controls"
+          ]
+        ],
+        [
+          ["`Restart`", "`Restart`"],
+          ["перезапускает Ouroboros после подтверждения", "restarts Ouroboros after confirmation"]
+        ],
+        [
+          ["`Panic`", "`Panic`"],
+          [
+            "немедленно останавливает все задачи без подтверждения",
+            "stops all running work at once with no confirmation"
+          ]
+        ],
+        [
+          ["`Budget`", "`Budget`"],
+          [
+            "расходы по API и лимит, открывает страницу `Costs`",
+            "shows API spending and limit, opens `Costs`"
+          ]
+        ]
+      ]
+    },
+    {
+      "t": ["Осмотрите панель поля ввода", "Inspect the message field bar"],
+      "p": [
+        "Кнопки и переключатели у поля ввода действуют только в открытом чате. Подробнее о каждом переключателе написано в уроке [[composer|«Модель, Context и Effort»]].",
+        "Controls around the message field affect only the open chat. Each control is explained in [[composer|Model, Context and Effort]]."
+      ],
+      "list": [
+        [
+          ["`+`", "`+`"],
+          [
+            "вложение файлов, поиск по чату, диктовка и навыки",
+            "attach files, search chat, dictation and skills"
+          ]
+        ],
+        [
+          ["`Model`", "`Model`"],
+          ["модель и скорость ответа для этого чата", "model and speed tier for this chat"]
+        ],
+        [
+          ["`Subagents`", "`Subagents`"],
+          ["режим субагентов: `Off`, `Auto` или `Swarm`", "subagent mode: `Off`, `Auto` or `Swarm`"]
+        ],
+        [
+          ["`Context`", "`Context`"],
+          [
+            "объём истории в запросе: `Nano`, `Low` или `Max`",
+            "history sent per request: `Nano`, `Low` or `Max`"
+          ]
+        ],
+        [
+          ["`Effort`", "`Effort`"],
+          [
+            "глубина размышления основной модели и границы для субагентов",
+            "thinking depth for main model and bounds for subagents"
+          ]
+        ],
+        [
+          ["`Send`", "`Send`"],
+          ["отправляет сообщение или начинает новую задачу (`New task`)", "sends your message or starts a new task (`New task`)"]
+        ]
+      ]
+    },
+    {
+      "t": ["Откройте вкладки `Dashboard`", "Open the `Dashboard` tabs"],
+      "p": [
+        "Страница `Dashboard` на боковой панели объединяет семь вкладок для наблюдения за работой и управления программой.",
+        "The `Dashboard` page in the left sidebar groups seven tabs for monitoring activity and managing Ouroboros."
+      ],
+      "list": [
+        [
+          ["`Activity`", "`Activity`"],
+          ["идущие, отложенные и запланированные задачи", "running, queued and scheduled tasks"]
+        ],
+        [
+          ["`Logs`", "`Logs`"],
+          ["журнал событий и ошибок с фильтром", "event and error logs with filters"]
+        ],
+        [
+          ["`Consciousness`", "`Consciousness`"],
+          [
+            "настройки фоновой работы и список недавних пробуждений",
+            "background work settings and recent wakes"
+          ]
+        ],
+        [
+          ["`Costs`", "`Costs`"],
+          ["расходы по API, квоты подписок и лимиты", "API spending, subscription quotas and limits"]
+        ],
+        [
+          ["`Updates`", "`Updates`"],
+          ["проверка обновлений и возврат к старой версии", "version updates and returning to an older one"]
+        ],
+        [
+          ["`Storage`", "`Storage`"],
+          [
+            "размер данных на диске и очистка временных папок",
+            "disk usage check and temporary folder cleanup"
+          ]
+        ],
+        [
+          ["`Evolution`", "`Evolution`"],
+          ["запуски, в которых Ouroboros меняет собственный код", "runs that change Ouroboros’s own code"]
+        ]
+      ]
+    },
+    {
+      "t": ["Найдите группы в `Settings`", "Browse the `Settings` groups"],
+      "p": [
+        "На странице `Settings` параметры разделены на шесть групп. Нужный пункт быстрее найти через поле `Search settings` вверху страницы.",
+        "The `Settings` page splits settings into six groups. The quickest way to find one is the `Search settings` field at the top of the page."
+      ],
+      "list": [
+        [
+          ["`Mind`", "`Mind`"],
+          [
+            "основные модели (`Models`) и субагенты (`Agents`)",
+            "model roles (`Models`) and subagents (`Agents`)"
+          ]
+        ],
+        [
+          ["`Life`", "`Life`"],
+          [
+            "фоновая работа (`Consciousness`), код (`Evolution`) и `Circles`",
+            "background work (`Consciousness`), `Evolution` and `Circles`"
+          ]
+        ],
+        [
+          ["`Limits`", "`Limits`"],
+          [
+            "ваши правила (`Your rules`), проверки (`Permissions and checks`) и `Costs`",
+            "rules (`Your rules`), checks (`Permissions and checks`) and `Costs`"
+          ]
+        ],
+        [
+          ["`Connections`", "`Connections`"],
+          [
+            "аккаунты (`Accounts and keys`), движки подписок (`Claudexor engines`) и `Extensions`",
+            "`Accounts and keys`, subscription engines (`Claudexor engines`) and `Extensions`"
+          ]
+        ],
+        [
+          ["`Interface`", "`Interface`"],
+          [
+            "вид (`Appearance`), уведомления (`Notifications`) и голос (`Voice and calls`)",
+            "look (`Appearance`), alerts (`Notifications`) and voice (`Voice and calls`)"
+          ]
+        ],
+        [
+          ["`System`", "`System`"],
+          [
+            "обновления (`Updates`), место на диске (`Storage`) и компьютер (`Host computer`)",
+            "`Updates`, disk usage (`Storage`) and `Host computer`"
+          ]
+        ]
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Страница `Extensions` открывается через `Settings` → `Connections` → `Extensions`, а не с боковой панели. Пять вкладок (`Consciousness`, `Costs`, `Updates`, `Storage`, `Evolution`) доступны и в `Dashboard`, и в `Settings`.",
+      "`Extensions` has no icon in the left sidebar: open it via `Settings` → `Connections` → `Extensions`. Some pages (`Consciousness`, `Costs`, `Updates`, `Storage`, `Evolution`) open from both `Dashboard` and `Settings`."
+    ],
+    [
+      "Нажатие на значок `Consciousness` открывает краткое меню, но само не включает и не выключает фоновую работу.",
+      "Clicking the `Consciousness` badge opens its panel without switching background work on or off."
+    ],
+    [
+      "Кнопка `Panic` останавливает все задачи мгновенно без подтверждения, а `Restart` всегда сначала просит подтвердить действие.",
+      "`Panic` stops all tasks immediately without confirmation, while `Restart` always asks first."
+    ],
+    [
+      "На узком экране кнопки `Restart` и `Budget` переносятся внутрь меню значка статуса в верхней панели.",
+      "On narrow screens, `Restart` and `Budget` move inside the status badge menu in the top bar."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Не видно боковой панели со списком проектов", "The sidebar with projects is hidden"],
+      "a": [
+        "На узком экране боковая панель сворачивается. Нажмите значок с лицом Ouroboros (`Open navigation`) слева от поля ввода.",
+        "On narrow screens, the sidebar collapses. Tap the Ouroboros face button (`Open navigation`) beside the message field."
+      ]
+    },
+    {
+      "q": [
+        "Вверху вместо `Online` написано `Reconnecting…`",
+        "The top bar says `Reconnecting…` instead of `Online`"
+      ],
+      "a": [
+        "Программа перезагружается или потеряла связь с фоновым процессом. Подождите несколько секунд или откройте `Dashboard` → `Logs`.",
+        "The app is restarting or lost connection to its background process. Wait a few seconds or check `Dashboard` → `Logs`."
+      ]
+    }
+  ],
+  "rel": ["start", "main", "composer", "models"],
+  "keys": [
+    "раскладка, навигация, тулбар, сайдбар, шапка, футер, разделы, компоненты, структура",
+    "layout, chrome, panels, drawers, hotkeys, sections, workspace map, panes, menu bar"
+  ]
+}

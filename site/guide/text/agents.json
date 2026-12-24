@@ -1,0 +1,157 @@
+{
+  "id": "agents",
+  "name": ["Claude Code, Codex, Cursor и Antigravity", "Claude Code, Codex, Cursor, and Antigravity"],
+  "sub": [
+    "Подписки Codex, Claude Code, Cursor и Antigravity для субагентов, проверок и чатов.",
+    "Use Codex, Claude Code, Cursor, and Antigravity subscriptions for subagents, reviews, and chats."
+  ],
+  "min": 4,
+  "what": [
+    "Подписки Codex, Claude Code, Cursor и Antigravity позволяют Ouroboros запускать их агентов без оплаты по API-ключу. Агенты выполняют части задач и проверяют код, а Codex может отвечать и в Main. Навык `Desktop agents` пишет в уже открытые чаты этих программ.",
+    "Codex, Claude Code, Cursor and Antigravity subscriptions let Ouroboros run their agents without paying via an API key. The agents handle parts of tasks and review code, and Codex can also answer in Main. The `Desktop agents` skill writes to chats already open in those apps."
+  ],
+  "need": [
+    [
+      "Установленная программа провайдера и активная подписка.",
+      "The provider’s app or CLI installed and an active subscription."
+    ],
+    [
+      "Для связи с уже открытыми чатами нужен включённый навык `Desktop agents`.",
+      "To message open chats, keep the `Desktop agents` skill enabled."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно поручать код и проверки субагентам по подписке вместо платного API-ключа.",
+      "You want subagents and reviewers to use subscriptions instead of API key bills."
+    ],
+    [
+      "Нужно автоматически переключать аккаунты, когда кончается квота (сколько работы разрешает подписка).",
+      "You want accounts to rotate when quota (what your plan allows) runs low."
+    ],
+    [
+      "Хочется прочитать или продолжить в Ouroboros диалог, уже открытый в другой программе.",
+      "You want Ouroboros to inspect or continue an already open chat in those apps."
+    ]
+  ],
+  "table": {
+    "title": ["Роли подписок в Ouroboros", "What each subscription can run"],
+    "head": [
+      ["Подписка", "Subscription"],
+      ["Модель в Main", "Main model"],
+      ["Субагент", "Subagent"],
+      ["Проверяющая модель", "Reviewer"]
+    ],
+    "rows": [
+      [
+        ["Codex", "Codex"],
+        ["Да", "Yes"],
+        ["Да", "Yes"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["Claude Code", "Claude Code"],
+        ["Если включить", "If turned on"],
+        ["Да", "Yes"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["Cursor", "Cursor"],
+        ["Нет", "No"],
+        ["Да", "Yes"],
+        ["Да", "Yes"]
+      ],
+      [
+        ["Antigravity", "Antigravity"],
+        ["Нет", "No"],
+        ["Да", "Yes"],
+        [
+          "Не добавляется по умолчанию (можно отметить вручную)",
+          "Not added by default (can be marked by hand)"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Подключите подписки в `Accounts and keys`", "Connect subscriptions in `Accounts and keys`"],
+      "p": [
+        "Откройте `Settings` → `Accounts and keys`, выберите сервис и войдите кнопкой `Connect`. Если его программы ещё нет, кнопка называется `Install & connect` и сначала установит её. Несколько аккаунтов одного сервиса переключаются сами.",
+        "Open `Settings` → `Accounts and keys`, pick a provider and sign in with `Connect`. If its program is not installed yet, the button is `Install & connect` and installs it first. Multiple accounts of one provider rotate automatically."
+      ]
+    },
+    {
+      "t": ["Выберите агентов в `Settings` → `Agents`", "Choose agents in `Settings` → `Agents`"],
+      "p": [
+        "Откройте `Settings` → `Agents`, где собраны модели, которым Ouroboros поручает работу. Выключите лишние или добавьте новую кнопкой `Add agent`.",
+        "Open `Settings` → `Agents` to see the models Ouroboros can delegate work to. Turn off any you do not need, or add a new one with `Add agent`."
+      ]
+    },
+    {
+      "t": ["Напишите в уже открытый внешний чат", "Continue an existing open chat"],
+      "p": [
+        "Попросите Ouroboros в чате прочитать или продолжить открытый диалог Claude Code, Codex, Cursor или Antigravity. Навык `Desktop agents` передаст туда сообщение и вернёт ответ.",
+        "Ask Ouroboros in chat to read or message an open Claude Code, Codex, Cursor, or Antigravity chat. The `Desktop agents` skill sends a message and returns replies as agent notes."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Из четырёх подписок в Main сразу работает только Codex. Claude Code для Main включают отдельно, об этом сказано в уроке [[models|«Модели и аккаунты»]]. Cursor и Antigravity подходят только для субагентов и проверок.",
+      "Of the four subscriptions, only Codex works in Main from the start. Claude Code is turned on for Main separately, as [[models|Models and accounts]] explains. Cursor and Antigravity run subagents and checks only."
+    ],
+    [
+      "Если выключить `Subagents`, запуск субагентов остановится, но модели с меткой `Reviewer` продолжат проверять итоги задач и код.",
+      "Turning off `Subagents` stops task delegation, while agents marked `Reviewer` continue checking task results and code."
+    ],
+    [
+      "В блоке `More: subagent limits and folders` задаётся, сколько уровней вложенных субагентов можно запускать и могут ли они менять файлы.",
+      "Under `More: subagent limits and folders`, you can set how many levels of nested subagents can run and whether they may edit files."
+    ],
+    [
+      "Сообщения через `Desktop agents` выполняются с правами открытого окна. Ответы возвращаются в чат как заметки агента, а не ваши команды.",
+      "Messages via `Desktop agents` run with that open window’s own permissions. Replies return to chat as agent notes rather than instructions from you."
+    ],
+    [
+      "Агенты подписок могут работать и на другом вашем компьютере, если там установлен Claudexor. Добавьте его кнопкой `Add engine` в `Settings` → `Claudexor engines`.",
+      "Subscription agents can also work on another computer of yours if Claudexor is installed there. Add it with `Add engine` in `Settings` → `Claudexor engines`."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "При подключении появляется сообщение, что программа не установлена",
+        "Connection says the program is not installed"
+      ],
+      "a": [
+        "Программа провайдера ещё не установлена на компьютере. Нажмите `Install & connect` в `Settings` → `Accounts and keys` (или `Install`, если аккаунт уже добавлен) либо установите её сами и нажмите `Check`.",
+        "The provider tool is missing on this machine. Click `Install & connect` in `Settings` → `Accounts and keys` (or `Install` if the account is already added), or install it yourself and click `Check`."
+      ]
+    },
+    {
+      "q": [
+        "Сообщение в открытый чат не доходит из-за занятости",
+        "Sending to an open external chat fails as busy"
+      ],
+      "a": [
+        "Для Codex попросите доставить сообщение следующим ходом. В Cursor дождитесь конца ответа или разрешите прерывание, а Antigravity перезапустите после первого подключения.",
+        "For Codex, ask to deliver the message on the next turn. In Cursor, wait for the reply to finish or allow interruption, and reopen Antigravity after the first connection."
+      ]
+    },
+    {
+      "q": [
+        "Сброс данных или удаление навыка не проходит из-за привязок",
+        "Data reset or skill uninstall is blocked by connected apps"
+      ],
+      "a": [
+        "В настройках Cursor или Antigravity осталась связь с навыком `Desktop agents`. Попросите Ouroboros отключить интеграцию, пока навык включён.",
+        "Cursor or Antigravity still points to `Desktop agents`. Ask Ouroboros to disable the integration while `Desktop agents` is enabled."
+      ]
+    }
+  ],
+  "rel": ["models", "swarm", "skills", "access"],
+  "keys": [
+    "ротация аккаунтов, клауд код, кодекс, курсор, антигравити, cli-агенты",
+    "harnesses, Claudexor, coding agent, CLI agent, desktop bridge, account switching"
+  ]
+}

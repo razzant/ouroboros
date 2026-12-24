@@ -1,0 +1,196 @@
+{
+  "id": "skills",
+  "name": ["Навыки", "Skills"],
+  "sub": [
+    "Дополнения, которые дают Ouroboros новые инструменты, интеграции и виджеты.",
+    "Add-ons that give Ouroboros new tools, integrations, and widgets."
+  ],
+  "min": 4,
+  "what": [
+    "Навык — это дополнение, которое даёт Ouroboros новую возможность: например, связь с Telegram, управление компьютером или работу во вкладках вашего Chrome. Установленные навыки и каталог собраны на странице `Extensions`, а перед включением их можно проверить.",
+    "A skill is an add-on that gives Ouroboros a new ability, such as connecting Telegram, controlling your computer, or sharing Chrome tabs. Installed skills and the catalog live on the `Extensions` page, and new skills can be reviewed first."
+  ],
+  "need": [
+    [
+      "Доступ в сеть для поиска и установки навыков из каталога.",
+      "Network access to search and install skills from the catalog."
+    ],
+    [
+      "Проверяющие модели в [[agents|`Settings` → `Agents`]], чтобы оценивать новые навыки.",
+      "Reviewer models in [[agents|`Settings` → `Agents`]] to review new skills."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно добавить интеграцию, управление компьютером или новый инструмент.",
+      "You want to add an integration, computer control, or another capability."
+    ],
+    [
+      "Установленный навык ждёт проверки, ключей или разрешений.",
+      "An installed skill is waiting for a check, keys, or app permissions."
+    ],
+    [
+      "Хочется превратить карточку с мини-программой из чата в постоянный навык.",
+      "You want to save an app card created in chat as a reusable skill."
+    ]
+  ],
+  "table": {
+    "title": ["Встроенные навыки", "Built-in skills"],
+    "head": [
+      ["Навык", "Skill"],
+      ["Что даёт", "What it adds"],
+      ["Сразу после установки", "Right after setup"]
+    ],
+    "rows": [
+      [
+        ["`Computer control`", "`Computer control`"],
+        ["Видит экран, нажимает и печатает в программах", "Sees the screen, clicks and types in apps"],
+        ["Включён", "On"]
+      ],
+      [
+        ["`Desktop agents`", "`Desktop agents`"],
+        [
+          "Пишет в ваши чаты Claude Code, Codex, Cursor и Antigravity",
+          "Writes to your Claude Code, Codex, Cursor and Antigravity chats"
+        ],
+        ["Включён", "On"]
+      ],
+      [
+        ["`Council`", "`Council`"],
+        ["Спрашивает несколько моделей о трудном вопросе", "Asks several models about a hard question"],
+        ["Включён", "On"]
+      ],
+      [
+        ["`Design help`", "`Design help`"],
+        ["Делает макеты, вёрстку, графики и значки", "Makes layouts, mockups, charts and icons"],
+        ["Включён", "On"]
+      ],
+      [
+        ["`Composer buttons`", "`Composer buttons`"],
+        ["Готовые запросы в меню `+`", "Ready prompts in the `+` menu"],
+        ["Включён", "On"]
+      ],
+      [
+        ["`Read aloud`", "`Read aloud`"],
+        ["Читает ответы голосом устройства", "Reads answers in your device’s voice"],
+        ["Включён", "On"]
+      ],
+      [
+        ["`Dictation`", "`Dictation`"],
+        ["Превращает речь в текст в поле ввода", "Turns speech into text in the message field"],
+        ["Выключена, включается через `+` → `Add dictation…`", "Off, turn it on with `+` → `Add dictation…`"]
+      ],
+      [
+        ["`Voice calls`", "`Voice calls`"],
+        [
+          "Разговор голосом через Gemini, Grok или OpenAI",
+          "Voice conversations through Gemini, Grok or OpenAI"
+        ],
+        ["Включён, нужен API-ключ", "On, needs an API key"]
+      ],
+      [
+        ["`Telegram`", "`Telegram`"],
+        ["Переписка с Ouroboros с телефона", "Chatting with Ouroboros from your phone"],
+        ["Выключен, нужен токен бота", "Off, needs a bot token"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Откройте `Settings` → `Extensions` → `Skills`", "Open `Settings` → `Extensions` → `Skills`"],
+      "p": [
+        "Откройте `Settings` → `Extensions` и вкладку `Skills`. Здесь видны установленные навыки и те, что ждут проверки или обновлений.",
+        "Open `Settings` → `Extensions` and select `Skills`. Here you see installed skills and ones waiting for review or updates."
+      ]
+    },
+    {
+      "t": ["Найдите и установите навык в `Browse`", "Find and install a skill in `Browse`"],
+      "p": [
+        "Во вкладке `Browse` найдите нужное умение и нажмите `Install`. При первом открытии выберите: проверять каждый навык или ставить из каталога без проверки.",
+        "Open `Browse`, search for a capability, and click `Install`. On first use, choose whether to review each skill or install from the catalog without review."
+      ]
+    },
+    {
+      "t": ["Выдайте нужные ключи и права", "Allow the access it asks for"],
+      "p": [
+        "Во вкладке `Skills` завершите проверку, если она нужна, и нажмите `Grant access`, если навык просит ключи к сервису или право писать в чат и слать уведомления. Затем включите его кнопкой `Turn on`.",
+        "Back in `Skills`, finish review if needed and click `Grant access` when a skill asks for service keys or permissions like posting to chat or sending notifications. Then switch it on with `Turn on`."
+      ]
+    },
+    {
+      "t": ["Выключите, обновите или удалите навык", "Disable, update, or remove a skill"],
+      "p": [
+        "Навык можно выключить переключателем на карточке. Обновление ставится кнопкой `Update`, а удалить навык можно через меню `⋯`.",
+        "Use the card switch to turn a skill off. Install newer releases with `Update`, or remove a skill from its `⋯` menu."
+      ]
+    },
+    {
+      "t": ["Попросите Ouroboros создать навык", "Ask Ouroboros to write a skill"],
+      "p": [
+        "Необязательно: опишите навык в чате или нажмите `Make it a skill` под карточкой мини-программы. Новый навык появится в `Made here` и перед включением пройдёт проверку.",
+        "Optional: describe a skill in chat or click `Make it a skill` below an app card. It appears under `Made here` and still needs review before turning on."
+      ],
+      "extra": true
+    }
+  ],
+  "know": [
+    [
+      "Значок `Official` означает, что за эту версию ручается сопровождающий Ouroboros. Нужна ли проверка при установке, решает правило источника во вкладке `Sources`.",
+      "The `Official` badge shows the Ouroboros maintainer vouches for that version. Source rules in `Sources` decide whether review runs on install."
+    ],
+    [
+      "Кнопка `Skip review` пропускает только проверку кода моделью. Встроенная проверка формата и запрещённых команд выполняется всегда.",
+      "`Skip review` skips only the model review of the skill’s code. Built-in checks for valid format and forbidden actions still run every time."
+    ],
+    [
+      "Смена правил доверия в `Sources` влияет только на будущие установки и обновления. Уже установленные навыки сохраняют прежний статус.",
+      "Changing trust rules in `Sources` affects only future installs and updates, not skills already installed."
+    ],
+    [
+      "`Uninstall` удаляет навык, установленный из каталога, но сохраняет его настройки и ключи. `Delete` навсегда удаляет локальный навык с диска.",
+      "`Uninstall` removes a skill installed from the catalog but keeps its settings and keys. `Delete` permanently removes a local skill from the disk."
+    ],
+    [
+      "Проверенная версия навыка сразу получает свои ключи и права. Чтобы вас спрашивали о каждом ключе и праве отдельно, выключите `Give a reviewed skill its keys` в `Settings` → `Permissions and checks`.",
+      "A reviewed version of a skill gets its keys and permissions right away. To be asked about each one, turn off `Give a reviewed skill its keys` in `Settings` → `Permissions and checks`."
+    ],
+    [
+      "Свой навык можно выложить в каталог через `⋯` → `Publish…`, для этого нужен токен GitHub. Ещё один каталог добавляет кнопка `Add source` на вкладке `Sources`.",
+      "You can publish your own skill to a catalog with `⋯` → `Publish…`. This needs a GitHub token. Use `Add source` on the `Sources` tab to add another catalog."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Установленный навык не включается и ждёт проверки",
+        "An installed skill stays off waiting for review"
+      ],
+      "a": [
+        "Откройте `Details`, чтобы прочитать замечания. Нажмите `Ask Ouroboros to fix`, `Review again` или `Skip review`, если доверяете файлам.",
+        "Open `Details` to read the findings. Click `Ask Ouroboros to fix`, `Review again`, or `Skip review` if you trust the files."
+      ]
+    },
+    {
+      "q": ["Навык просит доступ и не запускается", "A skill refuses to turn on and asks for access"],
+      "a": [
+        "Навык просит ключи к сервису или права внутри программы, например писать в чат. Нажмите `Grant access` на карточке навыка и подтвердите пункты.",
+        "The skill asks for service keys or app permissions such as posting to chat. Click `Grant access` on the card and confirm each item."
+      ]
+    },
+    {
+      "q": [
+        "Навык не запускается из-за зависимостей или конфликта",
+        "A skill fails to start due to dependencies or conflicts"
+      ],
+      "a": [
+        "Не установились зависимости или включён другой навык с теми же инструментами. Нажмите `Install packages` на карточке навыка или выключите второй навык.",
+        "Its dependencies failed to install, or another enabled skill claims the same tools. Click `Install packages` on the card or turn off the conflicting skill."
+      ]
+    }
+  ],
+  "rel": ["mcp", "widgets", "computer", "access"],
+  "keys": [
+    "плагины, маркетплейс, магазин, скиллы, дополнения, надстройки",
+    "plugins, addons, marketplace, store, capabilities, registry"
+  ]
+}

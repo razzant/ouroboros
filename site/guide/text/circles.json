@@ -1,0 +1,147 @@
+{
+  "id": "circles",
+  "name": ["Круги и места", "Circles and places"],
+  "sub": [
+    "Общие правила и режимы `Active`, `Silent`, `Paused` для внешних чатов и почты.",
+    "Shared rules and `Active`, `Silent`, `Paused` modes for external chats and mail."
+  ],
+  "min": 4,
+  "what": [
+    "Круг (`Circle`) задаёт общие правила сразу для нескольких внешних чатов, почтовых ящиков или репозиториев (`Place`). Если чат один, его можно подключить и без круга. У каждого места свой режим: `Active`, `Silent` или `Paused`.",
+    "A circle (`Circle`) sets shared rules for several external chats, inboxes or repositories (`Place`). You can connect a single chat without a circle too. Each place uses `Active`, `Silent` or `Paused`."
+  ],
+  "need": [
+    [
+      "Включённый [[connectors|навык]] для нужного сервиса, например Telegram, Slack или почты.",
+      "An enabled [[connectors|skill]] for the service you connect, such as Telegram or Slack."
+    ],
+    [
+      "Для ответов в режиме `Active` должна быть включена `Consciousness` (фоновая работа).",
+      "For `Active` places to reply, `Consciousness` must be switched on."
+    ]
+  ],
+  "when": [
+    [
+      "Нужны разные правила и тон для команды, семьи и открытых чатов.",
+      "You want separate rules and tone for work teams, family and public chats."
+    ],
+    [
+      "Нужно подключить один чат без круга или тихо слушать новый чат в `Silent`.",
+      "You want to connect one chat without a circle or listen quietly in `Silent`."
+    ],
+    [
+      "Нужно выбрать, на что отвечать сразу, а что читать при пробуждениях.",
+      "You want to choose what Ouroboros answers at once and what it reads when it wakes."
+    ]
+  ],
+  "table": {
+    "title": ["Режимы работы в месте", "How a place behaves by mode"],
+    "head": [
+      ["Режим", "Mode"],
+      ["Что делает Ouroboros в этом месте", "What Ouroboros does in the place"]
+    ],
+    "rows": [
+      [
+        ["`Active`", "`Active`"],
+        [
+          "Слушает, сразу отвечает на выбранные события, действует",
+          "Listens, replies at once to selected events, acts"
+        ]
+      ],
+      [
+        ["`Silent`", "`Silent`"],
+        [
+          "Слышит всё и сохраняет события, ничего не пишет наружу",
+          "Hears and saves everything without sending replies"
+        ]
+      ],
+      [
+        ["`Paused`", "`Paused`"],
+        ["Не просыпается и не действует, но сохраняет связь", "Does not wake or act while keeping the link"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Создайте круг и запишите инструкции", "Create a circle and write rules"],
+      "p": [
+        "Чтобы объединить несколько чатов, откройте `Circles`, нажмите `New circle`, напишите правила и нажмите `Save`. Один чат можно добавить и без круга.",
+        "To group several chats, open `Circles`, click `New circle`, write the rules and click `Save`. You can skip this for a single chat."
+      ]
+    },
+    {
+      "t": ["Добавьте место в круг", "Add a place to the circle"],
+      "p": [
+        "Нажмите `Add a place` внутри круга или в `Not in a circle` и подключите нужный сервис, как в уроке [[places|для группы Telegram]]. Новое место открывается в `Silent`.",
+        "Click `Add a place` inside a circle or `Not in a circle` and connect a service, such as [[places|a Telegram group]]. New places start as `Silent`."
+      ]
+    },
+    {
+      "t": ["Выберите Active, Silent или Paused", "Choose Active, Silent or Paused"],
+      "p": [
+        "Нажмите на строку места и в `What it does here` выберите `Active`, `Silent` или `Paused`. Ниже отметьте свой профиль: `This is me` у своего имени или `Add mine`, если его нет в списке.",
+        "Click the place row and choose `Active`, `Silent` or `Paused` under `What it does here`. Below, mark your own profile: `This is me` next to your name, or `Add mine` if it is not listed."
+      ]
+    },
+    {
+      "t": ["Выберите, на что отвечать сразу", "Choose what to answer at once"],
+      "p": [
+        "В блоке `What calls it here` отметьте, на что отвечать сразу: личные сообщения, упоминания или ответы. Остальное Ouroboros прочтёт при своих пробуждениях.",
+        "Under `What calls it here`, pick what Ouroboros answers at once, like mentions or replies. It checks the rest when it wakes."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Модель места используется вместо модели круга, а модель круга — вместо общей модели `Consciousness` (фоновой работы).",
+      "A place’s own model overrides the circle’s model, which overrides the global `Consciousness` model."
+    ],
+    [
+      "Удаление круга не отключает его места: они переносятся в список `Not in a circle`.",
+      "Deleting a circle keeps its places and moves them under `Not in a circle`."
+    ],
+    [
+      "В `Silent` и `Paused` Ouroboros точно ничего не напишет, а текст круга работает как инструкция для модели.",
+      "In `Silent` and `Paused` Ouroboros will not send replies, while circle instructions guide the model."
+    ],
+    [
+      "Если в `What calls it here` ничего не отмечено, новые сообщения не разбудят Ouroboros сразу.",
+      "If nothing is ticked under `What calls it here`, new messages will not wake Ouroboros immediately."
+    ],
+    [
+      "Если Ouroboros работает у вас на двух компьютерах, кнопка `Introduce an Ouroboros` свяжет их. Они смогут писать друг другу, а с вашего разрешения — и поручать друг другу задачи.",
+      "If you run Ouroboros on two computers, `Introduce an Ouroboros` links them. They can write to each other and, if you allow it, send tasks to each other."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Место включено в `Active`, но Ouroboros не отвечает",
+        "Place is `Active`, but Ouroboros never replies"
+      ],
+      "a": [
+        "Выключена фоновая работа, кончился лимит за последние 24 часа или выключен навык сервиса. Проверьте подсказку в строке места в `Circles` и включите `Consciousness`.",
+        "`Consciousness` is off, its 24-hour limit is spent or the service skill is off. Check the note on the place row in `Circles` and turn `Consciousness` on."
+      ]
+    },
+    {
+      "q": ["Ouroboros не отвечает на новые сообщения сразу", "Ouroboros ignores new messages at first"],
+      "a": [
+        "Не выбраны события для быстрого ответа. Откройте место в `Circles` и отметьте нужные пункты в блоке `What calls it here`.",
+        "No immediate reply events are ticked. Open the place in `Circles` and select the events you want under `What calls it here`."
+      ]
+    },
+    {
+      "q": ["Ваши сообщения в группе считаются чужими", "Your own messages look like someone else’s"],
+      "a": [
+        "Ваш профиль ещё не отмечен. Откройте место в `Circles` и в блоке `Your accounts here` нажмите `This is me` у своего имени. Если его там нет, нажмите `Add mine`.",
+        "Your profile is not marked yet. Open the place in `Circles` and under `Your accounts here` click `This is me` next to your name. If it is not there, click `Add mine`."
+      ]
+    }
+  ],
+  "rel": ["places", "connectors", "consciousness", "ex-team"],
+  "keys": [
+    "сообщества, каналы, группы, доступы, правила общения, тихий режим, пауза",
+    "communities, moderation, permissions, quiet mode, mute, triage, access control"
+  ]
+}
