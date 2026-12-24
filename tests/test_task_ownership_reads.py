@@ -1,4 +1,6 @@
 """Durable ownership parses happen before the queue mutation interlock."""
+import gc
+import weakref
 from collections import Counter
 from types import SimpleNamespace
 
@@ -197,3 +199,35 @@ def test_drive_settlement_refreshes_ownership_after_its_own_publication(env, mon
                                     'row_changed': 'liveness_unknown', 'worker': 'task_live'}[interference]
     # The publication really happened, including the empty owner-mail capture.
     assert task_results.load_task_result(env, 'root')['owner_mailbox']['read_complete'] is True
+
+
+@pytest.mark.parametrize('how', ['a refused id', 'a busy store'])
+def test_a_pass_with_a_failed_read_leaves_nothing_in_memory(env, monkeypatch, how):
+    """A server pass reads the bodies of hundreds of tasks. The refusal it keeps for one of them held its traceback, the
+    frames held the reader, and every body of the pass stayed until a full collection: 50 GB in two hours and a half."""
+    from ouroboros.store import StoreBusy
+
+    def one_pass():
+        reads = TaskOwnershipRead(env)
+        gone = weakref.ref(reads)
+        assert reads.load('root')['result'] == 'Retained answer'
+        if how == 'a busy store':
+            def busy(*_args, **_kwargs):
+                raise ValueError('unreadable now') from StoreBusy('held', reason='contention')
+            monkeypatch.setattr(task_results, 'load_task_result', busy)
+        refused = []
+        for _look in range(2):  # not ``pytest.raises``: what it keeps would hold this frame, and the reader, itself
+            try:
+                reads.load('no such/id')
+            except ValueError as exc:
+                refused.append((type(exc), str(exc), type(exc.__cause__), getattr(exc.__cause__, 'reason', None)))
+        assert len(refused) == 2 and refused[0] == refused[1], 'asked again, it is refused in the same words'
+        assert refused[0][2:] == ((StoreBusy, 'contention') if how == 'a busy store' else (type(None), None))
+        return gone
+
+    gc.collect()
+    gc.disable()
+    try:
+        assert one_pass()() is None, 'the pass is freed as it returns, without the collector'
+    finally:
+        gc.enable()
