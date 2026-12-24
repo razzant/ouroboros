@@ -1,11 +1,10 @@
-"""Regression tests for LLM fork-safety: no_proxy parameter.
+"""``no_proxy`` asks for a client of one call; the process, never that word, chooses the way to the provider.
 
 Covers:
-- chat_async with no_proxy=True uses httpx.AsyncClient(trust_env=False) for non-Anthropic
-- chat_async with no_proxy=True passes no_proxy through to _chat_anthropic for Anthropic
-- _chat_anthropic with no_proxy=True uses requests.Session(trust_env=False)
-- _chat_remote passes no_proxy through to _chat_anthropic for Anthropic provider
-- plan_review, review.py, review_multi_model.py call chat_async with no_proxy=True
+- the Anthropic lane takes the installation's proxy whoever asks, and a forked child sends past it without a lookup
+- the lane gets the caller's timeout from ``chat`` and ``chat_async``
+- ``chat_async``'s client of one call for another provider follows the same process fact
+- plan_review, review.py, review_multi_model.py ask for a client of one call
 """
 
 from __future__ import annotations
@@ -31,70 +30,59 @@ def _isolated_request_capabilities(monkeypatch, tmp_path):
     monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", False)
 
 
+PROXY = "http://proxy.invalid:3128"
+
+
+def _behind_a_proxy(monkeypatch, *, forked):
+    """An installation whose environment names a proxy, and the spawner's word for this process: a child forked on macOS
+    may not look the system's proxies up (that lookup kills it)."""
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, PROXY)
+    monkeypatch.setenv("OUROBOROS_TRANSPORT_NO_PROXY", str(int(forked)))
+    if forked:
+        for lookup in ("urllib.request.getproxies", "urllib.request.proxy_bypass", "httpx._utils.getproxies",
+                       "requests.utils.getproxies", "requests.utils.proxy_bypass"):
+            monkeypatch.setattr(lookup, lambda *_a: pytest.fail("a forked child asked the system for its proxies"))
+
+
 # ---------------------------------------------------------------------------
-# Test: _chat_anthropic uses requests.Session(trust_env=False) when no_proxy=True
+# Test: the Anthropic lane's way to the provider is the process's
 # ---------------------------------------------------------------------------
 
-def test_chat_anthropic_no_proxy_uses_session_trust_env_false():
-    """_chat_anthropic(no_proxy=True) must use requests.Session with trust_env=False."""
+@pytest.mark.parametrize("no_proxy", [False, True], ids=["main", "review"])
+@pytest.mark.parametrize("forked", [False, True], ids=["server_policy", "forked"])
+def test_the_anthropic_lane_takes_the_installations_proxy_whoever_asks(monkeypatch, forked, no_proxy):
+    """Behind a proxy a review's or a picture's send reaches Anthropic through it, as Main's does. A forked child sends
+    directly, and its send asks nobody for a proxy."""
+    import json
+
+    import requests
+
     from ouroboros.llm import LLMClient
 
-    target = {
-        "provider": "anthropic",
-        "resolved_model": "claude-opus-4-5",
-        "usage_model": "anthropic/claude-opus-4-5",
-        "api_key": "test-key",
-        "base_url": "https://api.anthropic.com/v1",
-        "default_headers": {},
-        "supports_openrouter_extensions": False,
-        "supports_generation_cost": False,
-    }
-    messages = [{"role": "user", "content": "hello"}]
+    _behind_a_proxy(monkeypatch, forked=forked)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    ways = []
 
-    client = LLMClient()
+    def send(_adapter, request, **kwargs):  # the wire: what requests decided is in its arguments
+        ways.append(dict(kwargs["proxies"]).get("https"))
+        response = requests.Response()
+        response.status_code, response.url = 200, request.url
+        response._content = json.dumps({
+            "content": [{"type": "text", "text": "Hi"}], "usage": {"input_tokens": 10, "output_tokens": 5},
+            "stop_reason": "end_turn", "role": "assistant", "model": "claude-opus-4-5",
+        }).encode()
+        return response
 
-    fake_response = MagicMock()
-    fake_response.raise_for_status = MagicMock()
-    fake_response.status_code = 200
-    fake_response.json.return_value = {
-        "content": [{"type": "text", "text": "Hi"}],
-        "usage": {"input_tokens": 10, "output_tokens": 5},
-        "stop_reason": "end_turn",
-        "role": "assistant",
-        "model": "claude-opus-4-5",
-    }
-
-    captured_session_trust_env = []
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    message, _usage = LLMClient().chat([{"role": "user", "content": "hello"}], "anthropic::claude-opus-4-5",
+                                       max_tokens=1024, no_proxy=no_proxy)
+    assert message["content"] == "Hi" and ways == [None if forked else PROXY]
 
 
-
-    class FakeSession:
-        def __init__(self):
-            self.trust_env = True  # Default
-
-        def post(self, url, **kwargs):
-            captured_session_trust_env.append(self.trust_env)
-            return fake_response
-
-        # Context manager support for `with requests.Session() as session:`
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    with patch("requests.Session", FakeSession):
-        msg, usage = client._chat_anthropic(
-            target, messages, None, "medium", 1024, "auto", None, no_proxy=True
-        )
-
-    assert len(captured_session_trust_env) == 1, "Session.post should be called once"
-    assert captured_session_trust_env[0] is False, (
-        f"Expected trust_env=False, got {captured_session_trust_env[0]}"
-    )
-
-
-def test_chat_anthropic_no_proxy_false_uses_requests_post():
+def test_chat_anthropic_uses_requests_post():
     """The client uses requests.post for both sends rather than opening its own Session."""
     from requests import Response
 
@@ -145,18 +133,18 @@ def test_chat_anthropic_no_proxy_false_uses_requests_post():
     with patch("requests.post", side_effect=fake_post), \
          patch("requests.Session", FakeSession):
         client._chat_anthropic(
-            target, messages, None, "medium", 1024, "auto", None, no_proxy=False
+            target, messages, None, "medium", 1024, "auto", None
         )
         target["resolved_model"] = "claude-opus-4-8"
         target["usage_model"] = "anthropic/claude-opus-4-8"
         client._chat_anthropic(
-            target, messages, None, "medium", 1024, "auto", 0.2, no_proxy=False
+            target, messages, None, "medium", 1024, "auto", 0.2
         )
 
     direct_target = client._resolve_remote_target("anthropic::claude-opus-4.8")
 
     assert fake_post.call_count == 3, "requests.post should retry once for parameter rejection"
-    assert len(session_called) == 0, "Session should NOT be used for no_proxy=False"
+    assert len(session_called) == 0, "only an address reached past a proxy opens its own Session"
     assert [call.args[0] for call in fake_post.call_args_list[1:]] == [rejected_response.url] * 2
     captured_payloads = [call.kwargs.get("json") or {} for call in fake_post.call_args_list]
     assert captured_payloads[1]["model"] == "claude-opus-4-8"
@@ -199,63 +187,54 @@ def test_chat_anthropic_honors_explicit_timeout():
 
     with patch("requests.post", side_effect=fake_post):
         LLMClient()._chat_anthropic(
-            target, [{"role": "user", "content": "hello"}], None, "medium", 1024, "auto", None,
-            no_proxy=False, timeout=77.0,
+            target, [{"role": "user", "content": "hello"}], None, "medium", 1024, "auto", None, timeout=77.0,
         )
 
     assert fake_post.call_args.kwargs["timeout"] == 77.0
 
 
 # ---------------------------------------------------------------------------
-# Test: chat_async with no_proxy=True passes through to Anthropic path
+# Test: chat and chat_async hand the Anthropic lane the caller's timeout
 # ---------------------------------------------------------------------------
 
-def test_chat_async_no_proxy_anthropic_path():
-    """chat_async(no_proxy=True) on an Anthropic model must pass no_proxy=True
-    to _chat_anthropic via asyncio.to_thread."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_the_anthropic_lane_gets_the_callers_timeout(asynchronous):
+    """The lane takes no word about the way to the provider, so the timeout follows the temperature in both callers."""
     from ouroboros.llm import LLMClient
 
     client = LLMClient()
-    messages = [{"role": "user", "content": "hello"}]
-    model = "anthropic::claude-opus-4-5"
+    captured = []
 
-    captured_no_proxy = []
-
-    def fake_chat_anthropic(target, messages, tools, effort, max_tokens, tool_choice, temp, np=False, timeout=None):
-        captured_no_proxy.append(np)
+    def lane(target, messages, tools, effort, max_tokens, tool_choice, temperature=None, timeout=None):
+        captured.append((temperature, timeout))
         return {"role": "assistant", "content": "Hi"}, {"prompt_tokens": 10, "completion_tokens": 5}
 
-    with patch.object(client, "_chat_anthropic", side_effect=fake_chat_anthropic):
-        asyncio.run(
-            client.chat_async(messages=messages, model=model, no_proxy=True)
-        )
+    call = dict(messages=[{"role": "user", "content": "hello"}], model="anthropic::claude-opus-4-5",
+                temperature=0.2, no_proxy=True, timeout=88.0)
+    with patch.object(client, "_chat_anthropic", side_effect=lane):
+        asyncio.run(client.chat_async(**call)) if asynchronous else client.chat(**call)
 
-    assert len(captured_no_proxy) == 1, "_chat_anthropic should be called once"
-    assert captured_no_proxy[0] is True, (
-        f"no_proxy should be True, got {captured_no_proxy[0]}"
-    )
+    assert captured == [(0.2, 88.0)]
 
 
 # ---------------------------------------------------------------------------
-# Test: chat_async with no_proxy=True uses httpx.AsyncClient for non-Anthropic
+# Test: chat_async's client of one call for a non-Anthropic provider
 # ---------------------------------------------------------------------------
 
-def test_chat_async_no_proxy_non_anthropic_uses_httpx_async_client():
-    """chat_async(no_proxy=True) for a non-Anthropic model must create an
-    httpx.AsyncClient with trust_env=False and mounts={}."""
+@pytest.mark.parametrize("forked", [False, True], ids=["server_policy", "forked"])
+def test_chat_async_client_of_one_call_follows_the_process(monkeypatch, forked):
+    """chat_async(no_proxy=True) for a non-Anthropic model sends by its own httpx.AsyncClient, closed after the call:
+    through the installation's proxy, and directly in a forked child."""
     from ouroboros.llm import LLMClient
 
+    _behind_a_proxy(monkeypatch, forked=forked)
     client = LLMClient(api_key="test-or-key")
-    messages = [{"role": "user", "content": "hello"}]
-    model = "openai/gpt-5.5"
-
-    captured_httpx_kwargs = []
-
+    built = []
 
     class FakeAsyncClient:
         def __init__(self, **kwargs):
-            captured_httpx_kwargs.append(kwargs)
-            self.closed = False
+            self.kwargs, self.closed = kwargs, False
+            built.append(self)
 
         async def aclose(self):
             self.closed = True
@@ -273,57 +252,15 @@ def test_chat_async_no_proxy_non_anthropic_uses_httpx_async_client():
     with patch("openai.AsyncOpenAI", return_value=fake_oa_client), \
          patch("httpx.AsyncClient", FakeAsyncClient), \
          patch("requests.get", side_effect=AssertionError("no_proxy must not use requests.get")):
-        asyncio.run(
-            client.chat_async(messages=messages, model=model, no_proxy=True)
-        )
+        asyncio.run(client.chat_async(messages=[{"role": "user", "content": "hello"}], model="openai/gpt-5.5",
+                                      no_proxy=True))
 
-    assert len(captured_httpx_kwargs) == 1, "httpx.AsyncClient should be created once"
-    kw = captured_httpx_kwargs[0]
-    assert kw.get("trust_env") is False, f"Expected trust_env=False, got {kw.get('trust_env')}"
-    assert kw.get("mounts") == {}, f"Expected mounts={{}}, got {kw.get('mounts')}"
-
-
-# ---------------------------------------------------------------------------
-# Test: _chat_remote passes no_proxy to _chat_anthropic for Anthropic provider
-# ---------------------------------------------------------------------------
-
-def test_chat_remote_passes_no_proxy_to_anthropic():
-    """_chat_remote with Anthropic target and no_proxy=True must call
-    _chat_anthropic with no_proxy=True."""
-    from ouroboros.llm import LLMClient
-
-    client = LLMClient()
-    messages = [{"role": "user", "content": "hello"}]
-
-    target = {
-        "provider": "anthropic",
-        "resolved_model": "claude-opus-4-5",
-        "usage_model": "anthropic/claude-opus-4-5",
-        "api_key": "test-key",
-        "base_url": "https://api.anthropic.com/v1",
-        "default_headers": {},
-        "supports_openrouter_extensions": False,
-        "supports_generation_cost": False,
-    }
-
-    captured_no_proxy = []
-    captured_timeout = []
-
-    def fake_chat_anthropic(t, msgs, tools, effort, max_tok, tc, temp=None, no_proxy=False, timeout=None):
-        captured_no_proxy.append(no_proxy)
-        captured_timeout.append(timeout)
-        return {"role": "assistant", "content": "Hi"}, {}
-
-    with patch.object(client, "_chat_anthropic", side_effect=fake_chat_anthropic):
-        client._chat_remote(
-            target, messages, None, "medium", 1024, "auto", None, no_proxy=True, timeout=88.0
-        )
-
-    assert len(captured_no_proxy) == 1
-    assert captured_no_proxy[0] is True, (
-        f"no_proxy should be True when passed to _chat_remote, got {captured_no_proxy[0]}"
-    )
-    assert captured_timeout[0] == 88.0
+    [http] = built
+    assert http.closed and http.kwargs["trust_env"] is not forked
+    if forked:
+        assert http.kwargs["mounts"] == {}
+    else:
+        assert "transport" not in http.kwargs, "an explicit transport would disable httpx's own proxy mounts"
 
 
 def test_chat_remote_no_proxy_retries_openrouter_parameter_rejection(monkeypatch):
@@ -428,7 +365,7 @@ def test_chat_remote_no_proxy_uses_warm_capabilities_without_a_rejection(monkeyp
 
 
 # ---------------------------------------------------------------------------
-# Test: plan_review ReviewCoordinator path calls LLM with no_proxy=True
+# Test: plan_review ReviewCoordinator path asks for a client of one call
 # ---------------------------------------------------------------------------
 
 def test_plan_review_slots_use_no_proxy(tmp_path):
@@ -476,7 +413,7 @@ def test_plan_review_slots_use_no_proxy(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Test: review.py _query_model calls chat_async with no_proxy=True
+# Test: review.py _query_model asks for a client of one call
 # ---------------------------------------------------------------------------
 
 def test_review_query_model_uses_no_proxy():
@@ -520,7 +457,7 @@ def test_review_query_model_uses_no_proxy():
 
 
 # ---------------------------------------------------------------------------
-# Test: the retrieving seat of the one wave sends with no_proxy=True
+# Test: the retrieving seat of the one wave asks for a client of one call
 # ---------------------------------------------------------------------------
 
 def test_retrieving_review_seat_uses_no_proxy(tmp_path):

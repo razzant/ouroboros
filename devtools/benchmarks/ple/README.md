@@ -31,6 +31,8 @@ Specialized calls such as the Safety Supervisor retain their own effort policy.
 The launcher puts `127.0.0.1` and `localhost` in `NO_PROXY` for its isolated
 server and relay. Compatible model sends and their recovery probes use the
 same route: loopback stays direct, and remote calls honor the configured proxy.
+Only a recovery question to a plain-http address goes past the proxy, which could
+answer it for the server; a closed network leaves it unanswered.
 The kit's container and egress policy enforce the competition boundary.
 
 The work's tools are a positive set, `policy.WORK_TOOLS`: finishing, context

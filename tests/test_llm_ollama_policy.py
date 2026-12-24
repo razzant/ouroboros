@@ -212,8 +212,7 @@ def test_native_usage_calibrates_density_without_teaching_padding(tmp_path, monk
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stale", [False, True])
-@pytest.mark.parametrize("no_proxy", [False, True])
-def test_cold_or_stale_load_reads_model_maximum_on_same_client(install_http, monkeypatch, asynchronous, stale, no_proxy):
+def test_cold_or_stale_load_reads_model_maximum_on_same_client(install_http, monkeypatch, asynchronous, stale):
     import httpx
     from tests._ollama import OllamaHTTP, chat
     from ouroboros import capability_evidence as ce
@@ -239,10 +238,10 @@ def test_cold_or_stale_load_reads_model_maximum_on_same_client(install_http, mon
             constructions.append((type(self), kw.get("trust_env")))
             return _original(self, *a, **kw)
         monkeypatch.setattr(cls, "__init__", init)
-    chat(asynchronous=asynchronous, window=200000, no_proxy=no_proxy)
+    chat(asynchronous=asynchronous, window=200000)
     assert server.posts[0]["options"]["num_ctx"] == 131072
     assert reads and len(constructions) == 1
-    assert constructions[0][1] is (not no_proxy)
+    assert constructions[0][1] is False  # a server on this computer: its client reads no proxy
 
 
 @pytest.mark.parametrize("show_status", [200, 404, 503])

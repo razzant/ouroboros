@@ -1,7 +1,7 @@
 """Provider target resolution, client construction and route affinity.
 
 Which provider a model id belongs to, which credentials and base url that route
-uses, which client object serves it (cached, proxy-free, async or local), and
+uses, which client object serves it (cached, of one call, async or local), and
 which affinity key keeps repeat calls on one warm upstream — all of it is the
 same question: where does this call go. The probe entry points live here because
 they answer that question about a route without being a chat turn; their
@@ -545,7 +545,8 @@ class _ProviderRoutingMixin:
         stream: bool = False,
         tools_optional: bool = False,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Send remote chat; no_proxy uses a one-shot client and skips OS proxy lookup.
+        """Send remote chat. ``no_proxy`` asks for a client of this one call, closed after it, with no live catalogue or
+        tariff read beside it; the way to the provider is the process's (``net_transport.reaches_directly``).
 
         ``model_turn_state`` arrives route-resolved: only the subscription
         transport below ever receives a live active-turn slot."""
@@ -566,7 +567,6 @@ class _ProviderRoutingMixin:
         if target.get("provider") == "anthropic":
             return self._chat_anthropic(
                 target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                no_proxy=no_proxy,
                 timeout=timeout,
                 **({"stream": True} if stream else {}),
             )
@@ -574,17 +574,16 @@ class _ProviderRoutingMixin:
         if target.get("provider") == "gigachat":
             return self._chat_gigachat(
                 target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                no_proxy=no_proxy,
                 timeout=timeout,
             )
 
         from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama, route_notices
-        if is_ollama(target, no_proxy=no_proxy, before_send=True):
+        if is_ollama(target, before_send=True):
             from ouroboros.tools.vision_media import omit_unmapped_originals, restore_unsent_notes
 
             try:  # an original this send's own read found no native form for stays a note, text and images intact
                 return chat_ollama(target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                                   no_proxy=no_proxy, timeout=timeout, stream=stream, response_format=response_format,
+                                   timeout=timeout, stream=stream, response_format=response_format,
                                    model_role=model_role, window=configured_window(target),
                                    **({"tools_optional": tools_optional} if tools_optional else {}))
             except OllamaProgramChanged:  # the confirmed replacement serves this request on /v1 below, originals and all
@@ -610,7 +609,8 @@ class _ProviderRoutingMixin:
                     kwargs,
                     target,
                 )
-                # Skip cost fetch here; it would re-enter OS proxy lookup.
+                # No live tariff read, as no live catalogue above: a child forked on macOS sends only here, and either
+                # would look a proxy up. An ordinary process that asks for this client goes without them too.
                 result = self._normalize_remote_response(
                     _reply_dict(resp, target),
                     target,

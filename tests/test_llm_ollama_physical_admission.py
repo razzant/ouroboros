@@ -262,7 +262,7 @@ def test_a_private_connection_without_its_key_is_asked_nothing(install_http):
 
     install_http(lambda request: pytest.fail(f"asked {request.url}"))
     target = {**TARGET, "base_url": GATEWAY, "api_key": "", "keyless": False}
-    assert llm_ollama.is_ollama(target, before_send=True) is False and "ollama_probe_no_proxy" not in target
+    assert llm_ollama.is_ollama(target, before_send=True) is False and "ollama_checked" not in target
 
 
 def test_a_connections_own_read_records_what_it_found_again(install_http, world):
@@ -780,7 +780,7 @@ def test_prepared_verdict_follows_accounting_wait_order_with_equal_clock_ticks(m
 
     monkeypatch.setattr(llm_ollama, "_read_verdict", read_verdict)
     monkeypatch.setattr(_usage_wait, "presend_off_loop", off_loop)
-    target = {"ollama_probe_no_proxy": True}
+    target = {"ollama_checked": True}
     _usage_wait._note_presend_wait()  # An earlier entry does not expire subsequently prepared work.
     llm_ollama._set_verdict(target, ("prepared", "test"))
     dispatch = llm_ollama.limit_compatible_send(target, send_async if asynchronous else send)
@@ -826,7 +826,7 @@ def test_a_stale_compatible_verdict_must_be_refreshed_inside_the_admission_deadl
 
     monkeypatch.setattr(llm_ollama, "_read_verdict", reread)
     target = {"provider": "openai-compatible", "base_url": "http://gateway.lan/v1", "resolved_model": "fixture",
-              "ollama_probe_no_proxy": True}
+              "ollama_checked": True}
     llm_ollama._set_verdict(target, ("original caution", "test"))
     dispatch = llm_ollama.limit_compatible_send(target, send_async if asynchronous else send)
     _usage_wait._note_presend_wait()
@@ -876,7 +876,7 @@ def test_cancelled_compatible_presend_read_keeps_exact_attempt_custody(root, mon
             await asyncio.Future()
 
         monkeypatch.setattr(llm_ollama, "_read_verdict", read)
-        target = {"ollama_probe_no_proxy": True}
+        target = {"ollama_checked": True}
         llm_ollama._set_verdict(target, ("prepared", "test"))
         dispatch = llm_ollama.limit_compatible_send(target, sender)
         if phase == "stale-read":

@@ -1873,7 +1873,7 @@
     },
     {
       "id": "openrouter.dispatch.no_proxy_client",
-      "route": "chat(no_proxy=True) builds a one-shot proxy-free client and skips the cost fetch",
+      "route": "chat(no_proxy=True) builds a client of one call, direct where no proxy is configured, and skips the tariff read",
       "spec": {
         "env": {
           "OPENROUTER_API_KEY": "or-fixture-key"

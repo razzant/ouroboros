@@ -139,7 +139,7 @@ def test_native_ollama_without_its_key_is_the_same_refusal():
 
     with pytest.raises(ConnectionUnavailable) as refused:
         _client_options({"provider": "openai", "connection": "lab", "resolved_model": "qwen3.5:9b", "api_key": " ",
-                         "keyless": False}, False, 5)
+                         "keyless": False}, 5)
     _refused_at_once(refused.value, "the openai@lab connection", "qwen3.5:9b")
 
 

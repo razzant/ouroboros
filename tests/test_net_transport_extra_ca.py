@@ -46,8 +46,8 @@ def test_unset_setting_leaves_every_client_as_before(monkeypatch):
             seen.update(kwargs)
 
     monkeypatch.setattr(httpx, "HTTPTransport", _Transport)
-    net_transport.remote_httpx_transport(trust_env=False)
-    assert "verify" not in seen and seen["trust_env"] is False
+    net_transport.remote_httpx_transport()
+    assert "verify" not in seen and "trust_env" not in seen  # httpx's own trust, the environment's certificates in it
 
 
 def test_setting_merges_the_owner_file_over_certifi_and_rotates_with_its_content(monkeypatch, tmp_path):
@@ -130,7 +130,7 @@ def test_an_unusable_file_is_a_loud_error_not_a_silent_fallback(monkeypatch, tmp
     with pytest.raises(net_transport.ExtraCaBundleError):
         net_transport.extra_ca_bundle()
     with pytest.raises(net_transport.ExtraCaBundleError):
-        net_transport.remote_httpx_transport(trust_env=False)
+        net_transport.remote_httpx_transport()
 
 
 def test_a_revocation_list_without_a_certificate_is_refused_by_both_consumers(monkeypatch, tmp_path):
@@ -222,17 +222,17 @@ def test_gigachat_client_receives_the_bundle_only_when_configured(monkeypatch, t
     assert seen[-1]["verify_ssl_certs"] is True
 
 
-def test_no_proxy_transport_trusts_the_owner_ca_only_when_configured(monkeypatch, tls_server):
+def test_a_direct_transport_trusts_the_owner_ca_only_when_configured(monkeypatch, tls_server):
     import httpx
 
     url, ca_pem = tls_server
-    with httpx.Client(transport=net_transport.remote_httpx_transport(trust_env=False), timeout=10) as client:
+    with httpx.Client(transport=net_transport.remote_httpx_transport(), timeout=10) as client:
         with pytest.raises(httpx.ConnectError):
             client.get(url)
 
     monkeypatch.setenv("OUROBOROS_EXTRA_CA_BUNDLE", str(ca_pem))
     net_transport._merged_bundle_cache.clear()
-    with httpx.Client(transport=net_transport.remote_httpx_transport(trust_env=False), timeout=10) as client:
+    with httpx.Client(transport=net_transport.remote_httpx_transport(), timeout=10) as client:
         assert client.get(url).text == "trusted"
 
 

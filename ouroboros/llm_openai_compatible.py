@@ -528,7 +528,7 @@ class _OpenAICompatibleLaneMixin:
         # even when both use OpenRouter's dialect and the same model id.
         dropped: List[str] = []
         if public_openrouter:
-            # A no-proxy worker uses only its already-warm public cache. The ordinary
+            # A client of one call uses only the already-warm public cache. The ordinary
             # path may also adopt the recorded public catalogue. Unknown means no stripping.
             supported = None
             if not skip_capability_fetch:

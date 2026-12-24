@@ -14,7 +14,6 @@ from pathlib import Path
 
 from devtools.benchmarks.common import model_slots, server_runner
 from ouroboros.deployment_policy import POLICY_ENV
-from ouroboros.net_transport import MODEL_PROXY_REQUIRED_ENV
 from ouroboros.node_runtime import CARRIED_NODE_ENV
 from ouroboros.process_containment import process_group_has_live_members
 from ouroboros.settings_defaults import FINALIZATION_GRACE_DEFAULT_SEC
@@ -158,7 +157,6 @@ class TrialServer(server_runner.IsolatedServer):
             **git_environment(self.clone),
             "OUROBOROS_SUBAGENT_WORKTREE_ROOT": str(self.trial_root / "worktrees"),
             "OUROBOROS_SUBAGENT_PROJECTS_ROOT": str(self.trial_root / "projects"),
-            MODEL_PROXY_REQUIRED_ENV: "1",
             POLICY_ENV: str(self.clone.parent / "deployment.json"),
             CARRIED_NODE_ENV: str(self.node),
         })

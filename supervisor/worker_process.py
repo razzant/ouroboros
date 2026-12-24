@@ -255,15 +255,17 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
     parent, child = socket.socketpair()
     try:
         parent.setblocking(False)
-        # The transport policy is the spawner's explicit fact, stated to EVERY child: a forked child
-        # avoids OS proxy lookup (the fork-safety rule); a spawned or forkserver child keeps the
-        # server's own policy, so a carried conversation reaches the model as the server would. An
-        # unstated child falls back to the legacy worker default (no proxy) in ``transport_no_proxy``.
+        # The transport policy is the spawner's explicit fact, stated to EVERY child: a child forked on macOS
+        # avoids OS proxy lookup (the fork-safety rule; elsewhere the lookup reads the environment alone); any
+        # other keeps the server's own policy, so a carried conversation reaches the model as the server would.
+        # An unstated child falls back to the legacy worker default (no proxy) in ``transport_no_proxy``.
+        from ouroboros import platform_layer
         from ouroboros.utils import transport_no_proxy
         from ouroboros.settings_integrity import worker_launch_inputs
 
         start_method = getattr(ctx, "get_start_method", None)
-        no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
+        forked = str(start_method() if callable(start_method) else "") == "fork"
+        no_proxy = (forked and platform_layer.IS_MACOS) or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         kwargs = {"launch_inputs": worker_launch_inputs()}
         if preload_base:  # only an assisted update's start names its base
@@ -421,9 +423,9 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     import os as _os
     # Mark this process as a worker BEFORE importing the agent/LLM stack (a process fact:
     # ownership, lifelines, custody), and state the spawner's transport policy beside it
-    # (``utils.transport_no_proxy``): a forked child avoids OS proxy resolution (the
+    # (``utils.transport_no_proxy``): a child forked on macOS avoids OS proxy resolution (the
     # fork-safety guard: no _scproxy/SCDynamicStoreCopyProxies on the child side of fork);
-    # a spawned or forkserver carrier keeps the server's own policy (``spawn_worker_process``
+    # any other carrier keeps the server's own policy (``spawn_worker_process``
     # states it to every child). An entry called without it keeps the legacy worker default.
     _os.environ["OUROBOROS_IN_WORKER"] = "1"
     if transport_no_proxy is not None:

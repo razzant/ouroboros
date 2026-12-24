@@ -328,13 +328,8 @@ class _GigaChatLaneMixin:
         max_tokens: int,
         tool_choice: str,
         temperature: Optional[float] = None,
-        no_proxy: bool = False,
         timeout: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        # The gigachat library owns its own httpx transport and proxy handling;
-        # no_proxy (a macOS fork-safety flag for the OpenAI/requests paths) does
-        # not apply here.
-        del no_proxy
         target["requested_reasoning_effort"] = reasoning_effort
 
         client = self._get_gigachat_client(target, timeout=timeout)

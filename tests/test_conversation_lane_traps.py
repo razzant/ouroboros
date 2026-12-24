@@ -1,7 +1,7 @@
 """The four traps a lane carrier would fall into if a process predicate stood for a fact (A5), and the
 wake's preparation as the carrier's first step (A6).
 
-Transport: the spawner states the proxy policy to every child; a spawned or forkserver carrier keeps
+Transport: the spawner states the proxy policy to every child; all but one forked on macOS keep
 the server's. Presence post-task: the Host's waiting request is an admission fact on the task.
 Detach: the verb's "already in background" is the carrier's lane, never the process; a detach
 transfers its exact bound runs like any cold sleep. Wakes: the clock admits with the facts only its
@@ -37,8 +37,10 @@ class _FakeProcess:
 
 
 def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
-    """Review M3: a spawned or forkserver child is TOLD the server's own policy (proxies honoured), never left to
-    the unstated worker default (no proxy); a forked child is told to avoid OS proxy lookup (fork safety)."""
+    """Review M3: a child is TOLD the server's own policy (proxies honoured), never left to the unstated worker default
+    (no proxy); one forked on macOS is told to avoid OS proxy lookup (fork safety). A child forked elsewhere keeps the
+    proxy: there the lookup reads the environment alone."""
+    from ouroboros import platform_layer
     from supervisor import worker_process
 
     captured = []
@@ -56,10 +58,11 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
 
     monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
     monkeypatch.delenv(utils.WORKER_PROCESS_ENV, raising=False)
-    for method, expected in (("spawn", False), ("forkserver", False), ("fork", True)):
+    for macos, method in ((mac, name) for mac in (True, False) for name in ("spawn", "forkserver", "fork")):
         captured.clear()
+        monkeypatch.setattr(platform_layer, "IS_MACOS", macos)
         worker_process.spawn_worker_process(Ctx(method), 0, None, None, "/repo", "/data")
-        assert len(captured[0]) == 8 and captured[0][-1] is expected, method
+        assert len(captured[0]) == 8 and captured[0][-1] is (macos and method == "fork"), (macos, method)
     monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")  # a server whose own policy avoids proxies
     captured.clear()
     worker_process.spawn_worker_process(Ctx("spawn"), 0, None, None, "/repo", "/data")

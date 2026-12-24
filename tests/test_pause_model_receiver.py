@@ -544,7 +544,7 @@ def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, in
 
     server = install_http(OllamaHTTP(lambda _: httpx.Response(200, stream=Stream())))
     kwargs = dict(target=dict(TARGET), messages=MESSAGES, tools=None, reasoning_effort="none",
-                  max_tokens=16, tool_choice="auto", no_proxy=True, stream=stream)
+                  max_tokens=16, tool_choice="auto", stream=stream)
     async def run():
         with ua.usage_scope(scope), receiver_abandonable():
             call = (llm_ollama.chat_ollama_async(**kwargs) if asynchronous

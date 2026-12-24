@@ -528,7 +528,6 @@ def ollama_window_request(provider, model, base_url, *, api_key, headers, target
     """Bound native target and selected load. A cache-only reader never discovers a server."""
     from ouroboros.llm_ollama import _discoverable, _known, _identity, is_ollama
     from ouroboros.llm_routing import configured_window
-    from ouroboros.utils import transport_no_proxy
 
     if not _discoverable(target or dict(provider=provider, base_url=base_url)):
         return None
@@ -545,7 +544,7 @@ def ollama_window_request(provider, model, base_url, *, api_key, headers, target
     if allow_fetch:
         from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
         try:
-            known = is_ollama(target, no_proxy=transport_no_proxy(), before_send=force)
+            known = is_ollama(target, before_send=force)
         except UnidentifiedRouteWithheld:
             known = False  # a window read asks no generation: what withholds a send leaves it to the server's listing
     else:
@@ -562,10 +561,9 @@ def read_ollama_window(target, requested):
     import httpx
     from ouroboros.llm_ollama import OllamaProgramChanged, OllamaRouteUnsettledError, _client_options, _drive, _load_window, _metadata_reader
     from ouroboros.llm_ollama_policy import note_planned_window
-    from ouroboros.utils import transport_no_proxy
 
     try:
-        with httpx.Client(**_client_options(target, transport_no_proxy(), READ_TIMEOUT_SEC)) as client:
+        with httpx.Client(**_client_options(target, READ_TIMEOUT_SEC)) as client:
             selected, loaded = _drive(_load_window(target, requested, sizing_only=True), _metadata_reader(client, target))
         if requested and not target.get("settings_test"):
             target["ollama_plan_baseline"] = note_planned_window(target, requested, selected)

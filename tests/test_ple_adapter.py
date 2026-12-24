@@ -131,7 +131,6 @@ def test_trial_environment_keeps_proxy_and_uses_disposable_roots(tmp_path, monke
     assert env["OUROBOROS_SUBAGENT_PROJECTS_ROOT"] == str(root / "projects")
     assert env["OUROBOROS_SUBAGENT_WORKTREE_ROOT"] == str(root / "worktrees")
     assert env["OUROBOROS_DEPLOYMENT_POLICY"] == str(tmp_path / "deployment.json")
-    assert env["OUROBOROS_MODEL_PROXY_REQUIRED"] == "1"
     assert "ANTHROPIC_API_KEY" not in env
     assert "MODEL_API_KEY" not in env
     assert "OUROBOROS_WORKER_START_METHOD" not in env
