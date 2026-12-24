@@ -57,7 +57,23 @@ def test_the_cleaning_takes_the_strangers_once_and_leaves_the_owners_and_importe
     memory.update_memory(old, "ru", lambda d: memory.apply_generated(d, {"Kanban of a hub skill": {"text": "Канбан"}}, model="m") and d)
     monkeypatch.setattr(cleanup, "own_words", lambda: pytest.fail("a cleaned dictionary reads no source file"))
     cleanup.run(old, lambda *_: pytest.fail("nothing left to clean"))
-    assert "Kanban of a hub skill" in memory.load_memory(old, "ru")["entries"]
+    assert "Kanban of a hub skill" in memory.load_memory(old, "ru")["entries"] and cleanup.waiting(old) == []
+
+
+def test_a_dictionary_an_older_version_wrote_after_a_rollback_is_cleaned_again(old, ours, monkeypatch):
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    cleanup.run(old, lambda *_: None)
+    path = memory.memory_path(old, "ru")
+    # What 7.14.8 does with a header field it does not know: keeps it, and moves the revision with its own entry.
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["entries"]["alice@private.test"] = SAMPLE["dictionary"]["entries"]["alice@private.test"]
+    path.write_text(json.dumps({**doc, "revision": doc["revision"] + 1}, ensure_ascii=False), encoding="utf-8")
+    # Back on this version an edit before the cleaning does not settle the file.
+    memory.update_memory(old, "ru", lambda d: {**d, "glossary_hash": "x"})
+    assert cleanup.waiting(old) == ["ru"]
+    cleanup.run(old, lambda *_: None)
+    doc = memory.load_memory(old, "ru")
+    assert "alice@private.test" not in doc["entries"] and doc["cleaned"]["removed"] == 1 and cleanup.waiting(old) == []
 
 
 def test_a_new_dictionary_needs_no_cleaning_and_a_broken_one_is_left_as_it_is(tmp_path, monkeypatch):

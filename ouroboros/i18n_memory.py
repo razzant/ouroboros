@@ -188,7 +188,7 @@ def new_memory(tag: str, *, profile: Optional[Dict[str, Any]] = None,
         "glossary_hash": "",
         "entries": {},
         "shadow": {},
-        "cleaned": {"at": utc_now_iso(), "removed": 0},  # nothing from before (i18n_cleanup)
+        "cleaned": {"at": utc_now_iso(), "removed": 0, "revision": 0},  # nothing from before (i18n_cleanup)
     }
     return doc
 
@@ -454,7 +454,7 @@ def update_memory(drive_root: pathlib.Path, tag: str,
                              plural_categories=plural_categories)
         if expected_revision is not None and doc["revision"] != expected_revision:
             raise RevisionConflict(f"memory revision is {doc['revision']}, expected {expected_revision}")
-        proposed = mutate(doc)
+        before, proposed = doc["revision"], mutate(doc)
         if proposed is None:
             if not created:
                 return doc
@@ -463,6 +463,9 @@ def update_memory(drive_root: pathlib.Path, tag: str,
         else:
             proposed = validate_memory(proposed)
             proposed["revision"] = doc["revision"] + 1
+        mark = proposed.get("cleaned")
+        if isinstance(mark, dict) and mark.get("revision") == before:
+            mark["revision"] = proposed["revision"]  # i18n_cleanup.settled
         proposed["updated_at"] = utc_now_iso()
         atomic_write_json(path, proposed, trailing_newline=True)
         _cache_forget(path)

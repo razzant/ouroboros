@@ -19,7 +19,7 @@ from ouroboros.utils import read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
-MARK = "cleaned"  # the dictionary's header field: when, and how many entries and refused keys left
+MARK = "cleaned"  # the dictionary's header field: when, how many entries and refused keys left, and the file's revision
 _REPO = pathlib.Path(__file__).resolve().parents[1]
 _INTERFACE = ("web/*.html", "web/*.js", "web/modules/**/*.js", "skills/**/*.js", "skills/**/*.py", "skills/**/*.html", "skills/*/SKILL.md")
 _LITERALS = tuple(re.compile(pattern, re.S) for pattern in (
@@ -43,7 +43,7 @@ def _interface_words() -> set:
     ``OSError`` when they cannot be read whole: what the program says is then unknown, and nothing is judged by it."""
     words: set = set()
     for path in (path for pattern in _INTERFACE for path in _REPO.glob(pattern)):
-        if {"tests", "vendor", "node_modules"} & set(path.relative_to(_REPO).parts):
+        if {"tests", "vendor", "node_modules"} & set(path.relative_to(_REPO).parts) or path.name.endswith(".min.js"):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for literal in _MANIFEST if path.suffix == ".md" else _LITERALS:
@@ -73,13 +73,20 @@ def own_words() -> Callable[[str, Dict[str, Any]], bool]:
     return ours
 
 
+def settled(doc: Dict[str, Any]) -> bool:
+    """Whether the file was cleaned and only versions that keep values out have written it since: ``update_memory`` moves
+    the mark's revision with the file's, while a version from before the mark, back after a rollback, moves the file's alone."""
+    mark = doc.get(MARK)
+    return isinstance(mark, dict) and mark.get("revision") == doc["revision"]
+
+
 def clean(doc: Dict[str, Any], ours: Callable[[str, Dict[str, Any]], bool]) -> Dict[str, Any]:
-    """Take out what the program never says, in place, and mark the document; a marked one is returned as it is."""
-    if MARK not in doc:
+    """Take out what the program never says, in place, and mark the document; a settled one is returned as it is."""
+    if not settled(doc):
         gone = [key for key, entry in doc["entries"].items() if entry.get("provenance") == "generated" and not ours(key, entry)]
         for key in gone:
             del doc["entries"][key]
-        doc[MARK] = {"at": utc_now_iso(), "removed": len(gone) + len(doc.get("refused") or {})}
+        doc[MARK] = {"at": utc_now_iso(), "removed": len(gone) + len(doc.get("refused") or {}), "revision": doc["revision"]}
         doc["refused"] = {}
     return doc
 
@@ -87,14 +94,14 @@ def clean(doc: Dict[str, Any], ours: Callable[[str, Dict[str, Any]], bool]) -> D
 def for_export(doc: Dict[str, Any]) -> Dict[str, Any]:
     """What a dictionary hands out, also in the seconds before its one cleaning: the program's own words, the owner's
     and an import's. The refused keys, which Import does not read, stay home."""
-    doc = doc if MARK in doc else clean(doc, own_words())
+    doc = doc if settled(doc) else clean(doc, own_words())
     return {field: value for field, value in doc.items() if field != "refused"}
 
 
 def waiting(drive_root: pathlib.Path) -> List[str]:
-    """The languages on disk no run has cleaned yet; one that cannot be read is left as it is."""
-    return [row["language"] for row in memory.list_languages(drive_root)
-            if MARK not in (memory.cached_memory(drive_root, row["language"]) or {MARK: None})]
+    """The languages on disk that wait for a cleaning; one that cannot be read is left as it is."""
+    docs = {row["language"]: memory.cached_memory(drive_root, row["language"]) for row in memory.list_languages(drive_root)}
+    return [tag for tag, doc in docs.items() if doc is not None and not settled(doc)]
 
 
 def run(drive_root: pathlib.Path, announce: Callable[[str, int], Any]) -> None:
