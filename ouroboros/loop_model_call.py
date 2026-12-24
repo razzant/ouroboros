@@ -553,7 +553,7 @@ def _rebind_context_fit_plan(
     schema_trials: Optional[Callable] = None,  # cold restore owns reconciliation and publication
     load_window_binding: Optional[Dict[str, Any]] = None,
     long_to_nano: bool = False,  # a wrap-up has no pass to make room: this work's length alone may take it to Nano there, its tools with it
-    last_step: str = "",  # the model a round's last step asks in Nano, by decision; one chosen on its card goes there for this length alone
+    last_step: str = "",  # the model a round's last step asks in Nano, by decision; one chosen on its card gets the form its window asks of this length
 ) -> Tuple[Any, str]:
     if plan is None or not all(
         hasattr(plan, name) for name in ("max_projection", "low_projection", "core_sha256")
@@ -622,10 +622,10 @@ def _rebind_context_fit_plan(
         **route_window_kwargs(evidence), window_record=window, window_tokens=window.total_equivalent,  # with its own frame
         window_witness_bound=bound, route_base_url=str(route.get("base_url") or ""), account_pin=str(route.get("account_pin") or ""),
         low_start=None, low_room=None)  # this route's own answer
-    to_nano, long_to_nano = bool(last_step) and last_step == model, long_to_nano or bool(last_step)
-    begin, held, length = start_mode, None, long_to_nano
-    if start_mode == "nano" != preferred and not long_to_nano:  # where only its length is in the way: beside this transcript
-        length, (trials, fitted, carried) = only_long(plan, on_route), terms("low")
+    to_nano, length = bool(last_step) and last_step == model, long_to_nano or bool(last_step)
+    begin, held = start_mode, None
+    if start_mode == "nano" != preferred and not (long_to_nano or to_nano):  # where only its length is in the way: beside this transcript
+        length, (trials, fitted, carried) = length or only_long(plan, on_route), terms("low")
         held = window.usable is not None and holds_low_start(  # a window nobody could read decides nothing: the work keeps its form
             on_route, window, window.total_equivalent, rows=messages if length else None, **fitted)
         begin, on_route = "low" if held else start_mode, replace(on_route, low_start=held)
@@ -636,7 +636,7 @@ def _rebind_context_fit_plan(
         return on_route.reproject_for_route(
             window_tokens=window.total_equivalent, known_window=window.usable is not None, admitted=True, start_mode=start,
             measured_input_tokens=carried, input_anchor=anchor if carried is not None else None, current_messages=messages,
-            room_if_narrowed=True, restoring_held=restoring_held, long_to_nano=long_to_nano, to_nano=to_nano, anew=bool(held),
+            room_if_narrowed=True, restoring_held=restoring_held, long_to_nano=long_to_nano or bool(last_step), to_nano=to_nano, anew=bool(held),
             choose_level=form_replay(tools._ctx, plan) if route_is_preference or held else None,  # a restore, a return keep my forms
             unsent_start=start_unread(tools._ctx), **fitted, **memory)
 
