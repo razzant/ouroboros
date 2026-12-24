@@ -1,8 +1,10 @@
-"""Run the real Java DNS serializer and atomic writer without Android or root."""
+"""Run the real Java DNS serializer and atomic writer, and the app's way to its own core, without Android or root."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 
 import pytest
 
@@ -16,9 +18,9 @@ def dns_java(tmp_path):
     java = str(Path(java_home) / "bin/java") if java_home else shutil.which("java")
     if not javac or not java:
         pytest.skip("The native compiler check requires the build's JDK")
-    # RuntimeClient's HTTP methods are not exercised here; only its DNS and
-    # shell writers run, so the stub has only what the class needs to compile.
-    # The complete host also compiles against the real SDK.
+    # Its DNS and shell writers run here and the way it opens a connection, so the
+    # stub has only what the class needs to compile. The complete host also
+    # compiles against the real SDK.
     stub = tmp_path / "org/json/JSONObject.java"
     stub.parent.mkdir(parents=True)
     stub.write_text('package org.json; public class JSONObject { public JSONObject() {} '
@@ -41,6 +43,11 @@ public class DnsTest {
     public static void main(String[] args) throws Exception {
         if (args[0].equals("command")) {
             System.out.print(RuntimeClient.dnsWriteCommand(args[1]));
+        } else if (args[0].equals("ask")) {  // the core at a port, by the app's own way and by Java's ordinary one
+            RuntimeClient.port = Integer.parseInt(args[1]);
+            for (java.net.URLConnection way : new java.net.URLConnection[] {RuntimeClient.open(RuntimeClient.baseUrl() + "/own"),
+                    new java.net.URL(RuntimeClient.baseUrl() + "/ordinary").openConnection()})
+                System.out.println(new java.io.BufferedReader(new java.io.InputStreamReader(way.getInputStream())).readLine());
         } else if (args[0].equals("empty")) {
             System.out.print(RuntimeClient.dnsConfiguration(Collections.emptyList()));
         } else {
@@ -55,8 +62,8 @@ public class DnsTest {
                     str(harness)],
                    check=True, capture_output=True)
 
-    def invoke(*args):
-        return subprocess.check_output([java, "-cp", str(tmp_path), "ai.ouroboros.android.DnsTest", *args])
+    def invoke(*args, jvm=()):
+        return subprocess.check_output([java, *jvm, "-cp", str(tmp_path), "ai.ouroboros.android.DnsTest", *args])
 
     return invoke
 
@@ -90,3 +97,30 @@ def test_resolver_write_is_atomic_idempotent_and_keeps_last_file_on_empty(dns_ja
     assert target.stat().st_ino == previous.st_ino
     assert target.stat().st_mode & 0o777 == 0o644
     assert not list(parent.glob("resolv.conf.ouroboros.*"))
+
+
+def test_the_app_asks_its_own_core_past_a_wifi_proxy_without_exceptions(dns_java):
+    """Android hands the app a Wi-Fi proxy as Java's own properties, with an empty list when the owner named no
+    exceptions; Java then asks the proxy even for localhost. Status, a saved file and Panic all go this way."""
+    servers = []
+    try:
+        for words in (b"the core", b"the proxy"):
+            class Answer(BaseHTTPRequestHandler):
+                def do_GET(self, words=words):  # noqa: N802 - stdlib handler name
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(words)))
+                    self.end_headers()
+                    self.wfile.write(words)
+
+                def log_message(self, *_args):
+                    return
+
+            servers.append(ThreadingHTTPServer(("127.0.0.1", 0), Answer))
+            threading.Thread(target=servers[-1].serve_forever, daemon=True).start()
+        core, proxy = (server.server_port for server in servers)
+        said = dns_java("ask", str(core), jvm=("-Dhttp.proxyHost=127.0.0.1", f"-Dhttp.proxyPort={proxy}", "-Dhttp.nonProxyHosts="))
+        assert said.splitlines() == [b"the core", b"the proxy"]
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
