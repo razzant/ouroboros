@@ -451,11 +451,10 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 # --------------------------------------------------------------------------- text balance
 # What each text weighs here, against HEAD and against the contribution base: a measurement, never a gate (BIBLE P3 c5).
 #
-# The size rule has two totals, and only the size lane measures them (``tests/test_reference_book_budgets.py``): the first
-# request a mind is sent, and the prompts that request does not carry, together. BIBLE.md, ``prompts/SYSTEM.md`` and the
-# rendered Body Map are parts of the first request with no limit of their own: what one gains is paid by text of any part
-# that all three modes carry. The size of each is shown here, beside the books' and the large standalone documents', which
-# are read on demand and stand under no rule but one: a book chapter fits one default ``read_file``.
+# The size rule has two totals (``SIZE_RULE``), and only the size lane measures them
+# (``tests/test_reference_book_budgets.py``). BIBLE.md, ``prompts/SYSTEM.md`` and the rendered Body Map are parts of the
+# first with no limit of their own. The size of each is shown here, beside the books' and the large standalone documents',
+# which are read on demand and stand under no rule but one: a book chapter fits one default ``read_file``.
 # A text has three states in a revision: absent (a fact), there but unreadable (``UnmeasuredText``: unknown, never
 # absent and never smaller) and measured. The Map of an earlier side is that revision's books rendered by the running
 # code: a comparison of sources.
@@ -464,10 +463,11 @@ SIZE_RULE = (
     "Two totals end no larger than at a change's base. One is the first request a mind is sent (messages and tools[] of a "
     "small task), in Low, Max and Nano each. The other is the prompts it does not carry (every prompts/*.md but SYSTEM.md), "
     "taken together; it may still grow by what SYSTEM.md lost in the same change. BIBLE.md, SYSTEM.md, the Body Map and the "
-    "design bible and headings of DESIGN.md stand in all three modes, so a sentence added there is paid by obsolete or "
-    "repeated text that leaves something all three carry: a tool whose schema Nano does not load does not count. Never pay "
-    "with a fact (DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first request (CONTRIBUTING "
-    "\"Verify the Change\"). The owner's book-growth label can allow a growth; local commits are not blocked."
+    "design bible and headings of DESIGN.md stand in all three modes, so a sentence added there is paid in each mode by "
+    "itself, by obsolete or repeated text anywhere in that mode's request: a tool whose schema Nano does not load pays "
+    "nothing in Nano. Never pay with a fact (DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first "
+    "request (CONTRIBUTING \"Verify the Change\"). The owner's book-growth label can allow a growth; local commits are not "
+    "blocked."
 )
 # One default ``read_file``: its line window (the tool's ``max_lines`` default) and its result limit in characters
 # (``tool_capabilities.TOOL_RESULT_LIMITS``), both pinned to their owners by ``tests/test_reference_book_readers.py``.
@@ -779,8 +779,10 @@ def _texts_of(paths: list[str] | None) -> list[tuple[str, Callable[..., dict[str
     the Body Map whenever a book source is touched, the books, the standalone documents."""
     books = list(BOOK_ENTRYPOINTS) if paths is None else sorted(
         {book_id for book_id, entry in BOOK_ENTRYPOINTS.items() for path in paths if book_entrypoint_for(path) == entry})
-    texts = list(RULED_TEXTS) if paths is None else sorted({ruled_text_of(path) for path in paths} - {""})
-    return ([(text_id, ruled_text_sizes, True) for text_id in texts]
+    texts = set(RULED_TEXTS) if paths is None else {ruled_text_of(path) for path in paths}
+    if texts & {"system", "prompts"}:  # words that moved between them are seen leaving one and arriving in the other
+        texts |= {"system", "prompts"}
+    return ([(text_id, ruled_text_sizes, True) for text_id in RULED_TEXTS if text_id in texts]
             + ([(BODY_MAP_TEXT, body_map_sizes, True)] if books else [])
             + [(book_id, book_source_sizes, False) for book_id in books]
             + [(path, standalone_sizes, False) for path in STANDALONE_DOCS if paths is None or path in paths])
