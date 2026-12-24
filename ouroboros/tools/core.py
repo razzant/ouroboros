@@ -1373,8 +1373,8 @@ def get_tools() -> List[ToolEntry]:
         }, _send_file),
         ToolEntry("send_links", {
             "name": "send_links",
-            "description": "Buttons in this room (Presence: local only). HTTP(S) url or card place: skill-sign-in/<skill>/<service> or "
-                           "mcp-server/<server> (mcp_<server>__<tool>). No URL, account or code in a place. For MCP: title the problem, label Open settings unless sign-in requested; give directions too for old clients.",
+            "description": "Buttons in this room (Presence: local only): HTTP(S) link (url) or card (place: no URL, account or code). "
+                           "Owner sign-in: skill-sign-in/<skill>/<service>. For mcp-server/<server> (mcp_<server>__<tool>): title the problem, label Open settings unless sign-in requested. Give steps for old clients.",
             "parameters": {"type": "object", "properties": {
                 "title": {"type": "string", "description": "Optional heading above the buttons"},
                 "links": {"type": "array", "minItems": 1, "maxItems": _MAX_LINK_ACTIONS, "items": {

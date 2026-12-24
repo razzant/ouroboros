@@ -418,6 +418,46 @@ def test_past_a_restart_a_start_is_told_from_its_own_record_and_a_note_from_its_
     assert desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
+@pytest.mark.parametrize("end, words, line", [
+    ("refused", "did not start: the working folder can't be used", "Not started: the working folder can't be used"),
+    ("unknown", "The program cannot tell whether task", "Not confirmed: the source hand-off could not be published")])
+@pytest.mark.parametrize("sender", ["my_humans", "a_places"])
+def test_a_stop_right_after_a_start_was_refused_loses_no_letter(desk, monkeypatch, sender, end, words, line):
+    """The letter lies in the store from the moment the refusal does; the next process tells it, once."""
+    from supervisor import worker_promotion
+    from supervisor.events_project_routing import _persist_promote_rejection
+
+    events = published(desk, monkeypatch)
+    if sender == "a_places":
+        ctx, _place = a_places_turn(desk)
+    else:
+        desk.work(TELLER, metadata={"work_kind": "owner"})
+        ctx = desk.teller(work_kind="owner")
+    _start_task(ctx, "Write the report.", title="Weekly report", **({"destination": "place"} if sender == "a_places" else {}))
+    desk.end(TELLER)
+    if end == "unknown":
+        event = desk.lane.pop()
+        _persist_promote_rejection(desk.ctx, event, {
+            "status": "unconfirmed", "reason": "source_continuation_publish_failed", "detail": "gone",
+            "task_id": event["task_id"]}, status="unconfirmed")
+    else:
+        with monkeypatch.context() as ends:
+            ends.setattr(worker_promotion, "_promote_duplicate_reason", lambda *a, **k: "workspace_unusable")
+            ends.setattr(steering, "owe_start", lambda *a, **k: None)  # nobody is left to be told
+            desk.catch_up()
+    events.clear()
+    restarted(desk)
+    desk.tick()
+    desk.tick()
+    rows = [event["text"] for event in events if event.get("role") == "system"]
+    if sender == "a_places":
+        assert rows == [f"Slack · Example person: Weekly report · {line}"] and desk.turns == []
+        assert words in letters(desk.mail(TELLER))[0]["text"]
+    else:
+        assert rows == [] and len(desk.turns) == 1 and words in desk.turns[0][1]
+    assert desk.owed() == {}
+
+
 @pytest.mark.parametrize("act, asked", [("note", "the_sender"), ("start", "the_sender"), ("note", "the_target")])
 def test_the_rooms_row_goes_where_the_ended_turn_answered(desk, monkeypatch, act, asked):
     """A Telegram chat that asked that turn reads the row too, for its helper's act as for its own, without the anchor of
@@ -468,9 +508,9 @@ def test_a_quote_of_my_humans_words_is_told_under_them_and_by_no_second_row(desk
     assert desk.notices == [] and desk.turns == [] and desk.owed() == {} and len(letters(desk.mail(TELLER))) == 1
 
 
-def a_places_turn(desk, **facts):
-    """A turn that answers one person of a place with many conversations: their captured message, the turn its admission
-    builds, and that conversation's chat."""
+def a_places_turn(desk, group="", **facts):
+    """A turn that answers one person of a place with many conversations, in a direct chat or in the ``group`` so named:
+    their captured message, the turn its admission builds, and that conversation's chat."""
     from ouroboros import places
     from ouroboros.presence_admission import admit_presence_turn
     from ouroboros.presence_events import PresenceTurnEvent
@@ -479,9 +519,9 @@ def a_places_turn(desk, **facts):
     places.connect_place(desk.root, connector="bridge", provider="slack", account_id="acme", label="Slack", wakes=["direct_message"])
     admission = admit_presence_turn(drive_root=desk.root, authenticated_transport_skill="bridge", provider="slack",
                                     account_id="acme", conversation_id="D1")
-    task = capture_presence_event(admission, PresenceTurnEvent("event-1", "slack", "acme", "D1", "", "slack:acme:D1", {
-        "platform_actor_id": "U1", "display_name": "Example person"}, {}, {}, "Send me the report.", facts=("direct_message",)),
-        drive_root=desk.root)
+    task = capture_presence_event(admission, PresenceTurnEvent("event-1", "slack", "acme", "D1", "", "slack:acme:D1:0", {
+        "platform_actor_id": "U1", "display_name": "Example person"}, {"title": group, "chat_type": "group"} if group else {}, {},
+        "Send me the report.", facts=("mention" if group else "direct_message",)), drive_root=desk.root)
     metadata = {**task["metadata"], **facts}
     desk.work(TELLER, chat=task["chat_id"], metadata=metadata)
     return desk.teller(chat=task["chat_id"], **metadata), task["chat_id"]
@@ -594,11 +634,15 @@ def test_my_humans_private_work_that_a_place_started_is_named_alone_and_told_onc
      "Telegram · Moth club, turn opened by Example person"),
     ("Moth club (7)", {"actor": {"username": "moth_keeper"}, "conversation": {"title": "Moth club"}},
      "Moth club (7) · turn opened by moth_keeper"),
+    ("Telegram · Moth club (-1007)", {"conversation": {"title": "Moth club"}}, "Telegram · Moth club (-1007)"),
+    ("Telegram · DevOps", {"conversation": {"title": "Ops"}}, "Telegram · DevOps · Ops"),
     ("Telegram", {"conversation": {"title": 7}}, "Telegram · 7"),
+    ("Slack", {"actor": {"display_name": "Example\u202e\x00person"}, "facts": ["direct_message"]}, "Slack · Example person"),
     ("Slack", {"actor": {"display_name": "Example person"}}, "Slack · turn opened by Example person"),
     ("", {}, "A place")])
 def test_main_names_a_place_and_only_the_person_it_knows(label, event, named):
-    """In a group another person may have asked for the work: who opened the turn is all the program knows."""
+    """In a group another person may have asked for the work: who opened the turn is all the program knows. A title is left
+    out only where the label holds it whole."""
     assert steering.place_name({"presence": {"place": {"label": label}, "event": event}}) == named
 
 

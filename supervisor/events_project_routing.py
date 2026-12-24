@@ -472,6 +472,7 @@ def _persist_promote_rejection(
     reason = str(outcome.get("reason") or "admission_rejected")
     if reason == "task_id_lookup_failed":
         return  # preserve the unreadable exact-id authority byte-for-byte
+    from ouroboros.promotion_intent import letter_with_refusal
     from supervisor.task_admission import persist_never_admitted_refusal
 
     never_admitted = bool(outcome.get("never_admitted") and status == "rejected")
@@ -496,10 +497,8 @@ def _persist_promote_rejection(
             ),
             "confirmed_at": utc_now_iso(),
         },
-        result=(
-            f"Promotion was not scheduled: {reason}. "
-            f"{str(outcome.get('detail') or '')}"
-        ).strip(),
+        result=f"Promotion was not scheduled: {reason}. {outcome.get('detail') or ''}".strip(),
+        _last_word=letter_with_refusal(ctx.DRIVE_ROOT, evt, outcome, reason, unknown=status == "unconfirmed"),
     )
     if never_admitted:
         from ouroboros.artifacts import remove_staged_attachments

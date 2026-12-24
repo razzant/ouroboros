@@ -273,18 +273,20 @@ def test_an_account_keeps_the_verified_quotes_i_choose_and_a_false_one_writes_no
     unverified = store.publish([{"kind": "account", "room_id": "1", "text": G_TEXT, "author": shared.MIND,
                                  "sources": [frozen], "quotes": [owner]}])
     assert unverified.reason == "quote_mismatch" and _journal(tmp_path) == before
-    g = _write(tmp_path, kind="account", text=G_TEXT, sources=[a1, b1], quotes=[owner, there])["node_id"]
+    words = G_TEXT + " Both rooms kept the count from then on."
+    g = _write(tmp_path, kind="account", text=words, sources=[a1, b1], quotes=[owner, there])["node_id"]
     assert store.get(g)["quotes"] == [owner, there]
     _write(tmp_path, kind="selection", target_id=g, replaces=[a1, b1], reason="told through it")
     block = _block(_story(tmp_path), g)
-    assert (f"  {G_TEXT}\n- quote (human, {owner['address']}): next please\n"
+    assert (f"  {words}\n- quote (human, {owner['address']}): next please\n"
             f"- quote (human, {there['address']}): alpha again\n- written ") in block
     exact = _memory_read(_ctx(tmp_path), node_id=g)
     assert f"quote (human, {owner['address']}): next please" in exact and f"quote (human, {there['address']}): alpha again" in exact
     entry = next(e for e in read_memory(tmp_path, "catalog", {"area": "story", "limit": 100})["entries"] if e["id"] == g)
     assert entry["quotes_count"] == 2 and entry["told_fixes_count"] == 0
-    # The account, its quotes included, stays whole under the physical floor: no rung addresses it.
-    assert g not in {ident for _step, ident, _whole, _short in mf.floor_elements(_snapshot(tmp_path))}
+    # Under the physical floor it goes to its first sentence and no lower, with both of those quotes, which no rung takes.
+    forms = {step: short for step, ident, _whole, short in mf.floor_elements(_snapshot(tmp_path)) if g in ident}
+    assert set(forms) == {"F5l"} and all(f"- quote (human, {q['address']}): {q['text']}" in forms["F5l"].split("\n") for q in (owner, there))
 
 
 # --- my changes of what an account tells ------------------------------------------------------------------

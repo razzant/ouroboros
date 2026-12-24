@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.15
+version: 1.6.16
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -140,6 +140,18 @@ note between works that quotes none of his words stays in its room.
 Quiz buttons and replies keep their decision path; earlier parts of a long
 question carry ordinary references. A late answer's own turn replies through the
 bot and chat the answer came from.
+
+A table in a message Ouroboros writes to the private chat arrives as Telegram's own table with
+every cell whole; text beside it shares its message while both fit an ordinary one. An older
+Telegram app shows a placeholder instead of that whole message. What such a table cannot hold (a
+header alone, over 20 columns, 500 blocks with each row one of them, or 32,768 characters) goes as
+ordinary messages, as does a table whose form Telegram refuses: in the aligned grid when that loses
+nothing, else the header once in bold and each row a paragraph. Cells are joined by ` | ` or a
+longer run of pipes if that divider occurs in a cell. Pipes in code and formulas stay as written.
+Denied access and flood control change no form, and a
+part whose fate is unknown is never sent again in another. Groups, progress, host notices, answers
+without a table and parts an earlier version saved keep their form. The bot cannot read a table
+sent or forwarded to it, and says so.
 
 Mirrored messages, files, cards and their updates leave through one outbox that
 survives restarts (`outbox/` in this skill's state): each is saved before it is sent

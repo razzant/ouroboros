@@ -866,11 +866,9 @@ def test_the_receipt_counts_as_my_humans_only_my_humans_rows_in_a_place_with_oth
     assert mine is None
 
 
-def test_a_telling_that_can_step_down_to_its_first_sentence_says_when_it_was_written_unmarked(tmp_path):
-    """A telling within one conversation, and a helper's draft whatever its scope, can stand as its first sentence
-    on a tight window. Written by a request the host could not verify carried the lead instruction, its receipt
-    says so, as a page's does; written with the mark, or mine across conversations (which never steps down), it
-    says nothing."""
+def test_a_telling_says_when_it_was_written_unmarked_for_it_can_stand_as_its_first_sentence(tmp_path):
+    """Any telling can stand as its first sentence on a tight window. Written by a request the host could not verify
+    carried the lead instruction, its receipt says so, as a page's does; written with the mark, it says nothing."""
     from ouroboros import tool_call_log as calls
     from ouroboros.memory_fold_receipt import UNMARKED
 
@@ -891,12 +889,12 @@ def test_a_telling_that_can_step_down_to_its_first_sentence_says_when_it_was_wri
         marked = tell(ctx, text="Within Main, marked.", over=[one(1, rows[1])])
     assert store.get(marked["node_id"])["metadata"]["lead_rule"] == 1 and UNMARKED not in marked["effect"]
     wide = tell(ctx, text="Across Main and alpha, unmarked.", over=[one(1, rows[2]), one(alpha, a[0])])
-    assert wide["ok"] and UNMARKED not in wide["effect"]  # mine across conversations has no shorter form
+    assert wide["ok"] and UNMARKED in wide["effect"].split("\n")  # mine across conversations keeps that sentence
     kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
     read_rows(kid, 1, rows[3], rows[3])
     read_rows(kid, alpha, a[1], a[2], "ra")
     draft = tell(kid, text="A helper across Main and alpha, unmarked.", over=[one(1, rows[3]), one(alpha, a[1])])
-    assert draft["ok"] and UNMARKED in draft["effect"].split("\n")  # a draft steps down as a page does until I accept it
+    assert draft["ok"] and UNMARKED in draft["effect"].split("\n")
     page = json.loads(_chronicle_write(kid, kind="page", room_id=str(alpha), text="A page, unmarked.", covers={"to": _addr(a[2])}))
     assert UNMARKED in page["effect"].split("\n")  # the page's own fact, as before
 
