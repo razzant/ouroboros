@@ -664,7 +664,7 @@ def _call_review_with_lifecycle_guard(
              "_skill_review_resolved_binding", "_skill_review_source", "_skill_review_state_root")
     previous = {name: getattr(ctx, name, sentinel) for name in names}
     state_root = pathlib.Path(drive_root or ctx.drive_root)
-    job_data = read_json_strict(review_job_state_path(state_root, skill_name), anew=True) or {}  # before anything is paid
+    job_data = read_json_strict(review_job_state_path(state_root, skill_name)) or {}  # or it fails before anything is paid
     setattr(ctx, "_skill_review_panel", dict(panel.facts) if panel is not None else {})
     setattr(ctx, "_skill_review_composed_panel", panel)
     setattr(ctx, "_skill_review_panel_request", panel_request)
@@ -723,7 +723,7 @@ def _can_persist_review_outcome(
 ) -> bool:
     data, unread = {}, ""
     try:
-        data = read_json_strict(review_job_state_path(pathlib.Path(drive_root), skill_name), anew=True) or {}
+        data = read_json_strict(review_job_state_path(pathlib.Path(drive_root), skill_name)) or {}
     except OSError as exc:  # whose review this is now is unknown: the verdict stays in the ledger, for the next call
         unread = f"the review job could not be read ({exc})"
     status = str(data.get("status") or "")

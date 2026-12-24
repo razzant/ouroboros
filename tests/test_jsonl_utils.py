@@ -470,6 +470,19 @@ def test_a_damaged_store_starts_anew_only_where_its_caller_says_so(tmp_path, dam
     assert utils.update_json_locked(path, lambda current: {**current, "next": 2}, strict_existing_dict=False) == {"next": 2}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs a privilege there")
+def test_a_link_whose_volume_is_away_is_no_new_store(tmp_path):
+    """The store was moved to a volume that is not mounted: written anew, the link itself would be replaced."""
+    path = tmp_path / "store.json"
+    path.symlink_to(tmp_path / "away" / "store.json")
+    with pytest.raises(OSError):
+        utils.update_json_locked(path, lambda current: {**current, "next": 2}, strict_existing_dict=False)
+    assert path.is_symlink() and utils.read_json_dict(path) is None
+    (tmp_path / "away").mkdir()
+    (tmp_path / "away" / "store.json").write_text('{"earlier": 1}', encoding="utf-8")
+    assert utils.read_json_strict(path) == {"earlier": 1}
+
+
 @pytest.mark.parametrize("strict", [True, False])
 def test_an_absent_store_is_new_for_every_caller(tmp_path, strict):
     path = tmp_path / "store.json"
