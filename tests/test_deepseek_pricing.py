@@ -971,3 +971,28 @@ def test_retirement_is_judged_when_the_call_was_sent_not_when_it_settles(ledger,
     _, row = _settled_row(ledger, evidence)
     assert row["cost_usd"] == pytest.approx(PRO_OFF_PEAK, rel=1e-12), row["cost_evidence"].get("tariff_pricing")
     assert catalog.off_peak_terms(evidence["tariff_quote"]) is None, "a new quote that day is no longer admitted"
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_an_unread_pin_is_never_settled_away(ledger, tariff, monkeypatch, failures):
+    _clock(monkeypatch, SATURDAY.replace(hour=2), SATURDAY.replace(hour=2, minute=3))
+    evidence = _pinned(tariff)
+    read, left = usage_store.read, [failures]
+
+    def unreadable(root, **kwargs):
+        if left[0]:
+            left[0] -= 1
+            raise ua.UsageAccountingError("usage store busy")
+        return read(root, **kwargs)
+
+    def send():
+        monkeypatch.setattr(usage_store, "read", unreadable)
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}], "usage": dict(REPLY)}
+
+    ua.execute_physical_attempt(_request(ledger, evidence), send)
+    [row] = ledger_rows(ledger)
+    assert {key: row["cost_evidence"].get(key) for key in evidence} == evidence, "the quote stays on its row"
+    if failures == 1:
+        assert row["state"] == "settled" and row["cost_usd"] == pytest.approx(PRO_OFF_PEAK, rel=1e-12)
+    else:
+        assert (row["state"], row.get("cost_usd")) == ("unresolved", None)

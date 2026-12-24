@@ -155,17 +155,19 @@ def _billed_tokens(usage: Mapping[str, Any]) -> Tuple[Optional[Tuple[int, int, i
 
 
 def _pinned_attempt(reservation) -> Tuple[Dict[str, Any], str]:
-    """The reserved row's own pinned evidence and its dispatch instant: the carrier every settler shares."""
+    """The reserved row's own pinned evidence and its dispatch instant: the carrier every settler shares. An unread row
+    is not an unpinned one: it raises, so the settlement cannot write the pin away."""
     from ouroboros import usage_store
+    from ouroboros._usage_wait import once_more
 
-    try:
+    def read():
         with usage_store.read(reservation.drive_root) as txn:
-            record = txn.conn.execute("SELECT ts_dispatched, extra FROM attempts WHERE attempt_id=?",
-                                      (str(reservation.attempt_id),)).fetchone()
-        evidence = json.loads(record["extra"]).get("cost_evidence") if record is not None else None
-        return (copy.deepcopy(evidence) if isinstance(evidence, dict) else {}), str(record["ts_dispatched"] or "")
-    except Exception:
-        return {}, ""
+            return txn.conn.execute("SELECT ts_dispatched, extra FROM attempts WHERE attempt_id=?",
+                                    (str(reservation.attempt_id),)).fetchone()
+    if (record := once_more(read)) is None:
+        return {}, ""  # no row yet: a receipt recorded whole (``record_received_attempt``)
+    evidence = json.loads(record["extra"]).get("cost_evidence")
+    return (evidence if isinstance(evidence, dict) else {}), str(record["ts_dispatched"] or "")
 
 
 def _pinned_price(evidence: Mapping[str, Any], usage: Mapping[str, Any],
