@@ -101,14 +101,16 @@ def _kept_answer() -> str | None:
 
 
 def _keep_answer(digest: str) -> None:
+    """``none`` is written too: what is not said here, the session key would say for it, and it may appear later."""
+    path = _answer_path()
     try:
-        if _kept_answer() != digest:
-            write_owner_only_bytes(_answer_path(), f"{digest or 'none'}\n".encode())
+        if not path.exists() or _kept_answer() != digest:
+            write_owner_only_bytes(path, f"{digest or 'none'}\n".encode())
     except OSError:
-        log.warning("The network sign-in could not keep its last answer in %s", _answer_path(), exc_info=True)
+        log.warning("The network sign-in could not keep its last answer in %s", path, exc_info=True)
 
 
-def password_in_force(heard: str | None = None) -> tuple[str | None, Exception | None]:
+def password_in_force(heard: str | None = None, *, keep: bool = True) -> tuple[str | None, Exception | None]:
     """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says; and
     the failure where the settings were not read for it. An answer that was read and is not the one ``heard`` is kept.
 
@@ -119,7 +121,7 @@ def password_in_force(heard: str | None = None) -> tuple[str | None, Exception |
         digest = password_digest(get_configured_network_password())
     except Exception as exc:
         return (_kept_answer() if heard is None else heard), exc
-    if digest != heard:
+    if keep and digest != heard:
         _keep_answer(digest)
     return digest, None
 
@@ -247,11 +249,12 @@ def validate_network_auth_configuration(bind_host: str) -> str | None:
     return None
 
 
-def get_network_auth_startup_warning(bind_host: str) -> str | None:
+def get_network_auth_startup_warning(bind_host: str, *, shown: bool = False) -> str | None:
+    """Asked at every start, so the answer is kept before anybody visits. ``shown``: Settings only shows it again."""
     if is_loopback_host(bind_host):
         return None
-    digest, unread = password_in_force()  # asked at every start: the answer is kept before anybody visits
-    if unread is not None:
+    digest, unread = password_in_force(keep=not shown)
+    if unread is not None and not shown:
         _say_unread(unread)
     if digest:
         return None

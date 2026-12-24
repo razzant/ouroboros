@@ -536,7 +536,14 @@ def _ask(client, **headers):
     return client.get("/api/secret", headers={name.replace("_", "-"): value for name, value in headers.items()}).status_code
 
 
-@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there])
+def _move_to_a_volume_that_is_away(settings):
+    if os.name == "nt":
+        pytest.skip("making a link needs a privilege there")
+    settings.unlink()
+    settings.symlink_to(settings.with_name("away") / settings.name)
+
+
+@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _move_to_a_volume_that_is_away])
 def test_settings_that_cannot_be_read_leave_the_door_as_it_was(install, spoil):
     """The next start cannot read the settings: that is not an install without a password. The same password signs in,
     whoever was signed in stays (Panic is theirs), a stranger is refused, this computer stays open."""
@@ -554,19 +561,24 @@ def test_settings_that_cannot_be_read_leave_the_door_as_it_was(install, spoil):
         assert _ask(local) == 200
 
 
-@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there])
+@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _move_to_a_volume_that_is_away])
 def test_an_install_without_a_password_keeps_its_door_while_its_settings_cannot_be_read(install, spoil):
     install.save("")
     with install.start() as visitor:
         assert _ask(visitor) == 200
+    # A browser that brings a session of an earlier install here makes this one mint a session key of its own.
+    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
     spoil(install.settings)
     with install.start() as visitor:
         assert _ask(visitor) == 200
 
 
 def test_a_start_keeps_the_answer_before_anybody_visits(install):
-    """A server nobody opened between two starts: its password must not be forgotten with the settings."""
+    """A server nobody opened between two starts: its password must not be forgotten with the settings. The Settings
+    page shows the same line and keeps nothing: it could land after a newer answer."""
     install.save("secret")
+    assert server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
+    assert not (install.root / "state" / "network_password.digest").exists()
     assert server_auth.get_network_auth_startup_warning("0.0.0.0") is None
     _damage(install.settings)
     with install.start() as visitor:
@@ -581,7 +593,7 @@ def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_conf
     _damage(install.settings)
     line = server_auth.get_network_auth_startup_warning("0.0.0.0")
     assert "could not read its settings" in line and "without OUROBOROS_NETWORK_PASSWORD" not in line
-    assert len(said()) == 1
+    assert len(said()) == 1 and server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) == line
     with install.start() as visitor:
         assert [_ask(visitor) for _ in range(3)] == [200] * 3
     assert len(said()) == 2, "once when it begins, not at every request"
@@ -596,7 +608,7 @@ def test_the_closed_page_is_the_builtin_one_whatever_interface_is_chosen(install
     install.settings.write_text("{", encoding="utf-8")
     own = SimpleNamespace(custom_page=lambda _name: "<p>my own sign-in</p>", appearance_meta=lambda _headers: "",
                           builtin_dir=resolve_web_dir(pathlib.Path(server_auth.__file__).resolve().parents[1]))
-    gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]), own)
+    gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]), served_ui=own)
     with TestClient(gate, client=STRANGER, follow_redirects=False) as visitor:
         for path in ("/", "/auth/login"):
             page = visitor.get(path, headers={"accept": "text/html"})
