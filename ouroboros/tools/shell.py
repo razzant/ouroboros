@@ -433,7 +433,7 @@ def _run_shell_impl(
             # The failure stays the failure; a declared output it demonstrably created or changed is its partial result.
             artifact_note, _, artifact_registered = _register_process_outputs(
                 ctx, outputs, pathlib.Path(work_dir), cwd_root=cwd_root, changed_paths=set(_status_snapshot(repo_root) or []),
-                before_outputs=before_outputs, binding=binding, output_context=output_context, changed_only=True)
+                before_outputs=before_outputs, binding=binding, output_context=output_context, changed_only=True, facts=process_meta)
             text = autocorrect_note + f"⚠️ SHELL_EXIT_ERROR: command exited with {_describe_returncode(res.returncode, cwd=work_dir, binding=binding, lived_ms=_lived_ms, resolved_runtime=_active_resolved_runtime(ctx), memory_oom=getattr(res, 'memory_oom', None))}.\n\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{executor_note}"
             return _publish_process_result(ctx, "SHELL_EXIT_ERROR", text, exit_code=res.returncode, artifact_registered=artifact_registered, shell_regex_auto_corrected=regex_autocorrected, meta=process_meta)
         after_changed = _status_snapshot(repo_root)
@@ -457,7 +457,7 @@ def _run_shell_impl(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
-        registration: Dict[str, bool] = {}  # ``captured_as_found``, read by the finish door (Q10)
+        registration: Dict[str, Any] = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
@@ -470,7 +470,7 @@ def _run_shell_impl(
             facts=registration,
         )
         if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
-            registration.clear()
+            registration.pop("captured_as_found", None)
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
@@ -508,7 +508,7 @@ def _run_shell_impl(
                 + artifact_note
                 + executor_note
             )
-            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, shell_regex_auto_corrected=regex_autocorrected, meta=process_meta), cmd)
+            result = _masked_green_disclosure(ctx, _publish_process_result(ctx, "ARTIFACT_OUTPUT_ERROR", text, exit_code=0, shell_regex_auto_corrected=regex_autocorrected, meta={**process_meta, **registration}), cmd)
             return _disclose_output_audit_failure(ctx, result, audit_error)
         text = autocorrect_note + f"{_describe_returncode(0, cwd=work_dir, binding=binding)}\n{_format_process_output(res.stdout or '', res.stderr or '')}{artifact_note}{audit_note}{scratch_note}{executor_note}"
         text += f"\n\n{undeclared_note}" if undeclared_note else ""  # after its output and other notes: a cut view keeps a result's tail

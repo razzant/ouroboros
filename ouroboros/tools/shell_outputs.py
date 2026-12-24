@@ -588,19 +588,20 @@ def _register_process_outputs(
     Optional ``facts`` receives ``captured_as_found`` when the call registered records, no output failed, and every
     record holds the bytes of a file this command found and left unchanged, its stored copy's digest included. A
     directory's stat baseline proves no bytes, and a file already in this task's artifact store (where the host keeps
-    downloads and saved results) is never found."""
+    downloads and saved results) is never found. ``outputs_saved`` names, by its place in ``outputs``, each one that is
+    now a file of the result: beside a missing one, or in a failed command, too."""
 
     if not outputs:
         return "", False, False
     notes: list[str] = []
     failed = False
     registered = False  # at least one canonical artifact record was actually created or repaired
+    reports = [] if reports is None else reports
     fresh = False  # a registered record holds bytes this command produced or changed, or bytes no digest pins
     for raw_item in outputs:
         text = str(raw_item or "").strip()
         report = {"requested": text, "status": "failed", "records": []}
-        if reports is not None:
-            reports.append(report)
+        reports.append(report)
         try:
             previous = output_context.paths.get(text) if output_context else None
             resolved = resolve_docker_output(output_context.executor, previous.requested, must_exist=True) if previous else None
@@ -733,8 +734,10 @@ def _register_process_outputs(
             failed = True
     if not notes:
         return "", False, False
-    if facts is not None and registered and not fresh and not failed:
-        facts["captured_as_found"] = True
+    if facts is not None:
+        facts["outputs_saved"] = [at for at, report in enumerate(reports) if report["records"]]
+        if registered and not fresh and not failed:
+            facts["captured_as_found"] = True
     # Only canonical registration gets ARTIFACT_OUTPUTS; cosmetic unchanged-output
     # notes use ARTIFACT_OUTPUT_NOTE and cannot forge artifact_registered recovery.
     if failed:

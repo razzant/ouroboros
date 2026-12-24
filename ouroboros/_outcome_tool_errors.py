@@ -339,15 +339,17 @@ _ADDRESS_ARGS = ("path", "file_path", "cmd", "script", "name", "outputs", "targe
 _PLACE_ARGS = ("root", "cwd", "repo", "bucket", "skill_name", "scope")
 _CREATED_ARGS = ("title", "objective")  # a call that makes a new thing goes nowhere yet: it is known by what it makes
 # What a retry may change and stay the same act: its words, its preconditions, its time. Whatever else differs at one
-# address may be the correction or another act done there, and nobody can tell which: no list of acts is kept.
-_RETRY_ARGS = frozenset({"text", "body", "message", "note", "content", "caption", "summary", "description", "reason",
-                         "context", "labels", "expect", "expected_revision", "expected_head_sha", "timeout_sec"})
+# address, a field only one of the two names included, may be the correction or another act done there, and nobody can
+# tell which: no list of acts is kept.
+_RETRY_WORDS = frozenset({"text", "body", "message", "note", "content", "caption", "summary", "description", "reason", "context"})
+_RETRY_TERMS = frozenset({"expect", "expected_revision", "expected_head_sha", "timeout_sec"})
 
 
 def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
     """Whether two calls of one tool to one address differ in nothing a retry may not change."""
     one, two = (row["args"] if isinstance(row.get("args"), dict) else {} for row in (call, later))
-    return all(one.get(key) == two.get(key) for key in {*one, *two} - _RETRY_ARGS)
+    return all(one.get(key) == two.get(key) or key in _RETRY_WORDS and key in one and key in two
+               for key in {*one, *two} - _RETRY_TERMS)
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
@@ -391,8 +393,13 @@ def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[s
         root, _, inside = folder.partition("/")
         if root not in _ALL_ROOTS:
             root, inside = "active_workspace", folder
-        paths = [posixpath.join(inside, path.strip().replace("\\", "/")) for path in _listed(args.get("outputs")) or []
-                 if isinstance(path, str) and path.strip()]
+        # The bare word starts a command in the deliverables, where an editor's bare name lands too; "a/b" is a home path
+        # in every other spelling.
+        nested = "<deliverables>" if (root, inside) == ("user_files", "") else inside
+        names = [posixpath.normpath(path.strip().replace("\\", "/")) if isinstance(path, str) and path.strip() else ""
+                 for path in _listed(args.get("outputs")) or []]
+        paths = [name and posixpath.join(nested if "/" in name else inside, name) for name in names]
+        left = [paths[at] for at in meta.get("outputs_saved") or () if at < len(paths)]
     where = "/".join(str(part) for part in (root, args.get("bucket"), args.get("skill_name")) if part)
     named, written = ({(where, posixpath.normpath(path.strip().replace("\\", "/"))) for path in listed
                        if isinstance(path, str) and path.strip()} for listed in (paths, left))
@@ -401,10 +408,13 @@ def _call_files(call: Dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[s
 
 def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered: bool) -> set[tuple[str, str]]:
     """The files a later call left standing: an editor's, also the part that landed before it failed, and a command's
-    declared outputs once registered. ``registered``: only what became a file of the result counts."""
+    declared outputs once registered, each by the command's own account where it kept one (``outputs_saved``).
+    ``registered``: only what became a file of the result counts."""
     ok = not call.get("is_error") and str(call.get("status") or "ok") in _OK_TOOL_STATUSES
     if str(call.get("tool") or "") in _ROOT_WRITE_TOOLS and not registered:
         return named | written if ok else written
+    if "outputs_saved" in (call.get("tool_result_meta") or {}):
+        return written
     return named | written if ok and call.get("artifact_registered") else set()
 
 
@@ -631,11 +641,11 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         refusal_proven = video_error and _video_create_refusal_proven(item)
         pending_creates: set[str] = set()
         ended_create_waits: set[str] = set()
-        # What this call still owes: the files it named, less those its own receipt says landed; where the file landed
-        # and only its registration failed, all of them.
+        # What this call still owes: the files it named, less those its own receipt says landed; where an editor's file
+        # landed and only its registration failed, all of them.
         registration = status in ("artifact_output_error", "artifact_output_undeclared")
         named, written = files[idx]
-        owed, address = named if registration else named - written, addresses[idx]
+        owed, address = named if registration and tool in _ROOT_WRITE_TOOLS else named - written, addresses[idx]
         names_files, indistinct = bool(owed), False
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")
@@ -685,7 +695,8 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
                 later_address = addresses[later_idx - 1]
                 there = later_tool == tool and bool(address) and address == later_address
                 recovered = (there and _same_act(item, later) or later_tool == tool and wholes[idx] is not None
-                             and wholes[idx] == wholes[later_idx - 1]) and (not registration or bool(later.get("artifact_registered")))
+                             and wholes[idx] == wholes[later_idx - 1]) and (
+                                 not registration or not names_files and bool(later.get("artifact_registered")))
                 indistinct = indistinct or later_tool == tool and not registration and (
                     there or not (names_files or address or later_address))
             if recovered:

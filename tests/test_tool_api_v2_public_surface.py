@@ -1013,6 +1013,19 @@ def test_run_command_says_outputs_were_captured_as_found_only_when_every_record_
         assert "captured as found" not in result.text, result.text
 
 
+@pytest.mark.parametrize("ending,code", [("", "ARTIFACT_OUTPUT_ERROR"), ("; raise SystemExit(3)", "SHELL_EXIT_ERROR")],
+                         ids=["a-missing-output", "a-failed-command"])
+def test_run_command_says_which_of_its_declared_outputs_it_saved(tmp_path, monkeypatch, ending, code):
+    """What the call still owes is the other one: a later command that saves just that repairs it."""
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
+    registry, _repo, _data, desktop = _registry_under_fake_home(tmp_path, monkeypatch)
+    write = "from pathlib import Path; Path('first.csv').write_text('1')" + ending
+    result = registry.execute_result("run_command", {"cmd": [sys.executable, "-c", write], "cwd": str(desktop),
+                                                     "outputs": ["second.csv", "first.csv"]})
+    assert result.code == code and result.meta["outputs_saved"] == [1], (result.text, result.meta)
+
+
 def test_run_command_outputs_missing_is_semantic_failure(tmp_path, monkeypatch):
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
