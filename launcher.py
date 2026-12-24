@@ -92,6 +92,7 @@ from ouroboros.desktop_media import (attach_media_permissions, display_ready as 
                                      prepare_linux_bundle, require_host_gles, route_gtk_browser)
 from ouroboros.desktop_renderer import RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
+from ouroboros.loopback_http import open_url
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
 from ouroboros.stay_awake import hold as hold_computer_awake
 from ouroboros.launcher_onboarding import (
@@ -1014,7 +1015,7 @@ def _request_skill_key_grant(skill: str, keys: list, confirm_fn, *, enable_after
     try:
         timeout = 20 if allow_pending else float(runtime_setting(
             "OUROBOROS_SKILL_LIFECYCLE_TIMEOUT_SEC", SETTINGS_DEFAULTS["OUROBOROS_SKILL_LIFECYCLE_TIMEOUT_SEC"]))
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_url(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:  # a typed refusal is the server's answer, not a transport failure
         try:

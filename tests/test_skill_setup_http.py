@@ -451,7 +451,7 @@ def _launcher_grant_skill(tmp_path, monkeypatch, *, name="demo", skill_type="scr
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 return await client.post(f"/api/skills/{name}/grants", json=json.loads(req.data), headers=dict(req.header_items()))
         return io.BytesIO(asyncio.run(send()).content)
-    monkeypatch.setattr(launcher.urllib.request, "urlopen", request)
+    monkeypatch.setattr(launcher, "open_url", request)
     return loaded, drive
 
 
@@ -475,7 +475,7 @@ def test_launcher_negotiates_only_for_a_pending_aware_client(monkeypatch, tmp_pa
     import launcher
 
     _loaded, drive = _launcher_grant_skill(tmp_path, monkeypatch)
-    original = launcher.urllib.request.urlopen
+    original = launcher.open_url
     observed = []
 
     def request(req, timeout=0):
@@ -483,7 +483,7 @@ def test_launcher_negotiates_only_for_a_pending_aware_client(monkeypatch, tmp_pa
         assert json.loads(req.data)['enable_after_grant'] is True
         return original(req, timeout=timeout)
 
-    monkeypatch.setattr(launcher.urllib.request, 'urlopen', request)
+    monkeypatch.setattr(launcher, 'open_url', request)
     result = launcher._request_skill_key_grant('demo', ['OPENROUTER_API_KEY'], lambda *args: True,
         enable_after_grant=True, allow_pending=pending_aware)
     assert result['enabled'] is True and load_enabled(drive, 'demo')
@@ -535,7 +535,7 @@ def test_launcher_skill_key_grant_handles_http_error_without_local_writes(monkey
     def unavailable(*a, **k):
         raise ConnectionError("server not reachable")
 
-    monkeypatch.setattr("urllib.request.urlopen", unavailable)
+    monkeypatch.setattr(launcher, "open_url", unavailable)
     result = launcher._request_skill_key_grant("demo_ext", ["OPENROUTER_API_KEY"], lambda *a: True)
     assert result["ok"] is False and "server not reachable" in result["error"]
     assert load_skill_grants(drive, "demo_ext")["granted_keys"] == []

@@ -409,7 +409,7 @@ def test_the_launcher_grant_goes_through_the_server(tmp_path, monkeypatch):
         requests.append((req.full_url, req.get_method(), json.loads(req.data.decode("utf-8")), timeout))
         return Response(b'{"ok": true, "turn_on_when_ready": "enabled"}')
 
-    monkeypatch.setattr(launcher.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(launcher, "open_url", urlopen)
     result = launcher._request_skill_key_grant("demo", ["inject_chat"], lambda *a: True, allow_pending=True)
     assert result == {"ok": True, "turn_on_when_ready": "enabled"}
     assert requests == [("http://127.0.0.1:9876/api/skills/demo/grants", "POST",
@@ -426,7 +426,7 @@ def test_the_launcher_grant_goes_through_the_server(tmp_path, monkeypatch):
     def refused(req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 409, "Conflict", None, io.BytesIO(b'{"ok": false, "error": "It turns on after a review passes.", "code": "acceptance"}'))
 
-    monkeypatch.setattr(launcher.urllib.request, "urlopen", refused)
+    monkeypatch.setattr(launcher, "open_url", refused)
     assert launcher._request_skill_key_grant("demo", ["inject_chat"], lambda *a: True)["code"] == "acceptance"
 
 
