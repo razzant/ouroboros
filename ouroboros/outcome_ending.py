@@ -66,7 +66,7 @@ def outcome_ending(result: Dict[str, Any], event: Dict[str, Any]) -> str:
 def stopped_by(row: Dict[str, Any]) -> str:
     """Who ended a stored work that reads Stopped, for the mind, whose lines say it beside the word: alone the word could
     sound like my human's wish to leave the work. ``""`` for every other ending."""
-    from ouroboros.owner_continue import HARD_LIMIT_REASON_CODES, TECHNICAL_REASON_CODES
+    from ouroboros.owner_continue import HARD_LIMIT_REASON_CODES, OWNER_STOP_SOURCES, TECHNICAL_REASON_CODES
     from ouroboros.task_finalization import owner_ended, typed_cause
 
     ending = outcome_ending(row, {})
@@ -75,7 +75,8 @@ def stopped_by(row: Dict[str, Any]) -> str:
     source = (row.get("cancel_origin") if isinstance(row.get("cancel_origin"), dict) else {}).get("source")
     if source == "cascade_descendant":  # a helper of a stopped tree: who stopped that tree is its root's fact
         return "with the work it belongs to"
-    if owner_ended(row):  # a provider that never answered their Wrap up included
+    # A provider that never answered their Wrap up included; a recorded source outranks the code any stop of a turn shares.
+    if (not source or source in OWNER_STOP_SOURCES) and owner_ended(row):
         return "by my human"
     axes = row.get("outcome_axes") if isinstance(row.get("outcome_axes"), dict) else {}
     if ending == "stop" and source:
@@ -85,6 +86,17 @@ def stopped_by(row: Dict[str, Any]) -> str:
     if ending == "cut" or typed_cause(row) in TECHNICAL_REASON_CODES | HARD_LIMIT_REASON_CODES:
         return "cut off, nobody stopped it"  # a limit that ended it as cancelled, too
     return "who stopped it is not recorded"
+
+
+def accepted_wrap_up(row: Dict[str, Any]) -> Dict[str, Any]:
+    """What a saved chat row keeps of my human's Wrap up accepted while a provider was silent: the control on the forced
+    rail's record, the one sign of their press (``task_finalization.ended_by`` reads it alike), never the run's trace."""
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+
+    refs = row.get("trace_refs") if isinstance(row.get("trace_refs"), dict) else {}
+    forced = refs.get("forced_finalization") if isinstance(refs.get("forced_finalization"), dict) else {}
+    pressed = forced.get("control_reason") == REASON_OWNER_REQUESTED_FINALIZATION
+    return {"trace_refs": {"forced_finalization": {"control_reason": forced["control_reason"]}}} if pressed else {}
 
 
 def told_outcome(row: Dict[str, Any]) -> str:

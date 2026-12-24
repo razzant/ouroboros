@@ -1924,7 +1924,9 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
     import time
 
     from ouroboros.consciousness_standing import ended_without_success
+    from ouroboros.outcome_ending import told_outcome
     from ouroboros.owner_continue import offer_view
+    from ouroboros.terminal_projection import _project_row
     from tests.test_owner_stop_provider_terminal import _stop_during_unknown_wait
 
     started = time.time()
@@ -1940,6 +1942,9 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
         key: value for key, value in forced.items() if key != "control_reason"}}}
     assert offer_view(stored, "t-death") == offer_view(without, "t-death")
     assert ended_without_success(stored) is (button is None) and ended_without_success(without)
+    # The room's saved row, which keeps no trace, tells the next word's reader the same (``return_facts``).
+    assert told_outcome(_project_row("t-death", stored, {}, {"chat_id": 1})) == told_outcome(stored) == (
+        "Stopped (by my human)" if button else "Stopped (cut off, nobody stopped it)")
     lines = _main_lines(wake.observe_wake(tmp_path, boundary=None, since=started - 60, now=time.time() + 60,
                                           reason="heartbeat"))
     if button:

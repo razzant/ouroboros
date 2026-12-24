@@ -759,7 +759,7 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None,
                  sent_to: dict | None = None) -> dict:
-    from ouroboros import project_dialogue as dialogue
+    from ouroboros import outcome_ending, project_dialogue as dialogue
     from ouroboros.delivery_facts import silence_facts, told_nobody
     from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT, completed_tool_metrics, recorded_task_name
     from ouroboros.project_facts import resolve_project_id
@@ -850,6 +850,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         if "result" in row else row.get("_result_text_present") is True,
         "terminal_origin": str(row.get("terminal_origin") or ""),
         **{key: dict(row[key]) for key in ("cancel_origin", "finalization_recovery", "review_overrides") if isinstance(row.get(key), dict) and row[key]},
+        **outcome_ending.accepted_wrap_up(row),
         "result_ref": {"kind": "task_result", "task_id": tid, "reader": "get_task_result"}, "text": text, **work_label(row),
         **({"reason_detail": verdict} if verdict else {}),
         "completion_notice": notice,

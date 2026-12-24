@@ -107,6 +107,15 @@ def test_activity_elsewhere_gives_facts_and_this_rooms_own_rows_are_not_told(tmp
     ("agent", {"status": "cancelled", "reason_code": "cancelled",
                "cancel_origin": {"source": "agent_tool", "reason": "not needed"}},
      "Stopped (cancelled by agent_tool) {when} (Stopped by Ouroboros · not needed.)"),
+    # The same outage under my human's accepted Wrap up: the forced rail's control is the only sign of their press.
+    ("wrapped", {"status": "failed", "reason_code": "provider_unavailable",
+                 "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}},
+                 "trace_refs": {"forced_finalization": {"control_reason": "owner_requested_finalization", "source": "host"}}},
+     "Stopped (by my human) {when} (The task could not get a usable model answer, so it could not finish.)"),
+    ("timed", {"status": "failed", "reason_code": "provider_unavailable",
+               "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}},
+               "trace_refs": {"forced_finalization": {"control_reason": "deadline", "source": "host"}}},
+     "Stopped (cut off, nobody stopped it) {when} (The task could not get a usable model answer, so it could not finish.)"),
     ("finished", {"status": "completed"}, "Done {when}"),
 ])
 def test_an_ended_work_says_who_or_what_ended_it_beside_my_humans_word(tmp_path, place, task_id, stored, said):
@@ -118,6 +127,9 @@ def test_an_ended_work_says_who_or_what_ended_it_beside_my_humans_word(tmp_path,
     _rows(tmp_path, _owner("Before.", T0, cmid="a"), ended, _owner("And now?", T0 + 36000, cmid="b"))
     full = rf.render(rf.facts(tmp_path, _word(tmp_path, "b"), rf.Own(room=2)))[0]
     assert f"· {task_id}: {said.format(when=rf._when(ended['ts']))}; get_task_result(" in full
+    kept = ended.get("trace_refs")
+    assert kept == ({"forced_finalization": {"control_reason": "owner_requested_finalization"}} if task_id == "wrapped" else None), \
+        "their press alone crosses into the row, never the run's trace"
 
 
 def test_the_boundary_is_my_humans_word_to_me_never_their_words_in_a_place(tmp_path, place):

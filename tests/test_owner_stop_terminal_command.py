@@ -37,6 +37,8 @@ def _press(root, task_id, button, *, hardened=False):
         return cancel_intents.request_cancel(
             root, task_id, source="http_single", requested_stop_policy="immediate",
             observation={"request_origin": {"kind": "http_client", "source": "http_single"}})
+    if button == "agent":  # no button: Ouroboros's own cancel_task (tools/join_ledger.py)
+        return cancel_intents.request_cancel(root, task_id, source="agent_tool", reason="no longer needed")
     intent = cancel_intents.request_cancel(
         root, task_id, source="http_graceful", requested_by="owner", reason="owner requested finalize-then-stop",
         requested_stop_policy="finalize_then_cancel")
@@ -122,6 +124,15 @@ def test_stop_now_reads_stopped_whatever_the_turn_kept(root, monkeypatch, answer
     assert outcome_phase(stored, done) == outcome_phase(stored, {}) == outcome_phase({}, final["progress_meta"]) == "cancelled"
     assert completion_status_label(stored, done) == "Stopped"
     assert _completion_verdict(stored, done) == "Stopped from the app (Stop now)"
+
+
+@pytest.mark.parametrize("button, who", [
+    ("stop_now", "by my human"), ("wrap_up", "by my human"), ("agent", "cancelled by agent_tool")])
+def test_the_mind_hears_who_stopped_a_turn_never_the_code_its_every_stop_shares(root, monkeypatch, button, who):
+    from ouroboros.outcome_ending import stopped_by
+
+    _intent, stored, _final, _done = _end_turn(root, monkeypatch, f"who-{button}", button=button, answer=False)
+    assert stored["reason_code"] == OWNER_STOP and stopped_by(stored) == who
 
 
 def test_wrap_up_reads_done_over_its_answer_and_stopped_without_one(root, monkeypatch):
