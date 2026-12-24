@@ -1178,7 +1178,7 @@ def record_task_scratch(ctx: Any, fingerprints: Dict[str, str]) -> None:
         try:
             artifact_dir = task_artifact_dir_path(pathlib.Path(root), task_id, create=True)
             manifest = artifact_dir / SCRATCH_MANIFEST_NAME
-            data = read_json_strict(manifest) or {}
+            data = read_json_strict(manifest, anew=True) or {}
             existing = data.get("scratch") if isinstance(data.get("scratch"), dict) else {}
             merged = {**{str(k): str(v) for k, v in existing.items()}, **fps}
             if len(merged) > _MAX_SCRATCH_PATHS:  # keep the most recent entries
@@ -1224,7 +1224,7 @@ def store_task_artifact_bytes(
                 raise ValueError(f"task artifact collision: {safe_name}")
     try:
         write_bytes_atomic(temporary, data)
-        update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, publish)
+        update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, publish, strict_existing_dict=False)
     finally:
         temporary.unlink(missing_ok=True)
     record = {**artifact_record(path, kind=kind), "immutable": True}
@@ -1237,7 +1237,8 @@ def _register_task_artifact_records(artifact_dir: pathlib.Path, records: Iterabl
 
     File copying/hashing finishes before this short metadata transaction. No
     task-result lock is acquired here, so a caller already holding one cannot
-    invert the publication path's artifact-then-result ordering.
+    invert the publication path's artifact-then-result ordering. A damaged list
+    starts anew: it names nothing any more, and the work must still deliver.
     """
     additions = {pathlib.Path(str(row.get("path") or row.get("name") or "")).name: dict(row)
                  for row in records}
@@ -1250,7 +1251,7 @@ def _register_task_artifact_records(artifact_dir: pathlib.Path, records: Iterabl
         }}
         return None if document == current else document  # identical registration: no rewrite
 
-    update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, merge)
+    update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, merge, strict_existing_dict=False)
 
 
 def registered_task_artifact(drive_root: Any, task_id: str, name: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
@@ -1296,7 +1297,7 @@ def registered_source_capture(ctx: Any, source: Any, manifest: Any = None, *,
     drive_root, task_id = pathlib.Path(getattr(ctx, "drive_root")), task_id_for_artifacts(ctx)
     store = task_artifact_dir_path(drive_root, task_id).resolve(strict=False)
     wanted = pathlib.Path(source) if spelled else pathlib.Path(source).expanduser().resolve(strict=False)
-    rows = (read_json_strict(store / _ARTIFACT_MANIFEST) or {}).get("artifacts") if manifest is None else manifest
+    rows = (read_json_strict(store / _ARTIFACT_MANIFEST, anew=True) or {}).get("artifacts") if manifest is None else manifest
     for row in (rows.values() if isinstance(rows, dict) else ()):
         path = pathlib.Path(str(row["path"])).resolve(strict=False) if isinstance(row, dict) and row.get("path") else None
         if (path is not None and path.parent == store and not is_verification_receipts_path(drive_root, task_id, path)
@@ -1385,7 +1386,7 @@ def copy_file_to_task_artifacts(ctx: Any, source_path: Union[pathlib.Path, str],
     if is_verification_receipts_path(drive_root, task_id, source):
         return None
     artifact_dir = task_artifact_dir_path(drive_root, task_id, create=True)
-    data = read_json_strict(artifact_dir / _ARTIFACT_MANIFEST) or {}
+    data = read_json_strict(artifact_dir / _ARTIFACT_MANIFEST, anew=True) or {}
     manifest = data.get("artifacts") if isinstance(data.get("artifacts"), dict) else {}
     manifest = {str(key): dict(value) for key, value in manifest.items() if isinstance(value, dict)}
     captured = registered_source_capture(ctx, logical or source, manifest, spelled=logical is not None)  # own row, else mutable copy
