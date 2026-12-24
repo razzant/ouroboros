@@ -518,7 +518,6 @@ def test_a_published_record_states_the_web_tests_its_lane_proved_never_the_ones_
     from ouroboros import preflight_receipts as receipts
 
     floor = sorted(selection.NODE_FLOOR_TESTS)
-    monkeypatch.setattr(pr, "observed_worker_ids", lambda *_args: {"gw0", "gw1"})
     monkeypatch.setattr(pr, "allocated_worker_count", lambda *_args: 2)
     monkeypatch.setattr(pr, "_preflight_env", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(receipts, "_source_status", lambda: ("source", ""))
@@ -528,7 +527,7 @@ def test_a_published_record_states_the_web_tests_its_lane_proved_never_the_ones_
     for name, ran, reused in (("same", floor[::-1], True), ("other", [*floor[:-1], "tests/other.test.js"], False)):
         written = receipts.GateReceipt(tmp_path / f"{name}.json", identity, node_tests=floor)
         written.publish(SimpleNamespace(task_id="t"), tmp_path, tmp_path, "python", [], pr.PRE_COMMIT_PHASE,
-                        [("parallel", 1.0), ("serial", 1.0)], ran)
+                        [("parallel", 1.0), ("serial", 1.0)], ran, [2])
         lanes = json.loads(written.path.read_text(encoding="utf-8"))["lanes"]
         assert written.status == "published" and lanes["node"] == "passed"
         assert lanes["node_tests"] == receipts._node_facts(ran)  # what ran, never the identity's expectation
