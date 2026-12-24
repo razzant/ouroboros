@@ -272,7 +272,7 @@ function codeHtml(state, standing) {
         const reason = state.remoteError || (link.sshPendingStep === 'confirm'
             ? tr('peer.pair.unconfirmed', 'The other computer has not confirmed the result. Checking won’t send the request again.')
             : tr('peer.confirm.pending.next', 'Check this link again without sending a new confirmation.'));
-        return `${pair}${hereRow}<p class="ui-status" role="status" data-tone="warn">${escapeHtml(reason)}</p>${detailsHtml(state.remoteDetail)}`
+        return `${pair}${hereRow}<p class="ui-status" role="status" data-i18n-skip data-tone="warn">${escapeHtml(reason)}</p>${detailsHtml(state.remoteDetail)}`
             + `<div class="ui-action-row">${button('data-intro-retry', tr('peer.check_again', 'Check again'))}</div>`;
     }
     if (standing === 'failed' || standing === 'refused' || standing === 'unreported') {

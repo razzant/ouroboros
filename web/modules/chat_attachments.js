@@ -283,7 +283,7 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
                 ${item.thumb ? `<img class="attach-thumb" src="${escapeHtmlAttr(item.thumb)}" alt="">`
                     : fileIcon(14)}
                 <span class="attach-name" data-i18n-authored title="${escapeHtmlAttr(item.display_name)}">${escapeHtml(item.display_name)}</span>
-                <button class="ui-icon-button attach-remove" type="button" title="Remove" aria-label="Remove attachment ${escapeHtmlAttr(item.display_name)}" data-attachment-remove="${escapeHtmlAttr(item.id)}" ${uploading ? 'disabled aria-disabled="true"' : ''}>${SHELL_ICONS.close}</button>
+                <button class="ui-icon-button attach-remove" type="button" title="Remove" aria-label="${escapeHtmlAttr(fmt('Remove attachment {name}', { name: item.display_name }))}" data-attachment-remove="${escapeHtmlAttr(item.id)}" ${uploading ? 'disabled aria-disabled="true"' : ''}>${SHELL_ICONS.close}</button>
             </span>
         `).join('');
         preview.querySelectorAll('[data-attachment-remove]').forEach((button) => {

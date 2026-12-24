@@ -484,9 +484,9 @@ export function createChatMedia({
             const bytes = Uint8Array.from(atob(source.base64), (char) => char.charCodeAt(0));
             return new Blob([bytes], { type: mime });
         }
-        if (!source.durable) throw new Error('File data is unavailable');
+        if (!source.durable) throw new Error(tx('File data is unavailable'));
         const response = await apiFetch(source.durable);
-        if (!response.ok) throw new Error(`Download failed (${response.status})`);
+        if (!response.ok) throw new Error(tx(`Download failed (${response.status})`));
         return response.blob();
     }
 
@@ -523,10 +523,10 @@ export function createChatMedia({
             // is read and dismissed where asked, not a page notice held behind the inert dialog. Nothing saved or retried.
             if (result.unavailable) { notify(result.error, 'error'); return false; }
             if (!result.ok) throw new Error(result.error || 'save failed');
-            notify(`Saved to Downloads: ${result.filename}`, 'ok');
+            notify(fmt('Saved to Downloads: {name}', { name: result.filename }), 'ok');
             return true;
         } catch (error) {
-            notify(`Could not save file: ${error?.message || error}`, 'error');
+            notify(fmt('Could not save file: {reason}', { reason: error?.message || error }), 'error');
             return false;
         }
     }
@@ -543,7 +543,7 @@ export function createChatMedia({
             await openViaHostBridge(sourceRef.bridge || sourceRef.durable, filename, { browserUrl: sourceRef.durable, toast: notify });
             return true;
         } catch (error) {
-            notify(`Could not open image: ${error?.message || error}`, 'error');
+            notify(fmt('Could not open image: {reason}', { reason: error?.message || error }), 'error');
             return false;
         }
     }
@@ -552,14 +552,14 @@ export function createChatMedia({
     async function copyImage(sourceRef, mime, notify = showToast) {
         try {
             if (!navigator.clipboard?.write || typeof ClipboardItem !== 'function') {
-                throw new Error('copying images is not available here. Use Open in new tab or Download.');
+                throw new Error(tx('copying images is not available here. Use Open in new tab or Download.'));
             }
             const blob = await sourceBlob(sourceRef, mime);
             await navigator.clipboard.write([new ClipboardItem({ [blob.type || mime]: blob })]);
             notify('Image copied.', 'ok');
             return true;
         } catch (error) {
-            notify(`Could not copy image: ${error?.message || error}`, 'error');
+            notify(fmt('Could not copy image: {reason}', { reason: error?.message || error }), 'error');
             return false;
         }
     }
@@ -576,7 +576,7 @@ export function createChatMedia({
                     { browserUrl: file.source.durable, toast: notify });
                 return true;
             } catch (error) {
-                notify(`Could not open file: ${error?.message || error}`, 'error');
+                notify(fmt('Could not open file: {reason}', { reason: error?.message || error }), 'error');
                 return false;
             }
         },
@@ -584,7 +584,7 @@ export function createChatMedia({
             try {
                 return await downloadSource(file.source, file.downloadName || file.filename, file.mime, notify);
             } catch (error) {
-                notify(`Could not download file: ${error?.message || error}`, 'error');
+                notify(fmt('Could not download file: {reason}', { reason: error?.message || error }), 'error');
                 return false;
             }
         },
@@ -713,7 +713,7 @@ export function createChatMedia({
                     // control without initiating another attempt.
                     if (media.error) media.pause();
                     syncPlay();
-                    showToast(`Could not play media: ${error?.message || error}`, 'error');
+                    showToast(fmt('Could not play media: {reason}', { reason: error?.message || error }), 'error');
                 }
             }
         };
@@ -757,10 +757,10 @@ export function createChatMedia({
         if (fullscreen) listen(fullscreen, 'click', async () => {
             try {
                 const request = fullscreenTarget.requestFullscreen || fullscreenTarget.webkitRequestFullscreen;
-                if (!request) throw new Error('Fullscreen is not supported');
+                if (!request) throw new Error(tx('Fullscreen is not supported'));
                 await request.call(fullscreenTarget);
             } catch (error) {
-                showToast(`Could not enter fullscreen: ${error?.message || error}`, 'error');
+                showToast(fmt('Could not enter fullscreen: {reason}', { reason: error?.message || error }), 'error');
             }
         });
         const download = root.querySelector('[data-media-action="download"]');
@@ -768,7 +768,7 @@ export function createChatMedia({
             try {
                 await downloadSource(source, filename, mime);
             } catch (error) {
-                showToast(`Could not download media: ${error?.message || error}`, 'error');
+                showToast(fmt('Could not download media: {reason}', { reason: error?.message || error }), 'error');
             }
         });
         playerRegistry.add(media);
@@ -859,7 +859,7 @@ export function createChatMedia({
         listen(action('open'), 'click', () => openImage(sourceRef, source, filename), undefined, item);
         listen(action('download'), 'click', async () => {
             try { await downloadSource(sourceRef, filename, mime); }
-            catch (error) { showToast(`Could not download image: ${error?.message || error}`, 'error'); }
+            catch (error) { showToast(fmt('Could not download image: {reason}', { reason: error?.message || error }), 'error'); }
         }, undefined, item);
         listen(action('copy'), 'click', () => copyImage(sourceRef, mime), undefined, item);
     }

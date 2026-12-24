@@ -14,14 +14,14 @@
 // list, spend, summary or feed here: Main is where attention goes.
 import { bindPageHeader, renderPageHeader } from './page_header.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
-import { tr, fmt } from './i18n.js';
+import { tr, tx, fmt } from './i18n.js';
 import { chipHtml, relativeAge, skillIconHtml } from './skill_presentation.js';
 import { PLACES_CHANGED_EVENT, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
 import { noKindChecked, placeInstance, placeModelWord, placeService, placeStateWord, placeTitle, sameWords, writtenByWord } from './consciousness_words.js';
 import { getContributions, isPlaceChange } from './contributions.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
 import { modelCatalog } from './model_catalog_store.js';
-import { modelSuggestions, openPlaceSheet, ownerBotGroupsOff, statusLine } from './place_sheet.js';
+import { failureStatus, modelSuggestions, openPlaceSheet, ownerBotGroupsOff, statusLine } from './place_sheet.js';
 import { catalogPrograms } from './model_program.js';
 import { openConnectPlace, ownerWordsFieldHtml } from './place_connect.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -51,14 +51,14 @@ export const lastEventText = (place) => (place.lastActivityAt
 export function placeRowHtml(place, { title = '', source = '', status = null } = {}) {
     const groupOff = ownerBotGroupsOff(place, status);
     const readiness = groupOff?.text || (place.readiness && place.readiness.tone !== 'ok'
-        ? tr(`places.readiness.${place.readiness.text}`, place.readiness.text) : '');
+        ? tx(place.readiness.text, `places.readiness.${place.readiness.text}`) : '');
     const word = tr(`places.state.${place.state}`, placeStateWord(place.state));
     // Why it is quiet, in the host's words (owner 15.11, 5A: the Panic, the switch, the allowance, the level), in place
     // of a stored word it does not do now; the stored choice stays the sheet's. A place no cause keeps quiet, not
     // Paused, with no kind checked says that setting beside its state, promising neither a wake nor silence: the kinds
     // themselves stay in the sheet's "What calls it here".
     const unchecked = place.connector !== 'ouroboros' && !place.quiet && place.state !== 'paused' && noKindChecked(place);
-    const state = place.quiet ? tr(place.quiet.word, place.quiet.word)
+    const state = place.quiet ? tx(place.quiet.word, place.quiet.word)
         : unchecked ? `${word}${SEP}${tr('places.unchecked', 'no wake kinds checked')}` : word;
     const when = lastEventText(place);
     const name = title || placeTitle(place);
@@ -116,7 +116,7 @@ export function placeRowsHtml(places, { circle = null, statuses = {} } = {}) {
 export function migrationProblemLines(problems = []) {
     const lines = problems.map((problem) => {
         const why = (problem.detail || problem.code.replace(/_/g, ' ')).trim().replace(/\.+$/, '');
-        return `Could not move an old connection${why ? `: ${why}` : ''}. Connect it again.`;
+        return why ? fmt('Could not move an old connection: {why}. Connect it again.', { why }) : 'Could not move an old connection. Connect it again.';
     });
     return [...new Set(lines)];
 }
@@ -453,8 +453,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             return true;
         } catch (error) {
             const conflict = error?.status === 409 && error.body?.code === 'circle_revision_conflict';
-            ui.status = { [key]: { text: conflict ? tr('places.conflict', 'Changed elsewhere; your text is kept.') : failureText(error),
-                tone: conflict ? 'warn' : 'error' } };
+            ui.status = { [key]: conflict ? { text: tr('places.conflict', 'Changed elsewhere; your text is kept.'), tone: 'warn' } : failureStatus(error) };
             if (conflict) { onConflict?.(error.body.circle); void refresh(); }
             return false;
         } finally {
@@ -484,8 +483,8 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             title: fmt('Delete {circle}?', { circle: circle.name }),
             body: fmt(members === 1 ? 'Its {n} place stays connected and keeps its own notes, but loses these words.'
                 : 'Its {n} places stay connected and keep their own notes, but lose these words.', { n: members }),
-            details: circle.text ? { summary: tr('circles.delete.words', 'Its words'), rows: [{ label: circle.name, value: circle.text }] } : null,
-            confirmLabel: tr('circles.delete.confirm', 'Delete'), danger: true,
+            details: circle.text ? { summary: tr('circles.delete.words', 'Its words'), rows: [{ label: circle.name, value: circle.text, authored: true }] } : null,
+            confirmLabel: tr('circles.delete.confirm', 'Delete'), danger: true, composed: true,  // the row's label is the circle's name
         });
         if (!ok) { opener?.focus?.(); return; }
         let removed = null;

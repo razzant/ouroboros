@@ -809,10 +809,10 @@ export function createRoomWork({
         if (!loaded(row.episode)) {
             let stored = null;
             try { stored = await fetchTaskDetailStrict(row.episode); } catch (exc) {
-                // The shared failure words (U131); the raw text is the log's.
                 if (exc?.status !== 404) {
                     console.warn('task state read failed', exc);
-                    return void showToast(`Task state did not refresh. ${errorWords(exc).text}`, 'error');
+                    const said = errorWords(exc, { authored: true });  // the shared failure words (U131); the raw text is the log's
+                    return void showToast(fmt('Task state did not refresh. {reason}', { reason: said.authored ? said.text : tx(said.text) }), 'error');
                 }
             }
             if (intent !== menuIntent || !anchor.isConnected || !currentControls(row)) return;

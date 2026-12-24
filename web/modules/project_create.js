@@ -29,6 +29,12 @@ const failureWords = (e) => (e?.body?.error_code === 'auth_required'
     ? { text: 'Set up Git access where Ouroboros runs the clone. For a managed work container, ask the operator.', tone: 'danger',
         details: errorWords(e).details }
     : errorWords(e, { authored: true }));
+// A refused write as its dialog says it: the server's sentence and the raw error stay as written.
+const failureCopy = (e) => {
+    const { text, details, authored } = errorWords(e, { authored: true });
+    return { ...(authored ? { body: '{reason}', bodyParams: { reason: text } } : { body: text }),
+        details: { summary: 'Details', rows: [{ label: 'Error', value: details, authored: true }] } };
+};
 
 export function openNewProjectDialog({ apiClient, onCreated }) {
     const maxNameLength = PROJECT_NAME_MAX;
@@ -330,7 +336,7 @@ export function openProjectRowMenu(project, {
                 catch (e) {
                     await openConfirmDialog({
                         title: 'Rename failed',
-                        body: errorWords(e).text, details: { summary: 'Details', rows: [{ label: 'Error', value: errorWords(e).details }] },
+                        ...failureCopy(e),
                         alert: true,
                     });
                 }
@@ -355,7 +361,7 @@ export function openProjectRowMenu(project, {
                 catch (e) {
                     await openConfirmDialog({
                         title: 'Delete did not finish',
-                        body: errorWords(e).text, details: { summary: 'Details', rows: [{ label: 'Error', value: errorWords(e).details }] },
+                        ...failureCopy(e),
                         alert: true,
                     });
                 }

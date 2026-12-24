@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createContributionsStore } from '../modules/contributions.js';
 import { bindComposerChips, chipFace, chipValue, createChipFeed } from '../modules/composer_chips.js';
 import { installDomDouble } from './dom_double.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const chip = (key, extra = {}) => {
     const [skill, id] = key.split(':');
@@ -271,4 +272,28 @@ test('a room that shows no chips leaves the slot as it found it', () => {
         dispose();
         assert.equal(f.slot.hidden, false);
     } finally { f.restore(); }
+});
+
+test('on another language a chip\'s name translates; what its skill answered is neither asked for nor changed', (t) => {
+    const page = overlayPage(t, { entries: { Quota: { text: 'Квота' } } });
+    const slot = page.doc.createElement('span');
+    page.doc.body.append(slot);
+    const feed = fakeFeed([
+        { item: chip('quota:chip'), value: chipValue({ text: 'Settings', title: 'Letter from Quill' }), error: '' },
+        { item: chip('mail:chip', { title: 'New letters' }), value: chipValue({ text: 'quill@private.test' }), error: '' },
+        { item: chip('usage:chip'), value: null, error: '/Users/quill/key is missing' },
+    ]);
+    const dispose = bindComposerChips({ composer: { chipsSlot: slot }, menu: () => ({ setSections() {}, destroy() {} }), feed,
+        observe: () => () => {}, resize: () => () => {} });
+    page.read(slot);
+    const buttons = [...slot.children].slice(0, 3);
+    assert.deepEqual(buttons.map((button) => [...button.children].map((part) => part.textContent)),
+        [['Квота', '', 'Settings'], ['Mail', '', 'quill@private.test'], ['Usage', '', '—']]);
+    assert.deepEqual(buttons.map((button) => [button.getAttribute('aria-label'), button.title]), [['Квота Settings', 'Letter from Quill'],
+        ['Mail quill@private.test', 'New letters'], ['Usage —', 'Usage could not be read: /Users/quill/key is missing']]);
+    assert.ok([...slot.children].every((button) => button.hasAttribute('data-i18n-skip-attrs')), 'the page never reads what the chips say of themselves');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((said) => /quill|settings/i.test(said)), []);
+    for (const words of ['Mail', 'New letters', '{label} could not be read: {reason}']) assert.ok(asked.includes(words), words);
+    dispose();
 });

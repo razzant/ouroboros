@@ -7,7 +7,7 @@ import {
     API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, leavesOut, parseModelSource,
     modelPriceWords, sourceCeiling, unavailableConnectionState,
 } from './route_editor_primitives.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
 import { KIMI_CODE_PAY, kimiPayment } from './kimi_code_preset.js';
@@ -139,7 +139,7 @@ const TOOL_SOURCES = {
 export function routeNoteInto(element, preview) {
     const said = (preview?.route_notes || []).map((note) => {
         const date = new Date(note.seen);
-        const seen = Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+        const seen = Number.isNaN(date.getTime()) ? '' : tx(date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }));
         const fact = note.fact === 'turns' ? REBUILT : note.fact === 'tools' && TOOL_SOURCES[note.source];
         const step = note.fact === 'tools' && TOOL_STEPS[note.path];
         return fact && seen ? [fmt(fact, { seen }), step ? fmt(step) : ''].filter(Boolean).join(' ') : '';
@@ -155,7 +155,8 @@ const shortModel = (model) => String(model || '').slice(String(model || '').last
  *  (harness_presentation.sourcePresentation): the held descriptor's when one exists, else the source's own known
  *  name — and `label` is that name alone, so a caller can mark it authored (`data-i18n-authored`) while the
  *  interface words around it stay translatable. A route on a named engine names that engine by its saved label
- *  (`engines`: the OUROBOROS_ENGINE_CONNECTIONS rows). No read starts here. */
+ *  (`engines`: the OUROBOROS_ENGINE_CONNECTIONS rows). What names a key, an account or a computer is one phrase
+ *  (`fmt`). No read starts here. */
 export function routeWords(value, { local = false, account = '', follows = 'Main', modelSources = [], engines = [], connections = [] } = {}) {
     if (local) return { name: 'Local model', source: 'On this computer', mark: '', label: '' };
     const { source, model } = parseModelSource(value);
@@ -163,19 +164,20 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     if (source.startsWith('remote:')) {
         const [, engine, harness] = source.split(':');
         const where = (engines || []).find((row) => row?.name === engine)?.label || engine;
-        return { name: shortModel(model), mark: harness, label: '', source: `On ${where} · ${sourcePresentation(harness, []).label} subscription · `
-            + `${account ? `account ${account}` : 'its accounts in turn'}` };
+        return { name: shortModel(model), mark: harness, label: '', source: fmt(`On {computer} · {source} subscription · ${account ? 'account {account}' : 'its accounts in turn'}`,
+            { computer: where, source: sourcePresentation(harness, []).label, account }) };
     }
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
-    const kind = source.split('@')[0];
+    const kind = source.split('@')[0], own = kimiPayment(source, connections) && apiBareLabel(source, {}, connections);
     if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: kimiPayment(source, connections) ? apiProviderLabel(source, {}, connections)  // its label says what pays
-            : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
+        // A Kimi key's label says what pays after its name.
+        source: own ? fmt(`{key}${apiProviderLabel(source, {}, connections).slice(own.length)}`, { key: own }) : source.includes('@')
+            ? fmt('{provider} ({key}) · by API key', { provider: API_PROVIDER_LABELS[kind] || kind, key: source.split('@')[1] }) : `${API_PROVIDER_LABELS[kind] || kind} · by API key` };
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
     const label = sourcePresentation(harness, modelSources).label;
     return { name: shortModel(model), mark: harness, label,
-        source: `${label} subscription · ${account ? `account ${account}` : 'your accounts in turn'}` };
+        source: `${label} ${account ? fmt('subscription · account {account}', { account }) : 'subscription · your accounts in turn'}` };
 }
 
 // The mark of the source a route goes through: a subscription's program's (harness_presentation.sourcePresentation:

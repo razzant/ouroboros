@@ -1,4 +1,5 @@
 import { apiFetch } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { safeExternalUrl } from './utils.js';
 export { renderSafeField, collectSafeFieldValues, normalizeTone, setInlineStatus } from './ui_primitives.js';
 // Cycle note: toast.js imports from this module too. Both edges only call the
@@ -91,7 +92,7 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
     }
     // A desktop shell with neither file method (a launcher older than both): the shell's interceptor would copy the link
     // for window.open, answering through the page. The same handoff here answers through the caller's own notice.
-    if (api) return bridgeRefusalFallback(url, new Error('Desktop file opening is unavailable'), browserUrl, toast);
+    if (api) return bridgeRefusalFallback(url, new Error(tx('Desktop file opening is unavailable')), browserUrl, toast);
     // True web / non-desktop: open in a new tab. This never navigates the app
     // itself; the browser previews (e.g. PDF) or downloads per its own handling.
     // A launcher-gate compat address is bridge-only — the browser gets the
@@ -111,7 +112,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
         return { ...result, native: true };
     }
     if (api) {
-        return bridgeRefusalFallback(url, new Error('Desktop file download is unavailable'), browserUrl, toast);
+        return bridgeRefusalFallback(url, new Error(tx('Desktop file download is unavailable')), browserUrl, toast);
     }
     // Browser fallback fetches the canonical address when the caller carries
     // both: the compat form depends on the CURRENT file-browser root and may
@@ -119,7 +120,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
     if (streaming) {
         const source = browserUrl || url;
         const response = await apiFetch(source, { ...fetchOptions, method: 'HEAD' });
-        if (!response.ok) throw new Error(`download failed: HTTP ${response.status}`);
+        if (!response.ok) throw new Error(tx(`download failed: HTTP ${response.status}`));
         const link = document.createElement('a');
         Object.assign(link, { href: source, download: filename, rel: 'noopener' });
         document.body.appendChild(link);
@@ -128,7 +129,7 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
         return { ok: true, native: false };
     }
     const resp = await apiFetch(browserUrl || url, fetchOptions);
-    if (!resp.ok) throw new Error(`download failed: HTTP ${resp.status}`);
+    if (!resp.ok) throw new Error(tx(`download failed: HTTP ${resp.status}`));
     const blobUrl = URL.createObjectURL(await resp.blob());
     const link = document.createElement('a');
     Object.assign(link, { href: blobUrl, download: filename, rel: 'noopener' });
@@ -358,7 +359,7 @@ export async function copyTextToClipboard(text, { win = globalThis, doc = global
             return;
         } catch { /* refused or unfocused: the selection path may still be allowed */ }
     }
-    if (!copyBySelection(value, win, doc, anchor)) throw new Error('Clipboard access is unavailable');
+    if (!copyBySelection(value, win, doc, anchor)) throw new Error(tx('Clipboard access is unavailable'));
 }
 
 /**
@@ -377,7 +378,7 @@ export async function copyTextWithToast(text, {
     try {
         await copyTextToClipboard(value, { win, doc });
     } catch (error) {
-        toast(`Could not copy: ${error?.message || error}`, 'error');
+        toast(fmt('Could not copy: {reason}', { reason: error?.message || error }), 'error');
         return false;
     }
     toast(okMessage, 'ok');
@@ -404,7 +405,7 @@ export async function openExternalViaHostBridge(url, {
     win = window, doc = document, from = null, toast = modalNotice(from), api = shellBridgeApi(win),
 } = {}) {
     const target = safeExternalUrl(url);
-    if (target === '#') throw new Error('Unsupported external link');
+    if (target === '#') throw new Error(tx('Unsupported external link'));
     if (api) {
         const result = api.open_external_url ? await api.open_external_url(target) : null;
         if (result?.ok) return { ...result, native: true };
@@ -422,7 +423,7 @@ export async function openExternalViaHostBridge(url, {
         }
     } catch { /* cross-origin parent is not our host */ }
     if (telegramHost && /^https?:/i.test(target)) {
-        if (typeof telegram?.openLink !== 'function') throw new Error('Telegram link opener is not ready; try the link again');
+        if (typeof telegram?.openLink !== 'function') throw new Error(tx('Telegram link opener is not ready; try the link again'));
         telegram.openLink(target);
         return { ok: true, native: false, host: 'telegram' };
     }
@@ -451,13 +452,13 @@ async function routeShellUrl(kind, url, deps) {
             const result = await downloadBlobViaHostBridge(url, filename, { win, doc });
             if (result.unavailable) { toast(result.error, 'warn'); return; }
             if (!result.ok) throw new Error(result.error || 'save failed');
-            toast(`Saved to Downloads: ${result.filename}`, 'ok');
+            toast(fmt('Saved to Downloads: {name}', { name: result.filename }), 'ok');
         }
     } catch (error) {
-        const verb = kind === 'bytes' ? 'save file'
-            : kind === 'file' ? (wantsDownload ? 'download file' : 'open file')
-                : 'open link';
-        toast(`Could not ${verb}: ${error?.message || error}`, 'error');
+        const said = kind === 'bytes' ? 'Could not save file: {reason}'
+            : kind === 'file' ? (wantsDownload ? 'Could not download file: {reason}' : 'Could not open file: {reason}')
+                : 'Could not open link: {reason}';
+        toast(fmt(said, { reason: error?.message || error }), 'error');
     }
 }
 

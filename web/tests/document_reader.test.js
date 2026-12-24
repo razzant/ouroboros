@@ -884,6 +884,8 @@ test('a phone image scene toggles existing chrome without changing the image, wh
         stage.dispatch('click', { detail: 1 });
         assert.deepEqual([head.hidden, dialog.classList.contains('is-scene-chrome-hidden'), images[0].getAttribute('src')],
             [true, true, ARTIFACT_PNG]);
+        // Its heading hidden, the dialog is named by its file: that name is the file's, while the words inside it translate.
+        assert.deepEqual([dialog.getAttribute('aria-label'), dialog.dataset.i18nSkipAttrs], ['chart.png', '']);
         stage.dispatch('pointerdown', { pointerId: 2, pointerType: 'touch', clientX: 20, clientY: 20, isPrimary: true });
         stage.dispatch('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20 });
         stage.dispatch('pointerup', { pointerId: 2, pointerType: 'touch', clientX: 40, clientY: 20, isPrimary: true });

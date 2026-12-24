@@ -11,7 +11,7 @@
 import { fetchJson, withinRequestLifetime } from './api_client.js';
 import { connectorMatchesPlace, failureText, isOwnerBotPair, PLACES_CHANGED_EVENT } from './consciousness_api.js';
 import { fmt, tr } from './i18n.js';
-import { openDashboard, openSkillsFor, statusLine } from './place_sheet.js';
+import { failureStatus, openDashboard, openSkillsFor, statusLine } from './place_sheet.js';
 import { skillIconHtml } from './skill_presentation.js';
 import { escapeHtmlAttr as escapeHtml, grantBlocks } from './utils.js';
 
@@ -23,6 +23,8 @@ export const requestFailureText = (error) => (error?.name === 'StateReadEnded'
     : error?.unreadable
         ? tr('places.error.unreadable', 'Ouroboros returned an unreadable reply.')
         : failureText(error));
+/** The same as a sheet's status line. */
+export const requestFailure = (error, tone = 'error') => failureStatus(error, { text: requestFailureText(error), tone });
 
 const TELEGRAM_BOT_CONNECTOR = 'telegram-bot';
 const TELEGRAM_NATIVE_SKILL = 'telegram';
@@ -733,7 +735,7 @@ export function createTelegramGroupsController({
                 Object.assign(view, latest);
             } catch (error) {
                 if (sheet.closed || activeSignal.aborted || getGen() !== runGen) return;
-                view.status = { text: requestFailureText(error), tone: 'error' };
+                view.status = requestFailure(error);
                 paint();
                 // `/api/places` could be delayed while the native consent read is already possible.
             }
@@ -801,19 +803,19 @@ export function createTelegramGroupsController({
             const code = typeof error?.body?.code === 'string' ? error.body.code : '';
             const observed = error?.body ? parseTelegramGroupFeed(error.body) : null;
             if (status === 409 && okFalse && ['account_changed', 'owner_not_bound', 'connector_unavailable'].includes(code)) {
-                view.status = code === 'account_changed' ? changedBot() : { text: requestFailureText(error), tone: 'warn' };
+                view.status = code === 'account_changed' ? changedBot() : requestFailure(error, 'warn');
                 view.busy = false;
                 await refreshTelegramChoice({ reloadPlaces: true });
                 return;
             }
             if (status === 409 && okFalse && observed && consentUnchanged(observed, pending)) {
                 view.tg.groupFeed = observed;
-                view.status = { text: requestFailureText(error), tone: 'warn' };
+                view.status = requestFailure(error, 'warn');
                 syncSelectedChoices();
                 return;
             }
             if (status === 503 && okFalse && code === 'consent_unknown') {
-                view.status = { text: requestFailureText(error), tone: 'warn' };
+                view.status = requestFailure(error, 'warn');
                 if (observed && observed.state !== 'unavailable') {
                     view.tg.groupFeed = observed;
                     syncSelectedChoices();
@@ -834,13 +836,13 @@ export function createTelegramGroupsController({
                 }
                 if (consentUnchanged(observed, pending)) {
                     view.tg.groupFeed = observed;
-                    view.status = { text: requestFailureText(error), tone: 'error' };
+                    view.status = requestFailure(error);
                     syncSelectedChoices();
                     return;
                 }
             }
             if (status === 400 && okFalse && code === 'invalid') {
-                view.status = { text: requestFailureText(error), tone: 'error' };
+                view.status = requestFailure(error);
                 return;
             }
         } finally {

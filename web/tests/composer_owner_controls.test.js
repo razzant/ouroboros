@@ -13,7 +13,7 @@ import { CHANGE_RULE } from '../modules/capsule.js';
 import { applyHandle, createEffortRangeControl, snapRange } from '../modules/composer_owner_controls.js';
 import { hoverWindow, mount, mountPair, sleep, stubDocument } from './composer_controls_fixture.js';
 import { observeContext } from '../modules/context_observation.js';
-import { applyPayload, currentPayload, translateString } from '../modules/i18n.js';
+import { applyPayload, currentPayload, pendingMisses, setMissTransport, translateString, tx } from '../modules/i18n.js';
 
 test('primary and helper bounds are independent, and helper bounds cannot cross', () => {
     const base = { min: 1, rec: 2, max: 3 };
@@ -622,6 +622,30 @@ const closed = (m) => ({
     label: m.contextHead.getAttribute('aria-label'),
     fact: m.contextHint.querySelector('.ui-hint-fact').hidden ? null
         : [m.contextHint.querySelector('.ui-hint-fact-word').textContent, m.contextHint.querySelector('.ui-hint-fact-text').textContent],
+});
+
+test('the hint\'s sentences are asked for one by one, never the line they stand in, and a refusal in the server\'s words never', async (t) => {
+    const prior = currentPayload();
+    setMissTransport(() => Promise.resolve(null));
+    t.after(() => applyPayload(prior || { language: '', english: true, entries: {} }));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    const m = mountPair();
+    m.controls.syncState({ context_mode: 'max', active_chat_activities: [sent('low'), sent('max', { id: 'work-b', at: '2026-01-05T10:07:00Z' })] });
+    const mixed = closed(m).fact[1];
+    m.controls.syncState({ context_mode: 'max', active_chat_activities: [sent('low')] });
+    const low = closed(m).fact[1], before = pendingMisses();
+    assert.match(mixed, /^Latest requests of works here: Low and Max\. Newest at .+\.$/);
+    assert.match(low, /^Low for now, not Max: .+ beside the history\. Request at .+\.$/);
+    assert.deepEqual([mixed, low].map((line) => tx(line)), [mixed, low]);  // the overlay's own question about each line
+    assert.deepEqual(pendingMisses(), before, 'the line itself is no entry');
+    for (const key of ['Newest at {time}.', 'Request at {time}.', '{mode} for now, not {chosen}: the whole books do not fit beside the history.']) assert.ok(before.includes(key), key);
+    m.answer.value = { ok: false, status: 409, json: async () => ({ error: 'Quill 7 is working here.' }) };
+    await m.choose('low');
+    m.answer.value = { ok: true, json: async () => ({ project_id: 'another-room' }) };
+    await m.choose('low');
+    assert.deepEqual(m.toasts, [['Quill 7 is working here.', 'error'], ['Settings response belongs to another room.', 'error']]);
+    assert.deepEqual(m.asWritten, ['Quill 7 is working here.'], 'the page\'s own sentence still translates');
+    m.controls.destroy();
 });
 
 test('the open Context hint follows a scoped mode label after a partial dictionary update', async () => {

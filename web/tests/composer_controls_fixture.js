@@ -125,6 +125,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     row.appendChild(contextEl);
     const posts = [];
     const toasts = [];
+    const asWritten = [];  // the notices whose words are the server's, which the translator leaves alone
     const refreshes = [];
     const answer = { value: reply || { ok: true } };
     const effortAnswer = { value: null };
@@ -174,7 +175,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
             return response.json ? response : { ...response, json: async () => ({ project_id: projectId, context_mode: body.mode }) };
         },
         saveEffortRange: async (body) => { posts.push(['/api/owner/effort-range', body]); return effortAnswer.value || { project_id: projectId, effort_range: body }; },
-        showToast: (message, tone) => toasts.push([message, tone]),
+        showToast: (message, tone, { translate = true } = {}) => { toasts.push([message, tone]); if (!translate) asWritten.push(message); },
         refreshState: (force) => refreshes.push(force),
     });
     const fire = (node, type, event) => Promise.all((node.listeners.get(type) || []).map((fn) => fn(event)));
@@ -184,7 +185,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     const subStrip = () => subagentsEl.querySelector('.chat-subagents-strip');
     const onSeg = (mode) => ({ closest: (selector) => (selector === '.chat-seg' ? subSeg(mode) : null) });
     return {
-        controls, row, box, doc, contextEl, effortEl, posts, toasts, refreshes, answer, effortAnswer, seg,
+        controls, row, box, doc, contextEl, effortEl, posts, toasts, asWritten, refreshes, answer, effortAnswer, seg,
         modelEl, modelAnswer, tierAnswer, places, modelHead: modelEl.querySelector('.chat-model-head'),
         fire,
         subagentsEl, subagentAnswer, settingsOpened, subSeg, subHead: subagentsEl.querySelector('.chat-subagents-head'),

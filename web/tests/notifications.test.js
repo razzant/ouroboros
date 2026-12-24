@@ -16,6 +16,7 @@ import {
     writeNotifyPrefs,
 } from '../modules/notifications.js';
 import { taskReasonDetail } from '../modules/log_events.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { recordingAudio, settle } from './notification_audio_fixture.js';
 
 const ON = { ...DEFAULT_NOTIFY_PREFS, enabled: true };
@@ -695,6 +696,23 @@ test('denied or missing permission degrades to the in-app surface, never silence
     });
     assert.equal(unsupported.supported(), false);
     assert.equal(unsupported.permission(), 'unsupported');
+});
+
+test('an in-app alert asks the translator for its own words, never for the sender or the message', (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { Settings: { text: 'Настройки' } } });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const alerted = (show_text) => {
+        const fx = notifierFixture({ permission: 'denied', prefs: { ...ON, show_text } });
+        const notice = { role: 'system', system_type: 'skill_notice', source: 'Settings', task_id: '', chat_id: 1, content: 'Notice\nQuill 7 is at the door' };
+        fx.notifier.handleFrame({ ...notice, ts: '1' }, { kind: 'chat', isMain: true });
+        fx.notifier.handleFrame({ ...notice, ts: '2', system_type: 'safety_notice' }, { kind: 'chat', isMain: true });
+        fx.notifier.handleFrame({ ...notice, ts: '3', system_type: 'reminder', source: 'Quill 2' }, { kind: 'chat', isMain: true });
+        return fx.toasts.map((words) => tx(words));  // the overlay's own question about a toast
+    };
+    assert.deepEqual(alerted(true), ['Notice from Settings: Quill 7 is at the door', 'Safety Supervisor: Quill 7 is at the door', 'Reminder from Quill 2: Quill 7 is at the door']);
+    assert.deepEqual(alerted(false), ['Notice from Settings', 'Safety Supervisor', 'Reminder from Quill 2']);
+    assert.deepEqual(pendingMisses().filter((key) => key !== 'code:notify.open'), ['Notice from {author}', 'Safety Supervisor', 'Reminder from {author}']);
 });
 
 test('disabled preferences deliver nothing at all', () => {
