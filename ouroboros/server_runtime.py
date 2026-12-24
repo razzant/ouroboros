@@ -274,24 +274,24 @@ def needs_local_model_autostart(settings: dict) -> bool:
         return False
 
 
-UNREAD_SETTINGS = (
-    "Ouroboros could not read settings.json, so it did not start to work: your limits, model and rules are in that "
-    "file. Repair it or restore a copy of it in the data folder, then restart Ouroboros.")
-
-
 def start_settings(reader) -> tuple[dict, str]:
     """The settings a start goes by, and why no work may begin on them (``""``: it may), from one read. What a person
     chose in a document that is there and cannot be read (access, budget, model, rules, sources of messages) is unknown,
-    and no default is their choice: the defaults answered then only serve the pages."""
+    and no default is their choice: the defaults answered then only serve the pages. The reason names the cause and no
+    path: ``/api/health`` tells it to anybody. The path is in the log."""
     from ouroboros import config
     from ouroboros.settings_integrity import SettingsDocumentUnknown, skill_settings
 
     for _ in range(2):  # a passing refusal (a scanner, a full table of open files) is asked once more
         try:
             return skill_settings(reader, strict=True), ""
-        except SettingsDocumentUnknown:
+        except SettingsDocumentUnknown as exc:
             log.warning("The settings in %s could not be read", config.SETTINGS_PATH, exc_info=True)
-    return skill_settings(reader), UNREAD_SETTINGS
+            cause = getattr(exc.__cause__, "strerror", None) or str(exc.__cause__ or exc)
+    return skill_settings(reader), (
+        f"Ouroboros could not read settings.json ({cause}), so it did not start to work: your limits, model and rules are in "
+        "that file. Repair it or restore a copy of it in the data folder, then restart Ouroboros. If there is no copy, delete "
+        "it, restart and set Ouroboros up again: the keys and the network password were in it too.")
 
 
 def has_startup_ready_provider(settings: dict) -> bool:

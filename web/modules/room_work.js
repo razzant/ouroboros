@@ -20,7 +20,7 @@
 import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
 import { bindContentButton, confirmAndSendRestart, observedCauseOf } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
+import { createStartFailure, startFailureCause, startHeld, startingStatus } from './host_starting_status.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
 import { anchorTaskId } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
@@ -1063,7 +1063,7 @@ export function createRoomWork({
         const latest = stateSnapshots?.latest?.();
         // The failed start the bar says, or the producer says under work words, so the list never says "starting" (U003).
         const cause = startFailureCause({ badge: statusBadge, ready: hostReady(), latest });
-        failure.paint(cause);
+        failure.paint(cause, startHeld(hostBoot()));
         // Only the current complete, supervisor-ready projection over an open socket proves the room has no work
         // (work_status.js reconcileWorkState); a read without the projection, an incomplete one or a failed one (none
         // held) leaves the list unconfirmed.

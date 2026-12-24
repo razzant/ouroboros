@@ -57,7 +57,7 @@ def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
     from functools import partial
 
     from ouroboros import config
-    from ouroboros.server_runtime import UNREAD_SETTINGS, start_settings
+    from ouroboros.server_runtime import start_settings
 
     path, left = tmp_path / "settings.json", [0]
     monkeypatch.setattr(config, "SETTINGS_PATH", path)
@@ -81,7 +81,7 @@ def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
     assert (limits(settings), said, left) == ((5, "light"), "", [0])
     left[0] = 99
     settings, said = start_settings(reader)
-    assert (limits(settings), said) == (limits(defaults), UNREAD_SETTINGS)
+    assert limits(settings) == limits(defaults) and "settings.json (in use)" in said
 
 
 def test_consciousness_local_lane_autostarts_but_is_not_startup_ready():

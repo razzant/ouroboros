@@ -11,6 +11,7 @@ through an explicit event, not by blocking HTTP.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 
@@ -1166,7 +1167,6 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     from starlette.testclient import TestClient
 
     from ouroboros import config, server_liveness
-    from ouroboros.server_runtime import UNREAD_SETTINGS
 
     srv, root = boot_app
     document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
@@ -1185,7 +1185,9 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
     monkeypatch.setattr(srv, "_run_supervisor", lambda *_a, **_kw: pytest.fail("work began on limits nobody chose"))
     with TestClient(srv.app) as client:
         boot = _health(client)["boot"]
-        assert (boot["phase"], boot["error"]) == ("failed", UNREAD_SETTINGS)
+        cause = "Expecting property name" if left == "damaged" else "Permission denied" if os.name == "nt" else "Is a directory"
+        assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
+        assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
         assert client.get("/api/state").json()["supervisor_ready"] is False
         assert client.get("/api/onboarding").status_code == 204
         assert client.get("/onboarding", follow_redirects=False).headers["location"] == "/"
