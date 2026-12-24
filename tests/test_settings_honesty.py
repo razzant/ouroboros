@@ -898,9 +898,9 @@ def test_settings_ui_save_flow_pins():
         assert retired not in shell, retired
     assert "cmd: '/restart'" in (root / "chat_activity.js").read_text(encoding="utf-8")
 
-    # Reviewers are catalog rows marked Reviewer; their editor carries the standing hint.
-    subagents_js = " ".join((root / "subagents_settings.js").read_text(encoding="utf-8").split())
-    assert "a task that is already running keeps the reviewers it started with" in subagents_js
+    # Reviewers are catalog rows marked Reviewer; the list that draws them carries the standing hint.
+    agents_js = " ".join((root / "agents_list_view.js").read_text(encoding="utf-8").split())
+    assert "a task that is already running keeps the reviewers it started with" in agents_js
 
     # A Costs limit is a setting row: a write in flight is its control, disabled and busy; no "Saving…" is drawn.
     costs_js = (root / "costs.js").read_text(encoding="utf-8")
