@@ -510,11 +510,16 @@ def last_forms(snapshot):
 
 def take_last_forms(groups, taken, physical, level, measure, forced):
     for group in groups:
-        if measure(level(taken)) <= physical:
+        current, added = measure(level(taken)), [pair for pair in group if pair not in taken]
+        if current <= physical:
             return
-        forced.update(pair for pair in group if pair not in taken)
-        for pair in group:
+        for pair in added:
             taken.add(pair)
+        forced.update(added)
+        if measure(level(taken)) >= current:  # its one line is no shorter than the few words it would count
+            for pair in added:
+                taken.discard(pair)
+            forced.difference_update(added)
 
 
 def mark_reply_protection(lane1, task, replied=-1, told=()):

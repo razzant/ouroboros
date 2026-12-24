@@ -3,6 +3,7 @@ standing messages, they stand by count beside a reader that returns each of them
 is governed by. Each start here is the one the host sends; no test calls a model or the network."""
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import json
 import re
@@ -98,6 +99,26 @@ def test_hundreds_of_standing_messages_end_no_start_and_each_is_read_by_the_line
     assert {_addr(row) for row in his} <= reached(ctx_for(tmp_path, "reader01"), lines[0])
     assert last["text"] in text and str(row_address(last)["row_sha256"])[:12] in text  # after my last reply: whole
     assert re.search(r"1 lines/45\d sources", text.split("### Physical floor", 1)[1])  # and the floor note counts them
+
+
+def test_a_count_no_shorter_than_the_words_it_replaces_is_given_back(tmp_path, monkeypatch):
+    """One short told message in a Project beside hundreds that stand: its line of count would cost the start its last room."""
+    alpha = install(tmp_path)["alpha"]
+    said(tmp_path, [alpha], 1, month=9, told=True)
+    said(tmp_path, [alpha], 450)
+    captured, _plan, text = start(tmp_path, alpha)
+    assert f"chat {alpha} / 9-0]" in text and "1 messages by count" not in text and "450 earlier rows" in text
+
+    def refused(window):
+        try:
+            start(tmp_path, alpha, window, captured=captured)
+        except cf.MinimumViewUnfit:
+            return True
+        return False
+    windows, every = range(74_000, 80_001), mf.last_forms
+    least = bisect.bisect_left(windows, True, key=lambda window: not refused(window))
+    monkeypatch.setattr(mf, "last_forms", lambda snapshot: ([], *every(snapshot)[1:]))
+    assert 0 < least == bisect.bisect_left(windows, True, key=lambda window: not refused(window)) < len(windows)
 
 
 def test_a_told_message_that_governs_this_work_never_stands_by_count(tmp_path):
