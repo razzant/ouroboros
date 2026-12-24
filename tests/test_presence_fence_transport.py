@@ -371,13 +371,16 @@ def _refusing_agent(cause: str):
         _inspect_acceptance_fence=None, _end_acceptance_fence=None)
 
 
-@pytest.mark.parametrize("cause", ["active", "invalid acceptance fence event"])
-def test_a_refusal_that_is_not_owner_mail_delivers_disclosed(tmp_path, monkeypatch, cause):
+@pytest.mark.parametrize("cause,kind", [
+    ("active", "pooled"), ("invalid acceptance fence event", "pooled"),
+    ("stale_attempt", "presence"), ("stale_attempt", "direct"),  # read by the turn's origin: only queued work is superseded
+])
+def test_a_refusal_that_is_not_owner_mail_delivers_disclosed(tmp_path, monkeypatch, cause, kind):
     from ouroboros import loop
     from ouroboros.loop_delivery import _seal_admission_before_delivery
 
     monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "blocking")
-    tools, limit_ctx, trace = _seal_args(tmp_path, _refusing_agent(cause))
+    tools, limit_ctx, trace = _seal_args(tmp_path, _refusing_agent(cause), kind=kind)
     controls: list = []
     monkeypatch.setattr(loop, "_arm_delivery_control", lambda *_a, **kw: controls.append(kw["control"]))
     assert _seal_admission_before_delivery(tools, limit_ctx, trace) is True
