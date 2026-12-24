@@ -40,7 +40,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Op
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, settled_questions, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -320,10 +320,15 @@ def _write_lines(shown, event_rooms, texts, root):
     for room in event_rooms:
         events.finish_capture(room["events"], texts)
     by_room: Dict[int, tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]] = {}
+    rows: Dict[int, Dict[str, Any]] = {}
+    for item, entry, _author, _earlier in shown:
+        rows.setdefault(id(item), {}).update({sha: texts[sha] for sha in (entry[0]["row_sha256"],) if sha in texts})
+    asked = {room: settled_questions(root, held) for room, held in rows.items()}
     for item, entry, author, earlier in shown:
         # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
         heading = {**author, "label": author["in_room"]} if "in_room" in author else None
-        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
+        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False,
+                          asked=asked[id(item)].get(entry[0]["row_sha256"]))
         if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
             first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
             same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"

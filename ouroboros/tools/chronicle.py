@@ -1,23 +1,11 @@
 """Memory tools over the chronicle: ``chronicle_write``, ``memory_read``, ``memory_mark``.
 
-The mind writes its own records; the host signs them (``focus_signature``) and
-expands what a page covers. A page names a range of its room (``from``/``to``
-row addresses), the room's open rows up to an address (``to`` alone: the rows
-the view counts as open, ``memory_inventory.open_room_rows``, so what pages
-already seal and what came after stay out) or a set of tasks; the host turns
-that request into the exact SET of the room's rows BEFORE the publication
-lock (the lock is not re-entrant
-and reading the chain needs none), adds the room's notes of those tasks,
-counts each row's source class, stamps every covered task with the host's own
-facts and verifies the quotes the writer chose. A refusal names the current
-revision or room head and the conflicting ids, never their text.
+The mind writes its own records; the host signs them (``focus_signature``), expands
+what a page covers, stamps its tasks and checks its quotes (``tools.chronicle_coverage``).
+A refusal names the current revision or room head and the conflicting ids, never
+their text. What each kind is and claims: ``chronicle_store``.
 
-An ``account`` is the mind's own text connecting experience of several rooms,
-based on exact source versions (``sources``: each ``{id, revision?}``; the host
-freezes the revision read, the body's sha256 and a draft's status then); it seals
-no row, folds nothing and moves no head. A ``selection`` is the mind's separate
-choice of the common view: show the account (``shown``) in place of the records it
-names (``replaces``), or withdraw it. ``memory_read`` of an account names who wrote
+``memory_read`` of an account names who wrote
 it, which versions informed it, what changed in a source since (a later correction,
 a decision, a local fold, a missing record) and how to read each original;
 ``revision`` reads a record as of one of its revisions. The selection's write returns a
@@ -84,9 +72,9 @@ from ouroboros.dialogue_provenance import (memory_row_header, quote_parts, quote
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
-from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, foldable
+from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, foldable, owner_words
 from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
-from ouroboros.memory_view_account import selection_facts, source_change_lines, told_by
+from ouroboros.memory_view_account import kept_quotes, quote_line, selection_facts, source_change_lines, told_by
 from ouroboros.store import StoreError
 from ouroboros.tool_capabilities import result_window, tool_result_limit
 from ouroboros.tool_call_log import chronicle_lead_metadata
@@ -112,7 +100,7 @@ _ROW_ORDER = "stored order"  # chat rows by address (``_read_rows``), whatever o
 def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, Any], room: str, text: str,
                          covers_arg: Dict[str, Any], *, quotes: Iterable[Any] = (), expected_sequence: Optional[int] = None,
                          closes_project: str = "", closure_delivery: str = "", lead_rule: Optional[int] = None,
-                         reader: Any = None,
+                         reader: Any = None, told: Iterable[Any] = (),
                          ) -> Tuple[PublishResult, Dict[str, Any], Dict[str, Any], Dict[str, Any], List[Any]]:
     """Expand a page's covers (``_expand``) and publish it: ``(result, covers, coverage facts, host stamp, the rows read)``, as
     ``chronicle_write(kind='page')`` and ``close_project`` (its closing note, ``closes_project``: the notice it posts
@@ -120,7 +108,8 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A writer's covers
     (``reader``: its tool context, whose reading record is read) keep only the rows and notes it was shown whole or
     read (``memory_coverage.bound``; a delegated writer's, no running work): ``coverage_facts.left_open`` names the
-    rest, and none left is ``NotShown``. Without ``reader`` nothing is bounded (no caller today)."""
+    rest, ``metadata.told`` my human's messages that stay open (it closes those it quotes whole or names in ``told``),
+    and none left is ``NotShown``. Without ``reader`` nothing is bounded (no caller today)."""
     from contextlib import nullcontext
 
     from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
@@ -132,7 +121,8 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
                                       task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
                                       conversation=covers_arg.get("conversation") is True)
         if reader is not None:
-            covers, rows, left = bound(root, record_of(reader), author, room, covers, rows, lineage, opening_refs(reader))
+            covers, rows, left, quotes, spoken = bound(root, record_of(reader), author, room, covers, rows, lineage,
+                                                       opening_refs(reader), quotes, list(told))
             facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
                      **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
                      "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
@@ -151,6 +141,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
                                 metadata={"coverage_facts": facts, "room_label": label,
                                           **({"lead_rule": lead_rule} if lead_rule is not None else {}),
                                           "terminal_after_pos": terminal_after_pos,
+                                          **({"told": spoken} if reader is not None else {}),
                                           **({"closes_project": closes_project, "closure_delivery": closure_delivery}
                                              if closes_project else {})},
                                 quote_resolver=resolver, expected_sequence=expected_sequence)
@@ -164,17 +155,22 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         return _arg_error(ctx, "No page was written: supply covers. " + _page_covers_hint(room))
     try:
         result, covers, facts, stamp, rows = publish_covered_page(root, store, author, room, a["text"],
-                                                            covers_arg, quotes=a["quotes"] or (),
+                                                            covers_arg, quotes=a["quotes"] or (), told=a["told"] or (),
                                                             expected_sequence=a["expected_sequence"],
                                                             reader=ctx, **chronicle_lead_metadata())
     except NotShown as exc:  # a read changes only what is unread: running work stays open even when read
+        said = receipts.told_lines({"metadata": {"told": exc.told}})
+        if said and not exc.left:
+            return _refused(ctx, "only_my_humans_words", "No page was written: covers holds my human's own words alone, and "
+                            "a page seals of them only what it quotes whole or names in told; they stay open. A telling "
+                            "over them is written all the same, beside them", told=said)
         return _refused(ctx, "not_read", "No page was written: a page seals what its author was shown whole or read, "
                         "its own work's rows, and a finished work's rows through its gist when that gist was shown "
                         "whole; no row or note named here can be sealed, and left_open says why for each"
                         + ("; what was not read is read with memory_read(rows=true) (rows) or memory_read(node_id=…) "
                            "(notes)" if set(exc.left) - {RUNNING_LEFT} else "")
                         + "; a delegated writer leaves running work open, read or not, and its notes too",
-                        left_open=exc.left)
+                        left_open=exc.left, told=said)
     except chat_chain.RowAddressError as exc:
         return _refused(ctx, "target_missing", f"a covers bound does not resolve: {exc.resolution.get('status')}. "
                         + _page_covers_hint(room))
@@ -219,10 +215,11 @@ def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
     if room is None or str(room).strip() == "":
         first = store.get(str(members[0]))  # the members' own room unless one is named
         room = first["room_id"] if first else _room(ctx, root, None)
-    resolver = _quote_resolver(root, row_lineage(root))
-    result = store.publish_part(room_id=room, text=a["text"], member_ids=[str(m) for m in members], author=author,
-                                expected_sequence=a["expected_sequence"], quotes=a["quotes"] or (), quote_resolver=resolver,
-                                metadata=chronicle_lead_metadata())
+    lineage, members = row_lineage(root), [str(m) for m in members]
+    *_rows, quotes, told = owner_words(root, author, lineage, quotes=a["quotes"] or (), held=map(store.get, members))
+    result = store.publish_part(room_id=room, text=a["text"], member_ids=members, author=author,
+                                expected_sequence=a["expected_sequence"], quotes=quotes,
+                                quote_resolver=_quote_resolver(root, lineage), metadata={**chronicle_lead_metadata(), "told": told})
     return _published(ctx, result, effect=receipts.fold_receipt(
         result.record, lambda: receipts.part_lines(store, result.record)) if result.ok else None)
 
@@ -261,7 +258,8 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
                             conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     if not several:
         result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
-        return _published(ctx, result, effect=receipts.fold_receipt(
+        about = [store.get(str(a["target_id"]))] if a["accepted"] else ()
+        return _published(ctx, result, about, effect=receipts.fold_receipt(
             result.record, lambda: receipts.decision_lines(store, result.record)) if result.ok else None)
     targets = [store.get(str(target)) for target in several]
     if None in targets:
@@ -273,8 +271,9 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
     if not result.ok:
         return _published(ctx, result)
     written = [each for target in targets for each in store.targeting(target["id"], ("decision",))[-1:]]
-    return _published(ctx, result, decided=[each["target_id"] for each in written], effect=receipts.fold_receipt(
-        result.record, lambda: [line for each in written for line in receipts.decision_lines(store, each)]))
+    return _published(ctx, result, targets if a["accepted"] else (), decided=[each["target_id"] for each in written],
+                      effect=receipts.fold_receipt(result.record, lambda: [
+                          line for each in written for line in receipts.decision_lines(store, each)]))
 
 
 def _write_account(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -312,8 +311,11 @@ def _write_selection(ctx: Any, root: Path, store: ChronicleStore, author: Dict[s
         return _refused(ctx, "not_read", "No selection was written: an account is shown in place of records its author "
                         "wrote in this work or was shown whole or read; read them with memory_read(node_id=…) first",
                         conflict_ids=[item["id"] for item in unread], left={"unread": unread})
-    result = store.select_account(str(a["target_id"]), replaces=[str(r) for r in replaces], author=author,
-                                  reason=str(a["reason"] or ""), shown=shown)
+    account, replaces = store.get(str(a["target_id"])), [str(r) for r in replaces]
+    told = owner_words(root, author, row_lineage(root), quotes=(account or {}).get("quotes") or (),
+                       held=[account, *map(store.get, replaces)])[3] if shown else {}
+    result = store.select_account(str(a["target_id"]), replaces=replaces, author=author, reason=str(a["reason"] or ""),
+                                  shown=shown, metadata={"told": told})
     if not result.ok:
         return _published(ctx, result)
     effect, receipt = receipts.selection_receipt(store, result.record,
@@ -390,7 +392,7 @@ def _chronicle_write(ctx: Any, kind: str = "", room_id: Any = None, text: str = 
                      expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None,
                      accepted: Optional[bool] = None, reason: str = "", sources: Any = None, replaces: Any = None,
                      shown: Optional[bool] = None, over: Any = None, cite: Any = None, accept: Any = None,
-                     target_ids: Any = None) -> str:
+                     target_ids: Any = None, told: Any = None) -> str:
     writer = _WRITERS.get(str(kind or ""))
     if writer is None:
         return _arg_error(ctx, "kind is telling, page, part, note, correction, decision, account or selection")
@@ -404,7 +406,7 @@ def _chronicle_write(ctx: Any, kind: str = "", room_id: Any = None, text: str = 
             "task_id": task_id, "target_id": target_id, "expected_revision": expected_revision,
             "expected_sequence": expected_sequence, "accepted": accepted, "reason": reason, "sources": sources,
             "replaces": replaces, "shown": shown, "over": over, "cite": cite, "accept": accept,
-            "target_ids": target_ids}
+            "target_ids": target_ids, "told": [told] if isinstance(told, str) else told}
     try:
         root = _root(ctx)
         return writer(ctx, root, _activated(root), author, args)
@@ -802,8 +804,8 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
             else "") + str(other.get("reason") or "")
         sections.append(f"{other['kind']} {other['id']} by {memory_inventory.author_byline(other.get('author'))} (seq {other['sequence']}):\n"
                         f"{body}")
-    for quote in record.get("quotes") or []:
-        sections.append(f"quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}")
+    sections += [quote_line(quote).removeprefix("- ") for quote in (*(record.get("quotes") or ()), *kept_quotes(store, record))]
+    sections += receipts.told_lines(record)
     if stamped:  # the host's facts about each covered task, once, after the words; the header counted them
         sections.append(f"host stamp, one line per task ({len(stamped)}):")
     for entry in stamped:
@@ -1194,13 +1196,13 @@ def chronicle_tools() -> List[ToolEntry]:
     room = {"type": "string", "description": "Room address: its chat id as text (1 is Main). Default: this task's own room."}
     address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>, as memory_read or owner_quote_handles prints it."}
     source = {"type": "object", "description": "A retained source reference exactly as a record or reader returned it."}
-    quotes = {"type": "array", "description": "Optional decisive words you cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself.",
+    quotes = {"type": "array", "description": "Optional decisive words you cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself. My human's message quoted whole (line breaks and indent aside) is told by that quote, which then stays in view beside whatever takes this record.",
               "items": {"type": "object", "additionalProperties": False, "required": ["address", "text", "speaker"],
                         "properties": {"address": address, "text": string,
                                        "speaker": {"type": "string", "enum": sorted(SPEAKERS)}}}}
     write = {
         "kind": {"type": "string", "enum": ["telling", "page", "part", "note", "correction", "decision", "account", "selection"],
-                 "description": "telling is one text of mine standing in place of what it retells: rows of any rooms and earlier records (over), each still readable by address below it; page seals one or more closed arcs of a room; part folds adjacent records of one lower level (pages, legacy sections or parts); note is a separate record for my future self; correction stands under the record's words wherever the record is shown, signed and dated — it adds and never replaces them, so to say a record anew I write a telling over it; decision lets me accept a helper draft or offer, or withdraw a draft, my own telling, page or part, or a draft I accepted; account is my own text connecting experience of several rooms, based on the exact versions I read (sources) — it seals no row, folds nothing and leaves every source free to be folded or read anew; selection chooses the common view: show an account (shown) in place of the records it names (replaces), or withdraw it."},
+                 "description": "telling is one text of mine standing in place of what it retells: rows of any rooms and earlier records (over), each still readable by address below it; page seals one or more closed arcs of a room; part folds adjacent records of one lower level (pages, legacy sections or parts); note is a separate record for my future self; correction stands under the record's words wherever the record is shown, signed and dated — it adds and never replaces them, so to say a record anew I write a telling over it; decision lets me accept a helper draft or offer, or withdraw a draft, my own telling, page or part, or a draft I accepted; account is my own text over several rooms, based on the exact versions I read (sources), sealing and folding nothing; selection chooses the common view: show an account (shown) in place of the records it names (replaces), or withdraw it."},
         "room_id": room,
         "text": {"type": "string", "description": "The record in my own words. No length limit; it is read back through memory_read pages."},
         "covers": {"type": "object", "additionalProperties": False,
@@ -1213,19 +1215,20 @@ def chronicle_tools() -> List[ToolEntry]:
         "cite": {"type": "array", "items": {"anyOf": [string, {"type": "object"}]},
                  "description": "telling: records I read that inform it and keep their place: ids or {id, revision}."},
         "accept": {"type": "array", "items": string, "description": "telling: helpers' offers taken with it in the same write, with reason."},
+        "told": {"type": "array", "items": string, "description": "telling, page: my human's messages it tells, one by one: the #… that ends a row's address, for rows over or covers reaches; the whole address in a telling without over, closing each wherever it stands. The text says what became of them. One I neither name nor quote whole stays open in their own words, as it should. A card's choice closes only by name. A helper's draft names none."},
         "member_ids": {"type": "array", "items": string, "description": "part: adjacent unfolded records of one kind in one room; default room is theirs."},
         "quotes": quotes,
         "task_id": {"type": "string", "description": "note: the task it belongs to (default: this task)."},
         "target_id": {"type": "string", "description": "correction: the record corrected; decision: the helper's draft or offer, or my own telling, page or part; selection: the account."},
         "target_ids": {"type": "array", "items": string, "description": "decision: several targets with one reason, all or none."},
-        "sources": {"type": "array", "description": "account: the records it is based on, each {id, revision?} (revision: the one I read, as memory_read shows it, and the default) or a bare id. Any telling, page, part, note, legacy record, gap or account of any room; citing one neither seals nor folds it. To incorporate later source corrections, write a new account citing the corrected direct source revisions, then select it; correcting or reselecting an old account leaves its source versions unchanged, and citing it retains its older nested edges. Reporting later source changes does not check whether the account omitted content from the cited version.",
+        "sources": {"type": "array", "description": "account: the records it is based on, each {id, revision?} (revision: the one I read, and the default) or a bare id: any telling, page, part, note, legacy record, gap or account of any room, neither sealed nor folded by it. Later corrections of a source enter only a new account that cites the corrected revisions and is then selected; an old one keeps the versions it froze.",
                     "items": {"anyOf": [string, {"type": "object", "additionalProperties": False, "required": ["id"],
                                                  "properties": {"id": string, "revision": string}}]}},
-        "replaces": {"type": "array", "items": string, "description": "selection: the records of my story the account tells in its place. In views carrying my story their words leave it and their room's page (a replaced part's folded members too); their count and period stay visible, their room's page names the account, their exact IDs remain in the account's memory_read composition and selections, and each stays readable through memory_read. Only my account's words and kept quotes carry what they said; my later corrections of cited sources, and my corrections/rejections of replaced records no cited version holds, stay beside it. Citing a record in sources does not replace it. To supersede an earlier account, include its ID here or withdraw it. Empty shows the account beside everything."},
-        "shown": {"type": "boolean", "description": "selection: true (default) shows the account in the common view, false withdraws it; the latest selection of an account acts."},
+        "replaces": {"type": "array", "items": string, "description": "selection: the records of my story the account tells in its place. Their words leave my story and their room's page (a replaced part's members too); their count and period stay, their room's page names the account, whose memory_read lists their ids, each one read away. My later corrections and rejections of them and my human's whole quotes on them stay beside the account. Citing a record in sources does not replace it. An earlier account is superseded by its id here, or withdrawn. Empty shows the account beside everything."},
+        "shown": {"type": "boolean", "description": "selection: true (default) shows the account, false withdraws it."},
         "expected_revision": {"type": "string", "description": "correction: the target's current revision when it already has a correction (memory_read node_id shows it)."},
         "expected_sequence": {"type": "integer", "minimum": 0, "description": "The room head your text is based on (memory_read room's first line). Required for a part; optional for a page or correction. A newer head is refused with the current head and the newer record ids."},
-        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft or offer (true), or withdraw a draft, my own telling, page or part, or a draft I accepted (false), with my reason. I withdraw its acting part first; the original stays readable, and its rows reopen and what it held is released."},
+        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft or offer (true), or withdraw a draft, my own telling, page or part, or a draft I accepted (false), with my reason and its acting part first; the original stays readable, its rows reopen, what it held is released."},
         "reason": {"type": "string", "description": "decision, selection, or a telling's accept: why."},
     }
     read = {

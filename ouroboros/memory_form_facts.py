@@ -705,8 +705,9 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
         if ident in grouped:
             continue
         form = story_record_form(entry, addressed, leads)
-        if kind == "account" and form == "whole":  # accounts' whole lines ignore F7; no teller line in this receipt
-            tokens = held(("account", id(entry)), lambda: "\n".join(mv._page_lines(entry)))
+        if kind == "account" and form == "whole":  # F7 takes only the quotes it kept; no teller line in this receipt
+            omit = frozenset(quote for quote in quotes if quote.startswith(f"quote:{ident}:"))
+            tokens = held(("account", id(entry), omit), lambda: "\n".join(mv._page_lines(entry, omit)))
         else:
             short = form != "whole"
             padded = prices.quoted_lines(("story record", id(entry), form), lambda omit, quote_sink=None: story_record_lines(
@@ -922,7 +923,7 @@ def holding_lines(held, *, short=False):
         if counts.get("counted_rows"):  # a zero names no omission
             detail.append(f"{counts['counted_rows']} rows by count")
         if kind == "owner words in other rooms":
-            detail.append("whole until I close their conversation with a page")
+            detail.append("each whole until I quote it whole or name it as told")
         kinds.append(f"{kind} {tokens:,}{whole}" + (" (" + "; ".join(detail) + ")" if detail else ""))
     line = HOLDING + ": " + ", ".join(kinds) + "."
     return [line] if short else [line, *(

@@ -22,6 +22,8 @@ from ouroboros.chronicle_quotes import QuoteResolver, QuoteSource
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, source_time_span, verify_quotes
 from ouroboros.chronicle_task_coverage import task_rows
 from ouroboros.dialogue_provenance import quote_parts, row_author
+from ouroboros.memory_fold_receipt import open_messages
+from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 from ouroboros.utils import utc_now_iso
 
@@ -115,8 +117,9 @@ def _not_activated(ctx: Any, exc: _NotActivated) -> str:
                     conflict_ids=list(receipt.get("conflict_ids") or ()))
 
 
-def _published(ctx: Any, result: PublishResult, **extra: Any) -> str:
-    """Saved: the record's address, its revision and sequence. Refused: ids and heads, never text."""
+def _published(ctx: Any, result: PublishResult, about: Iterable[Any] = (), **extra: Any) -> str:
+    """Saved: the record's address, its revision and sequence, then my human's messages open now where it left them
+    (``about``: the drafts a decision accepts), as many as the tool's answer holds. Refused: ids and heads, never text."""
     if not result.ok:
         return _refused(ctx, result.reason, result.detail, current_revision=result.current_revision,
                         current_head=result.current_head, conflict_ids=list(result.conflict_ids))
@@ -124,6 +127,9 @@ def _published(ctx: Any, result: PublishResult, **extra: Any) -> str:
     payload = {"ok": True, "reason": result.reason, "kind": record.get("kind"), "node_id": record.get("id"),
                "room_id": record.get("room_id"), "sequence": record.get("sequence"),
                "revision": result.current_revision, "room_head": result.current_head, **extra}
+    room = tool_result_limit("chronicle_write") - len(json.dumps(payload, ensure_ascii=False)) - 100  # for the list's own keys
+    listed, more = open_messages(_root(ctx), about or [record], room)
+    payload.update(open_messages=listed or None, open_messages_not_listed=more or None)
     return _reply(ctx, {k: v for k, v in payload.items() if v is not None},
                   meta={"chronicle_record_id": str(record.get("id") or ""), "memory_written": True})
 

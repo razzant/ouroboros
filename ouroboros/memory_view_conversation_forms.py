@@ -514,9 +514,10 @@ def drawn_whole(snapshot, gone: Mapping[str, Iterable[str]]) -> Dict[str, List[i
 
 
 def _owing(word) -> bool:
-    """An untold word someone of mine was shown or said: my human's, my reply, or a word an act of mine counted as
-    read (the capture's ``counted`` fact, never its rank: a row without a recorded speaker ranks with the considered)."""
-    return not word.get("again") and bool(word.get("owner_side") or word.get("counted") or (
+    """An untold word someone of mine was shown or said: my reply, or a word an act of mine counted as read (the
+    capture's ``counted`` fact, never its rank: a row without a recorded speaker ranks with the considered). My human's
+    own stand until I tell them (``memory_coverage.owner_words``): no page takes them by its reach, so none is owed."""
+    return not word.get("again") and not word.get("owner_side") and bool(word.get("counted") or (
         word.get("kind") == "ouroboros" and word.get("via") != "own_account"))
 
 
@@ -542,8 +543,8 @@ def _awaiting(room):
 
 
 def owed(groups: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Open conversations holding untold words of my human, mine, or a person's an act of mine counted as read, in an
-    engaged room, overheard ones too (``_owes``); rooms and words nobody was shown carry host facts, not a page debt.
+    """Open conversations holding untold words of mine, or a person's an act of mine counted as read, in an engaged
+    room, overheard ones too (``_owes``); rooms and words nobody was shown carry host facts, not a page debt.
     Oldest open word first (``memory_waiting``'s class)."""
     found = []
     for group in groups:
@@ -562,19 +563,20 @@ def folded_rooms(groups: Iterable[Mapping[str, Any]], gone: Mapping[str, Iterabl
     considered. Unread words, reactions and repeats are host facts wherever they yield: alone (F6w), in their room's
     or conversation's line, or in the window's global count. A group line owes a telling unless that count names the
     room's unread words; past that the room owes one for a yielded word that is not unread, a reaction or a repeat.
-    Standalone host notices, repeats and reactions are host facts too: a room holding only those owes no telling."""
+    Standalone host notices, repeats and reactions are host facts too, and my human's words stand until I tell them: a
+    room holding only those owes no telling."""
     words = {ident.removeprefix("bare:") for ident in gone.get("F6w", ())}
     lined = {g["key"] for g in groups if group_form(g, gone) or g["key"] in gone.get("F6a", ())}
     def needs_telling(group, room):
         in_f6a = group["key"] in gone.get("F6a", ())
         if in_f6a and any(_fold_owing(f) for f in folds(room)):
             return True
-        if all(_kind(word) in ("host", "fixed") for word in room["words"]):
+        if all(_kind(word) in ("host", "fixed", "owner") for word in room["words"]):
             return False
         counted = in_f6a and "unread" in gone.get("F6a", ())
         if group["key"] in lined and not counted:
             return True
-        return any(_kind(word) in ("owner", "told", "untold") and (group["key"] in lined or word["id"] in words)
+        return any(_kind(word) in ("told", "untold") and (group["key"] in lined or word["id"] in words)
                    for word in room["words"])
     return [room for _first, room in sorted(
         (item["first"], item["room_id"]) for group in groups for item in group["rooms"]

@@ -8,6 +8,7 @@ threshold, no verdict, no advice.
 """
 from __future__ import annotations
 
+import json
 from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -38,10 +39,70 @@ def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
     return [UNMARKED] if can and "lead_rule" not in meta else []
 
 
+def told(record: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """What a record made of my human's words (``metadata.told``: ``memory_coverage.owner_words``); {} for none."""
+    return ((record or {}).get("metadata") or {}).get("told") or {}
+
+
+def told_lines(record: Optional[Mapping[str, Any]]) -> List[str]:
+    """My human's messages under a record, from its own fact: how many it quotes whole, names and leaves open, where,
+    then each thing its writer could not see otherwise. A message that stays open is the ordinary state, not a debt."""
+    fact, spans = told(record), told(record).get("open") or {}
+    if not fact:
+        return []
+    count = sum(span["count"] for span in spans.values())
+    lines = [f"my human's messages here: {fact.get('quoted', 0)} quoted whole, {len(fact.get('named') or ())} named as told, "
+             f"{count} open in their own words" + "".join(f"; room {room}: {span['count']}, {span['from']} to {span['to']}"
+                                                          for room, span in spans.items())]
+    if fact.get("unsure"):
+        lines.append(f"the list of my human's accounts could not be read, so messenger rows of {fact['unsure']} people's "
+                     "messages stay open with them")
+    if fact.get("unconfirmed"):
+        lines.append(f"rows of people not confirmed as my human's own words, taken as any row is: {fact['unconfirmed']}")
+    if fact.get("ignored"):
+        lines.append("names that closed nothing: " + "; ".join(f"{name} ({why})" for name, why in fact["ignored"].items()))
+    if fact.get("kept"):
+        lines.append(f"whole quotes of theirs that stay in view beside this record from what it takes: {len(fact['kept'])}")
+    if fact.get("partial"):
+        lines.append("messages of theirs whose last quote in view held only a part, now read by address: " + ", ".join(fact["partial"]))
+    if count:
+        lines.append("a later telling of what became of one closes it wherever it stands: chronicle_write(kind='telling', "
+                     f"text=…, told=['{next(iter(spans.values()))['from']}']), without over; the address is an example")
+    return lines
+
+
+def open_messages(root: Any, records: Iterable[Mapping[str, Any]], room: int) -> Tuple[List[str], int]:
+    """``(lines, how many more)``: my human's messages open now where these records left them, newest first, each by
+    address, size and opening, as many as ``room`` characters of JSON hold. A read that fails never fails the write."""
+    from ouroboros import chat_chain, memory_coverage as coverage
+    from ouroboros.chronicle_import import row_lineage
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.dialogue_provenance import render_row_text
+
+    spans, found, lines = [item for record in records for item in (told(record).get("open") or {}).items()], {}, []
+    try:
+        for where, span in spans:
+            sealed, lineage = ChronicleStore(root).sealed_row_refs(where), row_lineage(root)
+            found.update({address["row_sha256"]: (pos, address, row) for address, row, pos in chat_chain.iter_room_rows(
+                root, where, from_addr=span["from"], to_addr=span["to"])
+                if address["row_sha256"] not in sealed and coverage.whose(row, pos, lineage) in coverage.STAND})
+        for _pos, address, row in sorted(found.values(), key=lambda item: -item[0]):
+            text = render_row_text(row, root=root, addressed=True).strip()
+            line = f"{chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}"
+            room -= len(json.dumps(line, ensure_ascii=False)) + 2
+            if room < 0:
+                break
+            lines.append(line)
+    except Exception as exc:
+        return [f"their openings could not be read back ({type(exc).__name__})"], 0
+    return lines, len(found) - len(lines)
+
+
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
                  close: Callable[[], str] = lambda: CLOSE) -> str:
-    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), the committed
-    record's unmarked fact, then ``close()``, asked after ``build``: what later starts hold and where the effect is read.
+    """The receipt of a saved write: ``build``'s lines (every read the receipt needs happens inside it), what the
+    committed record made of my human's words, its unmarked fact, then ``close()``, asked after ``build``: what later
+    starts hold and where the effect is read.
     A receipt that cannot be read back still answers saved, with the record's id."""
     try:
         lines = build()
@@ -49,7 +110,7 @@ def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[st
         saved = saved or {}
         lines = [f"saved: {saved.get('kind') or 'record'} {saved.get('id')}; the rest of this receipt could not be read "
                  f"back ({type(exc).__name__})"]
-    return "\n".join([*lines, *unmarked_fact(saved or {}), close()])
+    return "\n".join([*lines, *told_lines(saved), *unmarked_fact(saved or {}), close()])
 
 
 def _n(count: int, noun: str) -> str:
@@ -196,10 +257,7 @@ def telling_lines(record: Mapping[str, Any]) -> List[str]:
     lines += _left_lines(over.get("left") or {})
     if facts:
         waiting = facts.get("last_human") or ()
-        lines.append(f"my human's rows among the rows taken: {facts.get('human_rows', 0)}, {facts.get('human_rows_quoted', 0)} "
-                     f"quoted here; human quotes kept on the records taken: {facts.get('record_human_quotes', 0)}, "
-                     f"{facts.get('record_human_quotes_carried', 0)} carried here; marks whose target is under it: "
-                     f"{facts.get('marks', 0)} (they stay in view)"
+        lines.append(f"marks whose target is under it: {facts.get('marks', 0)} (they stay in view)"
                      + (f"; rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}"
                         if waiting else ""))
         unsized = facts.get("unsized", 0)
@@ -277,7 +335,7 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     kind, ident, by = target["kind"], target["id"], draft_signer(target.get("author"))
     head = f"the {kind} {ident} by {by} (it was {prior})"
     if decision.get("accepted"):
-        return [f"accepted: {head} is accepted"]
+        return [f"accepted: {head} is accepted", *told_lines(target)]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
     over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
     # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.

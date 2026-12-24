@@ -1182,9 +1182,9 @@ def _union_period(record: Mapping[str, Any], members: List[Period], *, missing: 
     members = list(members)
     if missing:
         members.append(_UNKNOWN)  # a source not in this chronicle: an incomplete period
-    if any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
-        scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}
-        members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))  # a telling's own rows
+    scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}  # a telling's own rows, or those it left open
+    if "stream_span" in scope or any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
+        members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))
     spans = [period.span for period in members if period.span]
     bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
     span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
@@ -1398,11 +1398,11 @@ def open_segments(root: Any, store: ChronicleStore, room_id: Any, *,
 @dataclass(frozen=True)
 class ShortageFact:
     """What a task's view showed only by address, when that asks a writer for a page or a part."""
-    kind: str  # "open_rows" | "narrative" | "other_room"
+    kind: str  # "open_rows" | "narrative" | "other_room": the first of the facts below, which a writer tries in this order
     room_id: str
-    newest_addressed_row: Optional[Dict[str, Any]] = None  # open_rows
-    pointer_records: Tuple[str, ...] = ()  # narrative
-    folded_room: str = ""  # narrative: the room ``other_room`` would name, for a writer that can fold none of them
+    newest_addressed_row: Optional[Dict[str, Any]] = None
+    pointer_records: Tuple[str, ...] = ()
+    folded_room: str = ""
     window_tokens: Optional[int] = None
     mode: str = ""
 
@@ -1419,7 +1419,8 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
     narrative by label or pointer (F4, F5l, F5), names those records, and the window alone took
     them (``by_budget == 0``; an owner-selected mode target is no shortage of the window).
     ``other_room``: neither, but the floor folded the words or the line of a room of my other
-    conversations where my human or I spoke, beyond unread host/window facts (``folded_rooms``).
+    conversations where my human or I spoke, beyond unread host/window facts (``folded_rooms``). The fact keeps
+    what follows its kind too, for a writer that can use nothing of the first (my human's words stand).
     Fact lines (F1), retold pointers (F3) alone, a foreign shape or no fact: ``None``.
     """
     fact = trace.get(VIEW_TRACE_KEY) if isinstance(trace, Mapping) else None
@@ -1433,19 +1434,19 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
     window = floor.get("window_tokens")
     common = {"room_id": str(room), "window_tokens": window if type(window) is int else None,
               "mode": str(floor.get("mode") or "")}
-    newest = floor.get("newest_addressed_row")
-    if steps & _ROW_STEPS and newest is not None:
+    newest, records = None, ()
+    if steps & _ROW_STEPS and floor.get("newest_addressed_row") is not None:
         try:
-            return ShortageFact("open_rows", newest_addressed_row=chat_chain._normalized(newest), **common)
+            newest = chat_chain._normalized(floor["newest_addressed_row"])
         except ValueError:
             pass
     pointers, by_budget, folded = floor.get("pointer_records"), floor.get("by_budget"), floor.get("folded_rooms")
     folded = folded[0] if isinstance(folded, (list, tuple)) and folded and isinstance(folded[0], str) and folded[0].strip() else ""
     if steps & _NARRATIVE_STEPS and type(by_budget) is int and by_budget == 0 and isinstance(pointers, (list, tuple)):
         records = tuple(dict.fromkeys(str(ident) for ident in pointers if isinstance(ident, str) and ident.strip()))
-        if records:
-            return ShortageFact("narrative", pointer_records=records, folded_room=folded, **common)
-    return ShortageFact("other_room", **{**common, "room_id": folded}) if folded else None
+    kind = "open_rows" if newest else "narrative" if records else "other_room" if folded else ""
+    return ShortageFact(kind, newest_addressed_row=newest, pointer_records=records, folded_room=folded, **{
+        **common, "room_id": folded if kind == "other_room" else str(room)}) if kind else None
 
 
 # --- journal changes since an accepted wake -----------------------------------------------------------

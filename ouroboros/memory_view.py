@@ -45,15 +45,15 @@ from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES,
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, memory_row_header, render_memory_row,
                                            render_row_text, stamp_summary, row_class, warm_lineage)
-from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, change_lines, fix_map, page_quote_lines,
-                                         quote_line as quote_line, story_quote_rows as story_quote_rows, told_here, told_here_line,
-                                         told_lines, told_map)
+from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, change_lines, fix_map, kept_quotes,
+                                         page_quote_lines, quote_line as quote_line, story_quote_rows as story_quote_rows,
+                                         told_here, told_here_line, told_lines, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status_runs, retold_runs
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, settled_questions, stored_row_fields
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -437,7 +437,7 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
             "period": _period(period.span, period.note()), **_record_words(record), "floor_order": [period.last, record["sequence"]],
             "status": str(record.get("status") or ""), "signer": draft_signer(record.get("author")),
             "stamp": stamp_summary(record.get("host_stamp")), "fixes": _fixes(store, record, fixes),
-            "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": record.get("quotes") or [],
+            "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": [*(record.get("quotes") or ()), *kept_quotes(store, record)],
             **tellings.facts(record, label, fixes, acceptances)}))
     told = {**told_map([entry for _key, entry in keyed if entry["kind"] == "account"]), **tellings.held(records)}
     ordered = sorted(keyed, key=lambda pair: (1, pair[0][1]) if pair[1]["kind"] in ("page", "telling") else (0, *pair[0]))
@@ -601,9 +601,9 @@ def _row_head(entry: Entry, author: Mapping[str, Any]) -> str:
 
 def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[str, Any]],
             root: pathlib.Path | None = None, *,
-            heading: Optional[Mapping[str, Any]] = None, reaction_excerpt: bool = True) -> Dict[str, Any]:
+            heading: Optional[Mapping[str, Any]] = None, reaction_excerpt: bool = True, asked: Optional[str] = None) -> Dict[str, Any]:
     """A verbatim lane-1 line with the facts its address line needs (head, size, position); my human's side is
-    ``owner_speech``'s. ``heading``: the author as the row's head prints it under a room line that states its
+    ``owner_speech``'s. ``asked``: of a card answer whose question stands here no more (``settled_questions``). ``heading``: the author as the row's head prints it under a room line that states its
     route (``label_under_route``), else ``author``; ``reaction_excerpt``: ``render_memory_row``'s. Only another
     conversation's room sets them (``memory_view_conversations._write_lines``). ``person``: ``recorded_person``."""
     from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
@@ -619,7 +619,8 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     heading = heading or author
     head = _row_head(entry, heading)
     line = (f"{head} (row unreadable by its address)" if row is None else render_memory_row(
-        entry[0], row, author=heading, indent=INDENT, model_reply=True, reaction_excerpt=reaction_excerpt, root=root))
+        entry[0], row, author=heading, indent=INDENT, model_reply=True, reaction_excerpt=reaction_excerpt, root=root,
+        addressed=asked is not None) + (f" [its question: {asked}]" if asked else ""))
     return {**facts, "owner_side": owner_speech(entry[1], author), "person": recorded_person(author),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_text(str(row.get("text") or "")) if row else "",
@@ -745,9 +746,10 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
     from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
     texts = _row_texts(root, needed)
-    notes = _working_notes(root, list(groups))
+    asked, notes = settled_questions(root, texts), _working_notes(root, list(groups))
     lane1 = annotate_unanswered_words(root, coalesce_room_host_items(
-        [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root)) for entry, cls in classed if cls["lane"] == 1],
+        [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root, asked=asked.get(entry[0]["row_sha256"])))
+         for entry, cls in classed if cls["lane"] == 1],
         texts))
     lane2 = []
     for pos, task, loose in order:
@@ -1083,15 +1085,15 @@ def _page_short(entry, gone=(), *, lead=False):
     return "\n".join([_page_label(entry) if lead else _page_pointer(entry), *page_quote_lines(entry, gone, short=True)])
 
 
-def account_run(entry, form, told) -> List[str]:
+def account_run(entry, form, told, gone=()) -> List[str]:
     """An account as the story draws it in ``form``, then the one line of what is told through it (``told`` by teller)."""
-    return story_record_lines(entry, form, (), _page_lines, _page_short) + told_lines(entry["id"], told)
+    return story_record_lines(entry, form, gone, _page_lines, _page_short) + told_lines(entry["id"], told)
 
 
 def _page_lines(entry: Mapping[str, Any], gone=(), *, quote_sink=None) -> List[str]:
     head = f"### {entry['label']} · {entry['period']} · {entry['kind']} {entry['id']}"
     if entry.get("kind") == "account":  # its words, compact composition, and new source changes in full
-        return ["", head, *account_lines(entry)]
+        return ["", head, *account_lines(entry, gone)]
     lines = ["", head, _indented(entry["text"])]
     if quote_sink is None:
         lines.extend(page_quote_lines(entry, gone))
@@ -1276,7 +1278,8 @@ def _story_runs(snapshot, gone, put):
         put(("account heading",), lambda: ["", "### My account across rooms"])
         for entry in accounts:
             form = story_record_form(entry, (), leads)
-            put(("account", id(entry), form), lambda: account_run(entry, form, told), "account", [entry], form)
+            omit = tuple(ident for ident in gone.get("F7", ()) if ident.startswith(f"quote:{entry['id']}:"))  # only kept ones
+            put(("account", id(entry), form, omit), lambda: account_run(entry, form, told, omit), "account", [entry], form)
     if pointers:
         retold_runs(pointers, set(gone.get("F3", ())), put)
     aggregate = [entry for entry in pages if entry['id'] in shown] if gone.get('F5a') else []
