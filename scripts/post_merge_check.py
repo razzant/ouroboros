@@ -551,7 +551,7 @@ def command_growth(args, environ=os.environ, github=None) -> int:
     mode = "approved" if approved else "block"
     _write_json(Path(args.evidence_dir) / "growth.json", {"format": 1, "base": args.base, "head": args.head,
                                                           "mode": mode, "merges": shas, "approved": approved})
-    print(f"post-merge book growth: {mode} ({len(approved)} of {len(shas)} merge(s) approved by the owner)")
+    print(f"post-merge growth: {mode} ({len(approved)} of {len(shas)} merge(s) carry the owner's label)")
     return 0
 
 
@@ -1337,7 +1337,7 @@ def _gates(classification: dict, web: str = "") -> str:
         mode = (f"approved by the owner at {', '.join(_commit(sha, web) for sha in sized['approved'])}"
                 if sized.get("approved") else sized.get("mode") if sized.get("decided")
                 else f"{sized.get('mode')}, as the merges' labels were not read")
-        named.append(f"the size check against {_commit(sized.get('base'), web)} (book growth: {mode}){unchecked['size']}")
+        named.append(f"the size check against {_commit(sized.get('base'), web)} (growth: {mode}){unchecked['size']}")
     return f"Gates: {', '.join(named)}."
 
 

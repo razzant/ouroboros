@@ -2960,7 +2960,7 @@ def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, c
         "selection": {"tier": "selected", "file_count": 3, "available": 40, "node": "success"}}), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path)
     assert red and text.startswith("## Post-merge check on Linux — RED")
-    assert "Gates: ruff F, the size check against `aaaaaaaaaaaa` (book growth: approved by the owner at `111111111111`)." in text
+    assert "Gates: ruff F, the size check against `aaaaaaaaaaaa` (growth: approved by the owner at `111111111111`)." in text
     (tmp_path / "classification.json").write_text(json.dumps({
         "failed": [], "flaky": [], "problems": [], "gates": [],
         "selection": {"tier": "selected", "file_count": 3, "available": 40, "node": "success", "deferred_full": True}}),
@@ -2975,7 +2975,7 @@ def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, c
         "failed": [{"id": "tests/t.py::test_a", "why": "failed in call", "pass": "serial"}], "flaky": [], "problems": [],
         "gates": ["size"], "size": {"base": "a" * 40, "mode": "block", "decided": False}, "selection": {}}), encoding="utf-8")
     text, _ = pmc.render_summary(tmp_path)
-    assert "book growth: block, as the merges' labels were not read) (unchecked)." in text  # the gate never ran
+    assert "(growth: block, as the merges' labels were not read) (unchecked)." in text  # the gate never ran
     assert "A full escalation" not in text and "none on this leg" not in text
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)

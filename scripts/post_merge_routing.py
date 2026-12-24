@@ -4,7 +4,8 @@ The `route` step of `.github/workflows/post-merge.yml` (ARCHITECTURE §8) makes 
 through the workflow token (tests pass a fake). Every leg of the check runs on
 one operating system and owns the `post-merge-red` issues of that system: the system is part of an
 issue's key, title and machine block, and a leg extends and closes only its own issues. A block
-that names no system is a Linux one: the check had only its Linux leg before 2026-10-28. Stdlib only.
+that names no system is a Linux one: the check had only its Linux leg before 2026-10-28. Stdlib only, the
+one module of tests/ it takes included.
 
 A red no run could hand over survives as a record, not just an ID. `route` receives the still-owed
 failures of earlier attempts as `prior_failures` — one {head, run, attempt, base, ids} group per
