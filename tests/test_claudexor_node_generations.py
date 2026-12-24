@@ -240,8 +240,8 @@ def test_a_lock_that_cannot_be_taken_is_not_called_another_install(tmp_path, mon
     from ouroboros.llm_claudexor import DAEMON_UNANSWERED_CODES
     pin, _fetches = _fixture(tmp_path, monkeypatch)
     monkeypatch.setattr(platform, "acquire_exclusive_file_lock",
-                        lambda *_args, outcome, **_kwargs: outcome.update(reason="permission"))
-    with pytest.raises(runtime.ClaudexorRuntimeError, match=r"install\.lock cannot be locked \(permission\)") as busy:
+                        lambda *_args, outcome, **_kwargs: outcome.update(reason="unknown", errno=2))
+    with pytest.raises(runtime.ClaudexorRuntimeError, match="no lock can be taken in") as busy:
         runtime.ClaudexorRuntimeManager(pin)._install(pin, node_only=True)
     assert busy.value.code == "runtime_install_lock_failed" and busy.value.code not in DAEMON_UNANSWERED_CODES
 

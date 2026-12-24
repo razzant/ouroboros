@@ -1350,7 +1350,7 @@ class ClaudexorRuntimeManager:
                 return
             if held.get("reason", "contention") != "contention":  # no access, an unreadable name: nobody is installing
                 raise ClaudexorRuntimeError(
-                    "runtime_install_lock_failed", f"{lock_path} cannot be locked ({held['reason']})")
+                    "runtime_install_lock_failed", f"no lock can be taken in {root}; check that this folder is writable")
             raise ClaudexorRuntimeError(
                 "runtime_install_in_progress", "another process is installing the managed runtime")
         self._installing = True
