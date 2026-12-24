@@ -38,7 +38,7 @@ test('a changed ClawHub copy is replaced whole or left: no merge is offered, and
     for (const [answer, mode] of [[true, 'replace'], [false, null], [undefined, null]]) {
         const asked = [];
         assert.equal(await openUpdateDialog({ name: 'weather', update: { version: '2.0', digest: '', author: 'steipete' }, baseKnown: false },
-            { confirm: async (model) => { asked.push(model); return answer; } }), mode);
+            { dialog: async (model) => { asked.push(model); return answer; } }), mode);
         assert.equal(asked[0].title, 'Update weather to v2.0 by steipete?');
         assert.match(asked[0].body, /^The original files of weather aren’t known.* published by steipete\. Your current copy is kept as a backup you can restore\.$/);
         assert.equal(asked[0].confirmLabel, 'Replace this copy', 'nobody is told of changes nobody knows of');

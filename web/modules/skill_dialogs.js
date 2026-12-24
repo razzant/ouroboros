@@ -140,7 +140,7 @@ export function openSkipReviewDialog({ name, sourceName = '', owner = '', permis
  * Astra A03): merge, replace or keep. `editedByOwner`: the host recorded the
  * owner's edit of these files. Resolves the mode or null.
  */
-export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { confirm = openConfirmDialog } = {}) {
+export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
     const v = versionText(update.version) || 'the new version';
     const differ = `differ from ${versionText(installedVersion) || 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ` (your copy says ${versionText(currentVersion)})` : ''}`;
     const lead = !baseKnown
@@ -152,7 +152,7 @@ export function openUpdateDialog({ name, sourceName = '', update = {}, installed
     const replaced = `You get ${v} exactly as published${by}${sourceName ? ` in ${sourceName}` : ''}. Your ${baseKnown ? 'changed version' : 'current copy'} is kept as a backup you can restore.`;
     // A registry's update (it names no digest) is taken whole or not at all: no merge, no release to skip.
     if (update.digest === '') {
-        return confirm({ title, body: `${lead} ${replaced}`, confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
+        return dialog({ title, body: `${lead} ${replaced}`, confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
     }
     return openChoiceDialog({
         title,
