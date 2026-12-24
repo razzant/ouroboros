@@ -53,7 +53,7 @@ export function switchDialog(to, preview) {
         value: [place.label || place.id, place.state === 'silent' ? tr('places.state.silent', 'Silent') : ''].filter(Boolean).join(' · ') }));
     return {
         title: tr(`consciousness.switch.title.${to}`, words.title),
-        body,
+        body, composed: Boolean(preview?.places?.length),  // its sentences name those places: said whole, never a key
         details: rows.length ? { summary: fmt(rows.length === 1 ? 'The place' : 'All {n} places', { n: rows.length }), rows } : null,
         confirmLabel: tr(`consciousness.switch.${to}`, words.act),
         cancelLabel: tr(`consciousness.switch.keep.${to}`, words.keep),

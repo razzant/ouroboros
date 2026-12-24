@@ -110,7 +110,7 @@ export function heardFactWord(fact, labels = null) {
 export const signalLabels = (facts) => Object.fromEntries((Array.isArray(facts) ? facts : [])
     .filter((item) => item && typeof item === 'object' && item.id && item.label).map((item) => [item.id, item.label]));
 
-export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? `added by ${author}` : '');
+export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? fmt('added by {author}', { author }) : '');
 
 /** The row's status word for a stored state; an unknown state says so instead of guessing. */
 export const placeStateWord = (state) => placeStateOf(state)?.word || tr('places.state.unknown', 'state unknown');

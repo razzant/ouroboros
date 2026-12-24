@@ -6,6 +6,7 @@ import test from 'node:test';
 import { switchActionWords, switchDialog, turnConsciousness } from '../modules/consciousness_switch.js';
 import { readSwitchPreview } from '../modules/consciousness_api.js';
 import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const PREVIEW = {
     lines: ['Ouroboros will act only when you write to it.', '3 places will be heard, not answered: Ops, Team and Home.'],
@@ -118,6 +119,22 @@ test('the dialog keeps a place\'s own name out of the page\'s translator', () =>
     assert.match(html, /<dd data-i18n-authored>Ops<\/dd>/);
     assert.match(renderConfirmDialogDetails({ rows: [{ label: 'Cause', value: 'host words' }] }), /<dd>host words<\/dd>/,
         'a host value stays translatable');
+});
+
+test('a question whose sentences name places is said by the host in the interface\'s language, never handed to the translator', async (t) => {
+    const asks = [], previous = globalThis.fetch;
+    globalThis.fetch = async (url) => { asks.push(String(url)); return { ok: true, status: 200, json: async () => ({ lines: ['x'], places: [] }) }; };
+    t.after(() => { globalThis.fetch = previous; });
+    await readSwitchPreview('off');
+    const page = overlayPage(t);
+    await readSwitchPreview('off');
+    assert.deepEqual(asks, ['/api/consciousness?switch=off', '/api/consciousness?switch=off&localized=1'], 'another language asks the host for its own words');
+    const dialog = switchDialog('off', { lines: ['1 place will be heard, not answered: Quill.'], places: [{ id: 'q', label: 'Settings', state: 'silent', people: 3 }] });
+    assert.equal(dialog.composed, true, 'confirm_dialog.js keeps the overlay off a composed body, its labels and its button');
+    const root = page.draw(renderConfirmDialogDetails(dialog.details, dialog.composed));
+    assert.equal(root.querySelector('dd').textContent, 'Settings · Silent', 'a place may be called Settings');
+    assert.ok(page.asked().includes('{n} people') && !page.asked().some((key) => /Quill|Settings/.test(key)));
+    assert.equal(switchDialog('off', { lines: ['Its places will be heard.'], places: null }).composed, false, 'a sentence that names no place stays the page\'s');
 });
 
 
