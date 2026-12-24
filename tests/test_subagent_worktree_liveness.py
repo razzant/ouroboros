@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -700,7 +701,7 @@ def test_a_stopped_parked_helpers_session_ends_before_its_folder_is_saved(world,
             engine.state = "cancelled"
 
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: engine)
-    monkeypatch.setattr(ended_work_helpers.time, "sleep", sleep)
+    monkeypatch.setattr(ended_work_helpers, "time", SimpleNamespace(sleep=sleep))  # this wait alone
     acting = dict(workspace_root=str(path), workspace_mode="self_worktree", parent_task_id="parent", root_task_id="parent",
                   delegation_role="subagent",
                   task_constraint=dict(mode="acting_subagent", surface="self_worktree", write_root=str(path),
