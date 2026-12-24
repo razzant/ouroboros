@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any
 
+from ouroboros.owner_commands import read_command
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.process_logging import RecordHandoff
 
@@ -29,15 +30,6 @@ _PANIC_INPUTS: dict = {}  # a data folder's pinned path (``panic_root``) -> its 
 _PANIC_ROOTS: dict = {}  # a data folder's spelling -> its real path, pinned before any request is served
 _PANIC_INPUTS_LOCK = threading.Lock()
 _PANIC_PUBLISHED = threading.Condition(_PANIC_INPUTS_LOCK)  # wakes an acknowledgement asking before its publication
-
-
-def owner_chat_command(text: object) -> str:
-    """The host command selected by these words, or "" for dialogue. This grants no authority."""
-    lowered = str(text).strip().lower()
-    for command in ("/panic", "/restart", "/evolve", "/bg", "/status"):
-        if lowered.startswith(command):
-            return command  # Preserve the legacy prefixes; /review alone has a separator rule.
-    return "/review" if lowered == "/review" or lowered.startswith("/review ") else ""
 
 
 class _PanicInput:
@@ -266,7 +258,7 @@ def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) ->
     import threading
 
     callback = callback or getattr(bridge, "startup_owner_command", None)
-    if text.strip().lower() != "/restart" or not callable(callback):
+    if read_command(text).name != "/restart" or not callable(callback):
         bridge.enqueue_local_message(text, **message)
         return
     from supervisor.message_bus import send_with_budget
@@ -344,7 +336,7 @@ class PanicIngress:
         """``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
         bound to this door's own folder; a press for another one takes that folder to it (``stop(folder)``), so its
         input, its stop and its controls keep one (#5015)."""
-        if self._stop is None or not str(text).strip().lower().startswith("/panic"):
+        if self._stop is None or read_command(text).name != "/panic":
             return False
         root = self._data_dir if data_dir is None else pathlib.Path(data_dir)
         stop = self._stop if root == self._data_dir else lambda: self._stop(root)

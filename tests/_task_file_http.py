@@ -36,5 +36,5 @@ def use_cli_http(monkeypatch, http):
             raise HTTPError(url, response.status_code, response.reason_phrase, response.headers, stream)
         return addinfourl(stream, response.headers, url, response.status_code)
 
-    monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(cli, "open_url", urlopen)
     return cli.OuroborosHTTPClient("http://testserver"), requests

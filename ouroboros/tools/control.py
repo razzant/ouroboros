@@ -496,8 +496,8 @@ def get_tools() -> List[ToolEntry]:
                            "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
                            "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
-                           "Use forward_to_worker for messages inside your task tree. "
-                           "Presence can address work of its own binding only.",
+                           "The host signs it: your work, room, who began it. "
+                           "Use forward_to_worker for messages inside your task tree.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string", "description": "Work to receive the message."},
                 "note": {"type": "string", "default": "", "description": "Your own words and context."},

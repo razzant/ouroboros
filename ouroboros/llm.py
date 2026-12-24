@@ -118,7 +118,6 @@ from ouroboros.request_wire_recovery import (
     request_wire_scoped,
 )
 from ouroboros.request_wire_recovery import resolve_temperature_hint
-from ouroboros.transport_custody import is_loopback_base_url  # noqa: F401
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS  # noqa: F401 -- historical public import surface
 from ouroboros.usage_accounting import (
     AttemptRequest,  # noqa: F401

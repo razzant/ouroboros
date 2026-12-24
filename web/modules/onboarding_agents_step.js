@@ -11,7 +11,6 @@ import { fmt } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import {
     ALLOW_EMPTY_REVIEW_POOL,
-    availableSubagentsEditorHost,
     createAvailableSubagentsEditor,
 } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
@@ -30,37 +29,6 @@ const LOGIN_RELEASE_RETRY_MS = 600;
 
 // A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
 // it stands for a draft edited while it was out, and only a status change or Retry asks again.
-
-// The three rungs, in the owner's own logic. `tone` is the one-word verdict the
-// eye lands on first; `title` is the action; `body` is the honest consequence.
-export const VALUE_LADDER = [
-    {
-        tone: 'Runs',
-        title: 'One Codex subscription',
-        body: 'Run models and agents without an API key. Codex is the recommended starting point.',
-    },
-    {
-        tone: 'Better',
-        title: 'Add API keys or other agents',
-        body: 'API keys and local models work on their own or alongside subscriptions. '
-            + 'Claude Code, Cursor, and Antigravity connect as agents; Claude Code can also supply model roles '
-            + 'once you turn that on in Settings › Accounts and keys.',
-    },
-    {
-        tone: 'Best',
-        title: 'Add several accounts',
-        body: 'They rotate on their own. When one account’s window is spent, the '
-            + 'next compatible account can pick the work up. A pinned role waits for its account.',
-    },
-];
-
-export const LADDER_FOOTNOTE =
-    'Riding a plan is not free — it moves that work onto a subscription you already '
-    + 'pay for instead of adding per-call API charges. What moves is exactly what you '
-    + 'route: commit, plan, skill and result reviews all take their reviewers from the review pool '
-    + '(the rows marked Reviewer), so an all-subscription pool puts each review on the subscription; '
-    + 'Settings → Agents shows what one review by each API row actually cost (a wave costs the reviewers '
-    + 'it asks), and a session spends minutes of your window per review instead.';
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -475,78 +443,8 @@ export function subagentPreviewStatusSignature(view, snapshot) {
 }
 
 // ---------------------------------------------------------------------------
-// The rotation diagram: ONE static SVG, no script, no animation.
-// ---------------------------------------------------------------------------
-
-// Ids are page-unique by prefix: a duplicate marker id silently repaints someone else's arrows.
-const ARROW_ID = 'ouro-agents-rotation-arrow';
-
-export function rotationDiagramSvg() {
-    // Top to bottom in one glance: the API/local source runs the main agent, the stack of agent accounts runs subagents (and
-    // eligible plans run reviews), and both feed the one Ouroboros in the middle. The cycle glyph beside the stack plus its
-    // caption say what rotation MEANS — "one window spent, the next takes over". Stacked rather than side-by-side because the
-    // figure lives in a ~360px column (a wide composition scaled its labels past reading); the space is authored at roughly the
-    // rendered width, so 12px CSS text lands at 12px on screen, and strokes are `currentColor`, the accent spent once on the point.
-    return `
-<svg class="agents-rotation-svg" viewBox="0 0 360 200" role="presentation" aria-hidden="true" focusable="false">
-  <defs>
-    <marker id="${ARROW_ID}" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path class="agents-rotation-fill" d="M0 1 L7 4 L0 7 Z"></path>
-    </marker>
-  </defs>
-  <g class="agents-rotation-ink">
-    <rect x="2" y="0" width="356" height="38" rx="9"></rect>
-    <text x="16" y="17">API key or local model</text>
-    <text x="16" y="32" class="agents-rotation-sub">runs the main agent</text>
-
-    <path d="M180 40 V58" marker-end="url(#${ARROW_ID})"></path>
-
-    <rect x="2" y="62" width="356" height="40" rx="11" class="agents-rotation-core"></rect>
-    <text x="180" y="80" text-anchor="middle" class="agents-rotation-core-label">Ouroboros</text>
-    <text x="180" y="95" text-anchor="middle" class="agents-rotation-sub">one agent, one budget</text>
-
-    <path d="M180 122 V104" marker-end="url(#${ARROW_ID})"></path>
-
-    <rect x="2" y="124" width="356" height="76" rx="9" class="agents-rotation-group"></rect>
-    <text x="16" y="142">Agent plans</text>
-    <text x="16" y="157" class="agents-rotation-sub">run subagents · eligible plans run reviews</text>
-    <rect x="16" y="163" width="102" height="15" rx="5"></rect>
-    <text x="24" y="175" class="agents-rotation-sub">Account 1</text>
-    <rect x="16" y="181" width="102" height="15" rx="5"></rect>
-    <text x="24" y="193" class="agents-rotation-sub">Account 2</text>
-
-    <path d="M146 167 a13 13 0 1 1 -10 21" marker-end="url(#${ARROW_ID})"></path>
-
-    <text x="182" y="175" class="agents-rotation-sub">one window spent —</text>
-    <text x="182" y="191" class="agents-rotation-sub">the next takes over</text>
-  </g>
-</svg>`;
-}
-
-// ---------------------------------------------------------------------------
 // View.
 // ---------------------------------------------------------------------------
-
-// A short viewport drops the ARTWORK (web/onboarding.css), whose every fact is
-// in this text anyway; the ladder's own words stay at every size.
-export function ladderHtml() {
-    const rungs = VALUE_LADDER.map((rung) => `
-        <li class="agent-rung">
-            <span class="agent-rung-tone">${escapeHtml(rung.tone)}</span>
-            <span class="agent-rung-text">
-                <span class="agent-rung-title">${escapeHtml(rung.title)}</span>
-                <span class="agent-rung-body">${escapeHtml(rung.body)}</span>
-            </span>
-        </li>
-    `).join('');
-    return `
-        <div class="agent-ladder-layout">
-            <ol class="agent-ladder">${rungs}</ol>
-            <figure class="agents-rotation-figure">${rotationDiagramSvg()}</figure>
-        </div>
-        <div class="agent-ladder-note">${escapeHtml(LADDER_FOOTNOTE)}</div>
-    `;
-}
 
 export function familyRowHtml(family, { status, connected = false, connectable = true, program = '', missing = null, profile = '', choices = null, picked = '', newAccount = false, models = false }) {
     // Equivalent rows (docs/DESIGN.md §6): only status text and action differ; a missing program is said and its press installs it first.
@@ -628,14 +526,10 @@ export function familyListHtml(snapshot, {
     }).join('') + others;
 }
 
-export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
+export function agentsStepHtml() {
     // The static skeleton. Everything that moves (family rows, the service note, the outcome
     // sentence) is patched in place afterwards, so a status tick never rebuilds the login card.
     return `
-        ${compact ? '' : `<div class="panel-card agent-ladder-card">
-            <h3>What an agent plan changes</h3>
-            ${ladderHtml()}
-        </div>`}
         <div class="panel-card" id="agents-accounts">
             <h3>Subscriptions</h3>
             <div id="agents-status-note" class="agent-service-note" hidden></div>
@@ -644,14 +538,6 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
             <div id="agents-login-host"></div>
             <div id="agents-outcome" class="agent-outcome"></div>
         </div>
-        ${showRoster ? `<div class="panel-card" id="agents-available-subagents-card">
-            <h3>Available subagents</h3>
-            <div class="agent-ladder-note">
-                This generated draft is what Ouroboros will see. Describe when each numbered
-                subagent is useful, then adjust its route, model, effort, or account pin if needed.
-            </div>
-            ${availableSubagentsEditorHost('onboarding-available-subagents')}
-        </div>` : ''}
     `;
 }
 

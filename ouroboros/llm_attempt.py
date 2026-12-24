@@ -29,6 +29,7 @@ from ouroboros._usage_response import (
 )
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, size_refusal
 from ouroboros.llm_helper_window import _helper_attempt_context, helper_context_for, priced_for, recipient_scope
+from ouroboros.loopback_http import is_loopback_base_url
 from ouroboros.opencode_go import is_go_chat_route
 from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catalog and native send builders
     apply_processing_preference, attempt_pricing_fields, processing_transport_modes, provider_reported_cost_only,
@@ -38,9 +39,8 @@ from ouroboros.request_wire_contract import physical_candidate_bytes as _canonic
 from ouroboros.request_wire_google import google_chat_endpoint
 from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
-    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_loopback_base_url,
-    is_processing_refusal, physical_attempt_tracker, single_physical_send,
-    single_physical_send_active, track_physical_attempts)
+    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_processing_refusal,
+    physical_attempt_tracker, single_physical_send, single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.transcript_prefix import sent_tools
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY

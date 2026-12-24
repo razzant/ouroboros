@@ -46,7 +46,6 @@ from ouroboros.task_results import resolve_task_lineage, validate_task_id
 log = logging.getLogger(__name__)
 
 _REQUEST_ID_MAX = 128
-_COMMENT_MAX = 2000
 _SERVED_FAMILIES = {"quiz", "routing"}
 _KNOWN_FAMILIES = {"quiz", "routing", "interaction"}
 
@@ -437,8 +436,8 @@ async def _close_quiz_decision(root: pathlib.Path, task_id: str, quiz_id: str,
 
     # One tap closes: the owner's words are optional, and their absence records the standard sentence.
     reason = body.get("reason", "")
-    if not isinstance(reason, str) or len(reason) > _COMMENT_MAX:
-        return _refused("a closure reason is text of at most 2000 characters", 400, reason_code="close_reason_invalid")
+    if not isinstance(reason, str):
+        return _refused("a closure reason is text", 400, reason_code="close_reason_invalid")
     if "option_index" in body or "comment" in body:
         return _refused("closure carries a reason, without an answer", 400, reason_code="close_payload_invalid")
     try:
@@ -546,17 +545,8 @@ async def answer_decision(drive_root: pathlib.Path, body: Any, *, source: str = 
     raw_comment = body.get("comment")
     if raw_comment is not None and not isinstance(raw_comment, str):
         return _refused("comment must be a string", 400, reason_code="comment_invalid")
-    # VERBATIM: the owner's exact characters, edges included, reach the
-    # projection and the frame — the only transformations are validation.
+    # VERBATIM and whole, edges included: an answer is my human's message and, like any message, has no length limit.
     comment = raw_comment or ""
-    if len(comment) > _COMMENT_MAX:
-        # VERBATIM contract: the frame signs the comment as the owner's exact
-        # words — refuse instead of silently truncating them.
-        return _refused(
-            f"comment is {len(comment):,} characters (limit {_COMMENT_MAX:,}) — "
-            "shorten it; it is delivered verbatim",
-            400, reason_code="comment_too_long",
-        )
     action = body.get("action", "answer")
     if action not in {"answer", "close", "dismiss"}:
         return _refused("action must be answer, close or dismiss", 400, reason_code="action_invalid")

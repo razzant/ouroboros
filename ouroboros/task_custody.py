@@ -93,6 +93,7 @@ from ouroboros.task_results import load_task_result, validate_task_id, write_tas
 from ouroboros.utils import utc_now_iso
 from ouroboros.owner_mailbox import _mailbox_path, _MAILBOX_DIR as _OWNER_MAILBOX_DIR
 from ouroboros.question_answers import mail_store_key, mail_stores, settle_quiz_mailbox_receipts
+from ouroboros.unanswered_owner_mail import owner_words_closed
 from ouroboros.store import (
     StoreBusy, StoreError, WalIndexRefused, acquisition_budget, prepare_store_move, store_path,
 )
@@ -649,7 +650,7 @@ def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str,
                           basis: Optional[tuple] = None, closed: Optional[Callable[[], bool]] = None) -> None:
     """Same-status write of the custody fields ``fields_for(CURRENT)`` yields for the row-locked CURRENT (never a row
     read earlier): a changed attempt basis aborts, a generation ``closed()`` at the commit retains, and a covered
-    projection writes nothing: no timestamp churn, and no fold of the tree for a swarm receipt only a write changes."""
+    projection writes nothing: no timestamp churn. No swarm receipt reads these fields (``repair_open_receipt``)."""
     wrote = [False]  # the projector's last run produced a patch (the store may run it more than once for one write)
     def project(current: Dict[str, Any], _incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         wrote[0] = False
@@ -661,11 +662,11 @@ def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str,
         wrote[0] = bool(patch)
         return {**patch, "status": current["status"]} if patch else None
 
-    stored = write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
-                               strict_existing_dict=True, _refresh_swarm_receipt=False)
-    if wrote[0]:  # the receipt folds its whole tree: only for a row this write changed
-        from ouroboros.swarm_receipt import refresh_for_task
-        refresh_for_task(canonical_root, stored)
+    write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
+                      strict_existing_dict=True, _refresh_swarm_receipt=False)
+    if wrote[0]:
+        from ouroboros.swarm_receipt import repair_open_receipt
+        repair_open_receipt(canonical_root, task_id)
 
 
 # ------------------------------------------------------------ store view (pure)
@@ -1191,9 +1192,7 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("canonical_not_settled")  # only the DURABLE row settles; a projection is not custody
     if not settled_mailbox_cleanup_allowed(current):
         raise _Retained("post_work_open")
-    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
-
-    if settle_unanswered_owner_words(canonical, task_id, result=current) is None:
+    if not owner_words_closed(canonical, task_id, getattr(live, "words", None), result=current):
         raise _Retained("owner_receipt_owed")  # a declined receipt of words the turn left unanswered: the next pass
     cancelled = cancellation_blocks_child_result(current)
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
@@ -1423,7 +1422,6 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     canonical = spellings[0]
     tid = validate_task_id(task_id)
     from ouroboros import drive_use
-    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
 
     drive = pathlib.Path(drive).resolve(strict=False)
     base = drive.parent if drive.parent.name == tid and drive.name == "data" else drive
@@ -1488,7 +1486,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             raise _Retained("generation_closed")
         # Phase A may have secured a late owner row: close its unanswered words before any observation the move carries into Q.
         for item in prepared:
-            if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
+            if not owner_words_closed(canonical, item["task_id"], getattr(live, "words", None)):
                 raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
         refusal = prepared[0].get("refusal_stamp") if rollback else None
 
@@ -1510,6 +1508,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             with contextlib.ExitStack() as phase_b:
                 if closed():
                     raise _Retained("generation_closed")
+                phase_b.enter_context(getattr(live, "drained", contextlib.nullcontext)(base))  # the serving process's handles there
                 trash = canonical / _TRASH_DIR / f"{tid}-{uuid.uuid4().hex[:12]}"
                 with measured("trash_mkdir"):
                     trash.parent.mkdir(parents=True, exist_ok=True)
@@ -1564,7 +1563,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                     if probe is not None:  # last: no writer of the canonical store waits while a large family's files are compared
                         if hold := probe.recheck(proof, stack.enter_context(drive_use.barrier(canonical))):
                             raise _Retained(hold)
-                    if closed() or not stands():  # the drive itself once more, after the rows
+                    goes_on = getattr(live, "goes_on", lambda: not closed())  # asked of the serving process, where the pass runs apart
+                    if not goes_on() or not stands():  # the drive itself once more, after the rows
                         raise _Retained("generation_closed" if closed() else "drive_occupant_changed")
                     with measured("rename"):
                         os.replace(base, trash)

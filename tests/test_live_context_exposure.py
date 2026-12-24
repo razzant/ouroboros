@@ -299,10 +299,11 @@ def test_a_call_closes_its_own_conversation_over_what_its_adopted_connection_was
         await answered(view, 'whole', delivered())
         assert not record()["pending"]
         assert all(memory_reading.inside(record()["rooms"][room]["read"], row[3]) for row in (before, said, mine))
-        told = await write('tell-2', kind='telling', text='The call: my human counted twelve crates.', over=over)
+        named = [before[0], said[0]]  # my human's two messages, told by this text
+        told = await write('tell-2', kind='telling', text='The call: my human counted twelve crates.', over=over, told=named)
         assert told["ok"] and told["rows"] == 3 and "left" not in told, told
         assert store.get(told["node_id"])["over"]["rooms"] == {room: [before[1], said[1], mine[1]]}
         withdrawn(told)
-        page = await write('page-1', kind='page', text='The call: my human counted twelve crates.', covers={'to': mine[0]})
+        page = await write('page-1', kind='page', text='The call: my human counted twelve crates.', covers={'to': mine[0]}, told=named)
         assert page["ok"] and store.get(page["node_id"])["covers"]["rows"] == [before[1], said[1], mine[1]], page
     asyncio.run(run())

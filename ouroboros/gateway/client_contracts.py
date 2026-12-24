@@ -820,6 +820,13 @@ class PlaceOwnerAccountRequest(TypedDict):
     account_id: NotRequired[str]
 
 
+class PlaceOwnerAccountRemoval(TypedDict):
+    """One listed confirmation: send the account_id the place lists it with; omitted, the place's account."""
+
+    platform_actor_id: str
+    account_id: NotRequired[str]
+
+
 class PlaceUpdateRequest(TypedDict, total=False):
     """Atomic owner choices. Send a nonempty body; expected_revision compares before writing."""
 
@@ -830,7 +837,7 @@ class PlaceUpdateRequest(TypedDict, total=False):
     working_folder: str
     model: str
     confirm_owner_account: PlaceOwnerAccountRequest
-    revoke_owner_account: str
+    revoke_owner_account: Union[str, PlaceOwnerAccountRemoval]  # a bare id: its confirmation for the place's account
     peer: Dict[str, bool]  # a linked Ouroboros's {mine, may_start}: my human's door only
     circle_id: str  # "" takes it out of its circle
     description: str  # "" clears it

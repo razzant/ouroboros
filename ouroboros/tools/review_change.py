@@ -1250,8 +1250,12 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
             if rejoin is not None:
                 wave = _rejoin_wave(ctx, wave, rejoin)
             else:
-                prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions,
-                                      legacy_key=wave.legacy_reuse_key, owner_task=task_id)
+                try:
+                    prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions,
+                                          legacy_key=wave.legacy_reuse_key, owner_task=task_id)
+                except (OSError, ValueError) as exc:  # this review may be paid already, in a record nobody can read now
+                    raise ReviewChangeArgumentError(str(exc) if isinstance(exc, ValueError) else (
+                        f"The review records could not be read; no review was sent: {exc}")) from exc
                 if prior is not None:
                     from ouroboros.tools.review_collection import reference_lineage
 

@@ -453,9 +453,9 @@ def assert_current_consumers(case, task, expected_status, *, expected_path="", o
         assert public["status"] == row["status"]
         if expected_status == "failed":
             with pytest.raises(cli.PatchCLIError):
-                cli._patch_from_result(reader, "native", public, strict=False)
+                cli._patch_bytes_from_result(reader, "native", public, strict=False)
         else:
-            assert expected_path in cli._patch_from_result(reader, "native", public, strict=True)
+            assert expected_path.encode() in cli._patch_bytes_from_result(reader, "native", public, strict=True)
             assert expected_path in comparison
         for path, content in dict(old_bytes).items():
             relpath = Path(path).relative_to(headless.task_artifacts_dir(data, "native")).as_posix()

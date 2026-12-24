@@ -153,7 +153,16 @@ jobs:
         timeout-minutes: 300  # inside the job's, so that the evidence of a run cut here is still kept
         run: |
           set -f  # a name with a bracket or a star is a name
-          python scripts/run_tests.py --whose --defer-full --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
+          # These compare the text of the runtime's sources with a list, so no import leads the selection to them. Of the 58
+          # merges that broke something from 14 to 23 December, 6 broke one of them, seen only after the merge (owner's choice,
+          # 2026-12-24). The text is the same on every system, so one asks: two minutes there, three and a half more on Windows.
+          beside=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            beside=(--test-reason "it reads the runtime's sources as text, so no import leads to it"
+                    --extra-test tests/test_module_handle_extraction.py --extra-test tests/test_code_shape_facts.py
+                    --extra-test tests/test_persistence_inventory.py)
+          fi
+          python scripts/run_tests.py --whose --defer-full "${beside[@]}" --base "$BASE" --evidence-dir "$RUNNER_TEMP/change-check" $TESTS
       - name: Run the change's screens; what is red runs again, then on the starting commit
         if: ${{ matrix.leg == 'screens' }}
         timeout-minutes: 300

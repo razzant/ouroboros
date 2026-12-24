@@ -192,7 +192,7 @@ export function noteEpisodeFacts(previous = {}, row = {}) {
     if (terminal && (row?.outcome_axes || row?.task_terminal_status || row?.status)) {
         next.phase = taskTerminalPhase(row);
         // A code no sentence describes yet rides beside its neutral cause, for the expanded card (owner 2A).
-        const cause = taskReasonDetail(row);
+        const cause = taskReasonDetail(row, [], { includeDetails: false });
         if (cause || row.reason_code || row.outcome_axes?.execution) Object.assign(next, { cause, codes: taskReasonCodes(row) });
         else next.cause ||= '';
     }

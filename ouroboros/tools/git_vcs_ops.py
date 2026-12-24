@@ -2,7 +2,7 @@
 
 ``vcs_read`` calls the status and diff handlers here. ``git`` re-exports these
 operations and supplies their shared command, lock and policy bindings.
-Displayed diffs use the bytes runner, and parsed output uses ``run_cmd``.
+Displayed status and diffs use the bytes runner, and parsed output uses ``run_cmd``.
 """
 
 from __future__ import annotations
@@ -54,12 +54,13 @@ def _git_display_text(cmd: List[str], repo_dir: pathlib.Path) -> tuple[str, str]
 
     Git writes bytes, not one file's text: the combined diff of an unmerged path
     cuts its hunk-header context at a byte count, even through a character of a
-    valid UTF-8 file. Strict UTF-8 comes first, so valid output reads as
-    ``run_cmd`` returned it under a UTF-8 locale (text-mode newlines, stripped).
+    valid UTF-8 file. Strict UTF-8 comes first, with text-mode newlines.
     Otherwise the bytes that are not UTF-8 become backslash escapes and the note
     discloses them, the policy of ``capture_staged_diff``; the caller appends the
-    note after any ``max_chars`` cut. Like ``run_cmd``, it uses the shared Git
-    environment and failure text, with no timeout; filters run in the work's own domain.
+    note after any ``max_chars`` cut. Only the final newlines go: a porcelain row's
+    first column can be a space, which says the change is not staged. Like
+    ``run_cmd``, it uses the shared Git environment and failure text, with no
+    timeout; filters run in the work's own domain.
     """
 
     def decode(raw: bytes) -> tuple[str, bool]:
@@ -77,7 +78,7 @@ def _git_display_text(cmd: List[str], repo_dir: pathlib.Path) -> tuple[str, str]
         raise RuntimeError(
             f"Command failed: {' '.join(cmd)}\n\nSTDOUT:\n{stdout}\n\nSTDERR:\n{stderr}{note}"
         )
-    return stdout.strip(), _NOT_UTF8_NOTE if escaped else ""
+    return stdout.rstrip("\n"), _NOT_UTF8_NOTE if escaped else ""
 
 
 def _vcs_binding(
@@ -138,11 +139,8 @@ def _git_status(
         cmd = ["git", "status", "--porcelain"]
         if relative := _binding_relative_path(ctx, binding, path):
             cmd.extend(["--", relative])  # an ordinary pathspec, as before: globs keep working
-        output = _git().run_cmd(cmd, cwd=binding.repository_path or binding.base_path)
-        return _vcs_result(
-            _limit_git_output(output, max_chars),
-            binding,
-        )
+        output, note = _git_display_text(cmd, binding.repository_path or binding.base_path)
+        return _vcs_result(_limit_git_output(output, max_chars) + note, binding)
     except Exception as e:
         return _publish_git_error(
             ctx,

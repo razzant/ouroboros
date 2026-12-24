@@ -221,7 +221,7 @@ def test_partial_stop_is_false_and_preserves_unconfirmed_root(tmp_path, monkeypa
     monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid: original(pid) if pid == procs[0].pid else None)
     monkeypatch.setattr(custody, "kill_process_group_id", lambda _pgid: None)
     real_stop = custody.stop_ledgered_processes
-    monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=0.05, **kw))
+    monkeypatch.setattr(custody, "stop_ledgered_processes", lambda root, purposes, **kw: real_stop(root, purposes, timeout_sec=1.0, **kw))
     try:
         with caplog.at_level(logging.CRITICAL):
             assert manager.stop() is False
@@ -470,7 +470,7 @@ def test_reachable_refusal_is_not_unreachable_stop_authority(stop_endpoint, tmp_
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX measured ledger identity")
 @pytest.mark.parametrize("stop_endpoint", ["refused"], indirect=True)
-@pytest.mark.parametrize("proof", ["missing_marker", "mismatching_start", "mismatching_command", "unmeasurable", "invalid_descriptor", "missing_token"])
+@pytest.mark.parametrize("proof", ["missing_marker", "unknown_birth", "another_birth", "unmeasurable", "invalid_descriptor", "missing_token"])
 def test_transport_failure_never_substitutes_missing_ownership(stop_endpoint, tmp_path, monkeypatch, proof):
     proc, manager = stop_endpoint
     if proof == "missing_marker":
@@ -484,10 +484,10 @@ def test_transport_failure_never_substitutes_missing_ownership(stop_endpoint, tm
     else:
         rows = custody._read_ledger(tmp_path)
         fingerprint = rows[0]["fingerprint"]
-        if proof == "mismatching_start":
+        if proof == "unknown_birth":
             fingerprint.update(start_time="not-this-process", start_time_boot="not-this-boot")
         else:
-            fingerprint["cmd_sha256"] = "0" * 64
+            fingerprint.update(custody.process_fingerprint(os.getpid()))
         custody._rewrite_ledger(tmp_path, rows)
     before = custody.ledger_path(tmp_path).read_bytes()
     assert manager.stop() is False

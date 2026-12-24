@@ -1352,7 +1352,7 @@ def _read_back(task_id: str, *, drive_root: Optional[pathlib.Path] = None,
 
     if reads is not None:
         if task_id in reads.errors:
-            raise reads.errors[task_id]
+            reads.load(task_id)  # refused again, in the same words
         if task_id not in reads.rows:
             raise ReceiptChanged(task_id)
         state = reads.recheck((task_id,))
