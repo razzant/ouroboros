@@ -48,6 +48,7 @@ _ANY_SEGMENT_EXCLUDE_DIRS = {
     "htmlcov",
     "node_modules",
 }
+_ALSO_PLAIN_FILES = {"appendonlydir", "htmlcov"}  # of these, names a plain file may bear: then it is only a file
 # Yarn keeps the project's own patches, plugins, releases and SDKs beside its machine-local state.
 _YARN_STORES = {"cache", "unplugged", "install-state.gz", "build-state.yml"}
 # Runtime dumps, compiled bytecode and coverage output by the file's own name; generated-output
@@ -90,11 +91,13 @@ def environment_roots(paths: Iterable[str]) -> frozenset[str]:
 def store_folder_reason(rel: str, environments: Iterable[str] = ()) -> str:
     """Why this path is, or lies inside, a folder some tool keeps for itself ("" when it does not). ``environments``:
     ``environment_roots`` of the inventory; a plain file called ``env`` is a file and a project's ``env/`` a folder."""
-    parts = pathlib.PurePosixPath(str(rel).replace("\\", "/")).parts
+    posix = str(rel).replace("\\", "/")
+    parts = pathlib.PurePosixPath(posix).parts
+    folders = len(parts) - (not posix.endswith("/"))
     if parts and parts[0] in _TOP_LEVEL_EXCLUDE_DIRS:
         return _TOP_LEVEL_STORE + parts[0]
     for depth, name in enumerate(parts):
-        if name in _ANY_SEGMENT_EXCLUDE_DIRS:
+        if name in _ANY_SEGMENT_EXCLUDE_DIRS and (depth < folders or name not in _ALSO_PLAIN_FILES):
             return _NESTED_STORE + name
         if name in _YARN_STORES and depth and parts[depth - 1] == ".yarn":
             return f"{_NESTED_STORE}.yarn/{name}"
@@ -133,7 +136,7 @@ def standing_environments(root: pathlib.Path, paths: Iterable[str]) -> frozenset
 def standing_store_reason(root: pathlib.Path, folder: pathlib.Path) -> str:
     """``store_folder_reason`` of a folder that can be looked into."""
     rel = folder.relative_to(root).as_posix()
-    return store_folder_reason(rel) or (store_folder_reason(rel, [rel]) if _is_environment(folder) else "")
+    return store_folder_reason(rel + "/") or (store_folder_reason(rel, [rel]) if _is_environment(folder) else "")
 
 
 def _patch_exclude_reason(rel: str, environments: Iterable[str] = ()) -> str:
@@ -510,7 +513,7 @@ def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retaine
                      f"policy: {'; '.join(names)}. "
                      "If one is a deliverable, recover it from the child workspace or reproduce it.")
     if unapplied:
-        lines.append(f"{len(unapplied)} path(s) left out of apply: {listed(unapplied)}.")
+        lines.append(f"{len(unapplied)} path(s) left out of apply: {'; '.join(unapplied)}.")
     if held:
         action = {"retained": "retained; this call applied and staged none",
                   "applied": "delivered and staged except where marked",

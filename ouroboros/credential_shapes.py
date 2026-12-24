@@ -81,7 +81,7 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
 # ``NAME.env``, each also with a separated tail (``.env.local``, ``.env-prod``, ``prod.env~``, ``prod.env.bak``), the
 # short name also with an environment's word joined (``.envprod``). A name that only begins with those letters
 # (``.envoy.yaml``, ``.environment.yml``) is an ordinary file, and so is source code named after its subject
-# (``app.env.ts``). Examples, templates and type declarations of the format hold no values and are made to be shared:
+# (``app.env.ts``; a shell script is not in that list, it often is the values). Examples, templates and type declarations of the format hold no values and are made to be shared:
 # they end in one of ``ENV_EXAMPLE_SUFFIXES``.
 _ENV_FILE_NAME = re.compile(
     r"\.env(?:s|rc|local|dev|development|prod|production|test|stage|staging)?(?:[^a-z].*)?|.+\.env(?:[^a-z].*)?", re.DOTALL)

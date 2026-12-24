@@ -159,7 +159,12 @@ class RemoteReturn:
     def rows(self, entries):
         """The entries whose bytes come home, with their places in the listing: a file the run created or whose
         content (digest and size) it changed, an unknown preimage counted as changed."""
-        self.environments = environment_roots(row["path"] for row in entries if isinstance(row.get("path"), str))
+        def stands(row):
+            return isinstance(row.get("after"), dict) and row["after"].get("kind") == "file"
+
+        # Markers still there: a run may have emptied an old environment and left its report in that folder.
+        self.environments = environment_roots(
+            row["path"] for row in entries if stands(row) and isinstance(row.get("path"), str))
 
         def order(item):
             size = item[1]["after"].get("sizeBytes")
@@ -167,7 +172,7 @@ class RemoteReturn:
 
         def made(row):
             before, after = row.get("before"), row.get("after")
-            return isinstance(after, dict) and after.get("kind") == "file" and not (
+            return stands(row) and not (
                 isinstance(before, dict) and before.get("kind") == "file"
                 and (before.get("sha256"), before.get("sizeBytes")) == (after.get("sha256"), after.get("sizeBytes")))
 
@@ -353,7 +358,7 @@ def _selected(saved):
     """The captured files the run created or changed (an ``after`` record with no equal ``before`` of its path), and
     the hidden or rule-named ones among them, which stay in the capture."""
     outputs = [row for row in saved.get("file_outputs") or () if isinstance(row, dict) and row.get("side")]
-    environments = environment_roots(row["source_path"] for row in outputs)
+    environments = environment_roots(row["source_path"] for row in outputs if row["side"] == "after")
     before = {row["source_path"]: (row["sha256"], row["size"]) for row in outputs if row["side"] == "before"}
     chosen, kept = [], []
     for row in outputs:

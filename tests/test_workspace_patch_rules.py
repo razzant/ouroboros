@@ -180,9 +180,10 @@ def test_a_folder_is_a_tools_own_by_its_reserved_name_or_its_marker_never_a_look
     repo = _genesis_repo(tmp_path / "repo")
     stores = ("node_modules/pkg/index.js", "src/__pycache__/m.pyc", ".yarn/cache/left-pad.zip", ".yarn/install-state.gz",
               "env311/pyvenv.cfg", "env311/lib/dep.py", "backend/.venv/pyvenv.cfg", "backend/.venv/lib/dep.py",
-              "conda/conda-meta/history", "conda/lib/dep.py", "data/appendonlydir/x.aof", "notes.tmp", "coverage.xml")
+              "conda/conda-meta/history", "conda/lib/dep.py", "data/appendonlydir/x.aof", "htmlcov/index.html", "notes.tmp",
+              "coverage.xml")
     own = ("env/production.yaml", "docs/venv/readme.md", ".yarn/patches/left-pad.patch", ".yarn/releases/yarn.cjs",
-           "src/appendonlydir_reader.py", "tools/.DS_Store_parser.py", "my_coverage.xml", "bin/env")
+           "src/appendonlydir_reader.py", "src/htmlcov", "tools/.DS_Store_parser.py", "my_coverage.xml", "bin/env")
     _files(repo, *stores, *own)
     links = () if os.name == "nt" else ("web/node_modules", ".venv")  # one install linked into a copy is no result
     for link in links:
@@ -191,6 +192,24 @@ def test_a_folder_is_a_tools_own_by_its_reserved_name_or_its_marker_never_a_look
     _patch, manifest = _capture(repo, tmp_path / "artifacts")
     assert set(manifest["untracked_included"]) == set(own)
     assert {row["path"] for row in manifest["untracked_excluded"]} == {*stores, *links}
+
+
+def test_a_report_left_in_an_emptied_environment_comes_home(tmp_path):
+    """An engine's listing also names what the run deleted: a marker that is gone keeps nothing back."""
+    from ouroboros.delegate_folder_results import RemoteReturn, _selected
+
+    def state(text):
+        return {"kind": "file", "sha256": text, "sizeBytes": 3}
+
+    report = {"path": "results/report.csv", "before": None, "after": state("new")}
+    for after, kept in ((None, False), (state("old"), True)):
+        back = RemoteReturn(tmp_path, None)
+        assert back.rows([{"path": "results/pyvenv.cfg", "before": state("old"), "after": after}, report]) == [(1, report)]
+        assert bool(back.kept(report["path"], report["after"])) is kept
+        saved = [{"source_path": "results/pyvenv.cfg", "side": side, "sha256": "old", "size": 3}
+                 for side in ("before", "after")[:2 if after else 1]]
+        chosen, held = _selected({"file_outputs": [*saved, {"source_path": report["path"], "side": "after", "sha256": "new", "size": 3}]})
+        assert bool(held) is kept and bool(chosen) is not kept
 
 
 def test_an_environment_stays_when_git_already_holds_or_ignores_its_marker(tmp_path):

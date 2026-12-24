@@ -764,7 +764,7 @@ def return_ignored(host: Mapping[str, Any], way: Tuple[str, List[str]], top: pat
                            "unreturned": list(split["unplain"]), "settled": [], "adopted": {}}
     eligible, held = split["eligible"], [root.rstrip("/") for root in held if root]
     walked = _walk(host, way, eligible) if eligible else {"state": "listed", "items": [], "partial": {}}
-    environments = environment_roots(row[2] for row in walked["items"])
+    environments = environment_roots(path for kind, _size, path in walked["items"] if kind == "f")
     out["unreturned"] += [owed(entry, None, why) for entry, why in walked["partial"].items()]
     out["settled"] += [entry for entry in eligible if entry.endswith("/") and entry not in walked["partial"]]
     chosen: Dict[str, int] = {}
