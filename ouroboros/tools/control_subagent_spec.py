@@ -126,7 +126,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             # self_worktree (the trap behind the read-only-audit cancel-storm). It is NOT
             # an acting VALID_WRITE_SURFACES member — it normalizes to the omit path.
             "enum": ["read_only", "self_worktree", "external_workspace", "genesis"],
-            "description": "read_only (default) keeps native child/nanny read-only. Which acting surfaces this install allows now stands in Runtime context (mutative_subagent_surfaces).",
+            "description": "read_only (default) keeps native child/nanny read-only. Which acting surfaces are allowed now for my own folder stands in Runtime context (mutative_subagent_surfaces); for another folder self_worktree can differ.",
         },
         "write_root": {"type": "string", "description": "Folder whose files an external_workspace child writes directly, shared: an ordinary folder, or inside Git the worktree root (a subfolder is refused: name it in objective). Omitted: workspace_root, else my own folder; work without a folder gets one new Git tree its helpers share. Never runtime data, including installed skills. Other surfaces ignore it."},
         "directory_strategy": {

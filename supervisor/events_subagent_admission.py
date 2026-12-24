@@ -377,29 +377,29 @@ def _compose_subagent_text(
     if budget:
         depth_remaining = budget.get("depth_remaining")
         flags = []
-        if budget.get("may_delegate") and (depth_remaining is None or depth_remaining > 0):
+        # As ``check_delegation_admission`` reads the rights: with none left, what a child could do is not offered.
+        if budget.get("may_delegate", True) and (depth_remaining is None or depth_remaining > 0):
             flags.append("you MAY delegate further")
-        if budget.get("may_mutate"):
-            flags.append("mutating descendants permitted")
-        # The cap counts every child ever admitted (``control_delegation``): a second one asked for later spends it too.
-        most = budget.get("max_children") if budget.get("may_fan_out", True) else 1
-        most = most if isinstance(most, int) and most > 0 else None
-        if budget.get("may_fan_out") and (most is None or most > 1):
-            flags.append("you may fan out multiple children at once")
-        if most and flags:
-            flags.append(f"at most {most} direct child{'ren' if most > 1 else ''} in your whole life, finished ones counted")
+            if budget.get("may_mutate"):
+                flags.append("mutating descendants permitted")
+            # The cap counts every child ever admitted: a second one asked for later spends it too.
+            most = budget.get("max_children") if budget.get("may_fan_out", True) else 1
+            most = most if isinstance(most, int) and most > 0 else None
+            if budget.get("may_fan_out") and (most is None or most > 1):
+                flags.append("you may fan out multiple children at once")
+            if most:
+                flags.append(f"at most {most} direct child{'ren' if most > 1 else ''} in your whole life, finished ones counted")
         intent = str(budget.get("intent_note") or "").strip()
         budget_lines = ["", "[DELEGATION BUDGET]"]
         if depth_remaining is not None:
             budget_lines.append(
                 f"depth_remaining={depth_remaining} — levels of further sub-delegation still available to you."
             )
-        if flags:
-            budget_lines.append("; ".join(flags) + " — via schedule_subagent, within the configured caps.")
+        budget_lines.append("; ".join(flags) + " — via schedule_subagent, within the configured caps." if flags
+                            else "You may not delegate further.")
         if intent:
             budget_lines.append(f"Parent delegation intent: {intent}")
-        if len(budget_lines) > 2:
-            parts.extend(budget_lines)
+        parts.extend(budget_lines)
     return "\n".join(parts)
 
 

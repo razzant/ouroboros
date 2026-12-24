@@ -184,9 +184,9 @@ _SCHEDULE_SUBAGENT_DESCRIPTION = (
     "Default native READ-ONLY: repo/data/history, web/browser; no other writes or shell/review/runtime/skills. "
     "workspace_root: existing (default mine; omit for genesis). "
     f"Owner picks computer. input_files: read-only file/git_range {STAGED_INDEX}. "
-    "ACTING write_surface: self_worktree isolates eligible files incl. uncommitted (integrate_subagent_patch); "
+    "ACTING write_surface: self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch); "
     "external_workspace shares write_root or workspace_root (match if both), else my folder, else a new Git tree; "
-    "inside Git both take only its worktree root, never a subfolder; "
+    "in Git both take the worktree root, never a subfolder; "
     "genesis: own empty durable Git repo. Harness copies: integrate_delegated_patch. "
     "Non-acting sessions: private evidence-only copies, configured access or access='readonly'. "
     # The input choice stays here for the same reason: the ordinary choice first, then the deliberate exception.
