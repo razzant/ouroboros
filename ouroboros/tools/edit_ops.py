@@ -1096,8 +1096,7 @@ def _edit_batch(
     for idx, edit in enumerate(edits, 1):
         item_binding = next(binding_iter, None)
         path = str(edit.get("path", "") or "")
-        old_str = edit.get("old_str", "")
-        new_str = edit.get("new_str", "")
+        old_str, new_str = edit.get("old_str"), edit.get("new_str")
 
         def problem(name: str, text: str, diagnosis: str = "") -> None:
             errors.append((f"{name}: {text}" if lone else f"edit {idx} ({name}): {text}", diagnosis))
@@ -1105,8 +1104,8 @@ def _edit_batch(
         if not isinstance(old_str, str) or not old_str:
             problem(path or "?", "old_str is required (non-empty string)")
             continue
-        if not isinstance(new_str, str):
-            problem(path or "?", "new_str must be a string")
+        if not isinstance(new_str, str):  # an edit without it deleted what it found
+            problem(path or "?", "new_str is required (a string; an empty one deletes the match)")
             continue
         try:
             count = int(edit.get("count", 1))

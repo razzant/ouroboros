@@ -318,6 +318,17 @@ def test_edit_batch_counted_replace(ws):
     assert text.count("aaa(") == 4
 
 
+@pytest.mark.parametrize("source_tool", ["edit_batch", "edit_text"])
+def test_an_edit_without_its_new_text_deletes_nothing(ws, source_tool):
+    """A missing or null ``new_str`` read as an empty one: the match was deleted and the answer was OK."""
+    before = (ws.repo_dir / "s.py").read_text(encoding="utf-8")
+    for extra in ({}, {"new_str": None}, {"new_str": 5}):
+        result = edit_ops._edit_batch(ws, [{"path": "s.py", "old_str": "def ddd", "new_str": "def aaa"},
+                                           {"path": "s.py", "old_str": "return", "count": 2, **extra}], source_tool=source_tool)
+        assert "new_str is required" in result and "NOTHING was written" in result, result
+    assert (ws.repo_dir / "s.py").read_text(encoding="utf-8") == before
+
+
 def test_edit_batch_count_mismatch_is_atomic(ws):
     before = (ws.repo_dir / "s.py").read_text()
     result = edit_ops._edit_batch(
