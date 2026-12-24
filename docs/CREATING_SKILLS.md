@@ -1758,8 +1758,9 @@ owner's ordinary work related to the source binding: they keep the owner's tools
 admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
 running work as a task's words, signed with the place and who opened the turn it comes from:
 context the work judges, never an owner directive. Your human's own message goes with it exactly,
-as their words, when the turn names it in `quote`: the turn sees the address of theirs that opened
-it, and the host checks the account, edits and deletions then. The host passes none on by itself. Nothing
+as their words, when the turn names it in `quote` (or hands it over with `arrival`): the turn sees the
+address of theirs that opened it, and the host checks the account, edits, deletions and my own posts
+then. The host passes none on by itself. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding

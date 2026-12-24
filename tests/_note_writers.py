@@ -16,6 +16,7 @@ from ouroboros.presence_bindings import conversation_key
 from ouroboros.presence_runner import PresenceTurnEvent, _build_task, capture_presence_event
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tools.tool_context import ToolContext
+from ouroboros.utils import utc_now_iso
 
 MINE = {"platform_actor_id": "11", "display_name": "Alex"}  # the account ``place`` confirms as my human's
 KATE = {"platform_actor_id": "77", "display_name": "Kate"}
@@ -66,14 +67,15 @@ def place(root, *, owner="11", label="Admin", provider="telegram", conversation=
     return made
 
 
-def heard(root, actor, *, sid="e-1", provider="telegram", conversation="-100", title="Admin chat", connector="bridge", text="hello",
-          files=(), **message):
+def heard(root, actor, *, sid="e-1", provider="telegram", account="bot-1", conversation="-100", title="Admin chat", connector="bridge",
+          text="hello", files=(), **message):
     """One event of a connected place as its room keeps it (``capture_presence_event``): ``(admission, event)``."""
     from ouroboros.presence_admission import admit_presence_turn
 
-    event = PresenceTurnEvent(sid, provider, "bot-1", conversation, "", conversation_key(provider, "bot-1", conversation, ""), actor,
-                              {"title": title, "chat_type": "supergroup"}, {"message_id": sid, **message}, text, facts=("mention",))
-    admission = admit_presence_turn(drive_root=root, authenticated_transport_skill=connector, provider=provider, account_id="bot-1",
+    event = PresenceTurnEvent(sid, provider, account, conversation, "", conversation_key(provider, account, conversation, ""), actor,
+                              {"title": title, "chat_type": "supergroup"}, {"message_id": sid, "sent_at": utc_now_iso(), **message}, text,
+                              facts=("mention",))
+    admission = admit_presence_turn(drive_root=root, authenticated_transport_skill=connector, provider=provider, account_id=account,
                                     conversation_id=conversation)
     capture_presence_event(admission, event, drive_root=root, staged_files=files)
     return admission, event

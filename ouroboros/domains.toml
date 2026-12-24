@@ -143,6 +143,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/place_reply.py" = "D20"
 "ouroboros/place_arrivals.py" = "D20"
 "ouroboros/place_intake.py" = "D20"
+"ouroboros/place_message_recent.py" = "D20"  # one message's versions and my own posts, read from its chat since it was sent
 "ouroboros/place_projection.py" = "D20"
 "ouroboros/gateway/places_api.py" = "D11"
 "ouroboros/gateway/peer_contracts.py" = "D11"

@@ -10,8 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import dialogue_store, place_arrivals, places
-from ouroboros.chat_chain import format_address, row_address, stored_address
+from ouroboros.chat_chain import format_address, resolve_row, row_address, stored_address
 from ouroboros.owner_citation import cited_owner_basis, evidence_refusal, shown_rows
+from ouroboros.place_message_recent import since_it_was_sent
 from ouroboros.presence_bindings import conversation_key
 from ouroboros.presence_delivery import PresenceDeliveryRecorder
 from ouroboros.presence_runner import PresenceTurnEvent, _log_dialogue
@@ -31,6 +32,28 @@ GROUP = "-1001234567890"  # a Telegram supergroup: one numbering of its messages
 
 def _at(second):
     return {"edited_at": f"2026-11-20T09:00:{second:02d}+00:00", **CHANGED}
+
+
+def _same_from_the_chat(root):
+    """Each stored arrival its chat can be read back to answers from that chat what it answers from the store's index of
+    messages (``place_message_recent``): the events of its message, whose it is, and whether it was my own post."""
+    def told(answer):
+        return answer and (stored(answer[0]), answer[1], answer[2] and stored(answer[2]), sorted(answer[3]))
+
+    def stored(row):
+        return format_address(row_address(row))
+
+    for entry in list(dialogue_store.iter_rows(root, "chat")):
+        row, found = resolve_row(root, format_address(stored_address(root, entry)))
+        if (recent := since_it_was_sent(root, row, found["seq"])) is None:
+            continue
+        linked, posts = recent
+        indexed = place_arrivals.message_now(root, row, found["seq"])
+        assert told(place_arrivals.message_now(root, row, found["seq"], linked=linked)) == told(indexed)
+        if indexed:
+            now, _words, original, names = indexed
+            events = [(row, names), (original or now, names), (now, names)]
+            assert place_arrivals.another_hand(root, events, posts) == place_arrivals.another_hand(root, events)
 
 
 def _world(provider, root, captured=False):
@@ -61,11 +84,13 @@ def _world(provider, root, captured=False):
         """What Safety reads beside a call that shows ``address``."""
         work._owner_evidence = []
         assert evidence_refusal(work, address) is None
+        _same_from_the_chat(root)
         return [row["content"] for row in shown_rows(work)]
 
     def refused(address):
         answer = evidence_refusal(work, address)
         assert answer.code == "ACCESS_BLOCKED" and "nothing was executed" in answer.text and WORDS not in answer.text
+        _same_from_the_chat(root)
         return answer.text
 
     def sent(**reported):

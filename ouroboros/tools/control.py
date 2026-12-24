@@ -504,10 +504,10 @@ def get_tools() -> List[ToolEntry]:
                 "summary": {"type": "string", "default": "",
                             "description": "One plain sentence for the owner, in the owner's language: what this note tells that work."},
                 "quote": {"type": "array", "items": {"type": "string"}, "default": [],
-                          "description": "Row addresses of owner messages (owner_quote_handles, or any you may read), to any work; exact words and attachments travel together."},
+                          "description": "Row addresses of owner messages (owner_quote_handles, or any you may read); exact words and attachments travel together."},
                 "arrival": {"type": ["boolean", "string"], "default": False,
-                            "description": "Place focus only, to one work of this conversation: the exact message as it arrived (your human's own words stay theirs, any other is "
-                                           "context). true selects the opening message; a string, a later source_event_id delivered here. "
+                            "description": "Place focus only: the exact message as it arrived, to one work (your human's own words stay theirs, for any work; any other is "
+                                           "context, for this conversation's). true selects the opening message; a string, a later source_event_id delivered here. "
                                            "Not with quote; note stays your own, separately."},
             }, "required": ["task_id"]},
         }, _tell_task),
