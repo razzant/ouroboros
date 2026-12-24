@@ -170,10 +170,11 @@ def _custody_hold(starts: Any, runs: Any) -> tuple:
     return "run_fate_unknown", min(filter(None, asked), default="")
 
 
-def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, created_at: Any, snapshot: Any = None) -> tuple:
+def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Mapping[str, Any], snapshot: Any = None) -> tuple:
     """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
-    open). False/None terminality retains; only runs born in this copy prove completion. Their recorded
-    start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
+    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion: a read that found
+    a run dates it by the finding, so it proves the copy of its own start alone, never the next turn's in that folder.
+    Their recorded start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
@@ -181,7 +182,10 @@ def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, created_at
     starts, runs = _working_in(current.task_snapshot(data_root, task_id) if snapshot is None else snapshot, area)
     if starts or not all(entry.terminal_state in TERMINAL_STATES for entry in runs):
         return False, True
-    own = [entry for entry in runs if _started_after(entry.started_ts, created_at)]
+    turn = str(marker.get("operation_id") or "")
+    own = [entry for entry in runs if _started_after(entry.started_ts, marker.get("created_at"))
+           and (getattr(entry, "window_started_at", None) is None or not turn
+                or entry.request_event.get("operation_id") in (None, "", turn))]
     ends = []
     for entry in own:
         start, cap = parse_deadline_ts(entry.window_origin), int(getattr(entry, "max_seconds", 0) or 0)
@@ -199,7 +203,7 @@ def _seat_proven_over(data_root: Any, task_id: str, home: pathlib.Path, live: An
     try:
         marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
         for area in (home / "area", home / "area.noindex"):
-            over, _window = _copy_run_state(data_root, task_id, area, marker.get("created_at"), snapshot)
+            over, _window = _copy_run_state(data_root, task_id, area, marker, snapshot)
             if over is True:
                 return True
         return False
@@ -789,7 +793,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             thread_home = bool(thread) and seat_dir(data_root, task_id, f"thread:{thread}").resolve(
                 strict=False) == home
             snapshot = current.task_snapshot(data_root, task_id)  # one read: this copy's runs, then the task's closure
-            over, window_open = _copy_run_state(data_root, task_id, area, marker.get("created_at"), snapshot)
+            over, window_open = _copy_run_state(data_root, task_id, area, marker, snapshot)
             # Finished managed authors cannot continue this seat. The canonical Skills
             # endpoint can; its explicit continuation still enforces the original limits.
             continuation = bool(marker.get("held_for_continuation")) and window_open and (

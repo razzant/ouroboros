@@ -1525,24 +1525,75 @@ def test_an_answer_that_leaves_an_ended_reviews_start_unknown_stands_until_anoth
     assert (said["store_id"], said["engine_version"], said["reason"]) == ("store-a", transport.CLAUDEXOR_MIN_VERSION, reason)
     assert said["requested_at"] == c.invocation_record(tmp_path, "left")["requested_at"] < said["ts"]
     assert c.invocation_record(tmp_path, "left")["state"] == "pending" and _rows(tmp_path, c.START_FAILED, "left") == []
+    chained, = c.pending_invocations(tmp_path, rows=c.custody_rows(tmp_path))
     current.rebuild(tmp_path, replace=True)
-    assert c.pending_invocations(tmp_path) == [row], "the retained chain says the same"
+    assert c.pending_invocations(tmp_path) == [row] and chained["start_lookup"] == said, "the retained chain says the same"
 
     monkeypatch.setattr(transport, "CLAUDEXOR_MIN_VERSION", "99.0.0")
     for store, asked in (("store-a", 2), ("store-b", 3), ("store-b", 3)):
         engine.store = store
+        if reason == "accepted_turn_without_run":  # the one scripted answer that names its store
+            engine.answer = (200, {**answer[1], "storeId": store})
         assert _look(tmp_path, monkeypatch, engine) == [] and len(engine.lookups) == asked
 
 
-def test_a_lookup_nobody_answered_is_not_remembered(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answer", [
+    (503, {"code": "daemon_busy", "message": "busy"}), (200, {"status": "not_found", "storeId": "store-b"})],
+    ids=["nobody", "another_store_than_the_one_greeted"])
+def test_a_lookup_the_serving_engine_did_not_answer_is_not_remembered(tmp_path, monkeypatch, answer):
     engine = Engine(tmp_path)
     _left_start(tmp_path)
     run = engine.commands[engine.accept("left", LEFT, state="succeeded")]["run"]
-    engine.answer = (503, {"code": "daemon_busy", "message": "busy"})
+    engine.answer = answer
     assert _look(tmp_path, monkeypatch, engine) == [] and "start_lookup" not in c.pending_invocations(tmp_path)[0]
     engine.answer = None
     bound, = _look(tmp_path, monkeypatch, engine)
     assert bound["run_id"] == run
+
+
+def test_a_review_that_a_continue_of_its_task_may_still_send_is_not_over(tmp_path, monkeypatch):
+    """A Continue of an ended task may send its review on, a paused one much later. While it lives, or a review of it runs
+    on, nothing is asked, so no early "not found" stands for a start sent after it."""
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from tests.test_review_checkout_retirement import _alive_controller
+
+    engine = Engine(tmp_path)
+    _left_start(tmp_path)
+    binding = {"predecessor_task_id": "t-ended", "successor_task_id": "t-next"}
+    write_task_result(tmp_path, "t-ended", "completed", continued_by={
+        "successor_task_id": "t-next", "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"})
+    write_task_result(tmp_path, "t-next", "running")
+    assert _look(tmp_path, monkeypatch, engine, live={"t-next"}) == [] and engine.lookups == []
+    write_task_result(tmp_path, "t-next", "completed", review_operations={
+        "op": {"state": "dispatched", "controller": _alive_controller()}})
+    assert _look(tmp_path, monkeypatch, engine) == [] and engine.lookups == []
+    engine.accept("left", LEFT, state="succeeded")
+    write_task_result(tmp_path, "t-next", "completed", review_operations={})
+    bound, = _look(tmp_path, monkeypatch, engine)
+    assert bound["action"] == "accepted_start_bound"
+
+
+@pytest.mark.parametrize("lane", ["ended", "reset"])
+def test_a_reviews_start_with_a_credit_approval_is_asked_for_at_its_own_store_alone(tmp_path, monkeypatch, lane):
+    """Its request carries the owner's approval to spend, so another store never sees it, as its panel never shows it
+    there; the start stays unknown to that store, and its own still binds what it accepted."""
+    engine = Engine(tmp_path)
+    request = {**LEFT, "creditApproval": {"approved": True}}
+    _left_start(tmp_path, request=request)
+    run = engine.commands[engine.accept("left", request, state="succeeded")]["run"]
+    engine.store = "store-b"
+    look = {"ended": lambda: _look(tmp_path, monkeypatch, engine),
+            "reset": lambda: reconcile.observe_review_pending_starts(tmp_path)}[lane]
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    look()
+    row, = c.pending_invocations(tmp_path)
+    assert engine.lookups == engine.creates == []
+    if lane == "ended":
+        assert (row["start_lookup"]["store_id"], row["start_lookup"]["reason"]) == ("store-b", "accepted_start_store_mismatch")
+    engine.store = "store-a"
+    bound, = look()
+    assert (bound["action"], bound["run_id"]) == ("accepted_start_bound", run) and len(engine.lookups) == 1
 
 
 def test_only_the_starts_of_ended_reviews_are_asked_for_the_lightest_first(tmp_path, monkeypatch):

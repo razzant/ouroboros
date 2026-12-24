@@ -170,7 +170,8 @@ def is_done(root: Any, name: str) -> bool:
 # and the moment the class was first held in an unbroken run of passes (``since``, carried over while the
 # class stays held). Age waits are not holds: a folder inside the retention term is the rule, not a keep.
 # The row is written only when the pass is evidence: something released, an error, a hold set that
-# differs from the row's, the job's first pass (so a tidy plane never reads "not run") or the first pass
+# differs from the row's (by a class, its count or the date its retirer gives it), the job's first pass (so
+# a tidy plane never reads "not run") or the first pass
 # to return after one threw (``last_error``, which the retirer's wrapper wrote); an unchanged pass writes
 # nothing (the rest law, tests/test_cost_contract.py B7), a pass that rested (listed nothing) leaves the row
 # as it stands, and a ``partial`` pass (it judged only part of its plane) keeps the row's holds.
@@ -221,7 +222,8 @@ def _with_since(holds: List[Dict[str, Any]], previous: Any, now: str) -> List[Di
 
 
 def _hold_set(holds: Any) -> List[tuple]:
-    return sorted((str(row.get("class")), int(row.get("count") or 0)) for row in (holds or ()) if isinstance(row, dict))
+    return sorted((str(row.get("class")), int(row.get("count") or 0), str(row.get("since") or ""))
+                  for row in (holds or ()) if isinstance(row, dict))
 
 
 def record_threw(root: Any, name: str, error: BaseException) -> None:
@@ -251,11 +253,11 @@ def record_pass(root: Any, name: str, report: Dict[str, Any], *, event: Optional
     released_count = len(released) if isinstance(released, (list, tuple, set)) else int(released or 0)
     first, recovered = current.get("state") is None, "last_error" in current
     judged = current.get("holds") if report.get("partial") and not first else report.get("holds")
-    changed = _hold_set(judged) != _hold_set(current.get("holds"))
-    if not (released_count or report.get("errors") or changed or first or recovered):
-        return None
     now = utc_now_iso()
     holds = _with_since(judged or [], current.get("holds"), now)
+    changed = _hold_set(holds) != _hold_set(current.get("holds"))
+    if not (released_count or report.get("errors") or changed or first or recovered):
+        return None
     with store.open_store(pathlib.Path(root), write=True) as txn:
         row = record_in(txn, name, state="done", released=released_count, holds=holds,
                         held=sum(int(hold["count"]) for hold in holds),

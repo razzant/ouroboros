@@ -2224,6 +2224,39 @@ def test_an_ended_reviews_lost_claim_ends_by_its_own_decision(tmp_path, monkeypa
     assert all("start_lookup" not in row for row in custody.pending_invocations(tmp_path))
 
 
+def test_an_accepted_claims_kept_receipt_beside_a_failed_read_is_no_new_answer(tmp_path, monkeypatch):
+    """The engine accepted the start and no longer keeps its command: that stands until another release serves. A read that
+    release does not answer yet repeats the kept receipt, says nothing new, and the start is asked for again."""
+    from ouroboros import delegate_custody_reconcile
+    from ouroboros.task_results import write_task_result
+    from tests import _delegated_transport_shared as transport
+
+    engine = ClaimEngine(tmp_path)
+    body = _pending(tmp_path, engine, scope="plan_review")["request"]
+    write_task_result(tmp_path, "t-owner", "completed", result="done")
+    with engine.gateway() as gateway:
+        issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
+    assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
+        inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
+    monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", engine.gateway)
+
+    def look():
+        outcomes = delegate_custody_reconcile.look_up_ended_review_starts(tmp_path, lambda _task: False, lambda: True)
+        return outcomes, [row["start_lookup"] for row in custody.pending_invocations(tmp_path)], len(engine.settle_requests)
+
+    engine.settle_result = (200, {"status": "accepted_unavailable", "acceptedAs": {"kind": "job", "id": "job-1"},
+                                  "turnId": "turn-1", "reason": "generation_unavailable"})
+    outcomes, [said], asked = look()
+    assert (outcomes, said["reason"], asked) == ([], "accepted_start_unbound", 1) and look() == ([], [said], 1)
+    monkeypatch.setattr(transport, "CLAUDEXOR_MIN_VERSION", "99.0.0")
+    engine.settle_result = (503, {})
+    assert look() == ([], [said], 2)
+    engine.settle_result = None
+    engine.pending["pending"]["job"] = engine.accept("pending", body, state="succeeded")
+    [bound], left, asked = look()
+    assert (bound["action"], left, asked) == ("accepted_start_bound", [], 3) and not engine.creates
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_remote_stop_placeholder_allows_only_the_same_accepted_job_to_be_recovered(tmp_path, match):
     from ouroboros.execution_domain import REMOTE_ENGINE

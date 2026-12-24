@@ -483,7 +483,8 @@ def _recover_recorded_review_start(root: Any, gateway: Any, record: dict, token:
 
     expected = (record.get("daemon_store_id") or record.get("handshake_store_id")) if (
         "creditApproval" in (record.get("request") or {})) else None
-    mismatch = {"lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
+    mismatch = {"invocation_id": token, "task_id": str(record.get("task_id") or ""), "action": "invocation_retained",
+                "lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
     if expected and (serving := getattr(gateway, "store_identity", "")) and serving != expected:
         return None, mismatch
     held, read = recover(root, gateway, {**record, "invocation_id": token, **(

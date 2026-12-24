@@ -282,10 +282,9 @@ def pending_invocations(
 
 
 _PHASES = ("staging", "posting")
-START_LOOKED_UP = "delegate_run_start_looked_up"  # an ended review's start asked for (``look_up_ended_review_starts``)
-# The rows an open invocation keeps as its own facts (``open_facts``); the custody vocabulary names the first three.
+# The rows an open invocation keeps as its own facts (``open_facts``); the custody vocabulary names each.
 OPEN_FACT_TYPES = ("delegate_run_containment_fault", "delegate_run_containment_resolved", "delegate_run_remote_start_phase",
-                   START_LOOKED_UP)
+                   "delegate_run_start_looked_up")
 
 
 def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
@@ -296,8 +295,9 @@ def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros import delegate_custody as c
 
     updated = dict(record)
-    if row.get("type") == START_LOOKED_UP:
-        updated["start_lookup"] = {key: str(row.get(key) or "") for key in ("store_id", "engine_version", "reason", "ts")}
+    if row.get("type") == c.START_LOOKED_UP:
+        updated["start_lookup"] = {key: str(row.get(key) or "") for key in (
+            "store_id", "engine_version", "reason", "requested_at", "ts")}
     elif row.get("type") == c.REMOTE_START_PHASE:
         _advance_phase(updated, row)
     else:
@@ -373,8 +373,8 @@ def current_rows(root, rows):
                 record["containment_fault"] = copy.deepcopy(facts["containment_fault"])
             if facts.get("remote_start_phase"):  # how far its remote start got (``remote_engines``)
                 record["remote_start_phase"] = str(facts["remote_start_phase"])
-            if isinstance(facts.get("start_lookup"), dict):  # the engine's last answer about it (``open_facts``), and its age
-                record["start_lookup"] = {**facts["start_lookup"], "requested_at": str(source.get("ts") or "")}
+            if isinstance(facts.get("start_lookup"), dict):  # the engine's last answer about it (``open_facts``)
+                record["start_lookup"] = dict(facts["start_lookup"])
             for key in ("processing", "row_processing"):
                 if key in source:
                     record[key] = copy.deepcopy(source[key])

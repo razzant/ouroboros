@@ -37,8 +37,7 @@ TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 # The terminal states in which the run DID reach its contract write and DID act, so
 # absent containment evidence is a missing proof rather than "too early to tell".
 SUCCEEDED_STATES = frozenset({"succeeded"})
-# Durable row kinds. Every one of them is written to the event log the agent, the
-# supervisor and the forensic tooling already read.
+# Durable row kinds, each written to the event log the agent, the supervisor and the forensic tooling read.
 START_REQUESTED = "delegate_run_start_requested"
 START_RISK_ACCEPTED = "delegate_run_start_risk_accepted"
 START_STATE_OBSERVED = "delegate_run_start_state_observed"
@@ -64,6 +63,7 @@ PROJECT_RETIRE_FAILED = "delegate_run_project_retire_failed"
 REGISTRATION_OWED = "delegate_run_registration_owed"  # a creation no run row owns (delegate_registration_policy)
 REMOTE_COPY_RETIRED = "delegate_run_remote_copy_retired"  # a staged host copy removed (``remote_workspace``)
 REMOTE_START_PHASE = "delegate_run_remote_start_phase"  # ``RemoteEngineGateway._record_phase``, ``remote_stops.unsent``
+START_LOOKED_UP = "delegate_run_start_looked_up"  # what leaves an ended review's start unknown (``look_up_ended_review_starts``)
 CANCEL_HANDOFF = "delegate_run_cancel_handoff"
 CANCEL_OUTCOME = "delegate_run_cancel_outcome"
 UNCONFINED = "delegate_run_unconfined"

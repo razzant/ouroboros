@@ -194,6 +194,23 @@ def test_a_turn_prepared_before_the_pass_keeps_its_copy(tmp_path, monkeypatch):
     assert (area / "turn-2.log").read_bytes() == LOG
 
 
+@pytest.mark.parametrize("found, goes", [("turn-1", False), ("turn-2", True)])
+def test_a_run_found_late_proves_only_the_copy_of_its_own_turn(tmp_path, monkeypatch, found, goes):
+    """A read that finds the run of a lost start dates it by the finding (#5843). Turn 1's says nothing about the copy
+    turn 2 took in the same folder before its own start was recorded; turn 2's own run ends that copy."""
+    root, source = _frozen(tmp_path)
+    area = _thread(root, source, "turn-1")
+    _work(area)
+    assert rc.capture_seat_evidence(root, TASK, "turn-1")["status"] == "retained"
+    assert _thread(root, source, "turn-2") == area
+    (area / "turn-2.log").write_bytes(LOG)
+    _custody(monkeypatch, settled=[area])
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.window_started_at, run.request_event = "", {"operation_id": found}
+    rp.prune_review_checkouts(root, set())
+    assert area.exists() is not goes
+
+
 def test_views_used_since_the_process_began_are_kept(tmp_path, monkeypatch):
     root, subject = tmp_path / "data", tmp_path / "subject"
     subject.mkdir()
@@ -1236,9 +1253,9 @@ def test_an_ended_reviews_copy_follows_what_became_of_its_lost_start(tmp_path, m
     root, area, operation = _kept_copy(tmp_path)
     engine, request = Engine(tmp_path), {"prompt": "review", "mode": "ask", "access": "readonly"}
     monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
-    for token in ("inv-1", "inv-2"):
+    for token, asked_by in (("inv-1", operation), ("inv-2", "op-another")):
         assert custody.record_start_requested(
-            root, run_id="", task_id=TASK, invocation_id=token, idempotency_key=token, operation_id=f"op-{token}",
+            root, run_id="", task_id=TASK, invocation_id=token, idempotency_key=token, operation_id=asked_by,
             request=request, execution_root=str(area), surface="plan_review", slot_id="seat", route="some-route",
             source="review_substrate", handshake_store_id=engine.store, store_identity_unproven=True)
         if fate != "unknown":

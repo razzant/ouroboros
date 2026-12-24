@@ -155,7 +155,7 @@ export const CAUSES = {
     owner_unproven: 'its owning task could not be established',
     not_proven_over: 'the task is not proven over (running, paused or with a live process)',
     run_open: 'a run of the task has not finished', seat_open: 'a reviewer seat still holds it', seat_busy: 'the reviewer seat is busy',
-    run_fate_unknown: 'the engine cannot say what became of a reviewer’s run',
+    run_fate_unknown: 'the engine cannot say what became of a run of the task',
     copy_registered: 'the copy is still registered', copy_present: 'the copy still exists',
     artifacts_not_terminal: 'the task’s files are still being saved', child_drive_mismatch: 'the task record names another folder',
     artifact_source_mismatch: 'a saved artifact differs from its source', not_own_drive: 'the folder is not its task’s own',

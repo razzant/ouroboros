@@ -517,6 +517,24 @@ def _wave_member_live(root: Any, task_id: str, retry_key: str = "", *, row: Any 
     return False
 
 
+def review_over(root: Any, task_id: str, live: Callable[[str], Any]) -> bool:
+    """Whether nobody is left to rejoin a review start of ``task_id`` or still send it: the task and every recorded Continue
+    of it, which may continue its reviews, are proven over by the proof their review copies go by (``live``: the
+    supervisor's probe), and none of them owns an open review operation. What cannot be read proves nothing."""
+    from ouroboros.late_review_marks import ended_task_row  # D06->D15 is lazy-only
+    from ouroboros.owner_continue import continued_by_binding
+    from ouroboros.subagent_worktrees import _task_proven_over
+
+    seen: List[str] = []
+    while task_id and task_id not in seen:
+        row = ended_task_row(root, task_id)
+        if row is None or not _task_proven_over(task_id, root, live) or _wave_member_live(root, task_id, row=row):
+            return False
+        seen.append(task_id)
+        task_id = str(continued_by_binding(row).get("successor_task_id") or "")
+    return bool(seen)
+
+
 def wave_has_live_review_operation(
     root: Any, retry_key: str, *, holders: Any = (), local_only: bool = False, rows: "Dict[str, Any] | None" = None,
 ) -> bool:

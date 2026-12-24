@@ -2809,7 +2809,7 @@ def test_an_open_invocations_own_facts_are_named_by_the_custody_vocabulary():
     from ouroboros import delegate_pending
 
     assert set(delegate_pending.OPEN_FACT_TYPES) == {custody.CONTAINMENT_FAULT, custody.CONTAINMENT_RESOLVED,
-                                                    custody.REMOTE_START_PHASE}
+                                                    custody.REMOTE_START_PHASE, custody.START_LOOKED_UP}
 
 
 def test_a_forward_whose_record_cannot_be_told_is_not_called_alive(tmp_path, monkeypatch):
