@@ -3,6 +3,7 @@
  * the request), then its answer or why there is none. It spends that account's quota; Connect opens once it answered.
  * POST /api/engine-connections/{name}/test-session (`gateway/engine_connections.test_session`). */
 import { apiClient } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as esc } from './utils.js';
 
 export const TEST_NOTE = "Uses that account's quota. Add engine opens once it has answered.";
@@ -25,19 +26,21 @@ export function testSessionHtml(rows = [], chosen = '', action = 'Add engine') {
 
 /** What became of the test's copy on that computer: removed once it ended there, else where it stays. */
 export function hostCopyWords(outcome) {
-    if (outcome?.host_copy === 'removed') return ' Its copy there was removed.';
-    if (outcome?.host_copy === 'kept') return ` Its copy stays there${outcome.host_copy_path ? ` at ${outcome.host_copy_path}` : ''}.`;
-    return '';
+    if (outcome?.host_copy === 'removed') return ` ${tx('Its copy there was removed.')}`;
+    const path = outcome?.host_copy_path;
+    return outcome?.host_copy === 'kept' ? ` ${fmt(`Its copy stays there${path ? ' at {path}' : ''}.`, { path })}` : '';
 }
 
-/** What the test said, for the result line: its answer, else why it has none, and what became of its copy there. */
+/** What the test said, for the result line: its answer, else why it has none, and what became of its copy there. The line
+ *  quotes the agent or the engine, so it is shown as written (`authored`) and its own words are said here. */
 export function testSessionWords(outcome) {
     if (!outcome) return { text: '', tone: 'muted' };
     if (outcome.ok) {
-        return { text: `Answered “${String(outcome.answer || '').slice(0, 80)}” in ${Math.round(Number(outcome.seconds) || 0)} s.`
-            + hostCopyWords(outcome), tone: 'ok' };
+        return { text: fmt('Answered “{answer}” in {n} s.', { answer: String(outcome.answer || '').slice(0, 80),
+            n: Math.round(Number(outcome.seconds) || 0) }) + hostCopyWords(outcome), tone: 'ok', authored: true };
     }
-    return { text: String(outcome.message || outcome.code || 'The test session did not answer.') + hostCopyWords(outcome), tone: 'danger' };
+    return { text: String(outcome.message || outcome.code || tx('The test session did not answer.')) + hostCopyWords(outcome),
+        tone: 'danger', authored: true };
 }
 
 /** Run it: the owner's trust goes with the request, bound to the store and SSH principal its check proved (`store`,
@@ -46,6 +49,6 @@ export async function runTestSession(name, harness, { store = '', principal = ''
     try {
         return await api.engineConnectionTestSession(name, harness, store, principal);
     } catch (error) {
-        return { name, harness, ok: false, code: 'request_failed', message: `Not confirmed: ${error?.message || error}` };
+        return { name, harness, ok: false, code: 'request_failed', message: fmt('Not confirmed: {error}', { error: error?.message || error }) };
     }
 }

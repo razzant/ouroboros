@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { CONFIRMS, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, saveWords, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from '../modules/settings_controls.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { setRowMeta } from '../modules/ui_primitives.js';
 import { isLivePage } from '../modules/live_pages.js';
@@ -1029,4 +1030,17 @@ test('a shared cold Settings read whose body stalls expires and permits one new 
     await settle();
     assert.deepEqual([requests, settingsSnapshot().T_SWITCH, settingsReadMessage()], [2, true, '']);
     assert.deepEqual(server.posts, []);
+});
+
+test('a result line quotes the host’s message as written and asks for its own words alone; Remove names an entry the same way', async (t) => {
+    const page = overlayPage(t);
+    const message = 'quill refused it';
+    const said = [outcomeLine(SWITCH, { state: 'refused', message }), outcomeLine(SWITCH, { state: 'saved_then_failed', message }),
+        saveWords({ state: 'refused', partly: true, message }), saveWords({ state: 'saved', effect: 'next_task', message })].map((line) => line.text);
+    assert.deepEqual(said, ['Not saved. quill refused it', 'Saved. quill refused it', 'Partly saved. quill refused it', 'Saved · applies to new tasks. quill refused it']);
+    await CONFIRMS.removeEntry({ name: 'Settings' }, null, null, async ({ title }) => { said.push(title); return false; });
+    assert.equal(said.at(-1), 'Remove Settings?', 'an entry may be called Settings');
+    const root = page.draw(said.map((line) => `<p>${line}</p>`).join(''));
+    assert.deepEqual(root.querySelectorAll('p').map((node) => node.textContent), said);
+    assert.deepEqual(page.asked(), ['Not saved. {message}', 'Saved. {message}', 'Partly saved. {rest}', 'Saved', 'applies to new tasks', 'Remove {name}?']);
 });

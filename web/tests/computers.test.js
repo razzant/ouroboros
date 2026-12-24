@@ -6,9 +6,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as computersModule from '../modules/computers.js';
 import {
-    LOCAL, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerMarkHtml, computersFromSettings, computersOf,
-    withAgentComputer,
+    LOCAL, ORDER_SENTENCE, THIS_COMPUTER, adoptThisComputer, agentComputerOptions, computerMarkHtml, computersFromSettings, computersLead,
+    computersOf, mainFallbackWords, withAgentComputer,
 } from '../modules/computers.js';
+import { awayAccountHtml, awayModels, computerFieldHtml } from '../modules/agent_computer_field.js';
+import { overlaid } from './helpers/overlay_page.js';
 import {
     createRemoteSessions as mountRemoteSessions, fileSizeWords, outageWords, panicLines, sentWords, sessionLine, sessionRows,
     sizeWords, startedByWords, stillToComeWords,
@@ -2424,3 +2426,25 @@ test('a mounting room paints the computers\' labels at once; a Panic after the l
     await followUp();
     assert.equal(s.reads, before, 'the Panic read waits for no room');
 }));
+
+test('a computer\'s name, an account and a model are never asked of the translator on an agent\'s Engine and Account; the words around them are', (t) => {
+    adoptThisComputer('Quill Mac');
+    t.after(() => adoptThisComputer('MacBook Pro'));
+    const engine = (name, label, extra = {}) => ({ name, label, enabled: true, trusted: true, ...extra });
+    const computers = { new_sessions: 'q1', agents: {}, engines: [engine('q1', 'Quill box'), engine('q2', 'Settings'), engine('q3', 'Quill lab', { trusted: false })] };
+    const row = { subagent_id: 'r1', route: { kind: 'agent_session', target_id: 'codex=gpt-6', credential_profile_id: 'quill-work' } };
+    const legacy = { ...row, route: { ...row.route, engine: 'q1' } };
+    const field = (label, control) => `<label>${label} ${control}</label>`;
+    const remote = (state, extra = {}) => [{ name: 'q1', state, ...extra }];
+    const { page, asked } = overlaid(() => computerFieldHtml({ ...row, _uiComputer: 'gone-quill' }, computers, 1, field)
+        + [row, legacy].map((each) => awayAccountHtml(each, computers, 1, field)).join('')
+        + [undefined, [], remote('offline'), remote('connected', { harnesses: ['codex'] })].map((list) => awayModels(row, computers, list, { session: true, harness: 'codex', label: 'Codex' }).noteHtml).join('')
+        + [computersLead(), mainFallbackWords('Quill box', ['openai::quill-1']), mainFallbackWords('Quill box', [])].map((line) => `<p>${line}</p>`).join(''));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    const options = page.querySelectorAll('option').map((option) => option.textContent);
+    assert.deepEqual(options.slice(0, 5), ['As in Settings · Quill box', 'This computer', 'Quill box', 'Settings', 'Quill lab · needs your trust'], 'an engine may be called Settings');
+    for (const key of ['As in Settings · {engine}', 'This computer', '{engine} · needs your trust', '{engine} · no longer saved', 'automatic on {engine}', '{account} on {engine}',
+        '{account} stays chosen for This computer; on {engine} a session takes its automatic account.', '{engine} lists nothing: it is not trusted, switched off or no longer saved.',
+        "If {computer} is unreachable, Main's next turn is refused (no fallback models set)."]) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.ok(asked.some((key) => key.endsWith('Ouroboros calls them from {computer}.')));
+});

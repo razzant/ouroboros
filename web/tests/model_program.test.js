@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { catalogPrograms, modelProgramMarkup } from '../modules/model_program.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 const producer = {path: '/vendor/program', version: '2.0.0'};
 for (const count of [1, 18, 44]) test(`${count} accounts carry one catalog producer, never the inventory version`, () => {
@@ -978,4 +979,13 @@ test('the wizard exposes one pending-intent predicate for a family, from the sta
     assert.equal(programs.pending('wiz-pend'), true, 'an operation under way is the family\'s true pending intent');
     assert.match(programs.line('wiz-pend'), /data-program="wiz-pend"/, 'the row keeps the family the predicate names');
     programs.dispose();
+});
+
+test('the engine\'s refusal, its problem and the installer\'s last line stand as written; the row\'s own words are asked for', () => {
+    const operation = { state: 'failed', problem: { message: 'npm: EACCES /Users/quill/.npm' }, limitations: ['Quill holds the lock'], progress: ['first', 'Settings'] };
+    const { page, asked } = overlaid(() => modelProgramMarkup({ harness: 'codex', label: 'Codex', programs: [producer] }, { entry: { selection: { path: '/p', version: '1.0.0' },
+        updateAvailable: 'yes', newest: { status: 'available', version: '2.0.0' }, actions: { update: { available: false, reason: 'Clear /Users/quill/override' } } }, operation }));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.ok(page.querySelectorAll('span').some((line) => line.textContent === 'Settings'), 'an installer may print a word the page knows');
+    for (const words of ['List from Codex {n}', 'Update failed', '{n} available']) assert.ok(asked.some((key) => key.startsWith(words)), `${words} is asked for`);
 });

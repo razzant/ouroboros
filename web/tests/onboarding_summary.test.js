@@ -10,6 +10,7 @@ import { createConsciousnessStep } from '../modules/onboarding_consciousness.js'
 import { onboardingSettingsDraft } from '../modules/onboarding_agents_step.js';
 import { startSeat } from '../modules/agent_computer_field.js';
 import { createSummaryStep } from '../modules/onboarding_summary.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 const BOOTSTRAP = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 const SUBSCRIPTION = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
@@ -42,7 +43,7 @@ function summaryOf(draft = {}, read = {}, { offer = BOOTSTRAP.consciousnessOffer
 /** One part's rows as `[label, value]`, from the host that holds them; `null` when the page has no such part. */
 function rows(html, part) {
     const body = html.match(new RegExp(`data-summary-part="${part}">((?:<div class="summary-kv">[\\s\\S]*?</div>)*)</div>`))?.[1];
-    return body === undefined ? null : [...body.matchAll(/<strong>([^<]*)<\/strong><span>([^<]*)<\/span>/g)].map(([, label, value]) => [label, value]);
+    return body === undefined ? null : [...body.matchAll(/<strong>([^<]*)<\/strong><span(?: data-i18n-authored)?>([^<]*)<\/span>/g)].map(([, label, value]) => [label, value]);
 }
 const labels = (list) => list.map(([label]) => label);
 
@@ -349,4 +350,15 @@ test('a list not read yet is said in words on Summary, never as a zero', () => {
     step.refresh({ querySelector: (selector) => nodes[selector] });
     assert.match(hosts.assignments.innerHTML, /<strong>Agents<\/strong><span>0 Available subagents /);
     assert.match(hosts.assignments.innerHTML, /<strong>Reviewers<\/strong><span>[^<]*reviews alone/);
+});
+
+test('a path, an account and a model on Summary are never asked of the translator; the words beside them are', () => {
+    const { step } = summaryOf({ skillsRepoPath: 'Settings', modelAccounts: { main: 'quill@private.test' }, mainModel: 'claudexor::codex=quill-1', fallbackModel: 'openai::quill-2, openai::quill-3',
+        openaiKey: 'sk-test', legacyCompatibleBaseUrl: 'https://quill.test/v1' }, { api: true });
+    const { page, asked } = overlaid(() => step.html());
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    const value = (label) => page.querySelectorAll('.summary-kv').find((row) => row.querySelector('strong').textContent === label).querySelector('span').textContent;
+    assert.equal(value('Skills repo'), 'Settings', 'a folder may be called Settings');
+    assert.equal(value('Main model'), 'Codex · quill-1 · Account: quill@private.test');
+    for (const key of ['Skills repo', 'Account: {name}', 'configured for the legacy address {address}', 'Uses Main', 'Processing: Route default (inherited)']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

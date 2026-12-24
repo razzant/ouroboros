@@ -11,6 +11,7 @@ import { createStarterSkillsStep, needsText, normalizeStarterGroups, starterDraf
 import { checkIdentity, normalizeConnection, pairingCode } from '../modules/onboarding_connection_card.js';
 import { qrSvg } from '../modules/qr_svg.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 // The vendored encoder as a page loads it: a classic script that defines the global `qrcodegen`.
 vm.runInThisContext(readFileSync(new URL('../vendor/qrcodegen/qrcodegen.js', import.meta.url), 'utf8'));
@@ -872,4 +873,21 @@ test('Finish’s refusal asks again for exactly the named ticks, reads the list 
     assert.match(text(rowOf(host.innerHTML, 'ouroboros/duckduckgo')), /Tick it again to install it\./);
     changeBox(host, 'ouroboros/duckduckgo', true);
     assert.equal(step.payload().starter_sources['ouroboros/duckduckgo'], 'git:replaced|official');
+});
+
+test('a hub the owner added and a read\'s error are never asked of the translator; the sentences that hold them are', async () => {
+    const drawn = async (read) => {
+        const step = createStarterSkillsStep({ read });
+        await step.loading;
+        return () => { const host = fakeHost(); step.mount(host); host.handlers.click?.({ target: target({ 'data-starter-trust-toggle': {} }) }); step.destroy(); return host.innerHTML; };
+    };
+    const own = await drawn(async () => ({ ...STARTER, hub_rows: [...STARTER.hub_rows, { id: 'q', name: 'Quill hub', trust: 'review', part: '' }, { id: 's', name: 'Settings', trust: 'review', part: '' }] }));
+    const failed = await drawn(async () => { throw new Error('quill@private.test refused'); });
+    const plain = await drawn(async () => STARTER);
+    const { page, asked } = overlaid(() => own() + failed());
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    assert.ok(page.querySelectorAll('strong').some((name) => name.textContent === 'Settings'), 'a hub may be called Settings');
+    for (const key of ['Official skills from the Ouroboros hub install without a review; skills from the community and skills from {hub1} and skills from {hub2} are reviewed first.', 'Official skills', 'Community skills',
+        'The list couldn’t be read ({error}). Ouroboros installs the recommended skills after it starts. Manage them in Extensions › Skills.']) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.ok(overlaid(plain).asked.includes('Official skills from the Ouroboros hub install without a review; skills from the community are reviewed first.'), 'without one the sentence is asked for as before');
 });

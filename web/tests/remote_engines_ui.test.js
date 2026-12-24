@@ -21,7 +21,7 @@ import {
     engineDetails, SESSION_RECEIVES, accountsThere, checkSteps, computerHeads, deadlineWords, engineConnectionRows,
     engineNameFor, engineRowFacts, enginePath, engineTitle, mayConnect, parseEnginePath, removedOwedLine, engineAccountsWords,
 } from '../modules/settings_engine_connections.js';
-import { defaultChoices } from '../modules/settings_computers.js';
+import { createComputersList, defaultChoices } from '../modules/settings_computers.js';
 import { MAC_NAME, THIS_COMPUTER, adoptListing, adoptThisComputer } from '../modules/computers.js';
 
 adoptThisComputer('MacBook Pro');  // the host's name, as /api/state carries it (remote_identity.this_computer_name)
@@ -29,6 +29,7 @@ import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, HOME_ROWS } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
+import { markupOf, overlaid } from './helpers/overlay_page.js';
 import '../modules/settings_computers.js';  // registers Claudexor engines and an engine's pages
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
@@ -300,9 +301,9 @@ test('an agent\'s Engine field offers This Mac and each engine under the order s
     const row = (id) => ({ subagent_id: id, recommended_use: 'x', access: 'full', route: { kind: 'agent_session', target_id: 'codex=' } });
     const html = availableSubagentRowMarkup(row('r1'), { snapshot, catalogKnown: true, accountsKnown: true, computers });
     const field = html.match(/<select[^>]*data-subagent-field="computer"[^>]*>([\s\S]*?)<\/select>/)[1];
-    assert.deepEqual([...field.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), ['', 'local', 'vps']);
+    assert.deepEqual([...field.matchAll(/<option(?: data-i18n-authored)? value="([^"]*)"/g)].map(([, value]) => value), ['', 'local', 'vps']);
     assert.match(field, /As in Settings · This computer/);
-    assert.match(field, /<option value="vps" selected>/);
+    assert.match(field, /<option data-i18n-authored value="vps" selected>/, 'an engine\'s name is shown as written');
     assert.match(html, /Who decides where it runs: a request in chat first, then the agent, then Settings\./);
     assert.match(html, /Engine for Subagent/, 'the field is called Engine');
     assert.doesNotMatch(html, /data-subagent-field="workspace"/);
@@ -380,7 +381,7 @@ test('an agent away from This Mac is offered what its engine published for its s
     assert.match(sessionHtml, /Build box runs Codex and lists no models for its sessions; the named model is sent there as written\./);
     const legacy = { ...session, route: { ...session.route, engine: 'vps', credential_profile_id: 'box-main' } };
     const legacyHtml = availableSubagentRowMarkup(legacy, { ...base, computers: computersFromSettings({ OUROBOROS_ENGINE_TRUST: trustOf({ vps: 'store-vps' }), OUROBOROS_ENGINE_CONNECTIONS: connections }), remoteEngines: REMOTE });
-    assert.match(legacyHtml, /<option value="vps" selected>/, 'a PR-era row still places where it was saved');
+    assert.match(legacyHtml, /<option data-i18n-authored value="vps" selected>/, 'a PR-era row still places where it was saved');
     assert.match(legacyHtml, /data-subagent-account-away[^>]*disabled><option value="" selected>box-main on Build box</);
     assert.match(legacyHtml, /box-main is the account Build box was given with this agent before; a session there asks it until Agents are saved again, then its automatic account\./);
 });
@@ -886,6 +887,15 @@ test('the test session says what became of its copy on that computer', async () 
         host_copy_path: '/home/ouroboros/ouroboros-runs/inst/test-1' }).text,
     'No answer within 150 s; its deadline stops it there by itself. Its copy stays there at /home/ouroboros/ouroboros-runs/inst/test-1.');
     assert.equal(testSessionWords({ ok: false, code: 'remote_engine_untrusted', host_copy: 'none' }).text, 'remote_engine_untrusted');
+    // The answer, the engine's words and a path stand as written; the sentences that hold them are asked for.
+    const { asked } = overlaid(() => [{ ok: true, answer: 'Quill', seconds: 7, host_copy: 'removed' }, { ok: false, message: 'quill refused', host_copy: 'kept', host_copy_path: '/home/quill' }, {}]
+        .map(testSessionWords).map(({ text, authored }) => `<p${authored ? ' data-i18n-authored' : ''}>${text}</p>`).join(''));
+    assert.deepEqual(asked, ['Answered “{answer}” in {n} s.', 'Its copy there was removed.', 'Its copy stays there at {path}.', 'The test session did not answer.']);
+    // So do a page's note and the server's warning on the list of engines, in one line.
+    const card = new NodeStub();
+    card.innerHTML = '<span data-engine-result></span>';
+    const list = overlaid(() => { createComputersList(card).say('Added Quill box.', '', 'quill has no disk'); return markupOf(card); });
+    assert.deepEqual([list.page.textContent, list.asked], ['Added Quill box. quill has no disk', []]);
 });
 
 
@@ -1033,7 +1043,7 @@ test('installed, not running names the one start only for Linux with the default
     assert.doesNotMatch(linux, /marked processes/, 'the launch command does not prove a boundary');
     assert.equal(installHtml(read('linux-x64'), 'box', null, '~/.claudexor/v3'), linux);
     const custom = installHtml(read('linux-x64'), 'box', null, '/srv/cx');
-    assert.match(custom, /\(\/srv\/cx\) the way its own setup does.*Delegate=yes/s);
+    assert.match(custom, /\(<span data-i18n-authored>\/srv\/cx<\/span>\) the way its own setup does.*Delegate=yes/s);
     const mac = installHtml(read('darwin-arm64'), 'box');
     const unknown = installHtml(read(''), 'box');
     for (const card of [custom, mac, unknown]) assert.doesNotMatch(card, /systemd-run|claudexord|daemon (start|stop)|linger|after the last SSH session closes/);
@@ -1042,6 +1052,34 @@ test('installed, not running names the one start only for Linux with the default
         assert.match(card, /Linux server/);
     }
     assert.doesNotMatch(installHtml({ ...read('linux-x64'), engine: 'unknown' }, 'box'), /systemd-run/);
+});
+
+test('a computer\'s name, its accounts and what SSH answers are never asked of the translator; the sentences around them are', async (t) => {
+    const { installHtml } = await import('../modules/engine_install_card.js');
+    const { recipientWords, stepsHtml } = await import('../modules/settings_engine_connections.js');
+    adoptThisComputer('Quill Mac');
+    t.after(() => adoptThisComputer('MacBook Pro'));
+    const catalog = { state: 'connected', harnesses: ['codex', 'claude'], accounts_state: 'ok',
+        accounts: [{ harness_id: 'codex', profile_id: 'q', label: 'Settings', verification: 'passed' }, { harness_id: 'claude', profile_id: 'quill-2', verification: 'failed' }] };
+    const at = { name: 'Quill box', host: 'quill@private.test' }, good = { ok: true, engine_version: '6.4.0', deadline: true, store: 'store-quill01', target: { user: 'quill', hostname: 'private.test' } };
+    const card = (state, extra = {}) => ({ ok: true, state, engine: 'not_running', destination: 'quill@private.test', digest: 'd', server: { hostname: 'quill-host', user: 'quill', uid: 1, home: '/home/quill',
+        target: 'linux-x64', hostKeys: KEYS }, install: { version: '6.4.0', buildSha: 'abcquill', root: '/home/quill/cx' }, runtime: { version: '6.4.0', buildSha: 'abcquill' }, ...extra });
+    const lost = { ok: false, code: 'install_outcome_unknown', message: 'quill: broken pipe' };
+    const drawn = () => [
+        stepsHtml(checkSteps(good, catalog, at)), stepsHtml(checkSteps({ ...good, deadline: false }, catalog, at)), stepsHtml(checkSteps({ ok: false, message: 'ssh: quill refused' }, null, at)),
+        installHtml(card('empty'), at.name), installHtml(card('installed'), at.name), installHtml(card('installed', { engine: 'unknown', why: 'quill hung up' }), at.name),
+        installHtml(card('installed'), at.name, lost), installHtml({ ok: false, message: 'quill is away' }, at.name), installHtml(card('blocked', { problem: { message: 'quill has no disk' } }), at.name),
+        ...[engineDetails(), recipientWords(good, at.name), removedOwedLine([{ removed: true, name: 'quill', owed_stops: { runs: 1 } }, { removed: true, name: 'quill-2', owed_stops: { runs: 2 } }])]
+            .map((words) => `<p>${words.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</p>`),
+    ].join('');
+    const { page, asked } = overlaid(drawn);
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    const accounts = page.querySelectorAll('[data-computer-step]').find((step) => step.dataset.computerStep === 'accounts');
+    assert.equal(accounts.querySelector('.ui-row-meta').textContent, 'Codex · Settings. Claude Code · quill-2, login not verified', 'an account may be called Settings');
+    for (const key of ['Connection', 'Over SSH as {host}', 'login not verified', 'Run `{command}` on {name}, then Check again.', 'Claudexor is installed on', 'Machine', 'Install Claudexor',
+        '{folder}, as that user, without administrator rights (no sudo)', 'Whether the install changed {name} is unknown.', 'The last read did not tell: {reason}.',
+        '{recipient}. Your trust is bound to this engine: if another engine answers there, nothing new is sent until you trust it again.']) assert.ok(asked.includes(key), `${key} is asked for`);
+    assert.ok(asked.some((key) => key.startsWith('Emergency Stop: {n} run is not yet')) && asked.some((key) => /come back to \{local\} as files/.test(key)), 'this computer\'s own name is a value too');
 });
 
 test('installed is not running: the card says so and offers a read-only Check', async (t) => {
@@ -1212,7 +1250,7 @@ test('an unknown install outcome shows only what is known; Check again reads bac
     await world.click('[data-engine-preflight]');
     assert.equal(reads(), 3, 'the read-back is the owner\'s read-only Check again');
     const card = world.text('[data-engine-install-card]');
-    assert.match(card, /Installed[\s\S]*Whether its engine runs there is not known yet[\s\S]*The last install's outcome stays unknown: this read does not show exactly the runtime that install was activating\./,
+    assert.match(card, /Installed[\s\S]*Whether its engine runs there is not known yet[\s\S]*The last install&#39;s outcome stays unknown: this read does not show exactly the runtime that install was activating\./,
         'the same program read back is not counted as that install, and no engine was read: no stale "not running"');
     assert.doesNotMatch(card, /not running/);
     assert.ok(world.find('[data-engine-recheck]'), 'an ordinary Check is offered');

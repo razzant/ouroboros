@@ -4,7 +4,7 @@
 
 import { apiClient, apiFetch } from './api_client.js';
 import {
-    FILTERS, createReviewersChoice, createRosterPresses, patchAgentsList, projectAgentsList, renderAgentsListHtml,
+    FILTERS, createReviewersChoice, createRosterPresses, namedSentence, patchAgentsList, projectAgentsList, renderAgentsListHtml,
     renderListAboveHtml, renderListBelowHtml, renderListFactsHtml, rosterId, rosterResult, storedRoster, toggleHtml,
 } from './agents_list_view.js';
 import {
@@ -45,7 +45,7 @@ import { revealNewRow } from './ui_helpers.js';
 import { createHint } from './ui_hint.js';
 import { setResult, setRowMeta } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { currentLanguage, dictionaryRevision } from './i18n.js';
+import { currentLanguage, dictionaryRevision, fmt, tx } from './i18n.js';
 
 export const MAX_AVAILABLE_SUBAGENTS = 50;  // = ouroboros/configured_subagents.py MAX_CONFIGURED_SUBAGENTS
 const KEY = 'OUROBOROS_SUBAGENTS';
@@ -296,15 +296,15 @@ function lastReview(row, state) {
  */
 function migrationNote(migration) {
     if (!migration || migration.source === 'history') return { current: '', history: '' };
-    const snapshot = migration.snapshot ? `snapshot ${migration.snapshot}` : 'no snapshot was written';
+    const snapshot = migration.snapshot ? fmt('snapshot {file}', { file: migration.snapshot }) : tx('no snapshot was written');
     if (migration.outcome === 'error') {
-        return { current: `Review migration failed: ${migration.error || 'reason not recorded'}; your lanes were kept; ${snapshot}. Mark reviewers here and save to finish.`, history: '' };
+        return { current: fmt('Review migration failed: {error}; your lanes were kept; {snapshot}. Mark reviewers here and save to finish.', { error: migration.error || tx('reason not recorded'), snapshot }), history: '' };
     }
-    const current = migration.source === 'environment' ? 'The catalog from the environment runs instead of these rows.' : '';
+    const current = migration.source === 'environment' ? tx('The catalog from the environment runs instead of these rows.') : '';
     if (migration.outcome === 'factory') {
-        return { current, history: `This install had no review settings, so factory reviewers were set up (rows whose origin is “${MINTED_FROM.factory_default}”); ${snapshot}.` };
+        return { current, history: fmt('This install had no review settings, so factory reviewers were set up (rows whose origin is “{origin}”); {snapshot}.', { origin: tx(MINTED_FROM.factory_default), snapshot }) };
     }
-    return { current, history: `Rows whose origin is “${MINTED_FROM.review_lane}” were converted from your review lanes; ${snapshot} keeps their previous value.` };
+    return { current, history: fmt('Rows whose origin is “{origin}” were converted from your review lanes; {snapshot} keeps their previous value.', { origin: tx(MINTED_FROM.review_lane), snapshot }) };
 }
 
 /** The pool rows whose model has no credentials in this install (`pool_without_credentials`); every row is the loud fact. */
@@ -313,9 +313,9 @@ function credentialsNote(payload) {
     const pool = payload.pool || [];
     if (!missing.length) return '';
     if (pool.length && missing.length === pool.length) {
-        return `No pool row has credentials: none of the ${pool.length} reviewer model${pool.length === 1 ? '' : 's'} has an API key in this install, so every review will fail until a key is added or a reviewer with one is marked.`;
+        return tx(`No pool row has credentials: none of the ${pool.length} reviewer model${pool.length === 1 ? '' : 's'} has an API key in this install, so every review will fail until a key is added or a reviewer with one is marked.`);
     }
-    return `No credentials in this install for ${missing.join(', ')}: those seats cannot answer.`;
+    return fmt('No credentials in this install for {models}: those seats cannot answer.', { models: missing.join(', ') });
 }
 
 function reviewPoolSummary(state, settings = false) {
@@ -328,9 +328,9 @@ function reviewPoolSummary(state, settings = false) {
     const groups = state.loaded ? reviewPoolCopies(state.setting, state.processingPreference, state.computers) : [];
     const payload = state.reviewPool || {};
     const migration = migrationNote(payload.migration);
-    let note = payload.load_error || '';
-    if (!note && payload.config_error) note = `The saved review pool has an error: ${payload.config_error}`;
-    note = [note, migration.current, credentialsNote(payload)].filter(Boolean).join(' ');
+    const trouble = payload.load_error || (payload.config_error ? fmt('The saved review pool has an error: {error}', { error: payload.config_error }) : '');
+    const [first = '', ...rest] = [trouble, migration.current, credentialsNote(payload)].filter(Boolean);
+    const note = rest.length ? fmt('{first} {rest}', { first, rest: rest.join(' ') }) : first;
     return {
         count: state.loaded ? `Reviewers: ${pool}` : '',
         // Said when it matters: Delegation off leaves review on for the rows a review asks (none where nothing is saved yet).
@@ -452,7 +452,8 @@ function rowDetailsHtml(row, state, rowKey) {
     const task = rowTaskRun(row, state);
     const stored = session ? '' : String(row.route.target_id || '').trim();
     const minted = MINTED_FROM[row.minted_from] || '';
-    const fact = (label, value, attrs) => `<div${value ? '' : ' hidden'}${attrs ? ` ${attrs}` : ''}><dt>${label}</dt><dd>${escapeHtml(value)}</dd></div>`;
+    // A record (what ran, the stored id) is shown as written, never translated; `words` are the interface's own.
+    const fact = (label, value, attrs, words = false) => `<div${value ? '' : ' hidden'}${attrs ? ` ${attrs}` : ''}><dt>${label}</dt><dd${words ? '' : ' data-i18n-authored'}>${escapeHtml(value)}</dd></div>`;
     return `<details class="model-role-details available-subagent-details ui-disclosure" data-subagent-details>
                 <summary>Details &amp; history</summary>
                 <dl class="available-subagent-facts">
@@ -461,7 +462,7 @@ function rowDetailsHtml(row, state, rowKey) {
                     ${fact('Last review', review, 'data-subagent-last-review')}
                     ${fact('Last task run', task, 'data-subagent-last-task')}
                     ${session ? '' : fact('Stored as', stored, 'data-subagent-stored')}
-                    ${minted ? fact('Origin', minted, 'data-subagent-minted') : ''}
+                    ${minted ? fact('Origin', minted, 'data-subagent-minted', true) : ''}
                     ${session ? `<div><dt>Access</dt><dd id="actor-${escapeHtml(rowKey)}-access-help">${ACCESS_HELP}</dd></div>` : ''}
                 </dl>
             </details>`;
@@ -478,8 +479,7 @@ export function agentName(row, state = {}) {
 }
 // Sentences number the cards of setup ("Subagent 2"); a page of Settings has no numbers and names the agent instead, as the
 // rows beside it do (`seat`: agents_list_view.js projectAgentsList).
-const namedRows = (text, state, seat = (row) => row) => String(text || '').replace(/Subagents? (\d+(?:(?:, | and )\d+)*)/g,
-    (_all, list) => list.replace(/\d+/g, (n) => agentName(seat(state.setting.items[n - 1]), state)));
+const namedRows = (text, state, seat = (row) => row) => namedSentence(text, (card) => agentName(seat(state.setting.items[card - 1]), state));
 
 function headMarkHtml(row, state) {
     const identity = rowIdentity(row, state);  // its label and channel are the mark's own options
@@ -1065,7 +1065,7 @@ export function createAvailableSubagentsEditor({
         state.signature = nextSignature;
         if (!state.loaded && state.baseline === 'generated') {
             container.innerHTML = !state.parseError ? LOADING_AGENTS : `<div class="available-subagents-empty">Could not prepare agent suggestions. Check your access under Accounts, then continue to try again.</div>
-                <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(state.parseError)}</details>`;
+                <details class="ui-disclosure"><summary>Details</summary><span data-i18n-authored>${escapeHtml(state.parseError)}</span></details>`;
             return true;
         }
         const focused = focusSnapshot(container, getDoc());
@@ -1312,7 +1312,7 @@ export function createAvailableSubagentsEditor({
         const message = String(error?.body?.detail || error?.body?.error || error?.message || error);
         const code = String(error?.body?.code || '').trim();
         state.diagnostics = [`${code ? `${code}: ` : ''}${message}`, ...diagnosticsText(error?.body?.diagnostics)];
-        if (!state.loaded) state.parseError = `Available subagents preview failed: ${state.diagnostics.join(' · ')}`;
+        if (!state.loaded) state.parseError = fmt('Available subagents preview failed: {error}', { error: state.diagnostics.join(' · ') });
         state.signature = '';
         paint({ discoveryOnly: state.loaded });
     }
@@ -1492,7 +1492,7 @@ export async function readReviewPool() {
         const payload = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(payload.error || `HTTP ${resp.status}`);
         return payload;
-    } catch (error) { return { load_error: `Review pool facts could not be read: ${error.message || error}` }; }
+    } catch (error) { return { load_error: fmt('Review pool facts could not be read: {error}', { error: error.message || error }) }; }
 }
 
 // The last-reviewer question of every roster write, in the owner's words (the server's sentence names a request flag).

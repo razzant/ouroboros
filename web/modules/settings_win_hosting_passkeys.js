@@ -1,4 +1,5 @@
 import { fetchJson, jsonPost } from './api_client.js';
+import { fmt } from './i18n.js';
 import { errorWords, escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 
 /* Host computer › Connections › approval from another device, and the keys Ouroboros added for this account
@@ -16,7 +17,7 @@ const NOT_HTTPS = 'To approve from this device, open this page at the computer�
 const NO_PASSKEY = 'No passkey is added for this address yet. Add one below; the first one is approved in the Ouroboros app on that Windows computer. Nothing was changed.';
 const CANCELLED = 'Not approved, so nothing was changed.';
 const LEAD = 'With a passkey you can approve, from a browser on another device, adding or removing your own SSH keys and adding or removing passkeys. Turning connections on or off, Setup, Undo and anything that needs administrator rights are approved only in the Ouroboros app on the Windows computer itself. A passkey proves that someone holding it unlocked it; a synced passkey works on every device it syncs to.';
-const ADDED_WAITS = (code) => `Made. Now open Ouroboros on the Windows computer, Host computer → Approval from another device, press Review and add, and check that it shows the match code ${code}.`;
+const ADDED_WAITS = 'Made. Now open Ouroboros on the Windows computer, Host computer → Approval from another device, press Review and add, and check that it shows the match code {code}.';
 
 export const passkeysApi = {
     view: () => fetchJson('/api/windows-hosting/passkeys', { cache: 'no-store' }),
@@ -54,14 +55,14 @@ export async function approveWithPasskey(preview, { ask, api = passkeysApi, win 
     if (!passkeysUsableHere(win)) throw refused(NOT_HTTPS, 'unavailable', lines);
     if (!(listed.passkeys || []).some((entry) => entry.origin === win.location.origin)) throw refused(NO_PASSKEY, 'unavailable', lines);
     const confirmed = await ask({ title: preview.title || 'Approve this change?', confirmLabel: 'Approve with passkey',
-        body: `${lines.join('\n')}\n\nYour browser then asks for your passkey.` });
+        body: '{change}\n\nYour browser then asks for your passkey.', bodyParams: { change: lines.join('\n') } });  // the host's words name computers and keys
     if (!confirmed) throw refused(CANCELLED, 'cancelled');
     const begun = await api.approveBegin(preview.preview_id);
     let credential;
     try {
         credential = await win.navigator.credentials.get({ publicKey: win.PublicKeyCredential.parseRequestOptionsFromJSON(begun.options) });
     } catch (error) {
-        throw refused(error?.name === 'NotAllowedError' ? CANCELLED : `The passkey did not answer: ${error?.message || error}`, 'cancelled');
+        throw refused(error?.name === 'NotAllowedError' ? CANCELLED : fmt('The passkey did not answer: {error}', { error: error?.message || error }), 'cancelled');
     }
     const done = await api.approveFinish(begun.token, asJson(credential));
     if (!done?.approved) throw refused('The passkey’s approval did not reach Ouroboros, so nothing was changed. Try again.', 'failed');
@@ -76,13 +77,15 @@ export async function makePasskey({ api = passkeysApi, win = globalThis.window, 
     try {
         credential = await win.navigator.credentials.create({ publicKey: win.PublicKeyCredential.parseCreationOptionsFromJSON(begun.options) });
     } catch (error) {
-        throw refused(error?.name === 'NotAllowedError' ? 'No passkey was made.' : `The passkey was not made: ${error?.message || error}`, 'cancelled');
+        throw refused(error?.name === 'NotAllowedError' ? 'No passkey was made.' : fmt('The passkey was not made: {error}', { error: error?.message || error }), 'cancelled');
     }
     return api.registerFinish(begun.token, asJson(credential));
 }
 
-const row = (title, meta, action = '') => '<div class="ui-row settings-row"' + (action ? '' : ' data-no-actions') + '>'
-    + `<p class="ui-row-title">${title}</p><div class="ui-row-meta"><span class="ui-status">${meta}</span></div>`
+const own = (value) => `<span data-i18n-authored>${escapeHtml(value)}</span>`;  // a name or an address beside the page's words
+/** `named`: the title is a name someone gave, shown as written. */
+const row = (title, meta, action = '', named = false) => '<div class="ui-row settings-row"' + (action ? '' : ' data-no-actions') + '>'
+    + `<p class="ui-row-title"${named ? ' data-i18n-authored' : ''}>${title}</p><div class="ui-row-meta"><span class="ui-status">${meta}</span></div>`
     + (action ? `<div class="ui-row-actions">${action}</div>` : '') + '</div>';
 const button = (attr, value, words) => `<button type="button" class="btn btn-default btn-sm ui-hit-area" ${attr}="${escapeHtml(value)}">${words}</button>`;
 
@@ -92,21 +95,20 @@ export function managedKeysHtml(managed) {
         return '<p class="settings-card-note">This account’s keys are in the administrators’ shared list. Removing one needs Windows administrator rights on this computer: Undo setup, or by hand.</p>';
     }
     const keys = managed?.keys || [];
-    if (managed?.error) return `<p class="settings-card-note" data-tone="danger">${escapeHtml(`Could not read your key file: ${managed.error}`)}</p>`;
+    if (managed?.error) return `<p class="settings-card-note" data-tone="danger">${escapeHtml(fmt('Could not read your key file: {error}', { error: managed.error }))}</p>`;
     if (!keys.length) return '';
     return '<p class="ui-row-title">Keys Ouroboros added for your account</p>' + keys.map((key) => row(escapeHtml(key.comment || key.type),
-        `<code>${escapeHtml(key.fingerprint)}</code>`, button('data-win-hosting-key-remove', key.sha, 'Remove'))).join('')
+        `<code>${escapeHtml(key.fingerprint)}</code>`, button('data-win-hosting-key-remove', key.sha, 'Remove'), true)).join('')
         + '<p class="settings-card-note">Removing a key takes the line Ouroboros added out of your own key file and needs no administrator rights; the SSH server, its firewall rule and your other keys stay. A linked computer keeps its link until you remove it in Circles.</p>';
 }
 
 /** The owner's words after a key was removed (`{removed, elsewhere, keys, keys_error}`). */
 export function keyRemovedLine(answer = {}) {
     const elsewhere = answer.elsewhere || [];
-    const text = [`Removed the line Ouroboros added for key ${answer.removed || ''} from your own key file.`];
-    if (elsewhere.length) text.push(`The file still has ${elsewhere.join('; ')}, as it was.`);
-    text.push('Other ways of signing in and connections already open are unchanged. A linked computer keeps its link until you remove it in Circles.');
-    if (answer.keys_error) text.push(`The key list could not be read again: ${answer.keys_error}`);
-    return { tone: elsewhere.length || answer.keys_error ? 'warn' : 'ok', text: text.join(' ') };
+    const text = ['Removed the line Ouroboros added for key {key} from your own key file.', elsewhere.length ? 'The file still has {lines}, as it was.' : '',
+        'Other ways of signing in and connections already open are unchanged. A linked computer keeps its link until you remove it in Circles.',
+        answer.keys_error ? 'The key list could not be read again: {error}' : ''].filter(Boolean).join(' ');
+    return { tone: elsewhere.length || answer.keys_error ? 'warn' : 'ok', text: fmt(text, { key: answer.removed || '', lines: elsewhere.join('; '), error: answer.keys_error }) };
 }
 
 /** The approval-from-another-device block for the passkeys view `listed`. */
@@ -114,10 +116,10 @@ export function passkeysHtml(listed, { desktop = false, win = globalThis.window 
     if (!listed) return '';
     if (!listed.available) return `<p class="settings-card-note">${escapeHtml(`Approval from another device is not available: ${listed.unavailable_reason}.`)}</p>`;
     const added = (listed.passkeys || []).map((entry) => row(escapeHtml(entry.name),
-        `${escapeHtml(entry.origin)} · ${escapeHtml(entry.fingerprint)}${entry.last_used ? ` · last used ${escapeHtml(`${String(entry.last_used).slice(0, 16).replace('T', ' ')} UTC`)}` : ''}`,
-        button('data-win-hosting-passkey-remove', entry.id, 'Remove')));
-    const waiting = (listed.pending || []).map((entry) => row(`${escapeHtml(entry.name)} (waiting to be added)`,
-        `${escapeHtml(entry.origin)} · match code <strong>${escapeHtml(entry.code)}</strong>`,
+        `${own(`${entry.origin} · ${entry.fingerprint}`)}${entry.last_used ? ` · last used ${escapeHtml(`${String(entry.last_used).slice(0, 16).replace('T', ' ')} UTC`)}` : ''}`,
+        button('data-win-hosting-passkey-remove', entry.id, 'Remove'), true));
+    const waiting = (listed.pending || []).map((entry) => row(escapeHtml(fmt('{name} (waiting to be added)', { name: entry.name })),
+        `${own(entry.origin)} · match code <strong data-i18n-authored>${escapeHtml(entry.code)}</strong>`,
         button('data-win-hosting-passkey-review', entry.pending_id, 'Review and add')));
     const canMake = !desktop && passkeysUsableHere(win);
     const make = canMake ? button('data-win-hosting-passkey-make', 'make', 'Add a passkey on this device') : '';
@@ -133,7 +135,7 @@ export function passkeysHtml(listed, { desktop = false, win = globalThis.window 
  *  `show(line)` its status line, `refresh()` rereads the card. Returns the click handler to remove on dispose. */
 export function bindPasskeyBlocks(section, { approve, show, refresh, api = passkeysApi, win = globalThis.window }) {
     const status = (line) => (show ? show(line) : setResult(section.querySelector('[data-win-hosting-status]'), line));
-    const words = (error) => (error?.approval ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message } : errorWords(error));
+    const words = (error) => (error?.approval ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message, authored: error.authored } : errorWords(error, { authored: true }));
     const actions = {
         'key-remove': async (sha) => {
             const approval = await approve('revoke_key', { sha });
@@ -157,7 +159,7 @@ export function bindPasskeyBlocks(section, { approve, show, refresh, api = passk
         },
         'passkey-make': async () => {
             const made = await makePasskey({ api, win });
-            status({ tone: 'muted', text: ADDED_WAITS(made.code) });
+            status({ tone: 'muted', text: fmt(ADDED_WAITS, { code: made.code }) });
             const listed = await api.view();
             if ((listed?.passkeys || []).some((entry) => entry.origin === win.location.origin)) await actions['passkey-review'](made.pending_id);
         },

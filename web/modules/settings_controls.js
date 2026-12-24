@@ -6,6 +6,7 @@ import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
 import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
+import { fmt, tx } from './i18n.js';
 import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 import { apiRouteParts } from './harness_presentation.js';
 
@@ -600,7 +601,7 @@ export const CONFIRMS = {
         ].join('\n\n'), confirmLabel: 'Turn on' });
     },
     removeEntry(row, next, current, ask = openConfirmDialog) {
-        return ask({ title: `Remove ${row?.name || 'this entry'}?`, body: 'It is removed at once. There is no Undo.', confirmLabel: 'Remove', danger: true });
+        return ask({ title: fmt('Remove {name}?', { name: row?.name || tx('this entry') }), body: 'It is removed at once. There is no Undo.', confirmLabel: 'Remove', danger: true });
     },
     // `refused` is the server's empty_review_pool refusal; its sentence says what would be left.
     emptyReviewPool(row, refused, current, ask = openConfirmDialog) {
@@ -1003,12 +1004,12 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
-    if (outcome.state === 'refused') return say(`Not saved. ${outcome.message}`, 'danger', { details: outcome.details || '' });
+    if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
     if (outcome.state === 'unknown') return say('Not confirmed yet', 'warn');
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
     if (outcome.state === 'changed_elsewhere') return say(outcome.code === 'settings_undo_unavailable' ? outcome.message
         : 'Changed on another device. This is the current value.', 'warn');
-    if (outcome.state === 'saved_then_failed') return say(`Saved. ${outcome.message}`, 'warn', { details: outcome.details || '' });
+    if (outcome.state === 'saved_then_failed') return say(fmt('Saved. {message}', { message: outcome.message }), 'warn', { details: outcome.details || '' });
     if (!isTyped(row) && outcome.effect === 'now' && !outcome.message) return null;
     const known = outcome.old !== undefined || Boolean(outcome.unset?.length);
     const parts = ['Saved'];
@@ -1020,15 +1021,11 @@ export function outcomeLine(row, outcome) {
     const undo = known && !outcome.withheld && Boolean(outcome.token) && GUARDED_WRITERS.has(row.writer || 'generic');
     const tone = outcome.message || outcome.effect === 'restart' ? 'warn' : 'ok';
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.
-    if (known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart') {
-        const raw = rawValueWords(row, outcome.old);
-        if (raw !== null) {
-            // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
-            return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: [outcome.details, raw].filter(Boolean).join('\n') });
-        }
-        parts.push(`was ${valueWords(row, outcome.old)}`);
-    }
-    return say(parts.join(' · '), tone, { undo, note: outcome.message || '' });
+    const named = known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart';
+    const raw = named ? rawValueWords(row, outcome.old) : null;
+    if (named && raw === null) parts.push(`was ${valueWords(row, outcome.old)}`);
+    // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
+    return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: raw === null ? '' : [outcome.details, raw].filter(Boolean).join('\n') });
 }
 
 /* A form with its own Save (Settings › Models: a role's page, Web search): its row, held while that Save is out, and what it says. */
@@ -1044,11 +1041,11 @@ export function saveWords(outcome, saved = 'Saved') {
     if (outcome.state === 'unchanged') return outcome.partly ? { text: 'Partly saved. The rest was not sent.', tone: 'danger' } : { text: 'Nothing to save.', tone: 'muted' };
     if (outcome.state === 'unknown' && !outcome.partly) return { text: 'Save not confirmed', tone: 'warn', details: outcome.details };
     if (outcome.newerChoice) return { text: 'Saved. Settings now show a different choice. Check it in Settings.', tone: 'warn', details: outcome.message };
-    if (outcome.earlierUnknown) return { text: `This Save was not sent. The earlier Save is still unconfirmed. ${outcome.message}`,
+    if (outcome.earlierUnknown) return { text: fmt('This Save was not sent. The earlier Save is still unconfirmed. {message}', { message: outcome.message }),
         tone: 'warn', details: outcome.details };
     const line = outcomeLine({ id: 'models', keys: [], control: { kind: 'custom' } }, { ...outcome, old: undefined, withheld: 'structure' });
-    const words = line ? { text: line.note ? `${line.text}. ${line.note}` : line.text, tone: line.tone, details: line.details } : { text: 'Saved', tone: 'ok' };
-    if (outcome.partly) return { ...words, text: `Partly saved. ${words.text.replace(/^Not saved\. /, '')}`, tone: 'danger',
+    const words = line ? { text: line.note ? fmt('{line}. {message}', { line: tx(line.text), message: line.note }) : line.text, tone: line.tone, details: line.details } : { text: 'Saved', tone: 'ok' };
+    if (outcome.partly) return { ...words, text: fmt('Partly saved. {rest}', { rest: outcome.state === 'refused' ? outcome.message : tx(words.text) }), tone: 'danger',
         details: outcome.state === 'unknown' ? outcome.details || '' : words.details };
     return landed(outcome) && saved !== 'Saved' ? { ...words, text: words.text.replace(/^Saved/, saved) } : words;
 }
@@ -1179,8 +1176,7 @@ function paintResult(result, line) {
     const signature = line ? `${line.tone}|${line.undo}|${line.text}|${line.note}|${line.details}` : '';
     if (!result || (result.dataset.settingLine || '') === signature) return;
     result.dataset.settingLine = signature;
-    const tail = line?.note ? `. ${line.note}` : '';
-    setResult(result, line ? { text: line.undo ? `${line.text} · ` : line.text + tail, tone: line.tone, details: line.details } : {});
+    setResult(result, line ? { ...line, text: line.undo ? `${line.text} · ` : line.note ? fmt('{line}. {message}', { line: tx(line.text), message: line.note }) : line.text } : {});
     if (!line?.undo) return;
     const doc = result.ownerDocument;
     const undo = doc.createElement('button');
@@ -1190,7 +1186,11 @@ function paintResult(result, line) {
     undo.textContent = 'Undo';
     const disclosure = result.querySelector('details');
     result.insertBefore(undo, disclosure);
-    if (tail) result.insertBefore(doc.createTextNode(tail), disclosure);
+    if (!line.note) return;
+    const warning = doc.createElement('span');  // the server's own words
+    warning.setAttribute('data-i18n-authored', '');
+    warning.textContent = `. ${line.note}`;
+    result.insertBefore(warning, disclosure);
 }
 
 function paintRow(node, row, ctx) {

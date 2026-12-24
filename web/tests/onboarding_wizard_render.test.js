@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
+import { overlaid } from './helpers/overlay_page.js';
+
 // The SAME bootstrap the server injects into the page (`build_setup_bootstrap`
 // on an empty settings document); tests/test_onboarding_wizard.py pins the
 // fixture byte-for-byte against the live Python contract, so the wizard here
@@ -1608,7 +1610,16 @@ test('Summary says what an exhausted subscription quota does, with and without a
         }, { fetch });
         return { html, budget, mind };
     };
+    const [account] = subscription.status.profiles.profiles;
+    account.profile.display_name = 'Quill';
+    subscription.status.quota = [];
+    subscription.status.quota_absences = [{ subject: { harness: account.profile.harness_id, subject_id: account.profile.profile_id }, reason: 'refresh_failed', detail: 'quill: HTTP 500' }];
     const waits = await summary('quota-without-fallback', '');
+    // An account's own name and the engine's words beside it are never asked of the translator; the card's words are.
+    const { page, asked } = overlaid(() => waits.budget.match(/<h3>Subscription quota<\/h3>[^]*?<p/)[0].slice(0, -2));
+    assert.deepEqual([page.querySelector('strong').textContent, page.querySelector('.subscription-quota-row').textContent],
+        ['Quill', 'QuillUsage refresh failed · quill: HTTP 500']);
+    assert.deepEqual(asked, ['Subscription quota', 'Usage refresh failed', 'Usage unavailable']);
     const quotaNote = ({ budget }) => budget.match(/<h3>Subscription quota<\/h3>[^]*?<p class="field-note">([^<]+)<\/p>/)?.[1];
     const quotaSummary = ({ html }) => html.match(/<strong>When quota runs out<\/strong><span>([^<]+)<\/span>/)?.[1];
     assert.ok(quotaNote(waits), 'the Budget step shows a quota explanation');

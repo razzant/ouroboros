@@ -1,6 +1,6 @@
 // Settings › Models: the overview and its explicit Save forms. Setup and Wait use the shared role editor directly.
 import { apiClient, fetchJson } from './api_client.js';
-import { sourcePresentation } from './harness_presentation.js';
+import { saidMetaParts, sourcePresentation } from './harness_presentation.js';
 import { refreshModelCatalog, watchAccountModelCatalog } from './settings_catalog.js';
 import { CONFIRMS, SAVE_ROW, STALE_DISCARD, bindSettingRows, doorSign, holdActions, landed, onSettingsRead, paintWithRow,
     saveWords, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey,
@@ -26,7 +26,7 @@ import { MODEL_CONTEXT_KEY, FALLBACK_KEYS, fallbackBody, fallbackEntries, fallba
 import { createModelRolesEditor, modelRolesHost, MAIN_FOLLOW_NOTE } from './model_roles.js';
 import { patchMarkupRows, writeHtml, writeText } from './kept_rows.js';
 import { restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
-import { fmt, translateString } from './i18n.js';
+import { fmt, translateString, tx } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 
@@ -54,6 +54,20 @@ function skillName(item, listed) {
     const title = skillTitle(item);
     return listed.some(other => other.id !== item.id && skillTitle(other) === title) ? `${title} · ${skillSlug(item)}` : title;
 }
+// The preview's sentences with the models and the keys they name as values (`webSearchPreviewWords` says them inside its own).
+function searchPreviewWords(data) {
+    const values = {};
+    const slot = (name, value) => { values[name] = value; return value && `{${name}}`; };
+    const legs = (list = [], at = '') => list.map((leg, n) => ({ ...leg, model: slot(`${at}model${n + 1}`, leg.model), connection: slot(`${at}key${n + 1}`, leg.connection) }));
+    const { main, details } = webSearchPreviewWords({ ...data, unapplied_model: slot('saved', data?.unapplied_model), ignored_legacy_model: slot('earlier', data?.ignored_legacy_model),
+        legs: legs(data?.legs), unavailable: legs(data?.unavailable, 'other_') }, (id) => Object.fromEntries(SEARCH_SOURCES)[id] || id);
+    return { main: fmt(main, values), details: fmt(details, values) };
+}
+// The host's own sentence about a search source; the setting it names is a value of it.
+const hostReason = (text) => { const [setting] = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/.exec(text) || []; return setting ? fmt(text.replace(setting, '{setting}'), { setting }) : text; };
+// The followed model and its account in Safety's value (`roleSummaryWords`) are names; the facts beside them are the page's words.
+const followedWords = ([model, ...facts]) => saidMetaParts([/^(?:Local|Main) model$/.test(model) ? model : { raw: model },
+    ...facts.map((fact) => (fact.startsWith('account ') ? fmt('account {name}', { name: fact.slice('account '.length) }) : fact))]);
 const MAIN_SCOPE = 'Main model is the default. A pick in the Main chat changes that chat’s choice. Consciousness keeps its own model if set.';
 
 const READ_STATE = `<div class="ui-action-row" data-models-reading hidden>
@@ -287,7 +301,7 @@ function mountModels(container, { path, ctx }) {
             local: local(slot), modelSources: heldSources(), engines, connections });
         const keyWords = (value, onLocal) => {
             const problem = onLocal ? '' : routeKeyProblem(value, settings, profiles);
-            return problem ? keyProblemLine(problem, apiProviderLabel(parseModelSource(value).source, profiles, connections)) : '';
+            return problem ? fmt(keyProblemLine(problem, '{key}'), { key: apiProviderLabel(parseModelSource(value).source, profiles, connections) }) : '';
         };
         const mainValue = String(settings[slots.main?.settingKey] || '');
         const mainLocal = local('main');
@@ -298,14 +312,14 @@ function mountModels(container, { path, ctx }) {
         const pageRows = modelRoleRows(settings, Object.values(slots));
         const roleSummary = (slot) => roleSummaryWords(slot, { settings, slots, pageRows, local, mainLocal, route,
             routeWords, tierNamed, tierWord, windowWords, sources: heldSources(), engines });
-        const mainNote = labels.length ? `Choose the key it uses: ${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}.`
+        const mainNote = labels.length ? fmt('Choose the key it uses: {keys} or {last}.', { keys: labels.slice(0, -1).join(', '), last: labels.at(-1) })
             : keyWords(mainValue, local('main'));
         mainPainted = { value: mainValue, account: accounts.main || '', local: mainLocal, note: mainNote, connections };
         mainMetaShown = mainMetaHtml(mainPainted.value, mainPainted.account, mainPainted.local, mainPainted.note);
         // The answer is one row: the model, under it the source with its own mark (or what is wrong with its key), and
         // the chevron of a row that opens a level. The role's name is the object's title above. Its node outlives reads (#3345).
         patchMarkupRows(container.querySelector('.models-main'), [`<button type="button" class="ui-row settings-row models-main-row" data-row-key="main" data-kind="door" data-entry-open${mainNote || main.source ? '' : ' data-no-meta'}>
-            <span class="ui-row-title models-main-name">${escapeHtml(main.follows || labels.length ? 'Not chosen yet' : main.name)}</span>
+            <span class="ui-row-title models-main-name"${main.follows || labels.length || mainLocal ? '' : ' data-i18n-authored'}>${escapeHtml(main.follows || labels.length ? 'Not chosen yet' : main.name)}</span>
             <span class="ui-row-meta models-main-meta"${mainNote ? ' data-tone="warn"' : ''}>${mainMetaShown}</span>
             <span class="ui-row-actions">${doorSign('models/role/main')}</span></button>`]);
         const list = fallbackEntries(settings), twins = new Map();
@@ -324,7 +338,7 @@ function mountModels(container, { path, ctx }) {
                     <button type="button" class="btn btn-ghost btn-sm" data-fallback-move="1" aria-label="Move fallback ${index + 1} down" ${index < list.length - 1 ? '' : 'disabled'}>${SHELL_ICONS.orderDown}</button>` : '';
             return `<div class="ui-row settings-head" data-entry-id="fallback/${index + 1}" data-actions>
                 <span class="settings-head-glyph settings-head-order" aria-hidden="true">${index + 1}</span>
-                <button type="button" class="settings-head-open ui-hit-area" data-entry-open><span class="ui-row-title">${escapeHtml(words.name)}</span><span class="ui-row-meta"${note ? ' data-tone="warn"' : ''}>${note ? escapeHtml(note) : sourceWordsHtml(words, { live: true })}</span></button>
+                <button type="button" class="settings-head-open ui-hit-area" data-entry-open><span class="ui-row-title"${localFallback ? '' : ' data-i18n-authored'}>${escapeHtml(words.name)}</span><span class="ui-row-meta"${note ? ' data-tone="warn"' : ''}>${note ? escapeHtml(note) : sourceWordsHtml(words, { live: true })}</span></button>
                 <div class="ui-row-actions models-fallback-actions"><div class="ui-row-actions models-fallback-controls">${order}<button type="button" class="btn btn-danger btn-sm" data-fallback-remove>Remove</button>${doorSign()}</div>
                     <span class="ui-status" data-model-save-state role="status"></span></div></div>`;
         });
@@ -334,7 +348,7 @@ function mountModels(container, { path, ctx }) {
         if (row && !fallbacks.contains(active)) restoreFocusWithoutReveal(inHead(active, row));
         for (const slot of ROLE_ORDER) {
             const words = roleSummary(slot);
-            say(`models:${slot}`, words.name, words.follows);
+            say(`models:${slot}`, slot === 'safety' && words.follows ? followedWords(words.name.split(' · ')) : words.name, words.follows, !words.follows && !local(slot));
             warn(`models:${slot}`, keyWords(settings[slots[slot]?.settingKey], local(slot)));
         }
         const searchSource = normalizeSearchSource(settings.OUROBOROS_WEBSEARCH_BACKEND) || 'auto', listed = skillSources(settings);
@@ -419,7 +433,7 @@ function mountModels(container, { path, ctx }) {
             const control = inHead(move, head);
             if (canReturnFocus()) (done && control?.disabled ? head.querySelector('[data-entry-open]') : control)?.focus?.();
         } else if (remove) {
-            const name = `fallback ${index + 1}, ${head.querySelector('.ui-row-title')?.textContent || ''}`;
+            const name = fmt('fallback {n}, {model}', { n: index + 1, model: head.querySelector('.ui-row-title')?.textContent || '' });
             if (!(await CONFIRMS.removeEntry({ name }, null, null, ctx.ask))) return;
             const done = await writeFallbacks(remove, seen, (list) => list.filter((_, i) => i !== index), 'Removed');
             if (canReturnFocus()) ((!done && inHead(remove, head)) || container.querySelector(`[data-entry-id="fallback/${index + 1}"] [data-entry-open]`)
@@ -681,7 +695,7 @@ function skillOptions(listed) {
 function skillPreview(found, listed) {
     const said = (template, params) => `<span data-i18n-fmt="websearch">${escapeHtml(fmt(template, params))}</span>`;
     const name = skillName(found, listed), recipient = String(found.recipient || '');
-    const reason = escapeHtml(String(found.reason || ''));
+    const reason = escapeHtml(hostReason(String(found.reason || '')));
     const where = (template) => (recipient ? said(template, { recipient }) : '');
     const lines = found.status === 'ready' ? [said('Uses {name}.', { name }), where('Web search queries go to {recipient}.')]
         : found.status === 'needs_confirmation'
@@ -698,14 +712,14 @@ async function approveSkillSource(backend, stored, listed, ask, signal, onScreen
     let data = null;
     try { data = await apiClient.webSearchPreview({ backend }); } catch { /* said below */ }
     const found = data?.extension_source;
-    if (found?.id !== backend) return { refused: String(data?.error || 'The search source could not be checked. Try again.') };
-    const switching = backend !== stored, name = skillName(found, listed);
+    if (found?.id !== backend) return { refused: String(data?.error || tx('The search source could not be checked. Try again.')) };
+    const switching = backend !== stored, name = skillName(found, listed), why = tx(hostReason(String(found.reason || '')));
     if (found.status === 'ready') return {};
     if (found.status !== 'needs_confirmation') {
-        return switching ? { refused: String(found.reason || fmt('{name} is not available.', { name })) } : {};
+        return switching ? { refused: why || fmt('{name} is not available.', { name }) } : {};
     }
     if (!found.recipient || !found.confirmation_token) {
-        return { refused: String(found.reason || fmt('{name} cannot be confirmed now.', { name })) };
+        return { refused: why || fmt('{name} cannot be confirmed now.', { name }) };
     }
     if (signal.aborted || !onScreen()) return { deferred: true };
     // The recipient shows no more than the host: the words say the answer covers the whole address. A second
@@ -718,7 +732,7 @@ async function approveSkillSource(backend, stored, listed, ask, signal, onScreen
         : { title: 'Send web search queries to {name}?',
             body: 'Each web search query goes to {recipient}. You confirm the full address, including any part not shown.',
             bodyParams: { recipient } }) });
-    if (!confirmed) return { refused: 'Confirmation was cancelled.' };
+    if (!confirmed) return { refused: tx('Confirmation was cancelled.') };
     return { token: String(found.confirmation_token), resend: !switching };
 }
 
@@ -793,8 +807,8 @@ function mountWebSearch(container, { path, ctx }) {
             const data = await apiClient.webSearchPreview(!drafted ? {} : skill ? { backend: choice.backend } : choice);
             if (mine !== previews) return;
             if (data?.extension_source) { writeHtml(preview, skillPreview(data.extension_source, skillSources(drawn))); return; }
-            const open = preview.querySelector('details')?.open, { main, details } = webSearchPreviewWords(data, (id) => Object.fromEntries(SEARCH_SOURCES)[id] || id);
-            if (writeHtml(preview, `${escapeHtml(main)}${details ? ` <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(details)}</details>` : ''}`) && open) preview.querySelector('details')?.setAttribute('open', '');
+            const open = preview.querySelector('details')?.open, { main, details } = data?.error ? { main: String(data.error) } : searchPreviewWords(data);
+            if (writeHtml(preview, `${data?.error ? `<span data-i18n-authored>${escapeHtml(main)}</span>` : escapeHtml(main)}${details ? ` <details class="ui-disclosure"><summary>Details</summary>${escapeHtml(details)}</details>` : ''}`) && open) preview.querySelector('details')?.setAttribute('open', '');
         } catch { if (mine === previews) writeText(preview, 'Search routes could not be checked. Your choices are kept.'); }
     };
     const adopt = (settings, reset = false, refresh = true) => {

@@ -19,8 +19,10 @@ import {
     joinMetaParts,
     planLabel,
     sourcePresentation,
+    saidMetaParts,
 } from '../modules/harness_presentation.js';
 import { executorModelText } from '../modules/executor_card_facts.js';
+import { overlaid } from './helpers/overlay_page.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
     ROUTE_KIND_API_MODEL,
@@ -428,4 +430,13 @@ test('a vendor plan id is said in the owner words; an id the table does not know
     assert.equal(planLabel(''), '');
     // A program id without a brand mark still reads as a name (U106).
     assert.equal(harnessPresentation('copilot').label, 'GitHub Copilot');
+});
+
+test('a line that names a thing among the page\'s words asks for the words one by one and never for the name', () => {
+    assert.equal(saidMetaParts(['Local', { raw: 'quill  .gguf' }, '', undefined, 'Auto rotation']), 'Local · quill  .gguf · Auto rotation', 'English stays byte for byte');
+    assert.equal(saidMetaParts(['One.  Two.']), 'One.  Two.');
+    const { page, asked } = overlaid(() => [saidMetaParts(['Local', { raw: 'Settings' }, 'Auto rotation']), saidMetaParts([{ raw: 'quill' }, { raw: 'Quill box' }]), saidMetaParts(['It stopped.', { raw: 'quill: exit 1' }], ' ')]
+        .map((line) => `<p>${line}</p>`).join(''));
+    assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Local · Settings · Auto rotation', 'quill · Quill box', 'It stopped. quill: exit 1']);
+    assert.deepEqual(asked, ['Local', 'Auto rotation', 'It stopped.']);
 });
