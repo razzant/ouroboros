@@ -304,12 +304,12 @@ def test_cli_and_comparison_verify_the_held_directory_output(tmp_path, monkeypat
     with task_file_client(drive) as http:
         reader, requests = use_cli_http(monkeypatch, http)
         public = reader.request("GET", "/api/tasks/child")
-        assert cli._patch_from_result(reader, "child", public, strict=False) == ""
+        assert cli._patch_bytes_from_result(reader, "child", public, strict=False) == b""
         assert ("HEAD", f"/api/tasks/child/artifacts/{held['name']}") in requests
         assert "patch status: ready |" in _compare_subagent_patches(parent, ["child"])
         Path(held["path"]).write_bytes(b"altered output")
         with pytest.raises(cli.PatchCLIError):
-            cli._patch_from_result(reader, "child", public, strict=False)
+            cli._patch_bytes_from_result(reader, "child", public, strict=False)
         assert "patch status: failed" in _compare_subagent_patches(parent, ["child"])
     assert source.read_bytes() == b"recorded output"
 
