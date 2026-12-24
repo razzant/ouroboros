@@ -26,7 +26,6 @@ from typing import Any, Callable, Dict, Iterable, Mapping
 from urllib.parse import urlsplit
 
 from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError, update_to
-from ouroboros.utils import JsonUnreadable
 
 HOLDS = "ollama_addresses"  # address -> the Ollama read there: {type, version, observed_at, source}
 PRIOR_ROUTES = "compatible_prior_routes"  # connection id -> the endpoint a server answered it at under an earlier body
@@ -57,8 +56,8 @@ class UnidentifiedRouteWithheld(OllamaRouteUnsettledError):
 
 def store_checked(root: Any = None) -> Mapping[str, Any]:
     """The store for a DECISION (a send's admission, the migration snapshot, a retirement, Settings' facts):
-    ``{}`` only where there is none (``read_json_strict``). One that exists and cannot be read raises
-    ``JsonUnreadable``: the decision defers with it and never proceeds on an imagined empty store.
+    ``{}`` only where there is none (``read_json_strict``). One that exists and cannot be read raises an
+    ``OSError``: the decision defers with it and never proceeds on an imagined empty store.
     Observation writers keep the lenient shared read (``_store``): a mark that cannot be stored tells again."""
     from ouroboros import capability_evidence as ce
     from ouroboros.utils import json_snapshot, read_json_strict
@@ -252,7 +251,7 @@ def unidentified(target: Mapping[str, Any], address: str) -> tuple[str, str]:
     imagined empty."""
     try:
         store = store_checked()
-    except JsonUnreadable as exc:
+    except OSError as exc:
         raise OllamaRouteUnsettledError(
             "The route evidence store could not be read, so its holds and permissions are unknown; "
             "request not sent") from exc
@@ -319,7 +318,7 @@ def answered_before(settings: Mapping[str, Any], root: Any,
     so nothing a start is merely given (a settings document, a launch variable, a settings path) is prior by
     being there: a connection never answered, or one whose model, address or key is not the recorded one, asks
     consent. None once this check has written of a route in the store: a record may then be this body's own,
-    sent under a consent. Raises ``JsonUnreadable`` when an existing store cannot be read: the
+    sent under a consent. Raises an ``OSError`` when an existing store cannot be read: the
     snapshot defers rather than take an imagined empty store for the absence of every earlier route."""
     from ouroboros.context_window import bound_target_scope
     from ouroboros.llm_attempt import ConnectionUnavailable
@@ -413,7 +412,7 @@ def connection_facts(connection: str, base_url: Any, consent: Any) -> dict:
         return {}
     try:
         store = store_checked()
-    except JsonUnreadable:
+    except OSError:
         return {"unidentified": {"admission": "consent" if consented(base_url, consent) else "",
                                  "evidence": "unreadable"}}
     facts: dict = {"admission": _admission(connection, base_url, consent, store)}

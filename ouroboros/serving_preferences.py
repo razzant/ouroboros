@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.openrouter_routing import RouteOptionsError, canonicalize_provider_routing, validate_openrouter_route_options
 from ouroboros.provider_models import parse_model_route
-from ouroboros.utils import JsonUnreadable, atomic_write_json, json_update_lock, read_json_strict, utc_now_iso
+from ouroboros.utils import JsonDamaged, atomic_write_json, json_update_lock, read_json_strict, utc_now_iso
 
 SCHEMA_VERSION = 1
 MAX_SERVING_PREFERENCES = 256
@@ -98,7 +98,7 @@ def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Di
             return copy.deepcopy(cached[1])
         raw = read_json_strict(path) or {}  # one a power loss emptied lost what was said in it: that is not "nothing said"
         if raw.get("schema_version") != SCHEMA_VERSION or not isinstance(raw.get("routes"), dict):
-            raise JsonUnreadable(f"{path} is not a store of version {SCHEMA_VERSION}")
+            raise JsonDamaged(f"{path} is not a store of version {SCHEMA_VERSION}")
     except FileNotFoundError:
         _MEMO.pop(key, None)
         return {}

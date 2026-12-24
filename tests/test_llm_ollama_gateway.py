@@ -1294,13 +1294,12 @@ def test_an_unreadable_store_defers_every_decision_that_needs_it(installed, inst
     from ouroboros import startup_migrations as boot
     from ouroboros.llm_ollama import OllamaRouteUnsettledError
     from ouroboros.llm_ollama_guard import connection_facts, note_ollama, retire_prior_routes, store_checked
-    from ouroboros.utils import JsonUnreadable
 
     root = _left_serving(installed(SAVED))
     path = ce._store_path(root)
     good = path.read_text(encoding="utf-8")
     path.write_text("{corrupt", encoding="utf-8")
-    with pytest.raises(JsonUnreadable):
+    with pytest.raises(OSError):
         store_checked(root)
     assert boot.record_prior_compatible_routes(root, earlier_body=True) is None
     assert "prior_compatible_routes_generation" not in boot.watermarks(root), "deferred, not judged"
