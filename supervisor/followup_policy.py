@@ -431,7 +431,7 @@ def confirm_policy_result(reads, tid):
     from supervisor.schedule_occurrence import ReceiptChanged, _read_back
 
     if tid in reads.errors:
-        raise reads.errors[tid]
+        reads.load(tid)  # refused again, in the same words
     if tid not in reads.rows:
         raise ReceiptChanged(tid)
     if reads.stamps.get(tid) is not None:
