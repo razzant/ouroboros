@@ -341,7 +341,8 @@ def test_a_run_that_speaks_across_beats_is_opened_once_and_published_once_per_be
 
 def test_a_body_that_looks_more_often_than_its_beat_publishes_once_per_beat_and_a_journals_end_at_once(world, monkeypatch):
     """A request for a run, or my human's words placed, wakes the body between beats: no more records of a speaking
-    run for that. The journal's end wakes it itself, so the last words are not held back."""
+    run for that, and the next beat comes no later. The journal's end wakes it itself, so the last words are not held
+    back. After a look that failed before its beat the driver rests a whole one, never in a busy loop."""
     monkeypatch.setattr(delegate_feed, "_TICK_SEC", 3600)
     started(world.root, "run-s", "task-s")
     _asleep(world, "task-s")
@@ -364,6 +365,12 @@ def test_a_body_that_looks_more_often_than_its_beat_publishes_once_per_beat_and_
         assert runtime.changed.wait(10)
         _beat(runtime, tick)
         assert [activity["through_seq"] for activity in _activities(world)] == [1, 2]
+        rested = []  # what the driver, parked in its look until the body closes, then sleeps
+        monkeypatch.setattr(runtime.changed, "wait", rested.append)
+        runtime.feed.beat_at -= 1800  # half a beat ago
+    with _body(world, factory) as (runtime, _tick):
+        monkeypatch.setattr(runtime.changed, "wait", rested.append)
+    assert 0 < rested[0] <= 1800 and rested[1] == 3600
 
 
 def _running(run_id, seq=1):

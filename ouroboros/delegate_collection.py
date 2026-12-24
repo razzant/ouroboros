@@ -1428,7 +1428,8 @@ class BodyRuntime:
                     self.tick()
                 except Exception:
                     log.warning("Body run observation unavailable; custody retained", exc_info=True)
-                self.changed.wait(_TICK_SEC)
+                left = self.feed.beat_at + _TICK_SEC - time.monotonic()  # an early look puts off no beat
+                self.changed.wait(left if left > 0 else _TICK_SEC)  # and one that failed is no busy loop
                 self.changed.clear()
         finally:
             self.stop.set()
