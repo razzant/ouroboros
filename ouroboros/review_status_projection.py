@@ -15,6 +15,7 @@ from __future__ import annotations
 import pathlib
 from typing import Any, Dict, List, Tuple
 
+from ouroboros.review_state_records import attempt_kind
 from ouroboros.utils import truncate_review_artifact
 
 
@@ -393,7 +394,7 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
                    "its task's Continue history is not proven here" if projection.get("predecessor_row_unproven") else
                    "the row links no wave record")
             payload["next_step"] = (
-                f"This {_attempt_kind(selected_attempt)}'s wave record is not read here ({why}), so this status offers "
+                f"This {attempt_kind(selected_attempt)}'s wave record is not read here ({why}), so this status offers "
                 "no reference or next review; read the original review's tool result if it is retained.")
     elif selected_attempt is None and (wanted := str(projection["filters"].get("tool_name") or "")) in WAVE_RECORD_TOOLS:
         # A lookup of one wave kind answers for that kind: no commit door and no other author's row stands in for it.
@@ -517,12 +518,6 @@ def _review_status_actor_summary(attempt: Any) -> Dict[str, Any]:
     }
 
 
-def _attempt_kind(attempt: Any) -> str:
-    """What kind of attempt this row is, in the words the status line uses."""
-    return {"review_result": "result review", "review_skill": "skill review",
-            "review_change": "change review"}.get(str(getattr(attempt, "tool_name", "") or ""), "commit attempt")
-
-
 def _attempt_records_reviewer_evidence(attempt: Any) -> bool:
     """Whether this attempt's own row records a reviewer operation, a wave record or retry evidence.
 
@@ -568,52 +563,41 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
     if ca and ca.status in ("blocked", "failed"):
         from ouroboros.review_ledger import NOT_PERFORMED_PHRASES
 
-        counts_only = "The commit gate counts only a PASS/FAIL answer"
+        # What the row recorded, for every kind of review alike. What may be done next is ``next_step``'s, which knows
+        # the kind, its record and what a further call costs; a cause nobody recorded is not guessed here.
+        counted = "Only a PASS/FAIL answer counts; each seat's error is recorded in the attempt"
         reason_map = {
             "no_advisory": "Held by the retired advisory gate (history); commits no longer wait for a preflight.",
             "pool_empty": ("Review NOT_PERFORMED (history): no row was marked Reviewer; an empty review pool "
-                           "now reviews on the Main model alone, so retrying the commit runs that review."),
+                           "now reviews on the Main model alone."),
             "coupling_not_performed": (
-                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['coupling_not_performed']}. {counts_only}; "
-                "retry the commit or configure a retrieving reviewer seat (Settings → Agents, a Reviewer row that reads the work itself)."),
-            "change_unanswered": (
-                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['change_unanswered']}. {counts_only}; "
-                "retry the commit — each seat's error is recorded in the attempt."),
-            "no_counted_reviewers": (
-                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['no_counted_reviewers']}."),
+                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['coupling_not_performed']}. {counted}. Only a Reviewer row "
+                "that reads the work itself is asked this question (Settings → Agents); a packet row never is."),
+            "change_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['change_unanswered']}. {counted}.",
+            "no_counted_reviewers": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['no_counted_reviewers']}.",
             "review_late_result_pending": (
                 f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
-                "The pending result settles into the ledger when it lands; retry the commit afterwards."),
-            "result_unanswered": (
-                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. A result review counts only a "
-                "PASS/FAIL answer; each seat's error is recorded in the attempt."),
-            "skill_unanswered": (
-                f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. A skill review counts only a "
-                "PASS/FAIL answer; each seat's error is recorded in the attempt, and the skill stays pending."),
-            "critical_findings": "Reviewers found critical issues. Repair or rebut (review_rebuttal) the findings listed, then re-run commit_reviewed.",
+                "The pending result settles into the ledger when it lands."),
+            "result_unanswered": f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['result_unanswered']}. {counted}.",
+            "skill_unanswered": (f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['skill_unanswered']}. {counted}, and the "
+                                 "skill stays pending."),
+            "critical_findings": "Reviewers found critical issues; the attempt lists them.",
             "review_quorum": "Not enough reviewers answered; the recorded seat causes follow below.",
-            "infra_failure": "Infrastructure failure. Check block_details.",
-            "scope_blocked": "Scope reviewer blocked the commit. Address scope review findings.",
+            "infra_failure": "An infrastructure failure, no verdict on the work; block_details holds the recorded cause.",
+            "scope_blocked": "The former scope reviewer blocked this commit (history); its findings stand in the attempt.",
             "preflight": "A deterministic preflight check failed (release metadata, syntax or staged companions). See block_details.",
-            "tests_preflight_blocked": "The tests preflight failed before review. Fix the failures in block_details.",
-            "revalidation_failed": "The staged diff changed after review. Re-run the review.",
-            "fingerprint_unavailable": "The staged diff could not be fingerprinted. Fix git diff and retry.",
-            "overlap_guard": "Another reviewed attempt is still active. Wait or expire it before retrying.",
-            "attempt_cap_reached": "The same staged diff was review-blocked repeatedly. Change the diff or rebut via review_rebuttal.",
-            "identical_diff_refused": "This exact staged diff was already review-blocked. Change the diff or supply a NEW review_rebuttal (identical bytes are never re-reviewed for pay).",
+            "tests_preflight_blocked": "The tests preflight failed before review; block_details names the failures.",
+            "revalidation_failed": "The staged diff changed after the review, so the review does not cover it.",
+            "fingerprint_unavailable": "The staged diff could not be fingerprinted: git diff failed.",
+            "overlap_guard": "Another reviewed attempt was still active.",
+            "attempt_cap_reached": "The same staged diff had been review-blocked repeatedly (history).",
+            "identical_diff_refused": "This exact staged diff had already been review-blocked (history).",
             "review_cycles_exhausted": _spent_allowance_words(ca, projection),
-            "review_subject_binding_mismatch": "The review subject is not the tree this commit would write. Re-stage the intended candidate and retry so review and commit describe the same tree.",
+            "review_subject_binding_mismatch": "The reviewed tree is not the one this commit would write: the staged candidate differs from it.",
         }
         label = "BLOCKED" if ca.status == "blocked" else "FAILED"
-        what = {"review_result": "result review", "review_skill": "skill review"}.get(getattr(ca, "tool_name", ""), "commit")
-        if what == "result review":  # a result is revised and delivered again, never committed
-            reason_map.update(
-                critical_findings="Reviewers found critical issues in the result. Revise it or answer the findings, then deliver again.",
-                review_late_result_pending=(
-                    f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
-                    "The next delivery of the same result can collect it. An unsent start or first Light reading may cost."))
         current = (
-            f"Last {what} {label} ({ca.block_reason or 'unclassified'}): "
+            f"Last {attempt_kind(ca)} {label} ({ca.block_reason or 'unclassified'}): "
             f"{reason_map.get(ca.block_reason, ca.block_reason or 'unknown')}"
             f"  |  {current}"
         )
@@ -625,7 +609,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
         # An open row is not a running panel. The row says the attempt reached the review phase and stopped
         # there: without a recorded reviewer operation, wave record or retry evidence it cannot confirm that a
         # panel was dispatched or sent, and what its preparation and its outcome became stays unknown.
-        current = (f"Last {_attempt_kind(ca)}: its row is marked reviewing, but the record holds no reviewer "
+        current = (f"Last {attempt_kind(ca)}: its row is marked reviewing, but the record holds no reviewer "
                    "operation, no wave record and no retry evidence — it does not confirm that a review panel was "
                    "dispatched or sent, and the attempt's preparation and its outcome may still be unknown."
                    f"  |  {current}")
