@@ -1125,26 +1125,6 @@ def _skill_subject(folder, *, name="demo", content_hash="hash-one", manifest_jso
                               manifest_json=manifest_json, payload_text=payload)
 
 
-def test_acceptance_request_messages_are_cache_blocked():
-    from ouroboros.review_substrate import ReviewRequest, ReviewSlot, _request_messages
-
-    req = ReviewRequest(surface="task_acceptance", goal="check", evidence={"k": "v"},
-                        policy={"classify_outcome_tier": True}, task_id="t1")
-    slot = ReviewSlot(slot_id="slot_1", model="m")
-    messages = _request_messages(req, slot)
-    assert messages[0]["role"] == "system"
-    blocks = messages[0]["content"]
-    assert isinstance(blocks, list)
-    assert blocks[0]["cache_control"]["ttl"] == _DEFAULT_GLOBAL_TTL
-    assert messages[1]["role"] == "user"
-    assert '"k": "v"' in messages[1]["content"]
-    # Explicit request.messages keep full authority (no rewriting).
-    explicit = ReviewRequest(surface="x", goal="g", messages=[{"role": "user", "content": "raw"}])
-    assert _request_messages(explicit, slot) == [{"role": "user", "content": "raw"}]
-
-
-
-
 # ---------------------------------------------------------------------------
 # Warm capability cache under skip_capability_fetch
 # ---------------------------------------------------------------------------

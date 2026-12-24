@@ -1,0 +1,172 @@
+{
+  "state": {"github_token_configured": true},
+  "answers": {
+    "/api/skill-catalog": {
+      "items": [
+        {
+          "id": "ouroboros/telegram-bot",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "telegram-bot",
+          "title": "Telegram for others",
+          "description": "Connect Telegram groups to Places using your connected bot, or use a separate bot for groups, channels, and private chats people open with it.",
+          "category": ["messaging"],
+          "official": true,
+          "owner": "ouroboros-agent",
+          "updated_at": "2026-11-28T12:00:00+00:00",
+          "signals": {"votes": 21},
+          "withdrawn": null,
+          "needs_keys": [],
+          "permissions": ["net", "inject_chat"],
+          "trust": "trusted"
+        },
+        {
+          "id": "ouroboros/slack-bridge",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "slack-bridge",
+          "title": "Slack",
+          "description": "Slack connector for workspace places, with typed conversation facts, durable replies and files.",
+          "category": ["messaging"],
+          "official": true,
+          "owner": "ouroboros-agent",
+          "updated_at": "2026-11-28T12:00:00+00:00",
+          "signals": {"votes": 33},
+          "withdrawn": null,
+          "needs_keys": ["SLACK_BOT_TOKEN"],
+          "permissions": ["net", "tool"],
+          "trust": "trusted"
+        },
+        {
+          "id": "ouroboros/email-presence",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "email-presence",
+          "title": "Email inbox",
+          "description": "Multi-account Gmail API, Exchange EWS and IMAP/SMTP mail tools with optional Presence intake.",
+          "category": ["messaging"],
+          "official": true,
+          "owner": "razzant",
+          "updated_at": "2026-11-24T12:00:00+00:00",
+          "signals": {"votes": 18},
+          "withdrawn": null,
+          "needs_keys": [],
+          "permissions": ["net", "tool"],
+          "trust": "trusted"
+        },
+        {
+          "id": "ouroboros/github",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "github",
+          "title": "GitHub",
+          "description": "GitHub places for issues, pull requests, reviews and Discussions.",
+          "category": ["messaging"],
+          "official": true,
+          "owner": "ouroboros-agent",
+          "updated_at": "2026-11-22T12:00:00+00:00",
+          "signals": {"votes": 16},
+          "withdrawn": null,
+          "needs_keys": [],
+          "permissions": ["net", "tool"],
+          "trust": "trusted"
+        },
+        {
+          "id": "ouroboros/google-workspace",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "google-workspace",
+          "title": "Google Workspace",
+          "description": "Google Sheets, Docs, Drive, Slides and Calendar via explicit sign-in.",
+          "category": ["documents"],
+          "official": true,
+          "owner": "razzant",
+          "updated_at": "2026-11-20T12:00:00+00:00",
+          "signals": {"votes": 20},
+          "withdrawn": null,
+          "needs_keys": [],
+          "permissions": ["net", "tool"],
+          "trust": "trusted"
+        },
+        {
+          "id": "ouroboros/chrome_browser",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "chrome_browser",
+          "title": "Chrome",
+          "description": "Work in the owner’s own Chrome through Microsoft’s official Playwright Extension: the tab they share plus background tabs for the same work.",
+          "category": ["computer"],
+          "official": true,
+          "owner": "razzant",
+          "updated_at": "2026-11-25T12:00:00+00:00",
+          "signals": {"votes": 24},
+          "withdrawn": null,
+          "needs_keys": [],
+          "permissions": ["tool", "subprocess"],
+          "trust": "trusted"
+        },
+        {
+          "id": "ouroboros/calendar",
+          "source_id": "ouroboros",
+          "source_name": "Ouroboros",
+          "name": "calendar",
+          "title": "Calendar",
+          "description": "One calendar: local, CalDAV and Google events, repeats and reminders.",
+          "category": ["planning"],
+          "official": true,
+          "owner": "razzant",
+          "updated_at": "2026-11-26T12:00:00+00:00",
+          "signals": {"votes": 17},
+          "withdrawn": null,
+          "needs_keys": [],
+          "permissions": ["net", "tool"],
+          "trust": "trusted"
+        }
+      ],
+      "categories": [
+        {"id": "messaging", "label": "Messaging"},
+        {"id": "documents", "label": "Documents"},
+        {"id": "search", "label": "Search & research"},
+        {"id": "media", "label": "Images, video & music"},
+        {"id": "planning", "label": "Planning"},
+        {"id": "business", "label": "Business & finance"},
+        {"id": "computer", "label": "Computer control"}
+      ],
+      "sources": [
+        {"id": "builtin", "name": "Built in", "trust": "trusted", "confirmed": true, "state": "ready"},
+        {"id": "ouroboros", "name": "Ouroboros", "trust": "trusted", "confirmed": true, "state": "ready"},
+        {"id": "clawhub", "name": "ClawHub", "trust": "review", "confirmed": true, "state": "search"}
+      ],
+      "starter": {"state": "done"}
+    }
+  },
+  "screens": {
+    "chrome": {
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["fill", "#skills-browse-chrome input[type=\"search\"]", "chrome"]
+      ]
+    },
+    "messaging": {
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["tap", "button:has-text(\"Messaging\")"]
+      ]
+    },
+    "telegram": {
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"page:skills\"]"],
+        ["tap", "[data-extensions-open=\"browse\"]"],
+        ["fill", "#skills-browse-chrome input[type=\"search\"]", "telegram"]
+      ]
+    }
+  }
+}
