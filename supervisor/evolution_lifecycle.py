@@ -20,7 +20,7 @@ from ouroboros.host_notice import fields, fixed_source, phrase
 from ouroboros.cost_projection import honest_cost_pair_amount
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
-from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.utils import atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
 from supervisor.evolution_cleanup import _cleanup_worktree_after_cycle, cleanup_fields, publish_cleanup
 
 log = logging.getLogger(__name__)
@@ -166,7 +166,11 @@ def enqueue_evolution_task_if_needed() -> None:
     owner_chat_id = st.get("owner_chat_id")
     if not owner_chat_id:
         return
-    campaign = q._read_evolution_campaign()
+    try:
+        campaign = read_json_strict(_evolution_campaign_path(), anew=True) or {}
+    except OSError:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again
+        log.warning("Evolution waits: its campaign was not read", exc_info=True)
+        return
     if evolution_stop_reason(campaign):
         return
     has_authority = all(str(campaign.get(key) or "").strip() for key in ("id", "source"))
