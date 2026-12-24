@@ -32,7 +32,10 @@ test('classifyShellUrl routes loopback file forms to the bridge (path-only url)'
         classifyShellUrl('/api/extensions/skill/asset.png', BASE),
         { kind: 'file', url: '/api/extensions/skill/asset.png' },
     );
-});
+    // A reviewer's report is a file of the task like any other, its selectors kept; the list of reviews is none, and
+    // the same path at another address is another site.
+    const report = '/api/tasks/t-1/reviews/record-1/sol?role=response&part=change&sha256=ab&domain=ledger';
+    assert.deepEqual(classifyShellUrl(report, BASE), { kind: 'file', url: report });
     for (const other of ['/api/tasks/t-1/reviews', '/api/tasks/t-1/reviews/', '/api/tasks/t-1', `https://example.com${report}`])
         assert.equal(classifyShellUrl(other, BASE).kind, 'external', other);
 });

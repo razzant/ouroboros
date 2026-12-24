@@ -165,7 +165,8 @@ export async function downloadViaHostBridge(url, filename = 'download', { openEx
 // an explicit version-skew fallback (copy-link toast / honest "not available"
 // toast) instead of a silently dead control.
 
-const BRIDGE_ARTIFACTS_RE = /^\/api\/tasks\/[^/]+\/artifacts\//;
+// A task's files and its reviewers' reports; `/reviews` alone is a list the page reads, no file.
+const BRIDGE_TASK_FILES_RE = /^\/api\/tasks\/[^/]+\/(?:artifacts|reviews)\/./;
 
 /**
  * Resolve the pywebview bridge for a document. The onboarding wizard is its
@@ -198,7 +199,7 @@ export function classifyShellUrl(rawUrl, baseHref = '') {
     try { sameOrigin = Boolean(baseHref) && parsed.origin === new URL(baseHref).origin; } catch {}
     if (sameOrigin && (parsed.pathname === '/api/files/download'
         || parsed.pathname.startsWith('/api/extensions/')
-        || BRIDGE_ARTIFACTS_RE.test(parsed.pathname))) {
+        || BRIDGE_TASK_FILES_RE.test(parsed.pathname))) {
         // Path-only form: the launcher guard re-joins it onto the loopback
         // origin itself, exactly like the existing bridge callers pass it.
         return { kind: 'file', url: parsed.pathname + parsed.search };
