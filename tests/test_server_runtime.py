@@ -210,7 +210,7 @@ def test_a_saved_fallback_chain_moves_onto_the_one_key_entry_by_entry(access, sa
     (_OPENAI_ONLY, ""),
     ({**_OPENAI_ONLY, "OPENROUTER_API_KEY": "sk-or"}, "openai/a,openai/b"),
     ({"OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "work", "api_key": "row-key"}]}, "openai/a,openai/b"),
-    ({**_OPENAI_ONLY, "LOCAL_MODEL_SOURCE": "/m.gguf", "USE_LOCAL_FALLBACK": True}, "other/x,openai/b"),
+    ({**_OPENAI_ONLY, "LOCAL_MODEL_SOURCE": "/m.gguf", "USE_LOCAL_FALLBACK": True}, "openai/a,openai/b"),
 ], ids=["other-vendors-only", "saved-blank", "the-router-serves-them", "only-a-named-key", "runs-on-this-computer"])
 def test_a_chain_with_nothing_to_move_keeps_its_bytes(access, saved):
     settings = {**access, "OUROBOROS_MODEL_FALLBACKS": saved}

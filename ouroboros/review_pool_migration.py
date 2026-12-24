@@ -847,9 +847,8 @@ def input_sha256(document: Mapping[str, Any]) -> str:
     from ouroboros.credential_refusal import gigachat_auth_ready
     from ouroboros.provider_connections import configured_connections, connection_rows
 
-    # Access the document cannot show, where nothing else serves: the environment this read is bound to holds it.
-    if gigachat_auth_ready({}) and configured_connections(document) == [("gigachat", "")]:
-        facts["_launch_token"] = True
+    if gigachat_auth_ready({}):  # access the document cannot show, and what serves beside it in that environment
+        facts["_launch_token"] = configured_connections(document)
     if connection_rows(document.get(CONNECTIONS_KEY)):  # without rows the presence keys say it all (same digest)
         # Which connections serve (identity, enabled, ready; never a secret): enabling a named one is a new input.
         facts["_connections"] = configured_connections(document)

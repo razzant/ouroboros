@@ -725,7 +725,8 @@ def _pinned_default_panel_view(profile: str, operator_env: dict | None = None):
     if operator_env is None:
         operator_env = dict(os.environ)
         drop_projection(operator_env)
-    projected = {key: operator_env[key] for key in ALL_PROVIDER_CREDENTIAL_KEYS if operator_env.get(key, "").strip()}
+    projected = {key: operator_env[key] for key in (*ALL_PROVIDER_CREDENTIAL_KEYS, "GIGACHAT_ACCESS_TOKEN")  # no setting
+                 if operator_env.get(key, "").strip()}
     with settings_read_environ(projected):
         settings = config.settings_of_document(raw)
     settings = apply_runtime_provider_defaults(settings)[0]

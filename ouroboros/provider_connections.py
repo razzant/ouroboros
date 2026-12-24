@@ -196,16 +196,21 @@ def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
 
 def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
     """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in). GigaChat's
-    launch token is access, not a choice: it stands here where nothing else serves, no key and no Main on this computer,
-    and beside either it takes no role by itself (a model that names GigaChat still runs on it)."""
-    read, rows = settings_view(settings)
+    launch token is access, not a choice: it stands here where nothing else serves, no key, saved or in that same
+    environment, and no Main on this computer; beside one it takes no role by itself (a model that names GigaChat still
+    runs on it)."""
+    from ouroboros.settings_integrity import read_environ
 
-    def serving(launch: bool) -> list[tuple[str, str]]:
+    def serving(read: Reader, rows: tuple[dict, ...], launch: bool) -> list[tuple[str, str]]:
         return [(route.kind, route.connection) for route in connection_routes(rows)
                 if connection_configured(route, read, rows, launch=launch)]
 
+    read, rows = settings_view(settings)
+    keyed, environ = serving(read, rows, False), read_environ()
     local_main = _text(read("USE_LOCAL_MAIN", "")).lower() in {"1", "true", "yes", "on"}
-    return serving(False) or ([] if local_main else serving(True))
+    if keyed or local_main or serving(lambda key, default="": environ.get(key, default), (), False):
+        return keyed  # a raw document does not show the environment's keys; its reader merges them later
+    return serving(read, rows, True)
 
 
 def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,

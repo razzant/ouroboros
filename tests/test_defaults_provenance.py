@@ -807,6 +807,17 @@ def test_each_read_of_an_old_document_takes_the_access_of_its_own_environment(in
         assert _pool_targets(cfg.load_settings()) == ["gigachat::GigaChat-2-Max"]
         with settings_read_environ({}):
             assert _pool_targets(cfg.load_settings())[0] == SHIPPED[0]
+    # A key beside it in that environment keeps the review where it was before the token counted.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    beside = _pool_targets(cfg.load_settings())
+    monkeypatch.delenv("GIGACHAT_ACCESS_TOKEN")
+    assert beside == _pool_targets(cfg.load_settings()) and len(beside) > 1
+    # Where a saved Main names GigaChat, the token alone decides whether it can review.
+    _write(install, {"ANTHROPIC_API_KEY": "k", "OUROBOROS_MODEL": "gigachat::GigaChat-2-Max",
+                     "OUROBOROS_REVIEW_MODELS": "openai/a,openai/b"})
+    for environ in ({"GIGACHAT_ACCESS_TOKEN": "k"}, {}, {"GIGACHAT_ACCESS_TOKEN": "k"}):
+        with settings_read_environ(environ):
+            assert ("gigachat::GigaChat-2-Max" in _pool_targets(cfg.load_settings())) is bool(environ)
 
 
 # --- C / 3A / 4A: the factory catalog over the effective configuration -------------------
