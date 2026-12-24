@@ -735,9 +735,9 @@ def _room_entries(root: Any, store: ChronicleStore, room: str,
     return entries
 
 
-def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry]) -> List[Entry]:
+def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry], *, every: bool = False) -> List[Entry]:
     """The rows of ``entries`` (already read from the room: a task page's selection), in their order, whose identity
-    ``open_room_rows`` holds: outside the sealed set and with a copy at or past the frontier's position. A row read by
+    ``open_room_rows`` holds: outside the sealed set (``every``: or in it) and with a copy at or past the frontier. A row read by
     coordinate with an eligible position answers itself; other copies are checked by their keys (``held_from``)."""
     from ouroboros.dialogue_positions import position_window
 
@@ -745,7 +745,7 @@ def open_candidate_rows(root: Any, room_id: Any, entries: List[Entry]) -> List[E
     frontier = _active_frontier(store)
     if frontier is None or not entries or not room.lstrip("-").isdigit():
         return []
-    sealed, start = store.sealed_row_refs(room), int(frontier["pos"])
+    sealed, start = set() if every else store.sealed_row_refs(room), int(frontier["pos"])
     unsealed = [entry for entry in entries if entry[0]["row_sha256"] not in sealed]
     held = {entry[0]["row_sha256"] for entry in unsealed
             if type((entry[0].get("hint") or {}).get("seq")) is int and entry[2] >= start}
@@ -1402,7 +1402,7 @@ class ShortageFact:
     room_id: str
     newest_addressed_row: Optional[Dict[str, Any]] = None
     pointer_records: Tuple[str, ...] = ()
-    folded_room: str = ""
+    folded_rooms: Tuple[str, ...] = ()
     window_tokens: Optional[int] = None
     mode: str = ""
 
@@ -1441,12 +1441,12 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
         except ValueError:
             pass
     pointers, by_budget, folded = floor.get("pointer_records"), floor.get("by_budget"), floor.get("folded_rooms")
-    folded = folded[0] if isinstance(folded, (list, tuple)) and folded and isinstance(folded[0], str) and folded[0].strip() else ""
+    folded = tuple(each for each in folded if isinstance(each, str) and each.strip()) if isinstance(folded, (list, tuple)) else ()
     if steps & _NARRATIVE_STEPS and type(by_budget) is int and by_budget == 0 and isinstance(pointers, (list, tuple)):
         records = tuple(dict.fromkeys(str(ident) for ident in pointers if isinstance(ident, str) and ident.strip()))
     kind = "open_rows" if newest else "narrative" if records else "other_room" if folded else ""
-    return ShortageFact(kind, newest_addressed_row=newest, pointer_records=records, folded_room=folded, **{
-        **common, "room_id": folded if kind == "other_room" else str(room)}) if kind else None
+    return ShortageFact(kind, newest_addressed_row=newest, pointer_records=records, folded_rooms=folded, **{
+        **common, "room_id": folded[0] if kind == "other_room" else str(room)}) if kind else None
 
 
 # --- journal changes since an accepted wake -----------------------------------------------------------

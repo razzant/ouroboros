@@ -12,9 +12,8 @@ into an exact set before the publication lock, in this order:
    through that work's gist when the gist was carried whole, and are recorded as such (``over.through_gist``),
    never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
    and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
-3. *My human's words* (``memory_coverage.owner_words``): a telling over nothing it may take of them is written all the
-   same and stands beside them. ``told`` without ``over`` is the later act: a small telling of what became of the
-   messages it names, closed in every room where they stand; it integrates no conversations, so its scope is its home's.
+3. *My human's words* (``memory_coverage.owner_words``): a telling over them alone stands beside them. ``told`` without
+   ``over`` is the later act: it closes what it names in every room where that stands, and its scope is its home's.
 4. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
    with the host's recorded outcome, the revision of each record frozen as the author read it, and where the
    telling stands recorded while its rows are in hand (``over.scope``, ``_scope``): the conversations of what it
@@ -36,14 +35,14 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar
 
-from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts, memory_inventory
+from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import read_revision, record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
-from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
+from ouroboros.tools.chronicle_coverage import (CLOSES_UNTOLD, _arg_error, _expand, _published, _quote_resolver, _refused, _room,
                                                 host_stamp, opening_refs, page_room_label)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
@@ -179,8 +178,8 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
                           for room, held in _by_room(taken).items()}} if entries else {})}
 
 
-def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
-    """The reply of a saved (or repeated) telling, from its committed record alone."""
+def _answer(ctx: Any, result: PublishResult, store: ChronicleStore, standing: Iterable[Any] = (), offers: Iterable[Any] = ()) -> str:
+    """The reply of a saved (or repeated) telling, from its committed record, what it left ``standing`` and the ``offers`` it took."""
     record = result.record or {}
     over, offer = record["over"], bool((record.get("metadata") or {}).get("candidate"))
     repeated = None
@@ -192,7 +191,9 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
     return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
                       rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
-                      effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record) + receipts.owner_lines(store.data_root, record),
+                      effect=receipts.fold_receipt(record, lambda: [
+                          *receipts.telling_lines(record), *receipts.owner_lines(standing, record),
+                          *(line for offer in offers for line in receipts.owner_lines((), offer))],
                                                    (lambda: receipts.OFFERED) if offer else (lambda: receipts.CLOSE)))
 
 
@@ -214,11 +215,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its exact reader
     picked: Dict[Tuple[str, str], Entry] = {}
     if told and not over:  # the later act: each message its whole address names, in every room where it stands open
-        facts = memory_inventory.membership_facts(root)
-        rows = [entry for name in told for entry in [coverage.judged(root, {"address": name, "text": ""})[1]] if entry]
-        picked = {(room, entry[0]["row_sha256"]): entry for room, entry in coverage.open_words(root, (
-            (room, entry) for entry in rows for room in sorted(memory_inventory.rooms_of_row(
-                memory_inventory.row_meta(entry[1]), facts))), lineage)}
+        rows = [(None, entry) for name in told for entry in [coverage.judged(root, {"address": name, "text": ""})[1]] if entry]
+        picked = {(room, entry[0]["row_sha256"]): entry for room, entry in coverage.open_words(root, rows, lineage)}
     notes: Dict[Tuple[str, str], None] = {}
     selected: Dict[str, List[str]] = {}  # row digest -> the tasks a task_ids selector that found it named
     for selector in selectors:
@@ -336,9 +334,15 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         if unread:
             left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
                                                   "reader": f"memory_read(room_id='{room}', members=true)"})
+    # An offer taken here closes what it named when it was written: my human's messages in it by a quote or a name too.
+    offers = [found for found in held_records if found["id"] in accept]
+    offered = coverage.claims(root, offers, lineage)
     taken, standing, quotes, fact = coverage.owner_words(
-        root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
+        root, author, lineage, [*sorted_rows[coverage.READ], *sorted_rows[coverage.GIST], *offered], quotes=quotes, told=told,
         held=held_records, unread=sorted_rows[coverage.UNREAD])
+    if loose := [each for each in offered if each in standing]:
+        return _refused(ctx, "closes_untold", CLOSES_UNTOLD, untold=[chat_chain.format_address(entry[0]) for _room, entry in loose])
+    taken = [each for each in taken if each not in offered]
     for room, entries in _by_room(taken).items():
         rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however
@@ -350,7 +354,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         return _refused(ctx, "invalid", "No telling was written: over and cite both name " + ", ".join(both)
                         + "; a record is stood over or cited, not both", conflict_ids=both)
     left = {reason: items for reason, items in left.items() if items}
-    if not (rooms_out or members or standing) and (over or told or not cites):
+    if not (rooms_out or members or over and standing) and (over or told or not cites):
         if left.get("unread"):  # each thing named has its own reason in left: no sentence here speaks for them all
             return _refused(ctx, "not_read", "No telling was written: a telling stands over what its author was shown "
                             "whole or read; nothing over names can be taken, and left says why for each, with a "
@@ -386,4 +390,4 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                   "terminal_after_pos": ends, **chronicle_lead_metadata()})
     if not result.ok and result.reason in ("already_sealed", "already_held") and not retried:
         return write_telling(ctx, root, store, author, a, retried=True)  # another writer took something meanwhile
-    return _answer(ctx, result, store) if result.ok else _published(ctx, result)
+    return _answer(ctx, result, store, standing, offers) if result.ok else _published(ctx, result)

@@ -178,13 +178,13 @@ def test_task_page_takes_task_rows_and_bound_owner_words_and_leaves_an_interleav
     # A page's receipt: what it covers by room and the works among its rows, its own words beside its rows' own words.
     assert second["effect"] == "\n".join(["this page covers rows by room: 1 (2); 0 notes; 1 work among its rows",
                                           "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens",
-                                          "my human's messages: 0 quoted whole, 1 named as told, 0 open in their own words",
+                                          "my human's messages: 0 quoted whole, 1 named as told",
                                           UNMARKED, CLOSE])  # written outside a sealed request: no lead mark
     sealed = ChronicleStore(tmp_path).sealed_row_refs("1")
     assert sha(unbound) not in sealed and sha(ask_a) in sealed and sha(ask_b) in sealed
     # A range over rows the task pages hold is refused with their ids, never their text.
-    again = json.loads(_chronicle_write(ctx, kind="page", text="dup", covers={"from": addr(rows[0]),
-                                                                              "to": addr(rows[1])}))
+    again = json.loads(_chronicle_write(ctx, kind="page", text="dup", covers={"from": addr(rows[0]), "to": addr(rows[1])},
+                                        told=[addr(ask_a), addr(ask_b)]))
     assert again["ok"] is False and again["reason"] == "already_sealed"
     assert again["conflict_ids"] == [first["node_id"], second["node_id"]]
     assert "login" not in json.dumps(again).lower()

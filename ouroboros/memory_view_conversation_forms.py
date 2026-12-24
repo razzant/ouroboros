@@ -514,9 +514,8 @@ def drawn_whole(snapshot, gone: Mapping[str, Iterable[str]]) -> Dict[str, List[i
 
 
 def _owing(word) -> bool:
-    """An untold word someone of mine was shown or said: my reply, or a word an act of mine counted as read (the
-    capture's ``counted`` fact, never its rank: a row without a recorded speaker ranks with the considered). My human's
-    own stand until I tell them (``memory_coverage.owner_words``): no page takes them by its reach, so none is owed."""
+    """An untold word of mine, or one an act of mine counted as read (the capture's ``counted`` fact, never its rank: a
+    row without a recorded speaker ranks with the considered). My human's stand until I tell them: no page is owed."""
     return not word.get("again") and not word.get("owner_side") and bool(word.get("counted") or (
         word.get("kind") == "ouroboros" and word.get("via") != "own_account"))
 

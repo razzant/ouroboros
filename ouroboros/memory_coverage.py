@@ -17,21 +17,23 @@ from __future__ import annotations
 from functools import cache
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
+from ouroboros import chat_chain
 from ouroboros.chronicle_quotes import same_words
 from ouroboros.chronicle_rules import own_draft
+from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_reading import ProjectChats, inside, needs_exact_span, row_keys
+from ouroboros.memory_view_account import kept_quotes
 
 
 NOTES_LEFT = "notes not shown to this writer whole or read, or of running work"
 
 
 class NotShown(ValueError):
-    """A writer's covers hold no row or note it may take: ``left`` names what it was not shown whole or read, ``told``
-    my human's messages that stay open (``owner_words``)."""
+    """A writer's covers hold nothing it may take: ``left`` what it did not read, ``standing`` and ``told`` as ``owner_words``."""
 
-    def __init__(self, left: Mapping[str, Any], told: Optional[Mapping[str, Any]] = None) -> None:
+    def __init__(self, left: Mapping[str, Any], standing: Iterable[Any] = (), told: Optional[Mapping[str, Any]] = None) -> None:
         super().__init__("covers name no row or note this writer was shown whole or read")
-        self.left, self.told = dict(left), dict(told or {})
+        self.left, self.standing, self.told = dict(left), list(standing), dict(told or {})
 
 
 def _project_chats(root: Any) -> ProjectChats:
@@ -79,11 +81,8 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     read (``record``; None: the fallback writer, every row it gave was whole and it seals no note), never a row of
     running work (by the row's task, or by a running task a ``task_ids`` selector named). ``left`` names how many
     stayed open, why, and their first and last address. Nothing left raises ``NotShown``."""
-    from ouroboros import chat_chain
     from ouroboros.dialogue_provenance import row_class
     from ouroboros.task_store import task_facts
-
-    from ouroboros.chronicle_store import ChronicleStore
 
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
@@ -117,7 +116,7 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
 READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
 UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
 _ReaderRow = TypeVar("_ReaderRow")
-_Placed = Tuple[str, Tuple[Any, Any, int]]  # (room, (address, row, stream position))
+_Placed = Tuple[Any, Tuple[Any, Any, int]]  # (room, (address, row, stream position))
 
 
 def order_reader_groups(root: Any, groups: Iterable[List[_ReaderRow]], *, position: Callable[[_ReaderRow], int]) -> None:
@@ -133,17 +132,15 @@ def order_reader_groups(root: Any, groups: Iterable[List[_ReaderRow]], *, positi
 def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room: Any, covers: Dict[str, Any],
           rows: List[Tuple[Dict[str, Any], Dict[str, Any], int]], lineage: Optional[Mapping[str, Any]] = None,
           opening: Iterable[str] = (), quotes: Iterable[Any] = (), told: Sequence[Any] = (),
-          ) -> Tuple[Dict[str, Any], List[Tuple[Any, Any, int]], Dict[str, Any], List[Any], Dict[str, Any]]:
-    """``(covers, rows, left, quotes, told)``: a page's covers under the one read floor, whoever writes it, less my
-    human's messages it neither quotes whole nor names (``owner_words``, whose quotes and fact are the last two).
+          ) -> Tuple[Dict[str, Any], List[Tuple[Any, Any, int]], Dict[str, Any], List[Any]]:
+    """``(covers, rows, left, words)``: a page's covers under the one read floor, whoever writes it, less my human's
+    messages it neither quotes whole nor names (``words``: what ``owner_words`` left standing, its quotes, its fact).
 
     Kept: the rows ``sort_rows`` names read or taken through a finished work's gist (those counted on the covers as
     ``through_gist``, as a telling counts them, never as rows read), each in its own room, and the notes the writer
     knows (``knows``). A delegated writer keeps no row or note of running work, a row without a task included when
     its ``task_ids`` selector named a running task. ``left`` names, by reason, how many rows stayed open, their
     first and last address and one exact reader a room; the notes left by id. Nothing kept raises ``NotShown``."""
-    from ouroboros import chat_chain
-    from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.task_store import task_facts
 
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
@@ -152,8 +149,8 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     groups = sort_rows(
         root, record, author, placed, lineage, opening,
         selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
-    free, _standing, quotes, fact = owner_words(root, author, lineage, groups[READ] + groups[GIST], quotes=quotes, told=told,
-                                                unread=groups[UNREAD])
+    free, *words = owner_words(root, author, lineage, groups[READ] + groups[GIST], quotes=quotes, told=told,
+                               unread=groups[UNREAD])
     taken, gist = ({id(entry) for _room, entry in items} for items in (free, groups[GIST]))
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
@@ -181,13 +178,13 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
     if len(held) < len(notes):
         left[NOTES_LEFT] = [ref[5:] for ref in notes if ref not in held]
     if not kept and not held:
-        raise NotShown(left, fact)
+        raise NotShown(left, words[0], words[2])
     out = restrict(covers, kept, notes=held, note_tasks=[str(found[ref].get("task_id") or "") for ref in held])
     if through:
         gists = record.get("gists") or {}
         out["through_gist"] = {"count": len(through), "task_ids": sorted({task for entry in through for task in (
             str(entry[1].get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id")) if task in gists})}
-    return out, kept, left, quotes, fact
+    return out, kept, left, words
 
 
 def delegated(author: Mapping[str, Any]) -> bool:
@@ -218,13 +215,14 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
       one another attempt of that work wrote (a Retry): that gist does not tell it;
     - ``unread``: the rest, a human row of such a work among them."""
     from ouroboros.dialogue_provenance import row_class
+    from ouroboros.memory_inventory import membership_facts, row_meta, rooms_of_row
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.task_store import task_facts
 
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
     gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
-    projects = _project_chats(root)
+    projects, facts = _project_chats(root), membership_facts(root)
     for room, entry in entries:
         address, row, pos = entry
         tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
@@ -236,17 +234,14 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
                 (selected or {}).get(address.get("row_sha256"), ())):
             name = RUNNING
         elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
-              or _shown_row(record, room, entry, cls["lane"], projects)):
-            name = READ
+              or any(_shown_row(record, each, entry, cls["lane"], projects) for each in {room, *rooms_of_row(row_meta(row), facts)})):
+            name = READ  # in any room where it stands
         elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
                                    and pos in (told.get("replies") or {}).get(room, ())):
             name = GIST
         else:
             name = UNREAD
         out[name].append((room, entry))
-    read = {entry[0].get("row_sha256") for _room, entry in out[READ]}  # one row of two rooms, read in one, is read
-    out[READ] += [item for item in out[UNREAD] if item[1][0].get("row_sha256") in read]
-    out[UNREAD] = [item for item in out[UNREAD] if item[1][0].get("row_sha256") not in read]
     return out
 
 
@@ -304,22 +299,37 @@ def whose(row: Mapping[str, Any], pos: Optional[int], lineage: Mapping[str, Any]
     return "his" if owner_speech(row, author) or person and "owner_accounts" not in lineage else "other" if person else ""
 
 
-def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any]) -> List[_Placed]:
-    """My human's messages among ``placed`` that stand open in their room now."""
-    from ouroboros.memory_inventory import open_candidate_rows
+def open_words(root: Any, placed: Iterable[_Placed], lineage: Mapping[str, Any], *, every: bool = False) -> List[_Placed]:
+    """My human's messages among ``placed`` that stand open in their room now (room None: in every room where they
+    stand, which the chat they were written in need not be); with ``every``, sealed ones too."""
+    from ouroboros.memory_inventory import membership_facts, open_candidate_rows, row_meta, rooms_of_row
 
-    rooms: Dict[str, List[Any]] = {}
+    rooms, facts = {}, cache(lambda: membership_facts(root))
     for room, entry in placed:
         if whose(entry[1], entry[2], lineage) == "his":
-            rooms.setdefault(room, []).append(entry)
-    return [(room, entry) for room, entries in rooms.items() for entry in open_candidate_rows(root, room, entries)]
+            for each in [room] if room else sorted(rooms_of_row(row_meta(entry[1]), facts())):
+                rooms.setdefault(each, []).append(entry)
+    return [(room, entry) for room, entries in rooms.items() for entry in open_candidate_rows(root, room, entries, every=every)]
+
+
+def claims(root: Any, offers: Iterable[Mapping[str, Any]], lineage: Mapping[str, Any]) -> List[_Placed]:
+    """My human's messages that offers would take from view once taken, held whole by no quote they show: offers from
+    before they stood until told or before their sender was confirmed as my human, or over an account chosen anew since."""
+    from ouroboros.memory_inventory import open_room_rows
+    from ouroboros.memory_members import _rooms_of
+
+    store, offers = ChronicleStore(root), list(offers)
+    rows = ((room, judged(root, {"address": address, "text": ""})[1]) for offer in offers for room, refs in _rooms_of(offer).items()
+            for address, *_facts in open_room_rows(root, room) if address["row_sha256"] in refs)
+    _taken, standing, _quotes, fact = owner_words(root, {}, lineage, rows, held=offers, quotes=[
+        quote for offer in offers for quote in (*(offer.get("quotes") or ()), *(kept_quotes(store, offer) or ()))])
+    return [*standing, *((None, judged(root, store.get(ident)["quotes"][n])[1]) for ident, n in fact.get("kept", ()))]
 
 
 def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
-    """``(address, entry, words)`` of the row a quote names: ``words`` are the row's own where the quote holds it whole.
-    No quote holds a row that is more than words (a press, a card's form, a card closed, a choice beside a comment, a
-    file alone): only a name closes it. ``entry`` is None where no row stands there; whose row it is, ``whose`` says."""
-    from ouroboros import chat_chain
+    """``(address, entry, words)`` of the row a quote names, its own words where the quote holds it whole. No quote holds
+    a row that is more than words (a press, a card's form, a card closed, a choice beside a comment, a file alone): only
+    a name closes it. ``entry`` is None where no row stands there; whose row it is, ``whose`` says."""
     from ouroboros.answer_facts import answered_card_source, pressed_index
     from ouroboros.dialogue_provenance import quote_words
 
@@ -328,8 +338,9 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
         if row is None:
             return str(quote["address"]), None, None
         card, typed = answered_card_source(row, root)[0], str(row.get("text") or "")
-        more = (row.get("type") == "quiz_closed" or pressed_index(card) is not None or not (card or typed.strip())
-                or any(row.get(key) for key in ("text_placeholder", "card_press", "corpus_answer")))
+        more = (row.get("type") == "quiz_closed" or row.get("kind") == "card_input" or pressed_index(card) is not None
+                or any(row.get(key) for key in ("text_placeholder", "card_press", "card_delivery", "corpus_answer"))
+                or not (card or typed.strip()))
         printed_or_typed = () if more else (quote_words(row, root), typed)
         return (chat_chain.format_address(found["address"]),
                 (found["address"], row, chat_chain.stream_position_of(root, found["address"]) or 0),
@@ -342,49 +353,55 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
                 *, quotes: Iterable[Any] = (), told: Iterable[Any] = (), held: Iterable[Any] = (),
                 unread: Iterable[_Placed] = ()) -> Tuple[List[_Placed], List[_Placed], List[Any], Dict[str, Any]]:
     """``(taken, standing, quotes, fact)``: every writer's one filter behind its read floor (owner, 22 Dec 2026). A
-    message of my human's leaves the open conversation when a quote of the record holds it whole (stored as its row
-    spells it) or my own call names it in ``told``, by its address or the ``#…`` that ends it. A helper names none.
+    record takes a message of my human's only when its quote holds it whole (stored as the row spells it) or my own call
+    names it in ``told``, by its address or the ``#…`` that ends it, whatever holds it now; ``standing``: the others
+    open now. A helper names none. The records in ``held`` leave the view with this write: their whole quotes of my
+    human stay beside it by reference (``kept``: ``memory_view_account.kept_quotes``) unless quoted or named again, and
+    ``partial`` are messages open nowhere whose last quote in view held a part. ``fact`` is its ``metadata.told``."""
+    format_address = chat_chain.format_address
 
-    ``held``: records the write takes out of view. Their whole quotes of my human stay beside it by reference (``kept``:
-    ``memory_view_account.kept_quotes``) unless quoted or named again; ``partial``: messages whose last trace in view
-    held only a part. ``fact`` is the record's ``metadata.told``; a record without it kept nothing from below."""
-    from ouroboros.chat_chain import format_address
-    from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.memory_view_account import kept_quotes
+    def codes(addresses: Iterable[str]) -> set:
+        return {code for address in addresses for code in (address, "#" + address.rpartition("#")[2])}
 
-    def codes(address: str) -> set:
-        return {address, address[address.rindex("#"):]}
+    def why(name: str) -> str:
+        found = [(None, entry) for entry in [judged(root, {"address": name, "text": ""})[1]] if entry and mine and name not in missed]
+        for holder in store.row_holders({room: [entry[0]["row_sha256"]] for room, entry in open_words(
+                root, found, lineage, every=True)}).values():
+            while over := store.holder_of(holder):
+                holder = over
+            return f"told already; if its quote still stands on {holder}, a telling over that record names it"
+        return ("a helper names none" if not mine else "not shown to me whole nor read" if name in missed else
+                "no message of my human's open here; without over, only a whole address names one")
 
     store, lineage, mine, entries = ChronicleStore(root), lineage or {}, author.get("kind") == "mind", list(entries)
-    names, said = [str(name) for name in told], [(quote, *judged(root, quote)) for quote in quotes]
-    here = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage)]
-    below = [(quote["kept"], *judged(root, quote)) for record in held if record and store.holder_of(record["id"]) is None
+    names, said = [str(name).strip() for name in told], [(quote, *judged(root, quote)) for quote in quotes]
+    his = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage, every=True)]
+    held = [each for record in held if record for each in (  # an offer takes with it the records it names
+        *(store.get(ref["id"]) for ref in (record.get("over") or {}).get("tellings", ()) if store.holder_of(ref["id"]) is None), record)]
+    below = [(quote["kept"], *judged(root, quote)) for record in held  # not what a record from before this rule hid
+             if ((over := store.holder_of(record["id"])) is None or kept_quotes(store, store.get(over)) is not None)
              for quote in (*({**quote, "kept": [record["id"], n]} for n, quote in enumerate(record.get("quotes") or ())),
-                           *kept_quotes(store, record)) if quote.get("speaker") == "human"]
-    stand = {format_address(entry[0]) for _room, entry in open_words(
-        root, ((str(entry[0]["chat_id"]), entry) for _ref, _address, entry, _words in below if entry), lineage)}
-    below = [(ref, address, words) for ref, address, entry, words in below if address and address not in stand
-             and (entry is None or whose(entry[1], entry[2], lineage) == "his")]
+                           *(kept_quotes(store, record) or ())) if quote.get("speaker") == "human"]
+    below = [each for each in below if each[1] and (each[2] is None or whose(each[2][1], each[2][2], lineage) == "his")]
     whole = {address for _quote, address, _entry, words in said if words is not None}
-    named = {address for address in (*(each[0] for each in here), *(each[1] for each in below))
-             if mine and codes(address).intersection(names)}
-    kept = {address: ref for ref, address, words in below if words is not None and address not in whole | named}
-    standing = [(room, entry) for address, room, entry in here if address not in whole | named]
-    stay, rooms = {(room, entry[0]["row_sha256"]) for room, entry in standing}, {}
+    named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))
+             if mine and codes([address]).intersection(names)}
+    kept = {address: ref for ref, address, _entry, words in below if words is not None and address not in whole | named}
+    parts = {address: entry for _ref, address, entry, _words in below if address not in whole | named | set(kept)}
+    seen = open_words(root, ((None, entry) for entry in parts.values() if entry), lineage) if parts else ()
+    loose = {address for address, _room, _entry in his} - whole - named
+    standing, rooms = open_words(root, ((room, entry) for address, room, entry in his if address in loose), lineage), {}
     for room, entry in standing:
         rooms.setdefault(room, []).append(entry)
     order_reader_groups(root, rooms.values(), position=lambda entry: entry[2])
-    used, missed = ({code for address in some for code in codes(address)} for some in (
-        named, [format_address(entry[0]) for _room, entry in unread]))
-    fact = {"quoted": len({each[0] for each in here} & whole), "named": sorted(named - whole),
+    used, missed = codes(named), codes(format_address(entry[0]) for _room, entry in unread)
+    fact = {"quoted": len({each[0] for each in his} & whole), "named": sorted(named - whole),
             "open": {room: {"count": len(rows), "from": format_address(rows[0][0]), "to": format_address(rows[-1][0])}
                      for room, rows in rooms.items()},
             "unsure": bool(standing) and "owner_accounts" not in lineage,
             "others": sum(whose(entry[1], entry[2], lineage) == "other" for _room, entry in entries),
-            "ignored": {name: "a helper names none" if not mine else "not shown to me whole nor read" if name in missed else
-                        "no message of my human's open here; without over, only a whole address names one"
-                        for name in names if name not in used},
-            "kept": list(kept.values()), "partial": sorted({address for _ref, address, _w in below} - whole - named - set(kept))}
-    return ([(room, entry) for room, entry in entries if (room, entry[0]["row_sha256"]) not in stay], standing,
+            "ignored": {name: why(name) for name in names if name not in used},
+            "kept": list(kept.values()), "partial": sorted(set(parts) - {format_address(entry[0]) for _room, entry in seen})}
+    return ([each for each in entries if format_address(each[1][0]) not in loose], standing,
             [quote if words is None else {**quote, "text": words} for quote, _address, _entry, words in said],
             {key: value for key, value in fact.items() if value})

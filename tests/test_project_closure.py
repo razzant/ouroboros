@@ -569,7 +569,8 @@ def test_closing_a_project_leaves_my_humans_untold_messages_open_and_names_them(
 
     mixed, alone = _close_project(ctx, "alpha", "Finished."), _close_project(ctx, "beta", "Beta is done.")
     assert mixed.startswith("OK: project alpha is closed.") and "sealing 1 open rows." in mixed
-    assert "my human's messages: 0 quoted whole, 0 named as told, 1 open in their own words" in mixed and f"- {his[alpha][0]} (" in mixed
+    stands = f"0 quoted whole, 0 named as told; open in their own words, the ordinary outcome: room {alpha}: 1\n- {his[alpha][0]} ("
+    assert stands in mixed
     assert alone.startswith("OK: project beta is closed.") and "No page: only my human's own words are open there." in alone
     assert f"- {his[beta][0]} (" in alone and registry.get_project(tmp_path, "beta")["closed"]["note"] == "Beta is done."
     assert {*his[alpha], *his[beta]} <= standing()

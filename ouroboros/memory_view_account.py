@@ -122,15 +122,16 @@ def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
     return lines
 
 
-def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[str, Any]]:
+def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> Optional[List[Dict[str, Any]]]:
     """My human's whole quotes that stay beside a record from what it took out of view, never copied: ``told.kept`` of
     its ``metadata`` (``memory_coverage.owner_words``) names each by record and place. A shown account's are on the
-    selection that shows it, since what it tells is that selection's. A record without ``told`` kept none."""
+    selection that shows it. None for a record from before my human's messages stood until told."""
     if record.get("kind") == "account":
         chosen = store.interpret([record], sources=False)[0]["selection"] or {}
         record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
-    refs = ((record.get("metadata") or {}).get("told") or {}).get("kept") or ()
-    found = ((ident, n, (store.get(ident) or {}).get("quotes") or ()) for ident, n in refs)
+    if (told := (record.get("metadata") or {}).get("told")) is None:
+        return None
+    found = ((ident, n, (store.get(ident) or {}).get("quotes") or ()) for ident, n in told.get("kept") or ())
     return [{**quotes[n], "kept": [ident, n]} for ident, n, quotes in found if n < len(quotes)]  # none on a journal gap
 
 
@@ -286,7 +287,7 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
                         **({"own_chars": len(str(record.get("text") or ""))} if record.get("corrections") else {}),
                         **{key: rule for key, rule in (record.get("metadata") or {}).items() if key == "lead_rule"},
                         "signer": draft_signer(record.get("author")), "stamp": "", "fixes": [],
-                        "quotes": [*(record.get("quotes") or ()), *kept_quotes(store, record)],
+                        "quotes": [*(record.get("quotes") or ()), *(kept_quotes(store, record) or ())],
                         "written": _date(record.get("ts")), "sources": sources, "replaces": list(selection.get("replaces") or ()),
                         "selection": selection.get("id"), "selection_sequence": selection["sequence"],
                         "sequence": record["sequence"]})

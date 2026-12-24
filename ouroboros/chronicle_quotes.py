@@ -38,8 +38,7 @@ def quote_in(quote: str, source: QuoteSource) -> bool:
 
 
 def same_words(quote: str, whole: str) -> bool:
-    """Whether ``quote`` holds all of ``whole``: line breaks, indent and emphasis markers aside, a word more or less
-    is another text. What closes a message of my human's (``memory_coverage.owner_words``); ``quote_in`` judges a quote."""
+    """Whether ``quote`` holds all of ``whole`` and nothing else, line breaks, indent and emphasis markers aside."""
     said = " ".join(_EMPHASIS.sub("", whole).split())
     return bool(said) and " ".join(_EMPHASIS.sub("", quote).split()) == said
 

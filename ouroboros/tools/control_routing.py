@@ -873,7 +873,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
-    room = str(project["chat_id"])
+    room, open_left = str(project["chat_id"]), []
     try:
         entries = memory_inventory.open_room_rows(root, room)
         if not entries:
@@ -884,11 +884,11 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         newest = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
         result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
-            reader=ctx, **chronicle_lead_metadata())
+            reader=ctx, open_left=open_left, **chronicle_lead_metadata())
     except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
-        why = ("only my human's own words are open there" if exc.told and not exc.left else
+        why = ("only my human's own words are open there" if not exc.left else
                "nothing open in its room was shown to me whole or read")
-        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *owner_lines(root, {"metadata": {"told": exc.told}})])
+        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *owner_lines(exc.standing, {"author": author, "metadata": {"told": exc.told}})])
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except ChronicleWriteUnconfirmed as exc:
@@ -899,7 +899,7 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
     return "\n".join([f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
-                      + _left_open(facts.get("left_open") or {}), *owner_lines(root, result.record)])
+                      + _left_open(facts.get("left_open") or {}), *owner_lines(open_left, result.record)])
 
 
 def _left_open(left: Dict[str, Any]) -> str:

@@ -38,45 +38,37 @@ def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
     return [UNMARKED] if can and "lead_rule" not in meta else []
 
 
-def owner_lines(root: Any, *records: Mapping[str, Any]) -> List[str]:
-    """What a write made of my human's messages, from its records' own facts (``memory_coverage.owner_words``); with
-    ``root`` also those open there now, newest first, each by address, size and opening, in half of the tool's answer."""
-    from ouroboros import chat_chain, memory_coverage as coverage
-    from ouroboros.chronicle_import import row_lineage
+def owner_lines(standing: Iterable[Any], record: Mapping[str, Any]) -> List[str]:
+    """What ``record`` made of my human's messages, by its own fact (``memory_coverage.owner_words``), then those its
+    write left ``standing``, newest first, each by address, size and opening, in a quarter of the tool's answer."""
+    from ouroboros.chat_chain import format_address
     from ouroboros.dialogue_provenance import render_row_text
     from ouroboros.tool_capabilities import tool_result_limit
 
-    facts = [(record.get("metadata") or {}).get("told") or {} for record in records]
-    spans = [(room, span) for fact in facts for room, span in (fact.get("open") or {}).items()]
-    quoted, others, unsure = (sum(fact.get(key, 0) for fact in facts) for key in ("quoted", "others", "unsure"))
-    named, partial = ([address for fact in facts for address in fact.get(key, ())] for key in ("named", "partial"))
-    ignored = [f"{name} ({why})" for fact in facts for name, why in fact.get("ignored", {}).items()]
-    counts = (f"my human's messages: {quoted} quoted whole, {len(named)} named as told, {sum(s['count'] for _r, s in spans)} open "
-              "in their own words" + ", the ordinary outcome" * bool(spans)
-              + "".join(f"; room {r}: {s['count']}, {s['from']} to {s['to']}" for r, s in spans))
+    fact = (record.get("metadata") or {}).get("told") or {}
+    rows, reasons = {entry[0]["row_sha256"]: entry for _room, entry in standing}, {}
+    for name, why in fact.get("ignored", {}).items():
+        reasons.setdefault(why, []).append(name)
+    where = "; ".join(f"room {room}: {span['count']}" + f", {span['from']} to {span['to']}" * (not rows)
+                      for room, span in fact.get("open", {}).items())
     lines = [line for line, said in (
-        (counts, quoted or named or spans),
-        (f"rows of people not confirmed as my human, taken as any row is: {others}", others),
-        ("the list of my human's accounts could not be read: every person's messenger row stays open", unsure),
-        ("names that closed nothing: " + "; ".join(ignored), ignored),
-        ("messages whose last quote in view held only a part: " + ", ".join(partial), partial)) if said]
-    if root is None or not spans:
-        return lines
-    listed, space = [], tool_result_limit("chronicle_write") // 2
-    try:
-        placed = ((room, entry) for room, span in spans for entry in chat_chain.iter_room_rows(
-            root, room, from_addr=span["from"], to_addr=span["to"]))
-        rows = {entry[0]["row_sha256"]: entry for _room, entry in coverage.open_words(root, placed, row_lineage(root))}
-        for address, row, _pos in sorted(rows.values(), key=lambda entry: -entry[2]):
-            text = render_row_text(row, root=root).strip()
-            listed.append(f"- {chat_chain.format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
-            space -= len(listed[-1])
-            if space < 0:
-                break
-    except Exception as exc:  # the write is saved: a list not read back never answers as an error
-        return [*lines, f"their openings could not be read back ({type(exc).__name__})"]
-    return [*lines, *listed, *[f"- and {len(rows) - len(listed)} more in the same stretches"] * (len(rows) > len(listed)),
-            "to tell one later, wherever it stands: chronicle_write(kind='telling', text=…, told=['row:…']), without over"]
+        (f"my human's messages: {fact.get('quoted', 0)} quoted whole, {len(fact.get('named', ()))} named as told"
+         + f"; open in their own words, the ordinary outcome: {where}" * bool(where), fact.keys() & {"quoted", "named", "open"}),
+        (f"rows of people not confirmed as my human, taken as any row is: {fact.get('others')}", "others" in fact),
+        ("the list of my human's accounts could not be read: every person's messenger row stays open", "unsure" in fact),
+        *((f"names that closed nothing ({len(names)}), {why}: " + ", ".join(names[:5]) + ", …" * (len(names) > 5), names)
+          for why, names in reasons.items()),
+        ("messages whose last quote in view held only a part: " + ", ".join(fact.get("partial", ())), "partial" in fact)) if said]
+    shown, space = 0, tool_result_limit("chronicle_write") // 4
+    for shown, (address, row, _pos) in enumerate(sorted(rows.values(), key=lambda entry: -entry[2]), 1):
+        text = render_row_text(row).strip()
+        lines.append(f"- {format_address(address)} ({len(text)} chars): {text.partition(chr(10))[0][:120]}")
+        space -= len(lines[-1])
+        if space < 0:
+            break
+    later = ("to tell one later, wherever it stands: chronicle_write(kind='telling', text=…, told=['row:…']), without over"
+             if record["author"]["kind"] == "mind" else "the integrating mind tells these; a helper's draft names none")
+    return [*lines, *[f"- and {len(rows) - shown} older"] * (len(rows) > shown), *[later] * bool(rows)]
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
@@ -167,7 +159,7 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
             *([f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
                + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())] if gist.get("count") else []),
-            _own_size(record, "row", read), *owner_lines(root, record)]
+            _own_size(record, "row", read)]
 
 
 def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part folds") -> List[str]:
@@ -182,7 +174,7 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
             + "; their lead sentences alone: " + (
                 f"{sum(lead or 0 for lead in leads):,} tokens" + (f", {unread} size not read" if unread else "")
                 + f"; {sum(lead is None for lead in leads)} of {len(leads)}{' read' * bool(unread)} carry no lead mark"
-                if leads else "size not read"), *owner_lines(None, record)]
+                if leads else "size not read"), *owner_lines((), record)]
 
 
 OFFERED = ("This offer takes nothing until the integrating mind accepts it: it seals no row and holds no record, and my "
@@ -280,7 +272,7 @@ def selection_lines(store: Any, selection: Mapping[str, Any], back: Mapping[str,
         return [head]
     record = store.interpret([store.get(account)], sources=False)[0]
     read = _read(store, [(str(src["id"]), src.get("revision")) for src in record.get("sources") or ()])
-    return [head, _own_size(record, "source", read), *owner_lines(None, selection)]
+    return [head, _own_size(record, "source", read), *owner_lines((), selection)]
 
 
 def selection_receipt(store: Any, selection: Mapping[str, Any],
@@ -315,7 +307,7 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     kind, ident, by = target["kind"], target["id"], draft_signer(target.get("author"))
     head = f"the {kind} {ident} by {by} (it was {prior})"
     if decision.get("accepted"):
-        return [f"accepted: {head} is accepted"]
+        return [f"accepted: {head} is accepted", *owner_lines((), target)]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
     over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
     # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.

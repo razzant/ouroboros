@@ -1059,7 +1059,7 @@ def test_quotes_are_checked_by_speaker_and_the_receipt_counts_my_humans_rows(tmp
     assert told["ok"] and told["rows"] == 3
     facts = ChronicleStore(tmp_path).get(told["node_id"])["metadata"]
     assert (facts["told"], facts["coverage_facts"]["last_human"]) == ({"quoted": 1, "named": [_addr(again)]}, ["1"])
-    assert "my human's messages: 1 quoted whole, 1 named as told, 0 open in their own words" in told["effect"].split("\n")
+    assert "my human's messages: 1 quoted whole, 1 named as told" in told["effect"].split("\n")
     assert "rooms whose last taken row is my human's with no reply of mine after it: 1" in told["effect"]
 
 

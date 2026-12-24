@@ -1054,9 +1054,60 @@ def test_a_room_of_their_words_alone_sends_the_writer_on_to_old_narrative_and_to
         return fact
 
     llm = _Light()
-    assert _run(tmp_path, llm, direct=True, trace=trace()).outcome == "nothing" and llm.prompts == []
-    other = _run(tmp_path, llm, direct=True, trace=trace(folded_rooms=[beta]))
+    with monkeypatch.context() as counted:  # runs of theirs alone are passed over on one read of the accounts, no input built
+        counted.setattr(mf, "_page_input", lambda *_a: pytest.fail("an input was built"))
+        assert _run(tmp_path, llm, direct=True, trace=trace()).outcome == "nothing" and llm.prompts == []
+    other = _run(tmp_path, llm, direct=True, trace=trace(folded_rooms=[alpha, beta]))  # the first folded room gives nothing
     assert other.outcome == "published" and other.unit.room_id == beta
     narrative = _run(tmp_path, llm, direct=True, trace=trace(folded_rooms=[beta], pointer_records=["legacy-b00-r1", "legacy-b01-r1"]))
     assert narrative.outcome == "published" and narrative.unit.kind == "part"
     assert len(llm.prompts) == 2 and not any("alpha once more" in prompt for prompt in llm.prompts)
+
+
+def test_a_sender_confirmed_as_my_human_while_light_writes_keeps_the_message_open(tmp_path, monkeypatch, light):
+    from ouroboros import places
+
+    shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    asked = {**_ann(10, "cancel the courier"), "place_id": "p"}
+    asked["transport"]["actor"]["platform_actor_id"] = "17"
+    shared.append(tmp_path / "logs" / "chat.jsonl", asked, _to_ann(11, "Cancelled."))
+    accounts = places.OwnerAccounts({"p": (places.OwnerAccount("17", "Ann", ""),)})
+    llm = _Light(during=lambda: monkeypatch.setattr(places, "place_owner_accounts", lambda _root: accounts))
+    run = _run(tmp_path, llm, direct=True, trace=_shortage("777", 21, tmp_path))
+    assert (run.outcome, run.kind) == ("conflict", "revision_conflict") and _drafts(tmp_path) == []
+    # Asked again, it drafts my reply alone and leaves the message with the mind.
+    assert "cancel the courier" in llm.prompts[0] and _run(tmp_path, llm, direct=True, trace=_shortage("777", 21, tmp_path)).outcome == "published"
+    assert "cancel the courier" not in llm.prompts[1] and [pos for _a, _m, pos in mi.open_room_rows(tmp_path, "777")] == [20]
+
+
+def test_replies_that_fit_together_only_by_address_are_drafted_from_the_one_that_fits_whole(tmp_path):
+    shared.world(tmp_path)
+    store, chat = ChronicleStore(tmp_path), tmp_path / "logs" / "chat.jsonl"
+
+    def draft(newest, budget):
+        shortage = mi.shortage_from_trace(_shortage("778", newest, tmp_path))
+        unit = next(mf.candidate_units(tmp_path, store, shortage, allow_legacy=False))
+        return mf.build_writer_input(tmp_path, store, unit, budget_tokens=budget)
+
+    reports = [{**_to_ann(10 + n, f"{n}. " + "a long report " * 1_100), "chat_id": 778} for n in range(4)]  # mine alone there
+    shared.append(chat, reports[0])
+    whole = mf._chars_measure(draft(20, None).prompt)  # a window that holds this one and not one address more
+    shared.append(chat, *reports[1:])
+    assert draft(23, whole).covers["rows"] == [_addresses(tmp_path)[20]["row_sha256"]]
+
+
+def test_a_part_over_parts_reads_the_quotes_they_keep(tmp_path, monkeypatch, light):
+    from ouroboros.tools.chronicle import publish_covered_page
+
+    store, his = ChronicleStore(tmp_path), shared.msg("2026-09-03T00:10:00+00:00", "keep a path across the site", client_message_id="m9")
+    shared.world(tmp_path)
+    shared.append(tmp_path / "logs" / "chat.jsonl", his)
+    address = chat_chain.format_address(chat_chain.row_address(his))
+    page = publish_covered_page(tmp_path, store, shared.MIND, "1", "The road.", {"from": address, "to": address},
+                                quotes=[{"address": address, "text": his["text"], "speaker": "human"}])[0].record["id"]
+    for _level in range(2):
+        [unit] = mf._narrative_units(store, (page,))
+        draft = mf.build_writer_input(tmp_path, store, unit, budget_tokens=None)
+        assert his["text"] in draft.prompt
+        page = mf._publish(tmp_path, store, unit, draft, {"text": "The detour.", "quotes": []}, {}, {}).record["id"]
