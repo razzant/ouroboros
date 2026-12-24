@@ -135,8 +135,8 @@ def held(request, tmp_path, monkeypatch):
         fd = acquire_exclusive_file_lock(sidecar, timeout_sec=1)
         assert fd is not None
     else:
-        monkeypatch.setattr(pathlib.Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
-                            if self == path else real(self, *a, **k))
+        monkeypatch.setattr(pathlib.Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(
+            PermissionError(13, "injected", str(self))) if self == path else real(self, *a, **k))
     yield SimpleNamespace(root=root, before=path.read_bytes(), ack=ack)
     if fd is not None:
         release_exclusive_file_lock(sidecar, fd)

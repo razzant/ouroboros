@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -470,14 +471,18 @@ def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_stand
 SAID = "openrouter@or-anth::anthropic/claude-opus-5.5"
 
 
-@pytest.fixture(params=["not read", "damaged", "emptied", "a newer version's"])
+@pytest.fixture(params=["not read", "damaged", "emptied", "a newer version's", pytest.param(
+    "a link whose volume is away", marks=pytest.mark.skipif(os.name == "nt", reason="making a link needs a privilege there"))])
 def unread(request, isolated_root):
     """My human's words for one route are saved, and a process that has not read them yet cannot."""
     sp.save_serving_preference(SAID, {"zdr": True}, by="owner_words", owner_words="never keep it", drive_root=isolated_root)
     path, real = sp.preferences_path(isolated_root), Path.read_text
     whole, spoiled = path.read_text(encoding="utf-8"), path.stat().st_ino
     spoil = pytest.MonkeyPatch()
-    if request.param in ("damaged", "emptied"):
+    if request.param.startswith("a link"):
+        path.unlink()
+        path.symlink_to(isolated_root / "away" / path.name)
+    elif request.param in ("damaged", "emptied"):
         path.write_text(whole[:-4] if request.param == "damaged" else "", encoding="utf-8")
     elif request.param == "not read":
         spoil.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
@@ -488,6 +493,7 @@ def unread(request, isolated_root):
 
     def repair():
         spoil.undo()
+        path.unlink(missing_ok=True)
         path.write_text(whole, encoding="utf-8")
 
     yield SimpleNamespace(root=isolated_root, path=path, repair=repair)
@@ -552,7 +558,8 @@ def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can
     from ouroboros.gateway.cost_breakdown import make_cost_breakdown_endpoint
     from ouroboros.gateway.route_preferences_api import route_preferences_routes
 
-    before = unread.path.read_bytes()
+    seen = lambda: os.readlink(unread.path) if unread.path.is_symlink() else unread.path.read_bytes()  # noqa: E731
+    before = seen()
     for write in (lambda: sp.save_serving_preference("openrouter::a/b", {"ignore": ["Baidu"]}, by="mind", drive_root=unread.root),
                   lambda: sp.clear_serving_preference(SAID, drive_root=unread.root),
                   lambda: sp.clear_serving_preference("", allow_owner_clear=False, drive_root=unread.root)):
@@ -565,10 +572,10 @@ def test_nobody_writes_over_saved_preferences_they_did_not_read_but_my_human_can
         costs = client.get("/api/cost-breakdown").json()
         assert costs["route_preferences"] == [] and costs["route_preferences_error"] == sp.UNREADABLE_WORDS
         assert client.delete("/api/route-preferences", params={"route": SAID}).status_code == 409
-        assert unread.path.read_bytes() == before
+        assert seen() == before
         assert client.delete("/api/route-preferences", params={"route": "*"}).json()["route_preferences"] == []
         assert "route_preferences_error" not in client.get("/api/cost-breakdown").json()
-    assert not unread.path.exists(), "nothing saved is no file that could be unreadable again"
+    assert not os.path.lexists(unread.path), "nothing saved is no file that could be unreadable again"
 
 
 @pytest.mark.parametrize("later", [
@@ -599,3 +606,6 @@ def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isol
     assert sp.clear_serving_preference(SAID, drive_root=isolated_root)["cleared"] is True  # the page's Clear of that one row
     assert sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root) is not None
     assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]
+    path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: {"options": {"zdr": True}}}}), encoding="utf-8")
+    with pytest.raises(sp.RouteOptionsError):  # nobody says whose it is: not mine to clear
+        sp.clear_serving_preference(SAID, allow_owner_clear=False, drive_root=isolated_root)

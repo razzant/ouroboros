@@ -96,16 +96,14 @@ def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Di
     key = str(path.resolve(strict=False))
     cached = None if bypass_memo else _MEMO.get(key)
     try:
-        sig = _stat_sig(path.stat())
-        if cached is not None and cached[0] == sig:
+        sig = _stat_sig(path.stat()) if path.exists() else None  # a link whose volume is away is told apart below
+        if cached is not None and sig is not None and cached[0] == sig:
             return copy.deepcopy(cached[1])
         if (raw := read_json_strict(path)) is None:
-            raise FileNotFoundError(path)
+            _MEMO.pop(key, None)
+            return {}
         if raw.get("schema_version") != SCHEMA_VERSION or not isinstance(raw.get("routes"), dict):
             raise JsonDamaged(f"{path} is not a store of version {SCHEMA_VERSION}")
-    except FileNotFoundError:
-        _MEMO.pop(key, None)
-        return {}
     except OSError as exc:
         log.warning("Provider preferences not read: %s", exc)
         raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS) from exc
@@ -123,15 +121,15 @@ def _usable(entry: Any) -> bool:
 
 
 def _owners(entry: Any) -> bool:
-    """My human's word, or a row nobody can tell whose it is."""
-    return not isinstance(entry, dict) or entry.get("by") == "owner_words"
+    """Not a row I saved myself: my human's word, or one nobody can tell whose it is."""
+    return not isinstance(entry, dict) or entry.get("by") != "mind"
 
 
 def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]) -> None:
-    if len(entries) > MAX_SERVING_PREFERENCES:  # the oldest go first, of those I saved and can read
-        kept = lambda entry: _owners(entry) or not _usable(entry)  # noqa: E731
-        entries = dict(sorted(entries.items(), reverse=True, key=lambda item: (
-            kept(item[1]), "" if kept(item[1]) else str(item[1].get("updated_at") or "")))[:MAX_SERVING_PREFERENCES])
+    own = sorted((row for row in entries if not _owners(entries[row]) and _usable(entries[row])),
+                 key=lambda row: str(entries[row].get("updated_at") or ""))
+    for row in own[:max(0, len(entries) - MAX_SERVING_PREFERENCES)]:  # the cap costs my own oldest rows, never my human's
+        entries.pop(row)
     key = str(path.resolve(strict=False))
     if not entries:  # nothing saved is no file: an empty one could still be damaged and hold every route
         with contextlib.suppress(OSError):  # another process reads it just now (Windows): then it is emptied below
