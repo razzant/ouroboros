@@ -115,7 +115,7 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
     marks = [mark.get("target_ref") if isinstance(mark.get("target_ref"), Mapping) else {} for mark in store.active_marks(None)]
     last = {room: (entry[2], owner) for room, entry, _kind, owner in sorted(classes, key=lambda each: each[1][2])}
     waiting = [room for room, (pos, owner) in sorted(last.items())
-               if owner and chat_chain.last_reply_position(root, room, pos, lineage) == pos]
+               if owner and chat_chain.last_reply_position(root, room, lineage) < pos]
     return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind, _owner in classes).items())),
             "marks": sum(ref.get("kind") == "chronicle" and str(ref.get("id")) in ids or ref.get("row_sha256") in shas
                          for ref in marks),

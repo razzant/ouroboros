@@ -1222,9 +1222,8 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False,
-                only: Optional[Iterable[int]] = None, seqs: Iterable[int] = (), kind: Optional[str] = None,
-                direction: Optional[str] = None) -> set:
+                lower: int = 0, limit: Optional[int] = None, newest_first: bool = False, only: Optional[Iterable[int]] = None,
+                seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> set:
     """Indexed candidate coordinates, batched per column, optionally within ``only`` (a page of another index). No limit
     means the complete candidate union (message dating orders it by event time); else at most ``limit`` per column."""
     values: Dict[str, list] = {}

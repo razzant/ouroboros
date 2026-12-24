@@ -17,7 +17,7 @@ import json
 import pathlib
 import re
 from functools import cache
-from itertools import islice
+from itertools import islice, pairwise
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
 from ouroboros import dialogue_store as ds, dialogue_positions as dp
@@ -896,15 +896,16 @@ def last_room_position(root: Any, room_id: Any) -> int:
     return found
 
 
-def last_reply_position(root: Any, room_id: Any, after: int, lineage: Dict[str, Any]) -> int:
-    """The position of my newest spoken reply in the room past ``after``, told or not, else ``after``: one indexed read of
-    the outgoing rows there, newest first (a shared account's sends arrive as incoming ones)."""
+def last_reply_position(root: Any, room_id: Any, lineage: Dict[str, Any]) -> int:
+    """The position of my last spoken reply in the room, told or not (-1 for none): the newest of its outgoing rows that is
+    one (a shared account's sends arrive as incoming ones), read back from the end in stretches, each four times as long."""
     from ouroboros.dialogue_provenance import row_class
 
     keys, _openings, admits, upper = room_keys(root, room_id, include_origin_rows=False)
-    pages = _newest_first(root, keys, upper, lower=dp.position_window(root, after + 1)[0], direction="out")
-    return next((pos for page in pages for _address, row, pos in addressed_rows(root, page) if pos > after and admits(row)
-                 and (said := row_class(row, pos=pos, **lineage))["lane"] == 1 and said["author"]["kind"] == "ouroboros"), after)
+    ends = [upper, *(upper - (4 ** n << 20) for n in range(32) if 4 ** n << 20 < upper), 0]
+    return next((pos for before, lower in pairwise(ends) for page in _newest_first(root, keys, before, lower=lower, direction="out")
+                 for _address, row, pos in addressed_rows(root, page) if admits(row)
+                 and (said := row_class(row, pos=pos, **lineage))["lane"] == 1 and said["author"]["kind"] == "ouroboros"), -1)
 
 
 def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, start_pos: Optional[int] = None) -> set:
