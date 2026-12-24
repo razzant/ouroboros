@@ -363,7 +363,7 @@ def light_reading_said(seats: Any) -> List[str]:
     """The one line an author reads about those seats, a record's rows or their projection (``read_by_light``), or none."""
     names = ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats
                       if seat.get("read_by_light") or read_by_light(seat))
-    return [f"Verdict read by the Light model from the reviewer's own story: {names}."] if names else []
+    return [f"Verdict read by the Light model from the reviewer's own story, kept in the review record: {names}."] if names else []
 
 
 def ledger_seat_executions(seat: Dict[str, Any]) -> List[Dict[str, str]]:
