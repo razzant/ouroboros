@@ -2,7 +2,7 @@
 
 I read these rules before changing my body, since each binds several parts. §10.1 maps short views to originals, §10.2 lists rejected choices and why, and every body review carries this chapter whole.
 
-The rules are grouped by subject and keep their numbers, because code, tests and other chapters cite them. Four of them live elsewhere: spend has one record (4, see invariant 28), a change updates the chapters it touches in the same commit (7, DEVELOPMENT "Documentation contract"), a view releases what it takes (11, DEVELOPMENT "Invariant: UI resources carry a disposer"), and the contracts in `ouroboros/contracts/` are extended, never broken (12, §11).
+The rules are grouped by subject and keep their numbers, because code, tests and other chapters cite them. Four of them live elsewhere: spend has one record (4, see invariant 28), a change updates the chapters it touches in the same commit (7, DEVELOPMENT "Documentation contract"), a view that goes away releases its subscriptions, listeners, observers, timers and streams, or it goes on asking the server and changing state unseen (11, DEVELOPMENT "Invariant: UI resources carry a disposer"), and the contracts in `ouroboros/contracts/` are extended, never broken (12, §11).
 
 ### Words used here
 
