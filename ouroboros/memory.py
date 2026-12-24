@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.utils import (
-    append_jsonl, atomic_write_json, json_dumps_utf8, read_json_dict, read_text, short, utc_now_iso, write_text,
+    append_jsonl, atomic_write_json, json_dumps_utf8, one_line, read_json_dict, read_text, short, utc_now_iso, write_text,
 )
 from ouroboros.platform_layer import (
     file_lock_exclusive as _lock_ex,
@@ -161,8 +161,8 @@ def chat_history_page_text(text: str) -> str:
 
 
 def _chat_history_renderer(root: pathlib.Path | None) -> Callable[[Mapping[str, Any]], str]:
-    """The row's text a search reads and a page shows (a signed Project notice behind its issuer and exact address),
-    its renderer resolved once for a whole read."""
+    """The row's text a search reads (a signed Project notice behind its issuer and exact address, which its page
+    heading says), its renderer resolved once for a whole read."""
     from ouroboros.dialogue_provenance import dialogue_text, row_author
     from ouroboros.host_notice import project_notice_skill
 
@@ -662,7 +662,7 @@ class Memory:
             # (v6.32.0, BIBLE P1), A2A aside; a room's focus is the passive context's alone (``memory_view.render_room``).
             # A search's token binds every match before the cut (``_chat_history_snapshot_id``): its rendered text in
             # stored order, then its coordinate in reading order.
-            fingerprint, card_text, seqs = hashlib.sha256(), {}, {} if search else None
+            fingerprint, card_text, seqs = hashlib.sha256(), {}, {}
 
             def on_match(entry: Mapping[str, Any], text: str) -> None:
                 data = text.encode("utf-8", "surrogatepass")
@@ -689,11 +689,10 @@ class Memory:
                 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
                 entries = in_reading_order(entries, rooms_read_by_time(self.drive_root, entries))
 
-            if seqs is not None:
-                for row in entries:
-                    fingerprint.update(b"%d\n" % seqs[id(row)])
+            for row in entries if search else ():
+                fingerprint.update(b"%d\n" % seqs[id(row)])
             current_snapshot = _chat_history_snapshot_id(
-                coverage, filters, search, matches_sha256=fingerprint.hexdigest() if seqs is not None else "")
+                coverage, filters, search, matches_sha256=fingerprint.hexdigest() if search else "")
             requested_snapshot = str(snapshot or "").strip().lower()
             snapshot_stable = bool(coverage.get("snapshot_stable"))
             if requested_snapshot and (
@@ -742,8 +741,10 @@ class Memory:
                         + pagination_note + gap_note
                     )
                 return "(no messages matching query)." + pagination_note
-            lines = [self._format_chat_line(e, compact=False, root=self.drive_root, raw_text=card_text.get(id(e)))
-                     for e in entries]
+            from ouroboros.dialogue_recall import signed_rows  # the words reader's own heading over whole rows
+
+            lines, notes = signed_rows(self.drive_root, [(seqs[id(row)], row) for row in entries], card_text)
+            gap_note += "".join(f" Note: {note}." for note in notes)
             if gaps:
                 header = (
                     f"Showing {len(entries)} of {total} observed messages; "
@@ -774,7 +775,7 @@ class Memory:
         every row instead (and ``skip`` is the caller's to apply). ``stamp_matches``, ``predicate``'s own date check
         (``chat_history_period``), scans indexed stamps on a complete import (``chat_chain.dated_rows``).
         A pending import reads rows in coordinate order. The predicate decides each candidate in that order.
-        ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row (not on ``newest``).
+        ``coordinates`` receives each kept row's stored coordinate by ``id`` of the returned row.
         Question recovery supplies its own ``upper`` and proves consolidation coverage separately on a miss.
         """
         from ouroboros import chat_chain, dialogue_store as ds
@@ -783,7 +784,7 @@ class Memory:
             upper = ds.stream_end(self.drive_root, "chat")
         imported = ds.range_coverage(self.drive_root, "chat", upper=upper)
         shown: set = set()  # what a Project read through the appearance index may lack (``room_appearances.read_gaps``)
-        tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip)
+        tail = (chat_chain.reading_tail(self.drive_root, upper=upper, want=newest, skip=skip, coordinates=coordinates)
                 if newest > 0 and exclude_a2a and predicate is None and room_id is None else None)
         if tail is None:
             # An unfinished import can still insert below the frozen end while index pages are being read.
@@ -911,51 +912,14 @@ class Memory:
         coverage["quota_met"] = int(coverage.get("matched") or 0) >= int(want)
         return shown, coverage
 
-    @staticmethod
-    def _format_chat_line(
-        e: Dict[str, Any], *, compact: bool, include_room_label: bool = False,
-        room_resolver: Any = None, root: pathlib.Path | None = None, raw_text: str | None = None,
-    ) -> str:
-        room_prefix = ""
-        if include_room_label:
-            if room_resolver is None:
-                from ouroboros.dialogue_provenance import RoomLabelResolver
-
-                room_resolver = RoomLabelResolver()
-            room_prefix = f"[room={room_resolver.label(e)}] "
-
-        dir_raw = str(e.get("direction", "")).lower()
-        ts_full = str(e.get("ts", ""))
-        ts = (ts_full[11:16] if len(ts_full) >= 16 else "") if compact else ts_full[:16]
-        if raw_text is None:
-            raw_text = _chat_history_renderer(root)(e)
-        if dir_raw in ("out", "outgoing"):
-            from ouroboros.dialogue_provenance import dialogue_provenance
-
-            provenance = dialogue_provenance(e) if e.get("transport") else ""
-            if provenance:
-                raw_text = f"[{provenance}] {raw_text}"
-            return f"→ {ts} {room_prefix}{raw_text}" if compact else f"→ [{ts}] {room_prefix}{raw_text}"
-        if dir_raw == "system":
-            entry_type = str(e.get("type", "")).strip() or "system"
-            if isinstance(e.get("transport"), dict) and e["transport"].get("delivery"):
-                from ouroboros.dialogue_provenance import dialogue_provenance
-
-                raw_text = f"[{dialogue_provenance(e)}] {raw_text}"
-            return f"📋 {ts} {room_prefix}[{entry_type}] {raw_text}" if compact else f"📋 [{ts}] {room_prefix}[{entry_type}] {raw_text}"
-        from ouroboros.dialogue_provenance import dialogue_author
-
-        username = dialogue_author(e)
-        return f"← {ts} {room_prefix}[{username}] {raw_text}" if compact else f"← [{ts}] {room_prefix}[{username}] {raw_text}"
-
     def recent_activity_sections(
         self, task_id: str, *, own_drive: Optional["Memory"] = None,
     ) -> List[str]:
         """The `## Recent progress/tools/events` sections of ONE task (razzant/ouroboros#131).
 
         Each is the task's own newest rows through the bounded reader
-        (progress 50 rendered; tools 20 selected, 10 rendered and 20 scanned for
-        review markers; events 200 counted by type), never a global tail
+        (progress 50 rendered; tools 20 selected, 10 rendered and three kinds
+        of the 10 before them; events 200 counted by type), never a global tail
         filtered afterwards. ``own_drive`` is a task's execution-drive Memory:
         its ``tools.jsonl``/``events.jsonl`` hold exactly that task's worker
         rows (the tools rows are mirrored to the canonical log; host-side event
@@ -989,12 +953,12 @@ class Memory:
     def _recent_sections(self) -> tuple:
         # (log, header, formatter, quota, note): the note names what the formatter really
         # does with more rows than it renders (progress renders its newest 50; tools renders
-        # 10 and scans 20 for review markers; events counts every row it is given).
+        # 10 and three kinds of the 10 before them; events counts every row it is given).
         return (
             ("progress.jsonl", "## Recent progress", lambda rows: self.summarize_progress(rows, limit=50), 50,
              lambda n: f"newest 50 rendered of {n} loaded" if n > 50 else ""),
             ("tools.jsonl", "## Recent tools", self.summarize_tools, 20,
-             lambda n: f"10 rendered, {min(n, 20)} scanned for review markers" if n > 10 else ""),
+             lambda n: f"10 rendered; of the {min(n, 20) - 10} before them only: a commit call that did not end well, a refused review, a commit kept with failed tests" if n > 10 else ""),
             ("events.jsonl", "## Recent events", self.summarize_events, 200, lambda n: ""),
         )
 
@@ -1026,23 +990,26 @@ class Memory:
 
     def summarize_tools(self, entries: List[Dict[str, Any]]) -> str:
         """One line per LOGICAL call (#1316): a start with no later row is an
-        unknown outcome, a caller whose wait ended is not a failed handler."""
+        unknown outcome, a caller whose wait ended is not a failed handler. The newest
+        ten render; of the ten before them only a commit call that did not end well,
+        a refused review and a commit kept with failed tests, each with its words, equal words
+        once on the newest call that has them. An outcome is what the settlement recorded, never
+        a word found in the result: a file that quotes a refusal was read well."""
         from ouroboros.tool_call_log import logical_calls
+        from ouroboros.tool_capabilities import REVIEWED_MUTATIVE_TOOLS
 
-        if not entries:
-            return ""
-        calls = logical_calls(entries)
-        lines = []
-        for call in calls[-10:]:
+        calls = logical_calls(entries)[-20:]
+        lines: List[Tuple[str, str]] = []
+        for index, call in enumerate(calls):
             e = call.get("settled") or call.get("wait_ended") or call.get("started") or {}
             tool = call.get("tool") or e.get("tool_name") or "?"
             args = call.get("args") if isinstance(call.get("args"), dict) else {}
             hints = []
             for key in ("path", "dir", "commit_message", "query"):
                 if key in args:
-                    hints.append(f"{key}={short(str(args[key]), 60)}")
+                    hints.append(f"{key}={short(one_line(args[key]), 60)}")
             if "cmd" in args:
-                hints.append(f"cmd={short(str(args['cmd']), 80)}")
+                hints.append(f"cmd={short(one_line(args['cmd']), 80)}")
             hint_str = ", ".join(hints) if hints else ""
             settled = call.get("settled")
             status, note = "?", ""
@@ -1058,19 +1025,18 @@ class Memory:
                     status = "·"
             elif "result_preview" in settled:  # Only untyped legacy settlements infer from text.
                 status = "·" if str(settled["result_preview"]).lstrip().startswith("⚠️") else "✓"
-            lines.append(f"{status} {tool} {hint_str}".strip() + note)
-
-        _REVIEW_MARKERS = ("REVIEW_BLOCKED", "TESTS_FAILED", "REVIEW_MAX_ITERATIONS", "COMMIT_BLOCKED")
-        seen_failures: set = set()
-        for e in [call["settled"] for call in calls[-20:] if call.get("settled")]:
-            result = str(e.get("result_preview", ""))
-            if any(marker in result for marker in _REVIEW_MARKERS):
-                sig = (e.get("tool", ""), result[:80])
-                if sig not in seen_failures:
-                    seen_failures.add(sig)
-                    lines.append(f"  ⚠ REVIEW_FAIL {e.get('tool', '?')}: {short(result, 300)}")
-
-        return "\n".join(lines)
+            red = (e.get("tool_result_meta") or {}).get("post_commit_tests") == "failed"
+            held = settled is not None and (e.get("status") == "review_blocked"
+                                            or tool in REVIEWED_MUTATIVE_TOOLS and status != "✓")
+            if index < len(calls) - 10 and not (held or red):
+                continue
+            if red:
+                note = " (commit kept, its tests failed)"
+            words = short(one_line(e.get("result_preview")), 300) if held or red else ""
+            lines.append((f"{status} {tool} {hint_str}".strip() + note, words))
+        newest = {words: index for index, (_line, words) in enumerate(lines)}
+        return "\n".join(line + (f": {words}" if words and newest[words] == index else "")
+                         for index, (line, words) in enumerate(lines))
 
     def summarize_events(self, entries: List[Dict[str, Any]]) -> str:
         if not entries:

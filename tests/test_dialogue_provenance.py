@@ -10,6 +10,7 @@ from ouroboros.dialogue_provenance import (
     presence_provenance_from_task,
 )
 from ouroboros.memory import Memory
+from ouroboros.utils import append_jsonl
 
 
 def _chronicle_view(row):
@@ -38,10 +39,11 @@ def _row():
     }
 
 
-def test_presence_provenance_survives_recent_and_consolidated_rendering():
+def test_presence_provenance_survives_recent_and_consolidated_rendering(tmp_path):
     expected = "Alex [provider=telegram; account=bot-1; conversation=room-1; thread=topic-1]"
     assert dialogue_author(_row()) == expected
-    assert expected in Memory._format_chat_line(_row(), compact=False)
+    append_jsonl(tmp_path / "logs" / "chat.jsonl", _row())
+    assert f" · {expected}\n  hello" in Memory(tmp_path).chat_history(count=1)
     assert expected in _chronicle_view(_row())
 
 
@@ -237,7 +239,7 @@ def test_memory_and_evidence_keep_a_relays_quoted_owner_words_and_what_a_reply_a
     dialogue_store.append(tmp_path, "chat", relay_row)
     notice_address = format_address(row_address(notice))
     for text in (render_memory_row(row_address(relay_row), relay_row, author=row_author(relay_row)),
-                 Memory._format_chat_line(relay_row, compact=False)):
+                 Memory(tmp_path).chat_history(count=1)):
         assert "Please answer the owner." in text and "Why is that here?" in text
         assert format_address(row_address(owner)) in text and notice_address in text
     owner_text = render_memory_row(row_address(owner), owner, author=row_author(owner))
@@ -260,4 +262,6 @@ def test_memory_and_evidence_keep_a_relays_quoted_owner_words_and_what_a_reply_a
         for text in rejected:
             assert check_quotes(tmp_path, [{"address": address, "speaker": speaker, "text": text}]) == (False, 0)
     plain = {"chat_id": 1, "direction": "out", "ts": "2026-10-01T00:03:00Z", "text": "No relations here."}
-    assert Memory._format_chat_line(plain, compact=False) == "→ [2026-10-01T00:03] No relations here."
+    dialogue_store.append(tmp_path, "chat", plain)
+    assert Memory(tmp_path).chat_history(count=1).endswith(
+        f"\n\n{format_address(row_address(plain))} · Main · Ouroboros\n  No relations here.")

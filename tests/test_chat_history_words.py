@@ -189,8 +189,9 @@ def test_the_api_door_stamp_is_named_and_an_unstamped_row_claims_nothing(tmp_pat
     _say(tmp_path, "2026-11-01T10:01:00Z", "plain words")
     stamped = _read(tmp_path, words=["stamped"])
     plain = _read(tmp_path, words=["plain"])
-    assert dialogue_recall.API_DOOR_NOTE in stamped
-    assert dialogue_recall.API_DOOR_NOTE not in plain and "API" not in plain.split("\n\n", 1)[1]
+    heading = stamped.split("\n\n", 1)[1].splitlines()[0]
+    assert heading.count("API door") == 1 and "sent through the API door, sender not recorded" in heading
+    assert "API" not in plain.split("\n\n", 1)[1]
 
 
 def test_total_is_exact_on_a_complete_set_and_unknown_with_a_named_gap(tmp_path):
@@ -378,7 +379,14 @@ def test_a_row_stored_without_a_chat_id_reads_and_seals_in_main(tmp_path):
     answer = _read(tmp_path, words=["nullroom"])
     line = next(line for line in answer.splitlines() if line.startswith("row:"))
     assert 'room_id="None"' not in line and 'room_id="1"' in line
-    assert 'sealed by page page-null in room 1' in line
+    assert 'sealed by page page-null in room 1' in line and line.split(" · ")[1] == "Main"  # named as the room that shows it
+    from ouroboros.memory import Memory
+
+    ds.append(tmp_path, "chat", {"ts": 0, "direction": "in", "chat_id": 1, "text": "nullroom at zero"})
+    ds.append(tmp_path, "chat", {"direction": "in", "chat_id": 1, "text": "nullroom without a time"})
+    heads = [line for line in Memory(tmp_path).chat_history(count=5).splitlines() if line.startswith("row:1@")]
+    assert ["Unresolved room" in head for head in heads] == [False] * 3
+    assert sorted("time not recorded" in head for head in heads) == [False, False, True]  # a stored zero is a time
 
 
 def test_an_in_place_edit_between_pages_refuses_the_shifted_page(tmp_path):

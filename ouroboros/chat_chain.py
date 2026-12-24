@@ -1034,7 +1034,8 @@ def _scalars(text: Any) -> list:
     return [(time, order, int(seq)) for seq, time, order in json.loads(text or "[]")]
 
 
-def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional[Tuple[list, int]]:
+def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0, coordinates: Optional[Dict[int, int]] = None,
+                 ) -> Optional[Tuple[list, int]]:
     """``(rows, total)``: the last ``want`` rows of ``dialogue_provenance.in_reading_order`` over every chat row below
     ``upper`` outside A2A (an unfiltered ``chat_history`` page), oldest first, less their newest ``skip`` (an offset),
     and how many rows that order holds. A ``skip`` of at least ``min(want, total)`` leaves no row: ``([], total)``
@@ -1052,7 +1053,8 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
     once its next entry is older than the page; at worst it visits the untimed entries the count already does), so a run
     of timed rows behind them is not walked. Python fetches and decodes only the returned rows' bodies; SQL's ``keys``
     may evaluate body-derived fields, and the exact count visits every room-index entry. Times
-    and orders compare as the host writes them (text and integers)."""
+    and orders compare as the host writes them (text and integers). ``coordinates`` receives each returned row's
+    stored coordinate by its ``id``."""
     from ouroboros.place_arrivals import import_rooms_in
 
     sql = _tail_sql()
@@ -1072,9 +1074,11 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
         else:
             page = sorted(json.loads(conn.execute(sql["newest"], (upper, size)).fetchone()[0]))
         page = page[:max(0, len(page) - skip)]
-        coordinates = sorted(page)  # by coordinate: a page decodes at a time, its rows in the order they always did
-        pages = ds._pages_at(conn, "chat", coordinates)
+        # By coordinate: a page decodes at a time, its rows in the order they always did.
+        pages = ds._pages_at(conn, "chat", sorted(page))
     rows = {record["seq"]: ds._row(record).row for record in ds._records(pages)}
+    if coordinates is not None:
+        coordinates.update((id(rows[seq]), seq) for seq in page)
     return [rows[seq] for seq in page], total
 
 
