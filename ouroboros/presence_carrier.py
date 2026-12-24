@@ -562,7 +562,7 @@ def unstarted_stop_waiter(turn_id: str, awaiting: dict[str, Any]) -> Callable[[]
     return answer
 
 
-def settle_ended_turn(turn_id: str) -> bool:
+def settle_ended_turn(turn_id: str, *, answered: bool = False) -> bool:
     """The server published this turn's terminal and released its row (``task_done``): a Host waiter still live
     heard nothing from the carrier (a Stop's kill, a crash, a pool stop never send ``presence_turn_settled``).
 
@@ -570,10 +570,11 @@ def settle_ended_turn(turn_id: str) -> bool:
     dead execution, and the transport's resend reads the turn's durable row (a replay, or the retained refusal).
     A settlement the carrier sent before it ended rides the same control lane ahead of this terminal and
     already retired the execution, so it is never overwritten. Called after the row left RUNNING, so a resend
-    admits a fresh row. Never raises."""
+    admits a fresh row. ``answered``: only one whose waiter has its answer (a park gives it and keeps the place for
+    the carrier's end); an answer still on its way is never overtaken. Never raises."""
     try:
         registry, execution = _find_execution(str(turn_id or ""))
-        if execution is None or registry is None:
+        if execution is None or registry is None or answered and not execution.result.done():
             return False
         registry.settle_from_frame(execution, error=PresenceTurnInterrupted(
             f"presence turn {turn_id} ended in its carrier without a settlement; resend the same event"))

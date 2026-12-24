@@ -18,6 +18,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from ouroboros.artifacts import store_chat_media_bytes
+from ouroboros.card_store import is_card_press
 from ouroboros.config import SUPERVISOR_BRIDGE_STOP_CHECK_SEC
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.event_bus import CHAT_DOCUMENT, CHAT_LINKS, CHAT_OUTBOUND, CHAT_PHOTO, CHAT_QUIZ, CHAT_QUIZ_STATE, CHAT_TYPING, CHAT_VIDEO, publish_event
@@ -446,8 +447,8 @@ class LocalChatBridge:
         image_b64 = str(image_base64 or "").strip()
         if not clean_text and caption_text:
             clean_text = caption_text
-        # An agent's note is literal text, "/panic" included: only the owner's own command stops everything.
-        if not author and self.panic.request(clean_text, source=source, user_id=user_id, chat_id=chat_id):
+        # Only the owner's own words stop everything: never an agent's note, nor a card's label its author wrote.
+        if not (author or is_card_press(client_message_id)) and self.panic.request(clean_text, source=source, user_id=user_id, chat_id=chat_id):
             return
         if not clean_text and not image_b64 and not (task_metadata or {}).get("chat_attachment_uploads"):
             return  # nothing to say and nothing attached (a file-only message carries uploads)

@@ -24,7 +24,7 @@ from ouroboros.preflight_diagnosis import (
 )
 from ouroboros.preflight_probe import (  # the gate's plugin in the candidate run and the admission beside it: its public contract
     MIN_PREFLIGHT_WORKERS, WORKER_PROBE_MODULE, allocated_worker_count, install_worker_probe, observed_worker_ids,
-    fresh_collection, fresh_results_pointer, probe_dir, recorded_admission, recorded_collection, recorded_session,
+    fresh_collection, fresh_results_pointer, fresh_worker_log, probe_dir, recorded_admission, recorded_collection, recorded_session,
 )
 
 # Node lane of the gate (`run_hermetic_pytest` calls it once the candidate is
@@ -743,7 +743,7 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
                 preview = _controller_diagnostics(output.root) + preview
             except OSError as exc:
                 output.failed("controller diagnostics", exc)
-        return CapturedPass(returncode, preview, reap_error, output.errors, container.token)
+        return CapturedPass(returncode, preview, reap_error, output.errors, container.token, container.peak_rss_bytes)
     except BaseException as exc:
         if proc is not None and proc.poll() is None:
             _terminate_preflight_tree(proc, temp_root)
@@ -892,7 +892,7 @@ def _warm_bytecode(agent_python, worktree, temp_root, evidence, timeout, files=(
     returncode, preview, reap_error = result = _execute_lane(argv, worktree, temp_root, timeout, "warm")
     facts = next((line.removeprefix("WARM_BYTECODE ").strip() for line in preview.splitlines()
                   if line.startswith("WARM_BYTECODE ")), "")
-    record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors}, returncode=returncode,
+    record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors, "peak_rss_bytes": result.peak_rss_bytes}, returncode=returncode,
                 containment_error=reap_error, seconds=round(time.monotonic() - started, 1),
                 facts=json.loads(facts) if facts else None)
     if reap_error:
@@ -1317,7 +1317,8 @@ def _run_hermetic_pytest(
             )
         from ouroboros.commit_admission import capture_preflight_test_subject, log_preflight_test_proof
         from ouroboros.preflight_receipts import GateReceipt
-        from ouroboros.preflight_inventory import launching, selection_passes, read_inventory, inventory_problem
+        from ouroboros.preflight_inventory import as_passes, in_parts, inventory_problem, read_inventory, selection_passes
+        from ouroboros.test_bytecode import test_files
         if selected:
             from ouroboros.test_selection import select_tests
             selection = select_tests(worktree, **request)
@@ -1361,22 +1362,17 @@ def _run_hermetic_pytest(
             red.append((None, web))
             said.append(node_error)
         lanes.node = [node_result["node"]] if node_result.get("node") else []  # the passes run the lane's Node
-        lanes.unproven = "the bytecode warm did not return, so its teardown is unconfirmed"
-        warm_started = time.monotonic()
-        with launching(evidence):  # the prefix every pass reads; a warm out of budget or red leaves them cold
-            warm_error = _warm_bytecode(agent_python, worktree, temp_root, evidence,
-                                        None if timeout is None else max(0.0, lanes.left()),
-                                        selection.files if selection is not None else ())
-        lanes.started += time.monotonic() - warm_started  # the passes keep the budget the warm found: it decides nothing
-        lanes.unproven = ""  # it returned: its own reap decided, and a leak is the block below
-        if warm_error:
-            evidence["block_cause"] = "warm_containment"
-            lanes.unproven = next((lane.get("containment_error") for lane in reversed(evidence.get("lanes", []))
-                                   if lane.get("lane") == "warm"), "") or warm_error
+        if warm_error := lanes.warm(functools.partial(_warm_bytecode, agent_python, worktree, temp_root, evidence),
+                                    selection.files if selection is not None else ()):
             return _with_retention_notice(warm_error, lanes.unproven, worktree, max_output)
         empty_passes: list[str] = []
         timings: list[tuple[str, float]] = []
-        for spec in passes:
+        workers: list[Optional[int]] = []  # seen in each part of the xdist pass; None: it ran no test
+        # The whole suite's xdist pass goes in parts where the memory does not hold it; the proof names two passes all the same.
+        whole = selection.files if selection is not None and selection.tier == "full" else (
+            test_files(worktree) if selection is None and pytest_args is None else ())
+        runs = in_parts(passes, whole, admitted, temp_root=temp_root, inventory_dir=evidence["path"])
+        for spec in runs:
             # Do not round the remaining shared budget up.
             remaining = lanes.left()
             if remaining is not None and remaining <= 0:
@@ -1389,6 +1385,8 @@ def _run_hermetic_pytest(
                 lease.hold(1)  # a one-process pass holds one slot, unless a red xdist pass may need its workers again
             # Headers report this pass, not cumulative shared-budget time.
             pass_started = time.monotonic()
+            if spec.parallel:
+                fresh_worker_log(temp_root)
             probed = probe_module in spec.args
             fresh = probed and fresh_results_pointer(temp_root)
             fresh_count = probed and fresh_collection(temp_root)
@@ -1405,7 +1403,7 @@ def _run_hermetic_pytest(
             timings.append((spec.label, round(elapsed, 1)))
             recorded = recorded_session(temp_root) if fresh and returncode not in (0, _PYTEST_EXIT_NO_TESTS, None) else None
             cause, message = _pass_block(spec, lane_result, elapsed, remaining, timeout,
-                                         inventory_error if selection is not None else "",
+                                         inventory_error if selection is not None or len(runs) > len(passes) else "",
                                          (inventory.get(spec.label) or {}).get("in_flight") or [], recorded, collected, probe_module, temp_root, agent_python, max_output)
             if message is not None:
                 session = whose.red_session(returncode, evidence["path"] / f"inventory-{spec.label}.jsonl") if (
@@ -1416,12 +1414,15 @@ def _run_hermetic_pytest(
                 red.append((spec, session))
                 said.append(message)
                 lost = lost or _parallelism_lost(spec, probe_module, temp_root, max_output)
-            if returncode == _PYTEST_EXIT_NO_TESTS or (returncode == 0 and collected == 0):
+            if empty := returncode == _PYTEST_EXIT_NO_TESTS or returncode == 0 and collected == 0:
                 empty_passes.append(spec.label)
+            if spec.parallel:
+                workers.append(None if empty else len(observed_worker_ids(temp_root)))
         settled = None
         if red:
             progress("Tests preflight: red tests are asked once more, then without this change")
             asked = lanes.with_change(red)
+        took, empty_passes = as_passes(timings, empty_passes)
         if len(empty_passes) == len(passes):
             evidence["block_cause"] = "all_passes_empty"
             return (
@@ -1446,8 +1447,8 @@ def _run_hermetic_pytest(
             ctx._preflight_tests_passed = True
             if bound:
                 ctx._preflight_test_proof, kept = subject, whose.excused(settled)
-                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, timings,
-                                node_result.get("ran") or (), kept)
+                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, took,
+                                node_result.get("ran") or (), workers, kept)
                 log_preflight_test_proof(ctx, subject, reused=False, phase=phase, passes=timings, receipt=receipt.disclosure(),
                                          empty_lanes=empty_passes, kept=kept)
             if selection and ctx._preflight_test_proof is None:

@@ -217,7 +217,7 @@ def test_a_close_by_telling_links_its_writers_later_terminal_rows_in_each_room_i
     assert "555" in open_rooms(view())
     ctx = ctx_for(tmp_path, "writer01", current_chat_id=555)
     told = write(ctx, kind="telling", room_id=home, text="I counted the crates: twelve.",
-                 over=[{"room_id": "555", "to": addr(rows[-1])}])
+                 over=[{"room_id": "555", "to": addr(rows[-1])}], told=[addr(rows[0])])
     assert told["ok"] and told["rows"] == 3, told
     final, summary = chat(tmp_path, [
         {"chat_id": 555, "direction": "out", "ts": ts(20), "text": "Final", "task_id": "writer01", "terminal_origin": "model_final"},

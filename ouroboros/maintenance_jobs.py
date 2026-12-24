@@ -141,7 +141,7 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     neither (no runner on the row, a birth that cannot be read): unknown is never life and never an end."""
     from ouroboros.platform_layer import pid_provably_gone
     from ouroboros.process_containment import pid_is_zombie
-    from ouroboros.process_identity import process_kernel_birth, process_zombie, same_birth
+    from ouroboros.process_identity import process_kernel_birth, same_birth
 
     runner = row.get("runner")
     pid = runner.get("pid") if isinstance(runner, dict) else None
@@ -152,10 +152,7 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     same = same_birth(runner.get("birth"), process_kernel_birth(pid))
     if not same:
         return same
-    zombie = process_zombie(pid)  # macOS answers from the kernel record; elsewhere the platform's own probe
-    if zombie is None:
-        zombie = pid_is_zombie(pid)
-    return not (zombie or pid_provably_gone(pid))
+    return not (pid_is_zombie(pid) or pid_provably_gone(pid))
 
 
 def is_done(root: Any, name: str) -> bool:
@@ -165,7 +162,7 @@ def is_done(root: Any, name: str) -> bool:
 
 # ---- a retirer pass's facts: what it released and what it holds, one shape for every retirer -------------
 #
-# The server's five retirers (drive settlement, private copies, review checkouts, session scratch, engine
+# The five retirers (drive settlement, private copies, review checkouts, session scratch, engine
 # program copies) and the engine's own retention pass report one shape, the engine's ``GcLastPass`` holds
 # (``packages/schema/src/control-gc.ts``): ``{released, holds: [{class, count, example, since}], errors}``.
 # A hold is a typed fact about what the pass kept and why (``class``: the retirer's own reason, such as
@@ -243,7 +240,7 @@ def record_pass(root: Any, name: str, report: Dict[str, Any], *, event: Optional
     A written pass clears ``last_error``. ``event`` names the events.jsonl row written beside the job row,
     with the same facts (the retirer pass's evidence of what moved and what holds) and the report as the
     retirer passes it. The drive settlement passes its layouts' reports with their young drives counted, not
-    named (``server_maintenance._young_counted``): which drives were young on a pass is logged nowhere."""
+    named (``drive_pass._young_counted``): which drives were young on a pass is logged nowhere."""
     if report.get("rested"):
         return None
     current = job(root, name) or {}
@@ -252,8 +249,7 @@ def record_pass(root: Any, name: str, report: Dict[str, Any], *, event: Optional
     first, recovered = current.get("state") is None, "last_error" in current
     judged = current.get("holds") if report.get("partial") and not first else report.get("holds")
     changed = _hold_set(judged) != _hold_set(current.get("holds"))
-    mailbox_removed = bool((report.get("mailboxes") or {}).get("removed"))
-    if not (released_count or report.get("errors") or changed or mailbox_removed or first or recovered):
+    if not (released_count or report.get("errors") or changed or first or recovered):
         return None
     now = utc_now_iso()
     holds = _with_since(judged or [], current.get("holds"), now)

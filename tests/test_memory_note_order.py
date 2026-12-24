@@ -11,7 +11,7 @@ def test_note_page_follows_room_pages_folds_with_latest_and_has_no_false_later_r
     pages = []
     for n in (1, 2):
         row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Words {n}"}])[0]
-        reply = write(ctx, kind="page", text=f"Page {n}", covers={"from": addr(row), "to": addr(row)})
+        reply = write(ctx, kind="page", text=f"Page {n}", covers={"from": addr(row), "to": addr(row)}, told=[addr(row)])
         assert reply["ok"]
         pages.append(reply["node_id"])
     chat(tmp_path, [{"chat_id": 1, "direction": "system", "ts": ts(3), "task_id": "writer01",
