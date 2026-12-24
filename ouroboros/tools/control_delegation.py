@@ -769,9 +769,9 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
         for episode in dict.fromkeys((work_id, str(continuation.get("predecessor_task_id") or root_id), root_id)):
             minted = re.compile(re.escape(f"coop_{episode[:12]}") + r"(_\d+)?")
             for child in select_lineage(data_dir, episode, episode):
-                root = str((child.get("task_constraint") or {}).get("write_root") or "")
-                if minted.fullmatch(pathlib.Path(root).name):
-                    granted[root] = True
+                root = pathlib.Path(str((child.get("task_constraint") or {}).get("write_root") or ""))
+                if minted.fullmatch(root.name):
+                    granted[str(root)] = True
         if len(granted) > 1:
             return work_id, _coop_error("earlier helpers of this work built in more than one shared folder: "
                                         + ", ".join(granted))
@@ -779,8 +779,8 @@ def _kept_shared_tree(data_dir: Any, root_id: str) -> tuple[str, str]:
             return work_id, ""
         shared = _keep_shared_tree(data_dir, work_id, *granted)
     if not genesis_head(shared):
-        return work_id, _coop_error(f"this work's shared folder {shared} is not there or is not a Git folder any "
-                                    "more, and nothing was created in its place")
+        return work_id, _coop_error(f"this work's shared folder {shared} is missing or is no longer a Git repository, "
+                                    "and nothing was created in its place")
     return work_id, shared
 
 

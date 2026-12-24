@@ -122,14 +122,17 @@ def provision_genesis_project(
 
 
 def genesis_head(path: str) -> str:
-    """The standalone checkout's HEAD in its own domain. Unconfirmed execution raises."""
+    """The standalone checkout's HEAD in its own domain, "" when it is not there. Unconfirmed execution raises."""
     from ouroboros import work_domain
 
     target = Path(path)
     if work_domain.managed():
         target = work_domain.project_path(work_domain.settle(path))
         work_domain.project_git_address(target)
-        if not stat.S_ISDIR(work_domain.lstat(target / ".git", pinned=True).st_mode):
+        try:
+            if not stat.S_ISDIR(work_domain.lstat(target / ".git", pinned=True).st_mode):
+                return ""
+        except (FileNotFoundError, NotADirectoryError):
             return ""
     elif not target.is_dir():
         return ""
