@@ -694,12 +694,12 @@ def _chained_row(row: Any, text_key: str, source_key: str, sources: Optional[fro
 def _peer_note_signature(source: Any) -> Dict[str, Any]:
     """A peer row that is a program's note keeps its recorded author and exact source address beside its text
     (the signature as data), so a Continue's reader names the declared agent and can re-read the original at its
-    address, never 'task unknown'. Only the host's own author record (``declared_author``) travels; a malformed or
-    absent one signs nothing and the row stays an ordinary peer message. The literal words already ride ``text``."""
-    note = source.get("agent_note") if isinstance(source, dict) else None
+    address, never 'task unknown'. Only the host's own author record (``declared_author``) travels; without one the row
+    keeps, of another work's note, that work's own signature facts (``note_signature``). The literal words ride ``text``."""
+    note, origin = (source.get(key) if isinstance(source, dict) else None for key in ("agent_note", "sender_origin"))
     author = declared_author(note, "author") if isinstance(note, dict) else {}
     if not author:
-        return {}
+        return {"sender_origin": dict(origin)} if isinstance(origin, dict) and origin.get("form") else {}
     ref = note.get("reply_reference") if isinstance(note.get("reply_reference"), dict) else {}
     reply = note.get("reply_address") or (ref.get("address") if ref.get("row_sha256") and not ref.get("unresolved") else "")
     return {"agent_note": {"author": author, "row_address": str(note.get("row_address") or ""),

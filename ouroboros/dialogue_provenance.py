@@ -332,16 +332,6 @@ def presence_root_relation(source: Any) -> dict[str, Any]:
     return {}
 
 
-def presence_sender_origin(ctx: Any) -> dict[str, str]:
-    """Where a Presence caller's run started (its ``run_origin`` room/event facts).
-
-    It names the sending run's origin only: later arrivals in that turn may have
-    been written by other people, so it never claims authorship of quoted words.
-    """
-    metadata = getattr(ctx, "task_metadata", None)
-    return dict(run_origin({"metadata": metadata if isinstance(metadata, Mapping) else {}}).get("presence") or {})
-
-
 def presence_queue_task(drive_root: Any, task_id: str) -> dict[str, Any] | None:
     """The persisted queue row of one pending/running task, if the snapshot lists it."""
 

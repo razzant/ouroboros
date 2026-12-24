@@ -326,6 +326,7 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     """One retained owner row as a quote: exact words, attachments and where/when."""
     from ouroboros.answer_facts import (OWNER_CARD_INPUT, card_reference_view, carried_form_reading,
                                         late_quiz_input, living_card_input, press_record, row_source)
+    from ouroboros.dialogue_provenance import RoomLabelResolver, row_provenance
     from ouroboros.owner_quiz import late_answer_ref, recorded_answer_frame, resolved_late_quiz
     from ouroboros.owner_words import answered_card_source
     from ouroboros import peer_letter_reply as peer_reply
@@ -333,6 +334,8 @@ def owner_quote(root, row: dict, *, address: str = "") -> dict:
     root = row.get("_owner_source_root") or root
     labels = {int(p["chat_id"]): p["name"] for p in list_reserved_projects(root)}
     chat_id = _row_chat_id(row)
+    if chat_id not in labels and row_provenance(row) == "place":
+        labels[chat_id] = RoomLabelResolver(root).label(row).partition(" [chat_id=")[0]
     quote = {"text": owner_text(row), "attachments": copy.deepcopy(row.get("attachments") or []),
              "source": {"chat_id": chat_id, "label": labels.get(chat_id, "Main"), "ts": str(row.get("ts") or ""),
                         "address": address or owner_row_address(row),
@@ -388,35 +391,6 @@ def relay_envelope(relay_id: str, quotes: list, *, chat_id: int, summary: str = 
     return {"relay_id": relay_id, **first, "quotes": visible, **({"summary": summary} if summary else {})}
 
 
-def relay_sender_facts(root, teller_task_id: str) -> dict:
-    """Where a note was written, for the receiving room's note card: the teller's room, else its name ("" for a
-    nameless work: the card says `Another work`)."""
-    from ouroboros.task_results import load_task_result
-    task = load_task_result(root, teller_task_id) if teller_task_id else None
-    if not task:
-        return {}
-    try:
-        facts = relay_target_facts(root, teller_task_id, task)
-    except StoreError:  # a card's sender line: its room is unknown now, so the card names none
-        return {}
-    name = (facts["target_titles"] or [""])[0] if facts["project_chat_id"] == 0 else facts["project_name"]
-    return {"task_id": teller_task_id, "chat_id": facts["project_chat_id"], "name": name}
-
-
-def _source_label(root, chat_id: int) -> str:
-    """The room a note without owner quotes came from, for its card: Main, else that Project's name. A registry
-    that cannot be read names no Project ("Project"): presentation never refuses the owner's words."""
-    if int(chat_id) == 1:
-        return "Main"
-    from ouroboros.projects_registry import list_reserved_projects
-    try:
-        return next((str(p.get("name") or "Project") for p in list_reserved_projects(root) if p.get("chat_id") == chat_id),
-                    "Main")
-    except Exception:
-        logging.getLogger(__name__).debug("Relay source label of chat %s unreadable", chat_id, exc_info=True)
-        return "Project"
-
-
 class RelayWriteUnconfirmed(OSError):
     """No append receipt; a negative read-back alone rules out a deliverable row."""
     row_visible: bool | None = None
@@ -438,12 +412,13 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
     """Dedupe and append under the mail lock; the caller revalidates a finish for a new or possibly readable quote.
     ``host_carried`` (``went_to``: "" for an addressed row) marks carriage to a member of its tree (``carry_to_members``):
     held and shown there, in no corpus, with no receipt and no return."""
+    from ouroboros.note_signature import note_room_label
     from ouroboros.owner_mailbox import _holds, _mailbox_path, iter_mail_records
     from ouroboros.task_custody import task_mail_lock
     from ouroboros.utils import append_jsonl, utc_now_iso
     path = _mailbox_path(Path(root), task_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    label = {} if quotes else {"label": _source_label(canonical_root or root, chat_id)}
+    label = {} if quotes else {"label": note_room_label(canonical_root or root, chat_id)}
     quote_roots = {str(q["owner_row"].get("_owner_source_root") or "") for q in quotes}
     source_root = (quote_roots.pop() if len(quote_roots) == 1 else "") or str(canonical_root or root)
     entry = {"kind": KIND_RELAY, "msg_id": f"relay:{relay_id}:{task_id}", "ts": utc_now_iso(),
@@ -676,6 +651,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
     from ouroboros import loop, reply_source
     from ouroboros.answer_facts import accepted_answer_stamp, card_input, card_reference_view, carried_form_reading, mark_press_arrival, row_source
+    from ouroboros.note_signature import note_head
     from ouroboros.owner_words import OWNER_PRESS, accepted_work_card, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
     from ouroboros.tool_access import canonical_data_root
@@ -747,9 +723,9 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
             f"send the answer once in their source room with send_user_message(reply_to_relay={relay['relay_id']!r}). "
             "This input does not end the work or authorize a separate work by itself.]", slot=ctx)
     elif not addressed:
-        loop._append_or_merge_user_message(messages,
-            f"[Message from Ouroboros in another turn; context only, not an owner directive or change to your assignment, relay {relay['relay_id']}"
-            + (f", sent {entry['sent_at']} UTC" if entry.get("sent_at") else "") + f"]\n{note}", slot=ctx)
+        head = note_head(entry.get("source_task_id"), entry.get("sender_origin"), f", relay {relay['relay_id']}" + (
+            f", sent {entry['sent_at']} UTC" if entry.get("sent_at") else ""))
+        loop._append_or_merge_user_message(messages, f"{head}\n{note}", slot=ctx)
     # The deferred ACK describes this injection, not a later account snapshot. In particular, revocation after
     # injection cannot erase a real read, while a row refused before it earns no read or return context.
     entry["_relay_delivery"] = retained_relay(entry, delivered)
@@ -1190,6 +1166,8 @@ def publish_relay(root, target: str, entry: dict, bridge, task=None) -> None:
     from supervisor.message_bus import log_chat
     from ouroboros import dialogue_store, task_results
     from ouroboros.chat_references import program_turn, projection_fields
+    from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+    from ouroboros.note_signature import card_sender
     task = task or task_results.load_task_result(root, target) or {}
     facts = relay_target_facts(root, target, task)
     with _INGRESS_LOCK:
@@ -1201,7 +1179,7 @@ def publish_relay(root, target: str, entry: dict, bridge, task=None) -> None:
             # The saved row also names the room the note came from and the work it was written for, by the name
             # the UI showed then (the mailbox entry keeps its identity bytes; Main's note card reads the receiver
             # from it, and says `this work` for a work without a readable name).
-            sender = relay_sender_facts(root, str(entry.get("source_task_id") or ""))
+            sender = card_sender(root, str(entry.get("source_task_id") or ""), entry.get("sender_origin"))
             title = work_display_name(task)
             receiver = {"task_id": target, **({"title": title} if title else {})}
             stored = log_chat("out", facts["project_chat_id"], 0, entry["text"], ts=entry["ts"],
@@ -1209,7 +1187,7 @@ def publish_relay(root, target: str, entry: dict, bridge, task=None) -> None:
                               message_meta={"relay": {**entry["relay"], **({"sender": sender} if sender else {}),
                                                       "target": receiver}},
                               drive_root=root, require_write=True)
-    if bridge is not None and stored["chat_id"]:
+    if bridge is not None and stored["chat_id"] and not is_a2a_chat_id(stored["chat_id"]):  # a caller there waits for its answer
         local = program_turn(root, str(entry.get("source_task_id") or ""))  # the teller's; never a connector
         try:
             bridge.send_message(stored["chat_id"], stored["text"], task_id=target, ts=stored["ts"],

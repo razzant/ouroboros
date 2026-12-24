@@ -339,6 +339,7 @@ ouroboros/ — agent core and shared runtime (§6)
   onboarding_wizard.py, subscription_install_presets.py — desktop/web onboarding; all-or-nothing sibling install compilers (§2)
   settings_setup_contract.py — setup SSOT, `resolve_total_budget_usd` (`TOTAL_BUDGET`; §2; §7)
   owner_relay.py, owner_held_state.py — relays, carriage and held rows (§10.26)
+  note_signature.py — who writes a note to another work (§6)
   owner_mailbox.py, unanswered_owner_mail.py — per-task mailbox: revocation-aware drain, proven-empty peek; words an ended turn left say Not answered (the module's docstring owns the flow)
   peer_roster.py — live roots/Presence (hidden included), waits, `forward_to_worker` mailboxes (§12)
   plan_intention_ledger.py — ask `intention` record; never a verdict
