@@ -3207,7 +3207,8 @@ export function createChatInstance({
     });
 
     onWs('open', (msg) => {
-        const { first, reconnect, reopened, flight, current } = roomReturn.open(msg, historyUpdating());
+        const { first, reconnect, reopened, flight, current, early } = roomReturn.open(msg, historyUpdating());
+        if (early) asked ||= { reason: 'resume' };
         // A body polled during a real outage may predate the restart.
         if (reconnect && reopened) hostStart.forget();
         mainWaiting?.setConnected(true);

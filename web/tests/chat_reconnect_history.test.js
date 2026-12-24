@@ -1459,6 +1459,23 @@ test(`Main: ${how} before first socket open requires a fresh read after ${inFlig
     assert.deepEqual(r.reads.map(({ mode, reason }) => [mode, reason]), [['newest', 'open'], ['newest', 'reconnect']]);
 });
 
+// Words saved between the opening page's snapshot and the page's first open reach neither. Read on the phone meanwhile,
+// they leave nothing unread that would ask for them: the first return does, cheaply and once.
+test('Main: the first return after the first open reads what came between it and the opening page', async t => {
+    const r = makeReconnectRoom(t, { chatId: 1, firstOpen: true });
+    await until(() => r.instance.hasPaintedHistory());
+    r.pushAssistant(2);
+    r.firstConnect();
+    await pause(1100);
+    assert.deepEqual([r.reads.length, r.shown()], [1, ['chat:1']], 'the open itself asks for nothing');
+    r.setFocused(false); r.setFocused(true);
+    await pause(1100);
+    assert.deepEqual([r.reads.slice(1).map(({ mode, reason }) => [mode, reason]), r.shown()], [[['after', 'resume']], ['chat:1', 'chat:2']]);
+    r.setHidden(true); r.setHidden(false);
+    await pause(1100);
+    assert.equal(r.reads.length, 2, 'once');
+});
+
 for (const sent of [true, false])
 test(`Main: refocus coalesces a live completion with a ${sent ? 'predating' : 'deferred'} reconnect read`, async t => {
     const task = 'blurred-work';

@@ -550,9 +550,10 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, tool
             // Mark missed calls before the first live frame, even in a room mounted after the failed attempt. If the
             // opening read is yet to start, it can supply the proof itself. Only an earlier read may need a quiet follow-up.
             // Text saved between that earlier read and this open waits for the next arrivals read. Main may defer it
-            // without focus or when another client has advanced the shared cursor (app.js acknowledgeMainAfterPaint).
+            // without focus or when another client has advanced the shared cursor (app.js acknowledgeMainAfterPaint):
+            // `early` leaves it to the first return at the latest (chat.js `asked`).
             toolGaps.open(deliveryGap || event?.failedSetup === true, recover || !before ? null : cover);
-            return { first, reconnect, reopened, flight, current };
+            return { first, reconnect, reopened, flight, current, early: before > 0 && !recover };
         },
         // Whether a whole newest page answers this return: one begun for it (or owed to the first open), or a recovery's,
         // owed until it lands. A page asked for before it may be older than what was asked since, and a hide drops the
