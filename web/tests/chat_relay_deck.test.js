@@ -295,13 +295,23 @@ test('the sender reads by room: Main from a work\'s room, Another Main work insi
         f.row('break');
         const old = f.note('old', { sender: { task_id: 'missing-task' }, source: { chat_id: 42 } });
         f.row('break');
-        // A place's work names its chat and whose event began it: `you` by the host's flag alone, else the account's name.
-        const opened = (opener) => f.note('from a chat', { sender: { name: 'Telegram · Admin', chat_id: 1167918579300, opener } });
-        const [mine, guest, unnamed] = [{ owner: true, label: 'Someone' }, { owner: 'yes', label: 'Kate' }, undefined].map(opened);
+        // A place's work names its chat and who opened its turn: `you` by the host's flag alone, a chosen name quoted.
+        const opened = (opener, chat = 1167918579300) => f.note('from a chat', { sender: { name: 'Telegram · Admin', chat_id: chat, opener } });
+        const cards = [{ owner: true, label: 'Someone' }, { owner: 'yes', label: 'Kate' }, { label: 'you' }, undefined].map((who) => opened(who));
         await settle();
-        assert.deepEqual([mine, guest].map((el) => [f.from(el).textContent, el.querySelector('.chat-relay-opener').textContent]),
-            [['Telegram · Admin', '· you'], ['Telegram · Admin', '· Kate']]);
-        assert.equal(unnamed.querySelector('.chat-relay-opener'), null, 'an unnamed author adds no word');
+        const openerOf = (el) => el.querySelector('.chat-relay-opener');
+        assert.deepEqual(cards.map((el) => [f.from(el).textContent, openerOf(el)?.textContent]),
+            [['Telegram · Admin', '· you'], ['Telegram · Admin', '· “Kate”'], ['Telegram · Admin', '· “you”'], ['Telegram · Admin', undefined]]);
+        const front = opened({ label: 'Lee' });
+        await settle();
+        assert.equal(openerOf(front).hidden, true, 'a closed stack begun by several people names none of them as its opener');
+        f.act(front).click();
+        await settle();
+        assert.deepEqual([openerOf(cards[1]), openerOf(front)].map((el) => el.hidden), [false, false]);
+        f.row('break');
+        const pair = [opened({ label: 'Kate' }), opened({ label: 'Kate' }, 1167918579301)];
+        await settle();
+        assert.equal(openerOf(pair[1]).hidden, false, 'one person behind the whole stack is named, whatever the rooms');
         assert.equal(f.from(main).textContent, 'Main');
         assert.equal(main.dataset.kind, 'main');
         assert.equal(f.from(unknown).textContent, 'Another work', 'never an invented room');
