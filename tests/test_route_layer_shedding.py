@@ -606,6 +606,10 @@ def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isol
     assert sp.clear_serving_preference(SAID, drive_root=isolated_root)["cleared"] is True  # the page's Clear of that one row
     assert sent_openrouter_routing(_openrouter_target(SAID), [], drive_root=isolated_root) is not None
     assert [row["route"] for row in sp.list_serving_preferences(drive_root=isolated_root)] == ["openrouter::a/b"]
-    path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: {"options": {"zdr": True}}}}), encoding="utf-8")
-    with pytest.raises(sp.RouteOptionsError):  # nobody says whose it is: not mine to clear
+    # Nobody says whose it is: not mine to clear, and it does not yield to a refusal as my own choice would.
+    path.write_text(json.dumps({"schema_version": 1, "routes": {SAID: {"options": {"zdr": True}, "route": "another"}}}), encoding="utf-8")
+    with pytest.raises(sp.RouteOptionsError):
         sp.clear_serving_preference(SAID, allow_owner_clear=False, drive_root=isolated_root)
+    assert sp.record_observed_refusal(SAID, connection_revision="r", status=404, drive_root=isolated_root) is False
+    assert sp.resolve_standing_layers_for_dispatch(SAID, isolated_root, connection_revision="r")[0] == {"zdr": True}
+    assert sp.list_serving_preferences(drive_root=isolated_root)[0]["route"] == SAID, "its key names it, not a field of it"

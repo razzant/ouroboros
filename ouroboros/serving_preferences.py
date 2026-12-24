@@ -35,7 +35,7 @@ MAX_SERVING_PREFERENCES = 256
 PREFERENCES_REL_PATH = pathlib.Path("state") / "serving_preferences.json"
 UNREADABLE = "serving_preferences_unreadable"  # the store is there and says nothing: never "no preferences"
 UNREADABLE_WORDS = ("Saved provider preferences for OpenRouter can't be read, and they may limit who receives your messages, so "
-                    "no model is asked there. Clear them in Dashboard › Costs › Provider preferences and tell Ouroboros again "
+                    "no conversation is sent there. Clear them in Dashboard › Costs › Provider preferences and tell Ouroboros again "
                     "what you still want, or repair state/serving_preferences.json.")
 
 log = logging.getLogger(__name__)
@@ -94,11 +94,12 @@ def _read_store_unlocked(path: pathlib.Path, *, bypass_memo: bool = False) -> Di
     an earlier one: somebody changed it, and nobody knows to what. A row this version cannot use stays in the store and
     is served to nobody."""
     key = str(path.resolve(strict=False))
-    cached = None if bypass_memo else _MEMO.get(key)
+    cached, sig = None if bypass_memo else _MEMO.get(key), None
     try:
-        sig = _stat_sig(path.stat()) if path.exists() else None  # a link whose volume is away is told apart below
-        if cached is not None and sig is not None and cached[0] == sig:
-            return copy.deepcopy(cached[1])
+        with contextlib.suppress(FileNotFoundError):  # absent, or a link whose volume is away: told apart below
+            sig = _stat_sig(path.stat())
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
         if (raw := read_json_strict(path)) is None:
             _MEMO.pop(key, None)
             return {}
@@ -126,10 +127,10 @@ def _owners(entry: Any) -> bool:
 
 
 def _write_store_unlocked(path: pathlib.Path, entries: Dict[str, Dict[str, Any]]) -> None:
-    own = sorted((row for row in entries if not _owners(entries[row]) and _usable(entries[row])),
-                 key=lambda row: str(entries[row].get("updated_at") or ""))
-    for row in own[:max(0, len(entries) - MAX_SERVING_PREFERENCES)]:  # the cap costs my own oldest rows, never my human's
-        entries.pop(row)
+    if (over := len(entries) - MAX_SERVING_PREFERENCES) > 0:  # the cap costs my own oldest rows, never my human's
+        own = (row for row in entries if not _owners(entries[row]) and _usable(entries[row]))
+        for row in sorted(own, key=lambda row: str(entries[row].get("updated_at") or ""))[:over]:
+            entries.pop(row)
     key = str(path.resolve(strict=False))
     if not entries:  # nothing saved is no file: an empty one could still be damaged and hold every route
         with contextlib.suppress(OSError):  # another process reads it just now (Windows): then it is emptied below
@@ -157,7 +158,7 @@ def list_serving_preferences(drive_root: Any = None) -> List[Dict[str, Any]]:
     path = preferences_path(drive_root)
     with _LOCK:
         entries = _read_store_unlocked(path, bypass_memo=True)
-    return [{"route": route_key, **(entries[route_key] if _usable(entries[route_key]) else {"unusable": True})}
+    return [{**(entries[route_key] if _usable(entries[route_key]) else {"unusable": True}), "route": route_key}
             for route_key in sorted(entries)]
 
 
@@ -173,7 +174,7 @@ def get_serving_preference(route: str, drive_root: Any = None) -> Optional[Dict[
         return None
     if not _usable(entries[route_key]):
         raise RouteOptionsError(UNREADABLE, UNREADABLE_WORDS)
-    return {"route": route_key, **copy.deepcopy(entries[route_key])}
+    return {**copy.deepcopy(entries[route_key]), "route": route_key}
 
 
 def save_serving_preference(
@@ -323,7 +324,7 @@ def resolve_standing_layers(route: str, drive_root: Any = None) -> Tuple[Optiona
     opts = entry.get("options")
     if not isinstance(opts, dict) or not opts:
         return None, None
-    if entry.get("by") == "owner_words":
+    if _owners(entry):
         return copy.deepcopy(opts), None
     return None, copy.deepcopy(opts)
 
@@ -336,7 +337,7 @@ def is_standing_refused(
 ) -> Optional[Dict[str, Any]]:
     """Return active ``observed_refusal`` dict if ``entry`` is a mind layer yielding on ``connection_revision``."""
     rev = str(connection_revision or "").strip()
-    if not rev or not isinstance(entry, Mapping) or entry.get("by") == "owner_words":
+    if not rev or not isinstance(entry, Mapping) or _owners(entry):
         return None
     from ouroboros.route_health import _revision_is_current
 
@@ -381,7 +382,7 @@ def resolve_standing_layers_for_dispatch(
     opts = entry.get("options")
     if not isinstance(opts, dict) or not opts:
         return None, None, None
-    if entry.get("by") == "owner_words":
+    if _owners(entry):
         return copy.deepcopy(opts), None, None
     rkey = canonical_route_key(route)
     refused = is_standing_refused(entry, connection_revision, route_key=rkey)
@@ -422,7 +423,7 @@ def record_observed_refusal(
         with _LOCK, json_update_lock(path):
             entries = _read_store_unlocked(path, bypass_memo=True)
             entry = entries.get(rkey)
-            if not isinstance(entry, dict) or entry.get("by") == "owner_words":
+            if _owners(entry):
                 return False
             entry["observed_refusal"] = record
             _write_store_unlocked(path, entries)
