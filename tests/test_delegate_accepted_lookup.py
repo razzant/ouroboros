@@ -1465,6 +1465,168 @@ def test_a_review_seat_whose_read_is_refused_sends_nothing_where_its_store_permi
     assert c.invocation_record(tmp_path, "inv-seat")["state"] == "pending"
 
 
+# -- a review's start whose task is over: no panel is left to rejoin it (#5843) -----------------------------------
+
+LEFT = {"prompt": "review this", "mode": "ask", "access": "readonly"}
+
+
+def _left_start(root, token="left", *, task="t-ended", request=LEFT, source="review_substrate"):
+    assert c.record_start_requested(
+        root, run_id="", task_id=task, root_task_id=task, invocation_id=token, idempotency_key=token, request=request,
+        route="some-route", project_id="", project_owned=False, source=source, surface="plan_review", slot_id="seat",
+        operation_id=f"op-{token}", handshake_store_id="store-a", store_identity_unproven=True)
+
+
+def _look(root, monkeypatch, engine, *, live=(), admitted=lambda: True):
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(root, "t-ended", "completed", result="done")
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    return reconcile.look_up_ended_review_starts(root, lambda task: task in live, admitted)
+
+
+def test_an_ended_reviews_accepted_start_is_bound_once_and_settled_by_the_sweep(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    _left_start(tmp_path)
+    run = engine.commands[engine.accept("left", LEFT, state="succeeded")]["run"]
+    assert _sweep(tmp_path, engine) == [] and engine.lookups == [], "the sweep leaves a review's start to its panel"
+
+    bound, = _look(tmp_path, monkeypatch, engine)
+    assert (bound["action"], bound["run_id"]) == ("accepted_start_bound", run)
+    assert c.pending_invocations(tmp_path) == [] and not current.run(tmp_path, run).settled
+    assert _look(tmp_path, monkeypatch, engine) == []
+    outcome, = _sweep(tmp_path, engine)
+    held = current.run(tmp_path, run)
+    assert outcome["settled"] and held.terminal_state == "succeeded" and held.cost_usd == 0.25 and held.review_owned
+    assert len(engine.lookups) == 1 and engine.creates == engine.cancels == []
+
+
+@pytest.mark.parametrize("request_body, answer, reason", [
+    (LEFT, None, "accepted_start_not_found"),
+    (LEFT, PREDECESSOR_NOT_RETAINED, "accepted_start_refused"),
+    (LEFT, (404, None), "accepted_start_unsupported"),
+    ({**LEFT, "_thread_id": "th-1"}, (200, {"status": "turn_only", "storeId": "store-a", "threadId": "th-1",
+                                            "turnId": "tn-1", "runId": None, "enqueueError": ENQUEUE_ERROR}),
+     "accepted_turn_without_run")], ids=["not_found", "refused", "unsupported", "turn_without_run"])
+def test_an_answer_that_leaves_an_ended_reviews_start_unknown_stands_until_another_engine_serves(
+        tmp_path, monkeypatch, request_body, answer, reason):
+    """No such answer closes the start, whatever its age: it stays pending with what the engine said, read once and not
+    asked for again while the same store and engine release serve. Another release or store is asked once more."""
+    from ouroboros import observability
+    from tests import _delegated_transport_shared as transport
+
+    engine = Engine(tmp_path)
+    engine.answer = answer
+    _left_start(tmp_path, request=request_body)
+    read, bodies = observability.read_blob_ref, []
+    monkeypatch.setattr(observability, "read_blob_ref", lambda root, ref, **kw: bodies.append(ref) or read(root, ref, **kw))
+    for _pass in range(3):
+        assert _look(tmp_path, monkeypatch, engine) == []
+    assert len(engine.lookups) == 1 and engine.creates == []
+    row, = c.pending_invocations(tmp_path)
+    said = row["start_lookup"]
+    assert bodies == [row["request_ref"]], "a body can be tens of megabytes: read once, to ask"
+    assert (said["store_id"], said["engine_version"], said["reason"]) == ("store-a", transport.CLAUDEXOR_MIN_VERSION, reason)
+    assert said["requested_at"] == c.invocation_record(tmp_path, "left")["requested_at"] < said["ts"]
+    assert c.invocation_record(tmp_path, "left")["state"] == "pending" and _rows(tmp_path, c.START_FAILED, "left") == []
+    chained, = c.pending_invocations(tmp_path, rows=c.custody_rows(tmp_path))
+    current.rebuild(tmp_path, replace=True)
+    assert c.pending_invocations(tmp_path) == [row] and chained["start_lookup"] == said, "the retained chain says the same"
+
+    monkeypatch.setattr(transport, "CLAUDEXOR_MIN_VERSION", "99.0.0")
+    for store, asked in (("store-a", 2), ("store-b", 3), ("store-b", 3)):
+        engine.store = store
+        if reason == "accepted_turn_without_run":  # the one scripted answer that names its store
+            engine.answer = (200, {**answer[1], "storeId": store})
+        assert _look(tmp_path, monkeypatch, engine) == [] and len(engine.lookups) == asked
+
+
+@pytest.mark.parametrize("answer", [
+    (503, {"code": "daemon_busy", "message": "busy"}), (200, {"status": "not_found", "storeId": "store-b"})],
+    ids=["nobody", "another_store_than_the_one_greeted"])
+def test_a_lookup_the_serving_engine_did_not_answer_is_not_remembered(tmp_path, monkeypatch, answer):
+    engine = Engine(tmp_path)
+    _left_start(tmp_path)
+    run = engine.commands[engine.accept("left", LEFT, state="succeeded")]["run"]
+    engine.answer = answer
+    assert _look(tmp_path, monkeypatch, engine) == [] and "start_lookup" not in c.pending_invocations(tmp_path)[0]
+    engine.answer = None
+    bound, = _look(tmp_path, monkeypatch, engine)
+    assert bound["run_id"] == run
+
+
+def test_a_review_that_a_continue_of_its_task_may_still_send_is_not_over(tmp_path, monkeypatch):
+    """A Continue of an ended task may send its review on, a paused one much later. While it lives, or a review of it runs
+    on, nothing is asked, so no early "not found" stands for a start sent after it."""
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import utc_now_iso
+    from tests._shared import write_queue_document
+    from tests.test_review_checkout_retirement import _alive_controller
+
+    engine = Engine(tmp_path)
+    _left_start(tmp_path)
+    binding = {"predecessor_task_id": "t-ended", "successor_task_id": "t-next"}
+    write_task_result(tmp_path, "t-ended", "completed", continued_by={
+        "successor_task_id": "t-next", "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"})
+    write_queue_document(tmp_path / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
+    write_task_result(tmp_path, "t-next", "running")
+    assert _look(tmp_path, monkeypatch, engine, live={"t-next"}) == [] and engine.lookups == []
+    failed = {"result_status": "infra_failed", "reason_code": "provider_failure"}  # over, as its copies' proof reads it
+    write_task_result(tmp_path, "t-next", "running", **failed, review_operations={
+        "op": {"state": "dispatched", "controller": _alive_controller()}})
+    assert _look(tmp_path, monkeypatch, engine) == [] and engine.lookups == []
+    engine.accept("left", LEFT, state="succeeded")
+    write_task_result(tmp_path, "t-next", "running", **failed, review_operations={})
+    bound, = _look(tmp_path, monkeypatch, engine)
+    assert bound["action"] == "accepted_start_bound"
+
+
+@pytest.mark.parametrize("lane", ["ended", "reset"])
+def test_a_reviews_start_with_a_credit_approval_is_asked_for_at_its_own_store_alone(tmp_path, monkeypatch, lane):
+    """Its request carries the owner's approval to spend, so another store never sees it, as its panel never shows it
+    there; the start stays unknown to that store, and its own still binds what it accepted."""
+    engine = Engine(tmp_path)
+    request = {**LEFT, "creditApproval": {"approved": True}}
+    _left_start(tmp_path, request=request)
+    run = engine.commands[engine.accept("left", request, state="succeeded")]["run"]
+    look = {"ended": lambda: _look(tmp_path, monkeypatch, engine),
+            "reset": lambda: reconcile.observe_review_pending_starts(tmp_path)}[lane]
+    monkeypatch.setattr(reconcile, "attach_only_gateway", engine.gateway)
+    with monkeypatch.context() as moved:  # greeted, then its descriptor moved: which store reads the request is unproven
+        moved.setattr(cx.ClaudexorGateway, "store_identity", property(lambda _gateway: ""))
+        look()
+        assert engine.lookups == [] and "start_lookup" not in c.pending_invocations(tmp_path)[0]
+    engine.store = "store-b"
+    look()
+    row, = c.pending_invocations(tmp_path)
+    assert engine.lookups == engine.creates == []
+    if lane == "ended":
+        assert (row["start_lookup"]["store_id"], row["start_lookup"]["reason"]) == ("store-b", "accepted_start_store_mismatch")
+    engine.store = "store-a"
+    bound, = look()
+    assert (bound["action"], bound["run_id"]) == ("accepted_start_bound", run) and len(engine.lookups) == 1
+
+
+def test_only_the_starts_of_ended_reviews_are_asked_for_the_lightest_first(tmp_path, monkeypatch):
+    engine = Engine(tmp_path)
+    for token, facts in (("living", {"task": "t-living"}), ("ordinary", {"source": "delegated_subagent"})):
+        _left_start(tmp_path, token, **facts)
+        engine.accept(token, LEFT)
+    assert _look(tmp_path, monkeypatch, engine, live={"t-living"}) == [] and engine.lookups == []
+    assert {row["invocation_id"] for row in c.pending_invocations(tmp_path)} == {"living", "ordinary"}
+
+    _left_start(tmp_path, "heavy", request={**LEFT, "prompt": "review this " * 500})
+    _left_start(tmp_path, "light")
+    before = len(engine.paths)
+    assert _look(tmp_path, monkeypatch, engine, admitted=lambda: False) == [] and len(engine.paths) == before
+    admitted = iter([True, True, True, False])  # the engine, the living task's start, the lightest; then the pass ends
+    assert _look(tmp_path, monkeypatch, engine, admitted=lambda: next(admitted)) == []
+    assert [key for _route, key, _body in engine.lookups] == ["light"]
+    assert _look(tmp_path, monkeypatch, engine) == []
+    assert [key for _route, key, _body in engine.lookups] == ["light", "heavy"]
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_an_accepted_continuation_is_collected_after_its_window_closed_and_its_checkout_went(
         tmp_path, monkeypatch, fake_route, supported):

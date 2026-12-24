@@ -2191,6 +2191,77 @@ def test_reset_only_retires_an_empty_review_reservation_after_its_sender_died(tm
     assert not engine.claim_requests and len(transport._rows(tmp_path, custody.START_UNSENT)) == 1
 
 
+@pytest.mark.parametrize("sender, claim, state", [
+    ("dead", "open", "failed_definite"), ("dead", "consumed", "started"), ("dead", "", "failed_definite"),
+    ("alive", "open", "pending")], ids=["refused", "accepted", "never-saved", "still-sending"])
+def test_an_ended_reviews_lost_claim_ends_by_its_own_decision(tmp_path, monkeypatch, sender, claim, state):
+    """A start that creates only through a claim ends by it once its sender is proven gone: the engine seals its refusal,
+    which closes the start, or names the run it accepted; a claim never saved created nothing and closes it with no
+    settlement asked. A sender that may still create is only watched."""
+    from ouroboros import delegate_custody_reconcile, review_operation
+    from ouroboros.task_results import write_task_result
+
+    engine = ClaimEngine(tmp_path)
+    body = _pending(tmp_path, engine, scope="plan_review")["request"]
+    write_task_result(tmp_path, "t-owner", "completed", result="done")
+    if claim:
+        with engine.gateway() as gateway:
+            issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
+        assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
+            inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
+    if claim == "consumed":
+        engine.pending["pending"]["job"] = engine.accept("pending", body, state="succeeded")
+    monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", engine.gateway)
+    server = dict(review_operation.controller_identity(), pid=99999)  # not the process that recorded this start
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: server)
+    monkeypatch.setattr(review_operation, "controller_state", lambda _sender: sender)
+
+    outcomes = delegate_custody_reconcile.look_up_ended_review_starts(tmp_path, lambda _task: False, lambda: True)
+    assert [row["action"] for row in outcomes] == {
+        "failed_definite": ["invocation_closed"], "started": ["accepted_start_bound"], "pending": []}[state]
+    assert c_record(tmp_path, "pending")["state"] == state and not engine.creates and not engine.lookups
+    assert engine.settle_requests == ([("pending", True if sender == "alive" else None)] if claim else [])
+    assert all("start_lookup" not in row for row in custody.pending_invocations(tmp_path))
+
+
+def test_an_accepted_claims_kept_receipt_beside_a_failed_read_is_no_new_answer(tmp_path, monkeypatch):
+    """The engine accepted the start and no longer keeps its command: that stands until another release serves. A read that
+    release does not answer yet repeats the kept receipt, says nothing new, and the start is asked for again."""
+    from ouroboros import delegate_custody_reconcile
+    from ouroboros.gateways.claudexor import ClaudexorGateway
+    from ouroboros.task_results import write_task_result
+    from tests import _delegated_transport_shared as transport
+
+    engine = ClaimEngine(tmp_path)
+    body = _pending(tmp_path, engine, scope="plan_review")["request"]
+    write_task_result(tmp_path, "t-owner", "completed", result="done")
+    with engine.gateway() as gateway:
+        issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
+    assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
+        inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
+    monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", engine.gateway)
+
+    def look():
+        outcomes = delegate_custody_reconcile.look_up_ended_review_starts(tmp_path, lambda _task: False, lambda: True)
+        return outcomes, [row["start_lookup"] for row in custody.pending_invocations(tmp_path)], len(engine.settle_requests)
+
+    engine.settle_result = (200, {"status": "accepted_unavailable", "acceptedAs": {"kind": "job", "id": "job-1"},
+                                  "turnId": "turn-1", "reason": "generation_unavailable"})
+    outcomes, [said], asked = look()
+    assert (outcomes, said["reason"], asked) == ([], "accepted_start_unbound", 1) and look() == ([], [said], 1)
+    monkeypatch.setattr(transport, "CLAUDEXOR_MIN_VERSION", "99.0.0")
+    engine.settle_result = (503, {})
+    assert look() == ([], [said], 2)
+    with monkeypatch.context() as moved:  # greeted, then its descriptor moved: the claim's own store was not asked at all
+        greeted = iter([engine.store])
+        moved.setattr(ClaudexorGateway, "store_identity", property(lambda _gateway: next(greeted, "")))
+        assert look() == ([], [said], 2)
+    engine.settle_result = None
+    engine.pending["pending"]["job"] = engine.accept("pending", body, state="succeeded")
+    [bound], left, asked = look()
+    assert (bound["action"], left, asked) == ("accepted_start_bound", [], 3) and not engine.creates
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_remote_stop_placeholder_allows_only_the_same_accepted_job_to_be_recovered(tmp_path, match):
     from ouroboros.execution_domain import REMOTE_ENGINE
