@@ -1171,8 +1171,8 @@ same release has one identity on every install.
 Transport/control skills are first-class local-UI replacements: every owner command (Panic included), supervised
 polling and justified owner-event mirroring. Their review and runtime obligations belong to [CHECKLISTS](CHECKLISTS.md#transport-and-control-skills-are-first-class-binding-for-all-reviewers).
 
-`POST /chat/inject` treats text beginning with `/panic` (case-insensitive, surrounding whitespace ignored,
-trailing text included) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
+`POST /chat/inject` treats the word `/panic` (case-insensitive, alone or with text after it, never the start of a
+name such as `/panic-report.txt`) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
 pair is bound yet (a slot read as positively free), a positive private sender: the bridge decides who that is.
 Unavailable or unauthorized Panic returns `503 {ok:false,error}` and never falls through to ordinary
 chat; this refusal of command-looking text is intentional. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
@@ -1755,8 +1755,9 @@ final-drain admission lock. After that author ends, normal late-answer intake
 starts an unrestricted Main owner turn with the source snapshot, current child
 work and exact owner words. Roots that turn starts, and their Continue, are the
 owner's ordinary work related to the source binding: they keep the owner's tools and
-admission, and the place lists, reads, tells and cancels them. A place's `tell_task`
-arrives as a task's words, context the work judges, never an owner directive; nothing
+admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
+running work as a task's words, signed with the place and who opened the turn it comes from:
+context the work judges, never an owner directive. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding

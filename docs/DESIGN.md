@@ -597,7 +597,7 @@ work, wake of consciousness or role: Main the role is Settings › Models' to ch
 **A pick of another model makes the next message a new task.** In the window that made it Send reads `New task` and the
 empty field `New task...` until that message goes: it starts its own work on it; no running work
 takes it. Back on the room's model (for a follower Main's as it is now), or after a tier alone, it is ordinary; a
-slash command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
+host command and a Reply to a work's card or a row inside it go their own way and spend nothing. Any other Reply is
 the host's to place (its work takes it; a plain quote starts the task): Send stays `Send`, the field says both, and no
 Reply is held back. The message names the saved choice, never a model, and the host assigns from what is saved. Where
 another window changed the model first, nothing goes on either, the pick falls and the words stay in the field (a
@@ -2057,9 +2057,9 @@ Anatomy, top to bottom:
    Shift+Enter breaks the line (§3 "Controls and editable choices"). No option
    ever has to be the least wrong one: the text rides with an option click as
    the owner's remark, or goes alone as the owner's own answer. It uses the
-   card's own ink and surface tokens (never the legacy chat input), is capped
-   by the shared Python↔JS constant (`MAX_DECISION_COMMENT`), and disappears
-   the moment the card settles.
+   card's own ink and surface tokens (never the legacy chat input), takes text
+   of any length, as the chat composer does, and disappears the moment the card
+   settles.
    Origin-local drafts and frozen attempts persist across closure only with a
    persistent browser profile (older private WebViews erase them: Appearance above).
    Restore reads, never resends; storage failure warns to keep/copy words.
@@ -2252,7 +2252,7 @@ file (owner choice 1C/2A/3A/4A/5A/6A with mobile first-class).
   field stays focusable (read-only, not disabled) while files upload, so a phone
   keeps its keyboard. `/restart` typed with staged files stays the Restart
   command (the files ride its row); any other words are a message. A sent
-  message (words or files; a bare slash command is a command) is not yet saved:
+  message (words or files, never a bare host command) is not yet saved:
   if the socket closes, or the host refuses the frame, before its "Input saved"
   echo, the bubble says "Not confirmed as saved" with "Send again", which
   resends the same frame and id (the host rejoins it if it was saved after all,
@@ -2353,7 +2353,9 @@ value, never that card's token), narrower than a reply (680 px, 72 % of a wide c
 full width in a narrow panel and on a phone), the object radius, the rest shadow. Its head
 is an address: the sender (a Project's reference built by `project_reference.js`; `Main`
 from a work's room; `Another Main work` when a Main work writes where the reader is also
-in Main; `Another work` for a note saved before rooms were recorded), a decorative arrow,
+in Main; a place's own room name, then who opened the turn that work comes from: `· you` by
+the host's word alone, a name somebody chose in quotes, on a closed stack only where every
+note shares it; `Another work` for a note saved before rooms were recorded), a decorative arrow,
 the receiver (`this work` in a work's room; in Main the work's display name, its
 suggested name else its title, as the host stamped it when the note was written, so a
 renamed work keeps the old name on old notes; `this work` for rows before the stamp or a
@@ -2686,7 +2688,9 @@ the field returns the place to that.
 “Your accounts here” uses status: “It writes here as {label}
 · reads as {labels}”. Only users match confirmed accounts: unconfirmed senders
 offer “This is my account” via “This is me”; confirmed senders say “It writes here as
-you ({label})”, revoked by account-list Remove. Bots say “It writes here as the
+you ({label})”, revoked by account-list Remove. It takes back the pressed confirmation alone: one person
+on one account. Someone confirmed for several accounts has a row for each, then named with its account,
+and the done line says so when they still count here. Bots say “It writes here as the
 Ouroboros bot ({label})”, never “as you” or the confirm action. Pending/failed/
 malformed/undeclared identity adds nothing; reader-only names its readers. A confirmed
 account saved without a name shows the provider's name its senders here carry (username
