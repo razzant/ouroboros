@@ -180,6 +180,17 @@ def test_pin_stays_on_the_inherited_roles_subscription_binding(model, local, pin
         assert option() == ((pin, "light") if "claude=" in model else ("", "safety"))
 
 
+def test_unconfigured_owner_pin_allows_local_codex_and_refuses_claude():
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+
+    doc = {"OUROBOROS_MODEL": "openai::gpt-5", MODEL_ACCOUNTS_KEY: {"main": "legacy-codex"}}
+    assert model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=doc, model="claudexor::codex=m") == "legacy-codex"
+    with pytest.raises(ConnectionUnavailable) as refused:
+        model_role_option(MODEL_ACCOUNTS_KEY, "main", settings=doc, model="claudexor::claude=m")
+    assert refused.value.reason == "account_pinned_on_another_source"
+
+
 def test_a_missing_or_blank_light_or_supervisor_keeps_its_pin_on_the_engine_it_follows():
     """An empty Light or Supervisor slot, missing or blank, is Main's route (``route_choice.following_route``), so its
     authored account binds on Main's engine instead of reading the shipped Light; another engine's pin still refuses."""

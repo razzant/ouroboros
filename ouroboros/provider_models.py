@@ -363,7 +363,9 @@ def subscription_binding_mismatch(actual: RouteParts, owner: RouteParts) -> str:
     if not actual.valid or actual.kind != "claudexor" or not source.strip() or not native.strip():
         return "account_pin_binding_unconfirmed"
     if owner.kind != "claudexor":
-        return "account_pinned_on_another_engine" if actual.connection else ""
+        if actual.connection:
+            return "account_pinned_on_another_engine"
+        return "account_pinned_on_another_source" if source.strip() == "claude" else ""
     owner_source, _, owner_native = owner.model.partition("=")
     if not owner.valid or not owner_source.strip() or not owner_native.strip():
         return "account_pin_binding_unconfirmed"
