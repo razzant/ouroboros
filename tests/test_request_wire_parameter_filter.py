@@ -144,6 +144,9 @@ def test_sampling_stays_where_endpoints_accept_it_and_other_refusals_are_untouch
     (400, "Image input is not supported by x-ai/grok-4-fast-reasoning", False),
     (404, "No endpoints found for example/plus-2025:reasoning.", False),
     (404, "No endpoints found for example/fast.reasoning.", False),  # the sent name itself, no hyphen in it
+    (404, "No endpoints found for example/fast.reasoning:free.", False),
+    (404, "No endpoints found for example/my_reasoning_v2.", False),
+    (400, "Unsupported parameter: messages[1].reasoning_details", False),  # another field, of the history
     (400, "Image input is not supported for reasoning models", False),
     (400, "include_reasoning is not supported with this model", True),
     (400, "Argument not supported on this model: reasoningEffort", True),
@@ -169,6 +172,23 @@ def test_a_models_name_is_no_reason_and_the_named_field_beside_it_is(evidence_ro
         with pytest.raises(_RoutedOut):
             _run(create, payload, tmp_path, "model", model=model)
         assert len(sent) == 1 and not _store(evidence_root)  # not sent again without its reasoning, nothing learned
+
+
+@pytest.mark.parametrize(("message", "left"), [
+    ("temperature is not supported when reasoning is enabled", ["reasoning"]),
+    ("Unsupported parameters: 'temperature', 'reasoning'", []),
+])
+def test_the_bare_word_beside_a_named_field_is_plain_english(evidence_root, tmp_path, message, left):
+    sent = []
+
+    def create(**candidate):
+        sent.append(copy.deepcopy(candidate))
+        if "temperature" in candidate:
+            raise _RoutedOut({"error": {"code": 400, "message": message}}, status=400)
+        return _Response()
+
+    _run(create, _review_payload(), tmp_path, "word")
+    assert len(sent) == 2 and "temperature" not in sent[1] and sorted(sent[1].get("extra_body") or {}) == left
 
 
 @pytest.mark.parametrize("beside", [{"status": "INVALID_ARGUMENT"}, {"status_code": None}, {"status": 200}])

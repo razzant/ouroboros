@@ -432,7 +432,7 @@ def _send_probe(target: dict[str, Any], candidate: dict[str, Any], dispatch, mod
                                    "effort": rung.effort, "rung": rung.reason_code}), form
         except Exception as refused:
             refusal = read_wire_rejection(refused)
-            if (not exact_tool_dialect_rejection(refusal, rung.tool_dialect)
+            if (not exact_tool_dialect_rejection(refusal, rung.tool_dialect) or refusal.non_compatibility
                     or raised_retry_conflicts(refused, refusal.status)):  # nor is recorded work asked for twice
                 raise
             if index + 1 == len(rungs):

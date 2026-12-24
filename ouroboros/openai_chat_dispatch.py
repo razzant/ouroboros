@@ -47,7 +47,7 @@ CUSTOM_RECEIPTS_USAGE_KEY = "_request_wire_custom_receipts"
 _DIALECT_PATH = re.compile(r"tools(?:\[\d+\]|\.\d+)\.(?:type|function|custom(?:\.format(?:\..*)?)?)"
                            r"|tool_choice\.(?:type|function|custom)")
 _TOOLS_AS_A_WHOLE = re.compile(r"tools(?:\[\d+\]|\.\d+)?|tool_choice")
-_NAMES_EFFORT = re.compile(r"reasoning|effort")
+_NAMES_EFFORT = re.compile(r"(?<![a-z0-9_])(?:reasoning(?:[._]?effort)?|effort)(?![a-z0-9_])")
 _DIALECT_REJECTION_CODES = frozenset({
     "invalid_parameter",
     "invalid_value",

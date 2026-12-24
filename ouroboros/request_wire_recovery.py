@@ -117,7 +117,12 @@ _MANDATORY_MARKERS = ("mandatory", "cannot be disabled", "must be enabled")
 # A capability refusal whose object is the model's thinking refuses the standard effort field
 # without naming it (Ollama maps reasoning_effort to think: '"<model>" does not support thinking').
 _THINKING_REFUSAL = re.compile(r"\b(?:does not|doesn't|do not|don't)\s+support\s+(?:thinking|reasoning)\b"
-                               r"|\b(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
+                               r"|(?<![\w/.-])(?:thinking|reasoning)\s+(?:is\s+)?(?:not\s+supported|unsupported)\b")
+# Carriers whose name is also a plain word, and how a refusal spells one as a field: quoted, by its path, or by the name
+# the server behind a router gives it. "Temperature is not supported when reasoning is enabled" refuses the temperature.
+_WORD_CARRIERS = ("reasoning", "thinking", NESTED_REASONING_FIELD)
+_SPELLED_CARRIER = re.compile(
+    r"([\"'`])(?:reasoning|thinking)\1|\b(?:reasoning|thinking)\.\w|reasoning_?effort|include_reasoning")
 _NON_COMPATIBILITY_4XX = frozenset({401, 402, 403, 408, 409, 425, 429})
 _NON_REASONING_OPTIONAL_FIELDS = tuple(
     field for field in OPTIONAL_REQUEST_FIELDS
@@ -925,28 +930,32 @@ def _optional_field_drops(payload, evidence, refused, value_implicated, *, carri
     """Name only carried fields. ``stream_options`` does not implicate ``stream``."""
     if value_implicated:
         return []
-    low, named = evidence.message, []
+    low, named, another = evidence.message, [], False
     fields = field_text(low, payload.get("model"))
     candidates = (_NON_REASONING_OPTIONAL_FIELDS if carrierless else
                   (*OPTIONAL_REQUEST_FIELDS, NESTED_REASONING_FIELD, NESTED_TEMPLATE_FIELD))
     tokens = _error_tokens(low)
     for field in candidates:
         aliases = {field, field.replace(".", "_"), field.split(".")[-1]}
-        if field == "reasoning":
-            aliases.add("reasoning.effort")  # Responses names the tier, not its enclosing object.
+        if field in ("reasoning", NESTED_REASONING_FIELD):  # the tier's path, and a server's own name behind a router
+            aliases |= {"reasoning.effort", "reasoning_effort", "include_reasoning", "reasoningeffort"}
         if refused:
             implicated = refused in aliases
         elif field in {"stream", "stream_options", "prompt_cache_key"} or carrierless:
             implicated = field in tokens or (field != "stream" and field.replace("_", ".") != field
                                              and field.replace("_", ".") in low)
         else:
-            implicated = any(alias in fields for alias in aliases) or (field == "reasoning_effort" and thinking_refused)
+            implicated = (any(re.search(rf"(?<![a-z0-9_]){re.escape(alias)}(?![a-z0-9_])", fields) for alias in aliases)
+                          or field == "reasoning_effort" and thinking_refused)
         if not (implicated and _field_is_present(payload, field)):
             continue
         if field != NESTED_REASONING_FIELD and _names_exact_scalar_value(low, payload.get(field)):
             return []
+        another = another or field not in _WORD_CARRIERS
         if field != "temperature" or _allowed_temperatures(evidence) is None:
             named.append(field)
+    if another and not refused and not _SPELLED_CARRIER.search(fields):
+        named = [field for field in named if field not in _WORD_CARRIERS]
     if "stream" in named and "stream_options" in payload and "stream_options" not in named:
         named.append("stream_options")
     return named
