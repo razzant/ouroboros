@@ -148,8 +148,7 @@ class OuroborosHTTPClient:
             with open_url(req, timeout=timeout) as resp:
                 yield from _parse_sse_lines(resp)
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            raise CLIError(f"HTTP {exc.code}: {raw}") from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot stream from Ouroboros server at {self.base_url}: {exc}") from exc
         except (TimeoutError, ConnectionError, http.client.HTTPException) as exc:
