@@ -154,8 +154,10 @@ def test_the_apps_command_finds_start_after_any_option_that_takes_a_value():
     assert {"--timeout", "--prompt-file", "--patch-out", "--result-json-out"} <= set(taking_a_value)
     for option in taking_a_value:
         assert _run_start_index(["run", option, "5", "--start", "hello"], 0) == 3, option
-    assert _run_start_index(["run", "--title", "--start", "hello"], 0) is None  # that one is the title
-    assert _run_start_index(["run", "tell me about", "--start"], 0) is None  # and that one is the prompt
+    for flag in (name for action in run._actions if action.nargs == 0 for name in action.option_strings if name != "--start"):
+        assert _run_start_index(["run", flag, "--start", "hello"], 0) == 2, flag
+    assert _run_start_index(["run", "--title", "--start", "hello"], 0) is None  # the word after --title is its value
+    assert _run_start_index(["run", "tell me about", "--start"], 0) is None  # and here it is part of the prompt
 
 
 def test_cli_run_no_stream_waits_without_jsonl(monkeypatch, capsys):

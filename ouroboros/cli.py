@@ -134,7 +134,7 @@ class OuroborosHTTPClient:
             raise ConnectionCLIError(f"cannot download from Ouroboros server at {self.base_url}: {exc}") from exc
         except (http.client.HTTPException, OSError) as exc:
             raise StreamInterruptedCLIError(
-                f"download from Ouroboros server at {self.base_url} broke off: {exc or type(exc).__name__}") from exc
+                f"download from Ouroboros server at {self.base_url} broke off: {str(exc) or type(exc).__name__}") from exc
 
     def stream_sse(self, path: str, timeout: float = 120.0, *, body: Optional[dict] = None) -> Iterator[Dict[str, Any]]:
         headers = {"Accept": "text/event-stream"}
@@ -153,7 +153,7 @@ class OuroborosHTTPClient:
             raise ConnectionCLIError(f"cannot stream from Ouroboros server at {self.base_url}: {exc}") from exc
         except (TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             raise StreamInterruptedCLIError(
-                f"stream from Ouroboros server at {self.base_url} broke off: {exc or type(exc).__name__}") from exc
+                f"stream from Ouroboros server at {self.base_url} broke off: {str(exc) or type(exc).__name__}") from exc
 
 
 def _interactive_command(args: argparse.Namespace) -> int:
@@ -928,7 +928,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--delegation-role", default="root")
     run.add_argument(
         "--prompt-file", default="",
-        help="read the task prompt from this file ('-' = stdin); mutually "
+        help="read the task prompt from this UTF-8 file ('-' = stdin); mutually "
         "exclusive with the positional prompt (E2BIG hygiene for bulk prompts)")
     run.add_argument("prompt", nargs=argparse.REMAINDER)
     run.set_defaults(func=_run_command)
