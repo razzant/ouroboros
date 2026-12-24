@@ -1402,11 +1402,11 @@ class BodyRuntime:
                     previous = self.collections.get(entry.run_id)
                     if previous is None or previous.done():
                         self.collections[entry.run_id] = self.observers.submit(self._collect, entry.run_id)
-        news = self.feed.tend(self)
+        self.feed.tend(self)
         with self.lock:
             speech = self.reads.get(self._SPEECH)
-            if news and (speech is None or speech.done()):
-                self.reads[self._SPEECH] = self.observers.submit(self.feed.show, self, news)
+            if self.feed.due and (speech is None or speech.done()):
+                self.reads[self._SPEECH] = self.observers.submit(self.feed.show, self)
             pass_ = self.reads.get(self._WATCH)
             if watch and (pass_ is None or pass_.done()):
                 self._watched = {entry.run_id for entry in watch}

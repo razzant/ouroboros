@@ -12,6 +12,7 @@ import json
 import queue
 import threading
 import time
+from concurrent.futures import Future
 
 import pytest
 
@@ -495,10 +496,10 @@ def test_a_run_whose_engine_cannot_serve_its_journal_opens_nothing(world, monkey
         assert made == [] and journal.opens == [] and runtime.feed.tails == {}
 
 
-@pytest.mark.parametrize("reason", ["task-over", "terminal-recorded"])
+@pytest.mark.parametrize("reason", ["task-over", "task-over-mid-pass", "terminal-recorded"])
 def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
-    """The task is over: at once. Custody has the run's end though its journal goes on: once a beat brings nothing, and
-    what it still says until then is shown."""
+    """The task is over: at once, and the words in hand still go to its card, also when a publishing pass is under way.
+    Custody has the run's end though its journal goes on: once a whole beat after that brings nothing."""
     entry = started(world.root, "run-s", "task-s")
     _asleep(world, "task-s")
     journal = Journal({"run-s": [_frames([_speech("run-s", 1, "one")])]})
@@ -511,16 +512,23 @@ def test_a_stream_nobody_needs_is_shut_down_and_not_only_closed(world, reason):
         for _ in range(3):
             _beat(runtime, tick)
         assert journal.shut == [] and journal.open_now == 1, "a quiet run that is observed keeps its stream"
-        if reason == "task-over":
-            world.queue.PENDING.clear()
-        else:
+        if reason == "terminal-recorded":
             body.observe_run(world.root, entry, terminal("run-s"))
-            journal.say("run-s", _speech("run-s", 2, "after the end was read"))
-            assert journal.taken("run-s")
+            _beat(runtime, tick)  # the silence before custody had the end counts for nothing
+        journal.say("run-s", _speech("run-s", 2, "the last words"))
+        assert journal.taken("run-s")
+        if reason == "terminal-recorded":
             _beat(runtime, tick)
-            assert journal.shut == [] and [a["through_seq"] for a in _activities(world)] == [1, 2]
+            assert journal.shut == []
+        else:
+            world.queue.PENDING.clear()
+        if reason == "task-over-mid-pass":
+            runtime.reads[runtime._SPEECH] = under_way = Future()
+            tick()
+            under_way.set_result(None)
         for _ in range(3):
             _beat(runtime, tick)
+        assert [a["through_seq"] for a in _activities(world)] == [1, 2]
         assert journal.shut == ["run-s"] and _until(lambda: journal.open_now == 0)
         assert journal.opens == [("run-s", 0)] and runtime.feed.tails == {}
 
