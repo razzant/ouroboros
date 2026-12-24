@@ -193,6 +193,21 @@ def test_a_folder_is_a_tools_own_by_its_reserved_name_or_its_marker_never_a_look
     assert {row["path"] for row in manifest["untracked_excluded"]} == {*stores, *links}
 
 
+def test_an_environment_stays_when_git_already_holds_or_ignores_its_marker(tmp_path):
+    """A folder attached without Git, a helper's copy and a checkpoint commit the marker, so no new file shows it."""
+    repo = _genesis_repo(tmp_path / "repo")
+    _files(repo, "venv/pyvenv.cfg", "tools/py/pyvenv.cfg")
+    (repo / ".gitignore").write_text("/tools/py/pyvenv.cfg\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "as it was"],
+                   cwd=repo, check=True, capture_output=True)
+    installed = ("venv/lib/new_dep.py", "tools/py/lib/new_dep.py")
+    _files(repo, *installed, "src/new.py")
+    _patch, manifest = _capture(repo, tmp_path / "artifacts")
+    assert manifest["untracked_included"] == ["src/new.py"]
+    assert {row["path"] for row in manifest["untracked_excluded"]} == set(installed)
+
+
 def test_every_skipped_file_is_named_and_a_store_is_one_line_with_its_count(tmp_path):
     from ouroboros.headless import write_workspace_patch_artifacts
     from ouroboros.workspace_patch_rules import format_patch_exclusions

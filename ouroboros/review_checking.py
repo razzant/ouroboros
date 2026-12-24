@@ -605,7 +605,7 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
     )
 
     from ouroboros.workspace_patch_rules import (
-        _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS, environment_roots, store_folder_reason,
+        _ANY_SEGMENT_EXCLUDE_DIRS, _TOP_LEVEL_EXCLUDE_DIRS, standing_environments, store_folder_reason,
     )
 
     # A linked worktree's objects are where its marker recorded them; its own ``.git`` file is never read.
@@ -644,7 +644,7 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
 
         paths, kept_gitlinks, junctions = set(), [], set()
         listed = set(inventory.stdout.split(b"\0")) - {b""}
-        environments = environment_roots(map(os.fsdecode, listed - tracked))
+        environments = standing_environments(area, map(os.fsdecode, listed - tracked))
         for raw in sorted(listed):
             relative = os.fsdecode(raw)
             rel = pathlib.PurePosixPath(relative)

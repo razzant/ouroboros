@@ -1088,13 +1088,13 @@ def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None, ru
     listed as ``excluded``, since those rules decide transport and no producer declared them
     disposable. A failed read is reported as unique: unknown never means empty.
     """
-    from ouroboros.workspace_patch_rules import _patch_exclude_reason, environment_roots
+    from ouroboros.workspace_patch_rules import _patch_exclude_reason, standing_environments
     from ouroboros.workspace_residual import safe_checkout_work
 
     path = pathlib.Path(str(row.get("path") or ""))
     try:
         raw = raw if raw is not None else safe_checkout_work(path, run=run, index_control=index_control)
-        environments = environment_roots(raw["untracked"])
+        environments = standing_environments(path, raw["untracked"])
         loose = [rel for rel in raw["untracked"] if not _patch_exclude_reason(rel, environments)]
         serving = pathlib.Path(str(row["repo_dir"]))
         # Only the serving checkout establishes adoption. Another candidate or a

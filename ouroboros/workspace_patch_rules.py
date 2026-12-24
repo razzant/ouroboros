@@ -77,7 +77,7 @@ _ENVIRONMENT_MARKS = ("pyvenv.cfg", "conda-meta/history")  # what venv, virtuale
 
 def environment_roots(paths: Iterable[str]) -> frozenset[str]:
     """The folders of this inventory that are Python environments, whatever they are called: by the marker the tool
-    that made one writes into it. A project's own ``env/`` has none."""
+    that made one writes into it. A project's own ``env/`` has none. Where only names are at hand: a whole listing."""
     roots = set()
     for path in paths:
         posix = "/" + str(path).replace("\\", "/")
@@ -101,10 +101,37 @@ def store_folder_reason(rel: str, environments: Iterable[str] = ()) -> str:
     return ""
 
 
+def _is_environment(folder: pathlib.Path) -> bool:
+    from ouroboros import work_domain
+
+    for mark in _ENVIRONMENT_MARKS:
+        try:
+            if stat.S_ISREG(work_domain.lstat(folder / mark).st_mode):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def standing_environments(root: pathlib.Path, paths: Iterable[str]) -> frozenset[str]:
+    """``environment_roots`` for files of a folder that is at hand: the marker is looked for where it stands, because
+    Git lists one that is already committed, or ignored, among no new files. Each folder is asked once."""
+    asked: dict[str, bool] = {}
+    for path in paths:
+        folder = ""
+        for name in str(path).replace("\\", "/").split("/")[:-1]:
+            folder = f"{folder}/{name}" if folder else name
+            if name in _ANY_SEGMENT_EXCLUDE_DIRS or asked.get(folder):
+                break
+            if folder not in asked:
+                asked[folder] = _is_environment(root / folder)
+    return frozenset(folder for folder, found in asked.items() if found)
+
+
 def standing_store_reason(root: pathlib.Path, folder: pathlib.Path) -> str:
     """``store_folder_reason`` of a folder that can be looked into."""
     rel = folder.relative_to(root).as_posix()
-    return store_folder_reason(rel, [rel] if any((folder / mark).is_file() for mark in _ENVIRONMENT_MARKS) else ())
+    return store_folder_reason(rel, [rel] if _is_environment(folder) else ())
 
 
 def _patch_exclude_reason(rel: str, environments: Iterable[str] = ()) -> str:
@@ -251,6 +278,7 @@ __all__ = [
     "left_out_rows",
     "legacy_manifest_mismatch",
     "recovery_overlaps",
+    "standing_environments",
     "standing_store_reason",
     "store_folder_reason",
     "_patch_exclude_reason",

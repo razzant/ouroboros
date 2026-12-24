@@ -47,8 +47,8 @@ from ouroboros.workspace_patch_rules import (
     _incidental_lockfile_excludes,
     _patch_exclude_reason,
     _sensitive_untracked_reason,
-    environment_roots,
     left_out_rows,
+    standing_environments,
 )
 
 
@@ -153,7 +153,7 @@ def write_workspace_patch_artifacts(
     # A tracked WAL index (committed beside its database, or staged in a copy) is shared memory as an
     # untracked one is: never diffed, and never named for an integration to stage over the target's own.
     untracked = _git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root, errors)
-    environments = environment_roots(untracked)
+    environments = standing_environments(root, [*untracked, *selected_files])
     tracked_names = set(changed_tracked)
     wal_candidates = tracked_names | (selected_files & set(untracked)) | (selected_files & base_sizes.keys())
     wal_indexes = {rel: reason for rel in sorted(wal_candidates) if (reason := _wal_index_reason(root, rel))}
@@ -202,7 +202,8 @@ def write_workspace_patch_artifacts(
     untracked = [rel for rel in untracked if rel not in held]
     # Batch git's binary verdicts, preserving per-file policy order without one process per path.
     # Empty files may need a second batch for their attribute verdict (#1241).
-    binary_verdicts = untracked_binary_verdicts(root, binary_verdict_candidates(root, untracked), warnings=diagnostics)
+    binary_verdicts = untracked_binary_verdicts(
+        root, binary_verdict_candidates(root, untracked, environments), warnings=diagnostics)
     for rel in untracked:
         if _is_declared_scratch(root, rel, *scratch):
             excluded.append({"path": rel, "reason": "declared ephemeral scratch (v6.52.2)"})
@@ -951,7 +952,7 @@ def _untracked_blob_exclude_reason(root: pathlib.Path, rel: str, *, file_outputs
     return ""
 
 
-def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str]) -> List[str]:
+def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str], environments: Iterable[str] = ()) -> List[str]:
     """The untracked paths that still need git's binary verdict.
 
     The per-file predicate decides the dotenv policy, the name rules, the PEM head
@@ -962,7 +963,6 @@ def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str]) -> List[s
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
     unrestricted = mode_has_unrestricted_agency(get_runtime_mode())
-    environments = environment_roots(rels)
     out: List[str] = []
     for rel in rels:
         if (not rel or _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
@@ -1072,7 +1072,7 @@ def untracked_capture_veto_reason(root: pathlib.Path, rel: str, *, file_outputs:
     artifacts rather than Git blobs; credential/junk exclusions never enter it.
     ``binary_verdicts`` comes from one :func:`untracked_binary_verdicts` batch over
     the whole inventory (``None`` = per-file git verdict, see the blob check), and
-    ``environments`` from one ``environment_roots`` over it.
+    ``environments`` from one ``standing_environments`` over it.
     """
     reason = (_sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
               or _wal_index_reason(root, rel))
