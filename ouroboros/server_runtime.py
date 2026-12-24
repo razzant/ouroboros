@@ -187,10 +187,10 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
     contract's ``direct-multi``, ``openai-compatible`` and ``local`` profiles — except a lane
     routed local while Main is not, whose shipped id is then a route the install runs (for
     Fallbacks the only chain entry). The same blanks, whatever the access, while Main names a
-    named row that is gone (``_main_row_gone``): its removal recruits no other key. Otherwise
-    the shipped defaults. Each proposal names its kind's
-    ``proposal_connection`` (the built-in key first, else the only named one). Several named
-    ones and no built-in: the key the owner's Main names; before that choice the shipped
+    named row that is gone (``_main_row_gone``: its removal recruits no other key) or runs local
+    beside several named keys and no built-in one. Otherwise the shipped defaults. Each proposal
+    names its kind's ``proposal_connection`` (the built-in key first, else the only named one).
+    Several named ones and no built-in: the key the owner's Main names; before that choice the shipped
     spelling, which no key here runs, while Settings asks for it (``main_connection_choice``).
     A proposal never replaces a saved value (DEVELOPMENT: Provider Independence).
     """
@@ -202,17 +202,19 @@ def provider_slot_proposals(settings: dict, *, by_key_only: bool = False) -> dic
         return _serialize_model_list([route_on_connection(model, kind, name or "") for model in _parse_model_list(value)])
 
     subscription = {} if by_key_only else subscription_slot_defaults(settings)
-    gone = _network_lanes_off(settings, local_main=False) if _main_row_gone(settings) else {}
+    local_main, off = _truthy_setting(settings.get("USE_LOCAL_MAIN")), {}
+    if _main_row_gone(settings) or (name is None and local_main):  # Main runs on no key the two could follow
+        off = _network_lanes_off(settings, local_main=local_main)
     if provider:  # its connection's own profile: an OpenAI one on Responses proposes that profile
         defaults = direct_provider_defaults(provider, settings, name)
-        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | gone | subscription
+        return {key: on_connection(defaults[role]) for role, key in _MODEL_ROLE_SETTING_KEYS.items() if role in defaults} | off | subscription
     proposals = {key: on_connection(_setting_text(SETTINGS_DEFAULTS, key)) for key in _ALL_MODEL_SLOT_KEYS}
     local_only = not has_remote_provider(settings) and bool(_setting_text(settings, "LOCAL_MODEL_SOURCE"))
     kinds = configured_kinds(settings)  # the shipped Light and Fallbacks are OpenRouter ids: none serves, they reach no key
     unrouted = "openrouter" not in kinds and ("openai-compatible" in kinds or len(direct_only_kinds(settings, kinds=kinds)) > 1)
     if local_only or unrouted:
-        proposals.update(_network_lanes_off(settings, local_main=_truthy_setting(settings.get("USE_LOCAL_MAIN"))))
-    return proposals | gone | subscription
+        proposals.update(_network_lanes_off(settings, local_main=local_main))
+    return proposals | off | subscription
 
 
 def _network_lanes_off(settings: dict, *, local_main: bool) -> dict:

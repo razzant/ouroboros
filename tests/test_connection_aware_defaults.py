@@ -175,14 +175,15 @@ def test_a_local_main_lends_the_helpers_no_router_key_its_id_still_names():
 ], ids=["direct-keys", "router-keys"])
 def test_a_local_mains_unused_id_picks_no_paying_key_for_light_and_fallbacks(rows, main):
     """Among several named keys the one a network Main runs on pays for the roles nobody chose. A local Main runs on
-    none of them, whatever id it was chosen under, so its text decides nothing; one key alone needs no choice."""
+    none of them, whatever id it was chosen under: Light follows it onto this computer and no spare model is named,
+    rather than an id no key here runs. One key alone needs no choice."""
     connection = main.partition("::")[0] + "::"
 
     def roles(*rows, local):
         proposals = provider_slot_proposals(_doc(*rows, OUROBOROS_MODEL=main, USE_LOCAL_MAIN=local, LOCAL_MODEL_SOURCE="/m.gguf"))
         return [proposals[key] for key in MODEL_SLOTS[1:]]
 
-    assert not [model for model in roles(*rows, local=True) if "@" in model]
+    assert roles(*rows, local=True) == ["", ""]
     assert all(model.startswith(connection) for model in roles(*rows, local=False))
     assert all(model.startswith(connection) for model in roles(rows[1], local=True))
 
