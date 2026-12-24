@@ -1191,7 +1191,7 @@ def test_a_start_over_settings_that_cannot_be_read_is_held_and_says_why(boot_app
             left, os.strerror(errno.EACCES if os.name == "nt" else errno.EISDIR))
         assert boot["phase"] == "failed" and f"could not read settings.json ({cause}" in boot["error"]
         assert ("delete the file" in boot["error"]) is (left == "emptied"), "only a file with nothing in it may be given up"
-        assert ("no network password" in boot["error"]) is (left == "emptied"), "and what goes with it is said there"
+        assert ("no saved network password" in boot["error"]) is (left == "emptied"), "and what goes with it is said there"
         assert str(tmp_path) not in boot["error"], "this answer is open to anybody: the path stays in the log"
         assert client.get("/api/state").json()["supervisor_ready"] is False
         assert client.get("/api/onboarding").status_code == 204
