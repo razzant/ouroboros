@@ -1494,8 +1494,8 @@ def windows(clock, monkeypatch):
     seen = SimpleNamespace(row=dict(AVAILABLE), reads=[], takes=0.0, gate=None, clock=clock.clock, mono=0.0)
 
     def window(root, now=None, allow_stale=False, forecast=False):
-        seen.reads.append("display" if forecast else "wake")
         row, gate = dict(seen.row, limit_usd=float(clock_module.get_consciousness_daily_usd())), seen.gate
+        seen.reads.append("display" if forecast else "wake")  # its rows are read: only the landing is left
         if gate is not None and forecast:
             assert gate.wait(30), "the test never released the read"
         seen.mono += seen.takes
@@ -1576,6 +1576,36 @@ def test_a_display_read_never_covers_a_check_that_came_after_it_began(windows):
     assert view(T0 + 63, behind=True)["status"] == "exhausted"
 
 
+@pytest.mark.parametrize("ended", ["another limit was saved", "its room returned"])
+@pytest.mark.parametrize("newer_lands", ["last", "first"])
+def test_a_read_begun_for_a_window_that_has_ended_never_costs_a_second_wait(windows, monkeypatch, ended, newer_lands):
+    """The shown window ends while a read of it is in the air: one answer waits for the window that follows, and
+    whichever of the two reads lands last, that window is the one the next answer has."""
+    import threading
+
+    def reading(count):
+        while len(windows.reads) < count:
+            time.sleep(0.001)
+
+    view, windows.row = windows.clock._allowance_view, dict(SPENT, room_after=_iso(T0 + 100))
+    view(T0)
+    older = windows.gate = threading.Event()
+    view(T0 + 61, behind=True)
+    reading(2)
+    if ended == "another limit was saved":
+        monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "40")
+    windows.row, windows.gate = dict(AVAILABLE, settled_usd=19.0), threading.Event()
+    answer = threading.Thread(target=view, args=(T0 + 101,), kwargs={"behind": True}, daemon=True)
+    answer.start()
+    reading(3)
+    landings = [(older, windows.clock._view_read), (windows.gate, answer)]
+    for gate, thread in landings if newer_lands == "last" else landings[::-1]:
+        gate.set()
+        thread.join(10)
+        assert not thread.is_alive()
+    assert view(T0 + 104, behind=True)["settled_usd"] == 19.0 and len(windows.reads) == 3
+
+
 def test_an_unread_ledger_has_no_last_numbers_to_show(windows):
     view, windows.row = windows.clock._allowance_view, {"status": "allowance_unknown", "settled_usd": None}
     assert view(T0, behind=True) is view(T0 + 59, behind=True) and len(windows.reads) == 1
@@ -1584,7 +1614,7 @@ def test_an_unread_ledger_has_no_last_numbers_to_show(windows):
 
 
 def test_only_the_polled_state_shows_the_last_numbers(windows, monkeypatch):
-    """Costs, the Dashboard and ``/bg status`` ask once: each reads a window that is not older than its TTL."""
+    """Costs, the Dashboard and ``/bg status`` ask once: none is given a window whose read ended a TTL ago."""
     import server
 
     monkeypatch.setattr(server, "_consciousness", windows.clock)

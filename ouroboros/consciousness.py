@@ -1069,13 +1069,10 @@ class BackgroundConsciousness:
                 "counted_roots": root_views(live_consciousness_roots(), places), "places": places}
 
     def _allowance_view(self, now: float, *, behind: bool = False) -> Dict[str, Any]:
-        """The window a status shows. It stands under the limit it was read for until its own ``room_after``, the one
-        instant at which rows that leave turn its verdict, and is read again once its read is a TTL old. A reader that
-        polls (``behind``) then takes the last known numbers at once while one thread reads the next."""
+        """The window a status shows, while it stands, read again once its read is a TTL old. A reader that polls
+        (``behind``) then takes the last known numbers at once while one thread reads the next."""
         read_at, window, shown = self._allowance
-        room = parse_deadline_ts(window.get("room_after"))
-        if (shown and window.get("limit_usd") == float(get_consciousness_daily_usd())
-                and (room is None or now <= room.timestamp())):
+        if shown and self._stands(window, now):
             if now - read_at < ALLOWANCE_VIEW_TTL_SEC:
                 return window
             if behind and window.get("status") != STATUS_UNKNOWN:  # an unread ledger has no last numbers
@@ -1086,16 +1083,25 @@ class BackgroundConsciousness:
                 return window
         return self._read_allowance(now)
 
+    @staticmethod
+    def _stands(window: Dict[str, Any], now: float) -> bool:
+        """Whether ``window`` is still the day's: under the limit it was read for, until its own ``room_after``, the one
+        instant at which rows that leave turn its verdict."""
+        room = parse_deadline_ts(window.get("room_after"))
+        return (window.get("limit_usd") == float(get_consciousness_daily_usd())
+                and (room is None or now <= room.timestamp()))
+
     def _read_allowance(self, now: float, *, admits: bool = False) -> Dict[str, Any]:
         """One read of the window, kept for the status from the moment it ENDED, so a long read is reused like a short
         one. A wake's (``admits``) is exact and carries no display forecast, which only a spent day has: that one is
-        not shown. A status read that began before another landed is not kept: it never covers a wake's later check."""
+        not shown. A status read that began before another landed is kept only where that one no longer stands: it
+        never covers a wake's later check."""
         held, started = self._allowance, time.monotonic()
         try:
             window = allowance_window(self._drive_root, now=now, allow_stale=not admits, **({} if admits else {"forecast": True}))
         except Exception as exc:  # the reader types every failure; this is the last net
             window = {"status": STATUS_UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}
-        if admits or self._allowance is held:
+        if admits or self._allowance is held or not self._stands(self._allowance[1], now):
             self._allowance = (now + time.monotonic() - started, window,
                                not admits or window.get("status") == STATUS_AVAILABLE)
         return window
