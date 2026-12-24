@@ -2,9 +2,9 @@
 
 The standard opener looks a proxy up in the environment and the system for every address, 127.0.0.1 included: a healthy
 server beside its launcher, command line or skill process stayed out of reach, or a proxy's own answer passed for it.
-``open_url`` takes the same request and raises the same errors; every hop chooses its own way. ``NO_PROXY`` in the
-environment would not do instead: child processes inherit it, and on macOS and Windows any proxy variable hides the
-system's proxy settings from every other request.
+``open_url`` takes the same request and raises the same errors; after a redirect the new address is judged again.
+``NO_PROXY`` in the environment would not do instead: child processes inherit it, and on macOS and Windows any proxy
+variable hides the system's proxy settings from every other request.
 """
 from __future__ import annotations
 
