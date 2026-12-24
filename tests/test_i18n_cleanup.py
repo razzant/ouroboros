@@ -8,6 +8,7 @@ import pathlib
 import pytest
 
 from ouroboros import i18n_cleanup as cleanup, i18n_memory as memory, ui_translation as gen
+from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
 
 SAMPLE = json.loads((pathlib.Path(__file__).parent / "fixtures" / "ui_dictionary_7_14_8.json").read_text(encoding="utf-8"))
 STRANGERS = {"alice@private.test", "Use alice@private.test in rotation", "alice{n}@private.test", "openai/gpt-quill",
@@ -35,8 +36,13 @@ def test_an_entry_stays_when_the_program_itself_says_every_piece_of_it(ours):
     for label in ("Settings", "Out of rotation", "{n1} of {n2} in rotation", "New task in {name}", "Built in · Official",
                   "Consciousness per 24 hours", "Consciousness per {n} hours", "code:MyApp.Title", "code:task.headline.done"):
         assert ours(label, {}), label
-    for stranger in (*STRANGERS, "$38 of $200", "58% used · resets in 1d", "Alice", "Ian", "Work laptop of Alice", "Alice Quill · Official", "code:Private Alice", "Next up: alice{n}"):
+    for stranger in (*STRANGERS, "$38 of $200", "58% used · resets in 1d", "Alice", "Ian", "Work laptop of Alice", "Alice Quill · Official", "code:Private Alice",
+                     "Next up: alice{n}", "code:Alice", "code:alice@private.test", "14:05"):
         assert not ours(stranger, {}), stranger
+    # What a bundled skill says it is for, also where its manifest writes that in quotes.
+    for skill in ("consilium", "telegram"):
+        manifest = parse_skill_manifest_text((cleanup._REPO / "skills" / skill / "SKILL.md").read_text(encoding="utf-8"))
+        assert ours(manifest.description, {}), skill
     # A name that spells a word of the interface cannot be told from it, and says no more than the interface does.
     assert ours("Main", {}) and ours("Fix the calendar", {"context": memory.HOST_TEMPLATE_CONTEXT})
 
@@ -74,6 +80,11 @@ def test_a_dictionary_an_older_version_wrote_after_a_rollback_is_cleaned_again(o
     cleanup.run(old, lambda *_: None)
     doc = memory.load_memory(old, "ru")
     assert "alice@private.test" not in doc["entries"] and doc["cleaned"]["removed"] == 1 and cleanup.waiting(old) == []
+    # An older version that added a label alone leaves nothing to take out: the last date and count still stand beside Export.
+    path.write_text(json.dumps({**doc, "revision": doc["revision"] + 1}, ensure_ascii=False), encoding="utf-8")
+    cleanup.run(old, lambda *_: None)
+    again = memory.load_memory(old, "ru")["cleaned"]
+    assert cleanup.waiting(old) == [] and (again["at"], again["removed"]) == (doc["cleaned"]["at"], 1)
 
 
 def test_a_new_dictionary_needs_no_cleaning_and_a_broken_one_is_left_as_it_is(tmp_path, monkeypatch):

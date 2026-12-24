@@ -11,7 +11,7 @@
 import { apiClient } from './api_client.js';
 import { settingsSection } from './settings_controls.js';
 import { showToast } from './toast.js';
-import { applyPayload, asWritten, currentLanguage, currentPayload, englishTag, fmt, isEnglish, localeDirection, pendingBootRead, pluralSelectMap, setLanguage, tr, tx } from './i18n.js';
+import { applyPayload, currentLanguage, currentPayload, englishTag, fmt, isEnglish, localeDirection, pendingBootRead, pluralSelectMap, setLanguage, tr } from './i18n.js';
 
 export const OTHER_VALUE = '__other__';
 export const ENGLISH_VALUE = 'en';
@@ -160,8 +160,8 @@ export function earlierExportNote(payload, exportedSince = '', now = Date.now())
     const { at = '', removed = 0 } = payload?.cleaned || {};
     const day = Date.parse(at);
     return removed > 0 && now - day < NOTE_MS && exportedSince !== at
-        ? fmt('A file exported before {date} may hold names, addresses and amounts from your screens. Export again before you share one.',
-            { date: tx(new Date(day).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })) }) : '';
+        ? fmt('A file exported before this update ({date}) may hold names, addresses and amounts from your screens. Export again before you share one.',
+            { date: { own: new Date(day).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) } }) : '';
 }
 
 /** The status line under the control, pure. */
@@ -386,7 +386,8 @@ export function bindLanguageSettings(page, {
             toast(fmt('Imported {added} new and replaced {replaced} translations.', { added: result?.result?.added ?? 0, replaced: result?.result?.replaced ?? 0 }), 'success');
             await reload();
         } catch (error) {
-            toast(asWritten(error?.body?.error || error?.message || '') || 'The file is not a valid translation memory.', 'error');  // it may quote the file
+            const said = error?.body?.error || error?.message;  // it may quote the file
+            toast(said || 'The file is not a valid translation memory.', 'error', { translate: !said });
         } finally {
             if (importFile) importFile.value = '';
         }

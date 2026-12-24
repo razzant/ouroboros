@@ -24,7 +24,8 @@ _REPO = pathlib.Path(__file__).resolve().parents[1]
 _INTERFACE = ("web/*.html", "web/*.js", "web/modules/**/*.js", "skills/**/*.js", "skills/**/*.py", "skills/**/*.html", "skills/*/SKILL.md")
 _LITERALS = tuple(re.compile(pattern, re.S) for pattern in (
     r"'((?:[^'\\\n]|\\.)+)'", r'"((?:[^"\\\n]|\\.)+)"', r"`((?:[^`\\]|\\.)+)`", r">([^<>]+)<"))
-_MANIFEST = (re.compile(r"^[ -]*\w+: +([^\s'\"\[{|>].*)$", re.M),)  # a skill's name and purpose, as its card shows them
+_MANIFEST = (re.compile(r"^[ -]*\w+: +[\"']?([^\s'\"\[{|>].*?)[\"']?$", re.M),)  # a skill's name and purpose, as its card shows them
+_CODE = re.compile(r"[\w-]+(?:\.[\w-]+)+")  # the name of a row of a closed table: `chat.copy_code`
 _SURE = frozenset({"Settings", "Cancel", "Save"})  # labels every version of the page spells: without them the files are not the page's
 _ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\(.)", re.S)
 # What parts a sentence into the pieces its source spells: a slot, markup and the dot between facts.
@@ -65,11 +66,12 @@ def own_words() -> Callable[[str, Dict[str, Any]], bool]:
     def ours(key: str, entry: Dict[str, Any]) -> bool:
         if key in catalog or entry.get("context") == memory.HOST_TEMPLATE_CONTEXT or entry.get("host_template"):
             return True
-        if memory.is_code_key(key):  # a code names a row of a closed table; a sentence used as one is read as the sentence
+        if memory.is_code_key(key):  # what an older version said under a code of its own words is read as those words
             key = key[len(memory.CODE_PREFIX):]
-            if not re.search(r"\s", key):
+            if _CODE.fullmatch(key):
                 return True
-        return _pieces(memory.split_scope(key)[0]) <= words
+        said = _pieces(memory.split_scope(key)[0])
+        return bool(said) and said <= words
     return ours
 
 
@@ -86,7 +88,9 @@ def clean(doc: Dict[str, Any], ours: Callable[[str, Dict[str, Any]], bool]) -> D
         gone = [key for key, entry in doc["entries"].items() if entry.get("provenance") == "generated" and not ours(key, entry)]
         for key in gone:
             del doc["entries"][key]
-        doc[MARK] = {"at": utc_now_iso(), "removed": len(gone) + len(doc.get("refused") or {}), "revision": doc["revision"]}
+        removed, before = len(gone) + len(doc.get("refused") or {}), doc.get(MARK) or {}
+        # A second cleaning that finds nothing leaves the first one's date and count to the line beside Export.
+        doc[MARK] = {**(before if before.get("removed") and not removed else {"at": utc_now_iso(), "removed": removed}), "revision": doc["revision"]}
         doc["refused"] = {}
     return doc
 

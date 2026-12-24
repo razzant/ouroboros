@@ -6,7 +6,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { bindLanguageSettings, describeStatus, earlierExportNote, languageBlockHtml, languageOptions, ENGLISH_VALUE, OTHER_VALUE } from '../modules/settings_language.js';
-import { pendingMisses, tx } from '../modules/i18n.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -266,7 +265,7 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     const client = fakeClient({ ...ENGLISH, language: 'ru', english: false, chosen: true, profile: { label: 'Русский' }, stats: { entries: 10, pending: 0 } });
     const toasts = [];
     const opened = [];
-    bindLanguageSettings(p.doc, { client, toast: (m, k) => toasts.push([m, k]), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
+    bindLanguageSettings(p.doc, { client, toast: (...said) => toasts.push(said), navigatorLanguages: [], openUrl: (url) => opened.push(url) });
     await settle();
     assert.equal(p.status.textContent, 'Русский: 10 translated');
 
@@ -287,8 +286,8 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     p.importFile.fire('change');
     await settle();
     assert.equal(toasts.at(-1)[1], 'error');
-    assert.match(tx(toasts.at(-1)[0]), /not json/);
-    assert.deepEqual(pendingMisses().filter((key) => /not json/.test(key)), [], 'a refusal may quote the file: it is never asked for');
+    assert.match(toasts.at(-1)[0], /not json/);
+    assert.deepEqual(toasts.at(-1)[2], { translate: false }, 'a refusal may quote the file: it is never asked for');
 
     p.exportButton.fire('click');
     assert.deepEqual(opened, ['/api/ui/i18n/export?language=ru']);
@@ -349,7 +348,7 @@ for (const oldEntry of [true, false]) {
 
 test('a dictionary that lost names and amounts asks for a new export once, in this browser, and only then', () => withDocument(async () => {
     const at = new Date(Date.now() - 864e5).toISOString(), day = new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-    const note = new RegExp(`^A file exported before ${day} may hold names, addresses and amounts from your screens\\. Export again`);
+    const note = new RegExp(`^A file exported before this update \\(${day}\\) may hold names, addresses and amounts from your screens\\. Export again`);
     const cleaned = { cleaned: { at, removed: 7 } }, days = (n) => Date.parse(at) + n * 864e5;
     assert.match(earlierExportNote(cleaned, '', days(29)), note);
     assert.equal(earlierExportNote(cleaned, '', days(31)), '', 'the line goes by itself after a month');
