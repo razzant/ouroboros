@@ -12,6 +12,7 @@ import pytest
 import supervisor.git_ops as git_ops
 import supervisor.update_merge as update_merge
 from ouroboros.dialogue_store import THREAD_FORMAT
+from tests._file_tools import repo_write
 
 
 def _git(repo, *args):
@@ -615,7 +616,6 @@ def test_managed_update_tool_gate_fails_closed_when_state_is_unavailable(monkeyp
 
 
 def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, monkeypatch):
-    from ouroboros.tools import git as git_tool
     from ouroboros.tools.registry import ToolContext
 
     repo, head = _init_repo(tmp_path)
@@ -627,7 +627,7 @@ def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, mo
     }
     metadata = _authority_metadata(tx_data)
     update_merge.write_update_tx(tx_data)
-    monkeypatch.setattr(git_tool, "_current_runtime_mode", lambda: "advanced")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
 
     authorized = ToolContext(
         repo_dir=repo,
@@ -641,8 +641,8 @@ def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, mo
         task_id="unrelated-task",
     )
 
-    result = git_tool._repo_write(authorized, path="BIBLE.md", content="reconciled\n")
-    blocked = git_tool._repo_write(other, path="BIBLE.md", content="unrelated\n")
+    result = repo_write(authorized, path="BIBLE.md", content="reconciled\n")
+    blocked = repo_write(other, path="BIBLE.md", content="unrelated\n")
 
     assert "Written 1 file" in result
     assert (repo / "BIBLE.md").read_text(encoding="utf-8") == "reconciled\n"

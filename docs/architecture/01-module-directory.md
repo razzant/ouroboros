@@ -548,7 +548,7 @@ ouroboros/ — agent core and shared runtime (§6)
     registry_core.py, registry_guards.py, registry_guard_process.py, tool_context.py — load/dispatch, capability/resource/update/skill guards, process admission, `ToolContext`/`BrowserState` (contracts/tool_context.py) (§6 Safety and runtime mode)
     core.py — `read_file`, `list_files`, `write_file`, `edit_text`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `search_code`, `escalate`, `forward_to_worker`
     cards.py — `show_card` (stored before `send_card`; §4)
-    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), delegated action/runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
+    core_file_tools.py, core_secret_paths.py, core_artifacts.py — file reads/lists (opt-in bounded tree), where a file tool may write and runtime-secret helpers, human artifact delivery (§6 Credential mutation and diagnostic redaction)
     core_task_mail.py — `forward_to_worker` mailbox delivery; `ended_work_facts` also serves `tell_task`
     secret_hitl.py — `showSecretHitl` (§11.1)
     shell.py — `run_command`/`run_script` (§9)
@@ -591,7 +591,7 @@ ouroboros/ — agent core and shared runtime (§6)
     owner_delivery.py — live/sticky `pending_events`, room and stored-file receipts
     recent_tasks.py — read-only context recovery
     query_code.py — `query_code` (Code navigation)
-    edit_ops.py — `apply_patch`/`edit_batch` syntax/diff backing `write_file`, diff pulse
+    edit_ops.py — `edit_text`/`edit_batch` counted replacements and `apply_patch`; landing and receipts shared with `write_file` in `git_repo_edit.py`
     verify.py — `verify_and_record`: guarded checks and verification receipts (§6 Tool capability and execution)
     services.py, kept_service_outputs.py — background services, outside-stop capture (§9)
     git_pr.py — five non-core PR tools

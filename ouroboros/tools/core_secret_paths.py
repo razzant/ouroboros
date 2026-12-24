@@ -1,7 +1,8 @@
-"""Retained runtime-control command policy, restricted action identity and the peer state exclusion.
+"""Where a file tool may write, the peer state exclusion it shares with readers, and restricted action identity.
 
-File readers do not use credential shapes or helper-only exclusions; with the
-writers they share Files' peer state exclusion (``peer_state_refusal``). The
+``write_block_reason`` is the one rule every writing tool asks about a resolved
+target. File readers do not use credential shapes or helper-only exclusions; with
+the writers they share Files' peer state exclusion (``peer_state_refusal``). The
 runtime target predicates below serve the existing shell-control policy;
 the profile predicate also serves browser actions and origin delegation.
 """
@@ -12,10 +13,16 @@ import contextlib
 import pathlib
 import posixpath
 import stat
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_OWNER_STATE_FILENAMES as _SKILL_OWNER_STATE_FILENAMES,
+    SKILL_PAYLOAD_ALL_BUCKETS,
+    SKILL_PAYLOAD_BUCKETS,
+    SKILL_PAYLOAD_CONTROL_DIRNAMES,
+    SKILL_PAYLOAD_CONTROL_FILENAMES,
+    is_skill_control_plane_path,
+    is_skill_create_typo,
     is_skill_owner_state_alias,
     is_skill_owner_state_target as _is_skill_owner_state_target,
 )
@@ -214,6 +221,159 @@ def peer_state_edit_block(ctx: ToolContext, binding: Any, path: str) -> str:
                         if normalized and not pathlib.Path(normalized).is_absolute():
                             candidates.append(base_path / normalized)
     return _PEER_STATE_WRITE_REASON if peer_state_refusal(ctx, roots, write=True)(*candidates) else ""
+
+
+def _binding_skill_control_plane_path(binding: Any) -> bool:
+    """Apply the payload-sidecar vocabulary to a selected skill, wherever its payload physically lies. A person's own
+    ``node_modules`` or ``__pycache__`` under another root is no skill provenance."""
+    if not binding.skill_name:
+        return False
+    try:
+        relative = binding.target_path.relative_to(binding.base_path)
+    except ValueError:
+        return False
+    lowered = tuple(part.lower() for part in relative.parts)
+    return bool(
+        (lowered and lowered[-1] in SKILL_PAYLOAD_CONTROL_FILENAMES)
+        or any(part in SKILL_PAYLOAD_CONTROL_DIRNAMES for part in lowered)
+    )
+
+
+def _skill_payload_parts(target: pathlib.Path, data_root: pathlib.Path) -> tuple[str, pathlib.Path] | None:
+    """Return ``(bucket, payload_root)`` for a resolved data/skills payload path."""
+    try:
+        parts = target.relative_to(data_root).parts
+    except ValueError:
+        return None
+    if len(parts) < 3 or parts[0].lower() != "skills" or parts[1].lower() not in SKILL_PAYLOAD_ALL_BUCKETS:
+        return None
+    return parts[1].lower(), data_root / "skills" / parts[1] / parts[2]
+
+
+def _native_payload_block_reason(target: pathlib.Path, data_root: pathlib.Path) -> str:
+    bucket, payload_root = _skill_payload_parts(target, data_root) or ("", data_root)
+    if bucket != "native":
+        return ""
+    if (payload_root / ".seed-origin").is_file():
+        return ("launcher-seeded data/skills/native/<skill>/ payloads are "
+                "read/review only; edit their seed via root=system_repo")
+    if not payload_root.is_dir():
+        return ("data/skills/native/<skill>/ is not a user-managed payload yet; "
+                "create new skills under data/skills/external/<skill>/")
+    return ""
+
+
+def _is_workspace_executor_control_state_path(target: pathlib.Path, data_root: pathlib.Path) -> bool:
+    try:
+        rel_parts = pathlib.Path(target).resolve(strict=False).relative_to(
+            pathlib.Path(data_root).resolve(strict=False)
+        ).parts
+    except (OSError, ValueError):
+        return False
+    lowered = [str(part).casefold() for part in rel_parts]
+    return "state" in lowered and "workspace_executor_processes" in lowered
+
+
+def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: str = "write") -> str:
+    """Why no file tool writes ``binding``'s resolved target, or "".
+
+    The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask about every target of a call
+    before its first write (``operation="delete"`` for a patch's deletion). It judges the physical target the write
+    will use, never a different spelling of it. Cyber Pro keeps only the caller's own protected artifacts and the task store's
+    returned files."""
+    from ouroboros.artifacts import artifact_store_path_block_reason
+    from ouroboros.config import SETTINGS_PATH, get_runtime_mode
+    from ouroboros.project_facts import project_store_access_block
+    from ouroboros.protected_artifacts import block_reason_for_path
+    from ouroboros.runtime_mode_policy import (
+        is_protected_runtime_path, mode_allows_protected_write, mode_has_unrestricted_agency,
+        normalize_repo_path, protected_write_block_message,
+    )
+    from ouroboros.settings_launch_inputs import settings_control_path
+    from ouroboros.tools.tool_resolution import body_relative_path
+    from ouroboros.workspace_copies import is_system_copy
+
+    target, root = binding.target_path, binding.root
+    data_root = pathlib.Path(binding.state_drive_root).resolve(strict=False)
+    mode = get_runtime_mode()
+    cyber = mode_has_unrestricted_agency(mode)
+    if reason := block_reason_for_path(ctx, target, operation, binding):
+        return f"protected artifact path blocked: {reason}"
+    if (body_path := body_relative_path(ctx, binding, own_body_copy=is_system_copy(ctx))) is not None:
+        relative = normalize_repo_path(body_path)
+        from ouroboros.tools.registry import _authorized_managed_update_resolver
+
+        if (is_protected_runtime_path(relative) and not mode_allows_protected_write(mode)
+                and not _authorized_managed_update_resolver(ctx)):
+            return protected_write_block_message(
+                path=relative, runtime_mode=mode, action=binding.operation if operation == "write" else operation)
+    if reason := peer_state_edit_block(ctx, binding, path):
+        return reason
+    if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
+        if owner_path != pathlib.Path(SETTINGS_PATH).expanduser():
+            return f"{owner_path.name} is owner-edited control-plane state"
+        return (f"{owner_path.name} is owner-edited control-plane state. Save a setting through /api/settings, declaring "
+                "headers X-Ouroboros-Actor: ouroboros and X-Ouroboros-Task-Id: <your task id>; its answer names what "
+                "changed and what stays the owner's own choice in Settings")
+    if root in {"active_workspace", "system_repo"} and not binding.skill_name:
+        return ""
+    # The shared reservation applies its own mode rule.
+    if root == "artifact_store" and (reason := artifact_store_path_block_reason(target, base_path=binding.base_path)):
+        return f"artifact_store path blocked: {reason}"
+    if not cyber:
+        if reason := _native_payload_block_reason(target, data_root):
+            return reason
+        if _binding_skill_control_plane_path(binding) or is_skill_control_plane_path(target, data_root):
+            return ("marketplace provenance, launcher seed and self-authored markers (.clawhub.json, .ouroboroshub.json, "
+                    "SKILL.openclaw.md, .seed-origin, .self_authored.json), skill review, enablement and grants are "
+                    "owner/review controlled. Edit the payload's own files under data/skills/ and use skill_review, the "
+                    "Skills UI toggle or the grant flow")
+        if is_skill_owner_state_alias(target, data_root):
+            return "this file is another name of a skill's review, enablement or grant state"
+        if any(_is_workspace_executor_control_state_path(target, item) for item in runtime_data_roots(ctx)):
+            return ("workspace executor process records are owner/runtime control-plane state; use process and service "
+                    "lifecycle tools instead of writing state/workspace_executor_processes directly")
+        if root == "runtime_data" and not binding.skill_name and (  # a skill's own ``projects/`` folder is no store
+                block := project_store_access_block(target.relative_to(binding.base_path).as_posix()
+                                                    if target.is_relative_to(binding.base_path) else path)):
+            return block
+    return ""
+
+
+def new_skill_targets(bindings: Iterable[Any]) -> list[Any]:
+    """The targets with which a call begins a new external skill: its root manifest, where no payload stands yet."""
+    return [item for item in bindings
+            if item.source == "external" and not item.base_path.exists() and not is_skill_create_typo(
+                payload_root=item.base_path, bucket="external",
+                rel_within_payload=item.target_path.relative_to(item.base_path).as_posix())]
+
+
+def missing_payload_answer(ctx: ToolContext, bindings: Iterable[Any]) -> tuple[str, str]:
+    """``(refusal, note)`` of a call that writes into a skill payload nobody has begun and that it does not begin itself.
+
+    Asked once per call, before its first write. A misspelled name would quietly become a new folder, so the call is
+    asked for the right one; on Cyber Pro the work decides for itself, and its result says what the call began."""
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+
+    bindings = list(bindings)
+    begun = {item.base_path for item in new_skill_targets(bindings)}
+    missing = next((item for item in bindings if item.source in SKILL_PAYLOAD_BUCKETS
+                    and item.base_path not in begun and not item.base_path.exists()), None)
+    if missing is None:
+        return "", ""
+    name = f"skills/{missing.source}/{missing.skill_name}"
+    if mode_has_unrestricted_agency(get_runtime_mode()):
+        return "", (f"⚠️ {name} did not exist: this call began a folder there. A new skill is a folder of skills/external "
+                    "with its manifest (SKILL.md/skill.json) at the root")
+    return (f"skill payload not found: {name}. Use an existing skill, or begin a new one with its manifest alone "
+            f"(write_file root='skill_payload', bucket='external', skill_name='{missing.skill_name}', path='SKILL.md') "
+            "and write its other files after it"), ""
+
+
+def tagged_refusal(tag: str, reason: str) -> str:
+    """A refusal in the calling tool's own words, unless the rule that gave it already speaks under its own code."""
+    return f"{'' if reason.startswith('⚠️ ') else f'⚠️ {tag}: '}{reason.rstrip('.')}."
 
 
 def is_runtime_secret_target(
