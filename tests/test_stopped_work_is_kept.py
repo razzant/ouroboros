@@ -159,7 +159,8 @@ def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_park
     assert order == ["helper", "lead", "deeper", "parked"]
 
 
-def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_path_factory, monkeypatch):
+@pytest.mark.parametrize("own_stop", [False, True], ids=["with-the-tree", "stopped-itself-a-moment-before"])
+def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_path_factory, monkeypatch, own_stop):
     """The running root ends first. The watchdog then saw nobody alive and told the tree's one summary, for good, with the
     helper "running" and unsaved, while its folder was still being read."""
     from supervisor import ended_work_helpers, task_lifecycle, task_reaper
@@ -182,6 +183,8 @@ def test_a_second_pass_waits_for_a_helper_that_is_still_being_saved(env, tmp_pat
         return save(q, task, task_id, **kwargs)
 
     monkeypatch.setattr(ended_work_helpers, "save_before_stop", interrupted)
+    if own_stop:
+        _stop(env)
     ci.request_cancel(env.root, "lead", scope=ci.SCOPE_CASCADE, source="http_cascade", requested_by="owner")
     assert env.q.cancel_task_by_id("lead") is True and passes == [{"lead": env.q.CANCEL_FAILED}]
     told = load_task_result(env.root, "lead")["cancel_receipt"]["children"]
