@@ -886,6 +886,10 @@ test('Voice and calls says the saved choices and opens the form of whoever regis
         store: talking, forms: [{ skill: 'some_call_skill' }, { skill: 'whisper-voice' }], title,
     });
     assert.deepEqual([facts.dictation, facts.readAloud], ['Whisper', 'Milena · This device']);
+    // A person names a voice of their own: the word beside it is translated, the name is never asked for.
+    const own = overlaid(() => `<p>${voiceFacts({ speech: hub({ voice: 'milena', reader: { key: 'device:tts', label: 'This device', available: true,
+        impl: { voices: () => voices } } }), store: store([]), forms: [], title }).readAloud}</p>`, { ...RUSSIAN, entries: { 'This device': { text: 'Это устройство' } } });
+    assert.deepEqual([own.page.textContent, own.asked], ['Milena · Это устройство', []]);
     assert.deepEqual(facts.calls, [{ skill: 'some_call_skill', name: 'Calls (beta)' }],
         'one door per skill that registered a live conversation and a form, named by the form\'s own title');
     assert.deepEqual(voiceFacts({ speech: hub({}), store: talking, forms: [], title }).calls, [], 'no form known, no door to open');

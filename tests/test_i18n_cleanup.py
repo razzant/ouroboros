@@ -125,6 +125,18 @@ def test_what_an_older_version_queued_after_a_rollback_is_judged_before_it_is_bo
     assert cleanup.waiting(old) == []
 
 
+def test_an_older_queue_is_judged_also_when_its_dictionary_is_gone_or_damaged(old, ours, monkeypatch):
+    monkeypatch.setattr(cleanup, "own_words", lambda: ours)
+    path, queue = memory.memory_path(old, "ru"), memory.pending_path(old, "ru")
+    for dictionary in (None, "{"):
+        path.unlink() if dictionary is None else path.write_text(dictionary, encoding="utf-8")
+        queue.write_text(json.dumps(SAMPLE["queue"]), encoding="utf-8")
+        assert cleanup.waiting(old) == ["ru"]
+        cleanup.run(old, lambda *_: pytest.fail("there is no dictionary to change"))
+        assert set(json.loads(queue.read_text(encoding="utf-8"))["items"]) == {"Close", "code:task.headline.warn"}
+        assert cleanup.waiting(old) == [] and (path.read_text(encoding="utf-8") if path.exists() else None) == dictionary
+
+
 def test_an_english_interface_cleans_the_dictionary_of_a_language_used_before(old, ours, monkeypatch):
     monkeypatch.setattr(cleanup, "own_words", lambda: ours)
     monkeypatch.setattr(gen, "_WORKER", gen._Worker())

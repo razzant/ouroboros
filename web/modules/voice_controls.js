@@ -264,7 +264,7 @@ export function bindVoiceControls({ composer, speech = getSpeech(), notice = (te
             if (!provider) return;
             const mic = button(doc, { className: 'voice-btn voice-mic ui-hit-area', label: tr('voice.dictate', 'Dictate'), icon: 'mic',
                 onPress: record });
-            mic.title = fmt('Dictate · {line}', { line: provider.destinationLabel });
+            mic.title = fmt('Dictate · {line}', { line: { own: provider.destinationLabel } });
             const more = button(doc, { className: 'voice-btn voice-chevron', label: tr('voice.menu.open', 'Dictation engine'),
                 icon: 'chevron', onPress: () => openMenu(more) });
             more.setAttribute('aria-haspopup', 'menu');

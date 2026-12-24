@@ -5,21 +5,24 @@
  */
 import { apiClient, fetchJson, jsonPost } from './api_client.js';
 import { getContributions } from './contributions.js';
+import { fmt } from './i18n.js';
 import { captureAvailability, captureReason, isLoopback } from './media_capture.js';
 import { recordingFormat } from './voice_recorder.js';
 
 export function destinationLabel(destination, location = globalThis.location) {
     if (destination === 'device') return 'On this device';
     if (destination === 'host') return isLoopback(location?.hostname) ? 'On this computer'
-        : `On your Ouroboros server (${location?.host || location?.hostname || 'unknown host'})`;
+        : fmt('On your Ouroboros server ({host})', { host: location?.host || location?.hostname || { own: 'unknown host' } });
     if (destination?.startsWith('vendor:')) return `Goes to ${destination.slice(7)}`;
     return 'Audio destination unavailable';
 }
 
 export const voiceDestination = voice => voice?.local === true ? 'On this device' : 'Online voice';
 
+const stopped = (error) => ({ ok: false, code: 'fault', reason: fmt('The engine\'s page module stopped in this window: {error}.', { error: String(error) }) });
+
 function availability(provider, env) {
-    if (provider.fault) return { ok: false, code: 'fault', reason: String(provider.fault) };
+    if (provider.fault) return stopped(provider.fault);
     if (provider.runtime === 'server') {
         if (!provider.route_url) return { ok: false, code: 'missing_route' };
         if (provider.provides !== 'stt') return { ok: false, code: 'unsupported_runtime' };
@@ -36,7 +39,7 @@ function availability(provider, env) {
         if (!access.ok) return access;
     }
     try { return impl.available ? impl.available() : { ok: true }; }
-    catch (error) { return { ok: false, code: 'fault', reason: error.message }; }
+    catch (error) { return stopped(error.message); }
 }
 
 export function providerReason(code) {

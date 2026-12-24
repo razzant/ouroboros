@@ -35,6 +35,7 @@ import {
 } from '../modules/subagent_status_primitives.js';
 import { revealNewRow } from '../modules/ui_helpers.js';
 import { createAgentModelCatalog } from '../modules/agent_model_catalog.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { accessEditorDom, apiRow, sessionRow, setting } from './helpers/subagents_editor.js';
 
 const CONTRACT_FIXTURE = JSON.parse(fs.readFileSync(
@@ -71,6 +72,10 @@ test('canonical parser accepts object or JSON and refuses unknown saved fields',
     const unknown = parseAvailableSubagentsSetting({ ...setting(), surprise: true });
     assert.equal(unknown.setting, null);
     assert.match(unknown.error, /unknown field: surprise/);
+    // A damaged value may show a piece of itself in the parser's words: the sentence is asked for, never the piece.
+    const { page, asked } = overlaid(() => `<p>${parseAvailableSubagentsSetting('{"note": Alice}').error}</p>`);
+    assert.match(page.textContent, /^saved value is not valid JSON: .+/);
+    assert.deepEqual(asked, ['saved value is not valid JSON: {error}']);
 
     const rowUnknown = parseAvailableSubagentsSetting(setting([{ ...apiRow(), role: 'scout' }]));
     assert.equal(rowUnknown.setting, null);

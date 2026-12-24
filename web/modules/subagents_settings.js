@@ -150,11 +150,11 @@ export function parseAvailableSubagentsSetting(value) {
     let input = value;
     const refuse = (error) => ({ setting: null, error });
     if (typeof input === 'string') {
-        try { input = JSON.parse(input); } catch (error) { return refuse(`saved value is not valid JSON: ${error.message || error}`); }
+        try { input = JSON.parse(input); } catch (error) { return refuse(fmt('saved value is not valid JSON: {error}', { error: error.message || error })); }
     }
     if (!input || typeof input !== 'object' || Array.isArray(input)) return refuse('saved value must be an object');
     const settingUnknown = ownUnknownKeys(input, SETTING_KEYS);
-    if (settingUnknown.length) return refuse(`saved value has unknown field: ${settingUnknown[0]}`);
+    if (settingUnknown.length) return refuse(fmt('saved value has unknown field: {field}', { field: settingUnknown[0] }));
     if (typeof input.enabled !== 'boolean' || !Array.isArray(input.items)) return refuse('saved value needs a boolean enabled flag and an items list');
     if (input.items.length > MAX_AVAILABLE_SUBAGENTS) return refuse(`saved value has more than ${MAX_AVAILABLE_SUBAGENTS} rows`);
     const canonicalItems = [];

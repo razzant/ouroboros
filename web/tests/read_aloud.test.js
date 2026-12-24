@@ -201,6 +201,8 @@ test('the voice door is in the row menu only; its menu names each voice On this 
             ['menuitemradio', ['Milena', 'On this device · ru-RU'], 'false'],
             ['menuitemradio', ['Google русский', 'Online voice · ru-RU'], 'false'],
         ], 'never local unless the browser says so');
+        assert.deepEqual(items.map((item) => item.querySelector('.voice-menu-name').getAttribute('data-i18n-authored')), [null, '', ''],
+            'a voice\'s name is a person\'s own (a Personal Voice): it stays out of the dictionary');
         items.find((item) => item.querySelector('.voice-menu-name')?.textContent === 'Google русский').click();
         await Promise.resolve();
         assert.deepEqual(speech.chosenVoices, ['v-net']);

@@ -10,7 +10,7 @@ import {
     renderInstalledSkillCard, reviewSentence,
 } from '../modules/skill_card_renderer.js';
 import { blockingGrantItems, grantBlocks } from '../modules/utils.js';
-import { overlayPage } from './helpers/overlay_page.js';
+import { RUSSIAN, overlayPage, speak } from './helpers/overlay_page.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 
@@ -845,7 +845,7 @@ test('a card keeps every name, key, error and hash as written and asks for none 
     draw({ load_error: 'quill broke', enabled: true });
     draw({ review_status: 'blockers', review_gate: { executable_review: false }, review_findings: [{ verdict: 'FAIL', severity: 'critical', reason: 'quill is wrong.' }] });
     draw({ conflict: { code: 'skill_conflict', skills: ['quill_a'] } });
-    draw({ enabled: true, grants: { all_granted: false, missing_keys: ['QUILL_TOKEN'], missing_permissions: ['inject_chat'] } });
+    const wants = draw({ enabled: true, grants: { all_granted: false, missing_keys: ['QUILL_TOKEN'], missing_permissions: ['inject_chat'] } });
     draw({ content_hash: 'quillhash1234', review_status: 'pending', review_gate: { executable_review: false },
         skill_review: { current: { lifecycle_status: 'failed', content_hash: 'quillhash1234', terminal_reason: 'quill timed out' } } });
     draw({ health_regressed: true, last_known_good: { version: '7.1', sha: 'quillabcdef0' }, lifecycle_status: 'failed', lifecycle_kind: 'enable', lifecycle_error: 'quill failed' });
@@ -856,6 +856,8 @@ test('a card keeps every name, key, error and hash as written and asks for none 
         '{problems} First: “{finding}”', 'Uses the same tool names as {skills}. Turn one of them off to use the other.', 'Wants to use {keys}. Wants your permission to {permissions}.',
         'write into your chat', 'The review didn’t finish: {reason}', 'Skill review round {round} — snapshot {snapshot} (attempt {attempt})', 'Reason: {reason}',
         'Regression: was live at {version} ({sha}); broken after a code update.', 'Read findings']) assert.ok(asked.includes(key), `${key} is asked for`);
+    speak({ ...RUSSIAN, revision: 2, entries: { 'write into your chat': { text: 'писать в ваш чат' } } });
+    assert.match(page.read(wants).textContent, /Wants your permission to писать в ваш чат\./, 'one permission alone follows its translation too');
 });
 
 test('what the app or a hub publishes of a skill translates, and so does the app’s own name for its source; a purpose written here stands', (t) => {

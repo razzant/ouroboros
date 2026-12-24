@@ -113,11 +113,11 @@ def _queued_before(drive_root: pathlib.Path, tag: str) -> Dict[str, Dict[str, An
 
 
 def waiting(drive_root: pathlib.Path) -> List[str]:
-    """The languages on disk with something an older version wrote; a dictionary that cannot be read is left as it is."""
-    tags = [normalize_language_tag(path.stem) for path in sorted(memory.memory_dir(drive_root).glob("*.json"))
-            if not path.name.endswith(".pending.json")]
+    """The languages with something an older version wrote: in a dictionary that can be read (another is left as it is), or
+    in a queue, which the generator buys whatever became of its dictionary."""
+    tags = {normalize_language_tag(path.name.split(".")[0]) for path in memory.memory_dir(drive_root).glob("*.json")}
     docs = {tag: memory.cached_memory(drive_root, tag) for tag in tags if not is_english(tag)}
-    return [tag for tag, doc in docs.items() if doc is not None and not (settled(doc) and not _queued_before(drive_root, tag))]
+    return sorted(tag for tag, doc in docs.items() if (doc is not None and not settled(doc)) or _queued_before(drive_root, tag))
 
 
 def run(drive_root: pathlib.Path, announce: Callable[[str, int], Any]) -> None:
@@ -139,7 +139,8 @@ def run(drive_root: pathlib.Path, announce: Callable[[str, int], Any]) -> None:
                 continue
             if labels := [(key, {**row, "label": True}) for key, row in taken if ours(key, row)]:
                 memory.requeue_pending(drive_root, tag, labels)
-            if settled(memory.cached_memory(drive_root, tag) or {}):
+            doc = memory.cached_memory(drive_root, tag)
+            if doc is None or settled(doc):
                 continue
             doc = memory.update_memory(drive_root, tag, lambda current: clean(current, ours))
             log.info("interface dictionary %s: %s entries that are not the program's own words left it", tag, doc[MARK]["removed"])

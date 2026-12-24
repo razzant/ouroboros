@@ -316,7 +316,7 @@ function renderComponentBody(ctx, component, view, treePath, inheritedTarget = '
     if (type === 'map') {
         const markers = Array.isArray(component.markers) ? component.markers : [];
         const list = markers.length
-            ? `<ul class="widget-map-list">${markers.map((m) => `<li><strong>${escapeHtml(m.label || `${m.lat}, ${m.lon}`)}</strong>${m.popup ? ` — ${escapeHtml(m.popup)}` : ''}</li>`).join('')}</ul>`
+            ? `<ul class="widget-map-list" data-i18n-authored>${markers.map((m) => `<li><strong>${escapeHtml(m.label || `${m.lat}, ${m.lon}`)}</strong>${m.popup ? ` — ${escapeHtml(m.popup)}` : ''}</li>`).join('')}</ul>`
             : '<div class="muted">No map markers.</div>';
         return `<div class="widget-map" data-widget-map-config="${escapeHtml(JSON.stringify({ tiles_url: component.tiles_url, markers }))}">${list}</div>`;
     }

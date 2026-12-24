@@ -425,7 +425,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     // A role the deployment fixes: its model said in its place, no control to edit and nothing collected.
     const fixedGroupHtml = (slot) => `<section class="model-role-group" data-model-role-group="${escapeHtml(slot.slot)}" data-model-role-fixed>
         <div class="model-role-head"><h4>${escapeHtml(slot.label.replace(/ Model$/, ''))}</h4><span class="ui-chip skills-chip" data-tone="neutral">Set by your organization</span></div>
-        <p class="model-role-copy">${escapeHtml(parseModelSource(settings[slot.settingKey]).model || String(settings[slot.settingKey] || ''))}. Its administrator changes it.</p>
+        <p class="model-role-copy">${escapeHtml(fmt('{model}. Its administrator changes it.', { model: parseModelSource(settings[slot.settingKey]).model || String(settings[slot.settingKey] || '') }))}</p>
     </section>`;
 
     function rowHtml(row, index, total) {

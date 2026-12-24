@@ -9,6 +9,7 @@ import { apiClient, apiFetch } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { getContributions } from './contributions.js';
 import { mountDesktopShell } from './desktop_shell.js';
+import { saidMetaParts } from './harness_presentation.js';
 import { fmt } from './i18n.js';
 import { mountInterfaceSize } from './interface_size.js';
 import { getNotifier } from './notifications.js';
@@ -263,14 +264,14 @@ export function voiceFacts({ speech = getSpeech(), store = getContributions(), f
     const reader = speech.readAloud();
     let voices = [];
     try { voices = reader?.available ? reader.impl?.voices?.() || [] : []; } catch { voices = []; }
-    const voice = speech.voiceId();
+    const voice = voices.find((each) => each.id === speech.voiceId())?.label;
     const formed = new Set(forms.map((form) => form.skill));
     const talking = new Set(store.providers('conversation').map((item) => item.skill).filter((skill) => skill && formed.has(skill)));
     return {
         dictation: !engine.key ? 'Not chosen' : engine.label ? `${engine.label}${engine.available ? '' : ' · not ready here'}` : 'Chosen engine is not here',
         dictationNote: engine.key && !engine.available ? engine.reason || '' : '',
         readAloud: !reader ? 'No voice on this device' : !reader.available ? `${reader.label || 'Chosen engine'} · not ready here`
-            : `${voices.find((each) => each.id === voice)?.label || 'Automatic'}${reader.label ? ` · ${reader.label}` : ''}`,
+            : saidMetaParts([voice ? { raw: voice } : 'Automatic', reader.label]),
         readAloudNote: reader && !reader.available ? reader.reason || '' : '',
         calls: [...talking].map((skill) => ({ skill, name: title(skill) })),
     };
