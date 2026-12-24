@@ -78,7 +78,6 @@ _SCHEDULE_PRECALL = (
     "sessions/Continue may carry whole eligible linked rows",
     "First session start: persistent=owner's verbatim opt-in",
     "Owner picks computer",
-    "delegate_start(subagent_id=id,continue_from=run,prompt='') may redo work",
     "read the handoff",
 )
 
@@ -328,7 +327,7 @@ def test_nano_selected_schedule_lead_stands_without_other_delegation_leads(subte
             custom = next(tool["custom"]["description"] for tool in project_function_tools_to_openai_custom(schemas).wire_tools()
                           if tool["custom"]["name"] == "schedule_subagent")
             assert custom.startswith(" ".join(function["description"].split()) + "\n")
-            for condition in (*_SCHEDULE_PRECALL, "write_root or workspace_root (match if both), else new Git tree",
+            for condition in (*_SCHEDULE_PRECALL, "write_root or workspace_root (match if both), else my folder",
                               "Default native READ-ONLY", "no other writes or shell/review/runtime/skills",
                               "ACTING write_surface: self_worktree",
                               "configured access or access='readonly'", "private evidence-only copies"):

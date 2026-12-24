@@ -174,6 +174,31 @@ def test_matching_named_start_and_write_root_preserve_existing_external_surface(
     assert event["task_constraint"]["write_root"] == str(folder)
 
 
+@pytest.mark.parametrize("parent", ["with a folder", "without a folder"])
+def test_an_omitted_write_root_is_the_folder_its_description_names(start_registry, monkeypatch, tmp_path, parent):
+    """Omitted, a shared writer goes into the folder it starts in, else its parent's own; only a parent without a
+    folder gets a new shared Git tree. The words a caller reads before the call say so."""
+    from ouroboros.tools import control_delegation
+
+    registry, args, home, _repo, _data, _outside = start_registry
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
+    folder = home / "room"
+    folder.mkdir()
+    if parent == "with a folder":
+        registry._ctx.workspace_root, registry._ctx.workspace_mode = str(folder), "external"
+    result = registry.execute_result("schedule_subagent", {**args, "write_surface": "external_workspace"})
+    assert result.status == "ok", result.text
+    written = Path(registry._ctx.pending_events[-1]["task_constraint"]["write_root"])
+    if parent == "with a folder":
+        assert written == folder and not (tmp_path / "projects").exists()
+    else:
+        assert (written / ".git").exists() and tmp_path / "projects" in written.parents
+    said = registry.get_schema_by_name("schedule_subagent")["function"]["parameters"]["properties"]["write_root"]["description"]
+    assert "Omitted: workspace_root, else my own folder; work without a folder gets one new Git tree" in said
+
+
 @pytest.mark.parametrize("surface", ["read_only", "self_worktree"])
 def test_ignored_write_root_neither_refuses_nor_changes_named_start(start_registry, surface):
     registry, args, home, _repo, _data, _outside = start_registry
