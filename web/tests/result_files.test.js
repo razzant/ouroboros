@@ -277,7 +277,7 @@ test('a file left out of the result is named in the Files row, what tools leave 
     const record = { groupId: TASK, items: [] };
     const manifest = { kind: 'workspace_patch_manifest', name: 'workspace_patch.json', size: 10, status: 'ready',
         left_out: [...Array.from({ length: 9 }, (_, index) => ({ path: index ? `big${index}.bin` : 'a<b>.env', reason: 'why', ...(index === 1 && { files: 2 }) })),
-            { path: '**/__pycache__/', files: 40, reason: 'env/cache directory', tools: true }], left_out_total: 13 };
+            { path: '**/__pycache__/', files: 40, reason: 'env/cache directory', aside: true }], left_out_total: 13 };
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
     const html = render(record.items[0].resultArtifacts);
     assert.match(html, /Not included in the result: a&lt;b&gt;\.env, big1\.bin \(2 files\), .*big7\.bin, … 4 more<\/span>/);

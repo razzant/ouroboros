@@ -71,6 +71,9 @@ _LOCKFILE_MANIFESTS = {
 # A delegated copy's NEW files under its named evidence folder: retained beside the
 # capture by their owner (``subagent_integration_delegated.run_named_evidence``).
 NAMED_EVIDENCE_EXCLUSION = "named evidence, see the host's retention record"
+# Made for the moment, by the work or by its open database: a person misses neither.
+SCRATCH_EXCLUSION = "declared ephemeral scratch (v6.52.2)"
+WAL_INDEX_EXCLUSION = "SQLite WAL index (shared memory a database copy rebuilds from its log)"
 _TOP_LEVEL_STORE, _NESTED_STORE = "top-level env/cache directory: ", "env/cache directory segment: "
 _JUNK = "junk artifact: "
 _ENVIRONMENT_MARKS = ("pyvenv.cfg", "conda-meta/history")  # what venv, virtualenv and uv, and conda write into one
@@ -266,6 +269,8 @@ def legacy_manifest_mismatch(fresh: dict, saved: dict) -> bool:
 
 
 __all__ = [
+    "SCRATCH_EXCLUSION",
+    "WAL_INDEX_EXCLUSION",
     "NAMED_EVIDENCE_EXCLUSION",
     "_ANY_SEGMENT_EXCLUDE_DIRS",
     "_LOCKFILE_MANIFESTS",
@@ -434,10 +439,10 @@ def saved_file_paths(manifest):
 
 def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
     """What this capture left out by its rules, as a reader needs it named: each file with its reason, temporary files
-    of one kind in one folder as one row with their number (``files``), then what tools leave behind (``tools``: their
-    own folders, system files) one row for each kind, named by its place or, found in several, by its pattern. From the
-    reasons the capture recorded, whichever version wrote them: nothing is decided again. ``held``: files that came as
-    their own results."""
+    of one kind in one folder as one row with their number (``files``), then what no person looks for (``aside``): what
+    was made for the moment, and what tools leave behind (their own folders, system files), one row for each kind, named
+    by its place or, found in several, by its pattern. From the reasons the capture recorded, whichever version wrote
+    them: nothing is decided again. ``held``: files that came as their own results."""
     held, kinds = set(held), {}
     for key in ("sensitive_blocked", "untracked_excluded", "tracked_excluded"):
         for item in (manifest or {}).get(key) or ():
@@ -448,6 +453,7 @@ def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
             store = next((reason[len(prefix):] for prefix in (_TOP_LEVEL_STORE, _NESTED_STORE)
                           if reason.startswith(prefix)), "")
             name, kind, place = path.rsplit("/", 1)[-1], path, path
+            aside = bool(store) or reason in (SCRATCH_EXCLUSION, WAL_INDEX_EXCLUSION)
             if store:
                 at = f"/{path}".find(f"/{store}/")
                 kind, reason = f"**/{store}/", "env/cache directory"
@@ -455,16 +461,16 @@ def left_out_rows(manifest: Any, held: Iterable[str] = ()) -> List[dict]:
             elif reason.startswith(_JUNK):
                 reason = "junk artifact"
                 if name in _JUNK_NAMES:
-                    kind = f"**/{name}"
+                    kind, aside = f"**/{name}", True
                 elif name.endswith(_JUNK_SUFFIXES):
                     kind = f"{path[:-len(name)]}*{pathlib.PurePosixPath(name).suffix or name}"
-            row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": reason})
+            row = kinds.setdefault(kind, {"places": set(), "files": 0, "reason": reason, "aside": aside})
             row["places"].add(place)
             row["files"] += 1
     rows = [{"path": next(iter(row["places"])) if len(row["places"]) == 1 else kind, "reason": row["reason"],
-             **({"files": row["files"]} if row["files"] > 1 else {}), **({"tools": True} if kind.startswith("**/") else {})}
+             **({"files": row["files"]} if row["files"] > 1 else {}), **({"aside": True} if row["aside"] else {})}
             for kind, row in kinds.items()]
-    return sorted(rows, key=lambda row: "tools" in row)
+    return sorted(rows, key=lambda row: "aside" in row)
 
 
 def format_patch_exclusions(manifest: Any, carried=None, outcome: str = "retained", unstaged=()) -> str:

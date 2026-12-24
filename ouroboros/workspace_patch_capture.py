@@ -41,6 +41,8 @@ from ouroboros.headless_status import (
 )
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.workspace_patch_rules import (
+    SCRATCH_EXCLUSION,
+    WAL_INDEX_EXCLUSION,
     _INCIDENTAL_LOCKFILE_REASON, _LOCKFILE_METADATA_BYTES,
     _PATCH_EXCLUDE_RULES_VERSION,
     _PATCH_MAX_UNTRACKED_FILE_BYTES,
@@ -59,7 +61,7 @@ from ouroboros.workspace_patch_rules import (
 # imports this (headless is the lower-level module).
 SCRATCH_MANIFEST_NAME = ".scratch_manifest.json"
 _GIT_UNBORN_HEAD = "(unborn)"
-_LEFT_OUT_SHOWN = 50  # skipped files one stored result row names, beside every kind of thing tools leave behind
+_LEFT_OUT_SHOWN = 50  # skipped files one stored result row names, beside every kind of thing set aside
 _PATCH_FILE_REFERENCE_BYTES = 50 * 1024 * 1024
 
 
@@ -108,7 +110,7 @@ def write_workspace_patch_artifacts(
         return {"kind": "workspace_patch_manifest", "name": manifest_path.name, "path": str(manifest_path),
                 **stream_artifact_file(manifest_path), "workspace_root": str(root),
                 # The row a card, a parent and a client read names what stayed out; the manifest holds every file.
-                **({"left_out": [row for index, row in enumerate(left_out) if index < _LEFT_OUT_SHOWN or "tools" in row],
+                **({"left_out": [row for index, row in enumerate(left_out) if index < _LEFT_OUT_SHOWN or "aside" in row],
                     "left_out_total": len(left_out)} if left_out else {})}
 
     errors: List[Dict[str, Any]] = []
@@ -207,7 +209,7 @@ def write_workspace_patch_artifacts(
         root, binary_verdict_candidates(root, untracked, environments), warnings=diagnostics)
     for rel in untracked:
         if _is_declared_scratch(root, rel, *scratch):
-            excluded.append({"path": rel, "reason": "declared ephemeral scratch (v6.52.2)"})
+            excluded.append({"path": rel, "reason": SCRATCH_EXCLUSION})
             continue
         reason = untracked_capture_veto_reason(
             root, rel, file_outputs=file_output_paths, warnings=diagnostics, binary_verdicts=binary_verdicts,
@@ -909,7 +911,7 @@ def _wal_index_reason(root: pathlib.Path, rel: str) -> str:
     """A SQLite WAL index never enters a capture: no raw reader opens it (``store.is_wal_index``:
     its bytes are shared memory under the holders' locks), and a copy of its database rebuilds its
     own from the log at the first open. It is excluded before any read, the PEM head included."""
-    return "SQLite WAL index (shared memory a database copy rebuilds from its log)" if work_domain.is_wal_index(root / rel) else ""
+    return WAL_INDEX_EXCLUSION if work_domain.is_wal_index(root / rel) else ""
 
 
 def _untracked_blob_exclude_reason(root: pathlib.Path, rel: str, *, file_outputs: Optional[List[str]] = None,

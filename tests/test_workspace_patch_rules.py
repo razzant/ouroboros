@@ -224,9 +224,9 @@ def test_every_skipped_file_is_named_and_what_tools_leave_is_one_row_with_its_co
                  "**/__pycache__/ (2 files: env/cache directory)", ".DS_Store (junk artifact)", "export/orders.rdb (junk artifact)"):
         assert kind in said, kind
     [row] = [row for row in rows if row["kind"] == "workspace_patch_manifest"]
-    assert (len(row["left_out"]), row["left_out_total"]) == (53, 65)  # fifty of the files, every kind of tools' own
+    assert (len(row["left_out"]), row["left_out_total"]) == (53, 65)  # fifty of the files, every kind set aside
     assert {"path": "part00.env", "reason": "dotenv secret"} in row["left_out"]
-    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory", "tools": True} in row["left_out"]
+    assert {"path": "node_modules/", "files": 12, "reason": "env/cache directory", "aside": True} in row["left_out"]
 
 
 def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
@@ -245,6 +245,8 @@ def test_a_manifest_written_by_the_previous_rules_is_read_as_it_was_written():
     # A look-alike that version called junk keeps its own name: it is the very file a reader may be missing.
     held = {"untracked_excluded": [{"path": path, "reason": f"junk artifact: {path}"} for path in ("src/appendonlydir_a.py", "src/b_coverage.xml")]}
     assert [row["path"] for row in left_out_rows(held)] == ["src/appendonlydir_a.py", "src/b_coverage.xml"]
+    probe = {"untracked_excluded": [{"path": "probe.py", "reason": "declared ephemeral scratch (v6.52.2)"}]}
+    assert left_out_rows(probe) == [{"path": "probe.py", "reason": "declared ephemeral scratch (v6.52.2)", "aside": True}]
 
 
 @pytest.mark.parametrize("name,kept", [

@@ -178,10 +178,10 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// What the host left out of the result by its rules. The person hears of files; what tools leave behind (their
-// folders, system files) stays in the reply and in the manifest.
+// What the host left out of the result by its rules. The person hears of files; what was made for the moment or left
+// behind by tools (`aside`) stays in the reply and in the manifest.
 function leftOutHtml({ rows, total }) {
-    const files = rows.filter((row) => !row.tools);
+    const files = rows.filter((row) => !row.aside);
     const name = (row) => artifactNameText(String(row.path)) + (row.files ? ` (${fileCountText(row.files)})` : '');
     if (!files.length) return '';
     const names = files.slice(0, RESULT_FILE_ROWS).map(name);
