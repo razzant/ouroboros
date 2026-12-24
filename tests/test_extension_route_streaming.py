@@ -11,6 +11,7 @@ from ouroboros import extension_loader
 from ouroboros.extension_process_runner import dispatch_extension_route_subprocess
 from tests._shared import clean_extension_runtime_state
 from tests._starlette_forms import _BOUNDARY, _FORM, _READ
+from tests._extension_loader_shared import _add_own_copies_of_host_libraries, _imported_copies
 from tests.test_extension_loader import _prepare_extension, _add_fake_native_dep, _mark_isolated_deps_installed
 from tests.test_widget_stream_download_ui import widget_server as widget_server
 
@@ -24,9 +25,11 @@ def clean_runtime(monkeypatch):
 
 
 def prepare_route(tmp_path, plugin, *, name="stream_skill"):
+    """Every route here answers beside the skill's own copies of the program's libraries, whichever response it sends."""
     loaded, skills_root, drive_root = _prepare_extension(tmp_path, name, plugin,
         permissions=["route"], extra_frontmatter="dependencies:\n  - dummy_pkg\n")
     _add_fake_native_dep(loaded)
+    _add_own_copies_of_host_libraries(loaded)
     _mark_isolated_deps_installed(drive_root, loaded)
     assert extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root) is None
     spec = extension_loader.list_routes()[f"/api/extensions/{name}/stream"]
@@ -52,6 +55,8 @@ async def collect_response(response, *, method="GET", observer=None):
 
 
 def test_response_streams_late_dependency_import_and_keeps_duplicate_headers(tmp_path):
+    """The body imports the skill's package only while it streams, when the program's event loop library loads its
+    backend too: each gets its own."""
     plugin = '''from starlette.responses import StreamingResponse
 async def chunks():
     import dummy_pkg
@@ -64,10 +69,11 @@ def stream(request):
 def register(api):
     api.register_route('stream', stream)
 '''
-    _, spec, root = prepare_route(tmp_path, plugin)
+    loaded, spec, root = prepare_route(tmp_path, plugin)
     response = route_response(spec, root)
     events = asyncio.run(collect_response(response))
     assert events[0]["status"] == 200, events
+    assert _imported_copies(loaded) == []
     assert events[0]["headers"][-2:] == [(b"x-item", b"one"), (b"x-item", b"two")]
     assert b"".join(e.get("body", b"") for e in events) == b"isolated-native-risk-tail"
     assert events[-1]["more_body"] is False

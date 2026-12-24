@@ -74,7 +74,7 @@ def installed_companion(tmp_path, monkeypatch):
     def publish():
         extension_loader._publish_out_of_process_registration(
             skill, catalog={"companions": ["daemon"]}, drive_root=drive, state_dir=drive / "state/skills" / skill.name,
-            settings_reader=settings, granted_keys=["TELEGRAM_BOT_TOKEN"], dependency_site_dirs_enabled=False,
+            settings_reader=settings, granted_keys=["TELEGRAM_BOT_TOKEN"],
             current_hash=skill.content_hash,
         )
 

@@ -305,7 +305,7 @@ def _publish_oop(skill, drive_root, *, catalog, current_hash):
     extension_loader._publish_out_of_process_registration(
         skill, catalog=catalog, current_hash=current_hash,
         state_dir=extension_loader.skill_state_dir(drive_root, skill.name),
-        settings_reader=lambda: {}, granted_keys=[], dependency_site_dirs_enabled=False,
+        settings_reader=lambda: {}, granted_keys=[],
     )
 
 

@@ -701,7 +701,7 @@ def test_decorated_extension_handler_runs_while_plain_bad_kwargs_fail(tmp_path, 
     # Simulate a non-None skill_dir runtime wrapper (which creates _wrapped with _ouroboros_runtime_wrapper=True).
     api_dir = PluginAPIImpl(_PluginAPIConfig(
         skill_name="mail_dec", permissions=["tool"], env_allowlist=[],
-        state_dir=tmp_path, skill_dir=tmp_path, dependency_site_dirs_enabled=False,
+        state_dir=tmp_path, skill_dir=tmp_path,
         settings_reader=lambda: {},
     ))
     host_wrapped = api_dir._wrap_runtime_handler(real_send)

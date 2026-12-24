@@ -190,10 +190,10 @@ def extension_has_native_deps(skill_dir: pathlib.Path) -> bool:
     return False
 
 
-def extension_requires_process_isolation(skill_dir: pathlib.Path, dependency_site_dirs_enabled: bool) -> bool:
-    """Policy hook for native-risk extension isolation."""
+def extension_requires_process_isolation(skill_dir: pathlib.Path, has_packages: bool) -> bool:
+    """A skill with packages of its own, or a native-risk one, runs outside the server's process."""
 
-    return bool(dependency_site_dirs_enabled) or extension_has_native_deps(skill_dir)
+    return bool(has_packages) or extension_has_native_deps(skill_dir)
 
 
 def _json_safe(value: Any) -> Any:
@@ -1425,11 +1425,9 @@ async def _request_from_payload(payload: Dict[str, Any], drive_root: pathlib.Pat
 
 
 async def _call_route(surface: str, request_payload: Dict[str, Any], drive_root: pathlib.Path,
-                      repo_dir: pathlib.Path, skill: Any, channel: Any) -> None:
+                      repo_dir: pathlib.Path, channel: Any) -> None:
     from ouroboros.extension_loader import list_routes
-    from ouroboros.extension_isolated_deps import async_isolated_site_dirs_scope
     from ouroboros.extension_registry_state import route_methods
-    from ouroboros.skill_dependencies import auto_install_specs_for_skill
 
     channel.bind()
     spec = list_routes().get(surface)
@@ -1443,11 +1441,7 @@ async def _call_route(surface: str, request_payload: Dict[str, Any], drive_root:
     result = await _run_maybe_async(spec["handler"](request))
     if not isinstance(result, Response):
         result = JSONResponse(_json_safe(result)) if isinstance(result, (dict, list)) else Response(str(result))
-    # Handler scope ended before its lazy body/background runs. The child owns
-    # this skill's response scope too, so delayed dependency imports still work.
-    async with async_isolated_site_dirs_scope(skill.skill_dir,
-            enabled=bool(auto_install_specs_for_skill(drive_root, skill))):
-        await result(request.scope, request.receive, channel.send)
+    await result(request.scope, request.receive, channel.send)
 
 
 async def _call_ws(surface: str, msg: Dict[str, Any]) -> Any:
@@ -1506,7 +1500,7 @@ def _child_main(input_path: str) -> None:
             if bound_interaction or mode in {"tool", "router"}:
                 lease.enter_context(_child_import_lease(drive_root, skill_name, payload,
                                                         bound_interaction=bound_interaction))
-            skill = _load_child_extension(
+            _load_child_extension(
                 skill_name, drive_root, repo_dir, skills_repo_path,
                 operator_settings=payload.get("operator_settings"),
                 catalog_settings=payload.get("catalog_settings") if mode == "catalog" else None,
@@ -1540,7 +1534,7 @@ def _child_main(input_path: str) -> None:
 
             asyncio.run(invoke())
         elif mode == "route":
-            asyncio.run(_call_route(str(payload.get("surface") or ""), dict(payload.get("request") or {}), drive_root, repo_dir, skill, channel))
+            asyncio.run(_call_route(str(payload.get("surface") or ""), dict(payload.get("request") or {}), drive_root, repo_dir, channel))
         elif mode == "router":
             from ouroboros.extension_routing import run_child_router
             result = run_child_router(skill_name, str(payload.get("surface") or ""), dict(payload.get("request") or {}))

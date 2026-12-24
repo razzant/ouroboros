@@ -168,3 +168,19 @@ def _add_fake_native_dep(loaded, package_name: str = "dummy_pkg") -> pathlib.Pat
     (pkg_dir / "__init__.py").write_text("VALUE = 'isolated-native-risk'\n", encoding="utf-8")
     (site_dir / "fake_native.so").write_bytes(b"not a real shared object; scan marker only")
     return site_dir
+
+
+def _add_own_copies_of_host_libraries(loaded) -> None:
+    """The skill's environment also holds copies of libraries the program uses. Importing one fails and leaves a mark
+    (``_imported_copies``): the program loads what it needs in the child before the skill's packages come first there."""
+    for name in ("anyio", "certifi", "httpx", "requests", "starlette", "yaml"):
+        copy = _isolated_site_packages_dir(loaded) / name
+        copy.mkdir(parents=True)
+        (copy / "__init__.py").write_text(
+            "import pathlib\n"
+            "pathlib.Path(__file__).with_name('imported').touch()\n"
+            "raise RuntimeError(f'the copy of {__name__} in the skill was imported')\n", encoding="utf-8")
+
+
+def _imported_copies(loaded) -> list[str]:
+    return sorted(mark.parent.name for mark in _isolated_site_packages_dir(loaded).glob("*/imported"))

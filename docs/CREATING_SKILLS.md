@@ -506,13 +506,11 @@ flowchart LR
   rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
   host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
   if interrupted after creation or pip seeding.
-  In-process extension scopes are non-reentrant: no-dependency handlers of
-  DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
-  run one at a time (your callbacks stay sequential, as under the old
-  exclusive lock), and a dependency-bearing handler owns an exclusive lease
-  through import, handler waits and cleanup. The async form polls
-  cooperatively, so it never blocks the ASGI loop; nested scopes and
-  unwrapped child work remain unsupported rather than inheriting a lease.
+  Within one process the handlers of ONE skill run one at a time (your callbacks
+  stay sequential); handlers of different skills overlap. A skill with packages of
+  its own gets a process per call, and such calls can overlap: guard the files they
+  share. The async form polls cooperatively, so it never blocks the ASGI loop. The
+  turn is not re-entrant, and work a handler leaves running behind it holds none.
   A live conversation session (`register_live_conversation`) lasts minutes and, like a
   supervised task, is not one of these handlers: your routes answer while it runs, and
   a second call can run beside it, so guard state that both sessions write.
@@ -674,7 +672,10 @@ returned zero. Manual dependencies do not acquire a new universal probe gate.
 
 For `type: extension`, any reviewed isolated dependency env is kept out of
 `server.py`: `plugin.py` cataloging and tool/route/WS handlers run in a
-short-lived child process with the skill's payload and isolated env. Child
+short-lived child process with the skill's payload and isolated env. Its packages
+are loaded once and stay for that call: what one of them remembers in `register()` is
+still there in the handler, a streamed answer and `on_unload`. Libraries the program
+itself loaded before your plugin (`starlette`, `anyio`, `yaml`) stay the program's. Child
 crashes surface as tool errors, HTTP 502 responses, or WebSocket log messages;
 the server and WebSocket stay alive. Opaque native files shipped directly in the
 payload are still review-sensitive; if such a marker exists, the runtime also
