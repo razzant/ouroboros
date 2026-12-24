@@ -178,14 +178,14 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// What the saved patch does not hold by the host's rules: each file by its name, a tool's own folder with its count.
+// What the host left out of the result by its rules: each file by its name, a tool's own folder with its count.
 function leftOutHtml({ rows, total }) {
     const names = rows.map((row) => artifactNameText(String(row.path))
         + (row.files ? ` (${fileCountText(row.files)})` : ''));
     if (total > rows.length) names.push(fmt('… {count} more', { count: number(total - rows.length) }));
     const reasons = rows.map((row) => `${artifactNameText(String(row.path))}: ${row.reason}`).join('\n');
     return `<span class="md-li" title="${escapeHtmlAttr(reasons)}">${escapeHtml(
-        fmt('Left out of the saved patch: {names}', { names: names.join(', ') }))}</span>`;
+        fmt('Not included in the result: {names}', { names: names.join(', ') }))}</span>`;
 }
 
 // Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.

@@ -81,11 +81,13 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
 # ``NAME.env``, each also with a separated tail (``.env.local``, ``.env-prod``, ``prod.env~``, ``prod.env.bak``), the
 # short name also with an environment's word joined (``.envprod``). A name that only begins with those letters
 # (``.envoy.yaml``, ``.environment.yml``) is an ordinary file, and so is source code named after its subject
-# (``app.env.ts``). Examples and templates of the format, made to be shared, end in one of ``ENV_EXAMPLE_SUFFIXES``.
+# (``app.env.ts``). Examples, templates and type declarations of the format hold no values and are made to be shared:
+# they end in one of ``ENV_EXAMPLE_SUFFIXES``.
 _ENV_FILE_NAME = re.compile(
     r"\.env(?:s|rc|local|dev|development|prod|production|test|stage|staging)?(?:[^a-z].*)?|.+\.env(?:[^a-z].*)?", re.DOTALL)
-_SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".php", ".go", ".md")
-ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl", ".tmpl", ".j2", ".erb")
+_SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".rb", ".php",
+                    ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".md")
+ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl", ".tmpl", ".j2", ".erb", ".d.ts")
 
 
 def is_env_file_name(name: str) -> bool:

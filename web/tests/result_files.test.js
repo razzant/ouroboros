@@ -280,7 +280,7 @@ test('what the saved patch left out is named in the Files row, a store folder on
             { path: 'node_modules/', files: 10234, reason: 'env/cache directory segment: node_modules' }], left_out_total: 5 };
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [manifest] }), true);
     const html = render(record.items[0].resultArtifacts);
-    assert.match(html, /Left out of the saved patch: \.env, a&lt;b&gt;\.tmp, node_modules\/ \(10,234 files\), … 2 more<\/span>/);
+    assert.match(html, /Not included in the result: \.env, a&lt;b&gt;\.tmp, node_modules\/ \(10,234 files\), … 2 more<\/span>/);
     assert.match(html, /title="[^"]*\.env: dotenv secret/);
     // A result that left nothing out, or was written before the fact was kept, says nothing of it.
     assert.equal(syncResultFilesItem(record, { status: 'completed', artifacts: [{ ...manifest, left_out: undefined }] }), true);

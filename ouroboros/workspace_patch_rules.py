@@ -131,7 +131,7 @@ def standing_environments(root: pathlib.Path, paths: Iterable[str]) -> frozenset
 def standing_store_reason(root: pathlib.Path, folder: pathlib.Path) -> str:
     """``store_folder_reason`` of a folder that can be looked into."""
     rel = folder.relative_to(root).as_posix()
-    return store_folder_reason(rel, [rel] if _is_environment(folder) else ())
+    return store_folder_reason(rel) or (store_folder_reason(rel, [rel]) if _is_environment(folder) else "")
 
 
 def _patch_exclude_reason(rel: str, environments: Iterable[str] = ()) -> str:
