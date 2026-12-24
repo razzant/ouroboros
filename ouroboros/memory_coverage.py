@@ -377,7 +377,7 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
     names, said = [str(name).strip() for name in told], [(quote, *judged(root, quote)) for quote in quotes]
     his = [(format_address(entry[0]), room, entry) for room, entry in open_words(root, entries, lineage, every=True)]
     held = [each for record in held if record for each in (  # an offer takes with it the records it names
-        *(store.get(ref["id"]) for ref in (record.get("over") or {}).get("tellings", ()) if store.holder_of(ref["id"]) is None), record)]
+        *(store.get(ref["id"]) for ref in (record.get("over") or {}).get("tellings", ()) if store.holder_of(ref["id"]) is None), record) if each]
     below = [(quote["kept"], *judged(root, quote)) for record in held  # not what a record from before this rule hid
              if ((over := store.holder_of(record["id"])) is None or kept_quotes(store, store.get(over)) is not None)
              for quote in (*({**quote, "kept": [record["id"], n]} for n, quote in enumerate(record.get("quotes") or ())),

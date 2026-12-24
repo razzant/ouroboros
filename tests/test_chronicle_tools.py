@@ -25,7 +25,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_fold_receipt import ACTING, CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
-    _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
+    _chronicle_write, _memory_mark, _memory_read, _quote_resolver, check_quotes, host_stamp, page_covers,
 )
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
@@ -1344,7 +1344,9 @@ def test_withdrawing_a_page_restores_exact_open_words_and_discloses_the_account_
     else:
         draft = store.publish_page(room_id="1", text=telling, author=LIGHT,
                                    covers={"rows": [sha(row) for row in rows[:2]], "stream_span": [0, 1]},
-                                   metadata={"candidate": True} if origin == "candidate" else {})
+                                   metadata={"candidate": True} if origin == "candidate" else {},
+                                   quotes=[{"address": addr(rows[0]), "text": rows[0]["text"], "speaker": "human"}],
+                                   quote_resolver=_quote_resolver(tmp_path, {}))
         assert draft.ok
         target = draft.record["id"]
         assert write(ctx, kind="decision", target_id=target, accepted=True, reason="I adopt this draft")["ok"]
