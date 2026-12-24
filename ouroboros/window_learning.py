@@ -191,11 +191,11 @@ def holds_low_start(plan, record, window_tokens, *, ratio, output_reserve, reaso
 
 
 def _low_room(plan, record, ratio, rows=None) -> int:
-    """Estimator tokens this window leaves a Low start beside the reply and its work, less ``rows``, a transcript beside it."""
+    """Estimator tokens this window leaves a Low start beside the reply and its work (an unread one: 0), less ``rows``, a transcript there."""
     from ouroboros.context_measurement import estimate_context_prompt_tokens
 
     total = record.total_equivalent
-    room = total - plan.output_reserve_tokens - _work_room(record, total)
+    room = 0 if record.usable is None else total - plan.output_reserve_tokens - _work_room(record, total)
     return math.floor(room / max(ratio, 0.01)) - (estimate_context_prompt_tokens(list(rows[1:]), []) if rows else 0)
 
 
@@ -224,34 +224,38 @@ def only_long(shown, plan) -> bool:
     return bool(shown.low_room is not None and shown.low_start and (shown.model, shown.provider) == (plan.model, plan.provider))
 
 
-def low_unasked(plan, usage, rows) -> bool:
+def low_unasked(plan, usage, rows, read=lambda: False) -> bool:
     """Whether a Nano is to be asked about again: my human did not choose it, and nobody asked this route yet whether it holds
-    a Low start of this work (a restart, an update), or it has more room for one than when it said no: its answers proved
-    my text lighter or its window wider than the estimate was, or the transcript that alone was in the way is shorter."""
+    a Low start of this work (a restart, an update), or it has more room for one than when it said no: its window is wider, its
+    answers proved my text lighter than the estimate was, or the transcript that alone was in the way is shorter. A window
+    nobody could read decides nothing until ``read`` says that it is known now."""
     from ouroboros.context_anchor import main_input_anchor
     from ouroboros.context_window import resolve_window
 
     if getattr(plan, "core", None) is None or plan.preferred_mode == "nano":
         return False
-    if plan.low_room is None:
-        return True
     anchor, _accepted = main_input_anchor(usage, plan)
     record = resolve_window(plan, plan.output_reserve_tokens, bound=plan.window_witness_bound)
     ratio = (1.0 if plan.window_basis == "estimator" else anchor.density if anchor is not None
              else plan.projection("nano").calibration_ratio)
-    return record.usable is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room
+    return read() if record.usable is None else (
+        plan.low_room is None or _low_room(plan, record, ratio, rows if plan.low_start else None) > plan.low_room)
 
 
 def leave_nano(ctx) -> None:
     """The way out of a Nano my human did not choose, asked on the very request about to go, after this round's fold, on the
     route the work already acts on (another route's rebind asks it by itself), but never of a round's last step."""
     from ouroboros import loop
+    from ouroboros.capability_evidence import is_known
+    from ouroboros.loop_model_call import _route_now
 
-    plan, role = ctx.context_fit_plan, ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main"
-    if ctx.active_context_mode == "nano" and not ctx.last_step and low_unasked(plan, ctx.accumulated_usage, ctx.messages):
+    plan, route = ctx.context_fit_plan, dict(model=ctx.active_model, use_local=ctx.active_use_local)
+    role = ctx.model_role or getattr(plan, "model_role", "") or "main"
+    if ctx.active_context_mode == "nano" and not ctx.last_step and low_unasked(
+            plan, ctx.accumulated_usage, ctx.messages, lambda: is_known(_route_now(plan, ctx.tools, role=role, **route)[1], require_fresh=True)):
         ctx.context_fit_plan, ctx.active_context_mode = loop._rebind_context_fit_plan(
             plan, ctx.tools, ctx.messages, start_mode="nano", tool_schemas=ctx.tool_schemas, publish=ctx.fallback_source is None,
-            model_role=role, model=ctx.active_model, use_local=ctx.active_use_local)
+            model_role=role, **route)
 
 
 ASKED, HEARD = ("past_estimate",), ("provider_refusal",)

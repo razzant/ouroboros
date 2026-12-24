@@ -227,6 +227,22 @@ def test_a_work_leaves_a_windows_nano_in_a_real_low_view_on_the_first_route_that
     assert _on_window(tmp_path, monkeypatch, chosen, rows, 1_000_000, "nano", "chosen")[1] == "nano"
 
 
+@pytest.mark.parametrize("ran", ["nano", "low", "max"])
+def test_a_window_nobody_could_read_keeps_a_work_in_the_form_it_ran_in(tmp_path, monkeypatch, ran):
+    """A private server that is not up yet after a restart, a catalogue that is out for a while: such a window decides nothing,
+    in either direction, on the same model or on another. A Nano is asked about again once the window is read."""
+    from tests._context_fit_fixtures import _rebind
+    from ouroboros.window_learning import low_unasked
+
+    shown, rows = _started(tmp_path, monkeypatch, preferred="max" if ran == "nano" else ran)
+    if ran == "nano":
+        shown, mode = _on_window(tmp_path, monkeypatch, shown, rows, 80_000, "max", "narrow")
+        assert mode == "nano"
+    after, mode, _event = _rebind(monkeypatch, tmp_path / "unread", shown, rows, window=0, status="failed", start_mode=ran)
+    assert mode == ran
+    assert ran != "nano" or [low_unasked(after, {}, rows), low_unasked(after, {}, rows, lambda: True)] == [False, True]
+
+
 def _edge(plan):
     """``(holds, window)``: whether a window of so many tokens holds a Low start of ``plan``'s work at a count, and the
     smallest that does at a count of one, by the token."""
@@ -706,6 +722,41 @@ def test_the_last_step_goes_by_decision_where_the_estimate_still_says_low_fits(l
     look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(2)]
     sent = work.live(turn, *look, loop_world.DONE)
     assert [row.mode for row in sent][-2:] == ["nano", "nano"] and "word " * 120_000 in sent[-1].text and len(work.lines) == 1
+
+
+@pytest.mark.parametrize("began,window,forms", [
+    ("max", 250_000, ["max", "max", "max"]), ("max", 110_000, ["nano", "nano", "nano"]), ("nano", 1_000_000, ["nano", "nano", "low"])],
+    ids=["it-holds-the-form-it-gets", "it-refuses-all-but-nano", "read-again-a-round-later"])
+def test_a_fallback_whose_window_nobody_read_gets_the_form_the_work_has_until_something_is_known(long_work, monkeypatch, began, window, forms):
+    """The account of the primary is refused, and what the fallback holds nobody could read. So nothing here stops the form
+    the work runs in: the fallback answers it, or its refusal is what is known of it, and the round's last step asks it in
+    Nano. A work that came in the Nano of a narrow primary goes on in it, and is back in Low with the first request after the
+    window was read."""
+    from ouroboros import context
+
+    monkeypatch.setitem(loop_world.WINDOWS, "small", window)
+    work, answered = long_work.begin(80_000 if began == "nano" else 1_000_000, fallbacks=("small",), words=10_000), []
+    routed = context._context_fit_route
+
+    def resolve(task, **kwargs):
+        route, evidence = routed(task, **kwargs)
+        if task["model"] == "small" and (began == "max" or len(answered) < 2):
+            evidence.status, evidence.stale, evidence.window_tokens = "failed", True, 0
+        return route, evidence
+
+    monkeypatch.setattr(context, "_context_fit_route", resolve)
+
+    def turn(size, kwargs):
+        if kwargs["model"] == "primary" and len(work.sent) > 1:
+            _refuse(401, "invalid_api_key", "This account may not use the model.")
+        if kwargs["model"] == "small":
+            if size + (8_192 if work.sent[-1].mode == "nano" else 65_536) > window:
+                _too_long()
+            answered.append(work.sent[-1].mode)
+
+    look = [loop_world.call("list_files", {"path": "."}, f"list-{n}") for n in range(3)]
+    work.live(turn, *look, loop_world.DONE)
+    assert answered == forms
 
 
 def test_no_word_of_my_human_leaves_the_view_while_nano_still_holds_them_all(long_work):

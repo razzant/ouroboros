@@ -619,7 +619,8 @@ def _rebind_context_fit_plan(
     begin, held, length = start_mode, None, long_to_nano
     if start_mode == "nano" != preferred and not long_to_nano:  # where only its length is in the way: beside this transcript
         length, (trials, fitted, carried) = only_long(plan, on_route), terms("low")
-        held = window.usable is None or holds_low_start(on_route, window, window.total_equivalent, rows=messages if length else None, **fitted)
+        held = window.usable is not None and holds_low_start(  # a window nobody could read decides nothing: the work keeps its form
+            on_route, window, window.total_equivalent, rows=messages if length else None, **fitted)
         begin, on_route = "low" if held else start_mode, replace(on_route, low_start=held)
     if not held:
         trials, fitted, carried = terms(start_mode or preferred)
