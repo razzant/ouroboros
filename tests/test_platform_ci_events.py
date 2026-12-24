@@ -250,7 +250,7 @@ def test_the_paid_engine_lane_obeys_the_tick_of_a_manual_run_and_the_ref_of_a_pu
     paid = ENGINE_GATE["jobs"]["live"]["if"]
     for tick in (True, False):
         assert bool(_value(paid, event="workflow_dispatch", ref=ref, run_live_lane=tick)) is tick
-    assert bool(_value(paid, event="push", ref=ref)) is push_pays
+    assert bool(_value(paid, event="push", ref=ref)) is push_pays and (_triggered(ENGINE_GATE, "push", ref) or not push_pays)
     assert not _value(paid, event="pull_request", ref="refs/pull/42/merge", base="ouroboros")
 
 

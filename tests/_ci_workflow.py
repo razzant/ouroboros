@@ -18,6 +18,7 @@ def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=Fa
     """Evaluate the workflow's small expression vocabulary against real event shapes.
 
     ``scope``/``macos``/``run_live_lane`` are dispatch inputs; a push carries none (``inputs`` is empty there).
+    ``github.event.inputs`` holds the same as text, where an unticked box reads "false".
     """
     expression = expression.strip()
     if not expression:
@@ -31,7 +32,9 @@ def workflow_value(expression, *, event, ref, base="", schedule="", cancelled=Fa
     github = SimpleNamespace(
         event_name=event, ref=ref, base_ref=base, run_id=77, run_attempt=attempt, repository=repository,
         event=SimpleNamespace(
-            schedule=schedule, inputs=inputs, before="previous-tip",
+            schedule=schedule, before="previous-tip",
+            inputs=SimpleNamespace(**{key: str(value).lower() if type(value) is bool else value
+                                      for key, value in vars(inputs).items()}),
             pull_request=SimpleNamespace(number=42, base=SimpleNamespace(sha="pr-base")),
         ),
     )
