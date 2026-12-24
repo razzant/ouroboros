@@ -13,7 +13,11 @@ fits, the inventory and the extensions' reader were taken again on 23.12.2026, c
 a story record yields by its newest row, not by the first of its period (pages and parts too), a record of one sentence has
 no first-sentence form, a corrected account keeps the length of its own words, one without the lead mark is counted so,
 and the facts that name these forms and this order moved with them. No text of a view, of a stage of the ladder, of a
-room or of a reader's page did.
+room or of a reader's page did. Two sections moved on 24.12.2026, compared line by line, since my human's messages stand
+until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
+conversations no longer counts them among the words that await a page (``read.rooms``). With them, field by field against
+the development branch: the version of the forms and the order of the elements in each tight fit's receipt, and in Main's
+captured room the number of its last told reply (``replied``). No text of a view did.
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "config
          "attribution": "helper draft, not lived"}
 # section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling
 DAY0 = {
-    "main.snapshot": "40ec17fd4d96a176415d", "main.story": "b883e480420a4fe14e02",
+    "main.snapshot": "e37381bcc1ce1753e857", "main.story": "b883e480420a4fe14e02",
     "main.room": "322396e1799e59cb6668", "alpha.snapshot": "719221adf06fdd6fd2a8",
     "alpha.story": "b883e480420a4fe14e02", "alpha.room": "5211eefb0cc3e9644117",
     "child.snapshot": "d2d8174cdb432c0a6ccb", "child.story": "b883e480420a4fe14e02",
@@ -49,20 +53,20 @@ DAY0 = {
     "main.at.work_progress": "f649d5480dd887ca3a60", "main.at.story_ordinary": "62c06ee0384c7f70e613",
     "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
     "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
-    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "4c8dadf940cf045d2983",
-    "main.fit.low.max": "6b3acb4f4721f3dced25", "main.fit.low.low": "ef45acc3e3faeec2bc54",
-    "main.fit.nano.nano": "f07beb8673bffcfbcc23", "alpha.elements": "708a1808cd9d06970009",
+    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "764c8b8fa94276d89787",
+    "main.fit.low.max": "b0333c4bcc13d53f5f05", "main.fit.low.low": "f9c293ba278ff7b72886",
+    "main.fit.nano.nano": "76c498ab3effcad0e699", "alpha.elements": "708a1808cd9d06970009",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
     "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
     "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "7b8b8de474737661414f", "alpha.fit.low.max": "3bc2f2db6c1c5f480b68",
-    "alpha.fit.low.low": "7d8e47fd3f87f26bf485", "alpha.fit.nano.nano": "ea8f153a8fab59af948b",
+    "alpha.fit.max.max": "9ffe79926e047b4d7e32", "alpha.fit.low.max": "5809ff7d30eebdfe646c",
+    "alpha.fit.low.low": "8e9b69c1bc5edc17afd8", "alpha.fit.nano.nano": "e25af63f9471347f8f58",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "e087968881ff1f85ad90", "child.fit.low.max": "ed47001f4716d1019316",
-    "child.fit.low.low": "9ddd6e0093d18201aa72", "child.fit.nano.nano": "0a370ea6f7ed2962c22c",
-    "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
+    "child.fit.max.max": "29bce8228c188c1c8fd9", "child.fit.low.max": "4c50d59a91afc4685015",
+    "child.fit.low.low": "838dc3db3a3a3d991f73", "child.fit.nano.nano": "67b11161027fb6121346",
+    "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "356c4d3613d447c91031",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "f9f44fe9ff4b8ae00f27",
     "fallback": "acc607121f29c5c89ddc",
 }
