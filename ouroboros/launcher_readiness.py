@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import logging
 import time
-import urllib.request
 from typing import Optional
+
+from ouroboros.loopback_http import open_url
 
 log = logging.getLogger("launcher")
 
@@ -92,7 +93,7 @@ def wait_for_server(port: int, timeout: Optional[float] = None, abort_event=None
         if proc is not None and proc.poll() is not None:
             return False
         try:
-            with urllib.request.urlopen(url, timeout=2) as response:
+            with open_url(url, timeout=2) as response:
                 if response.status == 200:
                     _log_boot_phase(response)
                     return True
