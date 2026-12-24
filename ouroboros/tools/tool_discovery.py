@@ -13,7 +13,7 @@ request's ``tools`` array in text loops (keeping the prompt cache prefix frozen)
 callable registry tool's parameters, including a resident one. Neither grants a capability.
 
 The loop binds the handlers to its resident schema list (``bind_resident_schemas``);
-without a loop, the module registry set by ``set_registry`` serves as the fallback.
+without a loop they answer that discovery is unavailable.
 """
 
 from __future__ import annotations
@@ -55,15 +55,6 @@ if TYPE_CHECKING:
     from ouroboros.tools.registry import ToolRegistry
 
 log = logging.getLogger(__name__)
-
-# Fallback registry for a context where no loop bound the handlers.
-_registry: Optional["ToolRegistry"] = None
-
-
-def set_registry(reg: "ToolRegistry") -> None:
-    global _registry
-    _registry = reg
-
 
 def _resident_names(registry: "ToolRegistry", ctx: Any, resident: Optional[List[Dict[str, Any]]]) -> set:
     if resident is not None:
@@ -863,32 +854,26 @@ def bind_resident_schemas(registry: "ToolRegistry", resident: List[Dict[str, Any
     return enabled_late
 
 
+def _unbound(ctx: ToolContext, what: str) -> str:
+    """No loop bound this catalog, so there is no task whose tools it could speak for."""
+    return _publish_tool_result(ctx, ToolResult(
+        status="unavailable", code="LEGACY_UNAVAILABLE", text=f"{what} not available in this context."))
+
+
 def _list_available_tools(ctx: ToolContext, namespace: str = "", **kwargs) -> str:
-    if _registry is None:
-        return _publish_tool_result(ctx, ToolResult(
-            status="unavailable", code="LEGACY_UNAVAILABLE", text="Tool discovery not available in this context."))
-    return list_available_tools(_registry, ctx, None, namespace)
+    return _unbound(ctx, "Tool discovery")
 
 
 def _enable_tools(ctx: ToolContext, tools: str = "", schema_only: bool = False, **kwargs) -> str:
-    if _registry is None:
-        return _publish_tool_result(ctx, ToolResult(
-            status="unavailable", code="LEGACY_UNAVAILABLE", text="Tool enablement not available in this context."))
-    return enable_tools(_registry, ctx, tools, None, schema_only=schema_only)
+    return _unbound(ctx, "Tool enablement")
 
 
 def _call_tool(ctx: ToolContext, name: str = "", arguments: Any = None, owner_evidence: Any = None, **kwargs) -> Any:
-    if _registry is None:
-        return _publish_tool_result(ctx, ToolResult(
-            status="unavailable", code="LEGACY_UNAVAILABLE", text="Tool gateway not available in this context."))
-    return call_tool(_registry, ctx, name, arguments, owner_evidence)
+    return _unbound(ctx, "Tool gateway")
 
 
 def _call_mcp_tool(ctx: ToolContext, name: str = "", arguments: Any = None, **kwargs) -> Any:
-    if _registry is None:
-        return _publish_tool_result(ctx, ToolResult(
-            status="unavailable", code="LEGACY_UNAVAILABLE", text="MCP gateway not available in this context."))
-    return call_mcp_tool(_registry, ctx, name, arguments)
+    return _unbound(ctx, "MCP gateway")
 
 
 def get_tools() -> List[ToolEntry]:
