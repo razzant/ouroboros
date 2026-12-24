@@ -1,6 +1,7 @@
 """Fixture oracles only: these tests never claim a native Linux/AppImage PASS."""
 import json
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -60,6 +61,43 @@ def test_bridge_rejects_wrong_source_revision_origin_and_incomplete_readiness(qu
             check({**valid, key: value}, True, 'revision', 1234)
     with pytest.raises(AssertionError):
         check({k: v for k, v in valid.items() if k != 'overlay_absent'}, True, 'revision', 1234)
+
+
+def test_shipped_library_check_refuses_a_host_copy_or_a_lost_server_library_in_either_directory(qualifier, tmp_path):
+    check, closure = qualifier['assert_shipped_libraries'], tmp_path / 'linux-gtk/lib/x86_64-linux-gnu'
+    closure.mkdir(parents=True)
+    for directory in (tmp_path, closure):
+        for name in qualifier['SHIPPED_WAYLAND']:
+            (directory / name).touch()
+    check(tmp_path)
+    for directory in (tmp_path, closure):
+        for name in (*qualifier['HOST_GRAPHICS'], 'libGLX.so.0', 'libdrm_amdgpu.so.1'):
+            (directory / name).touch()
+            with pytest.raises(AssertionError, match=re.escape(name)):
+                check(tmp_path)
+            (directory / name).unlink()
+        for name in qualifier['SHIPPED_WAYLAND']:
+            (directory / name).unlink()
+            with pytest.raises(AssertionError, match=re.escape(name)):
+                check(tmp_path)
+            (directory / name).touch()
+    check(tmp_path)
+
+
+def test_mapped_library_check_refuses_the_wrong_origin_and_an_unloaded_library(qualifier):
+    check = qualifier['assert_mapped_libraries']
+    package, host = '/tmp/.mount_x/usr/lib/ouroboros/_internal/', '/usr/lib/x86_64-linux-gnu/'
+    maps = {name: f'{package}linux-gtk/lib/x86_64-linux-gnu/{name}' for name in (
+        'libgtk-3.so.0', 'libwebkit2gtk-4.1.so.0', 'libjavascriptcoregtk-4.1.so.0', 'libgirepository-1.0.so.1',
+        'libglib-2.0.so.0', 'libsoup-3.0.so.0', 'libwayland-server.so.0')}
+    maps.update({name: host + name for name in (
+        'libGLESv2.so.2', 'libstdc++.so.6', 'libgcc_s.so.1', 'libwayland-client.so.0')})
+    check([{'maps': path} for path in maps.values()])
+    for name, path in maps.items():
+        wrong = (package if path.startswith(host) else host) + name
+        for lines in ([other for other in maps.values() if other != path], [*maps.values(), wrong]):
+            with pytest.raises(AssertionError, match=re.escape(name.split('.so')[0])):
+                check([{'maps': '\n'.join(lines)}])
 
 
 def test_cold_endpoint_refresh_changes_only_fixture_url(qualifier, tmp_path):
