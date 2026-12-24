@@ -444,7 +444,7 @@ def test_files_retains_document_and_submits_one_write(direct_server_with_data, e
             fixture.update(upload_error="", taken={"other.txt"})
             name.fill("other.txt")
             page.locator("#files-save").click()
-            expect(page.locator("#files-preview-status")).to_have_text("Request failed: File already exists: other.txt")
+            expect(page.locator("#files-preview-status")).to_have_text("File already exists: other.txt")
             _same_draft(page, "New file draft")
             assert (name.input_value(), fixture["writes"]) == ("other.txt", [])
             _capture(page, f"files-{engine}-taken-name")
@@ -656,7 +656,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
                           ("File already exists", lambda: _drop_file(page, MARKED))):
         collision(sentence)
         act()
-        expect(status).to_have_text(f"Request failed: {sentence}: {MARKED}")
+        expect(status).to_have_text(f"{sentence}: {MARKED}")
         assert status.locator("*").count() == 0, "markup in a name is text"
     assert (len(fixture["directories"]), len(fixture["transfers"]), fixture["uploads"]) == (1, 1, 1)
 
@@ -668,7 +668,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     editor.fill(draft)
     collision("Path already exists")
     new_folder()
-    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(status).to_have_text(f"Path already exists: {MARKED}")
     expect(meta).to_have_text("31 bytes · editable")
     editor.evaluate("el => { window.filesEditor = el; el.focus(); el.setSelectionRange(2, 8); }")
     page.evaluate(MARK_SAMPLE_ROW)
@@ -676,9 +676,9 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     expect(sample_size).to_have_text("31 bytes")
     held = (len(fixture["list_paths"]), len(fixture["directories"]), len(fixture["writes"]))
     reads = list(files_asked)
-    typed, nested = f"Запрос не выполнен: Путь уже существует: {MARKED}", f"Запрос не выполнен: File already exists: {MARKED}"
+    typed, unknown = f"Путь уже существует: {MARKED}", f"File already exists: {MARKED}"
     # "31 байт" is a size cell's words too: an overlay that read a row's size again would paint the sentinel over it.
-    finals = [typed, nested, "31 байт · можно править", "31 байт"]
+    finals = [typed, unknown, "31 байт · можно править", "31 байт"]
 
     def stands_as_drawn():
         """A language change drew no row again and asked the Files API for nothing; the draft keeps its words, selection and focus."""
@@ -697,7 +697,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     stands_as_drawn()
     # English and Russian again, each time over the same open draft: the same facts, said where they stand.
     _say_in(page, interface, "en")
-    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(status).to_have_text(f"Path already exists: {MARKED}")
     expect(meta).to_have_text("31 bytes · editable")
     expect(sample_size).to_have_text("31 bytes")
     stands_as_drawn()
@@ -720,7 +720,7 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
     collision("File already exists")
     _drop_file(page, MARKED)
     page.get_by_role("button", name="Discard", exact=True).click()
-    expect(status).to_have_text(nested)
+    expect(status).to_have_text(unknown)
     reported = _reported(page, posted)
     asked = _asked_for(reported, leaks=LEAKS)
     assert {tag for tag, _, _ in reported} == {"ru"}
@@ -728,11 +728,11 @@ def test_files_collisions_are_said_from_their_code_and_name_in_either_language(f
 
     # Back in English the same facts read as they did, and nothing more is reported.
     _say_in(page, interface, "en")
-    expect(status).to_have_text(f"Request failed: File already exists: {MARKED}")
+    expect(status).to_have_text(f"File already exists: {MARKED}")
     expect(sample_size).to_have_text("31 bytes")
     collision("Path already exists")
     new_folder()
-    expect(status).to_have_text(f"Request failed: Path already exists: {MARKED}")
+    expect(status).to_have_text(f"Path already exists: {MARKED}")
     assert _reported(page, posted) == reported
 
 

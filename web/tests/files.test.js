@@ -204,9 +204,9 @@ test('a file read only in part reads as the chat reader\'s Source; a whole text 
     }
     // The host's own reasons, in its words' place: signs it could not read, and a text cut short as well.
     const legacy = await open({ truncated: true, read_only: ['encoding'], content: '\ufffd' });
-    assert.deepEqual([legacy.node.tagName?.toLowerCase(), factText(legacy.meta)], ['pre', '9 bytes · some characters could not be read · read-only']);
+    assert.deepEqual([legacy.node.tagName?.toLowerCase(), factText(legacy.meta)], ['pre', '9 bytes · part of it is not readable as text · read-only']);
     assert.equal(factText((await open({ truncated: true, read_only: ['size', 'encoding'], content: '' })).meta),
-        '9 bytes · preview truncated · some characters could not be read · read-only');
+        '9 bytes · preview truncated · part of it is not readable as text · read-only');
     const whole = await open({ truncated: false, read_only: [], content: 'notes' });
     assert.deepEqual([whole.node, whole.readOnly, factText(whole.meta)], [{ editor: 'notes' }, false, '9 bytes · editable'], 'editing keeps its own role');
     const binary = await open({ is_text: false });
@@ -400,11 +400,12 @@ test('files dropped together: a taken name leaves the others their turn, and wha
         return { said: said.at(-1), done, tried, thrown };
     };
     assert.deepEqual(await drop('a', 'taken 1', 'b', 'taken 2'), {
-        tried: ['a', 'taken 1', 'b', 'taken 2'], done: [['Upload complete: a, b in Reports.', 'Reports/b']], thrown: null,
-        said: ['Uploaded 2 of 4. Not uploaded: taken 1, taken 2. Request failed: File already exists: taken 1', 'error'],
+        tried: ['a', 'taken 1', 'b', 'taken 2'], done: [['Uploaded 2 of 4. Not uploaded: taken 1, taken 2.', 'Reports/b']], thrown: null,
+        said: ['Uploaded 2 of 4. Not uploaded: taken 1, taken 2. File already exists: taken 1', 'error'],
     });
+    assert.deepEqual((await drop('a', 'b')).done, [['Upload complete: a, b in Reports.', 'Reports/b']]);
     const none = await drop('taken 1', 'taken 2');
-    assert.deepEqual([none.done, none.said[0]], [[], 'Uploaded 0 of 2. Not uploaded: taken 1, taken 2. Request failed: File already exists: taken 1']);
+    assert.deepEqual([none.done, none.said[0]], [[], 'Uploaded 0 of 2. Not uploaded: taken 1, taken 2. File already exists: taken 1']);
     const alone = await drop('taken 1');
     assert.deepEqual([alone.thrown?.status, alone.done], [409, []], 'one file alone fails as it always did');
 });

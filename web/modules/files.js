@@ -13,7 +13,7 @@ import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say,
 const entryIcon = (type) => `<span class="files-entry-icon" aria-hidden="true">${type === 'dir' ? PAGE_ICONS.files : fileIcon(16)}</span>`;
 const CHOOSE_A_FILE = 'Choose a file to preview it.';
 // Why a text is only shown (the host's `read_only`), never saved back over the file.
-const READ_ONLY_WHY = { size: 'preview truncated', encoding: 'some characters could not be read' };
+const READ_ONLY_WHY = { size: 'preview truncated', encoding: 'part of it is not readable as text' };
 // A hidden (dot) entry follows the folder's own ones, in the meta ink (style.css), and Hidden files off leaves it out.
 const hiddenEntry = (entry) => entry.name.startsWith('.');
 
@@ -773,15 +773,14 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
             }
         }
 
-        // What landed is in the folder: its list says so first, then what did not and the first reason.
+        // What landed is in the folder: its list says so first, then the first reason why the rest did not.
+        const partly = say('Uploaded {done} of {all}. Not uploaded: {names}.', { done: landed.length, all: files.length, names: left.join(', ') });
         if (landed.length) await finishFileOperation(view, {
             directory: uploadPath, path: uploaded.path || '', type: 'file',
-            message: say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
+            message: left.length ? partly : say('Upload complete: {names} in {path}.', { names: landed.join(', '), path: uploadPath }),
         });
-        if (!left.length) return;
-        if (files.length > 1) showStatus([say('Uploaded {done} of {all}. Not uploaded: {names}.', { done: landed.length, all: files.length, names: left.join(', ') }),
-            requestFailed(why, 'File already exists: {name}')], 'error');
-        else throw why;
+        if (files.length === 1 && why) throw why;
+        if (why) showStatus([partly, requestFailed(why, 'File already exists: {name}')], 'error');
     }
 
     async function saveCurrentFile() {
