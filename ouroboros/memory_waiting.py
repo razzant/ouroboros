@@ -1,5 +1,8 @@
 """Waiting classes and their closure acts; neutral measures of one captured memory view."""
+import json
 from collections import Counter
+from functools import cache
+from itertools import groupby
 from types import MappingProxyType
 
 from ouroboros.chronicle_store import is_late_review_mark
@@ -163,3 +166,115 @@ def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None):
     rows.sort(key=lambda row: (row["date"], row["id"]))
     return (f"{WAITING_CLASSES[kind]['subject']}: {len(rows)}",
             "\n".join(f"{row['id']}; room {row['room']}; {row['date']}; memory_read(node_id='{row['id']}')" for row in rows))
+
+
+# What stands in a view and no item of a telling takes, by its piece or kind of run (``memory_view``).
+_GOVERNING, _HOST = "my human's words that govern this work", "the host's headings, facts and counts"
+_NO_ITEM = {"marks": "marks I keep in view", "late_reviews": "late reviews", "owner_words": _GOVERNING, "origin": _GOVERNING,
+            "project_words": "my human's words in this project that my records hold"}
+
+
+def memory_places(snapshot, shown=None, reading=None):
+    """My memory by place, the heaviest first: what stands ``at_gate``, in my shortest tellings, where Max is decided; with
+    ``shown``, a view's level, also ``in_view`` there and ``whole``, all there is to read. The tokens come from the run prices
+    a fit keeps, nothing is drawn, and a level's places sum to its two blocks. A weight is what stands: no saving, no advice.
+
+    ``over`` is the one item of a telling that takes a place (``tools/chronicle_telling``), None where no item does. This room's
+    open rows lie by day in stored order, parted by the live ones: what governs this work or waits for an answer, and my last
+    reply. A conversation with a running work has no item. My human's words, whole at the gate, count apart (``his_at_gate``).
+    ``reading``: this work's record of what it was shown whole or read (``memory_reading.record_of``)."""
+    from ouroboros import memory_floor as floor, memory_view as mv
+    from ouroboros.memory_reading import inside, span_evidence
+    from ouroboros.memory_view_conversation_forms import folds
+    from ouroboros.memory_view_work import word_reader_rank
+
+    levels = {"at_gate": floor.telling_level(snapshot), **({} if shown is None else {"in_view": shown, "whole": mv.FULL_VIEW})}
+    room, at = snapshot.room or {}, {}  # ``at``: the places, by row address, conversation, room of records, record or name
+    here, label = str(room.get("room_id")), room.get("label", "this room")
+
+    def place(key, name="", over=None, rows=()):
+        if key not in at:
+            at[key] = dict(place=name or key, over=over, rows=[], records={}, folded=0, sizes=Counter())
+        at[key]["rows"] += rows
+        return at[key]
+
+    ends = [{"pos": rank, "address": address, "ts": ts} for task in room.get("lane2", ()) for rank, address, ts in zip(
+        task.get("stored_rank") or (task["pos"], task.get("last_pos", task["pos"])),
+        task.get("stored_bounds") or (task["first"], task["last"]), (task["ts"], task.get("last_ts")))]
+    for (day, live), run in groupby(sorted([*room.get("lane1", ()), *ends], key=word_reader_rank), key=lambda row: (
+            str(row.get("ts") or "undated")[:10], bool(row.get("immune") or row.get("protected_reply")))):
+        run = list(run)
+        first, rows = run[0]["address"], [(here, row) for row in run if "kind" in row]
+        held = place("the live exchange here", rows=rows) if live else place(
+            first, f"{label} {day}", {"room_id": here, "from": first, "to": run[-1]["address"]}, rows)
+        at.update((row["address"], held) for row in run)
+    for group in snapshot.conversations:
+        last = max(group["rooms"], key=lambda item: item.get("last", -1))
+        over = {"room_id": last["room_id"], "to": last.get("newest"), "conversation": True}
+        held = place(group["key"], group["label"], over if over["to"] and not group["running"] else None, [
+            (item["room_id"], word) for item in group["rooms"] for word in item["words"]])
+        for fold in (fold for item in group["rooms"] for fold in folds(item)):  # open rows the capture holds by a sentence
+            held["folded"] += fold["count"]
+            held["sizes"]["whole"] += fold.get("chars", 0)
+
+    for name, level in levels.items():
+        gone, prices = dict(level.addressed), floor.StoryPrices(snapshot, mv.json_chars)
+
+        def weigh(chars, kind="framing", sources=(), form="whole"):
+            source = sources[0] if sources else {}
+            if kind in ("story_record", "story_quotes", "account", "legacy", "room_record", "note"):
+                ident, home = source["id"], str(source.get("room_id") or here)
+                named = label if home == here else f"room {home}" if source.get("scope") == "across" else source.get("label")
+                held = (place(ident, "my unsealed note", {"room_id": here, "note_ids": [ident]}) if kind == "note" else
+                        place(ident, "my account", ident) if source.get("kind") == "account" else
+                        place(("records", home), f"my records, {named}", {"tellings_of": {"room_id": home}}))
+                held["records"][ident] = source
+            else:
+                held = form != "count" and at.get(source.get("address") or source.get("first")) or place(_NO_ITEM.get(kind, _HOST))
+            held["sizes"][name] += chars
+
+        def story(key, make, *how, quotes=None):
+            before = prices.total
+            prices.put(key, make, *how, quotes=quotes)
+            weigh(prices.total - before, *how)
+
+        def piece(key, make):
+            if key[0] == "room":
+                return mv.room_block_chars(snapshot, gone, weigh)
+            held = at[key[2]] if key[1:2] == ("group",) else place(_NO_ITEM.get(key[0], _HOST))
+            held["sizes"][name] += snapshot.piece(key, make)
+        mv._story_runs(snapshot, dict(mv._story_key(level)), story)
+        mv._room_parts(snapshot, gone, piece)
+
+    @cache
+    def seen(where):  # the spans of a room's positions this work was shown whole or read
+        return [spans for key in ("read", "spans", "drawn") for spans in span_evidence(reading["rooms"].get(where) or {}, key) if spans]
+
+    def fact(held):
+        rows, records, sizes = held["rows"], held["records"], held["sizes"]
+        his = [row["line"] for _room, row in rows if row.get("owner_side") and not row.get("again")] + [
+            mv.quote_line(quote) for entry in records.values() for quote in entry.get("quotes") or () if quote.get("speaker") == "human"]
+        words = sum(2 + mv.json_chars(line) for line in his)
+        sizes["at_gate"] = max(0, sizes["at_gate"] - words)
+        fields = {name: floor.tokens_of(sizes[name]) for name in levels} | {"his_at_gate": floor.tokens_of(words)}
+        if reading is not None and records:
+            fields |= {"records": len(records), "his_quotes": len(his), "read_records": len(records.keys() & set(reading["nodes"]))}
+        elif reading is not None and (rows or held["folded"]):
+            fields |= {"rows": len(rows) + held["folded"], "his_rows": len(his),
+                       "read_rows": sum(any(inside(spans, row["pos"]) for spans in seen(where)) for where, row in rows)}
+        return {"kind": "memory_place", "place": held["place"], **fields, "over": held["over"]}
+    standing = {id(held): held for held in at.values() if held["sizes"]["at_gate"]}  # nothing at the gate: nothing to take
+    return sorted(map(fact, standing.values()), key=lambda row: (-row["at_gate"], row["place"]))
+
+
+def heaviest_line(snapshot, *, items):
+    """The floor note's line of ``memory_places``: the three heaviest that one item takes, the same at every level of a walk, so
+    made once a capture. Without ``items`` (Nano) it names them and the list that holds the items."""
+    made = snapshot.__dict__.setdefault("_heaviest_lines", {})
+    if items not in made:
+        named = [f"{row['place']} {row['at_gate']:,}" + (f" (+{row['his_at_gate']:,})" if row["his_at_gate"] else "")
+                 + (f" {json.dumps(row['over'], ensure_ascii=False)}" if items else "")
+                 for row in memory_places(snapshot) if row["over"]][:3]
+        what = "tokens, + my human's words" + (", and the one item of a telling's over that takes it" if items else "")
+        made[items] = f"Heaviest where Max is decided ({what}): {'; '.join(named) or 'none'}; every place: compact_context(inspect=true)."
+    return made[items]

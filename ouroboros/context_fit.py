@@ -812,7 +812,7 @@ def _fit_host_frame(core, sections, available, prior, schemas, *, selected, pref
 
     def shortest(forms, physical):  # what a start sends once its own walk took each form before uncovered owner rows
         nonlocal least_level
-        shown = least_level and frame_view(forms, level=least_level)
+        shown = least_level and frame_view(forms, level=least_level, shortest=True)
         price = shown and measure(forms, shown.story_chars, shown.room_chars)
         if price is None or price > physical:  # no walk yet, or its level no longer fits beside these host forms
             shown = frame_view(forms, shortest=True)

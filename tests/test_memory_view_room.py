@@ -1358,14 +1358,13 @@ def test_a_moved_works_rows_read_where_its_project_shows_them_by_the_readers_pri
 
 
 def test_a_moved_works_holding_units_read_where_its_project_shows_it(tmp_path):
-    """The floor note names what holds Main's room by readers. A unit for the moved work's telling in Main's other
+    """The holding fact names what holds Main's room by readers. A unit for the moved work's telling in Main's other
     conversations reads the Project that shows the work's rows, never the chat inside their ``row:1@…`` addresses:
     each line form's gist reads its replies there, and the whole form's own gist line (no task line carries it here)
     its terminal row where the capture found it. Every printed reader, executed literally, returns exactly its rows;
     Main, the chat in the address, returns none of them."""
     from ouroboros import memory_floor as mf
     from ouroboros import memory_view_conversation_forms as forms
-    from tests.test_memory_low_start import _room
 
     root, rooms, moved, registry = _moved_work(tmp_path)
     alpha = str(rooms["alpha"])
@@ -1373,11 +1372,10 @@ def test_a_moved_works_holding_units_read_where_its_project_shows_it(tmp_path):
     group = next(group for group in main.conversations if group["key"] == f"project:{alpha}")
     (_work, gist), = forms.source_index(main)[group["key"]]["gists"]
 
-    def printed(snapshot, level):  # the work-gist unit of a Low start's note, memory having lowered it from Max
-        note = mf.floor_note(level, snapshot=snapshot, window_tokens=1_000_000, mode="low", lowered_from="max",
-                             max_room=_room("crowded"))
-        units = [line for line in note.splitlines() if re.match(r"[\d,]+ tokens, work gists, ", line)]
-        assert len(units) == 1 and units[0].count("memory_read(") == 1, note
+    def printed(snapshot, level):  # the work-gist unit of the view's holding fact
+        held = mf.holding_room(snapshot, level)
+        units = [text for _tokens, text in held["largest"] if text.startswith("work gists, ")]
+        assert len(units) == 1 and units[0].count("memory_read(") == 1, held
         return _READER.search(units[0]).groups()
 
     for line in (group["key"], "all:" + group["key"], "last:" + group["key"]):

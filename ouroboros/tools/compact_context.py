@@ -877,6 +877,13 @@ _REQUESTED = ("Working view requested. The next complete tool boundary preserves
               "candidate before applying it; the resulting receipt reports actual changes.")
 
 
+_PLACES = {  # page one's words for ``memory_places``, listed after the transcript units
+    "at_gate": "what it costs where Max is decided, in my shortest tellings; my human's words there apart, his_at_gate",
+    "in_view": "what it takes in this view; 0 where only a shared count names it",
+    "whole": "how much there is to read; read_rows and read_records: what this work was shown whole or read of it",
+    "over": "one item of chronicle_write(kind='telling', over=[...]) that takes the place; null: no item does",
+    "basis": "tokens (characters / 4) of my memory as this view captured it, heaviest first; what stands there, not what a "
+             "telling frees: its own lead stands instead"}
 _LATER_PAGE_FIELDS = frozenset({"view_revision", "restore_checkpoint", "ordinary_memory"})  # beside units and paging
 
 
@@ -891,7 +898,9 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     map (``_ordinary_memory``'s continuation read). A page holds at least one unit, so paging always advances:
     only page one's shared fields can leave no room for it, and then page one says so first (``limitation``),
     naming the fields only it carries by size, largest first, beside what the rest of the page takes.
-    ``not_applied`` names the note and selectors this call carried: inspection lists the view and applies none."""
+    ``not_applied`` names the note and selectors this call carried: inspection lists the view and applies none.
+    My memory by place, heaviest first (``memory_waiting.memory_places``), is paged between the transcript units and the
+    memory forms; page one says where it and they begin and what its numbers are."""
     from ouroboros.context_compaction import (_capsule_metadata, _first_line, context_units, note_written,
                                               owner_protected_unit_ids, unit_kind)
     from ouroboros.context_review_menu import bounded_review_menu
@@ -971,13 +980,19 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                 row["replay_field"] = field
         rows.append(row)
     notes = [row for row in rows if row["kind"] == "capsule" and "written" in row]
-    from ouroboros.memory_floor import view_inventory
+    from ouroboros.memory_floor import kept_level, view_inventory
+    from ouroboros.memory_reading import record_of
+    from ouroboros.memory_waiting import memory_places
     from ouroboros.section_floor import own_view, shown_core
     plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
     memory_available = bool(observed.get("memory_core_sha256")) and observed["memory_core_sha256"] == shown_core(plan, mode)
     # A start sent again after a sleep shows an earlier capture; a chosen form is drawn from this process's own.
     drawn_from = own_view(plan) if memory_available else None
-    memory_rows = view_inventory(drawn_from, mode, memory_facts=observed.get("memory_facts") if drawn_from is plan else None)
+    memory_facts = observed.get("memory_facts") if drawn_from is plan else None
+    memory_rows = view_inventory(drawn_from, mode, memory_facts=memory_facts)
+    snapshot = drawn_from.core.memory_view if memory_available else None
+    places = memory_places(snapshot, kept_level(snapshot, memory_facts or drawn_from.projection(mode).memory_facts),
+                           record_of(ctx)) if snapshot is not None and snapshot.active else []
     rows.extend(memory_rows)
     counts['memory'] += 0
     tokens['memory'] += 0
@@ -1013,6 +1028,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         "notes": {"count": len(notes), "tokens": sum(row["tokens"] for row in notes),
                   "listed": [{key: row[key] for key in ("unit_id", "tokens", "written")} for row in notes]},
         "cached_prefix": cached_prefix(observed, units),
+        **({"memory_by_place": {"offset": len(units), "count": len(places), "view_address_from": len(units) + len(places),
+                                **_PLACES}} if places else {}),
         "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
         "rule": ("This revision names the observed messages; schemas are listed separately. Units are complete tool "
@@ -1042,13 +1059,15 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
     told = {"not_applied": ", ".join(not_applied) + ": inspection lists the view and applies nothing; send them again "
             "with inspect=false."} if not_applied else {}
 
+    rows[len(units):len(units)] = places
     rows.extend(native_visible_source_rows(ctx, messages))
 
     def render(page: list, next_offset, over="") -> str:
         sources = [item for item in page if item["kind"] == "native_visible_source"]
-        units = [item for item in page if item["kind"] != "native_visible_source"]
+        listed = [item for item in page if item["kind"] == "memory_place"]
+        units = [item for item in page if item["kind"] not in ("native_visible_source", "memory_place")]
         return json.dumps({**({"limitation": over} if over else {}), **told, **body, "offset": start,
-                           "total": len(rows), "units": units,
+                           "total": len(rows), "units": units, **({"memory_places": listed} if listed else {}),
                            **({"native_visible_sources": sources} if sources else {}),
                            **({"next_offset": next_offset} if next_offset is not None else {})},
                           ensure_ascii=False, separators=(",", ":"))
@@ -1303,8 +1322,8 @@ def get_tools() -> List[ToolEntry]:
                     "type": "object",
                     "properties": {
                         "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms (none in native review); restore_view_address: whole note; next boundary. mode:max asks Max back from a window's Low. Main: no note with selectors except fold_last_n/untold owner duties. Receipt estimates reread; later uncached input."},
-                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
+                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, unit IDs/eligibility, my memory by place, restore_checkpoint, schema names; no mutation."},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Zero-based inspection row; next_offset has more."},
                         "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
                         "working_note": {"type": "string", "description": "Comes back into your window, signed as your note; no card or chat shows it as your words. For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
                         "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},

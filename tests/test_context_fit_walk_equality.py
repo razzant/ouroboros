@@ -87,8 +87,16 @@ def whole(calls=None):
     from-scratch maker ran: ``room`` (whole room draws), ``kept`` (per-source numbers made), ``owners``."""
     calls = calls if calls is not None else collections.Counter()
 
-    def drawn(snapshot, gone):
+    def drawn(snapshot, gone, each=None):
         calls["room"] += 1
+        if each is not None:  # the places a receipt names (``memory_waiting.memory_places``): every run drawn and counted anew
+            lines = []
+
+            def put(_key, make, *how):
+                run = make()
+                lines.extend(run)
+                each(sum(map(mv.json_chars, run)) + 2 * len(run), *how)
+            mv._room_runs(snapshot.room, gone, put, lambda: len(lines))
         return mv.json_chars(mv._room_text(snapshot.room, gone))
 
     def made(_snapshot, _key, make):
@@ -394,10 +402,10 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
 # UTC minutes carry Z (#4036); the facts use the upstream forms version; the snapshot's account steps to its first
 # sentence as the pages beside it do (owner, 22.12.2026). Re-derived together, from the render without the memo.
-ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 215}, "by_budget": 413,
-                   "note": "954f6f071435feb8cf66b5f42f1c05dd4b99270417ae4cc9a04816ef53816b15",
-                   "facts": "34b669d1686757dfc3ef4adf112eb49388a6d3cf80d0e16453507218422ad232",
-                   "room": "80502ea29c8017853c8b50b4249a7f84917e457b971e226fd0be7c47b6bd98e1"}
+ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 217}, "by_budget": 415,  # with the line of my heaviest places
+                   "note": "147c421dd7bbe498742f3873b73df97493a1f44083b792066afadd80dcbfcde5",
+                   "facts": "3fc1099bb4e79b69dcee1fcb7331fd30ec22c0382493b753b283e9ef89629231",
+                   "room": "78292aa694245f800fd3d77d61d96ef6826928ae49e31b7e3a6ee1d6f608e111"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():

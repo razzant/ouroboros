@@ -32,6 +32,7 @@ from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ord
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
+from ouroboros.memory_waiting import heaviest_line
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import INDEX_STEPS, WHOLE_OR_OUTLINE_STEPS
 from ouroboros.section_floor import (BOOK_MAPS as BOOK_MAPS, OPTIONAL_STEPS as OPTIONAL_STEPS, PROTECTED,
@@ -1036,8 +1037,8 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
                lowered_from: Optional[str] = None, tool_names: Optional[Iterable[str]] = None,
                budget_mode: Optional[str] = None, max_room: Optional[Mapping[str, Any]] = None,
                snapshot: Optional[mv.MemoryViewSnapshot] = None,
-               preference: Optional[Mapping[str, int]] = None) -> str:
-    """Retained cuts, their final visible forms and the sources holding this room.
+               preference: Optional[Mapping[str, int]] = None, weighed: bool = True) -> str:
+    """Retained cuts, their final visible forms, the sources holding this room and (``weighed``) its heaviest places.
 
     The three bins distinguish my telling, host facts and emergencies; the global unread count is a
     separate window fact. Nano names the reader path whenever the tools it is rendered with lack memory_read, cut
@@ -1069,8 +1070,9 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
             lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
-    if holding:
+    if holding and not (weighed and mode == "nano"):  # Nano names the places in the totals' stead: its receipt hardly grows
         lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
+    lines.extend([heaviest_line(snapshot, items=mode != "nano")] if holding and weighed else ())
     if lowered_from:
         lines.append(lowered_line(mode, lowered_from, max_room))
     return "\n".join(lines + [path] if path else lines)
@@ -1137,7 +1139,8 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     and the fact name that budget in whatever mode the view is narrowed, hop after hop.
     ``shortest``: where this walk ends when only uncovered owner rows are left to address, with its
     completed receipt -- what a start's host walk judges beside the window (``_host_steps``).
-    ``level`` prices an existing level without walking. ``telling_only`` prices ordinary forms from that level
+    ``level`` prices an existing level without walking (``shortest``: with the receipt that walk priced, which names no
+    heaviest places). ``telling_only`` prices ordinary forms from that level
     if supplied, without taking another emergency form or uncovering owner words.
     A level is priced from the snapshot's pieces, never by drawing it; ``measure_text(story_chars, room_chars)`` prices
     the two memory texts of a whole request (by default their own tokens).
@@ -1184,12 +1187,12 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
         if key not in prices:
             prices[key] = price()
         return prices[key]
-    def receipt(level):
+    def receipt(level, weighed):
         names = None if tool_names is None else tuple(tool_names)  # read where each note read them: a one-shot once
         preference = softly(level)
-        note = once(("note", called, names, level, repr(preference)), lambda: floor_note(
+        note = once(("note", called, names, level, repr(preference), weighed), lambda: floor_note(
             level, window_tokens=named, mode=mode, target_tokens=target, lowered_from=lowered_from, tool_names=names,
-            budget_mode=owner_mode, max_room=max_room, snapshot=snapshot, preference=preference))
+            budget_mode=owner_mode, max_room=max_room, snapshot=snapshot, preference=preference, weighed=weighed))
         if reports_miss and (need := total(level, note)) > target:
             telling = " with my memory in its shortest tellings" if binds else ""
             note += (f"\n{mode.capitalize()}'s target ({target:,} {'input ' if binds else ''}tokens) is not met at this start: this request needs "
@@ -1207,8 +1210,12 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
         return note
     # The request owner measures JSON separators and rounding in the actual envelope, beside these two texts' characters.
     measure_text = measure_text or (lambda story_chars, room_chars: tokens_of(story_chars) + tokens_of(room_chars))
-    def measure(level):  # the two texts this level adds to a request, its receipt included
-        return measure_text(mv.story_chars(snapshot, level), mv.room_chars(snapshot, level, floor_note=receipt(level)))
+    def noted(level, weighed=not shortest):  # this level's receipt, and what its two texts add to a request beside it
+        note, last = receipt(level, weighed), allowances["physical"]
+        price = measure_text(mv.story_chars(snapshot, level), mv.room_chars(snapshot, level, floor_note=note))
+        # The line of my heaviest places yields before the window does: no open word of my human's leaves the view for it.
+        return noted(level, False) if weighed and last is not None and price > last else (note, price)
+    measure = lambda level: noted(level)[1]
     select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
     priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
     walk = dict(kept=select(kept or inherited_level(snapshot)), measure=priced,
@@ -1233,7 +1240,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     facts = view_facts(snapshot, level, window_tokens=named, mode=mode, allowances=allowances,
                        target_tokens=target, lowered_from=lowered_from)
     facts["floor"].update({"preference": soft} if (soft := softly(level)) is not None else {})
-    bound, note = allowances["margin"], receipt(level)
+    bound, note = allowances["margin"], noted(level)[0]
     facts["floor"]["ordinary_unfit"] = bound is not None and priced(ordinary_level(snapshot)) > bound
     facts["floor"]["target_missed"] = reports_miss and total(level, note) > target
     if facts["floor"]["target_missed"]:  # where the mode is chosen it says what the rest of the request took (3A)

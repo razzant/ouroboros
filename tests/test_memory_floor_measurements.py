@@ -362,16 +362,17 @@ def _hosts(plan):
             for row in plan.projection(plan.initial_mode).memory_facts.get('host_sections_addressed', ())]
 
 
-@pytest.mark.parametrize('window,shape,hosts,probes_count,walk_forms', [
-    # Version 2's receipt and physical forms move the old break-even windows.
-    (4765, {}, [('runtime', False), ('installed_skills', False)], 4, 1),
-    (5002, {}, [('runtime', False), ('installed_skills', True)], 3, 1),
+@pytest.mark.parametrize('window,shape,hosts,probes_count,walk_forms,paid', [
+    # Version 2's receipt and physical forms move the old break-even windows. ``paid``: what the final view of windows this
+    # small gives for the receipt's line of my heaviest places, which no probe below carries.
+    (4765, {}, [('runtime', False), ('installed_skills', False)], 4, 1, {'F8': 1, 'F8a': 1}),
+    (5002, {}, [('runtime', False), ('installed_skills', True)], 3, 1, {'F8': 1, 'F8a': 1}),
     # The resident Body Map (26.11.2026) renders this core's '# Architecture' shorter than the old book block did: the
     # same break-even moved from 4045 to the 3,680-3,914 band.
     (3800, {'tail': 63, 'owner': 1600, 'pad': 0, 'shift': 0},
-     [('runtime', False), ('installed_skills', False)], 4, 1),
+     [('runtime', False), ('installed_skills', False)], 4, 1, {'F7a': 1, 'F8': 1, 'F8a': 1}),
 ])
-def test_each_host_address_walks_its_own_shortest_forms(tmp_path, monkeypatch, window, shape, hosts, probes_count, walk_forms):
+def test_each_host_address_walks_its_own_shortest_forms(tmp_path, monkeypatch, window, shape, hosts, probes_count, walk_forms, paid):
     """A real start, near the label's break-even: which forms are shortest changes between one frame's host steps. The
     frame walks once, then re-prices that level beside each new host form: a re-price that misses the window walks
     again, beside its own host forms, and chooses other forms; one that fits (the index stays whole) walks no more. A tie
@@ -389,8 +390,7 @@ def test_each_host_address_walks_its_own_shortest_forms(tmp_path, monkeypatch, w
     monkeypatch.setattr(mf, 'render_view_for_mode', recorded)
     settled = _near_even_plan(tmp_path / 'settled', monkeypatch, window, **shape)
     assert _hosts(settled) == hosts
-    assert settled.projection(settled.initial_mode).memory_facts['floor']['steps'] == {
-        'F2': 2, 'F5': 2, 'F5a': 1}
+    assert settled.projection(settled.initial_mode).memory_facts['floor']['steps'] == {'F2': 2, 'F5': 2, **paid}
     walks = {str(forms) for kind, _mode, forms, _room in probes if kind == 'walk'}
     assert [kind for kind, *_ in probes] == (['walk', 're-price', 'walk', 're-price'] if probes_count == 4
                                             else ['walk', 're-price', 're-price'])

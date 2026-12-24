@@ -14,6 +14,9 @@ a story record yields by its newest row, not by the first of its period (pages a
 no first-sentence form, a corrected account keeps the length of its own words, one without the lead mark is counted so,
 and the facts that name these forms and this order moved with them. No text of a view, of a stage of the ladder, of a
 room or of a reader's page did.
+
+The receipt of a cut start came to name my heaviest places (``memory_waiting.heaviest_line``) where it printed the readers
+of its largest kinds, and in Nano its totals: eight ``fit`` digests moved with that line, no form of theirs did.
 """
 from __future__ import annotations
 
@@ -50,18 +53,18 @@ DAY0 = {
     "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
     "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
     "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "4c8dadf940cf045d2983",
-    "main.fit.low.max": "6b3acb4f4721f3dced25", "main.fit.low.low": "ef45acc3e3faeec2bc54",
-    "main.fit.nano.nano": "f07beb8673bffcfbcc23", "alpha.elements": "708a1808cd9d06970009",
+    "main.fit.low.max": "9080ed9c29e4cb68e95d", "main.fit.low.low": "ef45acc3e3faeec2bc54",
+    "main.fit.nano.nano": "e390079bdefb3aae7fee", "alpha.elements": "708a1808cd9d06970009",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
     "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
     "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "7b8b8de474737661414f", "alpha.fit.low.max": "3bc2f2db6c1c5f480b68",
-    "alpha.fit.low.low": "7d8e47fd3f87f26bf485", "alpha.fit.nano.nano": "ea8f153a8fab59af948b",
+    "alpha.fit.max.max": "d0cff4e082e1305384f4", "alpha.fit.low.max": "bd0bf826f1a151896d91",
+    "alpha.fit.low.low": "7d8e47fd3f87f26bf485", "alpha.fit.nano.nano": "1ee989b8dbbb9255da2f",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "e087968881ff1f85ad90", "child.fit.low.max": "ed47001f4716d1019316",
-    "child.fit.low.low": "9ddd6e0093d18201aa72", "child.fit.nano.nano": "0a370ea6f7ed2962c22c",
+    "child.fit.max.max": "e087968881ff1f85ad90", "child.fit.low.max": "1579f6eb7e1b63eb55f1",
+    "child.fit.low.low": "dff584d4e4ad0f3f3cea", "child.fit.nano.nano": "af1c718704f7be01a37a",
     "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "f9f44fe9ff4b8ae00f27",
     "fallback": "acc607121f29c5c89ddc",
