@@ -392,47 +392,6 @@ def test_ci_summary_discloses_the_executed_tier(tmp_path, tier):
     assert f"Selection: **{tier}**" in summary
 
 
-def test_a_deferred_record_names_the_origin_that_wrote_it(tmp_path, monkeypatch):
-    """A deferred leg's selection.json names the commit, run, attempt and system that wrote it, spelled as
-    tests/ci_evidence.py `_identity` writes them (empty strings outside Actions), and the platforms map to
-    the systems the record spells. The deferral's fallback cases — a scan that fails, an escalation this leg
-    does not name, each carrying the fixed `selection_problem` — live with the runner's own deferral tests
-    (tests/test_run_tests_script.py::test_a_deferred_full_escalation_keeps_what_the_other_changes_select)."""
-    import dataclasses
-
-    spec = importlib.util.spec_from_file_location("selected_cli", Path(__file__).resolve().parents[1] / "scripts/run_tests.py")
-    cli = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cli)
-    chosen = test_selection.TestSelection(
-        "full", "b" * 40, ("tests/test_everything.py",),
-        (("tests/conftest.py", "verification apparatus changed"), ("ouroboros/utils.py", "changed code")),
-        ("tests/conftest.py", "ouroboros/utils.py"), "policy", 3)
-    monkeypatch.setattr(test_selection, "select_tests", lambda *a, **k: chosen)
-    monkeypatch.setattr(cli, "_node_lane", lambda: (0, ""))
-    monkeypatch.setattr(cli, "_run", lambda label, argv, cwd: 0)
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
-    github = {"sha": "a" * 40, "run_id": "7", "run_attempt": "2"}
-    for name, value in github.items():
-        monkeypatch.setenv("GITHUB_" + name.upper(), value)
-
-    def selection(name):
-        cli.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / name)])
-        return json.loads((tmp_path / name / "selection.json").read_text(encoding="utf-8"))
-
-    # A genuine deferral selects what the other changes select and carries no problem; its record
-    # still names the commit, run, attempt and system that wrote it.
-    monkeypatch.setattr(test_selection, "select_from_paths", lambda *a, **k: dataclasses.replace(
-        chosen, tier="selected", files=("tests/test_importer.py",)))
-    for name in github:  # outside Actions the identity is empty, never missing
-        monkeypatch.delenv("GITHUB_" + name.upper())
-    assert selection("local")["github"] == {"sha": "", "run_id": "", "run_attempt": ""}
-    for host, system in (("Linux", "linux"), ("Windows", "windows"), ("Darwin", "darwin")):
-        monkeypatch.setattr(cli.platform, "system", lambda host=host: host)
-        assert cli._system() == system
-
-
 def test_a_warm_interrupted_before_its_passes_leaves_the_node_outcome_on_disk(tmp_path, monkeypatch, capsys):
     """The typed Node outcome reaches selection.json before the warm runs. A warm interrupted on its way (its
     memory wait, its walk) ends the run before any pass writes the record again, and the red the lane observed

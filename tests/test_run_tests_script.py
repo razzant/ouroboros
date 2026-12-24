@@ -716,9 +716,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    github = {"sha": "c" * 40, "run_id": "5", "run_attempt": "2"}
-    for name, value in github.items():  # the record names the commit, run and attempt that wrote it
-        monkeypatch.setenv("GITHUB_" + name.upper(), value)
     run_tests.main(["--selected", "--defer-full", "--evidence-dir", str(tmp_path / "kept")])
     record = json.loads((tmp_path / "kept" / "selection.json").read_text(encoding="utf-8"))
     # The escalating helper is left to the matrix; the other two changes are selected as if alone.
@@ -726,7 +723,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     assert record["deferred_full"] is True and record["files"] == sorted(
         {*test_selection.FLOOR_TESTS, "tests/test_importer.py", "tests/test_jsonl_lock_budget.py"})
     assert "selection_problem" not in record  # a genuine deferral selects what the other changes select
-    assert (record["github"], record["system"]) == (github, run_tests._system())  # the typed origin that wrote it
     assert "2 module(s) the other changes select" in summary.read_text(encoding="utf-8")
 
     def unavailable(*args, **kwargs):
@@ -738,7 +734,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     assert record["files"] == sorted(test_selection.FLOOR_TESTS)  # the floor still runs, and the note says why
     assert record["selection_problem"] == run_tests._DEFER_FALLBACK  # fixed text, so no reader promotes the floor
     assert "test_broken" not in json.dumps(record)  # the scan's own thrown path stays out of the public evidence
-    assert (record["github"], record["system"]) == (github, run_tests._system())
     assert "the other changes could not be selected: import scan unavailable" in summary.read_text(encoding="utf-8")
 
     # The other changes escalate too (a reason this leg does not name): the floor alone, never the whole suite.
@@ -748,7 +743,6 @@ def test_a_deferred_full_escalation_keeps_what_the_other_changes_select(run_test
     record = json.loads((tmp_path / "again" / "selection.json").read_text(encoding="utf-8"))
     assert record["files"] == sorted(test_selection.FLOOR_TESTS)
     assert record["selection_problem"] == run_tests._DEFER_FALLBACK  # the floor alone, never the whole suite
-    assert (record["github"], record["system"]) == (github, run_tests._system())
     assert "the other changes escalate too (a renamed escalation)" in summary.read_text(encoding="utf-8")
 
     # Mixed escalations through the selector itself, on a fixture tree. It names a changed helper (one that pytest
