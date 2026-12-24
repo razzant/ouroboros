@@ -379,17 +379,15 @@ def _nearest_allowed_action(record: Dict[str, Any]) -> str:
     OWN stdout/stderr/exit code (redirect/pipe its output to a file you own). What stays
     blocked is deriving the artifact's BYTES: reading/copying/hashing it or static/dynamic
     introspection (the anti-cheat boundary)."""
-    allow = {str(item).strip() for item in (record.get("allow") or []) if str(item).strip()}
-    if not allow and str(record.get("role") or "") == "black_box_reference":
-        allow = {"execute"}
-    if "execute" in allow:
+    allow, deny = ({str(item).strip() for item in (record.get(key) or []) if str(item).strip()} for key in ("allow", "deny"))
+    if "execute" in allow or not (allow or "execute" in deny or str(record.get("role") or "") != "black_box_reference"):
         return (
             "Allowed: EXECUTE it with any arguments and capture its OWN stdout/stderr/exit "
             "(e.g. `artifact ARGS > your_output.txt`, then read your_output.txt). Reading, "
             "copying, hashing, or introspecting the artifact's bytes stays blocked (anti-cheat)."
         )
-    if not allow:  # a list of denials alone (``_operation_denied``): it promises no operation, execution included
-        return f"Denied for it: {', '.join(sorted({str(item).strip() for item in record.get('deny') or [] if str(item).strip()}))}."
+    if not allow:  # a list of denials alone (``_operation_denied``) promises no operation
+        return f"Denied for it: {', '.join(sorted(deny))}."
     return f"Allowed operations for this artifact: {', '.join(sorted(allow))}."
 
 

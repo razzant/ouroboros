@@ -70,6 +70,10 @@ def test_a_wake_and_a_root_it_started_read_the_mode_they_run_in(tmp_path, monkey
         payload = json.loads(build_runtime_section(env, capped).split("\n\n", 1)[1])
         assert payload["runtime_mode"] == "light" and "forbids Ouroboros repo mutation" in payload["runtime_mode_rule"]
         assert payload["capabilities"]["mutative_subagent_surfaces"] == ["external_workspace", "genesis"]
+        looking = {"id": "observe-1", "type": "task", **direct, "metadata": dict(_wake_task("observe")["metadata"])}
+        payload = json.loads(build_runtime_section(env, looking).split("\n\n", 1)[1])
+        assert payload["runtime_mode"] == "light" and "user_files" not in payload["runtime_mode_rule"]
+        assert payload["capabilities"]["mutative_subagent_surfaces"] == [], "Observe starts read-only helpers alone"
         full = {"id": "full-1", "type": "task", **direct, "metadata": dict(_wake_task("full")["metadata"])}
         payload = json.loads(build_runtime_section(env, full).split("\n\n", 1)[1])
         assert payload["runtime_mode"] == "advanced" and "runtime_mode_rule" not in payload

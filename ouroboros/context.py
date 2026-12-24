@@ -466,8 +466,10 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         runtime_mode = os.environ.get("OUROBOROS_RUNTIME_MODE", "advanced")
     # A wake and a root consciousness started carry a per-task mode cap (Act/Observe = light) that the dispatcher
     # enforces: this uncached block names the mode the turn runs in; the prefix shared with Main never does (В31=B).
-    from ouroboros.consciousness_authority import effective_runtime_mode, is_consciousness_origin, task_mode_capped_light
+    from ouroboros.consciousness_authority import (
+        effective_runtime_mode, is_consciousness_origin, is_observe_origin, task_mode_capped_light)
 
+    observes = is_observe_origin(task.get("metadata"))  # narrower still: ``consciousness_authority`` refuses the rest by name
     if is_consciousness_origin(task.get("metadata")):
         runtime_mode = effective_runtime_mode(str(runtime_mode or ""), task.get("metadata"))
     runtime_data = {
@@ -561,6 +563,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         }
     if str(runtime_mode).lower() == "light":
         runtime_data["runtime_mode_rule"] = (
+            "light forbids Ouroboros repo mutation and control-plane edits; Observe writes its own task_drive and "
+            "artifact_store only." if observes else
             "light forbids Ouroboros repo mutation and control-plane edits, not user files: "
             "use user_files, artifact_store, task_drive, process outputs=[...], and "
             "skill_payload only for explicit scoped skill-payload work/repair (never runtime_data/uploads)."
@@ -572,13 +576,13 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.workspace_copies import workspace_copy_source_is_system
 
         copy_source_is_system = workspace_copy_source_is_system(ctx or env, str(task.get("workspace_root") or ""))
-        no_body_copy = copy_source_is_system and task_mode_capped_light(task.get("metadata"))  # refused whatever the toggle
+        refused = (VALID_WRITE_SURFACES if observes else  # by the wake's level, whatever the toggle says
+                   {"self_worktree"} if copy_source_is_system and task_mode_capped_light(task.get("metadata")) else ())
         runtime_data["capabilities"] = {
             "allow_mutative_subagents": bool(get_allow_mutative_subagents()),
             "mutative_subagent_surfaces": sorted(
                 s for s in VALID_WRITE_SURFACES
-                if get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
-                and not (s == "self_worktree" and no_body_copy)
+                if s not in refused and get_allow_mutative_subagents(s, source_is_system_repo=copy_source_is_system)
             ),
             "write_surfaces": sorted(VALID_WRITE_SURFACES),
             "web_search_backend": runtime_setting("OUROBOROS_WEBSEARCH_BACKEND", "auto"),
