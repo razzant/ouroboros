@@ -818,7 +818,7 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 - **A new file:** `upload` creates only under a free name and never replaces a file (a volume with neither hard links nor an exclusive rename takes it under a name just seen free). `write` overwrites, also with `create: true`, so it can be repeated. A repeated `delete` or `move` answers 404 once its source is gone.
 
 Errors:
-- `..`, a NUL or escaping links answer 400. Another control character in a new name becomes a space.
+- `..`, escaping links or a control character in a path (a tab and line breaks apart) answer 400. In a new name a control character becomes a space.
 - Owner-only files answer 403.
 - A destination collision on `mkdir`, `upload` or `transfer` answers 409 with the existing `error` text, `code: "path_already_exists"` and the destination leaf `name`. Translate the fixed message; insert `name` literally. Older or unknown responses retain their error text.
 
