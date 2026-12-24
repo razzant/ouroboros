@@ -265,7 +265,9 @@ def claimed_start_request(
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
     that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
-    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``).
+    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``). Such a start of a
+    work whose own limit is spent raises ``BudgetExceeded`` before anything is written: its helper pauses as on its
+    first model call (``usage_admission.refuse_spent_work``). A replay, a lookup and an adoption start nothing new.
     """
     from ouroboros.delegate_registration_policy import registration_held
     from ouroboros.execution_domain import is_work_ref, request_paths_refusal
@@ -287,6 +289,10 @@ def claimed_start_request(
     if not first_start and (denied := _replay_denied(drive, gateway, request_row, serving_store_id)):
         return False, denied
     try:
+        if first_start:
+            from ouroboros.usage_admission import refuse_spent_work
+
+            refuse_spent_work(drive, str(request_row.get("task_id") or ""))
         with ExitStack() as locks:
             if request_row.get("capture_id") and request_row.get("continuation_of"):
                 from ouroboros.delegate_continuation import snapshot_handover

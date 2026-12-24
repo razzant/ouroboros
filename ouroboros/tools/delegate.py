@@ -903,6 +903,7 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
     from ouroboros.delegate_continuation import settle_pre_admission_continuation_rejection
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_deadline import start_proven_unrun
+    from ouroboros.usage_accounting import BudgetExceeded
 
     read_info: Dict[str, Any] = {}  # what the accepted-start read saw (``read_out``): a lookup, a binding elsewhere
     claim_fate = getattr(exc, "engine_claim", "")
@@ -917,6 +918,8 @@ def _settle_failed_start(ctx: ToolContext, gateway: Any, exc: BaseException, *, 
         return accepted
     typed = isinstance(exc, (ClaudexorUnavailable, OwnerPauseRefused))
     code = getattr(exc, "code", str(exc)) if typed else f"pre_custody_exit_{type(exc).__name__}"
+    if isinstance(exc, BudgetExceeded):
+        history_facts = None  # the work's limit is spent: no failed start of this helper
     if start_attempted and requested and not recovering and not claim_fate and isinstance(exc, ClaudexorUnavailable):
         meta = getattr(ctx, "task_metadata", None)
         settled = settle_pre_admission_continuation_rejection(
