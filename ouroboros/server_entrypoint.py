@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import errno
 import gc
@@ -182,18 +182,14 @@ def unisolated_test_root(root: pathlib.Path) -> bool:
 def root_is_served_by(data_dir: pathlib.Path, pid: int) -> bool:
     """Whether ``pid`` is the server that holds this data root now: the kernel says its lock is held, and the holder's
     stamp names that PID. A free lock, taken here for an instant and given back, or an unreadable one is no."""
-    from ouroboros.platform_layer import file_lock_exclusive_nb
+    from ouroboros.platform_layer import file_lock_exclusive_nb, file_unlock
 
-    try:
-        fd = os.open(str(pathlib.Path(data_dir) / "state" / SERVER_LOCK_NAME), os.O_RDWR | getattr(os, "O_BINARY", 0))
-    except OSError:
-        return False
-    try:
-        file_lock_exclusive_nb(fd)
-    except OSError as exc:
-        return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and os.read(fd, 64).strip() == b"pid=%d" % pid
-    finally:
-        os.close(fd)
+    with suppress(OSError), open(pathlib.Path(data_dir) / "state" / SERVER_LOCK_NAME, "rb+", buffering=0) as lock:
+        try:
+            file_lock_exclusive_nb(lock.fileno())
+            file_unlock(lock.fileno())
+        except OSError as exc:
+            return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and lock.read(64).strip() == b"pid=%d" % pid
     return False
 
 

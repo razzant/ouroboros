@@ -298,7 +298,7 @@ _generation_binding = None  # (child handle, exact main binding), absent for an 
 
 def _recorded_server_identity(record: dict) -> str:
     """``"ours"``, ``"foreign"`` (gone, reused, another process) or ``"unknown"`` (unmeasurable, so no
-    signal and no retirement). A birth decides alone; older records without any keep their path/group/command proof."""
+    signal and no retirement). A birth decides, else the data folder's lock; a record without any: path/group/command."""
     try:
         pid = int(record.get("pid") or 0)
     except (TypeError, ValueError):

@@ -1649,6 +1649,8 @@ def test_a_birth_recorded_beside_an_older_fingerprint_settles_it(tmp_path):
     try:
         born = process_kernel_birth(proc.pid)
         assert _told({**entry, "kernel_birth": born}) is True
+        text = {**entry["fingerprint"], "start_time_boot": "Thu Dec 24 04:41:59 2026"}  # the kernel once did not answer
+        assert _told({**entry, "fingerprint": text, "kernel_birth": born}) is True
         assert _told({**entry, "kernel_birth": born.replace(re.search(r"\d+", born)[0], "1", 1)}) is False
     finally:
         proc.kill(); proc.wait(timeout=5)

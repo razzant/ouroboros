@@ -753,7 +753,7 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
             _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
         elif pinned:
             if IS_MACOS:  # no handle signals here: the captured birth, read again at the signal, stands for one
-                if start_token(pid) != proc["birth"]:
+                if not proc["birth"] or start_token(pid) != proc["birth"]:
                     raise ProcessLookupError("the captured process no longer holds this PID")
                 os.kill(pid, signal.SIGKILL)
             else:

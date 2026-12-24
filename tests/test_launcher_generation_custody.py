@@ -628,8 +628,8 @@ def _companion_rows(launcher_root, procs, proving=("proven",)):
 def test_the_limited_close_stops_a_proven_companion_through_its_pin_never_its_pid(launcher_root, monkeypatch, caplog,
                                                                                 sentinel):
     """#5015 r5 A-R5-1, real native targets: a companion its custody row proves is pinned
-    (``capture_process_stop_target``) and only that pin is signalled, never its PID: its pidfd on Linux; on macOS, where
-    no handle signals, the birth captured with it and read again."""
+    (``capture_process_stop_target``) and only that pin is signalled: its pidfd on Linux; on macOS, where no handle
+    signals, its PID once the birth captured with it is read again."""
     import logging
 
     launcher, _ = launcher_root

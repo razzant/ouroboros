@@ -91,7 +91,7 @@ def capture_process_stop_target(pid: int) -> dict:
 
     if pid <= 0 or pid == os.getpid():
         raise ValueError("invalid stop target")
-    handle, birth = None, platform.process_start_time(pid)
+    handle, birth = None, platform.start_token(pid) if platform.IS_MACOS else ""
     if platform.IS_WINDOWS:
         import _winapi
         handle = subprocess.Handle(_winapi.OpenProcess(0x1001, False, pid))

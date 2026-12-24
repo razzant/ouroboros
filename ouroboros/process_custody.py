@@ -266,7 +266,7 @@ def _recorded_identity(entry: Dict[str, Any]) -> tuple[Optional[bool], Dict[str,
     pid = int(entry.get("pid") or 0)
     recorded = entry.get("fingerprint") if isinstance(entry.get("fingerprint"), dict) else {}
     birth, date, command = (str(recorded.get(key) or "") for key in ("start_time_boot", "start_time", "cmd_sha256"))
-    birth = birth or str(entry.get("kernel_birth") or "")
+    birth = str(entry.get("kernel_birth") or "") or birth
     live = process_start_time(pid) if birth or date else ""
     if not live:
         return None, {}, []
@@ -309,7 +309,7 @@ def measured_identity_mismatch(entry: Dict[str, Any]) -> Dict[str, Any]:
     same, measured, mismatches = _recorded_identity(entry)
     if same is not False or ("cmd_sha256" in mismatches and pid_is_zombie(pid)):
         return {}
-    return {"recorded": entry["fingerprint"], "measured": measured, "mismatches": mismatches}
+    return {"recorded": entry.get("fingerprint"), "measured": measured, "mismatches": mismatches}
 
 
 def record_not_ours(drive_root: Any, entry: Dict[str, Any], evidence: Dict[str, Any], *,
