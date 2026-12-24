@@ -1433,6 +1433,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
     provider_started, opened = getattr(failed_capture, "predicted_free_tokens", None) is None, failed_capture
+    refused_there = provider_started  # by the provider itself, in this recovery
     pending, passes = prepared, iter((("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES)
     while steps := (pending,) if pending else next(passes, ()) or past_estimate(ctx, failed_capture, fit, opened, done, changed):
         if steps == HEARD:
@@ -1464,7 +1465,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         moved, asking = steps == (INPUT_POINTER_STEP,), steps == ASKED  # the work went to its source: the reply follows the view it left
         try:
             retry_msg, retry_cost = _loop()._dispatch_round_model(
-                ctx, fit, attempt_cap=1 if provider_started else ctx.attempt_cap,  # the first request the provider sees is an ordinary one
+                ctx, fit, attempt_cap=1 if refused_there else ctx.attempt_cap,  # the first request the provider sees is an ordinary one
                 tell_changes=False, start_captions=start_captions,
                 candidate_predicate=None if asking else _strict_context_shrink_predicate(failed_capture, moved=moved, exact=steps == (REFRESHED_INPUT_STEP,)),
                 max_tokens=None if moved else min(int(getattr(failed_capture, "max_completion_tokens", 0) or 0) or MAIN_REPLY_RESERVE_TOKENS, MAIN_REPLY_RESERVE_TOKENS))
@@ -1492,8 +1493,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
             return _skipped("failed_candidate_not_comparable")
         if refused or getattr(failed_capture, "state", None) == "settled":
             pending = withhold_media_for_fit(ctx.accumulated_usage, refused)
+        refused_there = refused_there or getattr(failed_capture, "predicted_free_tokens", None) is None
         if asking:  # the provider refused what only this host's estimate had: its word opens the reads, and judges their retries
-            provider_started, opened, passes = getattr(failed_capture, "predicted_free_tokens", None) is None, failed_capture, iter(READ_PASSES)
+            provider_started, opened, passes = refused_there, failed_capture, iter(READ_PASSES)
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         target, slack = _refusal_target(ctx, fit, failed_capture)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit

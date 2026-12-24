@@ -550,6 +550,27 @@ def test_a_refusal_the_passes_meet_lets_the_reads_i_chose_yield_in_that_very_rou
     assert refused and _whole(sent[refused[-1]], 2) == [1]
 
 
+def test_a_provider_that_has_refused_the_size_is_asked_once_for_each_smaller_request(long_work, monkeypatch):
+    """This host stops a request at the wall, so the first cut one is the first the provider sees in that round, and gets the
+    ordinary attempts of a call. The provider refuses that one by its size. After its own word each smaller request goes out
+    once, as after a refusal that opened the round."""
+    from ouroboros import loop
+
+    asked, refused, dispatch = [], [], loop._dispatch_round_model
+    monkeypatch.setattr(loop, "_dispatch_round_model", lambda ctx, fit, **kw: asked.append(
+        (ctx.round_idx, len(work.sent), kw.get("attempt_cap"))) or dispatch(ctx, fit, **kw))
+
+    def turn(_size, _kwargs):
+        if work.refused and not refused:
+            refused.append(len(work.sent))
+            _too_long()
+
+    work = long_work.begin(300_000)
+    work.live(turn, *work.readings(6, chosen=False, size=150_000), loop_world.DONE)
+    [wall] = {number for number, sent, _cap in asked if sent == refused[0]}
+    assert [cap for number, _sent, cap in asked if number == wall] == [None, None, 1]
+
+
 @pytest.mark.parametrize("again", [False, True], ids=["once", "and-the-smaller-request-too"])
 def test_a_round_goes_by_the_providers_word_once_it_was_asked_and_until_nothing_i_chose_can_yield(long_work, again):
     """200,000 tokens, 87,500 of them my human's words. This host stops at 134,464; this provider takes all that leaves the
