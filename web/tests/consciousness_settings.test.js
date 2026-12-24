@@ -275,6 +275,10 @@ test('the second-check mark shows only on eligible rows, one row at a time, and 
     // The roster carries the owner's choice as one mark at most.
     assert.deepEqual(markRecheckRow(roster, recheckDraft()), { enabled: true, items: [packet('a'), packet('b')] });
     assert.deepEqual(markRecheckRow(roster, 'b').items.map((item) => item.rechecks_flags), [false, true]);
+    // A row is found by its id as the server reads it and keeps it as written; a blank id marks none.
+    const spaced = { enabled: true, items: [packet(' a '), packet('b', true)] };
+    assert.deepEqual(['a', ' '].map((id) => markRecheckRow(spaced, id).items.map((item) => [item.subagent_id, item.rechecks_flags])),
+        [[[' a ', true], ['b', false]], [[' a ', false], ['b', false]]]);
     // A marked row that cannot run now keeps its mark in view, so the owner can untick it.
     syncRecheckState(recheckFromSettings({ OUROBOROS_SUBAGENTS: { enabled: true, items: [{ ...packet('a', true), enabled: false }, packet('b')] } }), null);
     assert.match(recheckMarkHtml({ subagent_id: 'a' }, 1), /data-recheck-row="a"><input[^>]*checked> Re-checks flagged actions/);

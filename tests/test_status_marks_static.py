@@ -92,6 +92,7 @@ warning | web/style.css | .widget-metric[data-tone="warn"] | border-left-color
 warning | web/style.css | .widget-table-status[data-tone="warn"] | color
 warning | web/settings.css | #page-settings :is(.ui-row-meta, .models-main-meta, [data-setting-meta])[data-tone="warn"] | color
 warning | web/settings.css | #page-skills :is(.ui-row-meta, [data-setting-meta])[data-tone="warn"] | color
+warning | web/settings.css | .agents-reviewers-said[data-tone="warn"] | color
 warning | web/settings.css | .local-toggle[data-warning="1"] | color
 warning | web/settings.css | .mcp-server-status-warn | background, color
 warning | web/settings.css | .resource-message[data-tone="warn"] | background, color
