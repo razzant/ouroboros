@@ -1109,12 +1109,12 @@ def _response_call(arguments='{"ok":true}', **fields):
 _THOUGHT = {"type": "reasoning", "id": "rs_1", "summary": []}
 
 
-def _openai_refusal(message, *, param, code="unsupported_value"):
+def _openai_refusal(message, *, param, code="unsupported_value", **beside):
     """The SDK's own HTTP 400 for a refused request form, as the direct OpenAI client raises it."""
     import openai
 
     body = {"message": message, "type": "invalid_request_error", "param": param, "code": code}
-    response = httpx.Response(400, json={"error": body},
+    response = httpx.Response(400, json={"error": body, **beside},
                               request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
     return openai.BadRequestError(f"Error code: 400 - {json.dumps({'error': body})}", response=response, body=body)
 
@@ -1269,12 +1269,14 @@ def test_slot_timeout_reports_only_the_chat_forms_that_reached_the_sender(
 
 
 def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
-    """Any other answer ends the test where it stands: a refusal of another field, a key refusal, a rate limit, a
-    reasoning refusal that names no tool dialect, or a connection broken after the send is never followed by
-    another form."""
+    """Any other answer ends the test where it stands: a refusal of another field, a key refusal, an exact one that
+    counts tokens already spent, a rate limit, a reasoning refusal that names no tool dialect, or a connection broken
+    after the send is never followed by another form."""
     observed = _bypass_accounting(monkeypatch)
     for first in (_openai_refusal("Unsupported parameter: 'max_completion_tokens'", param="max_completion_tokens"),
-                  _openai_refusal("Incorrect API key provided", param=None, code="invalid_api_key")):
+                  _openai_refusal("Incorrect API key provided", param=None, code="invalid_api_key"),
+                  _openai_refusal(*_CUSTOM_REFUSED[:1], param=_CUSTOM_REFUSED[1],
+                                  usage={"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11})):
         peer = _Remote([first])
         client = LLMClient()
         monkeypatch.setattr(client, "_new_remote_client", lambda _target, peer=peer: peer)
@@ -1300,7 +1302,7 @@ def test_provider_test_resends_nothing_but_an_exact_rung_refusal(monkeypatch):
         assert [_chat_form(call) for call in peer.calls] == [("custom", None), ("function", None)]  # no third form
         assert result["applied"] == {"api": "chat_completions", "tool_dialect": "function",
                                      "effort": "provider_default", "rung": "provider_rejected_tool_dialect"}
-    assert len(observed) == 2 + 2 * len(after_custom)
+    assert len(observed) == 3 + 2 * len(after_custom)
 
 
 def test_the_settings_button_says_works_without_claiming_reasoning(monkeypatch, caplog):

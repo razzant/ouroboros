@@ -150,21 +150,21 @@ class WireRejection:
 
 
 def _status_claims(transport: Tuple[Any, ...], *carriers: Any) -> set:
-    """Each numeric status the received answer states: the transport's (a 2xx one carries a returned error body or
-    a stream's sentinel and states none of its own) and every carrier's ``status_code``, ``status`` and ``code``.
-    A 422 and a 400 both say the request was refused as invalid: a wrapper's generic input-error code beside the
-    other is one claim, so only a status of another kind (a limit, an access answer, a server failure) disagrees."""
-    claims = {value for value in transport if type(value) is int and not 200 <= value < 300} | {*_stated(*carriers)}
-    return {400 if claim == 422 else claim for claim in claims}
+    """Each numeric status the received answer states (``_stated``). A 422 and a 400 both say the request was refused
+    as invalid: a wrapper's generic input-error code beside the other is one claim, so only a status of another kind
+    (a limit, an access answer, a server failure) disagrees."""
+    return {400 if claim == 422 else claim for claim in _stated(transport, *carriers)}
 
 
-def _stated(*carriers: Any) -> Iterator[int]:
-    """The numeric statuses received objects state, in order; a textual (``INVALID_ARGUMENT``) or null one hides none."""
-    for carrier in carriers:
+def _stated(transport: Tuple[Any, ...], *carriers: Any) -> Iterator[int]:
+    """The numeric statuses an answer states, in order: the transport's, then every carrier's ``status_code``,
+    ``status`` and ``code``. A 2xx brought a returned error body or a stream's sentinel and states none of its own;
+    a textual one (``INVALID_ARGUMENT``) or a null hides no other."""
+    for carrier in (*({"status_code": value} for value in transport), *carriers):
         for key in ("status_code", "status", "code") if isinstance(carrier, Mapping) else ():
             value = carrier.get(key)
             value = int(value) if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value) else value
-            if type(value) is int and 100 <= value <= 599:
+            if type(value) is int and 100 <= value <= 599 and not 200 <= value < 300:
                 yield value
 
 
@@ -221,8 +221,7 @@ def read_wire_rejection(error: Any, *, response_body: Any = None) -> WireRejecti
     body = received if isinstance(received, Mapping) else {}
     node = body.get("error") if isinstance(body.get("error"), Mapping) else body
     transport = (getattr(error, "status_code", None), getattr(response, "status_code", None))
-    stated = _stated(*({"status_code": value} for value in transport), body, node)
-    status = next((value for value in stated if not 200 <= value < 300), None)  # a 2xx carried the refusal here
+    status = next(_stated(transport, body, node), None)
     status_conflict = len(_status_claims(transport, body, node)) > 1
     original = _refusal_text(error, received, body, node)
     message = original.lower()
