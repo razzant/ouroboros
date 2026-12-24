@@ -33,7 +33,7 @@ def test_primary_endpoint_and_state_fallback_share_status(monkeypatch, tmp_path,
                 "places_brief": [{"place_id": "mail", "label": "Inbox"}], **facts}
     clock = object.__new__(BackgroundConsciousness)
     clock._drive_root = tmp_path
-    monkeypatch.setattr(clock, "status_snapshot", lambda: dict(snapshot))
+    monkeypatch.setattr(clock, "status_snapshot", lambda **_kw: dict(snapshot))
     monkeypatch.setattr(server, "_consciousness", clock)
     monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
@@ -138,7 +138,7 @@ def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_pat
     clock = object.__new__(BackgroundConsciousness)
     clock._drive_root = tmp_path
     observations, history_reads = [], []
-    monkeypatch.setattr(clock, "status_snapshot", lambda: observations.append(1) or {"enabled": enabled is True})
+    monkeypatch.setattr(clock, "status_snapshot", lambda **_kw: observations.append(1) or {"enabled": enabled is True})
     monkeypatch.setattr(view, "wake_ids", lambda *args: history_reads.append(1) or [])
     monkeypatch.setattr(view, "recent_wakes", lambda *args, **kw: [])
     monkeypatch.setattr(server, "_consciousness", None if phase == "missing" else clock)

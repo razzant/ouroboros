@@ -6,6 +6,7 @@ import pathlib
 import stat
 import sys
 import unicodedata
+from collections.abc import Callable
 from string import ascii_lowercase, ascii_uppercase
 
 
@@ -78,6 +79,83 @@ def _fold_allocation_case(part: str) -> str:
     return "".join(upper if len(upper) == 1 else char for char, upper in zip(part, map(str.upper, part)))
 
 
+def _allocation_spelling(part: str, fold_case: bool, normalize: bool) -> str:
+    part = _fold_allocation_case(part) if fold_case else part
+    return unicodedata.normalize("NFD", part) if normalize else part
+
+
+def _darwin_data_counterpart(path: pathlib.Path, spell: Callable[[str], str]) -> pathlib.Path:
+    """An alternate spelling to check, not proof of a firmlink (see Darwin kept_spelling)."""
+    data = pathlib.Path("/System/Volumes/Data")
+    depth = len(data.parts)
+    if tuple(map(spell, path.parts[:depth])) == tuple(map(spell, data.parts)):
+        return pathlib.Path(path.anchor, *path.parts[depth:])
+    return data.joinpath(*path.parts[1:])
+
+
+def registered_project_children(root: pathlib.Path, *, drive_root: os.PathLike | str, mapped: bool) -> Callable[[str], bool]:
+    """One allocation's reserved names, including missing folders in deleted rooms.
+
+    A checkout could recreate a registered descendant too, so reserve its first component under the root.
+    Refuse a root whose creation would also recreate a registered directory on the way to it.
+    Registry writers keep resolved local paths. Older mapped rows can still name a service or policy alias.
+    """
+    from ouroboros import work_domain
+    from ouroboros.project_admission import reserved_rooms
+
+    observed = None if mapped else _allocation_prefix(root)
+    rules = _allocation_volume_rules(observed[0], observed[1]) if observed else (False, False)
+
+    def spell(part: str) -> str:
+        return _allocation_spelling(part, *rules)
+
+    parent = tuple(map(spell, root.parts))
+    alias = _darwin_data_counterpart(root, spell) if observed and sys.platform == "darwin" else None
+    alternate = tuple(map(spell, alias.parts)) if alias is not None else ()
+    alias_verified = None
+    mapped_folder = work_domain.project_reservation_paths() if mapped else None
+    names, reserved_depth = set(), 0
+    for row in reserved_rooms(drive_root):
+        if not isinstance(folder := row.get("working_dir"), str) or not folder:
+            continue
+        path = pathlib.Path(folder)
+        parts = tuple(map(spell, (mapped_folder(path) if mapped_folder is not None else path).parts))
+        matched = parent
+        if not allocation_side(parts, parent):
+            if not alternate or not allocation_side(parts, alternate):
+                continue
+            if alias_verified is None:
+                # Prove the two spellings of the existing prefix once. Compare the absent tail
+                # lexically on that volume; no registry row's own directory needs to be opened.
+                assert alias is not None and observed is not None
+                _, info, missing = observed
+                prefix = pathlib.Path(*alias.parts[:len(alternate) - len(missing)])
+                other = _allocation_directory_stat(prefix)
+                alias_verified = bool(info.st_ino and other is not None and os.path.samestat(info, other))
+            if not alias_verified:
+                continue
+            matched = alternate
+        if len(parts) > len(matched):
+            names.add(parts[len(matched)])
+        else:
+            reserved_depth = max(reserved_depth, len(parts) + len(parent) - len(matched))
+    if reserved_depth:
+        reserved_parent = pathlib.Path(*root.parts[:reserved_depth])
+        if mapped:
+            try:
+                exists = stat.S_ISDIR(work_domain.lstat(reserved_parent, pinned=True).st_mode)
+            except FileNotFoundError:
+                exists = False
+        else:
+            exists = observed is not None and len(observed[0].parts) >= reserved_depth
+        if not exists:
+            from ouroboros.launch_roots import WorkRootUnavailable
+
+            raise WorkRootUnavailable(f"Creating a project here would recreate a registered project folder at "
+                                      f"{reserved_parent}. Choose a separate Folder for new projects in Settings.")
+    return lambda name: spell(name) in names
+
+
 def local_allocation_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:
     """Use existing directory identity and compare missing suffixes in that directory's namespace."""
     if literal := allocation_side(folder.parts, target.parts):
@@ -91,11 +169,10 @@ def local_allocation_overlap(folder: pathlib.Path, target: pathlib.Path) -> str:
         exact = allocation_side(suffix, guard)
         if exact:
             return exact
-        fold_case, normalize = _allocation_volume_rules(left, a)
+        rules = _allocation_volume_rules(left, a)
 
         def folded(part: str) -> str:
-            part = _fold_allocation_case(part) if fold_case else part
-            return unicodedata.normalize("NFD", part) if normalize else part
+            return _allocation_spelling(part, *rules)
 
         return allocation_side(tuple(map(folded, suffix)), tuple(map(folded, guard)))
     if not guard and _has_allocation_ancestor(left, right, b):

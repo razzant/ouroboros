@@ -90,7 +90,9 @@ Credential, Bible and identity fences use physical owner locations (`credential_
 
 #### Web access mechanisms (three distinct paths — do not conflate)
 
-`search_routes.py` resolves built-in Source/Model (Auto or strict; DeepSeek strict only; blank: `SEARCH_MODELS`) apart from skills/MCP; only `kind@name::` uses a connection's key (§7). A call's model is mandatory: its legs or a stated failure. `unavailable_reason` feeds Settings; the registry hides the tool only if no call can run. The Anthropic pin keeps a saved bare id's legacy default. Paths:
+`search_routes.py` resolves `web_search` Source/Model (Auto or strict; DeepSeek and skills strict only; blank: `SEARCH_MODELS`) apart from MCP and a skill's own tools; only `kind@name::` uses a connection's key (§7). A call's model is mandatory: its legs or a stated failure. `unavailable_reason` feeds Settings; the registry hides the tool only if no call can run. The Anthropic pin keeps a saved bare id's legacy default.
+
+A skill Source (`plugin:<skill>`, `search_sources.py`) names an extension's `web_search_provider`. Only `web_search` reaches it through the loop runner (grants, Safety, Stop). Before and after Safety each call checks enablement, grants, settings and the confirmed bytes, installation and exact address (`OUROBOROS_WEBSEARCH_APPROVAL`). A [reviewed adapter](../CREATING_SKILLS.md#contributing-controls-and-speech-engines) captures address and credentials in the bound handler before offload; core checks the bound read and trusts the send. Pre-dispatch refusal is definite; no readable answer after dispatch is unknown. No retry or retarget. Results keep `physical_dispatch`, `extension_generation` and `content_hash`.
 
 | path | reasoning model | fetch authority | evidence |
 |---|---|---|---|

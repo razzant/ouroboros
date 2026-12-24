@@ -8,6 +8,7 @@ import asyncio
 import json
 import pathlib
 import threading
+import time
 import types
 
 import pytest
@@ -1774,6 +1775,117 @@ def test_a_recorded_stop_and_the_presence_author_census_move_the_revision(servin
     gap = publication._presence_authors(str(serving.root))
     monkeypatch.setattr(conversation_lease, "live_presence_roots", lambda root: {"roots": [], "complete": True})
     assert publication._presence_authors(str(serving.root)) != gap
+
+
+DAY = 24 * 3600
+
+
+@pytest.fixture
+def alarm(serving, monkeypatch):
+    """The real clock over the real ledger behind the published state line, at the instant ``now``; nothing is written
+    unless the test does. ``polls(at)``: the generation, dollars and verdict one poll at ``now + at`` answers with, once
+    the read it may have left behind has landed."""
+    from ouroboros import consciousness
+    from ouroboros.consciousness_view import describe_consciousness_state
+    from supervisor import panic_choice
+    from tests.fixtures_usage_store import _settle
+
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "10")
+    clock = consciousness.BackgroundConsciousness(serving.root, serving.root.parent / "repo", lambda: 1)
+    now, passed = float(int(time.time())), [0.0]
+    monkeypatch.setattr(consciousness, "time", types.SimpleNamespace(time=lambda: now + passed[0], monotonic=time.monotonic))
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: clock)
+    serving.app.state.describe_bg_consciousness_state = lambda on: describe_consciousness_state(
+        clock.status_snapshot(behind=True), on)
+
+    def spend(usd, at, task="wake-1"):
+        with monkeypatch.context() as patch:
+            patch.setattr(usage_store, "utc_now_iso", lambda: consciousness._iso(now + at))
+            _settle(serving.root, cost=usd, cost_final=True, task_id=task, root_task_id=task, category="consciousness")
+
+    def polls(at):
+        passed[0] = at
+        response = _get(serving.app)
+        for thread in threading.enumerate():
+            if thread.name == "consciousness-allowance":
+                thread.join(10)
+                assert not thread.is_alive()
+        line = _payload(response)["bg_consciousness_state"]
+        return int(response.headers[publication.GENERATION_HEADER]), line["spent_24h_usd"], line["allowance_status"]
+
+    return types.SimpleNamespace(clock=clock, spend=spend, polls=polls, now=now)
+
+
+def test_a_quiet_pages_sum_is_read_again_each_minute_and_only_new_numbers_make_a_body(alarm):
+    alarm.spend(5.0, 30 - DAY)  # leaves the window in 30 s
+    alarm.spend(4.0, -60)
+    assert [alarm.polls(at) for at in (0, 59)] == [(1, 9.0, "available")] * 2
+    assert alarm.polls(61) == (1, 9.0, "available"), "the last numbers at once, from the held body"
+    assert [alarm.polls(at) for at in (62, 63, 130, 131)] == [(2, 4.0, "available")] * 4, \
+        "that poll began a read; the read of 130 found the same numbers"
+
+
+def test_a_wake_that_spent_to_its_limit_reaches_a_quiet_page_without_another_write(alarm, serving):
+    from ouroboros.task_results import write_task_result
+
+    alarm.spend(9.0, -60, "earlier")
+    assert alarm.polls(0)[1:] == (9.0, "available")
+    alarm.clock._read_allowance(alarm.now + 1, admits=True)  # the wake's own check
+    alarm.clock._own_wake = {"task_id": "wake-1", "wake_cause": "own_clock", "initiator": "consciousness", "finished": False}
+    alarm.spend(1.0, 5)
+    write_task_result(serving.root, "wake-1", "cancelled", reason_code="budget_exhausted")
+    alarm.clock._wake_finished("wake-1", False, pooled=True)
+    assert alarm.clock._last_wake_outcome == "stopped:budget"
+    assert alarm.clock._allowance_view(alarm.now + 9, behind=True)["settled_usd"] == 9.0, "the last sum, at once"
+    alarm.polls(10)
+    first, then = alarm.polls(11), alarm.polls(12)
+    assert first == then and first[1:] == (10.0, "exhausted")
+
+
+def test_a_spent_days_returned_room_and_a_failed_reads_retry_reach_a_quiet_page_in_their_own_answer(alarm, monkeypatch):
+    alarm.spend(6.0, 300 - DAY)  # leaves the window in 300 s, and room returns with it
+    alarm.spend(5.0, -60)
+    assert [alarm.polls(at)[1:] for at in (0, 250, 299)] == [(11.0, "exhausted")] * 3
+    assert alarm.polls(301)[1:] == (5.0, "available")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.consciousness.allowance_window", lambda *_a, **_k: {
+            "status": "allowance_unknown", "limit_usd": 10.0, "settled_usd": None})
+        alarm.polls(362)
+        assert alarm.polls(363)[1:] == alarm.polls(420)[1:] == (None, "allowance_unknown")
+    assert alarm.polls(424)[1:] == (5.0, "available")
+
+
+def test_a_read_that_lands_while_a_body_is_built_never_stays_under_the_sum_it_was_asked_with(alarm, serving, monkeypatch):
+    """The probe names 9.0; the read it left behind fails before the body is built, which says so. A minute later the
+    ledger answers 9.0 again: the key is the old one, the body is not."""
+    from tests.fixtures_usage_store import _settle
+
+    alarm.spend(9.0, -60)
+    assert alarm.polls(0)[1:] == (9.0, "available")
+    describe = serving.app.state.describe_bg_consciousness_state
+
+    def after_the_read(on):
+        for thread in threading.enumerate():
+            if thread.name == "consciousness-allowance":
+                thread.join(10)
+        return describe(on)
+
+    serving.app.state.describe_bg_consciousness_state = after_the_read
+    _settle(serving.root, cost=1.0, cost_final=True, task_id="other", root_task_id="other", category="task")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.consciousness.allowance_window", lambda *_a, **_k: {
+            "status": "allowance_unknown", "limit_usd": 10.0, "settled_usd": None})
+        assert alarm.polls(61)[1:] == (None, "allowance_unknown")
+    assert alarm.polls(125)[1:] == (9.0, "available")
+
+
+def test_a_clock_answers_only_for_its_own_installation(alarm, serving, tmp_path):
+    def shown(root):
+        return next(part[1] for part in publication.probe(str(root)) if part[0] == "consciousness_allowance")
+
+    alarm.spend(4.0, -60)
+    alarm.polls(0)
+    assert shown(serving.root)["settled_usd"] == 4.0 and shown(tmp_path / "other") is None
 
 
 def test_an_unprovable_source_is_never_reused(serving, monkeypatch):

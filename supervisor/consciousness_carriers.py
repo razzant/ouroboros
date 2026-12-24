@@ -97,10 +97,13 @@ def cited_owner_schedules(drive_root) -> list[tuple[str, str]]:
     from ouroboros.consciousness_authority import schedule_owner_corpus
     from ouroboros.schedule_contract import words_came_with_text
     from supervisor.queue import list_scheduled_tasks
+    from supervisor.schedule_view import finished
 
     found = []
     for record in list_scheduled_tasks(drive_root).get("tasks") or []:
         if not isinstance(record, dict) or not record.get("id") or record.get("enabled") is False or record.get("writer_kind") != "owner":
+            continue
+        if finished(record):
             continue
         quote = _cited_quote(schedule_owner_corpus(record), record.get("writer_origin")) if words_came_with_text(record) else ""
         if quote:
@@ -120,6 +123,12 @@ def observed_stop_here(drive_root) -> bool | None:
     """The bound clock's local veto; None if this process cannot observe the clock."""
     clock = _local_clock()
     return clock.stopped_here(drive_root) if clock is not None else None
+
+
+def observed_allowance(drive_root) -> dict | None:
+    """The allowance window the bound clock shows a polled page now (``polled_allowance``); None as above."""
+    clock = _local_clock()
+    return clock.polled_allowance(drive_root) if clock is not None else None
 
 
 def _stopped_here(drive_root) -> bool:

@@ -611,13 +611,14 @@ def _search_route_models(settings: dict) -> list[str]:
     sends its choice on, whatever their local readiness: every leg of the saved model (its named
     connection kept); where the Source's recommendations are the choice instead (blank or unapplied
     Model, or a saved one no transport serves, which a call naming its own model meets), every
-    recommended leg. Auto's other-model fallback behind a saved model is no part of that choice."""
+    recommended leg. Auto's other-model fallback behind a saved model is no part of that choice, and a
+    skill Source sends on none of these routes."""
     from ouroboros.search_routes import resolve_web_search_route
 
     route = resolve_web_search_route(settings=settings)
     if route.get("error"):
         route = resolve_web_search_route(settings=settings, model="")
-    legs = [leg for leg in route["legs"] + route["unavailable"] if leg["source"] != "ddgs"]
+    legs = [leg for leg in route["legs"] + route["unavailable"] if leg["source"] != "ddgs" and "extension_source" not in route]
     chosen = [leg for leg in legs if leg["model_source"] == "selection"] or legs
     return [f"{connection_id(leg['source'], leg.get('connection', ''))}::{leg['model']}" for leg in chosen]
 

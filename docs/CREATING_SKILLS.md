@@ -246,9 +246,9 @@ manifest instead of only what was wrong.
 
 `contributes` is an optional list of up to 32 mappings on instruction or extension
 skills. Each needs a unique `id` matching `[a-z0-9_]{1,40}` and exactly one of
-`placement` or `provides`. Shape errors reject the manifest; semantic errors drop
-only that entry, with a repair warning in preflight and the contribution catalog.
-There is no additional PluginAPI registration call.
+`placement` or `provides`. Shape errors reject the manifest; semantic errors fail a new
+release's preflight, and drop only that entry from one already accepted, with the reason
+in the contribution catalog. There is no additional PluginAPI registration call.
 
 | Field | Contract |
 |---|---|
@@ -307,6 +307,55 @@ yourself. Return `{text}`, `{text:"", status:"no_speech"}` or
 512 KiB route cap. The recorder enforces the declared limits; do not require a
 multipart wrapper or a skill-specific host upload exception.
 
+Declare one Source per extension in a top-level `web_search_provider` block. Pre-2.9 cores ignore
+the block but reject unknown `contributes` entries at preflight. The owner picks the Source in
+Settings › Models › Web search and confirms its recipient:
+
+```yaml
+plugin_api: "2.8"                   # below 2.9, so an older core still loads the release
+permissions: [net, tool, read_settings]
+env_from_settings: [FINDER_URL, FINDER_KEY]
+tools:
+  - {name: web_search_provider, effect: read}  # required for Advises wakes; avoids a Safety check for a declared read
+web_search_provider:
+  title: Finder                     # ≤40 characters
+  version: 1
+  tool: web_search_provider
+  endpoint: {setting: FINDER_URL}   # or {url: "https://finder.example/v1/search"}
+  required_settings: [FINDER_KEY]   # optional
+```
+
+Register `web_search_provider(query)` via `register_tool` only on PluginAPI 2.x, minor ≥9
+(`get_runtime_info()["plugin_api_version"]`): older cores would list it. Preflight sees an
+ordinary tool; only `web_search` finds it live. Name standalone tools separately.
+`query` is the only search argument. Handler context, grants, search access, Safety and Stop
+stay unchanged.
+
+Capture the exact declared address and credentials in the bound handler before offloading I/O.
+Take settings from one `get_settings` or `get_settings_state` read; a literal address must
+match the manifest. Use only those captured values for the call, without rereads in workers
+or redirects. Bound reads refuse changed settings; ordinary tools keep live reads. Calls may
+overlap. Review follows the values through to the send.
+
+Return JSON `{status, results: [{title, url, snippet}], sources?: [{title, url}], summary?,
+summary_kind?, error?, reason_code?}`. Use `ok` for a usable answer, `empty` for a successful
+search with `results: []` and no matches, `partial` for usable but incomplete results, `unparsed`
+for a reply you could not interpret and `error` for failure. The host drops and counts invalid
+web links. An empty claim with malformed data becomes `unparsed` without usable content, or
+`partial` with it. Set `summary_kind: model_generated` for a model-written summary; the host
+copies that marker into `details.summary_kind` only with a nonblank summary.
+
+For `unparsed` or `error` use `provider_outcome_unknown` when the request may have been accepted.
+Other `reason_code` values that reach the model are `access_closed`, `settings_unknown`,
+`not_configured`, `missing_grants`, `auth_rejected`, `rate_limited`, `redirect_refused`,
+`provider_unreachable`, `query_limit` and `stopped`; unknown or missing codes become
+`provider_response_failed`. The host supplies the error text and may retain valid sources with
+a failure; it does not show the adapter's raw `error`. A crash or missing readable result after
+dispatch is unknown. The host never retries or asks another source.
+
+Settings shows the origin and flags hidden parts of the confirmed address. A later search needs
+fresh confirmation after an update or address change, but not after key rotation alone.
+
 A capsule-row chip reads a small status route and opens its Widgets tab:
 
 ```yaml
@@ -321,8 +370,7 @@ contributes:
 Host modules and their relative imports load from captured revision URLs such as
 `/api/extensions/<skill>/ui/<revision>/ui/name.js`; CSS, JSON and images under
 `ui/` are captured too. Editing disk files does not change a loaded generation;
-unload or a new revision makes its old URLs return 404. Export `mount(ctx)` and
-return `{dispose}`; release resources when disposed. These are trusted page
+unload or a new revision makes its old URLs return 404. These are trusted page
 modules, distinct from sandboxed widget modules or model-written mini-apps.
 Every skill gets `page_module` through the ordinary grant: the owner's, or the
 auto-grant setting once its release is accepted (a built-in's trusted source counts).
@@ -674,7 +722,7 @@ run judges whether the skill is still there). The syntax is standard 5-field
 cron (`minute hour day month weekday`), with host-local timezone by default and
 an optional IANA timezone override. If Ouroboros was offline when an adopted
 cron became due, the scheduler performs one catch-up run rather than replaying
-every missed occurrence.
+every missed occurrence, and none once the schedule's own end (`until`) has come.
 
 Schedules that earlier versions mirrored from a manifest automatically were
 adopted once as ordinary rows: they keep their ids, history and owed work, and
@@ -2211,9 +2259,10 @@ The frozen ABI is documented in
 This section shows the practical shape.
 
 Extensions declare the PluginAPI generation they bind against in the manifest
-(PluginAPI 2.8; a payload declaring any 2.x minimum negotiates the host's 2.8, methods included; a tool row
+(PluginAPI 2.9; a payload declaring any 2.x minimum negotiates the host's 2.9, methods included; a tool row
 with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6", a connector that stops following work for
-finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import):
+finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import;
+2.9 adds only the `web_search_provider` block, which a payload detects at run time instead of declaring it):
 
 ```yaml
 plugin_api: "2.8"            # major strict; minor = required minimum
@@ -2405,7 +2454,7 @@ def register(api):
     # Read-only runtime info.
     info = api.get_runtime_info()
     # {runtime_mode, app_version, data_dir, server_port, skill_dir, state_dir,
-    #  execution_mode, capabilities}  # execution_mode/capabilities: negotiate OOP availability
+    #  execution_mode, capabilities, plugin_api_version}  # execution_mode/capabilities: negotiate OOP availability
 
     # Read settings keys allow-listed in env_from_settings.
     keys = api.get_settings(["OPENROUTER_API_KEY"])

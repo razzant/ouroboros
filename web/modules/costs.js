@@ -547,8 +547,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     }
 
     // The allowance's facts under its field: the consciousness snapshot read when the tab is shown, refreshed and
-    // saved, from `/api/consciousness` (its window is current), else `/api/state`; no polling of its own. A room time
-    // it gave is read once more when it passes, so an old time never stands as current.
+    // saved, from `/api/consciousness` (its window read within the last minute), else `/api/state` (as last read); no
+    // polling of its own. A room time it gave is read once more when it passes, so an old time never stands as current.
     function renderAllowance(snapshot) {
         clearTimeout(allowanceExpiry);
         const wait = Date.parse(String(snapshot?.allowanceRoomAfter || '')) - Date.now();

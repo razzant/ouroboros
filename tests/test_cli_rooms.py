@@ -196,13 +196,13 @@ def test_can_name_project_before_first_create_even_when_default_id_is_retired(tm
     assert gateway.requests[1:] == [("POST", "/api/projects", {"name": "New home", "path": str(folder)})]
 
 
-@pytest.mark.parametrize("taken", [False, True], ids=["free", "confirmed-conflict"])
-def test_project_name_with_basename_id_is_only_rejected_after_conflict(tmp_path, monkeypatch, taken):
+@pytest.mark.parametrize("conflicts", [0, 1, 2], ids=["free", "name-freed", "still-taken"])
+def test_server_resolves_each_entered_name_after_conflict(tmp_path, monkeypatch, conflicts):
     from ouroboros.cli import CLIError
 
     folder = tmp_path / "b" / "my-app"
     folder.mkdir(parents=True)
-    gateway = ProjectGateway([row("my-app", tmp_path / "a" / "my-app", "Old app")] if taken else [])
+    gateway = ProjectGateway([row("my-app", tmp_path / "a" / "my-app", "Old app")] if conflicts else [])
     client = resolve(monkeypatch, gateway)
     monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
     place = rooms.place(client, str(folder))
@@ -211,15 +211,16 @@ def test_project_name_with_basename_id_is_only_rejected_after_conflict(tmp_path,
     conflict.status_code, conflict.payload = 409, {"error_code": "project_exists"}
 
     def request(method, path, body):
-        if taken and body["name"] == "My App":
+        if gateway.request.call_count <= conflicts:
             raise conflict
         return existing(method, path, body)
 
     gateway.request = Mock(side_effect=request)
-    room, _ = choose(client, place, "4", "My App", "MY APP", "Other app")
-    assert room == rooms.Room(108, "new-room", "Other app" if taken else "My App", str(folder))
+    names = ["My App", "My App", "Other app"]
+    room, _ = choose(client, place, "4", *names)
+    assert room == rooms.Room(108, "new-room", names[conflicts], str(folder))
     assert [c.args[2] for c in gateway.request.call_args_list] == [
-        {"name": name, "path": str(folder)} for name in (["My App", "Other app"] if taken else ["My App"])]
+        {"name": name, "path": str(folder)} for name in names[:conflicts + 1]]
 
 
 @pytest.mark.parametrize("url", [

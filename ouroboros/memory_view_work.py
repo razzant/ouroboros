@@ -264,10 +264,10 @@ def task_gists_before_work_lines(room, gone, listed=None):
     """F1 counts host facts; a work's telling stays here until its work line takes it. ``listed``: the room's works."""
     if gone.get("F7a"):
         return []
-    waiting = {key for key, _rows in (works(room) if listed is None else listed) if not any("work:" + key + suffix in gone.get("F2", ())
-                                                          for suffix in (":progress", ":final"))}
-    return [t for t in room.get("lane2", ()) if t.get("gist") and t.get("task") in waiting
-            and t["first"] in gone.get("F1", ())]
+    folded, facts = set(gone.get("F2", ())), set(gone.get("F1", ()))  # a level's ids are tuples: never searched work by work
+    waiting = {key for key, _rows in (works(room) if listed is None else listed) if folded.isdisjoint(
+        ("work:" + key + ":progress", "work:" + key + ":final"))}
+    return [t for t in room.get("lane2", ()) if t.get("gist") and t.get("task") in waiting and t["first"] in facts]
 
 
 def conversation_task_lines(group, *, with_sources=False):

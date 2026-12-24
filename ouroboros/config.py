@@ -809,7 +809,7 @@ def _coerce_setting_value(key: str, value, *, fallback: Any = None, clamp_wake_b
     closed choice that does not parse; an effort tier its range does not know) reads the key's own fallback, or
     ``fallback`` when given. An optional bound or cap reads a typo as its finite value by design, never refused."""
     default = SETTINGS_DEFAULTS.get(key)
-    if key == "OUROBOROS_MODEL_ROUTING":
+    if key in ("OUROBOROS_MODEL_ROUTING", "OUROBOROS_WEBSEARCH_APPROVAL"):
         return dict(value) if isinstance(value, dict) else default
     if key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         return normalize_model_role_options(key, value)[1]

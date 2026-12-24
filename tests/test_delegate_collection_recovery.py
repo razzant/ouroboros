@@ -369,6 +369,7 @@ def driven_runtime(tmp_path, monkeypatch, capture_child):  # noqa: F811
         def close(self): pass
     runtime = body.start_body_runtime(tmp_path, gateway_factory=Gateway)
     assert entered.wait(3)
+    runtime._compact_wait = False  # past the first look: this engine is known to have no shared wait
     def step():
         tick(runtime)
         with runtime.lock:

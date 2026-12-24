@@ -182,7 +182,7 @@ def _presence_binding_allowed(ctx: Any, binding: Any) -> bool:
                                for item in items)
 
 
-def _presence_bound_args(ctx: Any, name: str, args: Any) -> tuple[dict[str, Any], str]:
+def _presence_bound_args(ctx: Any, name: str, args: Any, *, bound_search: bool = False) -> tuple[dict[str, Any], str]:
     try:
         from ouroboros.presence_authority import apply_presence_argument_bindings, presence_ceiling_from_context
 
@@ -198,9 +198,10 @@ def _presence_bound_args(ctx: Any, name: str, args: Any) -> tuple[dict[str, Any]
                         "requires the presence's host-selected repo argument binding."
                     )
         bound = apply_presence_argument_bindings(ctx, name, dict(args or {}))
-        if not _presence_tool_allowed(ctx, name):  # a name that is no bare token is not repeated; its form is said
-            return {}, (f"⚠️ PRESENCE_CAPABILITY_BLOCKED: {miss_label(name)} is outside this presence task's "
-                        f"positive capability ceiling.{miss_form(name)}")
+        admission = "web_search" if bound_search else name
+        if not _presence_tool_allowed(ctx, admission):
+            return {}, (f"⚠️ PRESENCE_CAPABILITY_BLOCKED: {miss_label(admission)} is outside this presence task's "
+                        f"positive capability ceiling.{miss_form(admission)}")
         if ceiling is not None and name == "forward_to_worker":
             # A selected forward keeps its own tree and reaches only this binding's work.
             from ouroboros.presence_authority import presence_work_refusal
@@ -944,7 +945,7 @@ class ToolRegistry:
                 ext_tool, _unavailable = extension_dispatch._extension_dispatch_candidate(self._ctx, name)
             except Exception:
                 ext_tool = None
-            if ext_tool:
+            if ext_tool and not ext_tool.get("internal_search_adapter"):
                 return note_schema_origin(self._ctx, _dynamic_tool_schema(ext_tool), 'extension')
         try:
             from ouroboros.mcp_client import (
@@ -1230,7 +1231,8 @@ class ToolRegistry:
             from ouroboros.loop_completion_schema import fixed_refusal
             if (refusal := fixed_refusal(self._ctx)) is not None:  # a frozen outcome is applied below, never refused
                 return refusal
-        args, presence_arg_error = _presence_bound_args(self._ctx, name, args)
+        bound_search = extension_dispatch.bound_search_adapter(self._ctx, name)
+        args, presence_arg_error = _presence_bound_args(self._ctx, name, args, bound_search=bound_search)
         if presence_arg_error:
             return presence_arg_error
         # Admission may canonicalize top-level values in place. Judge the bound JSON values,
@@ -1265,7 +1267,7 @@ class ToolRegistry:
         if (_gate := registry_guards._subagent_and_update_guard_result(
             self, name, entry, ext_tool, is_mcp, local_readonly_subagent,
             acting_subagent, acting_tool_grants,
-            entry is not None and (name in self.CODE_TOOLS or name in _REPO_MUTATION_TOOLS),
+            entry is not None and (name in self.CODE_TOOLS or name in _REPO_MUTATION_TOOLS), bound_search=bound_search,
         )) is not None:
             return _gate
         try:

@@ -381,7 +381,8 @@ def test_never_admitted_refusal_is_durable_but_not_a_late_project_completion(roo
     registry.bind_task_to_project(room.root, "refused", "target", origin={"absent": "system"})
     _persist_promote_rejection(SimpleNamespace(DRIVE_ROOT=room.root),
                               {"task_id": "refused", "project_id": "target", "objective": "Never started"},
-                              {"task_id": "refused", "reason": "project_routing_fence_changed", "never_admitted": True})
+                              {"task_id": "refused", "reason": "project_routing_fence_changed", "never_admitted": True,
+                               "project_id": "target"})
     assert load_task_result(room.root, "refused")["admission_outcome"] == "never_admitted"
     queued = []
     monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery", lambda *a, **kw: queued.append(a) or True)

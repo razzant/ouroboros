@@ -365,6 +365,7 @@ ouroboros run --workspace /path/to/project --memory-mode forked --patch-out resu
 ouroboros tasks list
 ouroboros logs tail progress --task-id <task_id>
 ouroboros schedule add --name nightly-review --cron "0 2 * * *" "Run a maintenance review"
+ouroboros schedule add --name status-report --cron "*/5 * * * *" --until "<future ISO 8601 timestamp with UTC offset>" "Write a status report"
 ouroboros schedule list
 ```
 

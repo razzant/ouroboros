@@ -25,7 +25,7 @@ class WakeBinding:
 
 
 class TickFlight:
-    """One process-wide clock pass owns its I/O across supervisor generations, with one finish bound per pass."""
+    """One process-wide clock pass (a check, a display's read) owns its I/O across generations, one finish bound a pass."""
 
     def __init__(self) -> None:
         self._changed = threading.Condition()

@@ -42,10 +42,19 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
     monkeypatch.setattr(local_model, "_manager", model)
     monkeypatch.setattr(platform, "kill_process_on_port", lambda _: None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr(server_control.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda _: None)
-    receipt_calls, flag_calls = [], []
+    receipt_calls, writes = [], []
+    saved_at_exit = False
     real_request = platform.request_process_tree_kill
+
+    def exit_now(code):
+        nonlocal saved_at_exit
+        # Capture the pre-exit fact without giving a pending writer any grace here.
+        saved_at_exit = any(write.done() and not write.cancelled() and write.exception(timeout=0) is None
+                            for write in tuple(writes))
+        raise SystemExit(code)
+
+    monkeypatch.setattr(server_control.os, "_exit", exit_now)
 
     def observe_request(*args, **kwargs):
         result = real_request(*args, **kwargs)
@@ -55,8 +64,8 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
     def persist_after_requests(_root):
         expected = {procs[1].pid} if platform.IS_MACOS else {p.pid for p in procs}
         deadline = time.monotonic() + 2  # written from acceptance, beside the requests: they never wait for it (#5015)
-        while {r["pid"] for r in receipt_calls if r["requested"]} != expected and time.monotonic() < deadline:
-            time.sleep(0.01)
+        while {p.pid for p in procs} - {r["pid"] for r in receipt_calls} and time.monotonic() < deadline:
+            time.sleep(0.01)  # every receipt comes on its own thread, the macOS refusal too
         assert {r["pid"] for r in receipt_calls if r["requested"]} == expected
         if platform.IS_MACOS:
             assert any(r["pid"] == procs[0].pid and not r["requested"] for r in receipt_calls)
@@ -64,13 +73,17 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
         for proc in procs:
             if proc.pid in expected:
                 assert proc.wait(timeout=2) is not None
-        flag_calls.append(True)
+
+    def save_input(root):  # the publication swallows a write's failure: its future brings it to this thread
+        write = pool.submit(persist_after_requests, root)
+        writes.append(write)
+        write.result()
 
     monkeypatch.setattr(platform, "request_process_tree_kill", observe_request)
-    monkeypatch.setattr(server_control, "_write_panic_flag", persist_after_requests)
+    monkeypatch.setattr(server_control, "_write_panic_flag", save_input)
     locks = [manager._lock, model._lock, daemon._MANAGER_LOCK, local_model._manager_lock]
     prior_threads = set(threading.enumerate())
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)  # the stop and its input's writes
     try:
         for lock in locks:
             lock.acquire()
@@ -79,9 +92,18 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
             future = pool.submit(server_control.execute_panic_stop, SimpleNamespace(stop=lambda: None),
                                  lambda **_: None, data_dir=tmp_path, panic_exit_code=99,
                                  log=logging.getLogger("panic-request-test"))
-            with pytest.raises(SystemExit):
+            with pytest.raises(SystemExit) as exited:
                 future.result(timeout=3)
-        assert time.monotonic() - started < 3 and flag_calls == [True]
+        assert time.monotonic() - started < 3 and exited.value.code == 99
+        # The second write may finish after exit (#5015); join both before releasing the locks to surface every error.
+        for thread in set(threading.enumerate()) - prior_threads:
+            if thread.name == "panic-input":
+                thread.join(timeout=10)
+                assert not thread.is_alive()
+        assert len(writes) in (1, 2)
+        for write in writes:
+            write.result(timeout=0)
+        assert saved_at_exit, "at least one Panic input write must succeed before hard exit in this fixture"
         assert "unfinished" in caplog.text and "unresolved custody retained" in caplog.text
         assert process_custody.ledger_path(tmp_path).exists()
     finally:

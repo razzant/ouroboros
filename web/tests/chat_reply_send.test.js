@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { disposeNotices } from '../modules/toast.js';
 import { installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey, toastMessages } from './chat_dom_fixture.js';
+import { appendHtml, domDouble } from './dom_double.js';
 
 const ME = 'session-me';
 const TS = '2026-10-16T09:40:00Z';
@@ -14,7 +15,8 @@ const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r
 
 function fixture({ chatId = 1, history = () => [], savedReply, keptSends, onSend, local, session, coined = 0 } = {}) {
     const env = installDom(async (url) => ({ ok: true, json: async () =>
-        String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: history(), window: { complete: true } }
+        String(url).startsWith('/api/chat/history') ? { profile_scope: PREVIEW_SCOPE, messages: await history(),
+            has_more: false, page_cursor: 'recent', next_cursor: null, window: { complete: true } }
             : { active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true } }));
     if (local) globalThis.localStorage = local;
     if (session) globalThis.sessionStorage = session;
@@ -419,33 +421,49 @@ for (const [code, typed, words] of [
             content: 'This message was not saved.', client_message_id: id, ...(typed ? { reason_code: code } : {}),
             notice: { code, template: 'This message was not saved.', values: {} } });
         const press = (bubble, name) => bubble.querySelector(`[data-unconfirmed-action="${name}"]`).click();
-        let f = fixture({ savedReply: letterReply }), kept, id;
+        // Refuse once before the opening read lands, then again after it, regardless of timer resolution.
+        const local = memoryStorage(), session = memoryStorage();
+        let releaseHistory;
+        const opening = new Promise(resolve => { releaseHistory = resolve; });
+        let f = fixture({ savedReply: letterReply, history: () => opening, local, session }), id;
         try {
             await f.send(words);
-            const { frame } = f.sent.at(-1), bubble = f.bubbleOf(node => node.dataset.clientMessageId === frame.client_message_id);
+            const frame = structuredClone(f.sent.at(-1).frame);
+            assert.deepEqual([frame.content, frame.reply_to], [words, wire]);
             id = frame.client_message_id;
-            f.input.value = 'A newer draft.';
+            const bubble = () => f.bubbleOf(node => node.dataset.clientMessageId === id);
+            f.type('A newer draft.');
             refuse(f, id);
             assert.deepEqual([f.input.value, stagedReply()], ['A newer draft.', null], 'a late refusal leaves the composer alone');
-            assert.deepEqual(f.actions(bubble), ['Send again', 'Send as new', 'Discard']);
-            press(bubble, 'send_as_new');
+            assert.deepEqual(f.actions(bubble()), ['Send again', 'Send as new', 'Discard']);
+            releaseHistory([]);
+            await f.instance.forJump();
+            assert.ok(f.instance.hasPaintedHistory());
+            assert.deepEqual(toastMessages(document.body), []);
+            press(bubble(), 'send_as_new');
             assert.deepEqual([f.input.value, stagedReply(), toastMessages(document.body)],
                 ['A newer draft.', null, ['Finish or clear the current draft before using Send as new.']]);
             disposeNotices(document.body);
-            press(bubble, 'retry');
+            assert.equal(f.sent.length, 1);
+            press(bubble(), 'retry');
+            assert.equal(f.sent.length, 2);
             assert.deepEqual(f.sent.at(-1).frame, frame, 'the SAME frame: its id, words, row and part');
             refuse(f, id);
-            kept = f.kept();
-        } finally { f.close(); }
-        // After a reload the words wait in their bubble with the same quote, and return to an empty composer.
-        f = fixture({ keptSends: kept, coined: 1 });
+            assert.deepEqual([f.input.value, stagedReply()], ['A newer draft.', null]);
+            assert.deepEqual(f.actions(bubble()), ['Send again', 'Send as new', 'Discard']);
+        } finally { releaseHistory([]); f.close(); }
+        // The newer draft survives a reload. Clear it to bring back the refused words and their quote.
+        f = fixture({ local, session, coined: 1 });
         try {
-            for (let n = 0; n < 100 && !f.bubbleOf(node => node.dataset.clientMessageId === id); n += 1) {
-                await new Promise(resolve => setTimeout(resolve, 5));
-            }
+            await f.instance.forJump();
+            assert.ok(f.instance.hasPaintedHistory());
             const bubble = f.bubbleOf(node => node.dataset.clientMessageId === id);
-            assert.deepEqual([quoteOf(bubble), f.sent.length], [['Velm', 'Do folding chairs count?'], 0]);
-            bubble.querySelector('.message').textContent = words;  // the stub DOM keeps no bubble words
+            assert.deepEqual([f.input.value, stagedReply(), quoteOf(bubble), f.sent.length],
+                ['A newer draft.', null, ['Velm', 'Do folding chairs count?'], 0]);
+            f.type('');
+            // The chat stub keeps the markup but drops text nodes. Read the words it actually rendered.
+            const rendered = appendHtml(domDouble().el(), bubble.innerHTML);
+            bubble.querySelector('.message').textContent = rendered.querySelector('.message').textContent;
             press(bubble, 'send_as_new');
             const { address, letter_id: letter, question_id: question } = stagedReply();
             assert.deepEqual([f.input.value, address, letter, question], [words, letterReply.address, 'letter-1', 'q-1']);

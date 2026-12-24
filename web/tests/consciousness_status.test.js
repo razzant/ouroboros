@@ -79,7 +79,7 @@ test('amber only for the owner\'s move; a failure is the outcome\'s red dot, an 
         detail: 'Daily allowance spent ($20.00 of $20.00 in the last 24 h); next check at 15:05.' }));
     assert.deepEqual([spent.word, shapeOf(spent)], [clock(15, 5), 'dot/owner'], 'stopped by its spending limit: the time it frees');
     assert.match(spent.said, /next check at 15:05\. · waits for you$/);
-    const expired = chipView(answer({ status: 'allowance_exhausted', allowance_resets_at: at(13, 5),
+    const expired = chipView(answer({ status: 'allowance_exhausted', next_wake_at: at(13, 5),
         detail: 'Daily allowance spent ($20.00 of $20.00 in the last 24 h); next check due since 13:05.' }));
     assert.deepEqual([expired.word, shapeOf(expired)], ['', 'dot/owner']);
     assert.equal(expired.said, 'Consciousness: Daily allowance spent ($20.00 of $20.00 in the last 24 h); next check due since 13:05. · waits for you');

@@ -66,12 +66,13 @@ def _signed_zip(path: Path) -> list[dict]:
     return record
 
 
-def _verdict(tmp_path: Path, *, flaky=(), accepted=(), failed=(), not_run=()) -> Path:
+def _verdict(tmp_path: Path, *, flaky=(), accepted=(), failed=(), not_run=(), missing=(), earlier_attempts=()) -> Path:
     """The `test-verdict` job's table where ci.yml's release step reads it."""
     path = tmp_path / "release-verdict" / "test-verdict.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"flaky": list(flaky), "accepted": list(accepted),
-                                "failed": list(failed), "not_run": list(not_run)}), encoding="utf-8")
+    path.write_text(json.dumps({"flaky": list(flaky), "accepted": list(accepted), "failed": list(failed),
+                                "not_run": list(not_run), "missing": list(missing),
+                                "earlier_attempts": list(earlier_attempts)}), encoding="utf-8")
     return path
 
 
@@ -263,7 +264,7 @@ def test_assemble_binds_every_asset_smoke_and_sbom(tmp_path: Path):
     assert "v6.87.4...v6.87.5" in notes_text
     assert evidence["workflow"]["gates"][:len(GREEN_GATES)] == [
         {"name": name, "status": "success"} for name in release_proof.RELEASE_GATES]
-    assert evidence["workflow"]["testVerdict"] == {"flaky": [], "accepted": []}
+    assert evidence["workflow"]["testVerdict"] == {"flaky": [], "accepted": [], "missing": [], "earlier_attempts": []}
     assert "passed the full test matrix" in notes_text and "Not every test job passed" not in notes_text
     commands = evidence["verification"]["attestationCommands"]
     assert len(commands) == 2
@@ -531,7 +532,7 @@ def test_release_publishes_the_pinned_git_sources_and_refuses_other_bytes(tmp_pa
     release_dir, version_file, readme = _fixture_release(tmp_path, signer=SIGNER)
     _, notes = _assemble_windows(tmp_path, release_dir, version_file, readme, signer=SIGNER)
     evidence = json.loads((release_dir / "release-evidence.json").read_text(encoding="utf-8"))
-    assert evidence["schemaVersion"] == 5 and evidence["gitSources"] == [{
+    assert evidence["schemaVersion"] == 6 and evidence["gitSources"] == [{
         "name": "git-sources-macos-linux-9.9.tar", "size": len(GIT_SOURCES), "layout": "dugite",
         "sha256": hashlib.sha256(GIT_SOURCES).hexdigest(), "label": "macOS and Linux", "gitVersion": "9.9"}, {
         "name": WINDOWS_GIT_SOURCE_NAME, "size": len(WINDOWS_GIT_SOURCES), "layout": "mingit",

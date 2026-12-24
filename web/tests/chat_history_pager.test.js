@@ -500,7 +500,7 @@ test('suspension aborts a page without losing the chain, and an old answer canno
     h.pager.acceptRecent(page(0));
     const old = h.pager.older();
     await Promise.resolve();
-    h.pager.suspend();
+    assert.equal(h.pager.suspend(), false, 'an older page the reader asked for is no arrivals read');
     assert.equal(h.calls[0].signal.aborted, true);
     assert.equal(h.pager.getState().cachedPages.length, 1);
     assert.equal(h.released.length, 0);

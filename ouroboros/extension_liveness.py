@@ -10,11 +10,14 @@ this module never loads or unloads anything.
 
 from __future__ import annotations
 
+import copy
 import logging
 import pathlib
 from typing import Any, Dict, List, Optional
 
-from ouroboros.extension_registry_state import _extensions, _load_failures, _lock, companion_process_names
+from ouroboros.extension_registry_state import (
+    _extensions, _load_failures, _lock, companion_process_names, live_publication,
+)
 from ouroboros.skill_loader import (
     LoadedSkill,
     _SkillLocationCandidate,
@@ -368,6 +371,22 @@ def live_context_publishers(drive_root: pathlib.Path) -> Dict[str, Dict[str, Any
                         "eligible": bool(state["desired_live"] and state["live_loaded"]),
                         "reason": state["reason"]}
     return result
+
+
+def live_providers(kind: str, drive_root: pathlib.Path, *, skill_name: str | None = None) -> Dict[str, Dict[str, Any]]:
+    """Every skill publishing a ``provides: <kind>`` entry: that ``entry``, the skill's ``manifest``, its ``publication``
+    and its readiness ``state``. One lock hold reads the first three, so an entry never meets another release's
+    identity; readiness has the authority and price of ``live_context_publishers``."""
+    with _lock:
+        loaded = {name: bundle for name, bundle in _extensions.items() if bundle.loaded_skill is not None}
+        selected = loaded if skill_name is None else {skill_name: loaded[skill_name]} if skill_name in loaded else {}
+        published = [(name, copy.deepcopy(entry), bundle.loaded_skill, publication) for name, bundle in selected.items()
+                     for entry in bundle.contributions if entry.get("provides") == kind
+                     if (publication := live_publication(name)) is not None]
+    peers = [bundle.loaded_skill for bundle in loaded.values()]
+    return {name: {"entry": entry, "manifest": skill.manifest, "publication": publication,
+                   "state": _published_skill_readiness(skill, drive_root, peers)}
+            for name, entry, skill, publication in published}
 
 
 def _published_skill_readiness(skill, drive_root, peers):
