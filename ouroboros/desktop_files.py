@@ -23,6 +23,7 @@ import pathlib
 import re
 import shutil
 import stat
+import subprocess
 import urllib.parse
 from typing import Any, BinaryIO, Callable, Dict, Iterator, Optional
 
@@ -148,6 +149,22 @@ def prune_unchanged_copies(data_root: Any, retention_days: Optional[int] = None,
     return report
 
 
+def _hand_over(path: pathlib.Path) -> None:
+    """Open a path in the system's own program for it. ``open`` and ``xdg-open`` answer at once when there is none; one
+    still running has found a program."""
+    started = open_path_external(path)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        if started is not None and started.wait(timeout=3):
+            raise OSError(f"no program on this computer opens {path.name}")
+
+
+def _said(exc: Exception) -> str:
+    """The server's own sentence for a refusal, else the error's."""
+    with contextlib.suppress(Exception):  # only an HTTPError has an answer to read
+        return str(json.loads(exc.read())["error"])  # type: ignore[attr-defined]
+    return str(exc)
+
+
 def local_file_url(port: int, raw_url: Any) -> str:
     """The full address of one file of the server on this machine's ``port``; any other address is refused."""
     full_url = urllib.parse.urljoin(f"http://127.0.0.1:{port}", str(raw_url or ""))
@@ -189,13 +206,13 @@ class FileBridge:
             return {"ok": True, **act()}
         except Exception as exc:
             log.warning("Desktop file request failed: %s", exc, exc_info=True)
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": _said(exc)}
 
     def download_file_to_downloads(self, url: str, filename: str, open_external: bool = False) -> dict:
         def act() -> Dict[str, Any]:
             target = save_new(pathlib.Path.home() / "Downloads", filename, self._fetch(url))
             if open_external:
-                open_path_external(target)
+                _hand_over(target)
             return {"path": str(target)}
         return self._answer(act)
 
@@ -210,7 +227,7 @@ class FileBridge:
         the answer is ``open_copy``'s."""
         def act() -> Dict[str, Any]:
             copy = open_copy(self._data_root, filename, self._fetch(url))
-            open_path_external(pathlib.Path(copy["path"]))
+            _hand_over(pathlib.Path(copy["path"]))
             return copy
         return self._answer(act)
 
@@ -221,7 +238,7 @@ class FileBridge:
             asked = f"http://127.0.0.1:{self._server_port()}/api/files/read?{urllib.parse.urlencode({'path': path})}"
             with self._open_url(asked, timeout=60) as resp:
                 entry = json.load(resp)
-            open_path_external(pathlib.Path(entry["root_path"], entry["path"]))
+            _hand_over(pathlib.Path(entry["root_path"], entry["path"]))
             return {}
         return self._answer(act)
 
@@ -234,6 +251,6 @@ class FileBridge:
                 raise ValueError("Only the folder of an opened document can be shown.")
             if not folder.is_dir():
                 raise FileNotFoundError("The folder is no longer there.")
-            open_path_external(folder)
+            _hand_over(folder)
             return {}
         return self._answer(act)

@@ -94,7 +94,7 @@ export function saySaved(result, filename, toast = showToast) {
 /** Another program came to the front as this was said: its time starts when the person is back at this window. */
 function leavesOnceSeen(notice, ms = 6000) {
     const leave = () => setTimeout(() => {
-        if (notice?.matches?.(':hover, :focus-within')) leave();
+        if (notice?.matches?.(':hover, :focus-within') || notice?.parentElement?.hasAttribute('data-held')) leave();  // toast.js holds its own so
         else if (notice?.isConnected) notice.querySelector('.toast-dismiss')?.click();
     }, ms);
     window.addEventListener?.('focus', leave, { once: true });
@@ -108,8 +108,8 @@ export async function openViaHostBridge(url, filename = 'file', { browserUrl = '
     // window here would silently fall through to the dead window.open path.
     const api = shellBridgeApi(window);
     if (api) {
-        // The page updates with the managed repo, the packaged launcher only with a new app installation. One without
-        // `show_file` keeps an opened document in a temporary folder and clears it, changes included, at its next
+        // The page updates with the managed repo, the desktop app at its next start, an old package only with a new
+        // installation. One without `show_file` keeps an opened document in a temporary folder and clears it, changes included, at its next
         // start: there the document goes to Downloads, which every launcher since v5.5.0 can save to and open from.
         const keeps = Boolean(api.show_file && api.open_file_with_default_app);
         // With neither method (a launcher older than both) window.open would only answer through the page.

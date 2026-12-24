@@ -480,6 +480,8 @@ test('an open an older shell refuses degrades to the copy-link handoff; one that
     const prior = { window: globalThis.window, document: globalThis.document };
     const copied = [];
     try {
+        const host = toastDocument();
+        globalThis.document = host.doc;
         const failed = async () => ({ ok: false, error: 'the transfer stopped before the end, and nothing was saved' });
         globalThis.window = bridgeRefusalWindow({ show_file() {}, open_file_with_default_app: failed, download_file_to_downloads: failed }, copied);
         for (const ask of [openViaHostBridge, downloadViaHostBridge]) await assert.rejects(ask('/api/tasks/t/artifacts/a.png', 'a.png'), /nothing was saved/);
@@ -490,8 +492,6 @@ test('an open an older shell refuses degrades to the copy-link handoff; one that
         for (const ask of [openViaHostBridge, downloadViaHostBridge]) await ask('/api/files/download?path=a.png', 'a.png', { browserUrl: '/api/tasks/t/artifacts/a.png' });
         assert.deepEqual(asked, ['/api/tasks/t/artifacts/a.png', '/api/tasks/t/artifacts/a.png']);
         globalThis.window = bridgeRefusalWindow({ download_file_to_downloads: async () => ({ ok: false, error: 'unsupported path' }) }, copied);
-        const host = toastDocument();
-        globalThis.document = host.doc;
         const result = await openViaHostBridge('/api/tasks/t/artifacts/chat-media-aa.png', 'a.png');
         assert.deepEqual(result, { ok: false, native: false, degraded: 'copy-link' });
         assert.deepEqual(copied, [`${BASE}api/tasks/t/artifacts/chat-media-aa.png`]);

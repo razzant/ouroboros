@@ -6,8 +6,10 @@ import http.server
 import json
 import os
 import pathlib
+import subprocess
 import threading
 import time
+import urllib.request
 
 import pytest
 
@@ -28,10 +30,8 @@ def shell(tmp_path, monkeypatch):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path not in served:
-                return self.send_error(404)
-            body = served[self.path]
-            self.send_response(200)
+            body = served.get(self.path) or json.dumps({"error": f"Path not found: {self.path}"}).encode()
+            self.send_response(200 if self.path in served else 404)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body[:cut.get(self.path, len(body))])
@@ -188,15 +188,31 @@ def test_show_file_opens_the_folder_of_an_opened_copy_and_no_other_place(shell, 
     assert len(shell.opened) == 2
 
 
+@pytest.mark.parametrize("answers, opened", [(1, False), (0, True), (None, True)])
+def test_a_file_no_program_opens_is_said_not_passed_for_opened(shell, monkeypatch, answers, opened):
+    """The system's helper exits with an error when it knows no program; one that holds on has found it."""
+    class Helper:
+        def wait(self, timeout):
+            if answers is None:
+                raise subprocess.TimeoutExpired("xdg-open", timeout)
+            return answers
+
+    monkeypatch.setattr(desktop_files, "open_path_external", lambda _path: Helper())
+    answer = shell.api.open_file_with_default_app(REPORT, "data.parquet")
+    assert answer["ok"] is opened and (opened or answer["error"] == "no program on this computer opens data.parquet")
+
+
 def test_open_externally_opens_the_listed_file_itself_and_only_what_the_server_would_read(shell):
     """The page names an entry of its folder; where that folder is, and whether the entry may be read, is the server's."""
     shell.served["/api/files/read?path=Reports%2Fa+b.csv"] = json.dumps({"root_path": str(shell.data), "path": "Reports/a b.csv"}).encode()
     assert shell.api.open_listed_file("Reports/a b.csv") == {"ok": True} and shell.opened == [shell.data / "Reports" / "a b.csv"]
     refused = shell.api.open_listed_file("../../etc/passwd")
     assert refused["ok"] is False and len(shell.opened) == 1 and _files(shell.downloads) == {}
+    assert refused["error"].startswith("Path not found: "), "the server's own sentence, not its status number"
 
 
-def test_a_proxy_named_by_the_environment_never_stands_before_the_apps_own_server(proxied, shell):  # noqa: F811
+def test_a_proxy_named_by_the_environment_never_stands_before_the_apps_own_server(proxied, shell, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(urllib.request, "_opener", None)  # `urlopen` keeps the first one it made, proxies and all
     assert pathlib.Path(shell.api.open_file_with_default_app(REPORT, "report.docx")["path"]).read_bytes() == shell.served[REPORT]
     assert proxied == []
 

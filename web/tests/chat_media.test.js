@@ -778,6 +778,23 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
     }
 });
 
+test('the file dialog hands over the notice of earlier changes whole, with the way to the copy', async () => {
+    const fx = fixture();
+    const stack = new NodeStub('div', fx.tracker);
+    globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+    globalThis.window.pywebview = { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/r/r.pdf' }) } };
+    try {
+        const card = fx.controller.buildDocumentBubble({ type: 'document', role: 'assistant', task_id: 't', filename: 'r.pdf', mime: 'application/pdf', download_url: '/api/tasks/t/artifacts/r.pdf' });
+        await card.querySelector('.chat-file-card').click();
+        await globalThis.document.body.querySelector('.chat-file-dialog').querySelector('[data-file-action="open"]').click();
+        await new Promise((next) => setTimeout(next, 0));
+        assert.deepEqual(stack.children.map((toast) => toast.querySelector('.toast-action')?.textContent), ['Show file']);
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
 test('a media frame without a compat URL still reaches the bridge on the canonical route', async () => {
     const fx = fixture();
     noticesOf(fx);
