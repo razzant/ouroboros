@@ -189,7 +189,7 @@ def save_skill_grants(
 
     path = _grant_path(drive_root, name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    update_json_locked(path, decide)
+    update_json_locked(path, decide, strict_existing_dict=False)  # damaged: fewer grants, and the page asks again
 
 
 def _grant_decision(data, digest, keys, requested, permissions, requested_permissions, *, form=None):

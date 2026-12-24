@@ -924,8 +924,11 @@ def _persist_projection(ctx: Any, skill: Any, drive_root: pathlib.Path, outcome:
         skill.review = state
     from ouroboros.skill_grant_follow import finish_local_edit_grants
 
-    finish_local_edit_grants(drive_root, skill)
-    _apply_auto_grant_outcome(outcome, skill, auto_grant_if_enabled(drive_root, skill))
+    try:
+        finish_local_edit_grants(drive_root, skill)
+        _apply_auto_grant_outcome(outcome, skill, auto_grant_if_enabled(drive_root, skill))
+    except OSError as exc:  # the verdict is saved and stands; what it would have granted is asked for on the page
+        outcome.error = f"{outcome.error}; the verdict is saved, but its grants could not be ({exc})".strip("; ")
 
 
 __all__ = [
