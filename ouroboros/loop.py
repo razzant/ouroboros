@@ -261,7 +261,7 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
     if resume_candidate:
         content = ctx._delivery_candidate.full_text
     if resume_candidate and (ctx._delivery_candidate.finalization_control == "owner_revision_required"
-                             or _owner_generation_changed(ctx)):
+                             or ctx._delivery_candidate.overtaken or _owner_generation_changed(ctx)):
         _release_for_owner_followup(ctx, limit_ctx.llm_trace)
         ctx._delivery_candidate.finalization_control = "owner_revision_required"
         if ctx._delivery_candidate.control_episode_seen:

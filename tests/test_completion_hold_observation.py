@@ -245,17 +245,20 @@ def test_a_park_its_owner_ends_keeps_its_recorded_hold(turn):
     assert canonical_holds_now(turn.root) == [(1, "prose", "left_review_wait", "parked", None)]
 
 
-@pytest.mark.parametrize("cause", ["owner_input_changed", "quiet_selection_lost"])
-def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause):
-    from ouroboros.loop_messages import owner_source_sha256
+@pytest.mark.parametrize("cause, came", [("owner_input_changed", "mine"), ("owner_input_changed", "carried"),
+                                         ("quiet_selection_lost", "")])
+def test_a_resumed_candidate_hold_is_attributed_to_the_resume(tmp_path, cause, came):
+    from ouroboros.loop_messages import owner_source_sha256, void_unread_answers
     from tests.test_acceptance_preparation_loop import _delivery_ctx
 
     trace = {"tool_calls": [], "reasoning_notes": []}
     registry, limit_ctx = _delivery_ctx(tmp_path, trace)
     candidate = loop._replace_delivery_candidate(registry, limit_ctx, trace, "Saved answer", control="candidate")
-    if cause == "owner_input_changed":
+    if came == "mine":
         candidate.owner_source_sha256 = owner_source_sha256(registry._ctx)
         registry._ctx._owner_directives = [{"source": "owner", "content": "A newer requirement"}]
+    elif came == "carried":  # a row carried to a helper moves no hash: the drain that showed it marked the answer
+        void_unread_answers(registry._ctx)
     else:
         candidate.quiet = True  # a wake's silent selection, lost with its execution id
 
@@ -451,6 +454,35 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
     assert ("UNREAD WORDS" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
+
+
+def test_words_carried_into_a_cut_wait_are_read_before_a_helpers_kept_answer_leaves(tmp_path, monkeypatch):
+    """A helper kept an answer and waits for its next call. My human's correction and their Wrap up arrive together and
+    cut that wait: its one last call reads the correction, and the older answer does not leave in its place."""
+    from ouroboros import cancel_intents
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, write_owner_message
+    from supervisor.owner_stop import owner_stop_control_id
+    from tests.test_helper_owner_words_flow import LATEST, _carried_mail, _late_row
+
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    turn = runner(tmp_path, monkeypatch, task_id="helper")
+    turn.registry._ctx.is_direct_chat = False
+    turn.registry._ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "root", "parent_task_id": "root"}
+    kept = finish("Before the words.")
+    kept["tool_calls"].insert(0, tool_call("chat_history"))  # beside a read it is kept and not chosen
+
+    def cut():
+        _carried_mail(tmp_path, "helper", *_late_row(tmp_path), went_to="")
+        intent = cancel_intents.request_cancel(tmp_path, "helper", requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+        assert write_owner_message(tmp_path, REASON_OWNER_REQUESTED_FINALIZATION, "helper", kind=KIND_FINALIZE_NOW,
+                                   msg_id=owner_stop_control_id(intent))
+        raise ModelWaitInterrupted("finalize_requested")
+
+    text, usage, _trace = turn.run([kept, cut, {"content": "After the words."}])
+    assert text == "After the words." and usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    assert len(turn.calls) == 3 and LATEST in json.dumps(turn.calls[2], ensure_ascii=False)
 
 
 # --- Review answers settled since the mind's last read reach it before delivery (cec586e9) ------
