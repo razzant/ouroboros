@@ -74,6 +74,16 @@ export async function showOpenedFiles(path = '', toast = showToast) {
     if (!shown?.ok) toast(shown?.error || 'The folder could not be opened.', 'error');
 }
 
+/** Open a file of the Files page itself in the system's own program: the desktop app stands on the machine that lists it.
+ *  False where the shell cannot: a browser, or an app older than this, which opens a copy from Downloads instead. */
+export async function openListedFile(path) {
+    const open = shellBridgeApi(window)?.open_listed_file;
+    if (!open) return false;
+    const result = await open(path);
+    if (!result?.ok) throw new Error(result?.error || 'open failed');
+    return true;
+}
+
 /** What the desktop app saved, by the name the file really took (`report-1.docx` beside an older `report.docx`). */
 export function saySaved(result, filename, toast = showToast) {
     if (result?.native) toast(fmt('Saved to Downloads: {name}', { name: String(result.path || filename).split(/[\\/]/).pop() }), 'ok', { translate: false });

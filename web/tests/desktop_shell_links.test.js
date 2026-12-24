@@ -11,6 +11,7 @@ import {
     installDesktopShellLinkInterceptor,
     openViaHostBridge,
     openExternalViaHostBridge,
+    openListedFile,
 } from '../modules/ui_helpers.js';
 import { createLoginCardController } from '../modules/harness_login_cards.js';
 import { domDouble } from './dom_double.js';
@@ -412,6 +413,22 @@ test('Open is silent, an edited copy is said and leads to its folder; a shell th
         assert.equal((await open(older)).native, true);
         assert.deepEqual(calls.splice(0), [['download', gate, name, true]]);
         assert.deepEqual(said.pop().slice(0, 2), ['Saved to Downloads: r-1.docx', 'ok'], 'by the name the file took');
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
+test('Open externally opens the listed file itself where the shell can; elsewhere the caller keeps its own way', async () => {
+    const prior = globalThis.window, asked = [];
+    try {
+        globalThis.window = { pywebview: { api: { open_listed_file: async (path) => { asked.push(path); return { ok: path !== 'gone' , error: 'Not a file: gone' }; } } } };
+        assert.equal(await openListedFile('Reports/a b.csv'), true);
+        await assert.rejects(openListedFile('gone'), /Not a file: gone/);
+        assert.deepEqual(asked, ['Reports/a b.csv', 'gone']);
+        for (const older of [{}, { pywebview: { api: { download_file_to_downloads() {} } } }]) {
+            globalThis.window = older;
+            assert.equal(await openListedFile('a'), false);
+        }
     } finally {
         globalThis.window = prior;
     }

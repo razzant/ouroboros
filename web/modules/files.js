@@ -4,7 +4,7 @@ import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr, escapeHtmlText as escapeHtml, keepLineBreaks } from './utils.js';
 import { fetchJson, jsonPost } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { downloadViaHostBridge } from './ui_helpers.js';
+import { downloadViaHostBridge, openListedFile } from './ui_helpers.js';
 import { bindMenu } from './ui_interactions.js';
 import { bindFilesWords, markField, markNote, refreshFailed, requestFailed, say, sizeLine } from './files_say.js';
 
@@ -655,6 +655,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!path) return;
         const url = `/api/files/download?${new URLSearchParams({ path })}`;
         const filename = path.split('/').filter(Boolean).pop() || 'download';
+        if (openExternal && await openListedFile(path)) return void showStatus('Opened {name} externally.', 'success', { name: filename });
         const result = await downloadViaHostBridge(url, filename, { openExternal });
         if (!result.native) return;
         const saved = { name: filename, path: result.path || say('Downloads') };  // the host's real path as it came

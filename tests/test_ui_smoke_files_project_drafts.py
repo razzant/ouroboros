@@ -827,6 +827,10 @@ def test_files_results_and_native_downloads_are_said_again_from_the_facts_they_h
     expect(status).to_have_text("sample.txt сохранён в Загрузки.")
     page.locator("#files-open-external").click()
     expect(status).to_have_text(COPY_OPENED.format(name="sample.txt", path="Загрузки"))
+    # An app that can opens the file itself, and saves no copy.
+    page.evaluate("() => { window.pywebview.api = {open_listed_file: async (path) => ({ok: path === 'sample.txt'})}; }")
+    page.locator("#files-open-external").click()
+    expect(status).to_have_text("Opened sample.txt externally.")
     asked = _asked_for(_reported(page, posted), leaks=LEAKS + ("Мои файлы", "sample copy"))
     assert asked[COPY_OPENED] == {"source": COPY_OPENED, "params": ["name", "path"]}
 

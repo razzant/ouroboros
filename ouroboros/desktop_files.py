@@ -1,4 +1,4 @@
-"""Files the desktop app puts on the person's disk: a download, and the copy behind Open.
+"""Files the desktop app puts on the person's disk or opens there: a download, the copy behind Open, a file of Files.
 
 A file lands whole or not at all: its bytes arrive under a temporary name in the same folder and take the first free
 name (``report.docx``, ``report-1.docx``) only once all of them are there (``save_new``).
@@ -16,6 +16,7 @@ import base64
 import contextlib
 import hashlib
 import itertools
+import json
 import logging
 import os
 import pathlib
@@ -196,6 +197,17 @@ class FileBridge:
             copy, edited = open_copy(self._data_root, filename, self._fetch(url))
             open_path_external(copy)
             return {"path": str(copy), "edited": edited}
+        return self._answer(act)
+
+    def open_listed_file(self, path: str) -> dict:
+        """Open a file of the Files page itself, no copy, in the system's own program: the folder the page lists is on
+        this machine, and the server says where the entry stands there, or refuses it as it refuses to read it."""
+        def act() -> Dict[str, Any]:
+            asked = f"http://127.0.0.1:{self._server_port()}/api/files/read?{urllib.parse.urlencode({'path': path})}"
+            with self._open_url(asked, timeout=60) as resp:
+                entry = json.load(resp)
+            open_path_external(pathlib.Path(entry["root_path"], entry["path"]))
+            return {}
         return self._answer(act)
 
     def show_file(self, path: str = "") -> dict:

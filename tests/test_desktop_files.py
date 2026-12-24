@@ -3,6 +3,7 @@ over a local server: a download is whole or absent, and the copy behind Open bel
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import pathlib
 import threading
@@ -26,6 +27,8 @@ def shell(tmp_path, monkeypatch):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path not in served:
+                return self.send_error(404)
             body = served[self.path]
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -160,6 +163,14 @@ def test_show_file_opens_the_folder_of_an_opened_copy_and_no_other_place(shell, 
     for elsewhere in (tmp_path / "elsewhere", shell.data / "settings.json", copy.parent / ".." / ".." / "memory" / "x"):
         assert shell.api.show_file(str(elsewhere))["ok"] is False
     assert len(shell.opened) == 2
+
+
+def test_open_externally_opens_the_listed_file_itself_and_only_what_the_server_would_read(shell):
+    """The page names an entry of its folder; where that folder is, and whether the entry may be read, is the server's."""
+    shell.served["/api/files/read?path=Reports%2Fa+b.csv"] = json.dumps({"root_path": str(shell.data), "path": "Reports/a b.csv"}).encode()
+    assert shell.api.open_listed_file("Reports/a b.csv") == {"ok": True} and shell.opened == [shell.data / "Reports" / "a b.csv"]
+    refused = shell.api.open_listed_file("../../etc/passwd")
+    assert refused["ok"] is False and len(shell.opened) == 1 and _files(shell.downloads) == {}
 
 
 def test_a_proxy_named_by_the_environment_never_stands_before_the_apps_own_server(proxied, shell):  # noqa: F811
