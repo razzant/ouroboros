@@ -429,10 +429,9 @@ def confirm_policy_result(reads, tid):
     the usual strict read; neither is a failed preparation."""
     from ouroboros.task_results import load_task_result
     from supervisor.schedule_occurrence import ReceiptChanged, _read_back
-    from supervisor.task_ownership import without_stack
 
     if tid in reads.errors:
-        raise without_stack(reads.errors[tid])
+        reads.load(tid)  # refused again, in the same words
     if tid not in reads.rows:
         raise ReceiptChanged(tid)
     if reads.stamps.get(tid) is not None:
