@@ -472,8 +472,18 @@ def test_owner_views_keep_manifest_labels_safety_and_accounts_without_identity(c
     assert response["connectors"][0]["labels"] == place["labels"]
     for row in response["places"] + response["connectors"]:
         assert "identity" not in row and "can_confirm" not in row
-    revoked = client.post(path, json={"revoke_owner_account": "writer"}).json()["place"]
+    revoked = client.post(path, json={"revoke_owner_account": "writer"}).json()["place"]  # a bare id: the place's account
     assert revoked["owner_accounts"] == []
+    again = client.post(path, json={"revoke_owner_account": "writer"})
+    assert again.status_code == 400 and again.json()["code"] == "place_account_not_confirmed"
+    listed = client.post(path, json={"confirm_owner_account": {"platform_actor_id": "writer", "account_id": ""}}).json()["place"]
+    assert listed["owner_accounts"][0]["account_id"] == ""
+    missed = client.post(path, json={"revoke_owner_account": "writer"})
+    assert missed.status_code == 400 and missed.json()["code"] == "place_account_not_confirmed"
+    for malformed in ({"platform_actor_id": "writer", "account_id": None}, {"platform_actor_id": "writer", "account_id": 7}, {"platform_actor_id": "writer", "label": "x"}, 7):
+        assert client.post(path, json={"revoke_owner_account": malformed}).json()["code"] == "place_account_invalid"
+    exact = client.post(path, json={"revoke_owner_account": {"platform_actor_id": "writer", "account_id": ""}})
+    assert exact.status_code == 200 and exact.json()["place"]["owner_accounts"] == []
 
 
 @pytest.mark.parametrize("place_model,circle_model,consciousness_model,value,layer,local", [
@@ -514,6 +524,7 @@ def test_model_route_is_shared_by_brief_full_and_inspect(tmp_path, monkeypatch, 
 
 def test_owner_bot_place_does_not_inherit_separate_bot_green_readiness_when_bridge_is_off(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from ouroboros.extension_registry_state import _StagedRegistrations
     from ouroboros import telegram_owner_bot as owner_bot
     from ouroboros.extension_contributions import stage_contributions
     from ouroboros.skill_loader import load_skill
@@ -535,7 +546,7 @@ def test_owner_bot_place_does_not_inherit_separate_bot_green_readiness_when_brid
     }), encoding="utf-8")
     (folder / "ui/icon.svg").write_text(SVG, encoding="utf-8")
     skill = load_skill(folder, tmp_path)
-    api = SimpleNamespace(_staged=SimpleNamespace())
+    api = SimpleNamespace(_staged=_StagedRegistrations())
     stage_contributions(api, skill, skill.content_hash)
     staged = api._staged
     expected_icon = icon_spec("ui/icon.svg", SVG)
