@@ -16,7 +16,7 @@ import pathlib
 import threading
 import time
 import uuid
-from concurrent.futures import Future
+from concurrent.futures import Future, wait as finished
 from typing import Any, NamedTuple
 
 from ouroboros import delegate_custody as c
@@ -920,6 +920,7 @@ class BodyRuntime:
         # unchanged question or terminal does not wake the pass again; set only AFTER the fetch.
         self.seen: dict[str, str] = {}
         self._watched: set[str] = set()
+        self._ungranted: list[str] = []  # runs a new body found working, whose access it has not read yet (``_watch``)
         # The held set as this tick last listed it (run id -> ``_Held``), and the instant and this process's custody
         # writes at that listing (``_held``).
         self._held_entries: dict[str, _Held] = {}
@@ -1083,7 +1084,7 @@ class BodyRuntime:
                      or endpoint_generation(getattr(gateway, "_endpoint", None)) is None)):
             self._drop_observer_gateway(gateway)
 
-    _WATCH, _PRIME, _GRANTS = "*watch", "*prime", "*grants"  # the passes for all runs, keyed beside the per-run reads
+    _WATCH, _PRIME = "*watch", "*prime"  # the passes for all runs, keyed beside the per-run reads
 
     def _observation_refusal(self, entry, gateway):
         if refusal := run_store_refusal(gateway, entry):
@@ -1099,13 +1100,6 @@ class BodyRuntime:
             if previous is None or previous.done():
                 self.reads[entry.run_id] = self.observers.submit(self._observe, entry, seen)
             return self.reads[entry.run_id]
-
-    def _hold_grants(self, run_ids):
-        """The runs a new body found working: each one's detail for its rights floor (``hold_to_grant``), as a first look
-        always read it, but one after another: all at once they kept a slow engine silent."""
-        for entry in filter(None, (current.run(self.root, run_id) for run_id in run_ids)):
-            if self.active and not entry.terminal_source:
-                self._read(entry).exception()
 
     def _observe(self, entry, seen=None):
         """One run's full detail: the addressed read a wake, a fallback beat or a problem row earns.
@@ -1205,7 +1199,7 @@ class BodyRuntime:
         from ouroboros.delegate_feed import _TICK_SEC
         from ouroboros.gateways import claudexor_observation as observation
         from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
-        first, granted = self._compact_wait is None, []
+        first = self._compact_wait is None
         hold, bound = (False, _READ_TIMEOUT_SEC) if first else (hold, SHORT_POLL_TIMEOUT_SEC)
         gateway = self._observer_gateway(entries)
         entries = [entry for entry in entries if not self._observation_refusal(entry, gateway)]
@@ -1276,12 +1270,16 @@ class BodyRuntime:
                 self._read(entry)
             else:
                 if first and entry.access and not self.observation(entry.run_id).get("run_state"):
-                    granted.append(entry.run_id)  # not read by this body yet
+                    self._ungranted.append(entry.run_id)
                 self._remember(entry, None, row=row)
                 c.bind_daemon_store(self.root, gateway, entry)
-        if granted:
-            with self.lock:
-                self.reads[self._GRANTS] = self.observers.submit(self._hold_grants, granted)
+        # A first look always read these runs' details, for the rights floor. Here one after another, up to a beat after
+        # a pass, on the connection it leaves idle: all at once, or beside a pass, they kept a slow engine from answering.
+        until = time.monotonic() + _TICK_SEC
+        while self._ungranted and self.active and (left := until - time.monotonic()) > 0:
+            entry = current.run(self.root, self._ungranted.pop(0))
+            if entry is not None and not entry.terminal_source:
+                finished([self._read(entry)], timeout=left)
 
     def _unanswered(self, entries, hole, gateway):
         """Nothing was learned about these runs this pass: the hole is each run's execution fact."""

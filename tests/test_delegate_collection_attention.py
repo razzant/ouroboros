@@ -481,10 +481,31 @@ def test_a_new_body_asks_once_for_all_its_runs_and_reads_them_only_one_after_ano
     Engine.wakes.append(_wake("timeout", [_summary()]))
     step.tick()
     instance.reads[instance._PRIME].result(timeout=5)
-    instance.reads[instance._GRANTS].exception(timeout=5)
     instance.reads.pop(instance._WATCH)
     assert Engine.requests[1] == {"targets": [{"runId": "run-late"}], "wait_ms": 0}
     assert instance.observation("run-late")["run_state"] == "running" and Engine.detail_reads == [*sorted(ids), "run-late"]
+
+
+def test_a_first_read_that_hangs_holds_the_shared_wait_for_a_beat_at_most(tmp_path, runtime, monkeypatch):
+    from ouroboros import delegate_feed
+
+    monkeypatch.setattr(delegate_feed, "_TICK_SEC", 0.05)
+    instance, step = runtime
+    step.newborn()
+    ids = _held(tmp_path, 2)
+    release, get_run = threading.Event(), Engine.get_run
+    monkeypatch.setattr(Engine, "get_run", lambda self, rid, **kw: (
+        rid != ids[0] or release.wait(30)) and get_run(self, rid, **kw))
+    Engine.wakes += [_wake("timeout", [_summary()] * 2), _wake("timeout", [_summary()])]
+    try:
+        for look in (1, 2):
+            step.tick()
+            instance.reads[instance._WATCH].result(timeout=5)
+            assert len(Engine.requests) == look, "the next pass comes while the read is still out"
+        assert Engine.detail_reads == [ids[1]]
+    finally:
+        release.set()
+    assert instance.reads[ids[0]].exception(timeout=5) is None and Engine.detail_reads == ids[::-1]
 
 
 @pytest.mark.parametrize("engine", ["not-listed", "unrepaired", "unread-catalog"])
