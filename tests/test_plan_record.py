@@ -127,8 +127,38 @@ def test_one_bare_quote_loses_neither_the_text_nor_its_objections_and_withdraws_
     assert "two\nlines" in lines["prose"] and lines["objections"] == [{"id": "o3", "text": "a\nb"}]  # raw line breaks
 
 
+def test_a_quoted_withdrawal_closes_nothing_and_the_last_reply_object_is_the_reply():
+    """A participant quoted a withdrawal it rejects before its own reply, and the objection it keeps was closed. Of
+    several different reply objects the last raises its objections, the whole text is what everybody reads, and none
+    withdraws; the same object said twice is one reply."""
+    quoted = '{"withdrawn": [{"id": "o1", "why": "fixed"}]}'
+    own = '{"prose": "I keep o1.", "objections": [{"id": "o2", "text": "two locks"}], "withdrawn": [{"id": "o3", "why": "gone"}]}'
+    text = f"They propose {quoted}, which I reject.\n{own}"
+    reply, error = pr.parse_reply(text)
+    assert error == "" and reply["prose"] == text and reply["objections"] == [{"id": "o2", "text": "two locks"}]
+    assert reply["withdrawn"] == [] and pr.not_taken(reply) == ["withdrawn[all]: the text holds several reply objects; read it"]
+    held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
+    record = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=reply)])
+    assert {item["id"] for item in pr.open_objections(record)} == {"o1", "o2"}
+    once, error = pr.parse_reply(f"{own}\n```json\n{own}\n```")
+    assert error == "" and once["prose"] == "I keep o1." and once["withdrawn"] == [{"id": "o3", "why": "gone"}]
+    assert pr.parse_reply(json.dumps({"prose": "see", "objections": [{"id": "o1", "text": quoted}]}))[0]["withdrawn"] == []
+
+
+def test_an_objections_id_stays_as_its_writer_wrote_it():
+    """``#1`` and a Cyrillic id were dropped with their objections, and ``o 1`` became ``o_1``, so withdrawing one
+    closed the other."""
+    raised, error = pr.parse_reply(json.dumps({"objections": [
+        {"id": item, "text": f"because {item}"} for item in ("#1", "возражение 1", "o 1", "o_1", "  o\t2 ")]}))
+    assert error == "" and "ignored" not in raised
+    assert [item["id"] for item in raised["objections"]] == ["#1", "возражение 1", "o 1", "o_1", "o 2"]
+    kept, _ = pr.parse_reply(json.dumps({"withdrawn": [{"id": "o 1", "why": "fixed"}, {"id": "#1", "why": "fixed"}]}))
+    record = _record([_participant(SEAT_A, reply=raised)], [_participant(SEAT_A, reply=kept)])
+    assert {item["id"] for item in pr.open_objections(record)} == {"возражение 1", "o_1", "o 2"}
+
+
 def test_a_quoted_object_in_a_preamble_is_not_the_reply_and_a_malformed_item_is_named_not_voided():
-    """Scope R1 — C1 (Opus) + Fable 2: the reply is the first object carrying prose, objections or
+    """Scope R1 — C1 (Opus) + Fable 2: the reply is an object carrying prose, objections or
     withdrawn; a preamble quoting a done_when row (the delivery renders them as fenced JSON) or any
     other object is skipped; a malformed ITEM is skipped and named while the valid ones act."""
     preamble = ('Re-reading the bar first:\n```json\n{"id": "c1", "claim": "five slides", "support": "count them"}\n```\n'
@@ -138,18 +168,18 @@ def test_a_quoted_object_in_a_preamble_is_not_the_reply_and_a_malformed_item_is_
     braces, error = pr.parse_reply('a {weird} preamble, then {"prose": "still read"} and a tail')
     assert error == "" and braces == {"prose": "still read", "objections": [], "withdrawn": []}
     mixed, error = pr.parse_reply('{"prose": "", "objections": [{"id": "o 2", "text": "spaced id"}, {"text": "no id"}, "junk", '
-                                  '{"id": "o3", "text": 7}], "withdrawn": [{"id": "bad id!", "why": "x"}, {"id": "o1", "why": "fixed"}]}')
-    assert error == "" and mixed["objections"] == [{"id": "o_2", "text": "spaced id"}] and mixed["withdrawn"] == [{"id": "o1", "why": "fixed"}]
+                                  '{"id": "o3", "text": 7}], "withdrawn": [{"id": " ", "why": "x"}, {"id": "o1", "why": "fixed"}]}')
+    assert error == "" and mixed["objections"] == [{"id": "o 2", "text": "spaced id"}] and mixed["withdrawn"] == [{"id": "o1", "why": "fixed"}]
     assert [(i["key"], i["index"], i["id"], i["reason"]) for i in mixed["ignored"]] == [
-        ("objections", 1, "", "no usable id"), ("objections", 2, "", "not an object"), ("objections", 3, "o3", "text must be text"),
-        ("withdrawn", 0, "bad id!", "no usable id")]
+        ("objections", 1, "", "no id"), ("objections", 2, "", "not an object"), ("objections", 3, "o3", "text must be text"),
+        ("withdrawn", 0, "", "no id")]
     # Through the fold: the raiser's withdrawal beside a malformed item still closes the objection.
     held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
     assert _gate(held)["status"] == "objections_open"
     withdrawn, _ = pr.parse_reply('{"withdrawn": [{"id": "o1", "why": "raised"}, {"id": "", "why": "void"}]}')
     released = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=withdrawn)])
     assert _gate(released)["status"] == "clear" and pr.read_view(released)["asks"][1]["participants"][0]["ignored_items"] == [
-        "withdrawn[1]: no usable id"]
+        "withdrawn[1]: no id"]
 
 
 def test_unrepresentable_items_do_not_erase_the_raisers_valid_withdrawal():
