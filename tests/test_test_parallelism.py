@@ -56,7 +56,12 @@ def test_physical_headroom_parent_slots_and_other_runs_cap_the_same_budget(monke
     for vm in (None, alarming):
         monkeypatch.setattr(budget, "physical_memory", lambda vm=vm: host_memory.MemorySnapshot(
             10 * peak, 4 * peak, False, vm))
-        assert budget.admission(requested, env=env) == budget.Admission(expected, host or budget.HostRuns()), vm
+        admitted = budget.admission(requested, env=env)
+        assert admitted == budget.Admission(expected, host or budget.HostRuns()), vm
+        assert admitted.room_bytes == max(0, 3 - (host.held if host else 0)) * peak  # the same subtraction, kept for the division
+    monkeypatch.setattr(budget, "other_runs", lambda: pytest.fail("the most a run may take asks nothing of other runs"))
+    most = budget.admission(requested, env=env, alone=True)
+    assert (most.workers, most.room_bytes) == (min(requested, inherited or 3, 3), 3 * peak)
 
 
 def test_top_level_test_admission_uses_admission_room_bytes_with_floor_one_and_spares_nested_budget(
@@ -432,7 +437,7 @@ def test_preflight_keeps_the_admission_it_measured_before_the_run(tmp_path, monk
     assert env[budget.NESTED_WORKERS_ENV] == "2"
     # The admission's facts travel with the run's evidence (`result.json` `workers`).
     assert preflight_runner.recorded_admission(tmp_path) == {
-        "workers": 2, "held_by_other_runs": 4, "leases": [[100, "run_tests.py overlapped"]],
+        "workers": 2, "room_bytes": 0, "held_by_other_runs": 4, "leases": [[100, "run_tests.py overlapped"]],
         "unleased_roots": [[700, "python3 -m pytest"]], "note": "", "memory_wait": None}
 
 
