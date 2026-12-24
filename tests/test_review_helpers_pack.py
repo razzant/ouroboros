@@ -624,7 +624,7 @@ class TestTriadPackExclusions:
         assert excluded == {"VERSION", "uv.lock", "docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md"}
         assert "pyproject.toml" not in excluded and "app.py" not in excluded
         assert note.startswith("⚠️ PACK EXCLUSION NOTE: full text withheld for 4 touched file(s)")
-        assert "VERSION_CARRIER_SPANS" in note and "version_carrier_desyncs" in note
+        assert "VERSION_CARRIER_SPANS" in note and "release_metadata_findings" in note
         assert "uv.lock" in note and "byte-identical" in note and "docs/DEVELOPMENT.md" in note
         # The pack renders the cut through the builder's own marker + omitted list.
         pack, omitted = mod.build_touched_file_pack(repo, paths, exclude_paths=excluded)

@@ -1116,7 +1116,7 @@ class BackgroundConsciousness:
         """The Main-lane host facts an owner turn in this chat gets (the routing manifest,
         the addressable roots). A wake is an ordinary Main turn, so the results it may
         continue must be addressable the same way; a failed seam is disclosed and the wake
-        still starts fresh work with ``predecessor_task_id=""``."""
+        still starts fresh work."""
         try:
             facts = self._routing_metadata_fn(int(chat_id)) if self._routing_metadata_fn else {}
         except Exception:

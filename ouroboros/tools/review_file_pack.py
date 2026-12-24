@@ -433,7 +433,7 @@ def _git_blob_text(repo_dir: Path, spec: str) -> str:
 CARRIER_CUT_REASON = (
     "release carrier changed only inside its declared version spans "
     "(release_sync VERSION_CARRIER_SPANS); the release preflight has already verified "
-    "every carrier against VERSION (version_carrier_desyncs)"
+    "the carriers against VERSION and README's Version History for its row (release_metadata_findings)"
 )
 
 
@@ -513,8 +513,8 @@ def triad_pack_exclusions(
       (``span_only_release_carriers`` over the ``release_sync`` carrier SSOT;
       uv.lock's 730 KB root-version bump is the money case). The staged diff
       carries the complete change and the commit preflight
-      (``version_carrier_desyncs``, ``tools/review.py``) has already verified
-      every staged carrier against VERSION;
+      (``release_metadata_findings``, ``commit_admission.py``) has already
+      verified the staged carriers against VERSION;
     * governance documents whose reviewed text (``files``, as the pack reads
       them) is byte-identical to the copy already inlined in this same prompt's
       governance prefix (``prefix_texts``: path -> the prefix's text) — pure
