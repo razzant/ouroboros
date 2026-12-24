@@ -340,23 +340,27 @@ for (const [phase, heading, artifacts, cause] of [
 
 // Main's copy carries the outcome axes, not the delivery to the Project's room or who stopped the work: only the host can say
 // those. A copy saved before 23 Dec 2026 stores a fact for Details as its cause, marked `neutral`; a later one stores none.
-const undelivered = 'Source Project: Sending the final answer was not confirmed after the delivery attempts ran out; no copy of the answer could be saved.';
-const byApp = 'Stopped from the app (Stop now).';
-for (const [name, notice, line, status_ = 'completed'] of [
+// One saved before 12 Nov read Done with warnings over that very fact, so there it is still the reason.
+const undelivered = 'Sending the final answer was not confirmed after the delivery attempts ran out; no copy of the answer could be saved.';
+const byApp = 'Stopped from the app (Stop now).', noReceipt = 'No host verification receipt was recorded; other checks may have run.';
+const leftFiles = { mutation_attribution: { uncommitted_remainder: { state: 'known', count: 2 } } };
+for (const [name, notice, line, { status: ended = 'completed', heading = 'Done', execution = {} } = {}] of [
     ['an older copy stores it as the cause', { neutral: true, cause: TASK_CAUSE_PHRASES.receipt_absent }, 'Forty sources agree.'],
     ['a later copy stores no cause', { neutral: true, cause: '' }, 'Forty sources agree.'],
-    ['the host names a lost delivery beside it', { neutral: false, detail: undelivered, cause: undelivered }, undelivered],
-    ['the host names who stopped the work beside it', { neutral: false, phase: 'cancelled', detail: byApp, cause: byApp }, byApp, 'cancelled'],
+    ['the page itself reads a count of left files beside it', { neutral: true, cause: '' }, '2 uncommitted files remain in the saved candidate.', { execution: leftFiles }],
+    ['the host names a lost delivery beside it', { neutral: false, detail: undelivered, cause: `Source Project: ${undelivered}` }, `Source Project: ${undelivered}`],
+    ['the host names who stopped the work beside it', { neutral: false, phase: 'cancelled', detail: byApp, cause: byApp }, byApp, { status: 'cancelled', heading: 'Stopped' }],
+    ['it was the whole reason of an older warning', { neutral: true, phase: 'warn', cause: noReceipt }, noReceipt, { heading: 'Done with warnings' }],
 ]) test(`a portal keeps a fact for Details off its line and any other cause on it: ${name}`, () => {
     const f = fixture();
     try {
         f.frame(startedAudit);
         f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
         f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
-            task_attempt: 1, status: status_, completion_answer: 'The audit is complete.', wake_summary: 'Forty sources agree.', ts: '2026-10-10T12:00:20Z',
-            outcome_axes: { lifecycle: { status: status_ }, execution: { status: 'ok' }, objective: { status: 'pass', warnings: ['receipt_absent'] } },
+            task_attempt: 1, status: ended, completion_answer: 'The audit is complete.', wake_summary: 'Forty sources agree.', ts: '2026-10-10T12:00:20Z',
+            outcome_axes: { lifecycle: { status: ended }, execution: { status: 'ok', ...execution }, objective: { status: 'pass', warnings: ['receipt_absent'] } },
             completion_notice: { detail: '', phase: 'done', salvage: '', undescribed: [], ...notice } });
-        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], [status_ === 'cancelled' ? 'Stopped' : 'Done', line]);
+        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], [heading, line]);
     } finally { f.close(); }
 });
 
