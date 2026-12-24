@@ -19,7 +19,7 @@ def run(monkeypatch):
     """Run the command against a server whose two answers the test gives: to the start, and to each look at the task."""
     def call(*words, start=(200, {"ok": True, "task_id": "t1"}), look=(200, {"status": "completed", "result": "Done."})):
         async def answer(request):
-            status, body = start if request.method == "POST" else look
+            status, body = start if request.url.path == "/api/tasks" else look
             return JSONResponse(body(await request.json()) if callable(body) else body, status_code=status)
 
         app = Starlette(routes=[Route("/api/tasks", answer, methods=["POST"]), Route("/api/tasks/t1", answer),
