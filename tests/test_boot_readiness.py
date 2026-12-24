@@ -1157,6 +1157,35 @@ def test_a_head_start_that_cannot_start_leaves_creation_to_the_supervisor(tmp_pa
     assert server_boot.wait_event_queue(lambda: False) is True and fresh_bus._EVENT_Q_MANAGER is None
 
 
+@pytest.mark.parametrize("left", ["damaged", "a folder in its place"])
+def test_a_start_over_settings_that_cannot_be_read_starts_no_work_and_says_why(boot_app, monkeypatch, tmp_path, left):
+    """The key comes from the environment, so a provider is ready. What the person chose is unknown, and the defaults
+    (access Advanced, 200 $) are nobody's choice. The server and its pages stay; no setup is offered over the file."""
+    from starlette.testclient import TestClient
+
+    from ouroboros import config, server_liveness
+    from ouroboros.server_runtime import unread_settings
+
+    srv, _root = boot_app
+    document = server_liveness.BootDocument()  # a failed boot stays out of later fixtures that start no lifespan
+    monkeypatch.setattr(srv, "BOOT", document)
+    monkeypatch.setattr(server_liveness, "BOOT", document)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    assert unread_settings() == "", "an install without the file is new"
+    if left == "damaged":
+        config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
+    else:
+        config.SETTINGS_PATH.mkdir()
+    monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: True)
+    monkeypatch.setattr(srv, "_start_supervisor_if_needed", lambda *_a: pytest.fail("work began on limits nobody chose"))
+    with TestClient(srv.app) as client:
+        boot = _wait(lambda: (doc := _health(client)["boot"])["phase"] == "failed" and doc)
+        assert unread_settings() in boot["error"] and "settings.json" in boot["error"]
+        assert client.get("/api/onboarding").status_code == 204
+        state = client.get("/api/state").json()
+        assert (state["supervisor_ready"], state["supervisor_error"]) == (False, unread_settings())
+
+
 def test_providerless_boot_does_not_prepare_a_transport(boot_app, monkeypatch, fresh_bus):
     from starlette.testclient import TestClient
     srv, _root = boot_app

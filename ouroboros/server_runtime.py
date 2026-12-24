@@ -272,6 +272,20 @@ def needs_local_model_autostart(settings: dict) -> bool:
         return False
 
 
+def unread_settings() -> str:
+    """Why no work may start now: a settings document that is there and cannot be read; ``""`` otherwise. What a person
+    chose in it (access, budget, model, rules, sources of messages) is unknown then, and no default is their choice."""
+    from ouroboros import config
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, read_settings_json_strict
+
+    try:
+        read_settings_json_strict(config.SETTINGS_PATH, behind_writer=True)
+    except SettingsDocumentUnknown:
+        return ("Ouroboros could not read settings.json, so it did not start to work: your limits, model and rules are in that "
+                "file. Repair it or restore a copy of it in the data folder, then restart Ouroboros.")
+    return ""
+
+
 def has_startup_ready_provider(settings: dict) -> bool:
     """Return True when the runtime has enough provider config to serve chat.
 

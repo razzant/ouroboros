@@ -24,7 +24,7 @@ from ouroboros.config import (
 from ouroboros.desktop_renderer import Face
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_window_chrome import fit_to_work_area, paint_room
-from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
+from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider, unread_settings
 from ouroboros.settings_integrity import skill_settings
 from ouroboros.standalone_page import window_page
 
@@ -200,7 +200,7 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
     _apply_settings_to_env(settings)
     from supervisor.state_initialization import reset_status
 
-    if has_startup_ready_provider(settings):
+    if has_startup_ready_provider(settings) or unread_settings():  # set up, only not read: the main page says so
         return settings, False
     # Only where the wizard could be due: an interrupted Reset keeps recovery, not the replaced profile's setup.
     return settings, reset_status(_config.DATA_DIR).get("status") != "interrupted"

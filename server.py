@@ -178,7 +178,7 @@ from ouroboros.server_runtime import (
     has_startup_ready_provider,
     needs_local_model_autostart,
     setup_remote_if_configured,
-    start_ws_heartbeat,
+    start_ws_heartbeat, unread_settings,
 )
 from ouroboros.settings_integrity import skill_settings
 
@@ -1103,8 +1103,7 @@ async def lifespan(app):
         # the provider defaults (task-start projection, Settings GET, onboarding and
         # the context-fit route resolver). Boot must not be a second author of those defaults.
         # Like the wizard, readiness takes operator input, not a previous projection.
-        settings, _, _ = apply_runtime_provider_defaults(
-            skill_settings(lambda: load_settings(migrate=True)))
+        settings, _, _ = apply_runtime_provider_defaults(skill_settings(lambda: load_settings(migrate=True)))
     _apply_settings_to_env(settings)
     served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
@@ -1127,11 +1126,12 @@ async def lifespan(app):
         return body_stop.is_set() or _boot_stopping()
     start_body = bind_body_lifespan(
         lifespan_drive_root, body_stop, collection_ready=_supervisor_ready.is_set) if live else (lambda: None)
-    startup_provider_ready = has_startup_ready_provider(settings)
+    _supervisor_error = unread_settings() or None  # a start's failure, said on the page; a later settings save clears it
+    startup_provider_ready = has_startup_ready_provider(settings) and not _supervisor_error
     starts = _supervisor_starts
     if not startup_provider_ready:  # readiness follows the store's publication (store_switch.when_ready below)
         _supervisor_init_done.set()
-        log.info("No supported provider or local routing configured. Supervisor not started.")
+        log.warning(_supervisor_error or "No supported provider or local routing configured. Supervisor not started.")
 
     boot = SimpleNamespace(host_service_task=None, host_service_server=None, host_service_listener=ExitStack(),
                            peer_door_task=None, peer_door_server=None, peer_door_listener=ExitStack(),
@@ -1164,7 +1164,7 @@ async def lifespan(app):
                 if live:
                     server_boot.recover_dialogue(lifespan_drive_root, REPO_DIR)
                 with _readiness_lock:  # a supervisor a settings save started meanwhile owns readiness (#5136)
-                    if _supervisor_starts == starts:
+                    if _supervisor_starts == starts and not _supervisor_error:
                         _supervisor_ready.set()
         elif not body_stop.is_set():
             _start_supervisor_if_needed(settings)

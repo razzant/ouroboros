@@ -527,6 +527,10 @@ def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch):
     monkeypatch.setattr(launcher_onboarding, "has_startup_ready_provider", lambda settings: False)
     assert launcher_onboarding.prepare_first_run_settings()[1] is True
 
+    # Set up long ago, only not read now: "set up Ouroboros" would say that everything is gone, and could not be saved.
+    monkeypatch.setattr(launcher_onboarding, "unread_settings", lambda: "settings.json could not be read")
+    assert launcher_onboarding.prepare_first_run_settings()[1] is False
+
 
 # ---------------------------------------------------------------------------
 # 6. Non-Linux non-regression: the probe never runs off-Linux
