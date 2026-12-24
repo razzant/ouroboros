@@ -22,6 +22,7 @@ from typing import List, Optional
 # Module-object access (not from-imports): tests and callers monkeypatch these
 # names on platform_layer, and rebinding them here would freeze the originals.
 from ouroboros import platform_layer as _pl
+from ouroboros import process_identity as _pi
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +137,8 @@ def pid_is_zombie(pid: int) -> bool:
     reaps before waiting pytest; a corpse can execute nothing, so counting it only burns time."""
     if _pl.IS_WINDOWS or int(pid) <= 0:
         return False
+    if (known := _pi.process_zombie(pid)) is not None:  # macOS: the kernel record its birth comes from, no ``ps``
+        return known
     try:
         if os.path.isdir("/proc"):
             # comm is parenthesised and may contain ')', so state is the field after the LAST.

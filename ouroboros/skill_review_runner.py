@@ -65,7 +65,7 @@ from ouroboros.skill_review_status import (
     STATUS_WARNINGS,
     normalize_skill_review_status,
 )
-from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, update_json_locked, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, read_json_dict, read_json_strict, update_json_locked, utc_now_iso
 from ouroboros.tool_access import (
     ResolvedResourceBinding,
     build_resolved_resource_binding,
@@ -486,7 +486,9 @@ def mark_stale_review_job_interrupted(
     *,
     current_content_hash: str = "",
     stale_after_sec: int = _STALE_REVIEW_JOB_SEC,
-) -> None:
+) -> Dict[str, Any]:
+    """Settle a running job nobody works on any more; the record as it is then. One that could not be read raises: it
+    may name a review somebody is paying for right now."""
     path = review_job_state_path(drive_root, skill_name)
     now = utc_now_iso()
     payload: Dict[str, Any] = {}
@@ -505,12 +507,10 @@ def mark_stale_review_job_interrupted(
         skill_review_history.retain_job_receipt(drive_root, payload)
         return payload
 
-    update_json_locked(path, mark)
+    record = update_json_locked(path, mark, strict_existing_dict=False)
     if not payload:
-        return
-    _append_review_chat_summary(
-        drive_root, skill_name, payload, status="interrupted", ts=now,
-    )
+        return record
+    _append_review_chat_summary(drive_root, skill_name, payload, status="interrupted", ts=now)
     _append_interrupted_review_progress(drive_root, skill_name, payload, ts=now)
     append_jsonl(
         _events_path(drive_root),
@@ -523,6 +523,7 @@ def mark_stale_review_job_interrupted(
             "reason": payload.get("interrupt_reason", ""),
         },
     )
+    return record
 
 
 def reconcile_stale_review_jobs(
@@ -546,13 +547,12 @@ def reconcile_stale_review_jobs(
         before = _read_review_job(path)
         if str(before.get("status") or "") != "running":
             continue
-        mark_stale_review_job_interrupted(
-            pathlib.Path(drive_root),
-            skill_name,
-            current_content_hash=str(before.get("content_hash") or ""),
-            stale_after_sec=stale_after_sec,
-        )
-        after = _read_review_job(path)
+        try:
+            after = mark_stale_review_job_interrupted(pathlib.Path(drive_root), skill_name, stale_after_sec=stale_after_sec,
+                                                      current_content_hash=str(before.get("content_hash") or ""))
+        except OSError:  # busy, or not read: the other skills' jobs are still this pass's to settle
+            log.warning("The review job of %s was not looked at", skill_name, exc_info=True)
+            continue
         if str(after.get("status") or "") == "interrupted":
             count += 1
     return count
@@ -664,7 +664,7 @@ def _call_review_with_lifecycle_guard(
              "_skill_review_resolved_binding", "_skill_review_source", "_skill_review_state_root")
     previous = {name: getattr(ctx, name, sentinel) for name in names}
     state_root = pathlib.Path(drive_root or ctx.drive_root)
-    job_data = _read_review_job(review_job_state_path(state_root, skill_name))
+    job_data = read_json_strict(review_job_state_path(state_root, skill_name)) or {}  # or it fails before anything is paid
     setattr(ctx, "_skill_review_panel", dict(panel.facts) if panel is not None else {})
     setattr(ctx, "_skill_review_composed_panel", panel)
     setattr(ctx, "_skill_review_panel_request", panel_request)
@@ -721,25 +721,25 @@ def _can_persist_review_outcome(
     *,
     expected_job_id: str = "",
 ) -> bool:
-    data = _read_review_job(review_job_state_path(pathlib.Path(drive_root), skill_name))
+    data, unread = {}, ""
+    try:
+        data = read_json_strict(review_job_state_path(pathlib.Path(drive_root), skill_name)) or {}
+    except OSError as exc:  # whose review this is now is unknown: the verdict stays in the ledger, for the next call
+        unread = f"the review job could not be read ({exc})"
     status = str(data.get("status") or "")
     job_hash = str(data.get("content_hash") or "")
     job_id = str(data.get("job_id") or "")
 
     def _skip(reason: str) -> bool:
-        _emit_review_persist_skipped(
-            pathlib.Path(drive_root),
-            skill_name,
-            content_hash,
-            reason=reason,
-            job_status=status,
-            job_id=job_id,
-        )
+        _emit_review_persist_skipped(pathlib.Path(drive_root), skill_name, content_hash, reason=reason,
+                                     job_status=status, job_id=job_id)
         return False
 
+    if unread:
+        return _skip(unread)
     if activation_blocks_setup(drive_root, skill_name):
         return _skip(ACTIVATION_UNSETTLED)
-    if expected_job_id and job_id and job_id != expected_job_id:
+    if expected_job_id and job_id != expected_job_id:
         return _skip("review job id no longer matches lifecycle owner")
     if job_hash and job_hash != content_hash:
         return _skip("content hash no longer matches current review job")
@@ -790,12 +790,10 @@ def _mark_review_job_timeout(
         skill_review_history.retain_job_receipt(drive_root, payload)
         return payload
 
-    update_json_locked(path, mark)
+    update_json_locked(path, mark, strict_existing_dict=False)
     if not payload:
         return
-    _append_review_chat_summary(
-        drive_root, skill_name, payload, status="timeout", ts=now,
-    )
+    _append_review_chat_summary(drive_root, skill_name, payload, status="timeout", ts=now)
 
 
 def _outcome_payload(
@@ -930,11 +928,10 @@ def _on_started(
     def _callback(job: LifecycleJob) -> None:
         if activation_blocks_setup(drive_root, skill_name):
             raise _ReviewActivationUnsettled(ACTIVATION_UNSETTLED)
-        mark_stale_review_job_interrupted(drive_root, skill_name, current_content_hash=content_hash)
+        previous = mark_stale_review_job_interrupted(drive_root, skill_name, current_content_hash=content_hash)
         now = utc_now_iso()
         provenance_data = dict(provenance or {})
         group_id = str(provenance_data.get("group_id") or f"manual:{skill_name}")
-        previous = _read_review_job(review_job_state_path(drive_root, skill_name))
         if (
             not owner_attestation and str(previous.get("status") or "") == "running"
             and str(previous.get("job_id") or "")
@@ -1086,7 +1083,10 @@ def _on_finished(
                 skill_review_history.retain_job_receipt(drive_root, payload)  # never rewrites an issued reuse
                 return payload
 
-            update_json_locked(review_job_state_path(drive_root, skill_name), finish)
+            try:
+                update_json_locked(review_job_state_path(drive_root, skill_name), finish, strict_existing_dict=False)
+            except OSError as exc:  # the review ended; only its record still says it runs
+                skip_reason = f"the review job's record could not be updated: {exc}"
         if skip_reason:
             append_jsonl(
                 _events_path(drive_root),

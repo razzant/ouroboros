@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -89,6 +90,34 @@ def test_installation_marker_is_persisted_stable_and_unique_per_root(tmp_path):
     assert ps.installation_marker(b) != first
     env: dict = {}
     assert ps.plant_installation_scope(a, env) == first and env == {first: "1"}
+
+
+def test_a_damaged_scope_record_starts_anew_so_the_server_and_the_tasks_commands_still_start(tmp_path):
+    """Neither record can name anybody once it is damaged; refusing would keep the server down and stop every command
+    of the task. A record that merely could not be read is left alone (tests/test_jsonl_utils.py)."""
+    for path, mint in ((ps.installation_scope_path(tmp_path), lambda: ps.installation_marker(tmp_path)),
+                       (ps.task_scope_path(tmp_path, "work"), lambda: ps.task_scope_marker(tmp_path, "work"))):
+        before = mint()
+        path.write_text('{"marker": ', encoding="utf-8")
+        after = mint()
+        assert ps.is_scope_name(after) and after != before and mint() == after
+
+
+def test_a_server_whose_scope_record_cannot_be_read_starts_and_its_panic_still_finds_what_it_planted(tmp_path, monkeypatch):
+    """The record is left as it is; Panic's own look at it finds nothing either and must not call the scope unplanted."""
+    recorded = ps.installation_marker(tmp_path)
+    record = ps.installation_scope_path(tmp_path)
+    whole, real = record.read_bytes(), Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                        if self == record else real(self, *a, **k))
+    monkeypatch.setattr(ps, "_PLANTED", {})
+    outer = ps.mint_marker(ps.INSTALL_SCOPE_PREFIX)  # a server started inside another installation inherits its marker
+    environ = {outer: "1"}
+    monkeypatch.setattr(ps.os, "environ", environ)
+    own = ps.plant_installation_scope(tmp_path)
+    assert ps.is_scope_name(own) and own not in (recorded, outer) and set(environ) == {outer, own}
+    assert ps.installation_marker(tmp_path, create=False) == own  # what ``panic_scope_census`` asks
+    assert record.read_bytes() == whole
 
 
 # --------------------------------------------------------------------------- census and reap

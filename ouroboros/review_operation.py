@@ -74,8 +74,8 @@ _CLOSED_DETACHED: Dict[str, str] = {}
 
 
 def controller_identity() -> Dict[str, Any]:
-    """This process as a review controller: pid, birth (the ps spelling every release
-    reads), validated ``kernel_birth`` (``process_identity``) and custody session."""
+    """This process as a review controller: pid, birth, validated ``kernel_birth``
+    (``process_identity``) and custody session."""
     from ouroboros.platform_layer import process_start_time
     from ouroboros.process_custody import current_custody_session_id
     from ouroboros.process_identity import process_kernel_birth
