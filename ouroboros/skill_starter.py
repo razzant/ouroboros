@@ -470,7 +470,8 @@ def _choices_removed(marker: Dict[str, Any], name: str, removed: Optional[Dict[s
     native_target = str((removed or {}).get("native_target") or "")
     entry = str((removed or {}).get("entry") or native_target)
     registry = bool(key) and ((removed or {}).get("source") or {}).get("kind") == "registry" and bool(entry)
-    entries = {entry} if registry else {name, entry} - {""}  # a proven registry's slug is not its folder
+    # A proven registry's slug is not its folder, and a choice may name it without its author.
+    entries = {entry, entry.rpartition("/")[2]} if registry else {name, entry} - {""}
     unproven = (removed or {}).get("unproven") or {}
     repo = repository_key(unproven)
     kind = {"registry": "registry:", "hub": "git:", "git": "git:"}.get(str(unproven.get("kind"))) if entry else None

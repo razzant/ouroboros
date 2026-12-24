@@ -27,6 +27,7 @@ from ouroboros.gateway.skill_source_contracts import (
     StarterSkillsResponse,
 )
 from ouroboros.skill_install_record import read_install_record
+from tests._clawhub_registry import Registry
 from tests._skill_source_fixtures import HubFixture, builtin_repo, join_source_refreshes, write_skill
 from tests.test_client_contract_bindings import assert_bound
 
@@ -360,7 +361,7 @@ def test_catalog_search_and_detail(env):
     assert assert_bound("GET /api/skill-catalog/search", found)
     assert [item["id"] for item in found.json()["items"]] == ["ouroboros/weather"]
     detail = client.get("/api/skill-catalog/item/ouroboros/weather")
-    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name}", detail)
+    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name:path}", detail)
     assert "About it." in detail.json()["about"]
     missing = client.get("/api/skill-catalog/item/ouroboros/nope")
     assert missing.status_code == 404
@@ -406,7 +407,7 @@ def test_search_finds_an_entry_by_its_card_title_widget_title_or_spelled_id_and_
     assert found("notes card") == ["ouroboros-community/notes"], "words still match across name and description"
     assert found("-") == [], "a lone dash means itself: nothing here holds one, and it never finds everything"
     detail = client.get("/api/skill-catalog/item/ouroboros/claudexor_quotas")
-    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name}", detail)
+    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name:path}", detail)
     shown = detail.json()["item"]
     assert shown["title"] == title, "the detail names the entry as its card does, not as its manifest does"
     keys = ("id", "name", "title", "widget_title", "search_names", "digest", "version", "official", "trust", "connects",
@@ -424,6 +425,20 @@ def _clawhub_summary(slug):
     from ouroboros.marketplace import clawhub
 
     return clawhub._summary_from_record({"name": slug, "summary": f"{slug} does things.", "stats": {"downloads": 9}})
+
+
+def test_a_shared_registry_name_opens_by_author_and_alone_answers_with_its_authors(env, monkeypatch):
+    client, _drive, hub, _tmp = env
+    _with_clawhub(hub, monkeypatch)
+    Registry("steipete/weather", "lfengwa2/weather").attach(monkeypatch)
+    for path in ("steipete/weather", "steipete%2Fweather"):
+        opened = client.get(f"/api/skill-catalog/item/clawhub/{path}")
+        assert opened.status_code == 200 and opened.json()["item"]["registry_slug"] == "steipete/weather"
+    asked = client.get("/api/skill-catalog/item/clawhub/weather")
+    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name:path}", asked) == "ErrorResponse"
+    assert asked.status_code == 409 and "on ClawHub: steipete, lfengwa2." in asked.json()["error"]
+    asked = client.get("/api/marketplace/clawhub/info/weather")
+    assert assert_bound("GET /api/marketplace/clawhub/info/{slug:path}", asked) == "ErrorResponse" and asked.status_code == 409
 
 
 def test_a_named_registry_with_no_query_answers_one_page(env, monkeypatch):
@@ -789,7 +804,7 @@ def test_web_search_matches_when_to_use_pitch_and_compounds_and_clawhub_detail_r
         summary if slug == "freshdesk-cli" else (_ for _ in ()).throw(clawhub.ClawHubNotFoundError("gone"))
     ))
     detail = client.get("/api/skill-catalog/item/clawhub/freshdesk-cli")
-    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name}", detail) == "SkillCatalogItemDetailResponse"
+    assert assert_bound("GET /api/skill-catalog/item/{source_id}/{name:path}", detail) == "SkillCatalogItemDetailResponse"
     body = detail.json()
     assert body["item"]["id"] == "clawhub/freshdesk-cli" and "Run tickets." in body["about"]
     assert body["links"] == {"homepage": "https://example.test/freshdesk-cli"}

@@ -3660,7 +3660,10 @@ scanner output.
 ClawHub is the broader OpenClaw registry. Publishing requires an
 OpenClaw publisher account; once your skill is on the registry, a search in
 Browse finds it and installs it via the `adapt_openclaw_skill`
-translation pipeline. The adapter
+translation pipeline. Several authors can publish one name there, so an
+install keeps yours beside it (`<author>/<name>`), and updates follow only
+that author. The folder is the name alone; where another skill holds it,
+`<name>-<author>`. The adapter
 preserves the original `SKILL.openclaw.md` next to the translated
 `SKILL.md` so reviewers can cross-check both manifests.
 

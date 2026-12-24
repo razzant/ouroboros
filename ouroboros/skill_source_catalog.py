@@ -576,6 +576,7 @@ def items_for(row: Dict[str, Any], snapshot: Optional[Dict[str, Any]]) -> List[D
 
 
 def _registry_page_items(row: Dict[str, Any], page: Dict[str, Any]) -> List[Dict[str, Any]]:
+    from ouroboros.marketplace.clawhub import skill_name
     from ouroboros.skill_loader import _sanitize_skill_name
     from ouroboros.skill_sources import source_key
 
@@ -584,13 +585,13 @@ def _registry_page_items(row: Dict[str, Any], page: Dict[str, Any]) -> List[Dict
     for summary in page.get("results") or []:
         if summary.is_plugin:
             continue
-        # The registry's own name for people titles the card (its summary falls back to the slug when it has none);
-        # the id, name and slug stay what install and search take.
-        display = str(summary.display_name or "").strip()
+        # The registry's own name for people titles the card (its summary falls back to the skill's name when it has
+        # none); the id and slug, author included, stay what install and search take.
+        display, name = str(summary.display_name or "").strip(), skill_name(summary.slug)
         out.append({
             "id": f"{row['id']}/{summary.slug}", "source_id": row["id"], "source_name": row["name"],
-            "trust": row["trust"], "name": _sanitize_skill_name(summary.slug.split("/")[-1]),
-            **({"title": display} if display and display != summary.slug else {}),
+            "trust": row["trust"], "name": _sanitize_skill_name(name),
+            **({"title": display} if display and display not in (name, summary.slug) else {}),
             "registry_slug": summary.slug, "description": summary.summary or summary.description,
             "category": [], "version": summary.latest_version, "digest": "", "official": False,
             "recommended": False, "signals": None, "withdrawn": None, "type": "",
@@ -1028,7 +1029,7 @@ def _record_source_fields(record: Dict[str, Any], skill_dir: Any, *,
         from ouroboros.marketplace.provenance import read_provenance
 
         # The record's ``entry`` is the full registry slug, but the installer wrote payload and
-        # provenance under the sanitized local name (``acme/notes`` lands as ``acme__notes``): read
+        # provenance under the sanitized local name (``acme/notes`` lands as ``notes``): read
         # the provenance under the actual local name this copy is loaded under, never the raw slug
         # and never a namesake record. The recorded source is the ClawHub provider label (`clawhub`),
         # not the user-assigned Sources row id: a custom registry row (any id) with the same provider
@@ -1174,12 +1175,15 @@ def catalog_view(drive_root: pathlib.Path, *, rows: Optional[List[Dict[str, Any]
 
 def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, Any]], *,
                              drive_root: Optional[pathlib.Path] = None) -> None:
-    """Match a registry item (``clawhub/<slug>``) by its provenance ``source_key`` and full ``entry``
-    slug, never by foreign-bucket leaf names (ClawHub auto-dedupes namespaced/colliding local folders)."""
+    """Match a registry item (``clawhub/<author>/<name>``) by its provenance ``source_key`` and full ``entry``
+    slug, never by foreign-bucket leaf names (ClawHub auto-dedupes namespaced/colliding local folders). A copy
+    installed before authors were recorded fits every author's skill of its name and says so (``author_unknown``)."""
+    from ouroboros.marketplace.clawhub import may_be_same_skill
+
     slug = str(item.get("registry_slug") or "").strip().lower()
     if not slug:
         return
-    for current in index.values():
+    for current in sorted(index.values(), key=lambda held: "/" not in str((held.get("record") or {}).get("entry") or "")):
         record = current.get("record")
         if not record:
             continue
@@ -1188,7 +1192,7 @@ def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, An
                                                         local_name=local_name, drive_root=drive_root))
         if key is None or key != item.get("source_key"):
             continue
-        if str(record.get("entry") or "").strip().lower() != slug:
+        if not may_be_same_skill(record.get("entry"), slug):
             continue
         release = record.get("release") or {}
         if local_name:
@@ -1201,6 +1205,7 @@ def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, An
             "update_available": bool(item.get("version") and release.get("version")
                                      and release.get("version") != item.get("version")),
             "source_key": key,
+            **({"author_unknown": True} if str(record["entry"]).strip().lower() != slug else {}),
         }
         return
 
@@ -1332,7 +1337,7 @@ def entry_payload_dir(drive_root: pathlib.Path, row: Dict[str, Any], snapshot: D
 
 def item_detail(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[Dict[str, Any]]] = None,
                 repo_dir: Optional[pathlib.Path] = None, network_allowed: bool = True) -> Dict[str, Any]:
-    """``GET /api/skill-catalog/item/{source_id}/{name}``: the detail sheet data."""
+    """``GET /api/skill-catalog/item/{source_id}/{name:path}``: the detail sheet data."""
     row, item, snapshot = find_item(drive_root, item_id, rows=rows, repo_dir=repo_dir, network_allowed=network_allowed)
     if row["kind"] == "registry":
         return registry_item_detail(drive_root, row, str(item.get("registry_slug") or ""),
