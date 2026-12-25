@@ -54,10 +54,13 @@ def _rests(rest: Dict[str, Any], basis: Dict[str, Any], cutoff: float) -> bool:
     return rest.get("basis") == basis and not rest.get("waiting") and not (youngest is not None and float(youngest) <= cutoff)
 
 
+_LOOKED: Dict[str, Tuple[Dict[str, Any], int]] = {}  # {layout: (its recorded basis, the terminal counter looked up to since)}
+
+
 def layout_at_rest(parent: pathlib.Path, base: pathlib.Path, rest: Dict[str, Any]) -> bool:
     """Whether a pass over this layout would find nothing to do, from its inputs alone (no listing): rows written terminal
     elsewhere (every answered message is one) cost one indexed read, not a pass, until so many of them have gathered
-    that a pass should record how far it looked."""
+    that a pass should record how far it looked. Each of them is read by one look of this process, not by every look."""
     from ouroboros.retention import age_cutoff
     from ouroboros.task_store import DRIVE_RETENTION_BATCH
 
@@ -69,8 +72,14 @@ def layout_at_rest(parent: pathlib.Path, base: pathlib.Path, rest: Dict[str, Any
         return True
     if _moved_inputs(rest.get("basis"), basis) != {"terminal"} or not _rests(rest, rest["basis"], cutoff):
         return False
-    seen = rest["basis"]["terminal"]
-    return 0 <= int(basis["terminal"] or 0) - seen <= DRIVE_RETENTION_BATCH and not _changed_drives(base, parent, seen)
+    recorded, terminal = rest["basis"], int(basis["terminal"] or 0)
+    known, looked = _LOOKED.get(str(base), (None, 0))
+    since = looked if known == recorded else recorded["terminal"]
+    if (not 0 <= terminal - recorded["terminal"] <= DRIVE_RETENTION_BATCH
+            or terminal > since and _changed_drives(base, parent, since)):
+        return False
+    _LOOKED[str(base)] = (recorded, terminal)
+    return True
 
 
 def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:
