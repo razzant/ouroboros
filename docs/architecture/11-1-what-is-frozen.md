@@ -2,7 +2,7 @@
 
 I read this before I change a shape that others rely on: which files own it, which tests pin it, and what it promises.
 
-`query_code` compares changed paths with the last two columns of the table, so a new contract file has to be named there with its full path, and the table has to stay one table. The sections below it say what a row cannot hold; the fields are described beside the Python types.
+`query_code` compares changed paths with the last two columns of the table, so a new contract file has to be named there with its full path, and the table has to stay one table. A path named above the table counts as an owner as well, so none stands here. The sections below it say what a row cannot hold; the fields are described beside the Python types.
 
 | Contract | File | Anchored by |
 |---|---|---|
