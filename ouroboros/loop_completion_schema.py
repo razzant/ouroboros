@@ -42,6 +42,20 @@ _SCHEMA = {"name": SCHEDULE_DOOR, "description": (
         "pending_review": {"type": "string", "enum": ["wait", "finish"]}}}}
 
 
+def answer_in_finish_call(message: Any) -> str:
+    """The answer a model's message gives through ``finish_task``, "" without one. It stands in the call's arguments, and
+    the prose beside it is an aside: a task stopped before that answer went out still has it."""
+    for call in reversed((message.get("tool_calls") if isinstance(message, dict) else None) or []):
+        function = call.get("function") or {}
+        try:
+            given = json.loads(function.get("arguments") or "{}") if function.get("name") == "finish_task" else {}
+        except ValueError:  # a call the model did not finish writing
+            continue
+        if isinstance(given, dict) and isinstance(given.get("answer"), str) and given["answer"].strip():
+            return given["answer"].strip()
+    return ""
+
+
 def completion_schema(tools: Any, schemas: list | None = None) -> str:
     """Materialize the current permitted front door, including cold/Nano holds."""
     from ouroboros.tools.tool_discovery import mark_text_schemas

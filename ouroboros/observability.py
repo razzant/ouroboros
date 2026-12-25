@@ -1326,7 +1326,7 @@ def persist_physical_candidate(
 
 
 def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
-    """Best-effort salvage of the last persisted assistant text for a task.
+    """Best-effort salvage of the last persisted assistant text for a task, or the answer its ``finish_task`` call gave.
 
     Used by the supervisor kill path: when a worker is hard-killed at the
     deadline, every LLM round was already persisted as an ``llm_*_response``
@@ -1367,6 +1367,9 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             except (OSError, ValueError):
                 continue
             message = payload.get("message") if isinstance(payload, dict) else None
+            from ouroboros.loop_completion_schema import answer_in_finish_call
+            if answer := answer_in_finish_call(message):
+                return answer
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()
             if not text or _is_delivery_control_payload(text):
