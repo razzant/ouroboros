@@ -257,6 +257,34 @@ def writer_terminal_rows(root, starts):
     return grouped
 
 
+def held_finishes(root, by_room):
+    """``{room: entries}``: of each work that still has a reply of mine open in ``by_room``, the finish rows with a gist
+    that are not open there: a page or a telling holds them (or, for a view of one room, another room shows them).
+    A capture of every room already has these terminal facts and reads nothing more.
+
+    Whoever writes a record was shown such replies by the gist alone, so it can take the finish row and leave them
+    open. The gist stands for the work until they are taken too (``memory_view_work.gists``). A relay's stored facts
+    name its receiver, so its sender is not looked up."""
+    from ouroboros.memory_reading import sender_of
+
+    works, opened = set(), set()
+    for address, meta, _pos in chain.from_iterable(by_room.values()):
+        if meta.get("direction") == "out":
+            works.add(sender_of(meta))
+        elif meta.get("wake_summary"):
+            opened.add(address["row_sha256"])
+    if not (works := works - {""}):
+        return {}
+    rows = [row for row in memory_inventory.terminal_rows(root, tasks=works)
+            if row[1].get("wake_summary") and row[0]["row_sha256"] not in opened]
+    facts, found = memory_inventory.membership_facts(root), {}
+    facts.rooms.warm({meta["task_id"] for _address, meta, _pos, _status in rows})  # their lineages in one read
+    for address, meta, pos, _status in rows:
+        for room in memory_inventory.rooms_of_row(meta, facts):
+            found.setdefault(room, []).append((address, meta, pos))
+    return dict(sorted(found.items()))  # one order of rooms, for a row held in two
+
+
 def linked_rows(root, store, by_room, projects=()):
     """The ``row_sha256`` of every writer's later terminal row its page or telling links below it (``terminal_links``), and of
     each closure's own notice among the open rows ``by_room`` (``closure_notices``, over the registry's ``projects``

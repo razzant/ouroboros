@@ -201,7 +201,8 @@ def gists(by_room, format_address, *other_sources):
     """A terminal's own gist, keyed by its work, across the rows this capture already read; and apart from them the
     proofs ``bind`` marks ``established`` by: ``("told", work)``, the attempt whose finish its newest gist row records
     (``finish_attempt``); ``("written", work, attempt)``, the position of that attempt's own terminal row whose
-    gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing)."""
+    gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing).
+    A finish row says the same of its work whether it is open or a record holds it (``memory_sealing.held_finishes``)."""
     from ouroboros.memory_view import TERMINAL_SUMMARY_KINDS
 
     found, proofs = {}, {}
