@@ -56,8 +56,8 @@ function folderArchive(taskId, name, archives) {
 
 /**
  * A root file stays one row; every nested tree is one folder record (name, file count,
- * size, member paths that open under its row). Files from earlier captures can be opened by exact
- * recorded address from that folder. A stat-only listing says `unverified`. A folder
+ * size, member paths that open under its row). Files from earlier captures open by their exact
+ * recorded address in a list of their own, and only there. A stat-only listing says `unverified`. A folder
  * offers its `.zip` only where the host's `artifact_archives` calls it available, with the
  * host's member count/size and `excluded` rows; a folder the host refuses says `no
  * archive`. Wrap up's saved work (`wrap_up_document`) is its own entry, written when downloaded:
@@ -83,9 +83,11 @@ export function projectResultArtifacts(taskId, records, archives = null, wrapUp 
             folder.fileCount += 1;
             folder.bytes = folder.bytes === null || bytes === null ? null : folder.bytes + bytes;
             if (!serving) folder.unavailableCount += 1;
-            folder.relpaths.push(parts.join('/'));
             folders.set(parts[0], folder);
-            if (!historical) continue;
+            if (!historical) {
+                folder.relpaths.push(parts.join('/'));
+                continue;
+            }
         }
         const name = String(row.name || parts.at(-1) || '');
         if (!name) continue;
@@ -170,8 +172,10 @@ function fileHtml(file) {
 
 const fileRow = (html) => `<span class="md-li">• ${html}</span>`;
 
-// A folder's row opens the list of its files with a tap, on a phone too.
+// A folder's row opens the list of its files with a tap, on a phone too. One with nothing but earlier captures is a plain
+// row: the list below it names the same files, with their links.
 function folderHtml(folder, line) {
+    if (!folder.relpaths.length) return fileRow(line);
     const shown = folder.relpaths.slice(0, FOLDER_LIST_PATHS).map((path) => fileRow(escapeHtml(artifactNameText(path))));
     const more = folder.relpaths.length - shown.length;
     if (more > 0) shown.push(`<span class="md-li">${escapeHtml(fmt('… {count} more', { count: number(more) }))}</span>`);

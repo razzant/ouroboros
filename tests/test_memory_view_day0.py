@@ -17,7 +17,9 @@ room or of a reader's page did. Two sections moved on 24.12.2026, compared line 
 until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
 conversations no longer counts them among the words that await a page (``read.rooms``). With them, field by field against
 the development branch: the version of the forms and the order of the elements in each tight fit's receipt, and in Main's
-captured room the number of its last told reply (``replied``). No text of a view did.
+captured room the number of its last told reply (``replied``). No text of a view did. The twelve tight fits moved once more
+when the floor note lost its ledger of what holds the room: that line and the fact ``holding`` are gone, and where something
+of mine stands by less than my telling the note names the call that weighs my memory. Compared field by field, nothing else moved.
 """
 from __future__ import annotations
 
@@ -44,30 +46,30 @@ LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "config
 # again when a row's head and a task's line came to name rows by short ids, once per block instead of once per line.
 DAY0 = {
     "main.snapshot": "467d67bc9ec2e4f8e667", "main.story": "b883e480420a4fe14e02",
-    "main.room": "24bcaae25b170221aa85", "alpha.snapshot": "d2131845680f7d5462ae",
-    "alpha.story": "b883e480420a4fe14e02", "alpha.room": "820dc1c0073bf665cc5e",
+    "main.room": "17db4dff4c526b7fac28", "alpha.snapshot": "d2131845680f7d5462ae",
+    "alpha.story": "b883e480420a4fe14e02", "alpha.room": "6c738e48a3ada8768db5",
     "child.snapshot": "d2d8174cdb432c0a6ccb", "child.story": "b883e480420a4fe14e02",
     "child.room": "ae1b02f8233eb78f6198", "nanny.snapshot": "a539c1c13fbfcfca87e0",
     "nanny.story": "12ae32cb1ec02d01eda3", "nanny.room": "db9bffcea6c7c1c718f5",
     "nanny.alpha.snapshot": "4319ca3b28bcf0375fb8", "nanny.alpha.story": "12ae32cb1ec02d01eda3",
     "nanny.alpha.room": "5e9bec40f90871c2eb94", "child.sources": "5fb12005b5dc1afb156d",
-    "main.elements": "13c28f7f8a4c22433b75", "main.at.task_facts": "61e7b04eb73364151f8a",
-    "main.at.work_progress": "da93abe88d934f31b504", "main.at.story_ordinary": "0b34507c4552207677b8",
-    "main.at.story_openings": "0cbaebacc690c7788ab4", "main.at.protected_replies": "5e2c265ff89825f30772",
-    "main.at.story_count": "a7993b409d5dd649326e", "main.at.room_ranges": "e38b59a81f13ef5a871e",
-    "main.at.owner": "e2dd17cb12cd4b93f12e", "main.fit.max.max": "b739c0b6fdb5e7e9fbec",
-    "main.fit.low.max": "8b94e19b9af7240a1df2", "main.fit.low.low": "907e04d817eb5b99b6df",
-    "main.fit.nano.nano": "32abd4d6d89189396243", "alpha.elements": "0bde4a8f3202f1891c91",
-    "alpha.at.remote_told": "7f4158867923e8be19cf", "alpha.at.remote_gists": "6db787f5b74c1d37405d",
-    "alpha.at.remote_all": "625ab83b9341ec1bae47", "alpha.at.remote_last": "73864955adea7c145869",
-    "alpha.at.story_openings": "309ebc1a31f8230dd695", "alpha.at.remote_count": "6fab6eb96f65ce1a47b0",
-    "alpha.at.story_count": "1e75cfeb656a74bf8ba5", "alpha.at.owner": "d1d0b91654ac818f0c82",
-    "alpha.fit.max.max": "3c33ba6af311e4fca0f9", "alpha.fit.low.max": "669022a01ce1eae9d3b2",
-    "alpha.fit.low.low": "48a3a6bc13a2c6a28f19", "alpha.fit.nano.nano": "8982863ce1beb92de47e",
+    "main.elements": "13c28f7f8a4c22433b75", "main.at.task_facts": "07201354c6e0938de91c",
+    "main.at.work_progress": "ee7613ce42eac96a80b5", "main.at.story_ordinary": "e83221165c862e51e14d",
+    "main.at.story_openings": "685cffc1690f448b2378", "main.at.protected_replies": "8eba119bf12fe4d98658",
+    "main.at.story_count": "96c78da1dea23d850761", "main.at.room_ranges": "175679ac456f4f577619",
+    "main.at.owner": "1e1180e044317adae07f", "main.fit.max.max": "a6a61e0668c7c20e2c4d",
+    "main.fit.low.max": "b137bbabfc9edca4b06c", "main.fit.low.low": "6df0d4ae2520451b6e78",
+    "main.fit.nano.nano": "255c5503d5533caa8861", "alpha.elements": "0bde4a8f3202f1891c91",
+    "alpha.at.remote_told": "695d4fab4bb31e8fcab6", "alpha.at.remote_gists": "42c16f8029641a0c0930",
+    "alpha.at.remote_all": "6e0b2b962d724cdc93d6", "alpha.at.remote_last": "e93a729ccb2ffb6bf571",
+    "alpha.at.story_openings": "2fbabdc0a48cc3666503", "alpha.at.remote_count": "ca20672dfc12a32b24cc",
+    "alpha.at.story_count": "be48ae4a9b2397f5f15d", "alpha.at.owner": "0d6a930e0e83f28c7973",
+    "alpha.fit.max.max": "a2d105edb85721d9afee", "alpha.fit.low.max": "43b1095caf6133033528",
+    "alpha.fit.low.low": "3a2c40972a76392fa0de", "alpha.fit.nano.nano": "5c0ec03fcf95bdd11e4f",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "29bce8228c188c1c8fd9", "child.fit.low.max": "4c50d59a91afc4685015",
-    "child.fit.low.low": "838dc3db3a3a3d991f73", "child.fit.nano.nano": "67b11161027fb6121346",
+    "child.fit.max.max": "6b246a5d8fc8035ca7ca", "child.fit.low.max": "64fcbb134394af8ceeba",
+    "child.fit.low.low": "03eff3c21fda54952e09", "child.fit.nano.nano": "21f3ce5cf7ba8d1349ca",
     "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "356c4d3613d447c91031",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "f9f44fe9ff4b8ae00f27",
     "fallback": "acc607121f29c5c89ddc",

@@ -231,7 +231,7 @@ ouroboros/memory_view_parts.py — holds what the files `memory_view*.py` share,
 ouroboros/memory_room_activity.py — finds a room's running works and its finishes without a message, which count as considered (§6.11 "What counts as read, and what waits for me")
 ouroboros/memory_forms.py — lists my memory's shorter forms in order: distant conversations yield first, my human's words last (§6.11 "What yields first in a tight window")
 ouroboros/memory_floor.py — takes the forms of `memory_forms.py` in order until my memory fits, and decides whether Max holds (§6.11 "What yields first in a tight window")
-ouroboros/memory_form_facts.py — reports which forms a request holds and which sources take the most room (§6.11 "What the receipt of a tight start says")
+ouroboros/memory_form_facts.py — counts the shorter forms a request holds and maps every drawn piece to its sources (§6.11 "What the receipt of a tight start says")
 ouroboros/memory_fold_receipt.py — writes the receipt of a saved page or telling: what it covers and its size (§6.11 "The older kinds, and what the host writes")
 ouroboros/memory_reading.py — records on a work's finish which rows it was shown whole or read (`read_spans`, §6.11 "What counts as read, and what waits for me")
 ouroboros/memory_coverage.py — decides which rows a memory record may cover: those its writer was shown whole or read (§6.11 "Who may write what")

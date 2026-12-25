@@ -828,7 +828,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
         facts["newest"] = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
-    counts, facts["sealed_by"] = room_seals(store, room, label)
+    counts, facts["sealed_by"] = room_seals(store, room)
     facts["facts"].update(counts)
     if spec.room_page:
         units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)}
@@ -1473,8 +1473,8 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if drawn() == 1:
         put(("nothing",), lambda: ["", "Nothing open, retold or noted in this room."])
     put(("now",), lambda: ["", "### This room now", _facts_text(room["facts"])], "room_facts", [room["facts"]])
-    for n, item in enumerate(room.get("sealed_by") or ()):
-        put(("sealed", n), lambda: [tellings.sealed_line(item)], "sealed_by", [item], "address")
+    if sealed := room.get("sealed_by"):
+        put(("sealed",), lambda: [tellings.sealed_line(sealed, room["room_id"])], "sealed_by", sealed, "address")
 
 
 def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "", observe=None, part=_rendered,

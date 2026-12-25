@@ -446,7 +446,7 @@ def _compact_reaction_history(root):
 
 
 def test_one_head_and_short_reactions_through_capture_render_and_memory_read(tmp_path):
-    """Read reaction forms and stored-order holding ranges from the same captured two-thread history."""
+    """Read reaction forms from one captured two-thread history."""
     from ouroboros import memory_form_facts as form_facts, memory_view_conversation_forms as forms
     from ouroboros.tools.chronicle import _memory_read
     from ouroboros.tools.registry import ToolContext
@@ -527,27 +527,6 @@ def test_one_head_and_short_reactions_through_capture_render_and_memory_read(tmp
     answered = _addr(answer)
     assert f"[Owner; {answered}] [answer q-7] chose (1) Ship today" in _memory_read(
         ctx, room_id=rooms["t1"], rows=True, **{"from": answered, "to": answered})
-
-    # What the view carries is what its holding prices: each room's shown reaction lines, once, never as words.
-    priced, counts = [], {}
-    def hold(kind, _text, reader, **held):
-        if kind == "reactions in other conversations":
-            priced.append((held["tokens"], reader))
-
-    form_facts._hold_conversations(snapshot, {}, hold, len, counts)
-    shown = ["\n".join(line[name] for name in names) for names in (("no excerpt", "added", "removed"), ("counted",))]
-    chars = sum(mv.json_chars(piece) for piece in shown) + 2 * (len(shown) - 1)
-    assert sum(tokens for tokens, _reader in priced) == (chars + 5) // 4
-    assert counts["reactions in other conversations"] == {"conversations": 1}
-
-    # Follow the holding's actual recipe. It encloses the selected rows in stored order; other rows may lie inside.
-    readers = [_READER.fullmatch(reader) for _tokens, reader in priced]
-    assert all(readers)
-    [(room, first, last)] = [match.groups() for match in readers if match.group(1) == rooms["t1"]]
-    stored = _ROWS.findall(_memory_read(ctx, room_id=room, rows=True, **{"from": first, "to": last}))
-    expected = [_addr(rows[name]) for name in ("added", "removed", "no excerpt")]
-    assert [address for address in stored if address in expected] == expected
-    assert (first, last) == (expected[0], expected[-1])
 
     # A view captured before words kept their author still names one: the label its head prints, in either head's
     # shape, a provenance bracket's ";" included (the older head led with the time).
@@ -1368,42 +1347,6 @@ def test_a_moved_works_rows_read_where_its_project_shows_them_by_the_readers_pri
         assert found and found[0] == first and found[-1] == last, match.group(0)
 
 
-def test_a_moved_works_holding_units_read_where_its_project_shows_it(tmp_path):
-    """The floor note names what holds Main's room by readers. A unit for the moved work's telling in Main's other
-    conversations reads the Project that shows the work's rows, never the chat inside their ``row:1@…`` addresses:
-    each line form's gist reads its replies there, and the whole form's own gist line (no task line carries it here)
-    its terminal row where the capture found it. Every printed reader, executed literally, returns exactly its rows;
-    Main, the chat in the address, returns none of them."""
-    from ouroboros import memory_floor as mf
-    from ouroboros import memory_view_conversation_forms as forms
-    from tests.test_memory_low_start import _room
-
-    root, rooms, moved, registry = _moved_work(tmp_path)
-    alpha = str(rooms["alpha"])
-    main, _text = _view(root, MAIN_TASK)
-    group = next(group for group in main.conversations if group["key"] == f"project:{alpha}")
-    (_work, gist), = forms.source_index(main)[group["key"]]["gists"]
-
-    def printed(snapshot, level):  # the work-gist unit of a Low start's note, memory having lowered it from Max
-        note = mf.floor_note(level, snapshot=snapshot, window_tokens=1_000_000, mode="low", lowered_from="max",
-                             max_room=_room("crowded"))
-        units = [line for line in note.splitlines() if re.match(r"[\d,]+ tokens, work gists, ", line)]
-        assert len(units) == 1 and units[0].count("memory_read(") == 1, note
-        return _READER.search(units[0]).groups()
-
-    for line in (group["key"], "all:" + group["key"], "last:" + group["key"]):
-        reader = printed(main, mv.FloorLevel((("F6g", (line,)),)))
-        assert reader == (alpha, moved[0], moved[-1]) and _returned(registry, *reader)[0] == moved
-    rooms_alone = [{**room, "tasks": []} for room in group["rooms"]]  # no task line carries the telling
-    alone = dataclasses.replace(main, conversations=[{**group, "rooms": rooms_alone}])
-    told = tuple(word["id"] for room in group["rooms"] for word in room["words"] if word.get("gist"))
-    reader = printed(alone, mv.FloorLevel((("F6w", told),)))
-    assert gist["room_id"] == alpha and reader == (alpha, gist["address"], gist["address"])
-    assert _returned(registry, *reader)[0] == [gist["address"]]
-    for first, last in ((moved[0], moved[-1]), (gist["address"], gist["address"])):
-        assert first.startswith("row:1@") and _returned(registry, "1", first, last)[0] == []
-
-
 def test_a_telling_another_room_holds_reads_there_by_the_reader_its_gist_line_prints(tmp_path):
     """A Main work that spoke into a place room and finished in Main, seen from a Project root: the place's
     conversation shows its reply, while its telling stands in Main, a room that conversation does not have. Each
@@ -1502,34 +1445,6 @@ def test_my_humans_words_of_other_rooms_as_addresses_state_their_reader_once(tmp
         found, text = _returned(registry, room, word["address"], word["address"])
         own = next(words for words in said if words in word["line"])
         assert found == [word["address"]] and own in text and said[own] == int(room)
-
-
-def test_the_floors_estimate_of_my_humans_addressed_words_is_the_line_it_draws(tmp_path):
-    """The floor's "Holding the room" price (``memory_form_facts._hold_conversations``) of my human's messages of
-    another room shown by address equals the lines the view draws for them (``owner_pointer``), not the older
-    per-line form with its reading instruction; whole words are priced as their whole lines."""
-    from ouroboros import memory_view_conversation_forms as forms
-    from ouroboros.memory_floor import view_tokens
-    from ouroboros.memory_forms import holding_room
-
-    root = tmp_path / "data"
-    rooms = shared.projects(root)
-    shared.append(root / "logs" / "chat.jsonl", shared.msg(_ts(1), "main question", client_message_id="m-q"),
-                  *(shared.msg(_ts(2 + n), f"OWNER WORDS {n} " + "a longer message of mine " * (n + 2),
-                               chat_id=rooms["alpha"], client_message_id=f"w{n}") for n in range(4)))
-    shared.import_all(root)
-    assert ChronicleStore(root).ensure_activated()["kind"] == "activation"
-    snapshot, _whole = _view(root, MAIN_TASK)
-    owners = forms.owner_items(snapshot.conversations)
-    assert len(owners) == 4
-    for level in (mv.FloorLevel((("F7", tuple(owners)),)), mv.FULL_VIEW):
-        drawn = mv.render_room(snapshot, level)
-        lines = [line for line in drawn.splitlines() if any(line.startswith((word["head"], f"[{word['mark']}]")) for word in owners.values())]
-        assert len(lines) == 4
-        if level is not mv.FULL_VIEW:
-            assert lines == [forms.owner_pointer(word) for word in owners.values()]
-        held = holding_room(snapshot, level)["tokens"]
-        assert held["owner words in other rooms"] == view_tokens("\n".join(lines))
 
 
 def test_standalone_host_notices_keep_their_own_route_in_a_place_room(tmp_path):
@@ -1666,8 +1581,7 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     assert comp_src["read"]["arguments"]["to"] == drift_a_item["address"]
     f7p_counts = mff.form_counts(snap, mv.FloorLevel((("F7p", (drift_a_item["address"],)),)))
     assert f7p_counts["emergency"]["room openings"]["sources"] == 3
-    # W2-02 / W2-2: _rows_reader and holding_room["largest"] cover full stored_bounds (first..last, incl. imported order):
-    assert f"from='{drift_a_item['first']}', to='{drift_a_item['last']}'" in mff._rows_reader("1", [drift_a_item])
+    # W2-02 / W2-2: a range covers full stored_bounds (first..last, incl. imported order):
     imported_item = {
         **drift_a_item,
         "pos": 10, "first_pos": 10, "last_pos": 40,
@@ -1678,7 +1592,6 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
         "occurrences": 2,
     }
     assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mv._rows_line(snap.room, [imported_item])
-    assert "from='row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa', to='row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb'" in mff._rows_reader("1", [imported_item])
     assert "repeated ×2, row:1@2026-09-05T10:10:00+00:00#aaaaaaaaaaaa..row:1@2026-09-05T10:40:00+00:00#bbbbbbbbbbbb" in mv._row_pointer(imported_item, "words")
     # W2-04: folded_rooms still preserves an engaged room holding owed folds + unread even without owner/told/untold words:
     folded_only_group = {
@@ -1718,14 +1631,12 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     as_line_2 = conv_forms.render_group(main_group, set(), set(), 2, data=main_data)
     assert "host notices; memory_read(room_id='1', rows=true)" in as_line_2
 
-    # C-1 / AST-06 / AST-07: host-only remote room beta emits F6g all:<key>, reports holding_room tokens,
-    # counts host notices in F6g/F6a form_counts, and NEVER enters folded_rooms() (no false Light draft):
+    # C-1 / AST-06 / AST-07: host-only remote room beta emits F6g all:<key>, counts host notices in F6g/F6a
+    # form_counts, and NEVER enters folded_rooms() (no false Light draft):
     beta_group = next(g for g in proj_snap.conversations if any(r["room_id"] == str(rooms["beta"]) for r in g["rooms"]))
     f6_steps = conv_forms.floor_steps([beta_group])
     assert any(ident == "all:" + beta_group["key"] for ident, _w, _s in f6_steps["F6g"])
     assert str(rooms["beta"]) not in conv_forms.folded_rooms([beta_group], {"F6g": (beta_group["key"],)})
-    beta_hold = mff.holding_room(proj_snap, mv.FloorLevel((("F6g", (beta_group["key"],)),)))
-    assert beta_hold["tokens"].get("host notices in other conversations", 0) > 0
     f6g2_counts = mff.form_counts(proj_snap, mv.FloorLevel((("F6g", ("all:" + beta_group["key"],)),)))
     assert f6g2_counts["host"]["host notices"]["sources"] == 2
     f6a_counts = mff.form_counts(proj_snap, mv.FloorLevel((("F6a", (beta_group["key"],)),)))
