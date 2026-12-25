@@ -9,8 +9,9 @@ one writer (``knowledge.write_knowledge_note``) keeps for a shelf; a row belongs
 anything is parsed and are read newest first, in blocks from the journal's end, so a large journal is
 never parsed whole; a line naming the text that is not JSON is counted as a gap, never fatal. A version is named by its revision (the sha256 of its exact bytes);
 its text is read through ``knowledge_rows`` (stored whole, or rebuilt from the changes rows carry)
-and returned only after it hashes to that revision. Readers write nothing. Claim changes commit
-after the note and its index land, then project the committed names under the shelf lock.
+and returned only after it hashes to that revision. Readers write nothing. Claim changes and head
+reviews commit after the note and its index land, then project into the note's small record under the
+shelf lock.
 
 The held-version store keeps a shown revision's full Markdown bytes when the journal cannot rebuild it, and a
 25-byte journal proof where a fallback check succeeds. Writer-published revisions use the proof in their claim record
@@ -30,6 +31,7 @@ import hashlib
 import json
 import os
 import struct
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from heapq import merge
@@ -48,6 +50,7 @@ UNKNOWN = "unknown"  # knowledge.UNKNOWN_STAMP: a fact the row does not carry
 _BLOCK = 8 * 1024 * 1024  # one backward read of the journal; a longer line grows across reads
 WRITE_TAIL_BYTES = 8 * 1024 * 1024  # a write keeps both texts whole on a miss
 _FIRST_LINE_CHARS = 120
+_CLAIMS_PUBLICATION, _HEAD_REVIEW = "claims_published", "head_reviewed"  # commit rows beside a note's versions
 PublicationStamp = tuple[int, int, int, int]  # device, inode, exclusive byte end, change time
 
 
@@ -76,9 +79,14 @@ def _needle(address: Any) -> bytes:
 
 
 def is_claim_commit(row: Any) -> bool:
-    """A ``claims_published`` row: the commit of a note's recorded names beside its write, never a write itself.
-    The readers of the journal's writes skip these rows and no others."""
+    """A ``claims_published`` row: the commit of a note's recorded names beside its write."""
     return isinstance(row, dict) and row.get("publication") == _CLAIMS_PUBLICATION
+
+
+def is_commit(row: Any) -> bool:
+    """A commit row beside a note's versions (its recorded names, a review of its head), never a write itself.
+    The readers of the journal's writes skip these rows and no others."""
+    return isinstance(row, dict) and row.get("publication") in (_CLAIMS_PUBLICATION, _HEAD_REVIEW)
 
 
 def _belongs(row: Any, address: Any) -> bool:
@@ -92,10 +100,10 @@ def _belongs(row: Any, address: Any) -> bool:
     return not isinstance(where, dict) or where.get("scope", scope) == scope
 
 
-def _commits(row: Any, address: Any) -> bool:
-    """A ``claims_published`` row of this note at its scope; one naming a revision is a publication
-    (``latest_publication``)."""
-    if not is_claim_commit(row) or row.get("topic") != getattr(address, "topic", None):
+def _commits(row: Any, address: Any, kind: str = _CLAIMS_PUBLICATION) -> bool:
+    """A commit row of this ``kind`` of this note at its scope; a ``claims_published`` one naming a revision is a
+    publication (``latest_publication``)."""
+    if not isinstance(row, dict) or row.get("publication") != kind or row.get("topic") != getattr(address, "topic", None):
         return False
     where = row.get("address")
     return not isinstance(where, dict) or where.get("scope", address.scope) == address.scope
@@ -274,10 +282,11 @@ def write_tail(journal: Path, address: Any, revision: str | None) -> tuple[Any, 
 
 class NoteHistory:
     """This text's rows over the whole journal, newest first, with the gaps met on the way; ``commits`` adds its
-    ``claims_published`` rows in their journal order."""
+    ``claims_published`` rows, ``reviews`` its ``head_reviewed`` ones, in their journal order."""
 
-    def __init__(self, address: Any, extra: bytes = b"", *, commits: bool = False):
-        self.address, self.extra, self.commits = address, extra, commits
+    def __init__(self, address: Any, extra: bytes = b"", *, commits: bool = False, reviews: bool = False):
+        self.address, self.extra = address, extra
+        self.kinds = (_CLAIMS_PUBLICATION,) * commits + (_HEAD_REVIEW,) * reviews
         self.malformed, self.first_malformed, self.error = 0, None, ""
 
     def __iter__(self) -> Iterator[tuple[int, dict]]:
@@ -289,7 +298,7 @@ class NoteHistory:
                 if row is None:
                     self.malformed += 1
                     self.first_malformed = offset  # newest first: the last one met is the first in the file
-                elif _belongs(row, self.address) or (self.commits and _commits(row, self.address)):
+                elif _belongs(row, self.address) or any(_commits(row, self.address, kind) for kind in self.kinds):
                     yield offset, row
         except FileNotFoundError:
             return
@@ -342,7 +351,6 @@ def publication_edits(address: Any, before: PublicationStamp | list | None,
     return facts
 
 
-_CLAIMS_PUBLICATION = "claims_published"
 _UNREAD = object()  # prepare_claim_write reads the latest publication itself
 _JOURNAL_STAMP = struct.Struct(">QQQ")
 _HELD_PROOF = b"\xff"  # a flag outside the UTF-8 a Markdown body can contain here
@@ -597,17 +605,27 @@ def publication_bound_to_source(rows: Iterable[tuple[Any, Any]], address: Any, w
     for offset, row in rows:
         if commit is None and _commits(row, address) and isinstance(row.get("new_sha256"), str):
             commit = offset
-        if (own is None and not is_claim_commit(row) and row.get("writer") == writer
+        if (own is None and not is_commit(row) and row.get("writer") == writer
                 and row.get("writer_input_ref") == writer_input_ref):
             own = offset
     return commit is not None and own is not None and commit > own
 
 
+def _record_to_update(path: Path) -> dict[str, Any]:
+    """The note's record as either of its writers replaces it: the recorded names with their links, or the head review.
+    A torn one is empty (a publication rebuilds its names from the journal first). One that cannot be read now raises:
+    replacing it would lose what the other writer put there."""
+    try:
+        return utils.json_snapshot(path, strict=True) or {}
+    except ValueError:
+        return {}
+
+
 def _project_claim_record(path: Path, publication: dict | None) -> tuple[dict[str, Any], ...]:
-    record = utils.json_snapshot(path)
-    if not publication and record is None:
+    if not publication and "active_claims" not in (utils.json_snapshot(path) or {}):
         return ()
-    updated = {**(record or {}), "active_claims": claim_names((publication or {}).get("active_claims"))}
+    record = _record_to_update(path)
+    updated = {**record, "active_claims": claim_names((publication or {}).get("active_claims"))}
     sources = source_entries((publication or {}).get("active_sources"), recorded=True)
     if sources:
         updated["active_sources"] = sources
@@ -646,6 +664,7 @@ class ClaimWrite:
     recorded_sources: tuple = ()  # the latest publication's entries, each with the position its link was written at
     ignored_sources: tuple = ()
     report_sources: bool = False
+    adopts: bool = False  # this write's own YAML changes what is recorded; any other change was there before it
 
     @property
     def changed(self) -> bool:
@@ -705,8 +724,9 @@ def prepare_claim_write(address: Any, current: Any, updated: Any, *, explicit: b
     before = current.metadata if current is not None else {}
     after = updated.metadata
     path = claim_record_path(address.shelf, address.topic) if address.scope == "global" else None
-    if (not {"claims", "sources"} & (set(before) | set(after))) and (path is None or not path.is_file()):
-        return None
+    record = utils.json_snapshot(path) if path is not None and path.is_file() else {}  # None: there, but unreadable
+    if not {"claims", "sources"} & (set(before) | set(after)) and record is not None and "active_claims" not in record:
+        return None  # a record of a head review alone holds no names: its note's writes need no journal read
     old, new = claim_names(before.get("claims")), claim_names(after.get("claims"))
     # This is a writer/recovery read. Starts read only the derived record.
     publication = None if path is None else _claim_publication(address) if publication is _UNREAD else publication
@@ -743,9 +763,114 @@ def prepare_claim_write(address: Any, current: Any, updated: Any, *, explicit: b
                       or bool(sources and current is not None and current.state != updated.state)
                       or any(entry.get("from_seq") is None and (entry["source"], entry["to"]) in set(_pairs(sources))
                              for entry in recorded_sources))  # this write records the position its last one could not
+    adopts = (explicit and active != recorded) or (explicit_sources and _pairs(sources) != _pairs(recorded_sources))
     return ClaimWrite(path, recorded, active, new, ignored, removed, report, publication, created=current is None,
                       restored=restored, sources=tuple(sources), recorded_sources=tuple(recorded_sources),
-                      ignored_sources=tuple(ignored_sources), report_sources=report_sources)
+                      ignored_sources=tuple(ignored_sources), report_sources=report_sources, adopts=adopts)
+
+
+def _review_facts(row: Mapping[str, Any]) -> dict[str, Any]:
+    """What a ``head_reviewed`` row says of its review, as the record keeps it and every reader gives it."""
+    return {"revision": row.get("new_sha256"), **{key: row[key] for key in (
+        "review_id", "ts", "task_id", "writer", "focus", "reason", "reviewed_against", "old_head_chars",
+        "new_head_chars") if key in row}}
+
+
+def _counted_file(address: Any) -> list[int]:
+    """The file a count stands for, by one stat: its ``utils.file_identity`` without the device number, which a reboot
+    may change. The counted bytes put back with their old time are another file or carry a later change time; only on
+    Windows, which reports none here, does an edit in place with its time set back pass."""
+    return list(utils.file_identity(address.path.stat())[1:])
+
+
+def head_review(address: Any, revision: str) -> dict[str, Any]:
+    """The last deliberate review of a global note's head and how many head edits followed it, up to the
+    ``revision`` the caller holds: ``{"coverage", "head_edits_since", "review"}``, from the note's small record and
+    its file's identity, never its journal. ``coverage``:
+
+    - ``counted``: this writer counted up to ``revision`` last and the file is still the one it counted then
+      (``_counted_file``), so the count is exact;
+    - ``gap``: the count cannot be confirmed: file identity changed or counting was interrupted. A restore or
+      metadata-only change can look like an uncounted edit, so the count is ``None``;
+    - ``none_recorded``: the record names no review; what was written before reviews were recorded is unknown;
+    - ``unreadable``: the record cannot be read.
+
+    ``review`` gives the facts of its ``head_reviewed`` row (``_review_facts``; ``reason`` only when given):
+    ``review_id`` tells it from any other, ``revision`` is the text it left, the head sizes are characters before
+    and after it, and ``reviewed_against`` is what its author named, not checked by the host."""
+    try:
+        record = utils.json_snapshot(claim_record_path(address.shelf, address.topic), strict=True) or {}
+    except (OSError, ValueError):
+        return {"coverage": "unreadable", "head_edits_since": None, "review": None}
+    held = record.get("head_review")
+    if not isinstance(held, Mapping) or not isinstance(held.get("review"), Mapping):
+        return {"coverage": "none_recorded", "head_edits_since": None, "review": None}
+    try:
+        file = _counted_file(address)
+    except OSError:  # no such file now
+        file = None
+    edits = held.get("head_edits_since")
+    counted = type(edits) is int and file is not None and (
+        held.get("counted_revision"), held.get("counted_file")) == (revision, file)
+    return {"coverage": "counted" if counted else "gap", "head_edits_since": edits if counted else None,
+            "review": dict(held["review"])}
+
+
+def commit_head_review(address: Any, before: Mapping[str, Any], current: Any, updated: Any, stamp: Mapping[str, Any],
+                       reviewed_against: list[str] | None) -> dict[str, Any] | None:
+    """After the note and its index landed, under the shelf lock: commit this write's review of the head (its
+    ``head_reviewed`` row, then the record) or, for a write that names none, keep the last review's count. ``before``
+    is what ``head_review`` gave of ``current`` while its file still stood. Only an explicit ``reviewed_against`` is a
+    review; equal bytes, a mode or a date never are. A head edit is a write whose head text differs from the one it
+    replaced, whatever its length. Returns what it left in the record, as ``head_review`` gives it, or ``None`` where
+    this write neither reviewed the head nor changed a reviewed one."""
+    from ouroboros.held_notes import note_head
+
+    last, edits = before["review"], before["head_edits_since"]
+    if address.scope != "global" or (reviewed_against is None and last is None):
+        return None
+    old, new = (note_head(note.source) if note is not None and note.source is not None else None
+                for note in (current, updated))
+    if reviewed_against is not None:  # the row names the review it follows: a history tells by it which ones landed
+        row = {**stamp, "topic": address.topic, "address": address.as_dict(), "publication": _HEAD_REVIEW,
+               "review_id": uuid.uuid4().hex, "reviewed_against": reviewed_against, "old_head_chars": len(old),
+               "new_head_chars": len(new), "old_sha256": current.revision, "new_sha256": updated.revision,
+               "previous_review": (last or {}).get("review_id")}
+        if not utils.append_jsonl(journal_path(address), row, ensure_record_boundary=True, require_lock=True):
+            raise OSError("Head review history publication failed")
+        held = {"review": _review_facts(row), "head_edits_since": 0}
+    else:
+        held = {"review": last, "head_edits_since": None if None in (edits, old, new) else edits + (old != new)}
+    path = claim_record_path(address.shelf, address.topic)
+    try:
+        utils.atomic_write_json(path, {**_record_to_update(path), "topic": address.topic, "head_review": {
+            **held, "counted_revision": updated.revision, "counted_file": _counted_file(address)}})
+    except OSError:
+        if reviewed_against is not None:
+            raise
+        # An ordinary write does not fail for its count: the record keeps the older file's, which reads as a gap.
+        held["head_edits_since"] = None
+    if reviewed_against is None and old == new:
+        return None
+    return {"coverage": "gap" if held["head_edits_since"] is None else "counted", **held}
+
+
+def _review_parts(review: Mapping[str, Any]) -> list[str]:
+    """A review's facts as a listing line and a note's header say them; its sources stay its author's words."""
+    return [str(review.get("ts") or "time unknown"), "focus " + focus_text(review.get("focus")),
+            "against (named by its author, not checked by the host) "
+            + json.dumps(review.get("reviewed_against"), ensure_ascii=False),
+            f"head {review.get('old_head_chars')} → {review.get('new_head_chars')} chars",
+            f"revision {review.get('revision')}", *([f"reason: {review['reason']}"] if review.get("reason") else [])]
+
+
+def head_review_text(fact: Mapping[str, Any]) -> str:
+    """``head_review``'s fact in one line; empty where the record names no review."""
+    if fact["review"] is None:
+        return "" if fact["coverage"] == "none_recorded" else "unknown: this note's record cannot be read"
+    since = (fact["head_edits_since"] if fact["coverage"] == "counted" else
+             "unknown (the count may be incomplete)")
+    return "; ".join([*_review_parts(fact["review"]), f"head edits since: {since}"])
 
 
 _READ = object()  # find_version reads the live text itself
@@ -1095,10 +1220,21 @@ def render_listing(source: Any, current: str, title: str, read: str, revert: Cal
     the write that brings a version back instead (default: the text does not exist, an overwrite creates it), so no
     line offers a call the writer refuses; ``lifecycle(mode)`` renders a note's archive or restore call, the undo of the
     opposite lifecycle row."""
-    history = NoteHistory(source)
+    # A head review is no version: its line stands where it was committed among them. One landed if the note's record,
+    # read before the journal, holds its id or a later one names it as the review it followed; else the line says so.
+    rows, reviews = [], {}
+    landed = {(head_review(source, current)["review"] or {}).get("review_id")} if hasattr(source, "shelf") else set()
+    history = NoteHistory(source, reviews=True)
     legacy = NoteHistory(alias) if alias is not None else None
     entries = history if legacy is None else merge(history, legacy, key=lambda entry: entry[0], reverse=True)
-    rows = [_listed(row) for _offset, row in entries]
+    for _offset, row in entries:
+        if not is_commit(row):
+            rows.append(_listed(row))
+            continue
+        parts = _review_parts(_review_facts(row)) + ([] if row.get("review_id", "") in landed else [
+            "not confirmed: its call did not finish, or the note's record was lost since"])
+        reviews.setdefault(len(rows), []).append("- head review · " + " · ".join(parts))
+        landed.add(row.get("previous_review"))
     what = noun(source)
     blocked = blocked or (f"the {what} does not exist now", "mode=overwrite")
     lines = [f"{title}: {len(rows)} recorded version(s), newest first. Current revision: {current}."]
@@ -1115,7 +1251,8 @@ def render_listing(source: Any, current: str, title: str, read: str, revert: Cal
             marks.append("not the base of the next write (it did not land, or the file changed outside)")
         elif newer is None and revision != current:
             marks.append("not the current text (it did not land, or the file changed outside)")
-        lines.append(_row_line(row, marks, _replaced(row, current, revert, blocked, lifecycle)))
+        lines += [*reviews.get(index, ()), _row_line(row, marks, _replaced(row, current, revert, blocked, lifecycle))]
+    lines += reviews.get(len(rows), ())
     if not rows:
         lines.append(f"(no rows: this {what} was written before the journal recorded it, or outside the writer)")
     put_back = (revert("<revision>").replace("'<revision>'", "<revision>") if revert is not None else

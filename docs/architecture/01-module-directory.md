@@ -48,7 +48,7 @@ supervisor/conversation_lane.py — keeps the workers for conversation turns, on
 supervisor/inline_carrier.py — runs a turn on a server thread: a live call (`inline_call`) or one no worker can take (`inline_degraded`, §5 "Conversation lane")
 supervisor/active_activity.py — remembers this process's conversation turns, logs my human's as `direct_turn` (§3.1 "Direct turns and the activity block")
 supervisor/worker_promotion.py — makes a queued task of a conversation's `start_task` and refuses a duplicate (§6.1 "Owner routing verbs")
-ouroboros/promotion_source.py — attaches the folder or clones the repository that `start_task` names (§5 "Admission and addressing")
+ouroboros/promotion_source.py — attaches the folder or clones the repository that `start_task` names; links the note chosen with `claim_note` to the new Project (§5 "Admission and addressing")
 supervisor/update_quiz_turn.py — queues the turn of a late answer that an update kept from starting (§5 "Bridge intake and commands")
 supervisor/message_origin.py — adds the name of its Project or work to a message for an outside chat (§13.1 "Telegram built-in")
 supervisor/log_addressing.py — stamps each live event of a task with its chat; `HIDDEN_CHAT_ID`, 0, is shown in no room (§4.1 "Frame addressing")

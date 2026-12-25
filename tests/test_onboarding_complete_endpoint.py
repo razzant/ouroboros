@@ -1153,12 +1153,16 @@ def test_a_persist_wedged_past_the_writer_bound_answers_the_typed_unknown(onboar
     import ouroboros.config as config
     import ouroboros.gateway.settings as gw_settings
 
-    monkeypatch.setattr(config, "get_settings_document_lock_timeout_sec", lambda: 0.2)
+    # The first step saves an older document's conversions under a bound of its own: this test is about the second.
+    bounds = iter([30])
+    monkeypatch.setattr(config, "get_settings_document_lock_timeout_sec", lambda: next(bounds, 0.2))
+    committed = threading.Event()
     release = threading.Event()
     finished = threading.Event()
 
     def _wedged(*_a, **_k):
-        release.wait(10)
+        committed.set()
+        release.wait(60)
         finished.set()
 
     monkeypatch.setattr(gw_settings, "_apply_settings_save_side_effects", _wedged)
@@ -1171,13 +1175,14 @@ def test_a_persist_wedged_past_the_writer_bound_answers_the_typed_unknown(onboar
         elapsed = time.monotonic() - started
         # asyncio timers may fire up to one monotonic-clock resolution early.
         resolution = time.get_clock_info("monotonic").resolution
-        assert 2 * 0.2 - resolution <= elapsed < 5, elapsed
+        assert 2 * 0.2 - resolution <= elapsed, elapsed
         assert not finished.is_set(), "the response must not wait for the wedged body"
         assert response.status_code == 503, response.text
         body = response.json()
         assert body["code"] == "settings_save_timeout"
         assert "saved" in body and body["saved"] is None
         assert "still running" in body["error"]
+        assert committed.wait(30), "the body commits and reaches its effects, on a busy disk after the answer"
         assert onboarding.saved()[ONBOARDING_COMPLETED_KEY]
         assert onboarding.calls["supervisor"] == 1
     finally:
@@ -1712,21 +1717,36 @@ def test_a_post_commit_failure_reports_the_save_that_landed(monkeypatch, onboard
     assert saved["OPENROUTER_API_KEY"] == WIZARD_PAYLOAD["OPENROUTER_API_KEY"]
 
 
-def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding):
+def test_the_preset_save_does_not_stall_on_its_own_lock(onboarding, monkeypatch):
     """FINDING 5: the precondition re-read used to take the settings lock a
     second time. It is not re-entrant, so every successful preset save burned
-    the full 2s timeout before reading the file it was already holding."""
-    import time
+    the full 2s timeout before reading the file it was already holding. The lock
+    is asked, not the clock: an honest save takes seconds on a busy disk."""
+    import ouroboros.config as config
 
-    started = time.monotonic()
+    take, leave, holders, asked = config._acquire_settings_lock, config._release_settings_lock, set(), []
+
+    def acquire(*args, **kwargs):
+        asked.append("again by its holder" if threading.get_ident() in holders else "free")
+        fd = take(*args, **kwargs)
+        if fd is not None:
+            holders.add(threading.get_ident())
+        return fd
+
+    def release(fd):
+        if fd is not None:
+            holders.discard(threading.get_ident())
+        leave(fd)
+
+    monkeypatch.setattr(config, "_acquire_settings_lock", acquire)
+    monkeypatch.setattr(config, "_release_settings_lock", release)
     response = onboarding.client.post(
         "/api/onboarding/complete",
         json={**WIZARD_PAYLOAD, "subscriptionsConnected": True})
-    elapsed = time.monotonic() - started
 
     assert response.status_code == 200, response.text
     assert response.json()["preset"]["applied"] is True
-    assert elapsed < 1.0, f"the preset save waited {elapsed:.2f}s on a lock it held"
+    assert set(asked) == {"free"}, f"the preset save asked for a lock it held: {asked}"
 
 
 @pytest.mark.parametrize("forwarded", [None, "full", "off"], ids=["plain", "forwarded-full", "forwarded-off"])

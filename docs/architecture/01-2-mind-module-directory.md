@@ -437,6 +437,7 @@ ouroboros/places_migration.py — imports once the connections to outside chats 
 ouroboros/place_projection.py — builds what my human sees of places, circles and linked installations (§12.1 "A place and its states")
 ouroboros/place_intake.py — decides without a model whether an event is only heard, wakes a turn, joins running work or comes again later (§12.1 "What happens to an arrival")
 ouroboros/place_arrivals.py — writes on a stored message what was decided about it (§12 "Chat-id delivery")
+ouroboros/place_message_recent.py — finds in its own chat how a message changed and what I posted under its ids, while a large store has no index of messages yet (§12.1)
 ouroboros/presence_admission.py — finds the place and circle of an event and what is left of the consciousness allowance (§12.1)
 ouroboros/presence_events.py — reads and checks a live event of a connector before its room hears it (§12.1)
 ouroboros/presence_runner.py — runs one turn in a place and stores its answer, which a repeated event gets again (§12.1 "A turn in a place")
