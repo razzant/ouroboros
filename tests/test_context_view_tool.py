@@ -303,6 +303,38 @@ def test_inspect_identifies_capsule_authorship_and_first_line_for_a_named_merge(
     assert helper not in merged and note in merged and legacy in merged
 
 
+@pytest.mark.parametrize("carrier", ["result", "argument", "note"])
+def test_text_that_mentions_an_embedded_image_folds_and_returns_like_any_text(tmp_path, monkeypatch, carrier):
+    """An image is a typed block, never a word: a page a call read, a stylesheet a call wrote and a note of mine that
+    quote ``data:image/`` are counted, listed by an address over their raw rows alone (so every saved one still
+    resolves), taken by a fold that asks for them, and restored as text."""
+    from ouroboros.context_compaction import _capsule_metadata, context_reclaim_transcript_sha256
+    from ouroboros.tools.compact_context import view_count_facts
+    from tests._working_notes import _note
+
+    embedded = ".logo{background:url(data:image/svg+xml;utf8,<svg/>)}"
+    rows = [_note(tmp_path, embedded)] if carrier == "note" else _turn("css", "write_file")
+    if carrier == "result":
+        rows[1]["content"] = embedded
+    elif carrier == "argument":
+        rows[0]["tool_calls"][0]["function"]["arguments"] = json.dumps({"path": "a.css", "content": embedded})
+    ctx = SimpleNamespace(task_id="view-task", drive_root=tmp_path)
+    view = [*_source()[:2], *rows, *_turn("next", "read_file")]
+    notes = int(carrier == "note")
+    assert view_count_facts(view) == [f"own notes in view {notes}", f"foldable tool turns {2 - notes}"]
+    record_context_view(ctx, view, [])
+    unit = json.loads(_compact_context(ctx, inspect=True))["units"][0]
+    assert (unit["kind"], unit["eligible"]) == ("capsule" if notes else "tool", True)
+    assert unit["raw_sha256"] == context_reclaim_transcript_sha256(rows)
+    folded = _fold(tmp_path, monkeypatch, ctx, view, "fold", root=tmp_path, keep_last_n=0,
+                   **({"replace_note_ids": [unit["unit_id"]]} if notes else {}))
+    assert "tool" not in _receipt(folded)[0]["residue"] and not any(row in folded for row in rows)
+    address = next(ref for ref in ctx._context_view_receipt["source_refs"] if ref.get("unit_id") == unit["unit_id"])
+    restored = _fold(tmp_path, monkeypatch, ctx, folded, "restore", root=tmp_path, restore_unit_refs=[address])
+    [block] = next(row["content"] for row in restored if (_capsule_metadata(row)[1] or {}).get("retention") == "source_view")
+    assert block["type"] == "text" and embedded in block["text"]
+
+
 def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_read(tmp_path, monkeypatch):
     """Page one's two facts about a fold's ground. ``notes``: every note standing in the view, by the id
     ``replace_note_ids`` takes, with its size and write time and their total, on page one whichever page its unit row

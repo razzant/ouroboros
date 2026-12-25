@@ -173,6 +173,8 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         assert.equal(badge.textContent, 'En préparation');
         assert.equal(badge.dataset.step, step.text);
         assert.equal(trigger.title, 'Préparation · Construction du contexte');
+        const name = () => trigger.getAttribute('aria-label');
+        assert.equal(name(), 'En préparation · Construction du contexte', 'the name says the badge\'s own word and its step');
 
         const writes = [];
         const set = trigger.setAttribute.bind(trigger);
@@ -181,6 +183,7 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         assert.equal(trigger.title, 'Préparation · Construction du contexte', 'an equal census cannot promote the translated badge to source');
         assert.deepEqual(writes, [], 'an equal census does not rewrite title or aria-expanded');
         trigger.click();
+        assert.equal(name(), 'En préparation · Construction du contexte');
         assert.equal(trigger.title, 'Construction du contexte en cours', 'opening changes the scope without changing the English title');
         trigger.click();
         assert.equal(trigger.title, 'Préparation · Construction du contexte');
@@ -204,7 +207,7 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         applyPayload({ language: 'en' });
         nextFrame();
         assert.equal(badge.textContent, 'Preparing');
-        assert.equal(trigger.title, whole);
+        assert.deepEqual([trigger.title, name()], [whole, whole]);
     } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
 });
 
@@ -239,10 +242,17 @@ test('word-only status and wait note refresh child scopes without repaints on eq
             [`${waiting}${SCOPE_SEPARATOR}${liveScope}`]: { text: 'Question pendant le travail', provenance: 'imported' },
         } });
         nextFrame();
-        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        const labels = () => {
+            // The control's name is what the badge and the note say now, once each, also where the title's scope differs.
+            assert.equal(trigger.getAttribute('aria-label'), [badge.textContent, note.hidden ? '' : note.textContent].filter(Boolean).join(' · '));
+            return [badge.textContent, note.textContent, trigger.title];
+        };
         assert.equal(note.hidden, false);
         assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+        const name = () => trigger.getAttribute('aria-label');
+        assert.equal(name(), 'Une question · Question ouverte');
         trigger.click();
+        assert.equal(name(), 'Disponible · Question dans la liste', 'opening changes the badge\'s scope, so the name too');
         assert.deepEqual(labels(), ['Disponible', 'Question dans la liste', 'En ligne']);
         const nodes = [badge.firstChild, note.firstChild];
         poll();
@@ -285,7 +295,11 @@ test('a catalog status and wait note do not leak to the next dictionary, but a w
             'code:work.amber.unanswered': { text: 'Une nouvelle question' },
             [`Working${SCOPE_SEPARATOR}${scope}`]: { text: 'Travail dans la liste', provenance: 'imported' },
         } };
-        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        const labels = () => {
+            // The control's name is what the badge and the note say now, once each, also where the title's scope differs.
+            assert.equal(trigger.getAttribute('aria-label'), [badge.textContent, note.hidden ? '' : note.textContent].filter(Boolean).join(' · '));
+            return [badge.textContent, note.textContent, trigger.title];
+        };
         applyPayload(fr); nextFrame();
         assert.deepEqual(labels(), ['En cours', 'Une nouvelle question', 'En cours']);
         trigger.click();

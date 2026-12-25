@@ -220,7 +220,7 @@ An unsent round must not hide an earlier answer to the same request, so the comm
 |---|---|---|
 | the reviewer is still at work | open; once its run is known, only the observed end of that run settles it | not known yet |
 | it was refused before the send, or its request was larger than any engine reads (§6.9 "Claimed starts") | `not_dispatched` | $0 |
-| the same, but its start had been saved before, as for a seat with credits, on another computer, or cut by a Stop | `not_dispatched` once it is confirmed that the host itself closed this start, even if the cause was that the round could not be marked as paid ("Paid stamp and owner custody"); until then open, and the start may only be looked up (`review_start_lookup_only`) | $0 once confirmed |
+| the same, but its start had been saved before, as for a seat with credits, on another computer, cut by a Stop, or never connected to the engine | `not_dispatched` once it is confirmed that the host itself closed this start, even if the cause was that the round could not be marked as paid ("Paid stamp and owner custody"); until then open, and the start may only be looked up (`review_start_lookup_only`) | $0 once confirmed |
 | the engine refused its start by a claim, even one issued only after the review was over, or closed that turn before it started (`refused`, `turn_sealed`) | settled without a verdict | unknown, not $0; every later reading shows the engine's receipt (`claim_resolution`) |
 | the host stopped a native seat's request with credits before the engine created it | settled without a verdict | nothing for that request; it is not counted (`native_rounds`), even while its reservation is still open |
 

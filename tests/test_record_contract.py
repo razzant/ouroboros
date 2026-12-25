@@ -211,7 +211,7 @@ def _writer_keys(writer: str, kind: str):
 
 def test_every_writer_literal_carries_the_guaranteed_fields(subtests):
     for row in [row for row in rc.ANCHOR_ROWS if row.type not in _TOOL_ROWS]:
-        with subtests.test(row=row):
+        with subtests.test(row=row.type):  # not the row: each process prints its sets in another order, and so the case's name
             literals = [keys for writer in WRITERS[row.type] for keys in _writer_keys(writer, row.type)]
             assert literals, f"no {row.type!r} row literal in {WRITERS[row.type]}: renamed or moved writer"
             for keys in literals:

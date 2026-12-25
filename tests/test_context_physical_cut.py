@@ -628,10 +628,16 @@ def test_a_released_image_batch_is_named_in_the_renewal_index_and_takes_the_imag
             assert ('never shown to me' in index) is (place == 'between') and 'shown to me' in index, index
         assert (image in rows) is (place == 'after' or not renewed), 'no image outlives the batch that attached it'
         assert (results[0] in rows) is not renewed
+    from ouroboros.context_compaction import context_units
     from ouroboros.context_renewal import units_since_note
-    rows, _ = _viewing_batch('Read the page.', (('r', 'read_file', {'path': 'page.html'}),))
+    rows, image = _viewing_batch('Read the page.', (('r', 'read_file', {'path': 'page.html'}),))
     rows += [_recorded('r', '<img src="data:image/png;base64,iVBORw0KGgo=">'), _recorded('v', 'Image attached.')]
-    assert 'invocation inv-r' in units_since_note(rows, None), 'inline image data has no unit, yet its batch is named'
+    unit, = context_units(rows)
+    named = units_since_note(rows, None)
+    assert unit.unit_id in named and 'invocation inv-r' in named, 'text that embeds an image is a unit, named by its id'
+    rows[-1]['content'] = [{key: value for key, value in image['content'][1].items() if key != '_caption'}]
+    assert not context_units(rows) and 'invocation inv-r' in units_since_note(rows, None), (
+        'an image without a caption has no unit, yet its batch is named')
 
 
 def test_from_inside_a_leaving_batch_only_its_viewing_image_leaves_and_a_resume_notice_stays():
