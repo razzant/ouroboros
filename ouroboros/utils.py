@@ -1116,8 +1116,10 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
 
 def error_fields(exc: Any, tb: str = "", max_chars: int = 2000) -> Dict[str, str]:
     """``error``, and ``traceback`` where one is given, of a log row about ``exc``: masked before the cut."""
-    return {"error": sanitize_tool_result_for_log(repr(exc)),
-            **({"traceback": truncate_for_log(sanitize_tool_result_for_log(tb), max_chars)} if tb else {})}
+    mask = sanitize_tool_result_for_log
+    with contextlib.suppress(Exception):  # after a broken self-edit: a row masked by the rules alone, never no row
+        from ouroboros.redaction import mask_for_log as mask
+    return {"error": mask(repr(exc)), **({"traceback": truncate_for_log(mask(tb), max_chars)} if tb else {})}
 
 
 def short(s: Any, n: int = 120) -> str:

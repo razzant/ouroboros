@@ -1241,6 +1241,10 @@ def apply_settings_to_env(settings: dict, *, environ=None, keys=None) -> None:
         # The note must see this tree's own injected default: labelled here, it drops with the mirror at a Reset;
         # unlabelled it would ride the drop as if the operator had supplied it.
         _settings_integrity.note_proposal_projection(environ, before, settings, keys=selected)
+    if environ is os.environ:
+        from ouroboros.redaction import saved_key_values
+
+        saved_key_values()  # this process's logs hide what it runs on from here
 
 
 # PID lock: platform_layer uses OS-released locks on Unix and Windows.
