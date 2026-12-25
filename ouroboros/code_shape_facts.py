@@ -474,8 +474,14 @@ def ownership_note(shown: Iterable[str], changed: Iterable[str], manifest: Optio
     return "\n".join([*head, *rows])
 
 
-MODULE_DIRECTORY = "docs/architecture/01-module-directory.md"
+MODULE_DIRECTORY = "docs/architecture/01-module-directory.md"  # its further parts: 01-module-directory-<part>.md
 RUNTIME_PACKAGES = ("ouroboros/", "supervisor/")
+
+
+def directory_parts(paths: Iterable[str]) -> list[str]:
+    """The files of the hand-kept module directory among ``paths``: chapter 1.1 is told in several files."""
+    stem = MODULE_DIRECTORY.removesuffix(".md")
+    return sorted(path for path in set(paths) if path == MODULE_DIRECTORY or path.startswith(f"{stem}-") and path.endswith(".md"))
 
 
 def runtime_module(path: str) -> bool:
@@ -494,8 +500,9 @@ def directory_note(added: Iterable[str], changed: Iterable[str], moved: Optional
         return ""
     named = "; ".join(part for part in (f"New runtime modules: {', '.join(new)}" if new else "",
                                         f"{'m' if new else 'M'}oved runtime modules: {', '.join(renamed)}" if renamed else "") if part)
-    state = "in this change" if MODULE_DIRECTORY in set(changed) else "not in this change"
-    return f"{named}; the hand-kept module directory `{MODULE_DIRECTORY}` is {state}."
+    parts = directory_parts(changed)
+    listed = ", ".join(f"`{path}`" for path in parts) or f"`{MODULE_DIRECTORY}`"
+    return f"{named}; the hand-kept module directory {listed} is {'in' if parts else 'not in'} this change."
 
 
 def contact_notes(shown: Iterable[str], changed: Iterable[str], created: Iterable[str], gone: Iterable[str],

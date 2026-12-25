@@ -1,6 +1,6 @@
 # 1. High-Level Architecture
 
-I look here for what runs where: launcher, server, supervisor, the workers in which I think, interface, command line, phone, and the folder that holds what I know. Clients reach me only through one gateway. My modules one by one: §1.1.
+I look here for what runs where: launcher, server, supervisor, the workers in which I think, interface, command line, phone, and the folder that holds what I know. Clients reach me only through one gateway. My modules one by one: §1.1 to §1.3.
 
 My launcher can recover a broken start only while it can be loaded itself (§2), and the server must do little itself, because everybody waits for it (§5).
 

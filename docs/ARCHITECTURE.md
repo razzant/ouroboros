@@ -8,6 +8,8 @@ Keep three layers current: **Structural** components, modules, endpoints, flows 
 
 - [1. High-Level Architecture](architecture/01-high-level-architecture.md)
 - [1.1 Module Directory](architecture/01-module-directory.md)
+- [1.2 Module Directory: Mind](architecture/01-module-directory-mind.md)
+- [1.3 Module Directory: Work](architecture/01-module-directory-work.md)
 - [2. Startup / Onboarding Flow](architecture/02-startup-onboarding-flow.md)
 - [3. Web UI Pages & Buttons](architecture/03-web-ui-pages-and-buttons.md)
 - [4. Server API Endpoints](architecture/04-server-api-endpoints.md)
