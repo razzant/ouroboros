@@ -10,8 +10,8 @@ comes first: one room's oldest run of unfolded pages, whoever wrote them, folded
    later one when an older one is unreadable to the helper or already refused).
 2. Else the view showed old narrative only by pointer (``narrative``): adjacent unfolded
    runs of one kind of one room among those pointers, oldest first, folded into a part.
-2b. Else the view folded the words or the line of a room of my other conversations where my human or
-   I spoke (``other_room``): the oldest such room's oldest open segment.
+2b. Else: the view folded the words or the line of a room of my other conversations where my human or I spoke
+   (``other_room``): the oldest such room's oldest open segment.
 3. Else, only after a root that was not a direct turn (the late phase of a direct turn
    blocks the owner's next message), the oldest unfolded period of the old memory,
    blocks 1-22 (block 0 is already a retelling of two months the mind folds itself):
@@ -22,7 +22,7 @@ mind accepts, rejects or corrects it. A page carries no ``expected_sequence`` (a
 unrelated record of a live room never voids it; a double cover is ``already_sealed``);
 a part carries the room head read at selection. Rows the helper received only by
 address, and the mind's notes it never reads, are not covered: they stay open, since a
-page seals only what its writer actually read.
+page seals only what its writer actually read. My human's messages, the mind's to tell, leave before the fit.
 
 One call, no retry: a refusal or keep-original on the same input and Light route is
 recorded in its own ``fallback_refusal:<unit>`` scan-state key; an available response
@@ -45,12 +45,15 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_quotes import SPEAKERS
+from ouroboros.chronicle_rules import refuse
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
 from ouroboros.dialogue_provenance import (memory_row_header, program_source, recorded_finality, render_memory_row,
                                            render_row_text, row_class)
+from ouroboros.memory_coverage import open_words, owner_words, whose
 from ouroboros.memory_floor import crowded_by_memory
 from ouroboros.memory_inventory import VIEW_TRACE_KEY, OpenSegment, ShortageFact, shortage_from_trace
+from ouroboros.memory_view_account import kept_quotes
 from ouroboros.utils import extract_trailing_json_object, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -293,17 +296,25 @@ def max_room_units(store: ChronicleStore) -> Iterator[FallbackUnit]:
 
 def candidate_units(root: Any, store: ChronicleStore, shortage: Optional[ShortageFact], *,
                     allow_legacy: bool) -> Iterator[FallbackUnit]:
-    """Units in consideration order: the shortage's disjoint runs, then old periods."""
-    root = pathlib.Path(root)
-    if shortage is not None and shortage.kind in ("open_rows", "other_room"):
+    """Units in consideration order, the next where the one before gave nothing usable: this room's open runs, the view's
+    old narrative in disjoint runs, the runs of the other rooms it folded, then old periods."""
+    root, lineage = pathlib.Path(root), row_lineage(root) if shortage is not None else {}
+
+    def runs(room: str, until: Any = None) -> Iterator[FallbackUnit]:
         # Oldest run first; a later run only when an older one has no readable input or a receipt.
-        for segment in memory_inventory.open_segments(root, store, shortage.room_id,
-                                                      until=shortage.newest_addressed_row):
+        for segment in memory_inventory.open_segments(root, store, room, until=until):
+            if all(whose(row, pos, lineage) == "his" for _address, row, pos in segment.rows):
+                continue  # my human's words alone: the mind's to tell
             first = segment.rows[0][0]["row_sha256"][:12]
             yield FallbackUnit("page", segment.room_id, f"open:{segment.room_id}:{first}", segment=segment,
                                head_sequence=segment.head_sequence)
-    elif shortage is not None and shortage.kind == "narrative":
+
+    if shortage is not None:
+        if shortage.newest_addressed_row:
+            yield from runs(shortage.room_id, shortage.newest_addressed_row)
         yield from _narrative_units(store, shortage.pointer_records)
+        for room in shortage.folded_rooms:
+            yield from runs(room)
     if allow_legacy:
         yield from _legacy_units(root, store)
 
@@ -609,7 +620,9 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     except (LookupError, ValueError):
         return None
     positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
-    items = _rows(root, read["rows"], positions)
+    every, lineage = _rows(root, read["rows"], positions), row_lineage(root)
+    his = {id(entry) for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage, every=True)}
+    items = [item for item in every if id(item.entry) not in his]  # an old period's rows, before the frontier, go as they did
     owners = _owner_words(root, items)
     tail = ""
     if unit.record_id:
@@ -620,10 +633,14 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     head, label = _head(root, _PAGE, _QUOTES), _room_label(root, unit.room_id)
     full = host_stamp(root, read["covers"]["task_ids"], rows=(item.entry for item in items))
     stamps = {entry["task_id"]: entry for entry in full["tasks"]}
-    n, addressed, refs = _floor(items, budget, measure,
-                                lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))
-    kept = [item for index, item in enumerate(items[:n]) if index not in addressed and not item.address_only]
-    if not kept:
+    alone = (n for n, item in enumerate(items, 1) if budget is not None and measure(item.line) <= budget)
+    for size in itertools.chain([len(items)] if items else (), alone):  # all that is left; as addresses alone, to the first whole row
+        n, addressed, refs = _floor(items[:size], budget, measure,
+                                    lambda k, a, r: _compose(head, label, items, k, a, owners, r, stamps, tail))
+        kept = [item for index, item in enumerate(items[:n]) if index not in addressed and not item.address_only]
+        if kept:
+            break
+    else:
         return None
     covers = read["covers"]
     if n < len(items):
@@ -654,7 +671,8 @@ def _part_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
     members = [records.get(ident) for ident in unit.member_ids]
     if not members or any(member is None for member in members):
         return None
-    head = _head(root, _PART, _MEMBER_QUOTES if any(member.get("quotes") for member in members) else _NO_QUOTES,
+    quoted = {member["id"]: [*(member.get("quotes") or ()), *kept_quotes(store, member)] for member in members}
+    head = _head(root, _PART, _MEMBER_QUOTES if any(quoted.values()) else _NO_QUOTES,
                  answer=_ANSWER + _KEEP_ORIGINAL)
     if units is None:
         units = {u.record_id: u for u in memory_inventory.legacy_units(store, root)}
@@ -682,7 +700,7 @@ def _part_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
                          " — prior helper account, retain its attributed meaning" if author.get("kind") == "legacy_helper" else "")
                       + "\n" + _indented(member.get("current_text"))
                       + "".join(f"\nquote ({q.get('speaker')}, {q.get('address')}): {q.get('text')}"
-                                for q in member.get("quotes") or ()))
+                                for q in quoted[member["id"]]))
         rendered[member["id"]] = blocks[-1]
 
     def compose(k: int) -> Tuple[str, Dict[str, Any]]:
@@ -750,19 +768,25 @@ def _parse(text: str, *, part: bool = False) -> Optional[Dict[str, Any]]:
 def _publish(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, draft: WriterInput,
              answer: Dict[str, Any], usage: Dict[str, Any], binding: Dict[str, Any]) -> PublishResult:
     from ouroboros.knowledge import observed_route_stamp
-    from ouroboros.tools.chronicle import _quote_resolver, page_room_label
+    from ouroboros.tools.chronicle import _expand, _quote_resolver, page_room_label
 
     author = {"kind": "helper", "writer": "fallback_part" if unit.kind == "part" else "fallback_page",
               "route": observed_route_stamp(usage), "attribution": "helper draft, not lived"}
     metadata = {"unit": unit.describe(), "input_sha256": draft.input_sha256, "light_binding": binding,
                 "addressed_rows": list(draft.addressed_rows)}
-    if unit.kind != "part":
-        metadata["room_label"] = page_room_label(root, unit.room_id, unit.segment.rows if unit.segment else ())
-    resolver = _quote_resolver(root, row_lineage(root), draft.positions)
+    lineage = row_lineage(root)
+    resolver = _quote_resolver(root, lineage, draft.positions)
     if unit.kind == "part":
+        _taken, _standing, quotes, metadata["told"] = owner_words(
+            root, author, lineage, quotes=answer["quotes"], held=draft.member_ids)
         return store.publish_part(room_id=unit.room_id, text=answer["text"], member_ids=list(draft.member_ids),
-                                  author=author, expected_sequence=unit.head_sequence, quotes=answer["quotes"],
+                                  author=author, expected_sequence=unit.head_sequence, quotes=quotes,
                                   metadata=metadata, host_stamp=draft.stamp, quote_resolver=resolver)
+    *_facts, rows = _expand(root, unit.room_id, lineage, from_addr=unit.segment.from_addr, to_addr=draft.fitted_to)
+    taken, _standing, _quotes, told = owner_words(root, author, lineage, ((unit.room_id, entry) for entry in rows))
+    if set(draft.covers["rows"]) - {entry[0]["row_sha256"] for _room, entry in taken}:
+        return refuse("revision_conflict", "a sender of these rows was confirmed as my human while Light wrote")
+    metadata.update(room_label=page_room_label(root, unit.room_id, unit.segment.rows), told=told)
     return store.publish_page(room_id=unit.room_id, text=answer["text"], covers=draft.covers, author=author,
                               quotes=answer["quotes"], host_stamp=draft.stamp, metadata=metadata,
                               quote_resolver=resolver)

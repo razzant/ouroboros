@@ -900,23 +900,18 @@ def held_ids(pending: Iterable[Any]) -> List[str]:
 # explicit Resume, at any age. Neither lifts an earlier Pause, Stop, budget,
 # sleep or deadline hold; a row without saved work keeps its old path.
 
-def presence_turn(task: Any, root: Any = None, *, read=None) -> bool:
-    """A correspondent's Presence turn (its conversation-lane row): its place's, never the owner's saved work.
-    Nothing saves its stack and its re-entry refuses (``presence_attempt_outcome_unknown``), so a stop
-    door neither returns, retains, holds nor fences it, as base, whose queue never held one, never did.
-    A turn the owner moved to a Project as text (``presence_carrier.moved_text_turn``, its binding read
-    under ``root``) is that Project's work (#2566): its saved stack is returned and held like any.
-    The selected return's reader must distinguish absence from an unanswered binding read."""
-    from ouroboros.presence_carrier import moved_text_turn, moved_text_turn_binding
+def presence_turn(task: Any, root: Any = None) -> bool:
+    """A correspondent's Presence turn no door named: its place's, never the owner's saved work to hold, fence or
+    stop. A returning door names every text turn (``prepare_restart_returns``) and boot continues it; without a name
+    nobody in its place could press Resume (``restart_returns.ends_with_its_place``). One the owner moved to a Project
+    as text (``presence_carrier.moved_text_turn``, its binding read under ``root``) is that Project's work (#2566)."""
+    from ouroboros.presence_carrier import moved_text_turn
     from ouroboros.task_carrier import execution_kind
 
     if not (isinstance(task, dict) and execution_kind(task) == "presence"):
         return False
     root = root or task.get("drive_root") or task.get("budget_drive_root")
-    task_id = str(task.get("id") or task.get("task_id") or "")
-    metadata = task.get("metadata")
-    return not (root and (read(moved_text_turn_binding, root, task_id, metadata) if read else
-                          moved_text_turn(root, task_id, metadata)))
+    return not (root and moved_text_turn(root, str(task.get("id") or task.get("task_id") or ""), task.get("metadata")))
 
 
 def working_saved(root: Any, task_id: str, attempt: int, *, task: Optional[Dict[str, Any]] = None) -> bool:
@@ -1078,6 +1073,8 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
                                             paused_roots=queue.BUDGET_ROOT_FENCES)
     task_dispatch.restore_progress_ancestors(pending[first_returned:], pending,
         (row.get("task") for row in running.values() if isinstance(row, dict)))
+    from ouroboros.presence_carrier import adopt_saved_records
+    adopt_saved_records(pending[first_returned:], drive_root)
     # None: the saved queue this process never took into custody stays on disk as it is (durable).
     if queue.publish_queue_snapshot(reason="update_abort_handoff") is False:
         return False
@@ -1088,7 +1085,8 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
 def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive_root: Any, *,
                          pending=None, dead_workers=()) -> List[str]:
     """Keep saved work in RUNNING; an incompatible D5 seed needs the older reader's pending lane instead."""
-    from supervisor.restart_returns import queued_stopped_seed, retain_selected_binding
+    from ouroboros.presence_carrier import call_turn
+    from supervisor.restart_returns import its_places_alone, queued_stopped_seed
     from supervisor.task_admission import SEED_RETURN, seed_returnable
     from supervisor.update_quiz_turn import QUIZ_READER, requires_quiz_reader
     kept, lineage, seeds, queue_seeds, preserved = [], {}, {}, {}, set(preserve or ())
@@ -1098,9 +1096,8 @@ def retain_saved_running(running: Dict[str, Any], preserve: Iterable[str], drive
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         attempt = int(meta.get("attempt") or task.get("_attempt") or 1) if task else 0
-        if (not task or task_id in preserved or presence_turn(
-                task, drive_root, read=retain_selected_binding if task_id in named else None)
-                or _cancel_intent_active(root, task_id)):
+        if (not task or task_id in preserved or _cancel_intent_active(root, task_id)
+                or (task_id not in named or call_turn(task)) and its_places_alone(task, drive_root)):
             continue
         if not working_saved(root, task_id, attempt, task=task):
             held_seed = (door.get(QUIZ_READER) is False and _txn()._preparing_here(door)
@@ -1162,6 +1159,7 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
     from ouroboros.delegate_recovery import planned_handoff_name
     from ouroboros.delegate_restart_records import RestartLook, pending_name, receiver_revoked
     from ouroboros.owner_wait import restore_owner_wait_allowed
+    from ouroboros.presence_carrier import call_turn
     from ouroboros.work_stop import archive_source_state
     from ouroboros.working_checkpoint import live_park
     from supervisor.events_budget import budget_hold_fact
@@ -1189,17 +1187,19 @@ def prepare_restart_returns(drive_root: Any, running: Dict[str, Any], pending: L
     owner_wait_ids = set(owner_wait_ids) - blocked
     for task_id, task, attempt in active:
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
-        if not task_id or task_id in blocked or task_id in owner_wait_ids or presence_turn(task, drive_root):
+        if not task_id or task_id in blocked or task_id in owner_wait_ids or call_turn(task):
             continue
+        placed = presence_turn(task, drive_root)  # a wait begun since the look above: unnamed, nobody could release it
         try:
             # A native wait not prepared above stays held. An earlier checkpoint is not another way to name it.
-            if live_park(root, task_id, attempt) == "owner_wait":
+            if not placed and live_park(root, task_id, attempt) == "owner_wait":
                 continue
         except (OSError, ValueError, TypeError, RuntimeError):
             log.warning("Saved work of %s could not read its park for Restart", task_id, exc_info=True)
             continue
-        if ((working_saved(root, task_id, attempt, task=task) or seed_returnable(root, task, attempt))
-                and pause_retention(root, task_id, attempt) not in kept):
+        # A correspondent's turn is named while it runs, whatever it has saved: a step it saves before the kill returns too.
+        if ((placed or working_saved(root, task_id, attempt, task=task)
+             or seed_returnable(root, task, attempt)) and pause_retention(root, task_id, attempt) not in kept):
             returns.add(task_id)
     queue_ids, pending_handoffs = set(), set()
     manual = same and door.get("door") == "owner_restart"
@@ -1499,8 +1499,8 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
     when the fresh transaction returns it, otherwise held for an explicit Resume.
     A stop observed during recovery can set the door without changing the checkpoint's cause.
     A Stop, terminal, final already owed, or absent source keeps the interrupted path; an owner turn cut before
-    its first save returns from input (D5). Retry only a selected boot return's unanswered reads off Q;
-    another failure keeps the queue and receipt. A live Update abort uses its own hold rather than waiting here.
+    its first save returns from input (D5). Unanswered reads are asked again off Q: a selected boot return's failure
+    keeps the queue and receipt, any other work's waits for ``patience_until``. A live Update abort uses its own hold.
     """
     from ouroboros.budget_pause import budget_pause_row
     from ouroboros.model_detach import detached_fields
@@ -1511,10 +1511,10 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
     from ouroboros.working_checkpoint import _read_once, registered_answer
     from supervisor.ended_work_helpers import restore_custody_owns
     from supervisor.events_budget import HOLD_SAVED_WORK, _apply_consumed_resume, hold_budget_row
-    from supervisor.restart_returns import return_read_gap, return_reader
+    from supervisor.restart_returns import RestoreStopped, its_places_alone, patience_until, return_read_gap, return_reader
     from supervisor.task_admission import SEED_RETURN, seed_returnable
 
-    returning = set((transaction or {}).get("return_ids") or [])
+    returning, until = set((transaction or {}).get("return_ids") or []), patience_until()
     rows = [row for row in rows or () if isinstance(row, dict)]
     candidates: List[tuple] = []
     refused: Dict[str, str] = {}  # why a row takes the ordinary interrupted path
@@ -1525,14 +1525,14 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
         root = pathlib.Path(task.get("budget_drive_root") or drive_root)
         auto = task_id in returning
         selected = auto and cause != "update_aborted"
-        reader = return_reader(waiting, task_id) if selected else None
+        reader = None if cause == "update_aborted" else return_reader(waiting, task_id, 0.0 if selected else until)
         read = reader or _read_once
         try:
             stored = read(load_task_result, root, task_id, strict=True) or {}
             refused[task_id] = ("no_result" if not task_id or not stored
                                 else "terminal" if stored.get("status") in _TRULY_TERMINAL_STATUSES
-                                else "presence_turn" if (presence_turn(task, drive_root, read=reader)
-                                                         or presence_turn(stored, drive_root, read=reader))
+                                else "presence_turn" if not auto and (its_places_alone(task, drive_root)
+                                                                      or its_places_alone(stored, drive_root))
                                 else "stopped" if stored.get("status") == STATUS_CANCEL_REQUESTED or read(
                                     restore_custody_owns if selected else _cancel_intent_active, root, task_id) else "")
             if refused[task_id]:
@@ -1540,8 +1540,8 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             task.update(returned_basis(task, stored, attempt))  # #2725: a room basis its result holds, the row lacks
             source_cause = "restart" if selected else cause
             seed = task.pop(SEED_RETURN, None)  # the stop's own decision (``retain_saved_running``)
-            if not _recovery_source(root, task, attempt, source_cause, **({"read": read} if selected else {})):
-                if not (auto and isinstance(seed, dict) and seed_returnable(root, task, attempt)):
+            if not _recovery_source(root, task, attempt, source_cause, read=read):
+                if not (auto and isinstance(seed, dict) and read(seed_returnable, root, task, attempt, strict=selected)):
                     basis = registered_answer(root, task_id).get("basis")  # the host holds its answer, or cannot tell
                     refused[task_id] = f"answer_{basis}" if basis else "no_usable_recovery_source"
                     continue
@@ -1555,7 +1555,7 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
             if auto:
                 retain_consumed_selection(task, pause if selected else stored.get("budget_pause") or {})
         except Exception as exc:
-            if selected and return_read_gap(exc):
+            if isinstance(exc, RestoreStopped) or selected and return_read_gap(exc):
                 raise  # no ordinary running-row cancellation or receipt spend on an undecided return
             log.warning("Saved work of %s unreadable at restore; ordinary interrupted path", task_id, exc_info=True)
             refused[task_id] = "unreadable"

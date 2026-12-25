@@ -12,16 +12,13 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from ouroboros.dialogue_provenance import presence_root_carrier, presence_root_relation
-from ouroboros.tools.control_events import (
-    _emit_and_wait_for_routing,
-    _promotion_pool_disabled_from_snapshot,
-    _routing_status_root,
-)
+from ouroboros.promotion_intent import refusal_words
+from ouroboros.tools.control_events import RETURN_PROMISE, _promotion_pool_disabled_from_snapshot, send_act
 from ouroboros.task_results import new_task_id
 from ouroboros.tool_access_paths import canonical_data_root
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult, completed_local_read, publish_no_effect
-from ouroboros.utils import append_jsonl, utc_now_iso
+from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -229,34 +226,22 @@ def _source_files(ctx: ToolContext, evt: Dict[str, Any], *, selected: bool) -> t
     return ([str(spec.get("label") or "attachment") for spec in fresh] if selected else []), unknown
 
 
-def _files_note(ctx: ToolContext, evt: Dict[str, Any], receipt: Dict[str, Any], files: tuple | None) -> str:
+def _files_note(evt: Dict[str, Any], files: tuple | None) -> str:
     """The sentences of the start's result about its files (``files``: what ``_source_files`` returned).
 
-    Each file of its source reads as the admission recorded it: the token-matched receipt of a scheduled start
-    (``routing_wait.admitted_files``). With no admission yet nothing is known of staging: a file with a path is
-    pending and one without names its known reason. An unknown file list and the turn's own files a selection
-    displaced each get a sentence of their own; labels are never rewritten."""
+    The start is only queued, so nothing is known of staging: a file with a path is pending and one without names its
+    known reason (what admission could not stage is told with the start's landing, ``routing_wait.append_sent_acts``).
+    An unknown file list and the turn's own files a selection displaced each get a sentence of their own; labels are
+    never rewritten."""
     if files is None:
         return ""
     from ouroboros.owner_relay import NOT_GIVEN
 
     displaced, unknown = files
-    specs = [spec for spec in evt.get("attachment_uploads") or [] if isinstance(spec, dict)]
-    more = 0
-    if specs and str(receipt.get("status") or "") == "scheduled":
-        from ouroboros.routing_wait import complete_admitted_files
-
-        rows = complete_admitted_files(_routing_status_root(ctx), str(evt.get("task_id") or ""), receipt)
-        declared = receipt.get("attachment_declared")  # reporting runs after the effect: it may not raise
-        more = max(0, declared - len(rows)) if type(declared) is int else 0
-        named = [f"{row.get('label') or 'attachment'} (" + ("staged at start" if row.get("status") == "staged" else
-                 f"not staged: {row.get('reason') or 'staging_failed'}") + ")" for row in rows] or [
-                 f"{spec.get('label') or 'attachment'} (no admission outcome recorded)" for spec in specs]
-    else:
-        named = [f"{spec.get('label') or 'attachment'} (" + ("pending with its admission" if spec.get("path") else
-                 f"not staged: {spec.get('unavailable') or 'invalid_path'}") + ")" for spec in specs]
-    return ((f" Its source's files: {'; '.join(named)}" + (f"; {more} more are in the new work's own input manifest"
-                                                           if more else "") + "." if named else "")
+    named = [f"{spec.get('label') or 'attachment'} (" + ("pending with its admission" if spec.get("path") else
+             f"not staged: {spec.get('unavailable') or 'invalid_path'}") + ")"
+             for spec in evt.get("attachment_uploads") or [] if isinstance(spec, dict)]
+    return ((f" Its source's files: {'; '.join(named)}." if named else "")
             + (" Its source's file list is unknown (no snapshot of it was recorded and its row cannot be read): no files "
                "were given." if unknown else "")
             + (f" This turn's own files are {NOT_GIVEN} ({'; '.join(displaced)}): its source is the selected message."
@@ -264,8 +249,9 @@ def _files_note(ctx: ToolContext, evt: Dict[str, Any], receipt: Dict[str, Any], 
 
 
 def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
-    """One sentence for the start's result: which owner message the new work answers (its ``source_ref``), by the
-    handle this run holds for it, else its room and client id, and a short snippet."""
+    """For the start's result: which owner message the new work answers (its ``source_ref``), by the handle this run
+    holds for it, else its room and client id, and a short snippet. An inherited one says how many others this run
+    holds: nothing chose it but being first."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS
     from ouroboros.owner_relay import owner_text
     from ouroboros.owner_words import _held_origin
@@ -292,7 +278,10 @@ def _source_note(ctx: ToolContext, evt: Dict[str, Any], selected: str) -> str:
     where = address or (
         f"chat {ref.get('chat_id')} / {ref.get('client_message_id') or ref.get('ts')}")
     what = "the owner's card press" if pressed else "the owner message"
-    return f" It answers {what} {where} ({'selected' if selected else 'inherited'}): {shown}."
+    note = f" It answers {what} {where} ({'selected' if selected else 'inherited'}): {shown}."
+    others = 0 if selected else sum(other is not row and not (other.get("_owner_corpus_rebuilt") or other.get("corpus_answer"))
+                                    for other in held.values())
+    return note + (f" You hold {others} other message(s) of theirs; a start can name one in owner_source." if others else "")
 
 
 def _inherited_project_scope(ctx: ToolContext) -> str:
@@ -381,27 +370,10 @@ def _finish_swarm_handoff(
     return response
 
 
-def _effective_scope_note(ctx: ToolContext, project_id: str) -> str:
-    """Report the separate work's recorded destination, not its requested room."""
-    pid = str(project_id or "").strip()
-    if not pid:
-        return ""
-    name = ""
-    try:
-        from ouroboros.projects_registry import get_project
-
-        name = str((get_project(canonical_data_root(ctx), pid) or {}).get("name") or "").strip()
-    except Exception:
-        log.debug("promote: effective project name lookup failed", exc_info=True)
-    return f" in project '{name}' ({pid})" if name and name != pid else f" in project '{pid}'"
-
-
-def _requested_scope_label(display_name: str, project_id: str) -> str:
-    """What the caller ASKED for (``project_id`` is the room it named, or the one its source names), named only where
-    the outcome is unknown."""
-    if display_name:
-        return f"new project '{display_name}'"
-    return f"project '{project_id}'" if project_id else "the main chat"
+def _requested_scope_label(evt: Dict[str, Any], source_room: str, *, place: bool = False) -> str:
+    """A queued start names only what it asks for: the name that chose the room, an explicit id or its source's id."""
+    asked = (evt.get("project_by_name") and evt["project_name"]) or (source_room if evt["source"] else evt["project_id"])
+    return f"project '{asked}'" if asked else "this place" if place else "the main chat"
 
 
 def _task_card_title_arg(title: str, verb: str) -> tuple[str, str]:
@@ -465,7 +437,7 @@ def own_time_on(ctx: Any) -> bool:
         return False
 
 
-_MINE_NOTE = (" Started as your own work (consciousness kind, {level} autonomy): it draws on the consciousness "
+_MINE_NOTE = (" It is your own work (consciousness kind, {level} autonomy): it draws on the consciousness "
               "allowance and own-task cap, and the Off switch stops it.")
 # What a declaration refused by own time, the cap or the allowance may do instead (one sentence for every caller).
 MINE_WAY_FORWARD = ("Do it inside this work; if your human asked for it, it is theirs: cite their words with owner_words "
@@ -508,9 +480,9 @@ def _focus_start_note(metadata, private, owner_basis) -> str:
     from ouroboros.consciousness_authority import is_focus_wake
 
     if is_focus_wake(metadata) and not private:  # a place turn's start: whose work it is, in one plain sentence
-        return (" Started as your human's work on their pressed choice." if owner_basis and owner_basis["source"] == "owner_press"
-                      else " Started as your human's work on their cited words." if owner_basis else
-                     " Started as your own work (consciousness kind): it draws on the consciousness allowance, and "
+        return (" It is your human's work on their pressed choice." if owner_basis and owner_basis["source"] == "owner_press"
+                      else " It is your human's work on their cited words." if owner_basis else
+                     " It is your own work (consciousness kind): it draws on the consciousness allowance, and "
                      "the Off switch stops it.")
     return ""
 
@@ -527,7 +499,8 @@ def _result_path_note(metadata: Any, tid: str) -> str:
 def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: Any, *,
                  private: bool) -> tuple[str, str, str]:
     """``(the event's project id, the room the work will live in, refusal)`` of a start, before any authority reads it."""
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name, sanitize_project_id
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.project_facts import explicit_project_id_ok, sanitize_project_id
 
     if str(project_id or "").strip():
         if not explicit_project_id_ok(project_id):
@@ -537,15 +510,13 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
             )
         pid = sanitize_project_id(project_id)
     elif display_name:
-        # LLM-first "create a NAMED project and work there": derive a filesystem
-        # id from the display name. A non-ASCII name (e.g. a Cyrillic "динозавры")
-        # falls back to a deterministic hash id so the project is still created —
-        # the human-readable name rides project_name on the registry.
-        pid = project_id_from_display_name(display_name)
+        # Pin the same id for model choice and the durable intent, before source preparation.
+        try:
+            pid = named_project_view(canonical_data_root(ctx), display_name)["project_id"]
+        except (OSError, RuntimeError, ValueError) as exc:  # a busy store is a RuntimeError
+            return "", "", f"⚠️ PROMOTE_REJECTED: project lookup failed ({type(exc).__name__}: {exc}). Nothing was scheduled."
     elif private:
-        # A private owner start must not silently inherit the Presence project's room.
-        # Without an explicit owner project, ordinary owner work starts in Main;
-        # a selected project is still honored above.
+        # A private owner start without a selection starts in Main, never in the Presence room.
         pid = ""
     else:
         # The caller's own room supplies the default, never a sibling's origin.
@@ -557,6 +528,43 @@ def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: A
 
         target = _source_project_id(wanted, valid_git_url(wanted))
     return pid, target, ""
+
+
+def _claim_note_choice(ctx: ToolContext, claim_note: Any, display_name: str, project_id: str, *, chosen_from: str,
+                       scoped: bool) -> tuple[Dict[str, Any], str, str]:
+    """``(event fields, published refusal, ignored argument's line)`` of the one note a start links to the room it
+    creates, before any effect; ``chosen_from``: the name, where it chose the room's id. The link is this turn's own
+    ``knowledge_write``, so the turn needs that call and its host facts ride along; the supervisor writes it off its
+    drain loop, before the work is queued (``promotion_source.prepare_promotion``)."""
+    from ouroboros.promotion_source import claim_refusal
+    from ouroboros.tools.arg_feedback import ignored_argument_note, repair_call_available
+
+    given = claim_note if isinstance(claim_note, dict) else {}
+    chosen = {key: str(given.get(key) or "").strip() for key in ("topic", "expected_revision")}
+    asked = claim_note.strip() if isinstance(claim_note, str) else claim_note
+    if not asked or (given and set(given) <= set(chosen) and not any(chosen.values())):
+        return {}, "", "" if claim_note is None else ignored_argument_note(
+            "claim_note", claim_note, "it names no note, so this start links none")
+    if set(given) != set(chosen) or not all(isinstance(given[key], str) and chosen[key] for key in chosen):
+        why = (f"claim_note={claim_note!r} must hold exactly topic and expected_revision, of one global note as "
+               "knowledge_read shows it")
+    elif not display_name:
+        why = ("claim_note links the room that project_name creates; for an existing room, write its room:<chat_id> into "
+               "the note's claims with knowledge_write(scope='global')")
+    elif scoped:
+        why = "claim_note needs a new room, and this work's retained scope creates none"
+    elif not repair_call_available(ctx, "knowledge_write"):
+        why = "claim_note is your own knowledge_write, and this work may not call it"
+    else:
+        why = claim_refusal(canonical_data_root(ctx), project_id, chosen, chosen_from)
+    if why:
+        return {}, publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            f"⚠️ TOOL_ARG_ERROR (start_task): {why}. Nothing was created or scheduled."))), ""
+    from ouroboros.knowledge import focus_signature
+
+    return {"claim_note": chosen, "claim_author": {
+        "task_id": str(getattr(ctx, "task_id", "") or ""), "focus": focus_signature(ctx)["focus"],
+        "route": (getattr(ctx, "_accumulated_usage", None) or {}).get("_observed_route") or None}}, "", ""
 
 
 def _start_task(
@@ -581,6 +589,7 @@ def _start_task(
     review_answer: bool = False,
     owner_source: str = "",
     mine: Optional[bool] = None,
+    claim_note: Any = None,
 ) -> str:
     """Start separate new work; the caller keeps its identity and obligations."""
     from ouroboros.owner_words import cited_owner_basis
@@ -590,16 +599,14 @@ def _start_task(
         return effort_error
     goal = str(objective or "").strip()
     if not goal:
-        return "⚠️ TOOL_ARG_ERROR (start_task): objective is required"
+        return "⚠️ TOOL_ARG_ERROR (start_task): objective is empty: say there what the work must accomplish. Nothing was scheduled."
     if refused := _start_refusal(ctx, mine, owner_words=owner_words, owner_source=owner_source, destination=destination):
         return refused
     model_basis, cite_error = cited_owner_basis(ctx, owner_words, call_speech=bool(model))
     owner_basis = model_basis if model_basis and model_basis["source"] != "live_call" else None
-    if cite_error and model:
-        cite_error = "The model needs verified owner_words. Cite your human's exact words or the complete label they pressed."
     if cite_error:  # the same typed argument refusal the schedule doors publish: nothing was started
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error}"))
+                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (start_task): {cite_error} Uncited, work from a place turn or wake is your own."))
     if owner_basis and destination == "owner":  # a private owner start names its held answer (#2795), not a place cite
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "⚠️ TOOL_ARG_ERROR (start_task): owner_words cites your human's words for this place's work "
@@ -630,6 +637,13 @@ def _start_task(
     pid, room_id, id_error = _start_rooms(ctx, project_id, display_name, source, private=bool(private))
     if id_error:
         return id_error
+    claim, claim_error, claim_ignored = _claim_note_choice(
+        ctx, claim_note, display_name, pid, chosen_from="" if str(project_id or "").strip() else display_name,
+        scoped=bool(presence_carrier) and not private
+        and "capability_ceiling" in (getattr(ctx, "task_contract", None) or {}))
+    if claim_error:
+        return claim_error
+    chosen.update(claim)
     from ouroboros.tools.control_models import start_choice, refuse
 
     try:
@@ -669,7 +683,7 @@ def _start_task(
             requested_root, workspace_sentinel = "", WORKSPACE_NONE
             intent_system_repo = True  # the CHOICE survives the sentinel (#1315)
             repo_root_note = (
-                " (workspace_root named the Ouroboros repository itself; started as an "
+                " (workspace_root named the Ouroboros repository itself; an "
                 "ordinary task over it — no separate workspace)"
             )
     tid = new_task_id()
@@ -678,7 +692,7 @@ def _start_task(
     if disabled_reason:
         response = (
             f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled "
-            f"(worker_pool_unavailable: {disabled_reason}){_cause_words('worker_pool_unavailable')}. "
+            f"(worker_pool_unavailable: {disabled_reason}){refusal_words('worker_pool_unavailable')}. "
             "No project/workspace admission side effects were started."
         )
         return _finish_swarm_handoff(
@@ -697,6 +711,8 @@ def _start_task(
         "expected_output": str(expected_output or "").strip(),
         "project_id": pid,
         "project_name": display_name,
+        # Which of the two chose this room. By name, registration compares them again and a retry repeats only the name.
+        **({"project_by_name": not str(project_id or "").strip()} if display_name else {}),
         "title": card_title,
         "workspace_root": requested_root,
         # Source admission is intentionally supervisor-side, after the
@@ -773,71 +789,22 @@ def _start_task(
     kind_note += (_MINE_NOTE.format(level=evt.get("consciousness_autonomy")) if mine
                   else _focus_start_note(metadata, private, owner_basis))
     replyable = not private and not presence_carrier and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN
-    mode, confirmation = _emit_and_wait_for_routing(ctx, evt, **({"about_work": tid} if replyable else {}))
-    confirmation_status = str(confirmation.get("status") or "unconfirmed")
-    reason = str(confirmation.get("reason") or "")
-    detail = str(confirmation.get("detail") or "")
-    disabled_reason = str(confirmation.get("worker_pool_disabled_reason") or "")
-    if confirmation_status == "scheduled":
-        source_confirmation = f" [{detail}]" if detail else ""
-        effective_pid = str(confirmation.get("effective_project_id") or "")
-        scope_note = _effective_scope_note(ctx, effective_pid)
-        response = (
-            f"OK: task {tid}{scope_note} accepted and durably scheduled ({mode}){repo_root_note}."
-            f"{source_confirmation}{kind_note}{_files_note(ctx, evt, confirmation, files)} "
-            "The task now runs independently, and follow-up chat can steer it. " + _result_path_note(metadata, tid)
-            + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
-               "and it is not this turn's deferred work." if private else "")
-            + (f"\n{effort_note}" if effort_note else "")
-        )
-        if replyable:
-            ctx._confirmed_reply_works = {*getattr(ctx, "_confirmed_reply_works", ()), tid}
-            response += f"\nFor a reply confirming this handoff, use finish_task(about_work={tid!r}, …) so Replies address it."
-        return _finish_swarm_handoff(ctx, evt, response, status="scheduled")
-    if confirmation_status in {"rejected", "needs_manual_target", "not_started"}:
-        shown_reason = (
-            f"{reason}: {disabled_reason}" if disabled_reason else reason
-        )
-        if detail:
-            shown_reason = f"{shown_reason}: {detail}" if shown_reason else detail
-        response = (
-            f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled"
-            f"{f' ({shown_reason})' if shown_reason else ''}{_cause_words(reason, mine=bool(mine))}. "
-            "Do not report this task as created."
-        )
-        return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=shown_reason or "admission_rejected")
-    root = Path(str(getattr(ctx, "budget_drive_root", "") or ctx.drive_root))
-    try:
-        append_jsonl(
-            root / "logs" / "supervisor.jsonl",
-            {
-                "ts": utc_now_iso(),
-                "type": "promote_chat_to_task_unconfirmed",
-                "task_id": tid,
-                "transport_mode": mode,
-                "reason": reason or "confirmation_timeout",
-                "routing_token": routing_token,
-            },
-        )
-    except Exception:
-        log.debug("Failed to record unconfirmed promote", exc_info=True)
-    # A live wait that timed out says what it measured and the body as recorded, each with its own clock;
-    # a deferred emission was never waited for (its admission comes after this turn).
-    waited, observed = confirmation.get("waited_sec"), ""
-    if mode == "live" and isinstance(waited, (int, float)):
-        from ouroboros.context_runtime_facts import admission_observation
-
-        observed = (f" No confirmation came in {float(waited):.1f} s of waiting. "
-                    + admission_observation(root, observed_at=utc_now_iso()))
+    sent = send_act(ctx, evt, label=card_title, **({"about_work": tid} if replyable else {}))
+    if sent["status"] != "queued":
+        reason = f"{sent['reason']}: {sent['detail']}"
+        response = f"⚠️ PROMOTE_REJECTED: task {tid} was not scheduled ({reason}). Do not report this task as created."
+        return _finish_swarm_handoff(ctx, evt, response, status="rejected", reason=reason)
+    scope = _requested_scope_label(evt, room_id, place=bool(presence_carrier) and not private)
     response = (
-        f"Not confirmed yet: separate task {tid} is waiting to start. Its complete intent is durable; "
-        f"admission to {_requested_scope_label(display_name, room_id if evt['source'] else pid)} is pending ({mode}).{observed}{' ' + model_note if model_note else ''}{source_note}{_files_note(ctx, evt, confirmation, files)} "
-        "A [ROUTING_RECEIPTS] row reports its recorded outcome. "
-        f"Use get_task_result({tid}) to reconcile it before an explicit retry."
+        f'Queued to start: separate task {tid} "{card_title}" for {scope}; its whole assignment is saved'
+        f"{repo_root_note}.{kind_note}{_files_note(evt, files)} {RETURN_PROMISE} " + _result_path_note(metadata, tid)
+        + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
+           "and it is not this turn's deferred work." if private else "")
+        + "".join(f"\n{note}" for note in (effort_note, claim_ignored) if note)
+        + (f"\nFor a reply confirming this handoff, use finish_task(about_work={tid!r}, …) so Replies address it."
+           if replyable else "")
     )
-    return _finish_swarm_handoff(
-        ctx, evt, response, status="unconfirmed", reason=reason or "confirmation_timeout",
-    )
+    return _finish_swarm_handoff(ctx, evt, response, status="queued")
 
 
 @completed_local_read
@@ -870,7 +837,8 @@ def _list_projects(ctx: ToolContext, limit: int = 50, closed: Optional[bool] = N
         last = str(p.get("last_active_at") or p.get("created_at") or "")
         closure = json.dumps(p.get("closed", False), ensure_ascii=False)
         # No liveness word: the registry's activity flag records that a room ever held work, not that work runs now.
-        lines.append(f"- {pid} — {name} · last_active_at={last} · closed={closure}")
+        lifecycle = "" if p.get("lifecycle", "active") == "active" else f" · lifecycle={p['lifecycle']}"
+        lines.append(f"- {pid} — {name} · last_active_at={last} · closed={closure}{lifecycle}")
     if not complete:
         lines.append("Project registry read is incomplete. Only readable matches are shown.")
     if len(rows) > limit:
@@ -938,16 +906,18 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
     the delivery of the closure's System notice (``notice``, posted after it). The page meets the read floor every
     page meets: it seals the open rows the closing focus was shown whole or read and names the rest with their exact
     reader; a focus that read none of them writes no page and is told how many rows stay open and how to read them.
+    My human's messages it does not quote whole stay open there, page or none (``memory_coverage.owner_words``).
     Nothing open writes none; a page the store refuses, or memory not yet active, says why. The closure stands in
     every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
     from ouroboros.chronicle_store import ChronicleWriteUnconfirmed
     from ouroboros.memory_coverage import NotShown
+    from ouroboros.memory_fold_receipt import owner_lines
     from ouroboros.memory_view_work import entry_reader_rank  # D08->D03 is lazy-only
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
-    room = str(project["chat_id"])
+    room, open_left = str(project["chat_id"]), []
     try:
         entries = memory_inventory.open_room_rows(root, room)
         if not entries:
@@ -958,9 +928,11 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         newest = chat_chain.format_address(max(entries, key=entry_reader_rank)[0])
         result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
-            reader=ctx, **chronicle_lead_metadata())
+            reader=ctx, open_left=open_left, **chronicle_lead_metadata())
     except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
-        return f" No page: nothing open in its room was shown to me whole or read.{_left_open(exc.left)}"
+        why = ("only my human's own words are open there" if not exc.left else
+               "nothing open in its room was shown to me whole or read")
+        return "\n".join([f" No page: {why}.{_left_open(exc.left)}", *owner_lines(exc.standing, {"author": author, "metadata": {"told": exc.told}})])
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except ChronicleWriteUnconfirmed as exc:
@@ -970,8 +942,8 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         return f" Its page was not written ({type(exc).__name__}: {exc}); the closure stands."
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
-    return (f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
-            + _left_open(facts.get("left_open") or {}))
+    return "\n".join([f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+                      + _left_open(facts.get("left_open") or {}), *owner_lines(open_left, result.record)])
 
 
 def _left_open(left: Dict[str, Any]) -> str:
@@ -1030,22 +1002,3 @@ def _manage_project_folder(ctx: ToolContext, project_id: str, action: str = "vie
         outcome["note"] = ("Nothing changed. A change sends view.expected back with a reason." if view["actions"]
                            else "Nothing changed. This folder is in place; it is not moved from here.")
     return json.dumps({"ok": outcome["status"] in ("changed", "view"), **outcome}, ensure_ascii=False, default=str)
-
-
-def _cause_words(code: str, *, mine: bool = False) -> str:
-    """``": <words>"`` for a refusal code the host cause table explains, else "".
-
-    The machine prefix and the code stay exactly where readers parse them; the
-    words come from the ONE table the owner's receipts read
-    (``project_dialogue.ROUTING_REFUSAL_CAUSES``), so the mind reads the same
-    fact the owner does. A code without a row stays bare -- never a near-miss.
-    """
-    from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
-
-    phrase = ROUTING_REFUSAL_CAUSES.get(str(code or "").strip(), "")
-    if mine and str(code or "").startswith("consciousness_"):
-        way = MINE_WAY_FORWARD.rstrip(".")  # the caller ends the sentence
-        phrase = f"{phrase}. {way}" if phrase else way
-    return f": {phrase}" if phrase else ""
-
-

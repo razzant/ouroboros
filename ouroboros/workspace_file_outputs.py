@@ -17,9 +17,7 @@ import zipfile
 
 from ouroboros import work_domain
 from ouroboros.force_remove import force_rmtree
-from ouroboros.git_observation import (
-    _regular_stamp, host_git_env, native_preimage_dirs, raw_blob_digest, raw_blob_side,
-)
+from ouroboros.git_observation import _regular_stamp, host_git_env
 
 
 log = logging.getLogger(__name__)
@@ -184,8 +182,9 @@ def staged_removal_sources(root, git, head, stage):
     return result
 
 
-def finish_staged_removal_sources(target, checkout, observations, receipts):
+def finish_staged_removal_sources(target, checkout, observations):
     """A returned file compares to the real checkout here, and to the real source there."""
+    receipts = {}
     for name, (source, stamp) in observations.items():
         try:
             same = bool(stamp) and stamp == _regular_stamp(work_domain.lstat, target / name, symlinks=True)
@@ -193,87 +192,7 @@ def finish_staged_removal_sources(target, checkout, observations, receipts):
         except (OSError, ValueError):
             checked_out = None
         receipts[name] = (source, checked_out) if source and checked_out else None
-
-
-def observe_native_preimages(root, git, head, stage, unchanged):
-    """Measure raw source bytes before staging, even for a small input that may become a large result."""
-    from ouroboros.workspace_patch_rules import _sensitive_untracked_reason
-
-    removed = staged_removal_sources(root, git, head, stage) if head else {}
-    paths = [name for name in stage if name not in removed and name not in unchanged and "\\" not in name
-             and not _sensitive_untracked_reason(name)]
-    observed = {}
-    try:
-        object_format = ("sha256" if len(head) == 64 else "sha1") if head else (
-            git("rev-parse", "--show-object-format").strip().decode("ascii") if paths else "")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return removed, unchanged, observed
-    if object_format not in {"sha1", "sha256"}:
-        return removed, unchanged, observed
-    for directory, lstat, names in native_preimage_dirs(root, paths):
-        for name, leaf in names:
-            try:
-                stamp = _regular_stamp(lstat, leaf, symlinks=True)
-                if not stamp:
-                    continue
-                if stat.S_ISLNK(stamp[2]):
-                    side = _side(root / name)
-                    if not side or side["kind"] != "symlink":
-                        continue
-                    digest = raw_blob_digest(object_format, side["size"])
-                    digest.update(os.fsencode(side["link_target"]))
-                    raw_oid = digest.hexdigest().encode("ascii")
-                else:
-                    raw_oid, side = raw_blob_side(directory, leaf, stamp, object_format)
-                observed[name] = stamp, raw_oid, side
-            except (OSError, ValueError):
-                continue  # A locked or changing leaf does not disturb its siblings' observations.
-    return removed, unchanged, observed
-
-
-def finish_native_preimages(target, checkout, inventory, observations):
-    """Sparse, dispatch-bound evidence: omitted = measured Git equality, null = no proof."""
-    removed, unchanged, observed = observations
-    receipts, raw, entries = {}, {}, {}
-    finish_staged_removal_sources(target, checkout, removed, receipts)
-    for row in inventory.split(b"\0"):
-        meta, sep, path_bytes = row.partition(b"\t")
-        if not sep:
-            continue
-        mode, kind, oid = meta.split()
-        name = path_bytes.decode("utf-8", "surrogateescape")
-        if kind == b"blob" and name not in removed and name not in unchanged:
-            raw[name] = None
-            if name in observed:
-                entries[name] = mode, oid
-    for _, lstat, names in native_preimage_dirs(target, entries):
-        for name, leaf in names:
-            stamp, raw_oid, side = observed[name]
-            mode, oid = entries[name]
-            try:
-                if stamp != _regular_stamp(lstat, leaf, symlinks=True):
-                    continue
-                if side["kind"] == "symlink":
-                    if not _matches(_side(target / name), side):
-                        continue
-                    git_mode = b"120000"
-                else:
-                    git_mode = b"100755" if stamp[2] & 0o111 else b"100644"
-                if (git_mode, raw_oid) == (mode, oid):
-                    del raw[name]
-                else:
-                    raw[name] = side
-            except (OSError, ValueError):
-                pass  # Only a file-reference return needing this path cannot apply.
-    return {"received_git_preimages": receipts, "git_file_preimages": raw}
-
-
-def file_return_sources(binding, paths):
-    """Source sides for exact file rows; only staged removals also need a checkout side."""
-    sources = binding.get("git_file_preimages")
-    result = {name: (sources[name],) for name in paths if sources.get(name)} if isinstance(sources, dict) else {}
-    result.update(binding.get("received_git_preimages") or {})
-    return result
+    return receipts
 
 
 def _git_blob_side(root, entry):
@@ -461,8 +380,7 @@ def capture_file_output_changes(root, base_ref, paths, records, cap_dir, *, file
 
 
 def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_paths, large_tracked, captured_inputs,
-                         excluded, tracked_excluded, errors, *, tracked, received_preimages, source_preimages,
-                         base_paths, dispatch_preimages):
+                         excluded, tracked_excluded, errors, *, tracked, received_preimages, source_preimages):
     """File-route paths partition here, before ZIP and change rows can name an apply target."""
     from ouroboros.artifacts import copy_directory_to_task_artifacts
 
@@ -495,12 +413,8 @@ def _capture_file_results(root, base_ref, artifact_dir, file_baseline, output_pa
             outputs = copy_directory_to_task_artifacts(None, root, kind="workspace_file_outputs",
                                                       artifact_dir=artifact_dir, member_paths=selected)
         if portable:
-            raw = dispatch_preimages
-            if not isinstance(raw, dict):  # Native bindings without the raw map do not prove Git equality.
-                raw = dict.fromkeys(p for p in large_tracked if p in base_paths) if source_preimages is not None else {}
             staged = source_preimages or {}
-            git_references = {p: (staged[p] or (None,))[0] if p in staged else raw[p]
-                              for p in large_tracked if p in staged or p in raw}
+            git_references = {p: (staged[p] or (None,))[0] for p in large_tracked if p in staged}
             changes = capture_file_output_changes(root, base_ref, portable, outputs, artifact_dir,
                                                   file_baseline=file_baseline, received_preimages=received_preimages,
                                                   source_preimages=source_preimages, git_references=git_references)
@@ -592,7 +506,7 @@ def file_output_states(rows, target):
 class PreparedFileOutputs:
     """Temporary verified bytes and exact preimages, owned by the caller's Git lock."""
     def __init__(self, rows, target, temporary, baseline_sha, file_baseline=None, source_preimages=None,
-                 baseline_entries=None):
+                 baseline_entries=None, edited=None):
         from ouroboros.artifact_storage import sparse_file_sink
         from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
         self.rows, self.target = rows, work_domain.settle(target)
@@ -601,6 +515,7 @@ class PreparedFileOutputs:
         self.temporary, self.before, self.applied = Path(temporary), {}, []
         self.write_confirmed = False
         self.recovery, self.recovery_manifest = "", None
+        unlike = []
         for index, row in enumerate(rows):
             relative = row["path"]
             from_git_source = row.get("git_source_preimage") is True
@@ -610,13 +525,14 @@ class PreparedFileOutputs:
             observed = _side(target_path)
             exact = relative in file_baseline or from_git_source
             if not _matches(observed, row["before"], exact_mode=exact):
-                raise ValueError(f"file-result target changed from baseline: {relative}")
+                if exact or edited is None or not observed or not row["before"]:
+                    raise ValueError(f"file-result target changed from baseline: {relative}")
+                unlike.append(relative)
             if relative in file_baseline:
                 basis = file_baseline[relative]
             elif exact:
-                if not (pair := (source_preimages or {}).get(relative)):
-                    raise ValueError(f"original Git file preimage unavailable: {relative}")
-                basis = pair[0]
+                # Without a pair the row is an older capture of a large file: it names the original itself.
+                basis = ((source_preimages or {}).get(relative) or (row["before"],))[0]
             elif row.get("git_checkout_preimage") is True:
                 raise ValueError(f"original file-result preimage unavailable; recapture the retained workspace: {relative}")
             else:
@@ -648,6 +564,9 @@ class PreparedFileOutputs:
                     shutil.copyfileobj(source, output, 1024 * 1024)
                 stream_artifact_file(prepared, expected=after)
                 prepared.chmod(after["mode"])
+        # Asked once the originals are saved: ``apply`` rechecks each file against its saved bytes.
+        if unlike and (changed := edited(unlike)):
+            raise ValueError(f"file-result target changed from baseline: {', '.join(changed)}")
         # Write the map before any mutation: a full disk can also prevent writing recovery metadata later.
         if images := [{"path": relative, **before,
                        **({"file": f"{index}.before"} if before["kind"] == "file" else {})}
@@ -739,12 +658,15 @@ class PreparedFileOutputs:
 
 
 @contextmanager
-def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None, source_preimages=None, baseline_entries=None):
-    """Prepare all bytes before apply. The caller owns Git staging and rollback; a failed restore keeps its local copies."""
+def prepare_file_outputs(rows, target, *, baseline_sha="", file_baseline=None, source_preimages=None, baseline_entries=None,
+                         edited=None):
+    """Prepare all bytes before apply. The caller owns Git staging and rollback; a failed restore keeps its local copies.
+    ``edited(paths)``: which files, unlike Git's bytes of the base on disk (line endings, a filter), Git calls changed."""
     prepared = None
     temporary = tempfile.mkdtemp(prefix="ouroboros-file-results-")
     try:
-        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline, source_preimages, baseline_entries)
+        prepared = PreparedFileOutputs(rows, target, temporary, baseline_sha, file_baseline, source_preimages,
+                                       baseline_entries, edited)
         yield prepared
     finally:
         try:
@@ -854,7 +776,7 @@ def _directory_direct_artifacts(
     retained once there (``_direct_named_evidence``). ``drive_root`` owns the task's store (a version nests deeper)."""
     from ouroboros.headless_status import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING, ARTIFACT_STATUS_READY
     from ouroboros.workspace_patch_capture import _acting_constraint_from_task, _preflight_head_from_task
-    from ouroboros.utils import atomic_write_json, utc_now_iso
+    from ouroboros.utils import atomic_write_json, read_json_strict, utc_now_iso
     from ouroboros.workspace_admission import has_git_metadata
 
     root = work_domain.settle(root)
@@ -869,18 +791,20 @@ def _directory_direct_artifacts(
             or (constraint and constraint.base_sha) or _preflight_head_from_task(task)
             or has_git_metadata(root)):
         return None
-    from ouroboros.artifacts import (
-        collect_task_artifact_records, merge_artifact_records, artifact_record, registered_task_artifact,
-    )
+    from ouroboros.artifacts import _ARTIFACT_MANIFEST, artifact_record, merge_artifact_records, task_artifact_dir_path
+    from ouroboros.store import is_wal_index
 
     # A registration names a top-level store file and carries its own facts: a nested file (an earlier capture's
-    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here.
-    drive = Path(drive_root)
-    captured = [item for item in collect_task_artifact_records(drive, str(task["id"]), measure=False)
-                if "relpath" not in item]
+    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here. A list that
+    # cannot be read, or is damaged, fails this capture: it does not say that the task registered nothing. A file there
+    # is taken unopened: one that cannot be read now stays named, and its held copy says why it failed.
+    store = task_artifact_dir_path(Path(drive_root), str(task["id"]), create=False)
+    listed = read_json_strict(store / _ARTIFACT_MANIFEST) or {}
+    registered = listed.get("artifacts") if isinstance(listed.get("artifacts"), dict) else {}
+    there = {entry.name for entry in (os.scandir(store) if registered else ())
+             if entry.is_file(follow_symlinks=False) and not is_wal_index(entry.path)}
     records = merge_artifact_records(existing.get("artifacts") or [], [
-        registered_task_artifact(drive, str(task["id"]), item["name"]) or item for item in captured
-    ])
+        row for name, row in registered.items() if name in there])
     outputs = []
     for item in records:  # a capture's own copies (held, or history now) are no outputs of the folder
         source = str(item.get("source_path") or "")
@@ -917,7 +841,7 @@ def _directory_direct_artifacts(
     return [*outputs, *copies, artifact_record(path, kind="workspace_patch_manifest")], manifest
 
 
-def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, include_preamble=True, versions=None):
+def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, versions=None):
     """Retain known native file postimages in an ordinary folder, without inventorying it.
 
     Called only after successful writes. Capture cannot undo those effects, so a
@@ -967,8 +891,7 @@ def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, 
             unavailable.append(f"{relative}: {type(exc).__name__}: {exc}")
     notes = ([f"{source_tool}: Git ignores these written paths, so no workspace patch carries them; their bytes are "
               "retained here. Files are on disk but NOT committed."] if git_root else
-             [f"{source_tool}: changes are already on disk in the selected folder; no separate patch apply is needed."]
-             if include_preamble else [])
+             [f"{source_tool}: changes are already on disk in the selected folder; no separate patch apply is needed."])
     if captured:
         notes.append("Retained file outputs: " + "; ".join(captured))
     if removed:

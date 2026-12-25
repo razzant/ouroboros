@@ -39,7 +39,7 @@ def native_guard(monkeypatch):
     for name in ("__init__", "terminate", "kill", "send_signal"):
         block(subprocess.Popen, name)
     process_names = ("terminate_job", "request_process_tree_kill", "kill_process_tree", "force_kill_pid",
-                     "kill_process_on_port", "kill_pid_tree", "terminate_process_group_id", "kill_process_group_id",
+                     "kill_pid_tree", "terminate_process_group_id", "kill_process_group_id",
                      "terminate_process_tree", "signal_pid", "deliver_signal", "open_path_external",
                      "request_native_attention", "inheritable_self_handle", "await_process_handle")
     for name in process_names:

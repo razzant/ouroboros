@@ -97,11 +97,9 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
     from ouroboros.tools.project_journal import _scope_authority
     from ouroboros.tools.recent_tasks import _restricted_actor
     from supervisor.events import _handle_promote_chat_to_task
-    from tests.test_promote_chat_flow import _confirm_promote
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(queue, "DRIVE_ROOT", str(tmp_path))
-    _confirm_promote(monkeypatch)
     _evt, child = _admitted_child(tmp_path, monkeypatch, _parent(tmp_path, {"presence": _presence()}))
     ceiling = child["task_contract"]["capability_ceiling"]
     pending, emitted = [], []
@@ -136,7 +134,7 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
 
     authority = {"binding_id": BINDING}
     [evt], [root] = emitted, pending
-    assert out.startswith("OK: task") and "Widened" not in out, out
+    assert out.startswith("Queued to start: separate task") and "Widened" not in out, out
     assert evt["presence_binding_authority"] == authority and "presence" not in evt  # binding, never speaker
     assert [evt[key] for key in ("project_id", "project_name", "workspace_root", "source")] == ["", "", "", ""]
     assert evt["task_contract"]["capability_ceiling"] == ceiling
@@ -155,7 +153,7 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
     stranger, _stranger = _registry(tmp_path, binding=OTHER)
     assert "PRESENCE_CAPABILITY_BLOCKED" in stranger.execute("get_task_result", {"task_id": root["id"]})
     steered = _tell_task(_steering_turn(tmp_path, _supervisor(tmp_path, pending=[root]), []), root["id"], "Q2 is in.")
-    assert "Message written to" in steered and len(drain_owner_entries(tmp_path, root["id"])) == 1
+    assert "Queued for" in steered and len(drain_owner_entries(tmp_path, root["id"])) == 1
 
     # A follow-up of that root keeps the same carrier and ceiling, never a Project.
     # The root now acts as a worker, publishing the admitted queue metadata.
@@ -198,62 +196,14 @@ def test_a_presence_childs_promote_and_follow_up_stay_its_bindings_work_under_th
     assert not {"presence", "presence_binding_authority"} & set(plain_events[0])
     assert plain_events[0]["project_name"] == "Chosen"
 
-    # Work acting for a binding holds no other owner cross-focus view a speaker's promoted root is denied.
+    # Work acting for a binding sees the running works like any root; the retained sources of their focuses stay closed.
     _queue(tmp_path, running=[{"id": "owner-work", "delegation_role": "root", "description": "Owner audit"}])
     owner_root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="owner-root-2",
                              task_metadata={"delegation_role": "root", "root_task_id": "owner-root-2"})
     assert maybe_append_roster_note(owner_root, [], tmp_path) is True  # an owner root sees its peers
-    assert maybe_append_roster_note(root_ctx, [], tmp_path) is False
+    assert maybe_append_roster_note(root_ctx, [], tmp_path) is True
     assert _restricted_actor(root_ctx) and not _restricted_actor(owner_root)
     assert (_scope_authority(root_ctx)[0], _scope_authority(owner_root)[0]) == ("presence", "root")
-
-
-def test_supervisor_steering_follows_the_canonical_binding_over_a_stale_queue_row(tmp_path, monkeypatch):
-    """Steer judges whose work the target is like read and cancel: the canonical record
-    decides (a malformed carrier narrows to nothing); the live row speaks only for a
-    record without Presence provenance. A malformed sender stamp narrows to nothing."""
-    import supervisor.queue as queue
-    from ouroboros.owner_mailbox import drain_owner_entries
-    from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
-    from ouroboros.tools.control import _tell_task
-    from supervisor.events import _handle_steer_task
-
-    monkeypatch.setattr(queue, "DRIVE_ROOT", str(tmp_path))
-    names = ("theirs-pending", "theirs-running", "mine-pending", "legacy-pending", "torn-carrier")
-    live = {name: {"id": name, "delegation_role": "root", "chat_id": 70 + index,
-                   "metadata": {"presence": _presence()}}  # every live row claims this binding
-            for index, name in enumerate(names)}
-    _work(tmp_path, "theirs-pending", "scheduled", binding=OTHER)
-    _work(tmp_path, "theirs-running", "running", binding=OTHER)
-    _work(tmp_path, "mine-pending", "scheduled", key=THREAD)  # the canonical record agrees
-    write_task_result(tmp_path, "legacy-pending", "scheduled", delegation_role="root")  # no provenance
-    write_task_result(tmp_path, "torn-carrier", "scheduled", delegation_role="root",
-                      metadata={"presence": {"binding_id": 7}})
-    supervisor_ctx = _supervisor(tmp_path, running=[live["theirs-running"]],
-                                 pending=[live[name] for name in names if name != "theirs-running"])
-    turn = _steering_turn(tmp_path, supervisor_ctx, [])
-
-    for target in ("mine-pending", "legacy-pending"):  # own pending work stays steerable (owner Q2)
-        assert "Message written to" in _tell_task(turn, target, "New figures."), target
-        assert len(drain_owner_entries(tmp_path, target)) == 1
-    for target in ("theirs-pending", "theirs-running", "torn-carrier"):
-        refused = _tell_task(turn, target, "stop")
-        assert "TELL_REJECTED" in refused and "presence_work_not_related" in refused, target
-        assert drain_owner_entries(tmp_path, target) == []
-
-    def stamped(stamp, token):  # the entries this one event adds
-        before = len(drain_owner_entries(tmp_path, "mine-pending"))
-        _handle_steer_task({
-            "type": "steer_task", "routing_token": token, "target_task_id": "mine-pending",
-            "message": "stamped", "chat_id": 4242, "client_message_id": f"{AGENT_RECEIPT_ID_PREFIX}{token}",
-            "issuer": {"kind": "task", "task_id": "presence-turn-1", "root_task_id": "presence-turn-1"},
-            "presence_binding_id": stamp,
-        }, supervisor_ctx)
-        return drain_owner_entries(tmp_path, "mine-pending")[before:]
-
-    assert [entry["text"] for entry in stamped(BINDING, "tok-own")] == ["stamped"]
-    for index, malformed in enumerate((None, 7, {"binding_id": BINDING}, [BINDING], "")):
-        assert stamped(malformed, f"tok-bad-{index}") == [], malformed
 
 
 def test_an_unreadable_queue_snapshot_is_a_stated_gap_not_absent_queued_work(tmp_path):

@@ -14,7 +14,6 @@ from pathlib import Path
 
 from devtools.benchmarks.common import model_slots, server_runner
 from ouroboros.deployment_policy import POLICY_ENV
-from ouroboros.net_transport import MODEL_PROXY_REQUIRED_ENV
 from ouroboros.node_runtime import CARRIED_NODE_ENV
 from ouroboros.process_containment import process_group_has_live_members
 from ouroboros.settings_defaults import FINALIZATION_GRACE_DEFAULT_SEC
@@ -76,10 +75,13 @@ def settings_for(model: policy.Model, servers: list[dict], *, time_left: float |
         left = max(0.0, time_left)
         overrides[GRACE_KEY] = int(left - time_share(left, FINALIZATION_GRACE_DEFAULT_SEC))
     model_slots.fixed_model_actor_snapshot(
-        model.route, review_slots=1, review_effort=model.effort, target=overrides,
+        model.route, review_slots=1, review_effort=model.effort,
+        review_delivery=model_slots.CLEANROOM_REVIEW_DELIVERY, target=overrides,
     )
     settings = server_runner.build_isolated_settings({}, include_claude_sdk_defaults=False, **overrides)
-    actor = model_slots.runtime_actor_snapshot(settings, expected_model=model.route)
+    actor = model_slots.runtime_actor_snapshot(
+        settings, expected_model=model.route, review_delivery=model_slots.CLEANROOM_REVIEW_DELIVERY,
+    )
     grants = server_runner.isolated_credential_grants(settings, include_claude_sdk_defaults=False)
     compatible = {
         "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",
@@ -155,7 +157,6 @@ class TrialServer(server_runner.IsolatedServer):
             **git_environment(self.clone),
             "OUROBOROS_SUBAGENT_WORKTREE_ROOT": str(self.trial_root / "worktrees"),
             "OUROBOROS_SUBAGENT_PROJECTS_ROOT": str(self.trial_root / "projects"),
-            MODEL_PROXY_REQUIRED_ENV: "1",
             POLICY_ENV: str(self.clone.parent / "deployment.json"),
             CARRIED_NODE_ENV: str(self.node),
         })

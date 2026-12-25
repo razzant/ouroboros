@@ -485,15 +485,15 @@ def test_failed_health_update_returns_persisted_evidence_without_erasing_it(tmp_
     before = path.read_bytes()
     attempted = []
     if fault == "worker_cannot_read":
-        read = utils.read_json_dict
+        read = utils.read_json_strict
 
-        def refuse_read(selected):
+        def refuse_read(selected, **kwargs):
             if selected == path:
                 attempted.append(None)
-                return None
-            return read(selected)
+                raise OSError("the worker may not open it")
+            return read(selected, **kwargs)
 
-        monkeypatch.setattr(utils, "read_json_dict", refuse_read)
+        monkeypatch.setattr(utils, "read_json_strict", refuse_read)
     else:
         write = utils.atomic_write_json
 

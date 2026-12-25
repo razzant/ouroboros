@@ -162,7 +162,8 @@ class TestAliasProducerFanOutSweep:
     physical usage-ledger rows, llm/usage observability events (converted to
     the honest name at the /api/logs projection boundary on replay),
     review/evidence receipt schemas, evolution checkpoint records, custody
-    settlement events, reflection/consciousness records. ``outcomes.py``
+    settlement events, reflection/consciousness records, and the PluginAPI
+    ``ask_model`` answer (a plugin contract of its own). ``outcomes.py``
     (loop-outcome usage snapshot) and the subagent envelope are deliberately
     GONE from this list (fix-round-2), and the evolution campaign HISTORY
     row producer is gone since fix-round-3 (it reaches /api/state, so it
@@ -185,7 +186,7 @@ class TestAliasProducerFanOutSweep:
         ("ouroboros/openrouter_cost.py", "cost_usd", "parse_generation_receipt"): ("private provider-price receipt, never a gateway cost projection", 1),
         ("ouroboros/terminal_cost_reconciliation.py", "cost_usd", "reconcile_abandoned_usage"): ("existing ledger settlement call for the original recovered model operation", 1),
         ("ouroboros/usage_accounting.py", "cost_usd", "_terminalize_failed_attempt"): ("ledger-only settlements for a processing refusal, a priced receipt, or a proved router rejection; a measured failure frame passes no reported amount to the ledger for a possible non-final estimate", 4),
-        ("ouroboros/usage_accounting.py", "cost_usd", "_account_response"): ("ledger settlement call shared by sync and async received responses", 1),
+        ("ouroboros/usage_accounting.py", "cost_usd", "_account_response"): ("ledger settlement call of a received response", 1),
         ("ouroboros/_usage_settlement.py", "cost_usd", "settlement_fields"): ("ledger settlement fields shared by text responses (usage_accounting) and live responses (live_usage)", 1),
         ("ouroboros/_usage_settlement.py", "cost_usd", "yielded_settlement"): ("ledger settlement fields of a send the host cut to give a local engine to a turn the owner awaits (usage_accounting._terminalize_failed_attempt writes them as the attempt row)", 1),
         ("ouroboros/live_usage.py", "cost_usd", "settle_live_response"): ("ledger settlement call for a priced live (voice) response", 1),
@@ -233,6 +234,9 @@ class TestAliasProducerFanOutSweep:
         # the campaign HISTORY row producer left this list in fix-round-3)
         ("ouroboros/evolution_checkpoints.py", "cost_usd", "build_solve_capability_digest"): ("evolution capability digest", 1),
         ("ouroboros/evolution_checkpoints.py", "cost_usd", "append_evolution_checkpoint"): ("evolution checkpoint records", 1),
+        # the answer PluginAPI 2.8 ask_model hands the calling extension (contracts/plugin_api.py names usage.cost_usd);
+        # the send itself settles the money on the usage ledger, and no gateway projection reads this dict
+        ("ouroboros/extension_routing.py", "cost_usd", "_answer"): ("PluginAPI ask_model usage returned to the calling extension", 1),
         # custody settlement events
         ("ouroboros/delegate_collection.py", "cost_usd", "record_terminal_money"): ("custody SETTLED event row; the peer-billed row stamps cost_usd=None (booked by the receiving Ouroboros, never zero)", 2),
         ("ouroboros/delegate_custody_usage.py", "cost_usd", "disclosed_cost"): ("one delegated run's disclosed cash facts, read field by field by the ledger session writer, custody collection, review session usage and the delegate terminal evidence row; never a gateway cost projection", 1),

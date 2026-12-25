@@ -1,5 +1,6 @@
 import { fmt } from './i18n.js';
 import { pageNoticesHeld, releasePendingArrival, showToast, watchPageNoticesHeld } from './toast.js';
+import { modalSurfaces } from './ui_helpers.js';
 
 /** The one toast of a press whose check Git answered and Ouroboros could not save. It speaks from that press's own
  * answer, or from the refusal that followed it, and names it as this check's finding: the surfaces keep showing the
@@ -10,7 +11,7 @@ export function sayUnsavedCheck(answer, then = '') {
         ? fmt('This check found update {version} but could not save it. The last saved check stays shown.',
             { version: name && sha ? `${name} (${sha})` : name || sha })
         : fmt('This check found no newer update but could not save it. The last saved check stays shown.');
-    showToast(then ? `${found} ${then}` : found, 'warn', { ttl: 15000 });
+    showToast(then ? `${found} ${then}` : found, 'warn', { ttl: 15000, translate: false });  // both sentences are said above, a commit and a task in them
 }
 
 // Arrival toast memory (owner 8.12): the builds this browser announced, one record in IndexedDB shared by its
@@ -25,7 +26,7 @@ export const UPDATE_TOAST_DB = 'ouroboros.update-toast';
 export const UPDATE_TOAST_STORE = 'arrivals';
 export const UPDATE_TOAST_SEEN_KEY = 'ouroboros.update-toast-seen';
 const SUPPORTED_CHANNELS = ['stable', 'qa', 'development'];
-const NOTHING_SEEN = () => ({ seen: [], channels: {} });
+const NOTHING_SEEN = { seen: [], channels: {} };
 const UPDATE_TOAST_SEEN_LIMIT = 32;
 
 // The record is one object: `seen`, a bounded list of announced target SHAs, and `channels`, a constant-size map of each
@@ -34,7 +35,7 @@ const UPDATE_TOAST_SEEN_LIMIT = 32;
 function readSeenRecord(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.seen)
         || !raw.channels || typeof raw.channels !== 'object' || Array.isArray(raw.channels)) {
-        return NOTHING_SEEN();
+        return NOTHING_SEEN;
     }
     const channels = {};
     for (const name of SUPPORTED_CHANNELS) {
@@ -79,7 +80,7 @@ function openRecordStore() {
 function withRecord(decide) {
     let decided = false;
     const once = (record) => { if (decided) return null; decided = true; return decide(record); };
-    const alone = () => void once(NOTHING_SEEN());
+    const alone = () => void once(NOTHING_SEEN);
     openRecordStore().then((db) => {
         if (!db) return alone();
         try {
@@ -103,18 +104,34 @@ const documentVisible = () => {
     return !d || (d.hidden !== true && (typeof d.visibilityState !== 'string' || d.visibilityState === 'visible'));
 };
 
+let hearUpdatesPage = null;  // this window's announcement
+
+/**
+ * The Updates page's word that what it has on screen under either list may have changed (updates.js). `offer()` gives
+ * null while away, otherwise the current paint's `{ target, channel }` of the enabled Update, or `{}` if there is none.
+ * `measure()` checks whether Update is reachable where it stands; only an unannounced offer in a visible tab needs it.
+ * `watch(sight)` observes what could show that offer; `watch(null)` ends the wait. Opening the page dismisses its arrival
+ * toast. An offer seen here is announced; a build the page did not show is still due once the page is left.
+ */
+export function updatesPageShows(page) { hearUpdatesPage?.(page); }
+
 /**
  * One-time per-build arrival announcement for one window. A hidden tab, or one whose page notice column waits under a
  * blocking surface, an open room sheet, or a retained overflowing notice (`toast.js`), mounts and claims nothing: it
- * keeps `toast.js`'s hold watch armed while deferred and re-evaluates on `visibilitychange` or `ouro:toast-held`. Only a
- * toast that visibly mounts records the claim, inside the record's transaction (`withRecord`).
+ * keeps `toast.js`'s hold watch armed while deferred and re-evaluates on `visibilitychange` or `ouro:toast-held`. A build
+ * is recorded when its toast visibly mounts, inside the record's transaction (`withRecord`), or when the open Updates page
+ * shows its offer with nothing blocking the page (`yieldToPage`), never for being known or painted alone.
  */
 export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
+    // A queued transaction can read a full record from before this page showed a build. Keep the last shared
+    // reading and the page's recent decisions separately bounded, so reading one cannot evict the other.
     const seenTargets = new Set();
     const seenChannels = new Map();
+    let lastShared = NOTHING_SEEN;
     let updateToast = null, updateToastTarget = '', wantedTarget = '', claimingTarget = '';
     let wantedChannel = '', wantedHead = '', wantedRunning = '';
     let stopHoldWatch = null, disposed = false, associating = '';
+    let updatesPage = null;
 
     const isLiveToast = (t) => Boolean(t?.isConnected && !t.classList?.contains?.('is-hiding'));
     const holdsFocus = (t) => isLiveToast(t) && Boolean(t?.contains?.(globalThis.document?.activeElement));
@@ -129,10 +146,18 @@ export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
         };
         if (typeof queueMicrotask === 'function') queueMicrotask(land); else Promise.resolve().then(land);
     };
-    const canAnnounce = () => documentVisible() && !pageNoticesHeld();
+    const pageOffer = () => updatesPage?.offer();
+    const canAnnounce = () => documentVisible() && !pageOffer() && !pageNoticesHeld();
     const releaseHoldWatch = () => { stopHoldWatch?.(); stopHoldWatch = null; };
     const clearUpdateToast = () => { updateToast?.dispose?.(); updateToast = null; updateToastTarget = ''; };
-    const hasSeen = (sha) => Boolean(sha) && (seenTargets.has(sha) || [...seenChannels.values()].includes(sha));
+    const hasSeen = (sha) => Boolean(sha) && (seenTargets.has(sha) || lastShared.seen.includes(sha)
+        || [...seenChannels.values()].includes(sha) || Object.values(lastShared.channels).includes(sha));
+    const pageWaits = (target) => Boolean(target) && documentVisible() && !hasSeen(target);
+    const tookRecord = (record) => {
+        if (record === NOTHING_SEEN) return;
+        lastShared = record;
+        if (!pageWaits(pageOffer()?.target)) updatesPage?.watch(null);
+    };
     const sameContext = (channel, head, running) => (!channel || !wantedChannel || channel === wantedChannel)
         && (!head || !wantedHead || head === wantedHead)
         && (!running || !wantedRunning || running === wantedRunning);
@@ -144,14 +169,9 @@ export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
         while (seenTargets.size > UPDATE_TOAST_SEEN_LIMIT) seenTargets.delete(seenTargets.values().next().value);
         if (SUPPORTED_CHANNELS.includes(channel)) seenChannels.set(channel, sha);
     }
-    const syncLocal = (record) => {
-        record.seen.forEach((sha) => rememberLocal(sha));
-        for (const [name, sha] of Object.entries(record.channels)) seenChannels.set(name, sha);
-    };
-
     function syncHoldWatch() {
-        const pending = !disposed && Boolean(wantedTarget) && !hasSeen(wantedTarget)
-            && !(isLiveToast(updateToast) && updateToastTarget === wantedTarget);
+        const pending = !disposed && documentVisible() && wantedTarget && !hasSeen(wantedTarget)
+            && !(isLiveToast(updateToast) && updateToastTarget === wantedTarget) && !pageOffer();
         if (pending && pageNoticesHeld()) stopHoldWatch ??= watchPageNoticesHeld();
         else releaseHoldWatch();
         // A wait for room in the column (toast.js) is this arrival's alone: it ends once nothing is pending here.
@@ -205,12 +225,12 @@ export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
         const key = `${channel} ${target}`;
         // Already this page's last reading of the record, or that same association waits for its transaction: nothing
         // to start on every repeated read.
-        if (seenChannels.get(channel) === target || associating === key) return;
+        if ((seenChannels.get(channel) ?? lastShared.channels[channel]) === target || associating === key) return;
         associating = key;
         withRecord((record) => {
             if (associating === key) associating = '';
             if (disposed || wantedTarget !== target || wantedChannel !== channel) return null;
-            syncLocal(record);
+            tookRecord(record);
             seenChannels.set(channel, target);
             return record.channels[channel] === target ? null
                 : { seen: record.seen, channels: { ...record.channels, [channel]: target } };
@@ -224,12 +244,13 @@ export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
         const channel = wantedChannel;
         try {
             if (disposed || wantedTarget !== target) return null;
-            syncLocal(record);
+            tookRecord(record);
             if (hasSeen(target)) {
                 yieldToClaimed(target);
-                if (!SUPPORTED_CHANNELS.includes(channel) || record.channels[channel] === target) return null;
+                if (!SUPPORTED_CHANNELS.includes(channel)) return null;
                 seenChannels.set(channel, target);
-                return { seen: record.seen, channels: { ...record.channels, [channel]: target } };
+                return record.channels[channel] === target ? null
+                    : { seen: record.seen, channels: { ...record.channels, [channel]: target } };
             }
             if (!canAnnounce() || !showUpdateToast(target)) return null;
             rememberLocal(target, channel);
@@ -270,10 +291,35 @@ export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
         syncHoldWatch();
     }
 
+    // The open page retires this window's toast at once (one already leaving keeps its motion). Its offer counts only where
+    // it can be seen. A modal blocks Update without any hit test; we watch the modal itself, since closing it need not
+    // release a notice column that also waits for room. A counted build is remembered at once, so a claim still waiting
+    // for its transaction finds it even when the page is left first, and is recorded for other windows and a reload.
+    function yieldToPage() {
+        const shown = pageOffer();
+        if (shown && isLiveToast(updateToast)) retireUpdateToast();
+        const { target, channel } = shown || {};
+        if (!pageWaits(target)) return void updatesPage?.watch(null);
+        const covers = modalSurfaces(globalThis.document);
+        const sight = covers.length ? { covers } : updatesPage.measure();
+        if (!sight.visible) return void updatesPage.watch(sight);
+        updatesPage.watch(null);
+        rememberLocal(target, channel);
+        withRecord((record) => withSeen(record, target, channel));
+    }
+
     const onOpportunity = (event) => {
-        if (disposed || !wantedTarget || event?.detail?.held === true) return;
-        sync(wantedTarget, { channel: wantedChannel, head: wantedHead, running: wantedRunning });
+        if (disposed || event?.detail?.held === true) return;
+        yieldToPage();
+        if (wantedTarget) sync(wantedTarget, { channel: wantedChannel, head: wantedHead, running: wantedRunning });
+        else if (stopHoldWatch) syncHoldWatch();
     };
+    const onPage = (page) => {
+        if (updatesPage !== page) updatesPage?.watch(null);
+        updatesPage = page;
+        onOpportunity();
+    };
+    hearUpdatesPage = onPage;
     globalThis.document?.addEventListener?.('visibilitychange', onOpportunity);
     globalThis.window?.addEventListener?.('ouro:toast-held', onOpportunity);
 
@@ -288,6 +334,9 @@ export function createUpdateAnnouncement({ openUpdates, onRetireFocus } = {}) {
             claimingTarget = '';
             releaseHoldWatch();
             releasePendingArrival();
+            if (hearUpdatesPage === onPage) hearUpdatesPage = null;
+            updatesPage?.watch(null);
+            updatesPage = null;
             globalThis.document?.removeEventListener?.('visibilitychange', onOpportunity);
             globalThis.window?.removeEventListener?.('ouro:toast-held', onOpportunity);
             clearUpdateToast();

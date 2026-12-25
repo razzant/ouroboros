@@ -13,6 +13,16 @@ class ReplyExcerpt(TypedDict):
     start_utf16: int
 
 
+PeerLetterReplyPart = Literal["letter", "question", "answered", "answer"]
+
+
+class PeerLetterReplySelection(TypedDict):
+    """A whole part of a sender-side letter card. The Web acceptance resolves both fields in the sending room."""
+
+    row_address: str
+    letter_part: PeerLetterReplyPart
+
+
 class ChatInbound(TypedDict):
     """Inbound WS chat message. ``type`` and ``content`` are required."""
 
@@ -26,7 +36,7 @@ class ChatInbound(TypedDict):
     chat_id: NotRequired[int]
     project_id: NotRequired[str]
     reply_excerpt: NotRequired[ReplyExcerpt]
-    reply_to: NotRequired[str]  # Host resolves the selected row/card at acceptance.
+    reply_to: NotRequired[Union[str, PeerLetterReplySelection]]  # Host resolves the selected row/card at acceptance.
     # raw surface observables at send time; client_surface.normalize_client_surface keeps their closed key set
     client_surface: NotRequired[dict]
     # The data-profile scope the serving document proves (server_web.data_profile_scope digest, stamped as the
@@ -64,7 +74,11 @@ class ChatReplyReference(TypedDict, total=False):
     """A ``reference_from_row`` reference as the host resolved it; an unresolved one has the base form
     ``{address, unresolved: true}``, and a browser ``task:`` address without a card also keeps ``work_task_id: ""``."""
     address: str
+    row_address: str  # physical progress row for a peer_letter reference; its part key is not a reader address
     row_sha256: str  # full digest of a resolved row; older references only carry the display address
+    letter_part: PeerLetterReplyPart
+    letter_id: str
+    question_id: str  # question/answered parts only
     chat_id: int
     role: Literal["user", "assistant", "system"]
     quote_role: Literal["user"]  # ink of the owner's recorded card answer on its System row

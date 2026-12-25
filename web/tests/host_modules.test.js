@@ -6,6 +6,7 @@
 // (`pageModuleCases`): one per contribution and revision, followed by the facts listeners as it comes and goes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { applyPayload, pendingMisses, tx } from '../modules/i18n.js';
 import { createContributionsStore } from '../modules/contributions.js';
 import { createHolds, HOLDS_KEY } from '../modules/holds.js';
 import { createHostModules, originFacts, pageModuleCases } from '../modules/host_modules.js';
@@ -98,7 +99,7 @@ test('a live page module mounts with exactly the versioned context and is let go
     } } } });
     assert.deepEqual(h.imported, [voice.render.url], 'only render.kind host runs page code');
     const [ctx] = seen;
-    assert.deepEqual(Object.keys(ctx).sort(), ['api', 'draft', 'key', 'notice', 'origin', 'providers', 'signal', 'skill', 'theme'],
+    assert.deepEqual(Object.keys(ctx).sort(), ['api', 'draft', 'key', 'notice', 'origin', 'providers', 'signal', 'skill', 'style', 'theme'],
         'nothing else: no composer, no feed, no stubs');
     assert.equal(Object.isFrozen(ctx), true);
     assert.deepEqual([ctx.api, ctx.skill, ctx.key], [1, 'device_voice', 'device_voice:tts']);
@@ -126,6 +127,39 @@ test('a live page module mounts with exactly the versioned context and is let go
     assert.equal(heard, 1);
     assert.equal(ctx.draft.insert('late'), false, 'a disposed module can no longer write');
     assert.deepEqual(h.drafts, ['Read this to me']);
+});
+
+// A look is a skill's own stylesheet (owner 22.12.2026): no edit of the core, and nothing left behind.
+test('a page module\'s stylesheet is on the page with it and gone with it; only a file of its own that loads goes there', async () => {
+    const own = 'http://127.0.0.1:8765/api/extensions/my-look/ui/r1/ui/look.css';
+    const look = async (path, { loads = true, leave = null, before = null } = {}) => {
+        const item = hostItem('my-look:look'), sheets = [], seen = [];
+        const h = await setup({ items: [item], start: false, modules: { [item.render.url]: { async mount(ctx) {
+            await before?.(h);
+            await ctx.style(path).catch((error) => { seen.push(error.message); throw error; });
+            seen.push(sheets.map((node) => [node.rel, node.href]));
+        } } } });
+        Object.assign(h.doc, { createElement: () => { const node = { remove: () => sheets.splice(sheets.indexOf(node), 1) }; return node; },
+            head: { append(node) { sheets.push(node); if (loads !== null) setTimeout(() => (loads ? node.onload() : node.onerror())); } } });
+        h.runtime.start();
+        await tick(5);
+        await leave?.(h);
+        return { seen, left: sheets.length, notices: h.notices.map(({ text }) => text) };
+    };
+    for (const leave of [(h) => h.publish([]), (h) => h.win.emit('ouro:panic')]) {
+        assert.deepEqual(await look('./look.css', { leave }), { seen: [[['stylesheet', own]]], left: 0, notices: [] });
+    }
+    assert.equal((await look('./look.css')).left, 1, 'it stays while the module does');
+    // Off while the sheet loads or before it is asked for: the module's start ends, with no sheet and no fault of the skill.
+    for (const when of ['leave', 'before']) {
+        assert.deepEqual(await look('./look.css', { loads: null, [when]: (h) => h.publish([]) }), { seen: ['the module was let go'], left: 0, notices: [] }, when);
+    }
+    for (const [path, loads, reason] of [['./look.css', false, 'did not load'], ['../plugin.css', true, 'is not a file of this skill'],
+        [`${'../'.repeat(2)}r0/ui/look.css`, true, 'is not a file of this skill'], ['https://example.com/x.css', true, 'is not a file of this skill']]) {
+        const { left, notices } = await look(path, { loads });
+        assert.deepEqual([left, notices.length], [0, 1], path);
+        assert.ok(notices[0].includes(reason), notices[0]);
+    }
 });
 
 test('page-module facts stay observable after a producer failure', async () => {
@@ -445,4 +479,14 @@ test('origin facts', () => {
     assert.deepEqual(originFacts({ location: { hostname: 'ouro.localhost' }, isSecureContext: true }), { secure: true, loopback: true });
     assert.deepEqual(originFacts({ location: { hostname: '192.168.1.20' }, isSecureContext: false }), { secure: false, loopback: false });
     assert.deepEqual(originFacts({ location: { hostname: '[::1]' } }), { secure: false, loopback: true });
+});
+
+test('a module’s own words in a notice stand as written beside its skill’s name, and neither is asked of the translator', async (t) => {
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { Settings: { text: 'Настройки' } } });
+    t.after(() => applyPayload({ language: '', english: true, revision: 0, entries: {} }));
+    const item = hostItem('quill:look', { skill_label: 'Settings', label: 'Settings' });
+    const h = await setup({ items: [item], modules: { [item.render.url]: { mount(ctx) { ctx.notice('quill has no voices'); throw new Error('quill broke'); } } } });
+    await tick();
+    assert.deepEqual(h.notices.map(({ text }) => tx(text)), ['Settings: quill has no voices', 'Settings stopped working: quill broke. It stays off until you reload or update the skill.']);
+    assert.deepEqual(pendingMisses(), ['{name} stopped working: {reason}. It stays off until you reload or update the skill.']);
 });

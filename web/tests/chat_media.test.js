@@ -5,9 +5,11 @@ import test from 'node:test';
 import { documentMessageKey } from '../modules/chat_activity.js';
 import { bindComposerFileTargets, decorateContactSource, fileNames, linksMessageHtml, safeHttpUrl, signInPlace } from '../modules/chat_media.js';
 import { createComposerAttachments } from '../modules/chat_attachments.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { SHELL_ICONS, fluentIcon } from '../modules/page_icons.js';
 import { uploadView } from './helpers/attachment_views.js';
 import { NodeStub, fixture } from './helpers/media_dom.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 // Message Copy's brief outcome: the set's tick or cross at Copy's size, then Copy again.
 const COPIED = fluentIcon('checkmark', 14, 'regular');
@@ -39,6 +41,34 @@ test('a sign-in place is a button to the skill in Extensions, never an address',
     assert.deepEqual(signInPlace('skill-sign-in/calendar.team/_work'), { skill: 'calendar.team', service: '_work' });
     for (const bad of ['skill-sign-in/calendar', 'https://example.com', 'skill-sign-in/.hidden/google', 'skill-sign-in/calendar/Google']) {
         assert.equal(signInPlace(bad), null, bad);
+    }
+});
+
+test('an MCP server place is a button to that server\'s page in Extensions; its press posts nothing', async () => {
+    const fx = fixture({ formatMsgTime: () => ({ short: '15:18', full: '19 Oct 2026, 15:18' }) });
+    const [opened, fetched, priorFetch] = [[], [], globalThis.fetch];
+    globalThis.fetch = async (...args) => { fetched.push(args); throw new Error('no network here'); };
+    globalThis.window.dispatchEvent = (event) => { opened.push([event.type, event.detail]); return true; };
+    try {
+        const msg = { type: 'links', role: 'assistant', title: 'Notes stopped answering', actions: [
+            { label: 'Open the Notes server', place: 'mcp-server/notes' },
+            { label: 'Too long', place: `mcp-server/${'a'.repeat(25)}` },
+            { label: 'Upper case', place: 'mcp-server/Notes' },
+            { label: 'Nested', place: 'mcp-server/notes/extra' },
+        ] };
+        assert.match(linksMessageHtml(msg), /<a class="chat-link-button" href="#skills" data-mcp-server-place="notes">Open the Notes server<\/a>/);
+        assert.doesNotMatch(linksMessageHtml(msg), /Too long|Upper case|Nested/, 'only a canonical server ID of at most 24 characters');
+        const bubble = fx.controller.buildLinksMessage(msg);
+        const link = bubble.querySelector('[data-mcp-server-place]');
+        let prevented = false;
+        for (const listener of link.listeners.get('click')) await listener({ currentTarget: link, preventDefault: () => { prevented = true; } });
+        assert.equal(prevented, true, 'the address #skills is not followed');
+        assert.deepEqual(opened, [['ouro:open-skills', { path: 'tools/notes', opener: link }]], 'the server\'s page, with Back to the press');
+        assert.deepEqual(fetched, [], 'opening the page starts no sign-in and sends nothing');
+    } finally {
+        globalThis.fetch = priorFetch;
+        fx.controller.destroy();
+        fx.restore?.();
     }
 });
 
@@ -434,6 +464,27 @@ test('rejected clipboard writeText falls back to textarea copy', async () => {
     }
 });
 
+test('Copy from the menu of a message that stands as a line says aloud what its hidden button cannot show', async () => {
+    const fx = fixture();
+    const stack = new NodeStub('div', fx.tracker);
+    try {
+        Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async () => {} } } });
+        globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+        const bubble = new NodeStub('div', fx.tracker), button = fx.controller.attachCopyControl(bubble, 'raw message');
+        await button.click();
+        bubble.classList.add('is-folded');  // a long answer folded to its first lines (project_answer.js) keeps its button
+        await button.click();
+        assert.equal(stack.children.length, 0, 'a drawn button shows its own tick');
+        bubble.classList.add('chat-earlier');
+        await button.click();
+        assert.equal(stack.children.length, 1);
+        assert.ok(stack.children[0].classList.contains('toast-ok'), stack.children[0].className);
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
 test('a write the API settled copies once and never opens the selection fallback', async () => {
     const fx = fixture();
     try {
@@ -688,14 +739,22 @@ test('live gallery items adopt separate history identities and older photos do n
     }
 });
 
-test('media host-bridge calls prefer the compat URL while the browser keeps the canonical one', async () => {
+// The page's notices of one media fixture: a stack its document finds.
+function noticesOf(fx) {
+    const stack = new NodeStub('div', fx.tracker);
+    globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+    return () => stack.children.map((toast) => toast.querySelector('.toast-words').textContent);
+}
+
+test('media host-bridge calls prefer the compat URL while the browser keeps the canonical one; the app says what it saved', async () => {
     const fx = fixture();
+    const notices = noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
             download_file_to_downloads: async (url, name, external) => {
                 bridged.push([url, name, external]);
-                return { ok: true };
+                return { ok: true, path: '/home/o/Downloads/image-1.png' };
             },
         },
     };
@@ -714,6 +773,24 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
         assert.ok(photo.innerHTML.includes(`src="${canonical}"`), photo.innerHTML);
         await photo.querySelector('[data-photo-action="download"]').click();
         assert.deepEqual(bridged, [[compat, 'image.png', false]]);
+        assert.deepEqual(notices(), ['Saved to Downloads: image-1.png'], 'by the name the file took');
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
+test('the file dialog hands over the notice of earlier changes whole, with the way to the copy', async () => {
+    const fx = fixture();
+    const stack = new NodeStub('div', fx.tracker);
+    globalThis.document.getElementById = (id) => (id === 'toast-stack' ? stack : null);
+    globalThis.window.pywebview = { api: { show_file() {}, open_file_with_default_app: async () => ({ ok: true, edited: true, path: '/data/r/r.pdf' }) } };
+    try {
+        const card = fx.controller.buildDocumentBubble({ type: 'document', role: 'assistant', task_id: 't', filename: 'r.pdf', mime: 'application/pdf', download_url: '/api/tasks/t/artifacts/r.pdf' });
+        await card.querySelector('.chat-file-card').click();
+        await globalThis.document.body.querySelector('.chat-file-dialog').querySelector('[data-file-action="open"]').click();
+        await new Promise((next) => setTimeout(next, 0));
+        assert.deepEqual(stack.children.map((toast) => toast.querySelector('.toast-action')?.textContent), ['Show file']);
     } finally {
         fx.controller.destroy();
         fx.restore();
@@ -722,6 +799,7 @@ test('media host-bridge calls prefer the compat URL while the browser keeps the 
 
 test('a media frame without a compat URL still reaches the bridge on the canonical route', async () => {
     const fx = fixture();
+    noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
@@ -743,6 +821,7 @@ test('a media frame without a compat URL still reaches the bridge on the canonic
 
 test('a compat URL that is not the files-download form is rejected, not trusted', async () => {
     const fx = fixture();
+    noticesOf(fx);
     const bridged = [];
     globalThis.window.pywebview = {
         api: {
@@ -1009,6 +1088,9 @@ test('a late HEAD answer for a retired message wires nothing: the fallback ends 
     }
 });
 
+// A language is applied while no page is mounted: this fixture's document is no page the overlay could walk.
+const withoutPage = (apply) => { const page = globalThis.document; globalThis.document = undefined; try { apply(); } finally { globalThis.document = page; } };
+
 // A staged file's remove control as the markup draws it: the shared round button (ui.css .ui-icon-button) holding the
 // shared × glyph, with the accessible name it has always had for its file.
 const removeControls = (html) => [...html.matchAll(/<button\b([^>]*\bdata-attachment-remove="[^"]*"[^>]*)>([\s\S]*?)<\/button>/g)]
@@ -1032,8 +1114,15 @@ test('a staged file is removed by the shared × in the shared round button, name
             { round: true, glyph: true, name: 'Remove attachment plan &quot;draft&quot;.md' },
             { round: true, glyph: true, name: 'Remove attachment b.pdf' }]);
         assert.doesNotMatch(parts.preview.innerHTML, />\s*×\s*</, 'no typed × beside a staged file');
+        // On another interface language the control's words are asked for, never the file's name in them.
+        setMissTransport(() => Promise.resolve(null));
+        withoutPage(() => applyPayload({ language: 'ru', english: false, revision: 1, entries: {} }));
+        composer.stage([new File(['x'], 'Quill 3.md', { type: 'text/markdown' })]);
+        assert.equal(tx(removeControls(parts.preview.innerHTML).at(-1).name), 'Remove attachment Quill 3.md');
+        assert.deepEqual(pendingMisses(), ['Remove attachment {name}']);
         composer.destroy();
     } finally {
+        withoutPage(() => applyPayload({ language: '', english: true, entries: {} }));
         fx.controller.destroy();
         fx.restore();
     }
@@ -1109,6 +1198,32 @@ test('the composer owns thumbnail URLs: once per image, revoked on remove/send/d
         globalThis.fetch = prior.fetch;
         fx.controller.destroy();
         fx.restore();
+    }
+});
+
+test('the file dialog is one layer, mounted last at each opening: Back closes it to its card, and no end leaves a layer', async (t) => {
+    const layers = shellStack(t);
+    const fx = fixture();
+    t.after(fx.restore);
+    const { body } = globalThis.document;
+    const dialog = () => body.querySelector('.chat-file-dialog');
+    const open = async () => {
+        const bubble = fx.controller.buildDocumentBubble({ type: 'document', role: 'assistant', task_id: 'task', filename: 'plan.pdf',
+            mime: 'application/pdf', file_base64: 'aGVsbG8=' });
+        body.append(new NodeStub('aside', fx.tracker));  // the page mounted something since the last opening
+        await bubble.querySelector('.chat-file-card').click();
+        assert.equal(body.children.at(-1), dialog(), 'over whatever stands there: Back takes what is mounted last');
+        assert.deepEqual([dialog().hasAttribute('open'), layers.size(), layers.get(layers.top())?.el === dialog()], [true, 1, true]);
+        return bubble;
+    };
+    const opened = await open();
+    layers.back('host-back');
+    assert.deepEqual([dialog().hasAttribute('open'), layers.size()], [false, 0]);
+    assert.equal(globalThis.document.activeElement, opened.querySelector('.chat-file-card'));
+    for (const leave of [() => dialog().querySelector('[data-file-action="close"]').click(), () => fx.controller.closeTransient(),
+        (bubble) => fx.controller.release(bubble), () => fx.controller.reset(), () => fx.controller.destroy()]) {
+        await leave(await open());
+        assert.deepEqual([Boolean(dialog()?.hasAttribute('open')), layers.size()], [false, 0]);
     }
 });
 

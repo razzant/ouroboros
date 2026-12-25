@@ -255,7 +255,7 @@ def test_model_listing_binds_the_kept_kimi_key(stub, monkeypatch, address, keep_
 
     response = asyncio.run(listing())
     if address.strip() == BASE_URL:
-        assert response.status_code == 200 and response.json() == {'models': [MODEL]}
+        assert response.status_code == 200 and response.json() == {'models': [MODEL], 'windows': {MODEL: 300000}}
         [(request, _)] = server.requests
         assert_identity(request)
         assert request.method == 'GET' and str(request.url) == f'{BASE_URL}/models'
@@ -358,7 +358,7 @@ def test_a_draft_reusing_a_deleted_membership_name_is_an_ordinary_key(stub, monk
         async with async_client(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
             return await client.post(path, json={'baseUrl': draft['base_url'], 'apiKey': draft['api_key'], 'connection': NAME})
 
-    assert asyncio.run(listing()).json() == {'models': [MODEL]}
+    assert asyncio.run(listing()).json() == {'models': [MODEL], 'windows': {MODEL: 300000}}
 
 
 @pytest.mark.parametrize('answer, message', [
@@ -580,7 +580,6 @@ def test_a_membership_wait_card_names_its_profile_and_only_a_received_window(stu
     """A Kimi Code wait card carries its row's profile. Its usage-window code (``refusal_code``) needs a received,
     settled 429 (``failure_classification.confirmed_subscription_refusal``): an unavailable key, or the window's words with no
     response behind them, never shows it."""
-    from threading import Event
     from queue import Queue
 
     from ouroboros.llm_attempt import ConnectionUnavailable
@@ -594,14 +593,13 @@ def test_a_membership_wait_card_names_its_profile_and_only_a_received_window(stu
     published = Queue()
     write_task_result(tmp_path, 'fixture', 'running')
     waiter = TaskModelWait(task={'id': 'fixture'}, drive_root=tmp_path, event_queue=published, worker_slot_held=False)
-    cancel = Event()
-    cancel.set()
     with pytest.raises(ModelWaitInterrupted):
-        waiter.wait(None, error, {'model': model, 'model_role': 'main', 'use_local': False}, caller_cancel=cancel)
+        waiter.wait(None, error, {'model': model, 'model_role': 'main', 'use_local': False,
+                                  'model_poll_control': lambda: 'cancelled'})
     row, resolved = list(published.queue)
     assert row['connection_profile'] == PROFILE and not {'refusal_code', 'connection_reason'} & row.keys()
     assert row['reason'] == ('connection_unavailable' if cause == 'missing' else 'quota')
-    assert resolved['resolution'] == 'caller_cancelled' and resolved['wait_id'] == row['wait_id']
+    assert resolved['resolution'] == 'cancelled' and resolved['wait_id'] == row['wait_id']
 
 
 @pytest.mark.parametrize('sentence, units, bound, tokens', [

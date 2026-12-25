@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import pathlib
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -1547,7 +1548,6 @@ def test_the_boot_pass_reaches_no_remote_engine_and_the_first_periodic_pass_does
     host.state["run_states"] = {"run-boot": "running"}
     ssh, calls = len(host.ssh_calls()), len(host.state["calls"])
     monkeypatch.setattr(server_maintenance, "DATA_DIR", data)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **kw: [])
     server_maintenance._startup_custody_sweep()
     assert len(host.ssh_calls()) == ssh and len(host.state["calls"]) == calls  # no SSH, no engine request
@@ -2731,7 +2731,8 @@ def test_declared_input_refuses_an_outside_resolution_before_read_or_delivery(tm
 
 
 ROSTER = {"profiles": [
-    {"profile": {"harness_id": "codex", "profile_id": "remote-main", "display_name": "Remote main", "enabled": True},
+    {"profile": {"harness_id": "codex", "profile_id": "remote-main", "display_name": "Remote main", "enabled": True,
+                 "credential_kind": "config_dir_login"},
      "status": {"verification": "passed", "availability": "available"}},
     {"profile": {"harness_id": "codex", "profile_id": "remote-spare", "enabled": False},
      "status": {"verification": "not_run", "availability": "unknown"}}], "accountPools": []}
@@ -2746,7 +2747,7 @@ def test_a_remote_catalog_carries_that_engines_own_roster_and_never_an_empty_one
     assert catalog["accounts_state"] == "ok" and catalog["sources"][0]["credentialHarness"] == "codex"
     assert catalog["accounts"] == [
         {"harness_id": "codex", "profile_id": "remote-main", "label": "Remote main", "enabled": True,
-         "verification": "passed", "availability": "available"},
+         "verification": "passed", "availability": "available", "credential_kind": "config_dir_login"},
         {"harness_id": "codex", "profile_id": "remote-spare", "label": "remote-spare", "enabled": False,
          "verification": "not_run", "availability": "unknown"}]
     host.state["profiles_error"] = True
@@ -2807,4 +2808,25 @@ def test_an_open_invocations_own_facts_are_named_by_the_custody_vocabulary():
     from ouroboros import delegate_pending
 
     assert set(delegate_pending.OPEN_FACT_TYPES) == {custody.CONTAINMENT_FAULT, custody.CONTAINMENT_RESOLVED,
-                                                    custody.REMOTE_START_PHASE}
+                                                    custody.REMOTE_START_PHASE, custody.START_LOOKED_UP}
+
+
+def test_a_forward_whose_record_cannot_be_told_is_not_called_alive(tmp_path, monkeypatch):
+    """The next handshake hands the process on that port the engine's token, so "may still be ours" is not enough: an
+    older release's date in another language keeps the row and its process, and no second forward is opened beside it."""
+    from ouroboros import config, process_custody
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True)
+    try:
+        time.sleep(0.3)  # ps reports a stable command line once the interpreter started
+        purpose, published = remote_engines.tunnel_purpose("vps"), {"connection": "vps", "pid": child.pid}
+        row = process_custody.record_process(tmp_path, pid=child.pid, cmd=["ssh"], purpose=purpose, scope="daemon")
+        assert remote_engines._alive(published)
+        row["fingerprint"] = {"start_time": "четверг, 24 декабря 2026 г. 07:41:59", "cmd_sha256": row["fingerprint"]["cmd_sha256"]}
+        process_custody.ledger_path(tmp_path).write_text(json.dumps(row) + "\n", encoding="utf-8")
+        assert not remote_engines._alive(published)
+        assert process_custody.process_stop_snapshot(tmp_path, {purpose}) == [row]
+    finally:
+        child.kill()
+        child.wait(timeout=10)

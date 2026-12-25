@@ -26,7 +26,7 @@ from ouroboros.terminal_outbox import (  # noqa: F401 — shared storage owner; 
     _REGISTRY_CAP, _SCHEMA_VERSION, _registry_path, _mapping_rows, _registry_document, _read_registry,
     _delivered_rows, _dispatch_attempts, _exhausted_row, PENDING_CAP, evict_over_cap, owed_row, emitted_answer_record,
     _stop_episode_delivery_id, stop_withdrawn, withdraw_stop_episode, TERMINAL_MESSAGE_ID, FIRST_SEND_UNCONFIRMED,
-    answer_coverage_update, child_binding, recovered_final_already_sent, stop_as_owed,
+    answer_coverage_update, child_binding, delivery_id_for, recovered_final_already_sent, stop_as_owed,
 )
 from ouroboros.task_finalization import (
     HOST_AUTHORED_TERMINAL_ORIGINS, SERVER_SALVAGE_SUFFIX, TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE,
@@ -142,15 +142,6 @@ def terminal_answer_receipts(drive_root: Any, task_id: str, *, registry: Optiona
     fact["state"] = ("owed" if fact["owed_delivery_ids"] else "exhausted" if fact["exhausted"]
                      else "delivered" if fact["delivered"] else "unknown")
     return fact
-
-
-def delivery_id_for(task_id: str, text: str) -> str:
-    """Stable terminal identity: ``final:<tid>:<sha256[:16]>``.
-
-    Callers hash task/status framing and core answer, excluding mutable custody
-    disclosures. Replay can refresh those notes without owing a second answer."""
-    digest = hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:16]
-    return f"final:{task_id}:{digest}"
 
 
 def already_delivered(drive_root: Any, delivery_id: str, *, task_id: str = "", publication_token: Any = None) -> bool:
@@ -1257,11 +1248,13 @@ def _receipt_lead(tid: str, outcome: str, *, completed: bool, cause: str, status
     restore = {"text": CANCEL_SOURCE_PHRASES["snapshot_restore"], "code": "cancel.source.snapshot_restore"}
     known = {"text": TASK_CAUSE_PHRASES[cause], "code": f"task.cause.{cause}"} if cause in TASK_CAUSE_PHRASES else None
     settled = str(status or "").strip().lower()
-    status_term = {"status": {"text": OUTCOME_PHASE_HEADLINE["error"], "code": "task.headline.error"}} if settled == "failed" else None
+    # A failed lifecycle is said by its card's word (``terminal_cascade._cascade_root_outcome``); any other status is its own.
+    words = {word.lower(): {"status": {"text": word, "code": f"task.headline.{phase}"}}
+             for phase, word in OUTCOME_PHASE_HEADLINE.items()} if settled == "failed" else {settled: None}
     forms = [[clause("Task {task} completed before the stop (result preserved).", task=tid)]] if completed else [
         [stopped], [stopped, clause("{cause}.", cause=restore["text"], terms={"cause": restore})],
-        [clause("Task {task} was already settled as {status} before the stop (result preserved).", task=tid,
-                status=settled, terms=status_term)]]
+        *([clause("Task {task} was already settled as {status} before the stop (result preserved).", task=tid,
+                  status=word, terms=term)] for word, term in words.items())]
     if cause and not completed:
         forms = [[clause("Task {task} was stopped by the supervisor.", task=tid),
                   clause("{cause}.", cause=TASK_CAUSE_PHRASES.get(cause, cause), terms=known and {"cause": known})]]

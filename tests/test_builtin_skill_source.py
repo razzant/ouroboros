@@ -120,6 +120,11 @@ def test_the_builtin_row_of_the_source_list_decides_the_basis(env, monkeypatch):
     assert builtin_trust() == "review", "a list without a built-in row keeps the older switch"
     monkeypatch.delenv("OUROBOROS_SKILL_SOURCES")
     assert builtin_trust() == "review", "the derived row follows the older switch"
+    monkeypatch.setenv("OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS", "true")
+    assert builtin_trust() == "trusted"
+    for unusable in (json.dumps([{**row, "trust": "reviewed"}]), "[{"):
+        monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", unusable)
+        assert builtin_trust() == "review", "a row nobody can read gives no trust, and the switch does not speak for it"
 
 
 def test_install_auto_grants_only_under_the_owner_setting(env, monkeypatch):

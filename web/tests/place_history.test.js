@@ -5,6 +5,7 @@ import { installCardDom, TextNode } from './helpers/card_dom.js';
 import { applyPayload, createTranslator, setMissTransport } from '../modules/i18n.js';
 import { normalizePlace, readPlaceRooms } from '../modules/consciousness_api.js';
 import { wakeFactWord } from '../modules/consciousness_words.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { mountPlaceHistory, capturedWindowNote, historySpeaker, historyFactWords, placeHistoryState, placeRoomsHtml, shownTime } from '../modules/place_history.js';
 import { openPlaceSheet } from '../modules/place_sheet.js';
 import { mountConnectorPlaces } from '../modules/connector_places.js';
@@ -378,6 +379,20 @@ test('new reader words translate while the sending account, signal and held word
     reader.close();
 });
 
+test('a fact that names the work a message went to asks for its words, never the work; a kind only a connector knows stays as spelled', async (t) => {
+    const read = overlayPage(t, { doc: fixture(t).doc });
+    const f = { doc: read.doc, q: (selector) => read.doc.body.querySelector(selector) };
+    const reader = mount(f, { readHistory: async () => page([{ ...row('heard', 'Settings'), sender_label: 'Settings', place_history: { kind: 'message',
+        attention: { decision: 'heard', reason: 'conversation_work', recipient: 'quill-7f3a' }, facts: ['direct_message', 'signal.quill_mail'] } }]) });
+    await tick();
+    read.read(f.doc.body);
+    assert.deepEqual(read.asked().filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(['Passed to work {id}', 'code:places.heard.direct_message'].map((key) => read.asked().includes(key)), [true, true]);
+    assert.equal(f.q('.place-convo-who').textContent, 'Settings');
+    assert.match(f.q('.place-convo-meta').textContent, /Passed to work quill-7f3a/);
+    reader.close();
+});
+
 test('page, pending import, range gaps and unknown coverage have distinct words', () => {
     assert.doesNotMatch(capturedWindowNote({has_more: false, window:{complete:false,truncated_by:['page']}}), /unavailable|incomplete/);
     assert.match(capturedWindowNote({has_more:true,window:{complete:false,truncated_by:['page']}}), /Earlier saved/);
@@ -600,7 +615,7 @@ for (const minute of ['05', '15']) {
         const scale = 1.5, rowHeight = 40, edge = 50, at = min => `2026-12-15T10:${min}:00+00:00`;
         box.dataset.placeBody = ''; box.append(host); f.doc.body.append(box);
         Object.assign(box, { clientTop: 2, clientHeight: 65, offsetHeight: 70,
-            getBoundingClientRect: () => ({ top: edge, height: 70 * scale }), scrollBy: (_x, dy) => { box.scrollTop += dy; } });
+            getBoundingClientRect: () => ({ top: edge, height: 70 * scale }), scrollTo: ({ top }) => { box.scrollTop = top; } });
         const feed = () => host.querySelector('[data-history-messages]');
         const offset = () => 100 + (host.querySelector('[data-history-status]').textContent ? 12 : 0);
         Object.defineProperty(box, 'scrollHeight', { get: () => offset() + rowHeight * feed().children.length });

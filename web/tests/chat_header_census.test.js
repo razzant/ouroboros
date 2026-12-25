@@ -173,6 +173,8 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         assert.equal(badge.textContent, 'En préparation');
         assert.equal(badge.dataset.step, step.text);
         assert.equal(trigger.title, 'Préparation · Construction du contexte');
+        const name = () => trigger.getAttribute('aria-label');
+        assert.equal(name(), 'En préparation · Construction du contexte', 'the name says the badge\'s own word and its step');
 
         const writes = [];
         const set = trigger.setAttribute.bind(trigger);
@@ -181,6 +183,7 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         assert.equal(trigger.title, 'Préparation · Construction du contexte', 'an equal census cannot promote the translated badge to source');
         assert.deepEqual(writes, [], 'an equal census does not rewrite title or aria-expanded');
         trigger.click();
+        assert.equal(name(), 'En préparation · Construction du contexte');
         assert.equal(trigger.title, 'Construction du contexte en cours', 'opening changes the scope without changing the English title');
         trigger.click();
         assert.equal(trigger.title, 'Préparation · Construction du contexte');
@@ -204,7 +207,7 @@ test('status disclosure keeps polling and honors a valid scope beside a malforme
         applyPayload({ language: 'en' });
         nextFrame();
         assert.equal(badge.textContent, 'Preparing');
-        assert.equal(trigger.title, whole);
+        assert.deepEqual([trigger.title, name()], [whole, whole]);
     } finally { applyPayload({ language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
 });
 
@@ -239,10 +242,17 @@ test('word-only status and wait note refresh child scopes without repaints on eq
             [`${waiting}${SCOPE_SEPARATOR}${liveScope}`]: { text: 'Question pendant le travail', provenance: 'imported' },
         } });
         nextFrame();
-        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        const labels = () => {
+            // The control's name is what the badge and the note say now, once each, also where the title's scope differs.
+            assert.equal(trigger.getAttribute('aria-label'), [badge.textContent, note.hidden ? '' : note.textContent].filter(Boolean).join(' · '));
+            return [badge.textContent, note.textContent, trigger.title];
+        };
         assert.equal(note.hidden, false);
         assert.deepEqual(labels(), ['Une question', 'Question ouverte', 'En ligne']);
+        const name = () => trigger.getAttribute('aria-label');
+        assert.equal(name(), 'Une question · Question ouverte');
         trigger.click();
+        assert.equal(name(), 'Disponible · Question dans la liste', 'opening changes the badge\'s scope, so the name too');
         assert.deepEqual(labels(), ['Disponible', 'Question dans la liste', 'En ligne']);
         const nodes = [badge.firstChild, note.firstChild];
         poll();
@@ -285,7 +295,11 @@ test('a catalog status and wait note do not leak to the next dictionary, but a w
             'code:work.amber.unanswered': { text: 'Une nouvelle question' },
             [`Working${SCOPE_SEPARATOR}${scope}`]: { text: 'Travail dans la liste', provenance: 'imported' },
         } };
-        const labels = () => [badge.textContent, note.textContent, trigger.title];
+        const labels = () => {
+            // The control's name is what the badge and the note say now, once each, also where the title's scope differs.
+            assert.equal(trigger.getAttribute('aria-label'), [badge.textContent, note.hidden ? '' : note.textContent].filter(Boolean).join(' · '));
+            return [badge.textContent, note.textContent, trigger.title];
+        };
         applyPayload(fr); nextFrame();
         assert.deepEqual(labels(), ['En cours', 'Une nouvelle question', 'En cours']);
         trigger.click();
@@ -741,10 +755,10 @@ for (const chatId of [1, 7]) {
             const failed = { ...row, status: 'failed', root_phase_checkpoint: { post_task_synthesis: 'running' },
                 outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } } };
             fx.census([failed], true);
-            assert.deepEqual(observed(fx)(id), { text: 'Failed', mark: 'dot/failed', secondary: 'Finalizing…',
+            assert.deepEqual(observed(fx)(id), { text: 'Stopped', mark: 'dot/neutral', secondary: 'Finalizing…',
                 finished: '0' });
             fx.census([row], true); // Missing optional metadata cannot erase already observed evidence.
-            assert.equal(observed(fx)(id).text, 'Failed');
+            assert.equal(observed(fx)(id).text, 'Stopped');
             fx.census([{ ...failed, status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' } } }], true);
             assert.deepEqual(observed(fx)(id), { text: 'Stopped', mark: 'dot/neutral', secondary: '',
                 finished: '1' });
@@ -753,7 +767,7 @@ for (const chatId of [1, 7]) {
             const later = `${id}-mounted-after-census`;
             fx.census([{ ...failed, activity_id: later }], true);
             progress(fx, later);
-            assert.equal(observed(fx)(later).text, 'Failed');
+            assert.equal(observed(fx)(later).text, 'Stopped');
             assert.equal(observed(fx)(later).secondary, 'Finalizing…');
         } finally { fx.instance.destroy(); restoreDom(fx.prior); }
     });
@@ -773,7 +787,7 @@ for (const chatId of [1, 7]) {
             fx.census([failed, working], true);
             assert.equal(observed(fx)(id).secondary, 'Finalizing…');
             fx.close();
-            const offline = { text: 'Failed', mark: 'dot/failed', secondary: 'Activity unconfirmed', finished: '0' };
+            const offline = { text: 'Stopped', mark: 'dot/neutral', secondary: 'Activity unconfirmed', finished: '0' };
             assert.deepEqual(observed(fx)(id), offline);
             fx.census([failed, working], true); // A REST answer while the socket is down cannot restore motion.
             assert.deepEqual(observed(fx)(id), offline);
@@ -790,7 +804,7 @@ for (const chatId of [1, 7]) {
             assert.equal(observed(fx)(sibling).mark, 'moving/ink');
             assert.deepEqual(observed(fx)(id), offline);
             fx.census([failed], false);
-            assert.equal(observed(fx)(id).text, 'Failed');
+            assert.equal(observed(fx)(id).text, 'Stopped');
             assert.equal(observed(fx)(id).secondary, 'Finalizing…');
             assert.equal(observed(fx)(sibling).mark, 'ring/ink', 'an omitted row is retained as unknown, not reanimated');
             assert.equal(observed(fx)(settled).text, 'Done');
@@ -874,7 +888,7 @@ for (const firstCarrier of ['narration', 'metrics', 'tool span']) {
     });
 }
 
-for (const [status, label, mark] of [['completed', 'Done', 'dot/ok'], ['failed', 'Failed', 'dot/failed']]) {
+for (const [status, label, mark] of [['completed', 'Done', 'dot/ok'], ['failed', 'Stopped', 'dot/neutral']]) {
     test(`R3 off-screen ${status} card rematerializes with its retained narrative`, async () => {
         const id = 'evicted-root', text = 'Reading the repository before completion';
         const progress = { chat_id: 1, task_id: id, role: 'assistant', is_progress: true, narration: true,

@@ -1,4 +1,3 @@
-import './api_types.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { clearChatPreviews, documentScope, provenScope } from './chat_preview.js';
 
@@ -449,15 +448,15 @@ export async function fetchTaskDetail(taskId) {
 }
 
 /**
- * Strict task-detail read for consumers that must tell a genuinely absent
- * record (404 → null) apart from a failed read (rejects). The lenient
- * fetchTaskDetail above keeps its every-failure→null contract for reconcile
- * flows that treat all misses alike.
+ * Strict task-detail read: a genuinely absent record (404) is null and a failed read rejects, where the lenient
+ * fetchTaskDetail above answers every failure with null for the reconcile flows that treat all misses alike.
+ * `quizId` asks for that one question alone, with its room and wait.
  * @param {string} taskId
  * @returns {Promise<Object|null>} — Python contract: `ouroboros/gateway/contracts.py::TaskDetailResponse`.
  */
-export async function fetchTaskDetailStrict(taskId, { signal } = {}) {
-    const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, signal ? { signal } : {});
+export async function fetchTaskDetailStrict(taskId, { signal, quizId } = {}) {
+    const url = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const resp = await apiFetch(quizId ? `${url}?quiz_id=${encodeURIComponent(quizId)}` : url, signal ? { signal } : {});
     if (resp && typeof resp.json === 'function') {
         if (resp.ok !== false) return resp.json();
         if (resp.status === 404) return null;
@@ -547,8 +546,8 @@ export const skillSourcesApi = {
      * @param {'replace'|'keep'|'merge'} mode
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUpdateResponse`.
      */
-    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
-        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}) }, STRICT),
+    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
+        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}) }, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUninstallResponse`. */
     uninstallSkill: (name) => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, {}, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::StarterSkillsResponse`. */
@@ -675,7 +674,8 @@ export const apiClient = {
     /** Live skill contributions (CLIENT_CONTRACT §11). @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contributions.py::UiContributionsResponse`. */
     uiContributions: (init = {}) => fetchJson('/api/ui/contributions', { cache: 'no-store', ...init }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nResponse`. */
-    uiI18n: () => fetchJson('/api/ui/i18n', { cache: 'no-store' }),
+    // `last`: the tag this window last showed, for a start that cannot read the settings which hold the choice.
+    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }, { requireBody: true }),
     /** @param {string|Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nLanguageRequest`. */
     saveUiLanguage: (payload) => jsonPost('/api/ui/i18n/language', typeof payload === 'string' ? { language: payload } : payload),
     /** @param {Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nMissingRequest`. */
@@ -720,17 +720,6 @@ export const apiClient = {
         throw new Error('Unrecognized settings save reply.');
     }),
     /**
-     * Finish first-run onboarding in ONE atomic owner-scoped save (D-8):
-     * settings + runtime mode + safety default + the completion fact land
-     * together, or nothing does. The install-time agent preset and its marker
-     * ride the same write only when the response says `preset.applied` —
-     * `not_requested`, `skipped_by_owner` and `not_install_time` are ordinary
-     * successes that persist no preset.
-     * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteRequest`.
-     * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteResponse`.
-     */
-    completeOnboarding: (payload) => jsonPost('/api/onboarding/complete', payload),
-    /**
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OnboardingSubagentsPreviewResponse`.
      */
@@ -750,14 +739,10 @@ export const apiClient = {
      * @param {Object} choice — Python contract: `ouroboros/gateway/work_contracts.py::OwnerChatProcessingRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/work_contracts.py::OwnerChatProcessingResponse`. */
     ownerChatProcessing: (choice) => jsonPost('/api/owner/chat-processing', choice, { headers: APP_SETTINGS_ORIGIN }),
-    /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OwnerSafetyModeResponse`. */
-    ownerSafetyMode: (mode) => jsonPost('/api/owner/safety-mode', { mode }),
     /** A log's newest rows; `view` 'compact' bounds each row and keeps its `ts` and `type` (ouroboros/gateway/logs.py). */
     logsTail: (name, limit = 2000, view = '') => fetchJson(`/api/logs/${encodeURIComponent(name)}?limit=${encodeURIComponent(limit)}${view ? `&view=${encodeURIComponent(view)}` : ''}`, { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/model_route_contracts.py::ResponseLimitAckResponse`. */
     ownerCapabilityAck: (payload) => jsonPost('/api/owner/capability-ack', payload),
-    /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::OpenAICompatibleModelsResponse`. */
-    openAICompatibleModels: (payload) => jsonPost('/api/openai-compatible/models', payload),
     /**
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::ProviderTestRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::ProviderTestResponse`.

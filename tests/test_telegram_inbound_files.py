@@ -143,6 +143,36 @@ def test_file_without_caption_is_a_text_less_message(tmp_path, monkeypatch):
     assert client.sent == []
 
 
+@pytest.mark.parametrize("media", [
+    {"document": {"file_id": "f2", "file_name": "report.pdf", "mime_type": "application/pdf", "file_size": len(PDF)}},
+    {"photo": [{"file_id": "f2", "file_size": len(base64.b64decode(PNG))}]}], ids=["file", "photo"])
+def test_media_the_host_has_not_taken_yet_is_received_from_telegram_once(tmp_path, monkeypatch, media):
+    """Its message is asked again; a second download would cost its size each time, or fail and lose it."""
+    plugin = _load_plugin()
+    (tmp_path / "settings.json").write_text(json.dumps({"TELEGRAM_CHAT_ID": "42"}), encoding="utf-8")
+    Client.updates = [{"update_id": 1, "message": {
+        "message_id": 5, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, **media}}]
+    Client.instances, handed, pauses = [], [], []
+
+    async def inject(_api, payload):
+        handed.append(payload["image_base64"] or Path(payload["attachments"][0]["path"]).read_bytes())
+        if len(handed) < 3:
+            raise plugin.InjectNotAccepted("the store is busy")
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(plugin, "TelegramClient", Client)
+    monkeypatch.setattr(plugin, "_inject", inject)
+    monkeypatch.setattr(plugin.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(plugin._make_poller(Api(tmp_path))())
+    assert handed == [PNG if "photo" in media else PDF] * 3 and Client.instances[-1].downloads == ["f2"]
+    assert list(tmp_path.glob("inbox/*")) == [], "the host has its own copy now"
+
+
 def test_parked_file_is_removed_even_when_the_host_refuses(tmp_path, monkeypatch):
     plugin = _load_plugin()
     (tmp_path / "settings.json").write_text(json.dumps({"TELEGRAM_CHAT_ID": "42"}), encoding="utf-8")
@@ -241,8 +271,14 @@ def test_failed_download_keeps_caption_and_only_the_facts_telegram_announced(tmp
     assert not (tmp_path / "inbox").exists()
 
 
-@pytest.mark.parametrize("receipt_found", [True, False])
-def test_unknown_intake_reads_once_and_never_repeats_the_post(tmp_path, monkeypatch, receipt_found):
+@pytest.mark.parametrize("answer,receipt,said", [
+    ((500, {"ok": False, "error": "failed while writing"}), (200, {"ok": True, "status": "pending"}), False),
+    ((500, {"ok": False, "error": "failed while writing"}), (404, {"ok": False}), True),
+    ((202, {"ok": True, "rejoined": True}), (200, {"ok": True, "status": "pending"}), False),
+    ((202, {"ok": True, "rejoined": True}), (200, {"ok": True, "status": "lost"}), True),
+], ids=["kept", "failed", "known", "lost-in-a-restart"])
+def test_an_intake_that_failed_or_came_before_is_read_back_once(tmp_path, monkeypatch, answer, receipt, said):
+    """The receipt decides, and nothing is posted again: a message a restart took with it is not passed over in silence."""
     plugin = _load_plugin()
     calls = []
 
@@ -250,13 +286,13 @@ def test_unknown_intake_reads_once_and_never_repeats_the_post(tmp_path, monkeypa
         calls.append((method, path))
         if method == "POST":
             assert payload["text"] == "Read A"
-            raise TimeoutError("No reply observed")
-        return (200, {"ok": True, "status": "pending"}) if receipt_found else (404, {"ok": False})
+            return answer
+        return receipt
 
     monkeypatch.setattr(plugin, "_host_post", host)
     _, client, _api = _run(plugin, tmp_path, monkeypatch, {"text": "Read A"}, use_host=True)
     assert calls == [("POST", "/chat/inject"), ("GET", "/chat/operations/42:tg:42:5")]
-    assert client.sent == ([] if receipt_found else [(42, "Could not confirm that Ouroboros received that Telegram update.")])
+    assert client.sent == ([(42, "Could not confirm that Ouroboros received that Telegram update.")] if said else [])
     # After a poller restart, Telegram can renumber the update, but this is
     # still the same message and must not trigger another read or send.
     _, replay_client, _api = _run(plugin, tmp_path, monkeypatch, {"text": "Read A"}, use_host=True, update_id=11)

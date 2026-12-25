@@ -418,9 +418,10 @@ def test_project_history_scopes_the_current_result_to_its_own_attempt(
                 ending["accounted_upper_bound_usd"]) == ("completed", "final_message", 17, "New closing sentence.", 2.0)
     else:
         assert ending.get("task_attempt") == published_attempt and "schedule_name" not in ending
-        for key in ("status", "task_terminal_status", "outcome_phase", "outcome_final", "reason_code", "terminal_origin",
+        for key in ("status", "task_terminal_status", "outcome_final", "reason_code", "terminal_origin",
                     "wake_summary", "wake_silent", "quiet_effective", "rounds", "tool_calls", "accounted_upper_bound_usd"):
             assert ending[key] == old[key], key
+        assert ending["outcome_phase"] == "cancelled", "saved as Failed: work cut off by a broken tool reads Stopped today"
         current = ending["current_outcome"]
         assert (current.get("task_attempt"), current["status"], current["reason_code"], current["terminal_origin"],
                 current["wake_summary"], current["schedule_name"], current["quiet_effective"]) == (
@@ -493,7 +494,7 @@ def test_progress_keeps_the_executor_attempt_recorded_at_the_event(tmp_path, obs
         assert frame["tool_calls"] == 9
     else:
         assert not {"task_terminal_status", "reason_code", "model_execution", "suggested_name", "tool_calls"} & frame.keys()
-        assert (frame["current_outcome"]["task_attempt"], frame["current_outcome"]["outcome_phase"]) == (2, "error")
+        assert (frame["current_outcome"]["task_attempt"], frame["current_outcome"]["outcome_phase"]) == (2, "cancelled")
 
 
 @pytest.mark.parametrize("field", ["task_outcome", "current_outcome"])
@@ -578,8 +579,8 @@ def test_a_stored_new_attempt_supersedes_a_nested_summary(tmp_path, field):
 @pytest.mark.parametrize(("field", "attempt", "status", "phase", "same_revision"), [
     pytest.param("current_outcome", 1, "completed", "warn", False, id="legacy-same-attempt-new-text"),
     pytest.param("current_outcome", 1, "completed", "warn", True, id="same-result-revision"),
-    ("task_outcome", 1, "failed", "error", False),
-    ("current_outcome", 2, "completed", "done", False), ("task_outcome", 2, "failed", "error", False),
+    ("task_outcome", 1, "failed", "cancelled", False),
+    ("current_outcome", 2, "completed", "done", False), ("task_outcome", 2, "failed", "cancelled", False),
 ])
 def test_saved_delivery_warning_follows_its_attempt_across_history_pages(
         tmp_path, monkeypatch, field, attempt, status, phase, same_revision):
@@ -702,7 +703,7 @@ def test_retry_on_an_older_page_shows_the_current_answers_outbox_disposition(tmp
             assert f"a copy of the answer is saved at {pointer}" in detail
         else:
             assert "saved copy for this answer could not be verified" in detail and current_path not in detail
-        assert outcome["outcome_phase"] == ("error" if debt == "adopted-answer" else "warn")
+        assert outcome["outcome_phase"] == ("cancelled" if debt == "adopted-answer" else "warn")
     elif debt.startswith("unidentified-"):
         assert outcome["terminal_delivery"] == {"state": "exhausted", "scope": "task"}
         assert outcome["outcome_phase"] == "warn" and "terminal_delivery_exhausted" in warnings
@@ -1031,7 +1032,7 @@ def test_a_childs_unknown_outcome_reads_the_same_on_the_newest_an_older_and_an_e
         assert "task_terminal_status" not in message and not message.get("outcome_final"), name
 
 
-@pytest.mark.parametrize("status, phase", [("completed", "done"), ("failed", "error")])
+@pytest.mark.parametrize("status, phase", [("completed", "done"), ("failed", "cancelled")])
 def test_a_childs_stored_ending_reads_the_same_on_the_newest_an_older_and_an_exact_page(tmp_path, status, phase):
     _child_on_every_read(tmp_path, floor=True)
     seed_result(tmp_path, "child", {"_schema_version": 1, "task_id": "child", "status": status})

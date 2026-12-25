@@ -342,7 +342,7 @@ def test_pending_deadline_expiry_owes_the_salvage_before_its_terminal_row(host, 
     rows = _chat_rows(host.root)
     (card,) = _terminal_rows(host.root, "pending")
     assert rows.index(card) > rows.index(next(row for row in rows if row.get("text") == owed["text"]))
-    assert card["outcome_phase"] == "error"
+    assert card["outcome_phase"] == "cancelled"
 
 
 def test_no_debt_and_no_readiness_settles_nothing(tmp_path):

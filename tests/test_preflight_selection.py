@@ -45,10 +45,10 @@ def test_real_selected_run_records_inventory_and_cannot_qualify_managed_update(c
     assert proof and proof.tier == "selected"
     assert not admission.preflight_test_proof_matches(ctx, ctx.repo_dir)
     assert admission.preflight_test_proof_matches(ctx, ctx.repo_dir, require_full=False)
-    assert not admission.preflight_test_workload_unchanged(proof, ctx.repo_dir, timeout=1800, pytest_args=None)
+    assert not admission.preflight_test_workload_unchanged(proof, ctx.repo_dir, timeout=None, pytest_args=None)
     assert full_proof_error(ctx, ctx.repo_dir)
     monkeypatch.setattr(git, "_authorized_managed_update_resolver", lambda c: True)
-    assert git._managed_candidate_needs_proof(ctx)
+    assert git._managed_candidate_needs_proof(ctx)  # it was not measured from the official version
     row = ctx._preflight_test_disclosure
     assert row["tier"] == "selected" and row["candidate"] == proof.tree
     assert row["base"] == proof.head and row["policy"] == proof.selection.policy
@@ -109,6 +109,10 @@ def test_a_server_change_runs_the_node_floor_never_a_red_web_test_beside_it_and_
 
 
 def test_selected_widening_executes_the_named_consumer(candidate):
+    (candidate.repo_dir / "tests/test_unrelated.py").write_text(  # it read leaf.py's old value by path
+        "import pathlib\nassert 'value = 1' in pathlib.Path('leaf.py').read_text(), 'unrelated collection'\n", encoding="utf-8")
+    _git(candidate.repo_dir, "add", "tests/test_unrelated.py")
+    _git(candidate.repo_dir, "commit", "-qm", "an indirect consumer")
     error = pr.run_hermetic_pytest(candidate.repo_dir, ctx=candidate, selected=True, phase=pr.PRE_COMMIT_PHASE,
                                   extra_tests=["tests/test_unrelated.py"], test_reason="dynamic dispatch")
     assert error and "unrelated collection" in error
@@ -183,9 +187,12 @@ def test_a_long_selected_scope_reaches_every_gate_pass_off_the_command_line(cand
 def test_apparatus_change_executes_full_and_reports_actual_failure(candidate):
     with (candidate.repo_dir / "pytest.ini").open("a", encoding="utf-8") as stream:
         stream.write("\n# verifier changed\n")
+    (candidate.repo_dir / "tests/test_beyond.py").write_text("def test_beyond(): assert 0\n", encoding="utf-8")
     error = pr.run_hermetic_pytest(candidate.repo_dir, ctx=candidate, selected=True, phase=pr.PRE_COMMIT_PHASE)
-    assert error and "unrelated collection" in error
-    assert candidate._preflight_test_proof is None
+    # tests/test_unrelated.py, which no selection reads, did not import before the change either: named, not counted.
+    broken, _heading, before = error.partition("RED WITHOUT THIS CHANGE TOO (1)")
+    assert "tests/test_beyond.py::test_beyond" in broken and "tests/test_unrelated.py" not in broken
+    assert "tests/test_unrelated.py" in before and candidate._preflight_test_proof is None
 
 
 @pytest.mark.parametrize("mode", ["missing", "empty"])
@@ -268,7 +275,7 @@ def test_adoption_accepts_a_full_receipt_of_exactly_the_named_commit(candidate):
     assert evidence["tier"] == "full" and evidence["source"] == "receipt" and evidence["head"] == sha
     _commit_all(repo)
     later = pr._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
-    with pytest.raises(ValueError, match="full_tests=true"):  # another commit has no full run on record
+    with pytest.raises(ValueError, match="no qualifying test run"):  # another commit has no full run on record
         adoption_test_evidence(candidate.drive_root, repo, later)
 
 
@@ -283,7 +290,7 @@ def test_a_green_run_of_uncommitted_bytes_never_qualifies_the_commit_beneath_the
     sha = pr._run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
     (repo / "leaf.py").write_text("value = 2\n", encoding="utf-8")  # an uncommitted repair turns the run green
     assert pr.run_hermetic_pytest(repo, ctx=candidate) is None and candidate._preflight_test_proof.head == sha
-    with pytest.raises(ValueError, match="full_tests=true"):  # neither the proof nor its receipt is that commit
+    with pytest.raises(ValueError, match="no qualifying test run"):  # neither the proof nor its receipt is that commit
         adoption_test_evidence(candidate.drive_root, repo, sha, ctx=candidate)
 
 
@@ -312,13 +319,11 @@ def test_evolution_publication_refuses_selected_but_accepts_full(candidate, monk
     assert pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx, selected=True, phase=pr.PRE_COMMIT_PHASE) is None
     assert "EVOLUTION_PUBLICATION_STOPPED" in _evolution_test_publication_stop(ctx, ctx._preflight_test_proof.head, "")
     ran = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
-    assert ctx._preflight_test_proof.workload[1] == ran["budget_seconds"] == 1800 and 0 < ran["elapsed_seconds"] < 1800
+    assert ctx._preflight_test_proof.workload[1] is None is ran["budget_seconds"] and ran["elapsed_seconds"] > 0
     (ctx.repo_dir / "tests/test_unrelated.py").write_text("def test_other(): assert True\n", encoding="utf-8")
     _commit_all(ctx.repo_dir)  # evolution's forced full run follows its commit, on exactly that tree
     assert pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx) is None
     assert _evolution_test_publication_stop(ctx, ctx._preflight_test_proof.head, "") == ""
-    ran = json.loads((pathlib.Path(ctx._preflight_test_evidence) / "result.json").read_text(encoding="utf-8"))
-    assert ctx._preflight_test_proof.workload[1] is None is ran["budget_seconds"] and ran["elapsed_seconds"] > 0  # full: none
 
 
 def test_adoption_without_full_evidence_is_refused_before_writing_handoff(tmp_path, monkeypatch):
@@ -477,6 +482,8 @@ def test_a_selected_scope_qualifies_only_its_exact_base_policy_paths_and_declare
     assert _scope_gap(repo, sha, scope, local) == ""
     assert "not the serving HEAD" in _scope_gap(repo, sha, {**scope, "base": "older"}, local)
     assert "another selection policy" in _scope_gap(repo, sha, {**scope, "policy": "other"}, local)
+    update = selection.select_tests(repo, base="HEAD", official=True)  # the same paths, chosen by an update's own rule
+    assert "another selection policy" in _scope_gap(repo, sha, {**scope, "policy": update.scope()["policy"]}, local)
     assert "did not cover c.py" in _scope_gap(repo, sha, scope, {**local, "paths": ["a.py", "c.py"]})
     assert "declared broad impact" in _scope_gap(repo, sha, scope, {**local, "widening": {"full_tests": True}})
     assert "declared indirect consumers tests/test_kept.py" in _scope_gap(repo, sha, {**scope, "extra_tests": []}, local)
@@ -511,7 +518,6 @@ def test_a_published_record_states_the_web_tests_its_lane_proved_never_the_ones_
     from ouroboros import preflight_receipts as receipts
 
     floor = sorted(selection.NODE_FLOOR_TESTS)
-    monkeypatch.setattr(pr, "observed_worker_ids", lambda *_args: {"gw0", "gw1"})
     monkeypatch.setattr(pr, "allocated_worker_count", lambda *_args: 2)
     monkeypatch.setattr(pr, "_preflight_env", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(receipts, "_source_status", lambda: ("source", ""))
@@ -521,7 +527,7 @@ def test_a_published_record_states_the_web_tests_its_lane_proved_never_the_ones_
     for name, ran, reused in (("same", floor[::-1], True), ("other", [*floor[:-1], "tests/other.test.js"], False)):
         written = receipts.GateReceipt(tmp_path / f"{name}.json", identity, node_tests=floor)
         written.publish(SimpleNamespace(task_id="t"), tmp_path, tmp_path, "python", [], pr.PRE_COMMIT_PHASE,
-                        [("parallel", 1.0), ("serial", 1.0)], ran)
+                        [("parallel", 1.0), ("serial", 1.0)], ran, [2])
         lanes = json.loads(written.path.read_text(encoding="utf-8"))["lanes"]
         assert written.status == "published" and lanes["node"] == "passed"
         assert lanes["node_tests"] == receipts._node_facts(ran)  # what ran, never the identity's expectation

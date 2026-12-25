@@ -153,20 +153,24 @@ def build_trace_summary(llm_trace: dict) -> str:
 
     n = len(tool_calls)
     # Honest breakdown so a task that finished with a deliverable is not mislabeled
-    # "43 errors": separate GENUINE unresolved errors from POLICY denials, cosmetic
-    # non-zero exits, recovered errors, and ignored read-only blocks.
-    from ouroboros.outcomes import _classify_tool_errors
+    # "43 errors": separate GENUINE unresolved errors (what the card would warn of) from failed
+    # reads and calls the task went past, POLICY denials, cosmetic non-zero exits, recovered
+    # errors, and ignored read-only blocks.
+    from ouroboros.outcomes import _classify_tool_errors, warns_without_review
 
     _buckets = _classify_tool_errors(llm_trace)
-    _unresolved = len(_buckets.get("unresolved") or [])
+    _left = _buckets.get("unresolved") or []
     _policy = len(_buckets.get("policy_denials") or [])
     _cosmetic = len(_buckets.get("cosmetic") or [])
     _recovered = len(_buckets.get("recovered") or [])
     _ignored = [error.get("status") for error in _buckets.get("ignored") or []]
-    _held = sum(1 for error in _buckets.get("unresolved") or [] if error.get("status") in SAFETY_HELD_STATUSES)
-    _breakdown_bits = [f"{_unresolved - _held} errors"]
+    _held = sum(1 for error in _left if error.get("status") in SAFETY_HELD_STATUSES)
+    _errors = sum(warns_without_review([error]) for error in _left)
+    _breakdown_bits = [f"{_errors} errors"]
     if _held:
         _breakdown_bits.append(f"{_held} held by Safety")
+    if _passed := len(_left) - _held - _errors:
+        _breakdown_bits.append(f"{_passed} other failures")
     if _policy:
         _breakdown_bits.append(f"{_policy} policy-denied")
     if _recovered:

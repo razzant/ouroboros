@@ -1355,7 +1355,7 @@ def test_plugin_api_surface_is_frozen():
 def test_plugin_api_version_matches_documented_surface():
     from ouroboros.contracts.plugin_api import PLUGIN_API_VERSION, VALID_EXTENSION_PERMISSIONS
 
-    assert PLUGIN_API_VERSION == "2.8"
+    assert PLUGIN_API_VERSION == "2.9"
     assert "presence" in VALID_EXTENSION_PERMISSIONS
     # A router, and a bound call asking its model or reading its work.
     assert {"model_router", "ask_model", "read_sources"} <= VALID_EXTENSION_PERMISSIONS

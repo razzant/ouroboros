@@ -13,6 +13,11 @@ from typing import Any, Mapping, Optional
 
 OWNER_PRESS = "owner_press"
 OWNER_CARD_INPUT = "owner_card_input"  # retired submission: the input still reached this work, its words are unknown
+# How the line over a carried row begins and what stands under it: for its writer and for the texts that promise it.
+QUOTE_HEADINGS = {"": ("Owner words quoted verbatim", "their words, with call speech marked as recognized by a program"),
+                  OWNER_PRESS: ("Owner card press", "an option they pressed"),
+                  OWNER_CARD_INPUT: ("Owner card input", "a card they submitted, its typed words unknown")}
+QUOTE_LINES = "{}, {} or {}".format(*(f'"[{heading}" ({under})' for heading, under in QUOTE_HEADINGS.values()))
 AFTER_ANSWER = "post_answer_owner_context"  # restrictive evidence, never a corpus entry of its own
 ANSWER_INTERVAL = "_update_quiz_post_answer"  # one captured interval, in both the task record and a working checkpoint
 WAITING_ANSWER_SEQ = "_update_quiz_opening_seq"
@@ -537,7 +542,7 @@ def submitted_fields_line(target: Mapping) -> str:
     return f"[Host record: submitted fields (JSON): {json.dumps(values, ensure_ascii=False)}; independently entered fields: {recorded}]"
 
 
-def submission_evidence_lines(row: Mapping, *, opening: bool = False) -> list[str]:
+def submission_evidence_lines(row: Mapping, *, opening: bool = False, reply_sources: set | None = None) -> list[str]:
     """Files, submitted fields and the bound Reply beside the answer. A later quiz without a separate card view
     shows its retained question and choice here, under the card's address, without another source read."""
     from ouroboros.chat_uploads import retained_attachments_note
@@ -553,6 +558,10 @@ def submission_evidence_lines(row: Mapping, *, opening: bool = False) -> list[st
             lines += [f"Recorded card ({address}):", text]
     if quote := program_reply_text(target):
         lines.append(quote)
+    if reply_sources is not None:
+        from ouroboros.peer_letter_reply import continuation_source
+
+        lines.extend(continuation_source(target, reply_sources))
     return lines
 
 
@@ -907,8 +916,7 @@ def card_reference_view(target: Mapping) -> dict:
 def merged_card_reply(shown: Any, later: Any) -> dict[str, Any] | None:
     """When ``later`` is a fuller copy of the same living-card reply as ``shown`` (matching ``address`` and
     ``card_id``) and supplies a missing body, return ``shown`` with just the missing body and provenance fields."""
-    shown = shown if isinstance(shown, Mapping) else {}
-    later = later if isinstance(later, Mapping) else {}
+    shown, later = _mapping(shown), _mapping(later)
     if (later.get("address") and shown.get("address") == later["address"]
             and shown.get("card_id") and shown["card_id"] == later.get("card_id")
             and later.get("text") and not shown.get("text")):
@@ -922,10 +930,8 @@ def qualify_reconstructed_card_reference(row: Any, kept: Mapping[str, dict[str, 
     mark a direct snapshot, a context (``went_to``) row, or an unrelated legacy row."""
     if not isinstance(row, Mapping):
         return
-    carried = row.get("carried")
-    carried_answer = row.get("corpus_answer")
-    if ((isinstance(carried, Mapping) and carried.get("went_to"))
-            or not isinstance(carried_answer, Mapping) or not carried_answer
+    carried_answer = _mapping(row.get("corpus_answer"))
+    if (_mapping(row.get("carried")).get("went_to") or not carried_answer
             or row.get("kind") == "card_input"
             or any(row.get(k) for k in ("card_press", "card_delivery", "late_answer"))):
         return
@@ -937,10 +943,8 @@ def qualify_reconstructed_card_reference(row: Any, kept: Mapping[str, dict[str, 
         candidate = kept.get(owner_row_address(row))
         if candidate is not None and not candidate.get("row_sha256"):
             listed = candidate
-    reply = carried_answer.get("reply_to")
-    ref_card = card_reference_view(reply if isinstance(reply, Mapping) else {})
-    shown = (listed or {}).get("reply_to")
-    shown = shown if isinstance(shown, Mapping) else {}
+    ref_card = card_reference_view(_mapping(carried_answer.get("reply_to")))
+    shown = _mapping((listed or {}).get("reply_to"))
     if (listed is not None and listed.get("carried") and not listed.get("mail_kind")
             and shown.get("text") and not shown.get("note") and ref_card.get("note")
             and shown.get("address") == ref_card.get("address")

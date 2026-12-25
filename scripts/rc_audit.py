@@ -113,7 +113,6 @@ from ouroboros.settings_defaults import (  # noqa: E402
     REVIEW_POOL_MIGRATION_CLASS_LINE,
 )
 from ouroboros.skill_loader import (  # noqa: E402
-    SkillPayloadUnreadable,
     _sanitize_skill_name,
     _walk_skill_packages,
     compute_content_hash,
@@ -607,28 +606,18 @@ def _audit_one_skill(
                 manifest_entry=manifest.entry,
                 manifest_scripts=manifest.scripts,
             )
-        except SkillPayloadUnreadable as exc:
-            findings.append(_finding(
-                "unauditable-source", SEV_INCOMPATIBLE, rel,
-                f"skill payload unreadable ({exc}) — the hash-bound review "
-                "PASS cannot be verified against the current bytes",
-                "fix the payload files, then re-run the audit",
-            ))
-            return
         except (OSError, RuntimeError) as exc:
-            # compute_content_hash resolves the DECLARED entry/script paths
-            # unguarded (skill_loader._add_if_confined): a symlink loop there
-            # raises RuntimeError on supported 3.10 (OSError on later
-            # pathlib), never SkillPayloadUnreadable. Same disposition as an
-            # unreadable payload — this skill's PASS is unverifiable, but the
-            # rest of the install still gets audited (blocking finding, not
-            # exit 2).
+            # ``SkillPayloadUnreadable`` (a RuntimeError) names the file, the
+            # folder or the looping link nobody could read; a folder changed
+            # during the audit can still raise a raw error. This skill's PASS
+            # is unverifiable, but the rest of the install still gets audited
+            # (blocking finding, not exit 2).
             findings.append(_finding(
                 "unauditable-source", SEV_INCOMPATIBLE, rel,
-                f"skill payload hash failed ({type(exc).__name__}: {exc}) — "
-                "the hash-bound review PASS cannot be verified against the "
-                "current bytes",
-                "fix the payload paths/symlinks, then re-run the audit",
+                f"skill payload unreadable ({type(exc).__name__}: {exc}) — the "
+                "hash-bound review PASS cannot be verified against the current "
+                "bytes",
+                "fix the payload files, folders or links, then re-run the audit",
             ))
             return
         if stored_hash == current_hash:

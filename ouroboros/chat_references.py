@@ -1,18 +1,20 @@
 """Host-owned message addresses and Reply facts, shared by every owner ingress.
 
-References describe what the sender pointed at. Web ingress keeps the quoted row
-separate from a proven work address. The owner Telegram bridge resolves its own
-Project turn address; transient store errors there permit a safe retry. Selected
-passages require an authored source and remain sender-reported citations.
+Web quotes and proven work addresses are separate. Telegram resolves its Project turn and
+retries transient reads. Excerpts require authored words and remain sender-reported
+citations; letter parts remain local context.
 """
 from __future__ import annotations
 
 import copy
+import functools
+import re
 from collections.abc import Callable
 from hashlib import sha256
 from typing import Any, Dict, Mapping
 
 from ouroboros import chat_chain
+from ouroboros import peer_letter_reply as peer_reply
 from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
 from ouroboros.chat_chain import resolve_history_row as resolve_history_row
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
@@ -27,7 +29,7 @@ ADDRESS, REPLY_ADDRESS, ROOT_ADDRESS = "host_address", "reply", "root"
 
 # A selected passage's source as acceptance captured it. It rides the delivery's ``reply_reference``
 # by value, so a work reads it when history cannot (``owner_words.reply_target``), and is never stored on the owner row.
-SOURCE_KEYS = ("text", "attachments", "source_author")
+SOURCE_KEYS = ("text", "attachments", "source_author", peer_reply.CAPTURE)
 
 
 def stored_reply(reply):
@@ -37,16 +39,8 @@ def stored_reply(reply):
 
 def has_source(reply) -> bool:
     """Whether a reference carries its selected passage's source (words or files), not only its preview."""
-    return isinstance(reply, dict) and bool(reply.get("text") or reply.get("attachments"))
-
-
-def _same_selection(prior: Mapping[str, Any], citation: Mapping[str, Any]) -> bool:
-    """Two carriers' records of one selected reply: the exact address and passage (offsets refer to the rendered
-    body, so the selections are compared to each other, never to raw Markdown) and one source actor. Each reader
-    labels a person its own way (``You`` and ``User [source=web]``), so the host's role for the replied row decides
-    when both recorded it, else the label itself; an identity is never read out of a label."""
-    actor = "role" if prior.get("role") and citation.get("role") else "author"
-    return all(prior.get(key) == citation.get(key) for key in ("address", "excerpt", actor))
+    return isinstance(reply, dict) and bool(peer_reply.captured(reply) if peer_reply.is_key(reply.get("address"))
+                                           else reply.get("text") or reply.get("attachments"))
 
 
 WORK_CARD_FIELDS = ("address", "chat_id", "role", "author_label", "kind", "snippet", "chars", "task_id")
@@ -96,15 +90,15 @@ def _visible_history_row(root, address, *, strict_transient=False):
 
 
 def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, visible: bool = False) -> Dict[str, Any]:
-    """A whole Reply reads either history stream as context, never my human's words. Late results keep a locator;
-    a selected passage reads authored chat or keeps its captured source if now unreadable. ``with_source``, for a
-    reader that tells a source it could not read from an empty one: ``source_available``, whether the addressed row
-    was read (even empty, or files alone) or a selected passage's captured source rides by value (no such key for a
-    late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words.
-    ``visible`` shows a lifecycle row's authored answer from that same read; the default keeps the stored notice
-    for the owner corpus and Safety."""
+    """Read both history streams as context, never owner words. Late results keep only their locator (no source flag).
+    A selected passage reads authored chat or keeps its acceptance capture if the row cannot be read.
+    ``with_source`` distinguishes unreadable from available (including empty words or files alone) and carries
+    ``AUTHORED_SOURCE`` when the text opens with its row's authored words. ``visible`` reads a lifecycle row's
+    authored answer in place of the stored notice; the default serves the owner corpus and Safety."""
     reference = reference if isinstance(reference, Mapping) else {}
     address = str(reference.get("address") or "")
+    if peer_reply.is_key(address):
+        return peer_reply.target(drive_root, reference)
     if not address or address.startswith("task:"):
         return {}
     citation = {"excerpt": reference["excerpt"]} if reference.get("excerpt") else {}
@@ -233,11 +227,14 @@ def _captured_source(reference: Mapping[str, Any], text: str) -> dict:
 
 
 def corpus_reply_target(root: Any, reference: Any, *, held: Any = None) -> Dict[str, Any]:
-    """A host-accepted Reply's target for an owner corpus, not a rendered source or an authority check.
-
-    A rebuilt owner row can hold the card separately; an ordinary reference keeps its existing reader.
-    """
-    return accepted_work_card(reference or held) or reply_target(root, reference)
+    """The host-accepted target for an owner corpus, including a separately held card or bound source.
+    This is neither a rendered source nor an authority check; an ordinary reference keeps its reader."""
+    candidate = reference or held
+    if isinstance(candidate, Mapping) and peer_reply.is_key(candidate.get("address")):
+        return peer_reply.target(root, peer_reply.carry(candidate, held))
+    if not reference and isinstance(held, Mapping) and str(held.get("address")).startswith(("platform message ", "replied message ")):
+        return dict(held)  # what a chat message answers has no row of its own (``presence_message_facts.reply_target``)
+    return accepted_work_card(candidate) or reply_target(root, reference)
 
 
 def selected_reply_target(root, source, matching_deliveries):
@@ -248,17 +245,20 @@ def selected_reply_target(root, source, matching_deliveries):
     target = held if isinstance(held, Mapping) and held else reply_target(root, source.get("reply_to"))
     if not target.get("address") or has_source(target):
         return target
-    return next((prior for prior in matching_deliveries if isinstance(prior, Mapping) and prior.get("text")
+    return next((prior for prior in matching_deliveries if isinstance(prior, Mapping)
+                 and (peer_reply.captured(prior) if peer_reply.is_key(target["address"]) else prior.get("text"))
                  and all(prior.get(key) == target.get(key) for key in ("address", "excerpt"))), target)
 
 
 def delivery_reply(stored, held):
     """The saved row's reference as delivery carries it: the source acceptance captured stays beside it while ``held``
     names the same address and passage, never beside another's."""
+    if isinstance(stored, dict) and peer_reply.is_key(stored.get("address")):
+        return peer_reply.carry(stored, held)
     if not (isinstance(stored, dict) and isinstance(held, dict) and stored.get("excerpt")
             and held.get("address") == stored.get("address") and held.get("excerpt") == stored.get("excerpt")):
         return stored
-    return {**stored, **{key: held[key] for key in SOURCE_KEYS if key in held}}
+    return {**stored, **{key: held[key] for key in SOURCE_KEYS if key != peer_reply.CAPTURE and key in held}}
 
 
 def _card_display(root, row: dict) -> dict:
@@ -469,6 +469,8 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
     """Resolve a transport-neutral Reply address once, at acceptance."""
     if not isinstance(address, str):
         raise ValueError("reply_to must be an address string")
+    if peer_reply.is_key(address):
+        raise peer_reply.PeerLetterReplyInvalid("A letter part needs a Web selection.")
     if not address:
         return {}
     if address.startswith("task:"):
@@ -476,11 +478,9 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
         task_id = address[5:]
         try:
             task = load_effective_task_result(root, task_id, materialize_artifacts=False) if task_id else None
-        except (StoreBusy, StoreMigrating):
-            if strict_transient:
+        except (OSError, StoreError) as exc:
+            if strict_transient and isinstance(exc, (StoreBusy, StoreMigrating)):
                 raise
-            task = None
-        except (OSError, StoreError):
             task = None
         if task:
             return {"address": address, "chat_id": int(task.get("chat_id") or 1), "role": "assistant",
@@ -491,11 +491,9 @@ def resolve_reply(root, address: str, *, strict_transient: bool = False) -> dict
     else:
         try:
             row, found = _visible_history_row(root, address, strict_transient=strict_transient)
-        except (StoreBusy, StoreMigrating):
-            if strict_transient:
+        except (OSError, ValueError, StoreError) as exc:
+            if strict_transient and isinstance(exc, (StoreBusy, StoreMigrating)):
                 raise
-            row = None
-        except (OSError, ValueError, StoreError):
             row = None
         if row:
             return reference_from_row(row, root, progress=found.get("source") == "progress")
@@ -549,6 +547,7 @@ _MAX_LEGACY_REPLY_HOPS = 16
 
 
 def _outgoing_reply_work(root, row: dict) -> str | None:
+    from ouroboros import conversation_lease
     from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.presence_owner_contact import private_main_row
     from ouroboros.project_dialogue import ORIGIN_ADDRESSED_NOTICE_TYPES
@@ -557,7 +556,7 @@ def _outgoing_reply_work(root, row: dict) -> str | None:
     kind = row.get("type") or row.get("system_type") or ""
     task_id = str(row.get("task_id") or "")
     if (private_main_row(row) or row_provenance(row) == "place"
-            or kind in ORIGIN_ADDRESSED_NOTICE_TYPES - {"relay_reply"}):
+            or kind in (ORIGIN_ADDRESSED_NOTICE_TYPES | {"model_capability_notice"}) - {"relay_reply"}):  # its work is where a page draws it
         return None
     if linked := row.get("about_work_task_id"):
         return linked
@@ -574,20 +573,25 @@ def _outgoing_reply_work(root, row: dict) -> str | None:
     if project_binding_for_task(root, task_id, strict=True):
         return task_id
     task = load_task_result(root, task_id, strict=True)
-    if not task:
-        return task_id if row.get("is_progress") else None
-    if not task.get("_is_direct_chat") or task.get("detached_at"):
-        return task_id
-    return None
+    if task and peer_reply.is_card(row):
+        from ouroboros.work_reply import letter_author_away
+
+        return None if conversation_lease.owner_conversation_key(task) and not letter_author_away(task) else task_id
+    if task:
+        return task_id if not task.get("_is_direct_chat") or task.get("detached_at") else None
+    direct_letter = row.get("_is_direct_chat") is True and peer_reply.is_card(row)
+    return task_id if row.get("is_progress") and not direct_letter else None
 
 
 class ReplyExcerptNotAuthored(ValueError):
     """The resolved source has no eligible authored body or caption."""
 
 
-def reply_identity(metadata: dict) -> dict:
+def reply_identity(metadata: dict, *, web_chat_id: int | None = None) -> dict:
     """The sender's part of a Reply. Never accept a client author, snippet, kind or routing fact."""
     address = metadata.get("reply_to", "")
+    if peer_reply.is_selection(address):
+        return peer_reply.selection(metadata, web_chat_id)
     if not isinstance(address, str):
         raise ValueError("reply_to must be an address string")
     ref = {"address": address} if address else {}
@@ -597,18 +601,10 @@ def reply_identity(metadata: dict) -> dict:
             raise ValueError("reply_excerpt needs an addressed message")
         text, start = excerpt.get("text"), excerpt.get("start_utf16")
         if (not isinstance(text, str) or not text.strip() or type(start) is not int
-                or not 0 <= start <= 2**53 - 1 or not _valid_unicode(text)):
+                or not 0 <= start <= 2**53 - 1 or re.search(r"[\ud800-\udfff]", text)):
             raise ValueError("reply_excerpt needs nonempty Unicode text and a nonnegative UTF-16 position")
         ref["excerpt"] = {"text": text, "start_utf16": start}
     return ref
-
-
-def _valid_unicode(text: str) -> bool:
-    try:
-        text.encode("utf-8")
-        return True
-    except UnicodeEncodeError:
-        return False
 
 
 def same_reply(root, stored: dict, requested: dict) -> bool:
@@ -616,6 +612,8 @@ def same_reply(root, stored: dict, requested: dict) -> bool:
     if stored.get("excerpt") != requested.get("excerpt"):
         return False
     saved, wanted = stored.get("address"), requested.get("address")
+    if peer_reply.is_key(saved) or "letter_part" in requested:
+        return peer_reply.same_selection(stored, requested)
     if saved == wanted and not requested.get("row_sha256"):
         return True
     if not saved or not wanted or stored.get("unresolved"):
@@ -677,15 +675,25 @@ def _quotable(root, row: dict) -> bool:
         and not _card_display_only(row, _card_display(root, row))))
 
 
+def _letter_reference(root, row, chat_id):
+    """Prove the progress row is here and stamp its local route before reading the part's words."""
+    room = _strict_room(root, chat_id, {}, strict_transient=True)
+    if room and history_row_destination(root, row, chat_id, *room)["state"] == "found":
+        return _with_reply_work(root, row, reference_from_row(row, root, progress=True))
+    return {}
+
+
 def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_transient: bool = False,
-                  route_work: bool = False) -> dict:
+                  route_work: bool = False, web_chat_id: int | None = None) -> dict:
     """Fresh selections require a real authored row (``_quotable``). A duplicate compares with its original acceptance."""
-    ref = reply_identity(metadata)
+    ref = reply_identity(metadata, web_chat_id=web_chat_id)
     if accepted is not None:
         return ref  # rejoin_or_refuse compares it before using the saved resolution
+    if "letter_part" in ref:
+        return peer_reply.resolve_selection(root, ref, web_chat_id, _letter_reference, _snippet)
     address = ref.get("address", "")
     selected = "excerpt" in ref
-    if not selected and (not route_work or not address or address.startswith("task:")):
+    if not selected and (not address or address.startswith("task:") or (not route_work and web_chat_id is None)):
         resolved = resolve_reply(root, address, strict_transient=strict_transient)
         return ({**resolved, "work_task_id": resolved.get("task_id", "")}
                 if route_work and address.startswith("task:") else resolved)
@@ -698,7 +706,9 @@ def ingress_reply(root, metadata: dict, *, accepted: dict | None = None, strict_
     if not selected:
         if not row:
             return {"address": address, "unresolved": True}
-        return _with_reply_work(root, row, reference_from_row(row, root, progress=resolved_at.get("source") == "progress"))
+        peer_reply.require_part(row, web_chat_id=web_chat_id)
+        resolved = reference_from_row(row, root, progress=resolved_at.get("source") == "progress")
+        return _with_reply_work(root, row, resolved) if route_work else resolved
     if row is None:  # resolve_row checks the room, timestamp and every supplied digest digit
         raise ReplyExcerptUnavailable("The quoted message is unavailable. Retry or clear the quote.")
     if not _quotable(root, row):
@@ -1068,20 +1078,14 @@ def decided_reply_address(row: dict) -> dict:
 
 def _origin_ref(root, task_id: str):
     """The owner message that began ``task_id``: as its live turn or running task holds it, else its stored result."""
-    from ouroboros.task_status import load_effective_task_result
-    from supervisor import queue
     from supervisor.active_activity import get_direct_activity_registry
 
-    activity, running = get_direct_activity_registry().get(task_id), None
+    activity = get_direct_activity_registry().get(task_id)
     if activity is not None:
         ref = activity.origin_message_ref
     else:
-        with queue._queue_lock:
-            running = queue.RUNNING.get(task_id)
-        ref = ((running or {}).get("task") or {}).get("origin_message_ref")
-        if running is None:
-            task = load_effective_task_result(root, task_id, materialize_artifacts=False) or {}
-            ref = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
+        task = _turn_task(root, task_id)
+        ref = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     return ref if isinstance(ref, dict) else None
 
 
@@ -1231,13 +1235,22 @@ def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: 
     and its root's address, which alone needs the room's binding read. With a binding, the address rides
     beside it (``telegram_root``, read only by the bundled bridge, so another connector bound there keeps
     the row); an exact Reply's turn's progress gets where its answer goes but without the anchor, so Silent
-    mode replaces it as before; ``{}`` for any other row. An ordinary host status has a room even without a
-    live turn and never reloads completed work to reconstruct a Telegram route."""
+    mode replaces it as before; the two lines about an awaited reply whose model is out of reach (``reply_wait``) go to
+    the bot and chat that took the owner message its turn began with, and only there: the room's binding may change
+    or be forgotten between them. That address carries the mark, so a reply asked for in the app shows none; ``{}``
+    for any other row. An ordinary host status has a room even without a live turn and never reloads completed work
+    to reconstruct a Telegram route."""
     if _helper_card(meta, role, system_type, is_progress=is_progress):
         root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
         if address := turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id):
             return _mirror_helper(room_binding(), address)
-    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
+    if not (is_progress and task_id):
+        return {}
+    address = turn_reply_transport(root, task_id, anchor=False, live_only=role == "system")
+    if wait := meta.get("reply_wait"):
+        address = address or telegram_root_address(root, task_id)
+        return {**address, ADDRESS: REPLY_ADDRESS, "reply_wait": wait} if address else {}
+    return address
 
 
 def delegated_activity_transport(root, task_id: str, bound: dict, meta: dict, *, role: str, system_type: str) -> dict | None:
@@ -1390,19 +1403,16 @@ def name_question_copies(root, copies) -> None:
 def saved_decisions(root, keys) -> dict:
     """``(asker, quiz id) -> row``: each question's saved answer or closure, by the name its writer gives it
     (``quiz_answer:<asker>:<quiz>``, ``quiz_closed:<asker>:<quiz>``), all in one lookup: what settles a card whose
-    question block has gone while no page read holds its answer. Unreadable is no record: the card stays as stored."""
+    question block has gone while no page read holds its answer. A read that fails raises: unknown is no open card."""
     from ouroboros import dialogue_store as ds
 
     names = {f"{kind}:{asker}:{quiz}": (asker, quiz) for asker, quiz in keys for kind in ("quiz_answer", "quiz_closed")}
     found: dict = {}
-    try:
-        for entry in ds.iter_probes(root, "chat", [("client_message_id", name) for name in sorted(names)]):
-            key, quiz = names.get(str(entry.row.get("client_message_id") or "")), entry.row.get("quiz")
-            if (key and entry.row.get("type") in {"quiz_answer", "quiz_closed"} and entry.row.get("task_id") == key[0]
-                    and isinstance(quiz, dict) and quiz.get("quiz_id") == key[1]):
-                found.setdefault(key, entry.row)
-    except (OSError, StoreError):
-        return {}
+    for entry in ds.iter_probes(root, "chat", [("client_message_id", name) for name in sorted(names)]):
+        key, quiz = names.get(str(entry.row.get("client_message_id") or "")), entry.row.get("quiz")
+        if (key and entry.row.get("type") in {"quiz_answer", "quiz_closed"} and entry.row.get("task_id") == key[0]
+                and isinstance(quiz, dict) and quiz.get("quiz_id") == key[1]):
+            found.setdefault(key, entry.row)
     return found
 
 
@@ -1522,7 +1532,8 @@ def question_quote(root, chat_id, row, cache=None, *, typed=None) -> dict:
 def _strict_room(root, chat_id, cache, *, strict_transient=False):
     """``(project ids, source refs, rooms)`` of room ``chat_id`` as the quote's press reads them (the exact read's
     strict authority, ``gateway.history._project_history_context``), read once per ``cache``: the registry once, lent
-    to the room rule and to the homes it checks; None while that authority cannot be read."""
+    to the room rule and to the homes it checks; None while that authority cannot be read. The refs are the room
+    rule's deferred read (``room_membership``): a Project's origins, only for an owner row nothing else places there."""
     if ("strict_room", chat_id) not in cache:
         from ouroboros.project_admission import reserved_rooms
         from ouroboros.project_dialogue import source_refs_for_project
@@ -1531,9 +1542,8 @@ def _strict_room(root, chat_id, cache, *, strict_transient=False):
         try:
             rows = reserved_rooms(root)
             rooms = RoomResolver(root, strict=True, reserved={row["id"]: row for row in rows})
-            projects = {row["chat_id"] for row in rows}
-            refs = source_refs_for_project(root, chat_id, bindings=rooms.bindings) if chat_id in projects else []
-            cache[("strict_room", chat_id)] = projects, refs, rooms
+            refs = functools.cache(lambda: source_refs_for_project(root, chat_id, bindings=rooms.bindings))
+            cache[("strict_room", chat_id)] = {row["chat_id"] for row in rows}, refs, rooms
         except (OSError, ValueError, TypeError, KeyError, StoreError) as exc:
             if strict_transient and isinstance(exc, (StoreBusy, StoreMigrating)):
                 raise

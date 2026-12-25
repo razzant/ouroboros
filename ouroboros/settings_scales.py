@@ -209,7 +209,8 @@ def resolve_prompt_cache_ttl(stored: Any = None) -> str:
     Validated like ``resolve_effort``: an unknown value falls back to the shipped default.
     Consumed ONLY by the finalizer (``llm.LLMClient._normalize_payload_cache_ttl``), by
     ``review_helpers.cached_prompt_blocks`` (its marker gets stamped to the same value anyway),
-    by ``effort_evidence.session_prompt_cache_ttl_request`` for native session starts,
+    by ``effort_evidence.session_prompt_cache_ttl_request`` for native session starts, by
+    ``claudexor_model_source.cache_choices`` for model requests to Claude Code (no marker carries it there),
     and by ``usage_accounting._reservation_cost`` as the payload-free admission fallback
     (payload-carrying sites use the finalizer's applied TTL) — never by per-builder marking
     sites (docs/DEVELOPMENT.md cache-friendliness invariant)."""
@@ -233,12 +234,25 @@ def normalize_runtime_mode(value: Any) -> str:
     return text if text in VALID_RUNTIME_MODES else default_val
 
 
+def mode_word(value: Any) -> str:
+    """The word a closed choice was given; a stored "no" (``false``, ``no``, ``0``) says ``off``, a blank says nothing."""
+    text = "" if value is None else str(value).strip().lower()
+    return "off" if text in {"false", "no", "0"} else text
+
+
 VALID_SUBAGENTS_MODES = ("off", "auto", "swarm")
+VALID_TASK_REVIEW_MODES = ("off", "auto", "required")
 
 
 def normalize_subagents_mode(value: Any) -> str:
-    text = str(value or "").strip().lower()
+    text = mode_word(value)
     return text if text in VALID_SUBAGENTS_MODES else str(SETTINGS_DEFAULTS["OUROBOROS_SUBAGENTS_MODE"])
+
+
+def normalize_task_review_mode(value: Any) -> str:
+    """A blank stays one: nobody chose it, so what the launch says still counts."""
+    text = mode_word(value)
+    return text if not text or text in VALID_TASK_REVIEW_MODES else str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
 
 
 VALID_SAFETY_MODES = ("full", "light", "off")
@@ -307,7 +321,7 @@ RESTART_REQUIRED_SETTINGS = frozenset({
 
 
 # Presentation only: these getters run in the clock, outside an actor snapshot. A launched
-# wake keeps its admission facts; bounds apply when scheduling again, not to an existing alarm.
+# wake keeps its admission facts; bounds apply when scheduling again, a shorter longest wait to a pending sleep too.
 CONSCIOUSNESS_CLOCK_SETTINGS = frozenset({
     "OUROBOROS_CONSCIOUSNESS_AUTONOMY", "OUROBOROS_CONSCIOUSNESS_DAILY_USD",
     "OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "OUROBOROS_BG_WAKEUP_MIN", "OUROBOROS_BG_WAKEUP_MAX",
@@ -335,6 +349,8 @@ def setting_effect(key: str) -> str:
     if (key in ROUTE_SETTING_KEYS and key != MODEL_CONTEXT_WINDOWS_KEY) or key == LOCAL_FALLBACK_ONLY_KEY:  # it moves the chain
         return "next_call"
     if key == "OUROBOROS_EXTRA_CA_BUNDLE":  # also a Claudexor's next own start (claudexor_ca), never a restart of ours
+        return "next_task_engine"
+    if key == "OUROBOROS_CLAUDE_MODEL_SOURCE":  # only that next own start (claudexor_model_source); Settings says so
         return "next_task_engine"
     return "next_task"
 
@@ -441,8 +457,14 @@ OWNER_CAP_FORMAT_KEY = "_owner_cap_format"  # disk format, never an environment 
 SUBAGENT_CAP_KEY = "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"
 SUBAGENT_CAP_LEGACY = 6
 SUBAGENT_CAP_FORMAT_KEY = "_subagent_cap_format"  # disk format: a 6 saved before it was the form's, not a choice
+# The owner's longest wait between wake-ups, seconds (owner, 22.12.2026): the same shape. Blank, the shipped default, is
+# no number: how long to sleep is the mind's. A typo reads the earlier default, four hours.
+WAKE_MAX_KEY = "OUROBOROS_BG_WAKEUP_MAX"
+WAKE_MAX_LEGACY = 14400
+WAKE_MAX_FORMAT_KEY = "_wake_max_format"  # disk format: a 14400 saved before it was the form's, not a choice
 # The owner's optional numbers: blank is no number, a typo reads the finite value given here.
-OWNER_NUMBERS: dict[str, int] = {OWNER_CAP_KEY: OWNER_CAP_LEGACY, SUBAGENT_CAP_KEY: SUBAGENT_CAP_LEGACY}
+OWNER_NUMBERS: dict[str, int] = {OWNER_CAP_KEY: OWNER_CAP_LEGACY, SUBAGENT_CAP_KEY: SUBAGENT_CAP_LEGACY,
+                                 WAKE_MAX_KEY: WAKE_MAX_LEGACY}
 
 
 # «Requests at once per model» (owner, 13.11.2026, 5A and 6A): blank, the shipped default, is no number of the
@@ -456,7 +478,7 @@ MODEL_CAP_LEGACY = 3  # shipped before the owner's choice became optional; also 
 MODEL_CAP_FORMAT_KEY = "_model_cap_format"  # disk format, never an environment setting or owner knob
 # An optional number whose earlier shipped value every document carries: (key, that value, the marker that ends it).
 _UNCHOSEN_SAVED = ((OWNER_CAP_KEY, OWNER_CAP_LEGACY, OWNER_CAP_FORMAT_KEY), (MODEL_CAP_KEY, MODEL_CAP_LEGACY, MODEL_CAP_FORMAT_KEY),
-                   (SUBAGENT_CAP_KEY, SUBAGENT_CAP_LEGACY, SUBAGENT_CAP_FORMAT_KEY))
+                   (SUBAGENT_CAP_KEY, SUBAGENT_CAP_LEGACY, SUBAGENT_CAP_FORMAT_KEY), (WAKE_MAX_KEY, WAKE_MAX_LEGACY, WAKE_MAX_FORMAT_KEY))
 # The built-in model's GPU layers have the same history: a value they shipped with (``LOCAL_GPU_LEGACY``) saved
 # without the marker that makes it the owner's reads once as today's Auto (-1) inside the document (owner,
 # 29.11.2026), so the document still outranks an environment that mirrors the old value. A saved window stays: only
@@ -472,8 +494,8 @@ LOCAL_FALLBACK_ONLY_KEY = "_local_fallback_only"
 
 def unchosen_saved_document(raw: Any) -> Any:
     """The read seam's migration of a document from before an optional number (no format marker): the value the
-    shipped default saved for it (the owner cap's 10, the model limit's 3, the per-root subagent number's 6) reads as
-    blank, and a GPU layer number of ``_UNCHOSEN_LAUNCH`` as today's default, whatever its spelling. A read stays a
+    shipped default saved for it (the owner cap's 10, the model limit's 3, the per-root subagent number's 6, the longest
+    wait's 14400) reads as blank, and a GPU layer number of ``_UNCHOSEN_LAUNCH`` as today's default, whatever its spelling. A read stays a
     read; every view carries the markers (``defaults_for_settings_document``), so the next whole-document save ends
     the migration, and a partial save writes the blank the migration read."""
     if not isinstance(raw, Mapping):

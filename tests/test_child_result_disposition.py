@@ -949,7 +949,7 @@ def test_full_blackboard_never_locks_out_validated_dispositions(tmp_path, monkey
     refused = ttl.tree_ledger_append(
         root_id, "note", "just chatter", task_id="t1", data_root=tmp_path,
     )
-    assert "ledger is full" in refused
+    assert "ledger is full (>2MB) and takes no more notes of any length, only decisions about a direct child's result" in refused
 
     # ...but a validated child-result disposition still lands.
     accepted = ttl.tree_ledger_append(

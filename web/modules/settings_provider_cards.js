@@ -1,4 +1,5 @@
 // Provider-card markup shared by Settings and the builtin wizard. Assets resolve beside this module.
+import { fmt } from './i18n.js';
 import { kimiPlanHtml } from './kimi_code_preset.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -146,10 +147,13 @@ const TEST_TITLE = 'Runs a short, bounded test. Provider charges may apply.';
 // A profiled key the launch holds cannot be cleared: this drops a replacement typed over it (settings_connections.js shows it then).
 const KEEP_SAVED_KEY_HTML = '<button type="button" class="btn btn-default" data-connection-keep-saved hidden title="Drop what you typed and keep the key this launch provides">Keep saved key</button>';
 
+// The visible label stays short inside its card; the field's accessible name says whose key it is, by the owner's own label.
+const accessibleName = (card, keyName, field) => escapeHtml(keyName
+    ? fmt('{provider} {name} {field}', { provider: card.title, name: keyName, field: { own: field.label } }) : `${card.title} ${field.label}`);
+
 function connectionFieldHtml(card, field, { stem, value, builtin, keyName, unsaved = false }) {
     const id = builtin ? field.id : `${stem}-${field.rowField.replace(/_/g, '-')}`;
-    // The visible label stays short inside its card; the field's accessible name says whose key it is.
-    const accessible = escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '));
+    const accessible = accessibleName(card, keyName, field);
     if (field.options) {
         const shown = optionShown(field, value);
         return `<div class="form-field ui-field" data-connection-ollama hidden><label for="${id}">${field.label}</label>`
@@ -214,7 +218,7 @@ export const choiceStart = (field, older = '') => (text(older).trim() ? field.ab
 
 // The line under the strip: what the chosen option means, or that the stored word is none of the options.
 const choiceNote = (field, shown, word) => (shown ? field.choices.find((choice) => choice.value === shown).note
-    : `Saved value “${text(word).trim()}” is none of these. Choose one.`);
+    : fmt('Saved value “{value}” is none of these. Choose one.', { value: text(word).trim() }));
 const choiceField = (holder) => PROVIDER_CARDS.find((card) => card.kind === holder.dataset.connectionChoice)
     .fields.find((field) => field.choices && field.rowField === holder.dataset.choiceField);
 
@@ -230,7 +234,7 @@ export function connectionChoiceHtml(card, field, { id, value = '', stored = val
         <div class="form-field ui-field" data-connection-choice="${card.kind}" data-choice-field="${field.rowField}">
             <label>${field.label}</label>
             <input type="hidden" id="${id}" data-connection-field="${field.rowField}" value="${escapeHtml(word)}" data-applied-value="${escapeHtml(stored)}"${start ? ' data-fresh="1"' : ''}${seeded ? ' data-seeded="1"' : ''}>
-            <div class="ui-segment-group" role="group" aria-label="${escapeHtml([card.title, keyName, field.label].filter(Boolean).join(' '))}" aria-describedby="${id}-note">${options}</div>
+            <div class="ui-segment-group" role="group" aria-label="${accessibleName(card, keyName, field)}" aria-describedby="${id}-note">${options}</div>
             <div class="ui-field-help" id="${id}-note" data-connection-choice-note${shown ? '' : ' data-tone="error"'}>${escapeHtml(choiceNote(field, shown, word))}</div>
         </div>`;
 }
@@ -406,6 +410,7 @@ export function connectionRowHtml(card, row = {}) {
                 <div class="connection-note" data-connection-launch hidden></div>
                 <div class="connection-note" data-connection-fixed-fields hidden></div>
                 ${card.profile && card.note ? `<div class="connection-note" data-connection-profile-note>${card.note}</div>` : ''}
+                ${card.more ? `<div class="connection-note">${card.testNote}</div>${card.more}` : ''}
             </div>
         </div>`;
 }

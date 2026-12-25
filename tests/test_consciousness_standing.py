@@ -58,7 +58,7 @@ def test_a_failed_root_stands_in_two_consecutive_wakes_while_its_transition_reac
     assert second.events == ()
     for observation, ago in ((first, "10 min ago"), (second, "20 min ago")):
         assert observation.standing[0].lines == (
-            f"- task fell Failed in project Audit, ended {ago}: do fell; cause provider_unavailable; "
+            f"- task fell Stopped (cut off, nobody stopped it) in project Audit, ended {ago}: do fell; cause provider_unavailable; "
             "Continue open (provider_unavailable); get_task_result(task_id='fell')",)
         assert observation.counts()["fallen_work"] == 1
         text = observation.full_text()
@@ -213,6 +213,11 @@ def test_a_pre_start_hosts_bound_names_its_typed_cause_on_its_standing_line(tmp_
     line = standing.fallen_line({"task_id": "fell", "title": "Synthetic report", **row}, project="Fixture project",
                                 now=T0, named_above=False)
     assert "; cause deadline; " in line and "finalize_requested" not in line
+    # The router's facts and who ended it say the same: a bound of the host's, no person's decision.
+    from ouroboros.outcome_ending import stopped_by
+    from ouroboros.server_routing_context import _ended_work_facts
+
+    assert _ended_work_facts(row, "fell")["cause"] == "deadline" and stopped_by(row) == "cut off, nobody stopped it"
 
 
 def test_work_a_wake_started_is_listed_it_is_not_the_wake(tmp_path):
@@ -274,9 +279,40 @@ def test_a_presence_row_whose_carrier_lost_its_id_neither_stands_nor_retires(tmp
     assert _listed(tmp_path) == ["fell"]
 
 
+CUT = {"status": "failed", "reason_code": "provider_unavailable",
+       "outcome_axes": {"execution": {"status": "infra_failed", "reason_code": "provider_unavailable"}}}
+AUTHOR_STOP = {"status": "completed", "reason_code": "final_message", "outcome_axes": {
+    "execution": {"status": "ok", "task_completion": {"action": "stop", "rationale": "Nothing left to check."}},
+    "objective": {"status": "fail", "source": "task_completion", "reason": "author_stop"}}}
+
+
+@pytest.mark.parametrize("row, told", [
+    (CUT, "Stopped (cut off, nobody stopped it)"),
+    ({"status": "cancelled", "cancel_origin": {"source": "http_single", "stop_policy": "immediate"}}, "Stopped (by my human)"),
+    ({**CUT, "reason_code": "owner_requested_finalization", "cancel_origin": {
+        "source": "http_graceful", "stop_policy": "finalize_then_cancel"}}, "Stopped (by my human)"),
+    (AUTHOR_STOP, "Stopped (by its own author)"),
+    ({"status": "cancelled", "cancel_origin": {"source": "agent_tool"}}, "Stopped (cancelled by agent_tool)"),
+    ({"status": "cancelled", "cancel_origin": {"source": "server_shutdown"}}, "Stopped (cancelled by server_shutdown)"),
+    # Every helper of a stopped tree carries the cascade's own source, whoever stopped the tree: a human or an agent.
+    ({"status": "cancelled", "cancel_origin": {"source": "cascade_descendant", "requested_by": "root"}}, "Stopped (with the work it belongs to)"),
+    ({"status": "cancelled", "reason_code": "budget_exhausted"}, "Stopped (cut off, nobody stopped it)"),  # a limit
+    ({"status": "cancelled"}, "Stopped (who stopped it is not recorded)"),
+    ({"status": "completed", "outcome_axes": {"review": {"status": "fail"}}}, "Failed"),
+    ({"status": "completed"}, "Done"), ({"status": "interrupted"}, "Interrupted"),
+])
+def test_the_mind_reads_who_ended_a_stopped_work_beside_the_word(row, told):
+    """The card's word alone could sound like my human's wish to leave the work: a provider that went silent and a
+    press of Stop share it, so every line and routing fact of the mind names who ended it (``told_outcome``)."""
+    from ouroboros.outcome_ending import stopped_by, told_outcome
+
+    assert told_outcome(row) == told
+    assert stopped_by(row) == (told[len("Stopped ("):-1] if told.startswith("Stopped") else "")
+
+
 def test_an_answer_that_reached_the_chat_reads_done_and_does_not_stand(tmp_path):
     """A final that reached the chat before its finalization was cut is stored ``failed`` and reads Done on every
-    owner surface (owner 15.11); an owed one keeps its Failed word and stands."""
+    owner surface (owner 15.11); an owed one reads Stopped, cut off, and stands."""
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
     from ouroboros.working_checkpoint import REASON_FINALIZATION_INCOMPLETE
 
@@ -292,7 +328,7 @@ def test_an_answer_that_reached_the_chat_reads_done_and_does_not_stand(tmp_path)
     assert not standing.ended_without_success(cut("delivered")) and _listed(tmp_path) == []
     assert standing.ended_without_success(cut("owed"))
     [work] = standing.fallen_works(tmp_path, now=T0, projects=PROJECTS)
-    assert work.task_id == "cut" and "- task cut Failed in project Audit," in work.line
+    assert work.task_id == "cut" and "- task cut Stopped (cut off, nobody stopped it) in project Audit," in work.line
 
 
 def _bind(root, **projects_by_task):
@@ -314,7 +350,7 @@ def test_a_root_counts_in_the_project_its_binding_names_never_in_the_copy_it_sta
     _bind(tmp_path, converted="p1")
     works = standing.fallen_works(tmp_path, now=T0, projects=projects)
     assert {work.task_id: work.project_id for work in works} == {"converted": "p1", "earlier": "other"}
-    assert "- task converted Failed in project Audit," in works[0].line
+    assert "- task converted Stopped (cut off, nobody stopped it) in project Audit," in works[0].line
 
 
 def test_a_root_bound_to_the_project_later_retires_its_earlier_failure(tmp_path):
@@ -343,8 +379,9 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     _root(tmp_path, "converted", ts=T0 - 1800, project="other", ended=T0 - 600)
     _bind(tmp_path, converted="p1")
     placed = _observe(tmp_path)
-    assert [line.split(",")[0] for line in placed.standing[0].lines] == [
-        "- task converted Failed in project Audit", "- task earlier Failed in project Other"]
+    told = "Stopped (cut off, nobody stopped it) in project"
+    assert [line.partition(", ended")[0] for line in placed.standing[0].lines] == [
+        f"- task converted {told} Audit", f"- task earlier {told} Other"]
     assert not [gap for gap in placed.gaps if gap.startswith("fallen_work")]
     legacy = store_bindings.legacy_path(tmp_path)
     rows = {"null_row": None, "bad_project_id": {"task_id": "converted", "project_id": "Not a project"}}
@@ -364,7 +401,7 @@ def test_an_unreadable_binding_store_is_the_sections_gap_never_the_copy_a_root_s
     heal_bindings(tmp_path)
     save_bindings(tmp_path, {"bindings": {}})
     absent = _observe(tmp_path)
-    assert [line.split(",")[0] for line in absent.standing[0].lines] == ["- task converted Failed in project Other"]
+    assert [line.partition(", ended")[0] for line in absent.standing[0].lines] == [f"- task converted {told} Other"]
     assert not [gap for gap in absent.gaps if gap.startswith("fallen_work")]
 
 
@@ -497,7 +534,7 @@ def test_an_empty_lenient_read_lists_the_projects_its_validating_read_returns(tm
         gaps = set()
         sections = standing.standing_sections(standing.StandingFacts(root=tmp_path, now=T0, registry=lenient), gaps)
         assert [section.kind for section in sections] == [standing.FALLEN_KIND] and not gaps, lenient
-        assert len(sections[0].lines) == 1 and sections[0].lines[0].startswith("- task fell Failed in project Audit")
+        assert len(sections[0].lines) == 1 and sections[0].lines[0].startswith("- task fell Stopped (cut off, nobody stopped it) in project Audit")
 
 
 def test_every_form_of_the_wake_keeps_the_section_and_the_bare_pointer_folds_it(tmp_path):

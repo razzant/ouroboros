@@ -400,8 +400,8 @@ def test_access_blocked_message_has_single_period(tmp_path):
 def test_start_task_description_carries_ground_truth_probe():
     from ouroboros.tools.control import _START_TASK_DESCRIPTION
 
-    assert "ground-truth its existence with one cheap probe" in _START_TASK_DESCRIPTION
-    assert "memory of past work is not evidence" in _START_TASK_DESCRIPTION
+    assert "Memory of past work is not evidence that an artifact still exists" in _START_TASK_DESCRIPTION
+    assert "one cheap probe (list_skills, list_files) shows it" in _START_TASK_DESCRIPTION
 
 
 def test_redaction_filter_ssot_is_observability():

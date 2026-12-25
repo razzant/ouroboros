@@ -284,8 +284,8 @@ def terminal_custody_notice(result: Mapping[str, Any], *, owner_row: bool = Fals
     confirmed terminal whose accounting is not settled stays in the audit's open
     list (custody unchanged) and reads as terminal with that fact, never as live.
     Every reader sees only the categories holding something (#1403). ``owner_row``
-    is the owner's task-card row, which leaves Wrap up's receipt to its own row
-    (``owner_stop_receipt.retained_work_fields``); all other text keeps the receipt.
+    is the owner's task-card row: only what is still owed, so neither a run that ended and is accounted for nor
+    Wrap up's receipt, which has its own row (``owner_stop_receipt.retained_work_fields``); all other text keeps both.
     ``include_empty`` is the pre-#1403 text, for what is bound to its bytes and never
     shown: the child-result hash and recognising a Presence body composed with it.
     """
@@ -302,7 +302,7 @@ def terminal_custody_notice(result: Mapping[str, Any], *, owner_row: bool = Fals
     raw_open = audit.get("open_run_ids")
     open_ids = [str(value) for value in raw_open] if isinstance(raw_open, list) else []
     unsettled = {str(row.get("run_id")) for row in terminal} & set(open_ids)
-    shown_runs = [row for row in terminal if row.get("state") != "succeeded" or str(row.get("run_id")) in unsettled]
+    shown_runs = [row for row in terminal if (not owner_row and row.get("state") != "succeeded") or str(row.get("run_id")) in unsettled]
     groups = [
         ("Open delegated execution", [rid for rid in open_ids if rid not in unsettled]),
         ("Pending delegated invocations", audit.get("pending_invocation_ids")),
@@ -960,7 +960,7 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
     """
     from supervisor.events_task_done import _refresh_terminal_task_cost
     from supervisor.queue import task_has_live_ownership
-    from supervisor.task_ownership import TaskOwnershipRead
+    from supervisor.task_ownership import TaskOwnershipRead, without_stack
 
     try:
         with store.open_store(root, write=False) as txn:
@@ -970,7 +970,7 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
         ownership = TaskOwnershipRead(root)
         owned = task_has_live_ownership(tid, ownership=ownership)
         if report_store_failure and ownership.store_error is not None:
-            raise ownership.store_error
+            raise without_stack(ownership.store_error)
         if owned:
             return
         failures = [] if report_store_failure else None

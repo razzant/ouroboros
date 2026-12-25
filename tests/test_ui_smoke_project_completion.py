@@ -641,7 +641,7 @@ def test_ui_no_answer_ending_keeps_codes_copy_and_project_context(
                 assert "system" in row.get_attribute('class').split()
                 expect(row.locator('.sender')).to_have_text('System')
                 expect(row.locator('.project-ending-title')).to_have_text(meta['task_name'])
-                expect(row.locator('.ui-status')).to_have_text('Failed')
+                expect(row.locator('.ui-status')).to_have_text('Stopped')
                 expect(row.locator('.project-ending-cause')).to_have_text('The recorded reason has no description yet.')
                 expect(row.locator('.project-ending-salvage')).to_have_text(meta['completion_notice']['salvage'])
                 assert row.inner_text().count(meta['project_name']) == 1

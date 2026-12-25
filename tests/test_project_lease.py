@@ -14,6 +14,7 @@ from ouroboros.contracts.chat_id_policy import (
     project_chat_id,
 )
 from ouroboros.project_lease import (
+    folders_to_refresh,
     candidate_is_leasable,
     folder_projects,
     lane_folder,
@@ -361,6 +362,64 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
     first = lane_holders([], [root, kid, other, other_kid])
     assert first == {lane: {"root"}} and candidate_is_leasable(kid, first)
     assert not candidate_is_leasable(other_kid, first)
+
+
+def test_a_chat_turn_taken_to_the_background_keeps_its_rooms_folder_from_the_next_work():
+    """In its chat a turn answers beside the room's work. Taken to the background it goes on writing in the same folder,
+    which only its admission names, and the next background work waits for it. It waits for none itself and stops
+    nobody already at work there, their helpers included: one of them may be waiting for its end, or it for theirs. So
+    asleep, warm or cold, it holds nothing; its helper at work does. A room with no folder has nothing to keep."""
+    shared = "/work/shared"
+    turn = {**_task("p", tid="t1"), "root_task_id": "t1", "_is_direct_chat": True,
+            "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": shared}}}
+    moved, work = {**turn, "detached_at": 1.0}, _in("p", "r1", shared)
+    assert lane_holders([{**_meta(turn), "lane": "conversation"}], [work]) == {}
+    holders = lane_holders([_meta(moved)], [work])
+    assert not candidate_is_leasable(work, holders)
+    assert lane_wait(work, holders, folder_projects([_meta(moved), work])) == {
+        "lane": "folder", "task_id": "t1", "project_id": "p", "folder": shared}, "the person sees whom it waits for"
+    assert wait_folders(moved) == () and candidate_is_leasable(moved, lane_holders([_meta(work)], [moved]))
+    copier = _in("p", "k2", role="subagent", root="r1", metadata={"resource_intent": {"kind": "explicit_resource", "root": shared}})
+    assert candidate_is_leasable(copier, lane_holders([_meta(work), _meta(moved)], [copier])), "a helper of the work already there"
+    warm = {**_meta(moved), "owner_wait": {"state": "waiting"}}
+    assert candidate_is_leasable(work, lane_holders([warm], [work])), "it may be waiting for this very work"
+    asleep = {**moved, "_budget_pause": {"reason": "sleep"}}
+    helper = _in("p", "k1", shared, role="subagent", root="t1")
+    assert candidate_is_leasable(work, lane_holders([], [asleep, {**helper, "_budget_pause": {"reason": "sleep"}}, work]))
+    assert not candidate_is_leasable(work, lane_holders([_meta(helper)], [asleep, work]))
+    folderless = {**moved, "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": ""}}}
+    assert lane_holders([_meta(folderless)], [work]) == {}
+
+
+def test_two_chat_turns_taken_to_the_background_write_in_their_room_one_after_the_other():
+    """Two long requests in one Project's chat, both taken to the background: the second goes on when the first is no
+    longer at work in the room's folder, and its helper neither, and its card says whom it waits for. A first turn that
+    sleeps or waits, for my human or for this very turn, keeps nobody out, so neither waits for the other without end."""
+    shared = "/work/shared"
+
+    def turn(tid, folder=shared):
+        return {**_task("p", tid=tid), "root_task_id": tid, "_is_direct_chat": True, "detached_at": 1.0,
+                "_project_admission": {"project_id": "p", "project": {"id": "p", "working_dir": folder}}}
+
+    first, second = turn("t1"), turn("t2")
+
+    def behind(running, *pending, who=second):
+        holders = lane_holders(running, [*pending, who])
+        wait = lane_wait(who, holders, folder_projects([*running, *pending, who]))
+        assert candidate_is_leasable(who, holders) is not bool(wait)
+        return wait and (wait["task_id"], wait["project_id"], wait["folder"])
+
+    waiting, asleep = {"owner_wait": {"state": "waiting"}}, {**first, "_budget_pause": {"reason": "sleep"}}
+    helper = _in("p", "k1", shared, role="subagent", root="t1")
+    assert behind([_meta(first)]) == behind([{"task": first}]) == ("t1", "p", shared), "at work, or chosen a moment ago"
+    assert behind([_meta(helper)], asleep) == behind([_meta(helper), {**_meta(first), **waiting}]) == ("t1", "p", shared)
+    assert not behind([{**_meta(first), **waiting}]) and not behind([], asleep)
+    assert not behind([{**_meta(helper), **waiting}], asleep), "its helper may be waiting for this turn too"
+    assert behind([_meta(second)], who=first) == ("t2", "p", shared), "the first, back from its sleep"
+    assert not behind([_meta(_in("p", "r1", shared))]), "a work that was there beside it in the chat"
+    assert not behind([_meta(first)], who=turn("t3", "/work/other")) and not behind([_meta(first)], who=turn("t4", ""))
+    assert [folders for _row, folders in folders_to_refresh(
+        [_meta(first)], [{**second, "_folder_file_ids": {shared: (1, 2)}}])] == [(shared,), (shared,)]
 
 
 def test_one_recorded_folder_is_one_lane_whichever_room_starts_work_in_it():

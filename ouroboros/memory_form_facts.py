@@ -5,10 +5,11 @@ counts and prices; an explicit inspection can draw a retained snapshot's ordinar
 forms to account for every escaped character, without keeping its words in the map.
 """
 from ouroboros import memory_view as mv, memory_view_conversations as conversations, memory_view_legacy as legacy
-from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task_gist_line, task_gists_before_work_lines,
+from ouroboros.memory_view_work import (works, folded_work_rows, task_line, task_gist_line, task_gists_before_work_lines, told_by_count,
                                         snapshot_works, work_folds, work_line)
+from ouroboros.memory_view_account import without_acceptances
 from ouroboros.memory_view_conversation_forms import folds
-from ouroboros.memory_view_parts import StoryPrices, story_record_form, story_record_lines
+from ouroboros.memory_view_parts import StoryPrices, standing_story, story_record_form, story_record_lines
 
 
 def _aggregate_source(source, room_id):
@@ -198,7 +199,9 @@ def _rendered_changes(kind, form, source):
     ``_fix_lines`` runs, an account's ``told_fixes`` and its sources' later changes (``account_lines``).
     A nested change keeps both readers: the change's, and the frozen revision its citing edge names
     (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
-    if kind == "story_record" and form != "address" or kind == "room_record" and form == "whole" and "stamp" in source:
+    if form in ("lead", "opening"):  # beside a first sentence my acceptances are one count, never printed each
+        source = without_acceptances(source)[0]
+    if form != "address" and (kind == "story_record" or kind == "room_record" and "stamp" in source):
         changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
         if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
             return changes
@@ -290,10 +293,12 @@ def memory_composition(snapshot, level):
                     if "gist_source" in drawn:
                         drawn["gist_alternative"] = {**drawn.pop("gist_source"), "basis":
                             "This span's line renders without the telling; it stands on the span that shows it."}
-            if form == "whole" and kind in ("story_record", "room_record"):
-                # A whole page prints its writer's captured terminal rows; the node reader re-resolves them live.
+            if form != "address" and kind in ("story_record", "room_record"):
+                # A whole page prints its writer's captured terminal rows (a first sentence, a bad ending); the node reader
+                # re-resolves them live.
                 for drawn, entry in zip(fragments[-1]["sources"], sources):
-                    if entry.get("terminal_links") and (kind == "story_record" or "stamp" in entry):
+                    links = entry.get("terminal_links") if form == "whole" else mv.tellings.ending_lines(entry)
+                    if links and (kind == "story_record" or "stamp" in entry):
                         drawn["terminal_links_gap"] = (
                             "Host-linked terminal rows were resolved against live history at capture and print with "
                             "their own captured row reader; the node reader re-resolves them at read time, so rows "
@@ -448,14 +453,18 @@ def _count_forms(snapshot, level):
     task_gists = ([t for t in room.get("lane2", ()) if t.get("gist") and t["first"] not in gone.get("F1", ())] if aggregate
                   else task_gists_before_work_lines(room, gone, listed))
     add("retold", "task gists", len(task_gists), len(task_gists))
+    counted = {id(row) for row in told_by_count(room, gone)}
+    add("emergency", "sealed owner messages by count", int(bool(counted)), len(counted))
     for row in room.get("project_words") or ():
-        if row.get("address") in gone.get("F7", ()):
+        if row.get("address") in gone.get("F7", ()) and id(row) not in counted:
             add("emergency", "sealed owner addresses", 1, 1)
     for entry in [*room.get("legacy", ()), *room.get("under_parts", ())]:
         if entry["id"] in gone.get("F4", ()):
-            add("retold" if entry.get("standing") else "emergency", "room records", 1, 1)
+            form = mv.room_record_form(entry, gone["F4"])
+            add("retold" if entry.get("standing") or form == "lead" else "emergency", "room records", 1 if form == "address" else
+                _kept(snapshot, ("label lines", "F4", id(entry)), lambda: len(mv._page_label(entry).splitlines())), 1)
     for step, entries, aggregate_step, label in (
-            ("F5", [e for e in snapshot.story if not e.get("told_by")], "F5a", "story"),
+            ("F5", standing_story(snapshot)[-1], "F5a", "story"),
             ("F8", room.get("notes", ()), "F8a", "notes")):
         aggregated = [e for e in entries if e["id"] in gone.get(step, ())] if gone.get(aggregate_step) else []
         grouped_ids = {e["id"] for e in aggregated}
@@ -485,16 +494,17 @@ def _remote_counts(snapshot, gone, add):
     from ouroboros.memory_view_events import totals
     sources, index = _conversation_sources(snapshot), conversations.source_index(snapshot)
     cache = snapshot.__dict__.setdefault("_conversation_form_counts", {})
-    lost = groups_counted = global_unread = event_arrivals = 0
+    lost = groups_counted = global_unread = global_owned = event_arrivals = 0
     telling_lost = False
     for group in snapshot.conversations:
         data = index[group["key"]]
         state = local_key(group, gone, data)
         count = state[3] == 4
-        aggregate_unread = count and "unread" in gone.get("F6a", ())
-        key = (*state, aggregate_unread)
+        by_count = gone.get("F6a", set()) & {"unread", "owner"} if count else set()
+        key = (*state, frozenset(by_count))
         if key not in cache:
-            cache[key] = _group_counts(group, data, sources, state, aggregate_unread)
+            cache[key] = _group_counts(group, data, sources, state, "unread" in by_count, "owner" in by_count)
+        global_owned += len(data["owners"]) if "owner" in by_count else 0
         facts, missing, unread, telling = cache[key]
         for kind, name, lines, n in facts:
             add(kind, name, lines, n)
@@ -507,10 +517,11 @@ def _remote_counts(snapshot, gone, add):
     add("emergency", "conversation count", int(bool(groups_counted)), lost or groups_counted)
     add("host", "event counts", int(bool(event_arrivals) and not groups_counted), event_arrivals)
     add("window", "unread count", int(bool(global_unread)), global_unread)
+    add("emergency", "my human's messages by count", int(bool(global_owned)), global_owned)
     return telling_lost
 
 
-def _group_counts(group, data, sources, state, aggregate_unread):
+def _group_counts(group, data, sources, state, aggregate_unread, aggregate_owned):
     """Only numbers for one local form; grouping another conversation cannot change them."""
     from ouroboros.memory_view_conversation_forms import _visible_gists
     from ouroboros.memory_view_events import totals
@@ -565,7 +576,7 @@ def _group_counts(group, data, sources, state, aggregate_unread):
         for fold in folds(remote) if not count else ():
             add("retold", "read and folded", 1, fold["count"])
         for word in owner:
-            if word["id"] in owners:
+            if word["id"] in owners and not aggregate_owned:
                 add("emergency", "other owner addresses", 1, 1)
         if not form:
             for word in rest:
@@ -665,7 +676,8 @@ def _holding_room(snapshot, level):
     for item in room.get("origins", ()):
         hold("work origins", "", "memory_read(owner_words=true)", label=own_label,
              tokens=held(("origin", id(item)), lambda: item.get("text", "")))
-    for item in room.get("project_words") or ():
+    counted = {id(item) for item in told_by_count(room, gone)}
+    for item in (item for item in room.get("project_words") or () if id(item) not in counted):
         short = item.get("address") in gone.get("F7", ())
         hold("untold in this room", "", _rows_reader(room.get("room_id"), [item]), label=own_label,
              tokens=held(("project words", id(item), short), lambda: item.get("short") if short else item.get("line", "")))
@@ -682,7 +694,7 @@ def _holding_room(snapshot, level):
 def _hold_story(snapshot, gone, hold, held, tokens_of):
     """Receipt groups omit their framing and round once per unit, independently of the story block's price."""
     prices = StoryPrices(snapshot, mv.json_chars)
-    pages = [e for e in snapshot.story if not e.get("told_by") and e.get("kind") != "legacy"]
+    pages = [e for e in standing_story(snapshot)[-1] if e["kind"] != "legacy"]
     addressed, leads, quotes = (gone.get(step, ()) for step in ("F5", "F5l", "F7"))
     aggregated = [e for e in pages if e["id"] in addressed] if gone.get("F5a") else []
     grouped = {e["id"] for e in aggregated}
@@ -690,7 +702,7 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
         name = mv.tellings.counted(aggregated)
         key = ("holding story list", len(aggregated), id(aggregated[0]), id(aggregated[-1]), name)
         padded = prices.lines(key, lambda: [mv._story_line(aggregated)])
-        padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated)
+        padded += sum(prices.quotes(e, quotes, short=True) for e in aggregated if e.get("quotes"))
         hold("story lists", "", "memory_read(story=true, start=0)", label="older " + name,
              unmarked=sum("lead_rule" not in e for e in aggregated), tokens=tokens_of(padded - 2))
     for entry in pages:
@@ -698,8 +710,9 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
         if ident in grouped:
             continue
         form = story_record_form(entry, addressed, leads)
-        if kind == "account" and form == "whole":  # accounts' whole lines ignore F7; no teller line in this receipt
-            tokens = held(("account", id(entry)), lambda: "\n".join(mv._page_lines(entry)))
+        if kind == "account" and form == "whole":  # F7 takes only the quotes it kept; no teller line in this receipt
+            omit = frozenset(quote for quote in quotes if quote.startswith(f"quote:{ident}:"))
+            tokens = held(("account", id(entry), omit), lambda: "\n".join(mv._page_lines(entry, omit)))
         else:
             short = form != "whole"
             padded = prices.quoted_lines(("story record", id(entry), form), lambda omit, quote_sink=None: story_record_lines(
@@ -707,7 +720,7 @@ def _hold_story(snapshot, gone, hold, held, tokens_of):
             tokens = tokens_of(padded - (4 if short else 2))  # remove the trailing LF and, when short, the opening LF
         hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
              f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
-             unmarked=kind != "account" and "lead_rule" not in entry, tokens=tokens)
+             unmarked="lead_rule" not in entry, tokens=tokens)
     for key, records in _kept(snapshot, ("pointer rooms",), lambda: legacy.pointer_rooms(snapshot.story)).items():
         pointer = key in gone.get("F3", ())
         hold("old story", "", f"memory_read(room_id='{key}')", label=records[0].get("label", key), unmarked=len(records),
@@ -768,8 +781,8 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
         data = index[group["key"]]
         state = conv.local_key(group, gone, data)
         form, words, owners, _events = state[3:]
-        aggregate_unread = form == 4 and "unread" in gone.get("F6a", ())
-        key = (*state, aggregate_unread)
+        aggregate_unread, aggregate_owned = (form == 4 and name in gone.get("F6a", ()) for name in ("unread", "owner"))
+        key = (*state, aggregate_unread, aggregate_owned)
         if key not in cache:
             entries = []
             def add(kind, tokens, source, label=group["label"], unmarked=0):
@@ -803,7 +816,8 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                             _rows_reader(remote["room_id"], host_words))
             # The source index already read every row id; only an F7 selection needs to test it again here.
             owner_form = (lambda w: conv.owner_pointer(w) if w["id"] in owners else w["line"]) if owners else None
-            rows("owner words in other rooms", "owner", owner_form)
+            if not aggregate_owned:
+                rows("owner words in other rooms", "owner", owner_form)
             if not form:  # a reaction is no word form (``_kind``): the whole form prints each one's fact line
                 rows("reactions in other conversations", "fixed", lambda w: w["line"], lambda w: w.get("kind") == "place_fact")
             for remote in group["rooms"]:
@@ -915,7 +929,7 @@ def holding_lines(held, *, short=False):
         if counts.get("counted_rows"):  # a zero names no omission
             detail.append(f"{counts['counted_rows']} rows by count")
         if kind == "owner words in other rooms":
-            detail.append("whole until I close their conversation with a page")
+            detail.append("each whole until I quote it whole or name it as told")
         kinds.append(f"{kind} {tokens:,}{whole}" + (" (" + "; ".join(detail) + ")" if detail else ""))
     line = HOLDING + ": " + ", ".join(kinds) + "."
     return [line] if short else [line, *(

@@ -207,7 +207,7 @@ TERMINAL_WRITERS = {
     ('supervisor/task_reaper.py::reap_timed_out_task', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_assignment.py::_cancel_unauthorized_evolution', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_FAILED'): 'terminal',
+    ('supervisor/worker_assignment.py::_end_unless_stopped', 'STATUS_FAILED'): 'terminal',
     # Runtime707: identical terminal writers now run on the existing reaper,
     # after source/CURRENT readiness checks; detection no longer writes results.
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_CANCELLED'): 'terminal',
@@ -218,7 +218,6 @@ TERMINAL_WRITERS = {
     # runs inside the result transaction, so the later caller yields to a terminal, a Stop, a saved wait or an answer.
     ('supervisor/worker_health.py::crash_terminal', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_pool_lifecycle.py::_write_failure_result', 'final_status'): 'dynamic',
-    ('supervisor/workers.py::_settle_cancelled_pending_row', 'status_cancelled'): 'dynamic',
     ('supervisor/workers.py::_terminalize_invalid_pending_depth', 'STATUS_FAILED'): 'terminal',
 }
 
@@ -227,16 +226,13 @@ TERMINAL_WRITERS = {
 SETTLE_INTENT_CALLERS = {
     'supervisor/task_lifecycle.py::_settle_intent': False,
     'supervisor/task_lifecycle.py::cancel_task_by_id': True,
-    'supervisor/workers.py::_settle_cancelled_pending_row': False,
 }
 
 # C9 — lanes that terminalize a task and deliberately register NOTHING as owed,
 # each with the reason there is nothing to deliver.
 NO_DELIVERABLE_LANES = {
     'supervisor/task_lifecycle.py::_finish_captured_pending':
-        'cancelled before it ever started: no answer exists',
-    'supervisor/workers.py::_settle_cancelled_pending_row':
-        'dropped before assignment; the salvage receipt belongs to custody',
+        'no worker held it: what a parked one had saved rides on its result (prepare_stop), and one that never ran has no answer',
     'supervisor/queue_snapshot.py::_restore_retained':
         'restore-time reconciliation of a task cancelled while the server was down',
     'supervisor/queue_snapshot.py::_refuse_restore_invalid_fences':

@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -179,7 +180,7 @@ def test_cancel_and_timeout_kill_spares_the_daemon_beside_kept_services(tmp_path
 
 @_POSIX
 def test_stop_and_sparing_refuse_a_row_whose_live_identity_does_not_match(tmp_path, monkeypatch):
-    """A live pid under a daemon row is not a daemon: the recorded command hash must match."""
+    """A live pid under a daemon row is not a daemon: the recorded birth must be this process's."""
     import ouroboros.config as config_mod
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
@@ -191,7 +192,7 @@ def test_stop_and_sparing_refuse_a_row_whose_live_identity_does_not_match(tmp_pa
             tmp_path, pid=stranger.pid, cmd=["sleep"], purpose=claudexor_daemon.CUSTODY_PURPOSE,
             scope="daemon",
         )
-        entry["fingerprint"]["cmd_sha256"] = "0" * 64
+        entry["fingerprint"] = {**process_custody.process_fingerprint(os.getpid()), "cmd_sha256": "0" * 64}
         process_custody._rewrite_ledger(tmp_path, [entry])
         assert process_custody.live_daemon_root_pids(tmp_path) == set()
         assert process_custody.stop_ledgered_processes(
@@ -273,6 +274,23 @@ def _function_source(module_path: pathlib.Path, name: str) -> str:
     raise AssertionError(f"{name} not found in {module_path.name}")
 
 
+@pytest.mark.parametrize("windows", [False, True])
+def test_a_pool_teardown_signals_no_number_of_a_dead_worker(monkeypatch, windows):
+    """A slot parked after failed starts keeps the number of a worker long dead: on macOS and Linux a stranger may bear
+    it by the time of a restart. On Windows the number stays that worker's, and leads to the processes it left."""
+    from supervisor import worker_process, workers
+
+    ended = []
+    monkeypatch.setattr(workers, "IS_WINDOWS", windows)
+    monkeypatch.setattr(workers, "kill_worker_tree", ended.append)
+    monkeypatch.setattr(workers, "_kill_survivors", lambda _doomed: None)
+    monkeypatch.setattr(worker_process, "close_worker_stop_channel", lambda _proc: None)
+    workers._tear_down_slots([
+        SimpleNamespace(proc=SimpleNamespace(pid=pid, is_alive=lambda alive=alive: alive, join=lambda timeout: None))
+        for pid, alive in ((4001, False), (4002, True))])
+    assert ended == ([4001, 4002] if windows else [4002])
+
+
 def test_every_supervisor_worker_tree_kill_is_the_shared_one():
     """The chokepoint: no supervisor path reaches ``kill_pid_tree`` except the one owner."""
     root = pathlib.Path(__file__).resolve().parent.parent
@@ -319,7 +337,6 @@ def test_both_server_sweeps_preserve_legacy_daemon_records(tmp_path, monkeypatch
 
     calls, threads = [], []
     monkeypatch.setattr(server_maintenance, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: None)
     # Not this fixture's duty: the real child's own thread would outlive the test (it has its own tests).
     monkeypatch.setattr(server_maintenance, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr(server_maintenance, "_reconcile_delegated_runs", lambda *a, **kw: None)

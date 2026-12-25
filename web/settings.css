@@ -21,6 +21,13 @@ html[data-layout="docked"] .settings-page { overflow-y: scroll; }
 .settings-home { container: settingsrail / inline-size; }
 /* A page is the box its content measures (the pane: 493 px at the owner's window), never the window. */
 .settings-page { container: settingspane / inline-size; }
+/* Where a page may pin a part of its own, from the level's top: clear of the scroller's fade and, under a floating band,
+   of the band, so the part is whole and takes its presses. Each rule that sets the level's top padding says it again
+   (--settings-pad-top), since a sticky part's inset counts from below it (web/tests/settings_paths.test.js). */
+.settings-page {
+    --settings-pad-top: var(--space-2);
+    --settings-pin-top: var(--edge-length);
+}
 html[data-layout="stack"] .settings-page { padding-inline: 12px; }
 .settings-levels > .settings-page { grid-area: 1 / 1; }
 .settings-page[hidden] { display: none; }
@@ -53,8 +60,8 @@ html[data-layout="stack"] .settings-page { padding-inline: 12px; }
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) { position: absolute; inset: 0 0 auto; z-index: 2; }
     #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) + .settings-shell > .settings-home { margin-top: var(--page-header-row-h); }
     /* A page's first card stands on the line of the list's first row (ui.css --section-top), under the band. */
-    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) + .settings-shell :is(.settings-page, .settings-live-page > .dashboard-body) { padding-top: calc(var(--page-header-row-h) + var(--section-top)); }
-    .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
+    #page-settings:is([data-settings-depth="0"], [data-settings-depth="1"]) > .app-page-header:not([data-return]):not([data-controls]) + .settings-shell :is(.settings-page, .settings-live-page > .dashboard-body) { padding-top: calc(var(--page-header-row-h) + var(--section-top)); --settings-pad-top: calc(var(--page-header-row-h) + var(--section-top)); --settings-pin-top: max(var(--edge-length), var(--page-header-row-h)); }
+    .settings-shell[data-section-view="page"] .settings-page { padding-top: var(--section-top); --settings-pad-top: var(--section-top); padding-inline-start: var(--space-4); }
     /* A touch window's two panes: a band that holds a page's control is the one row every section's is (ui.css). */
     html[data-layout="stack"] #page-settings > .app-page-header[data-controls] { grid-template-areas: "leading lead lead"; }
     .settings-shell[data-section-view="page"] > .settings-home .settings-overview { margin-block-end: var(--space-3); }
@@ -437,6 +444,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 /* A remote server's sign-in: one fact and one button; the paste and the app registration under Details. */
 .mcp-sign-in { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .mcp-sign-in[hidden] { display: none; }
+.mcp-sign-in > a.btn { text-decoration: none; }
 .mcp-sign-in-details { flex-basis: 100%; }
 .mcp-sign-in-details label { display: grid; gap: 6px; margin: 8px 0; }
 
@@ -511,7 +519,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
    writes the box), so no reach covers a neighbour (DESIGN "Touch and containment"). */
 @media (pointer: coarse) {
     :is(.settings-toolbar, .secret-input-row, .harness-account-actions, .harness-account-extra, .account-resource-panel,
-        .settings-extension-actions, .harness-maintenance-actions),
+        .settings-extension-actions, .harness-maintenance-actions, .mcp-sign-in),
     .settings-shell .ui-action-row:has(> .btn ~ .btn ~ .btn) {
         --control-h: var(--touch-target-min);
         --control-h-sm: var(--touch-target-min);
@@ -1078,6 +1086,7 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
 /* A door row is one press, so its More stands right under it, at the start of the row's words. */
 .settings-rows > .settings-row-more { margin-top: calc(-1 * var(--space-1)); padding-inline: var(--space-3); }
 .settings-row-copy { margin: 0; max-width: 72ch; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.settings-row-copy + .settings-row-copy { margin-top: var(--space-2); }
 .settings-row [aria-busy="true"] { cursor: progress; }
 /* What a row shows at its end when it is a fact, not a control: a door's value before its sign, a saved choice, an
    address. A value that reports trouble takes the warning's ink. */
@@ -1278,23 +1287,75 @@ button.settings-row:focus-visible { outline: 2px solid var(--focus-accent-border
 
 /* ---- What one page adds -------------------------------------------------------------------------------------------- */
 
-/* Agents (subagents_settings.js): the list's filters, a head's source and rate (wrapped whole, never cut) over what
-   the agent is for (two lines at most), and
+/* Agents (subagents_settings.js, agents_list_view.js): the list's filters, who reviews and the choice of it, a head's
+   source and rate (wrapped whole, never cut) over what the agent is for (two lines at most), and
    an agent's page, whose form keeps the card recipe of setup (.available-subagent-*), each part in its own card;
    the page is the container their columns read, as a card is in setup. */
 .agents-filters { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-inline: calc(-1 * var(--space-1)); }
 .agents-filters > .filter-chip { --control-h: var(--control-h-sm); }
-/* Wrapping filters need their own full hit box. Keep the clearance for the smaller Add agent above the strip. */
+/* Wrapping filters need their own full hit box. Keep the clearance for the smaller Add agent above the strip, and for
+   Edit reviewers under it. */
 @media (pointer: coarse) {
-    .agents-filters { margin-top: var(--space-1); }
+    .agents-filters, .agents-reviewers { margin-top: var(--space-1); }
     .agents-filters > .filter-chip { --control-h: var(--touch-target-min); }
 }
+/* Who reviews: at rest one line of words and the action that changes it, under them where both do not fit, with the
+   answer of its Save on a line of its own; where nobody reviews, the line is the warning, in its ink. While it is chosen,
+   a bar that floats over the rows passing under it (DESIGN principle 2), so Save and Cancel stay in reach at any length.
+   The bar wears the menus' opaque backing, as Search in a chat does (style.css .chat-find;
+   tests/test_floating_material_static.py), since the level's edge mask is its backdrop root and flattens a glass, so the
+   words under it would read through; no part in ui.css's register holds words with their commands over a list. It pins
+   on the level's pin line, counted as a sticky inset is, from below the level's top padding. */
+.agents-reviewers { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; scroll-margin-top: var(--settings-pin-top); }
+.agents-reviewers > .ui-result { flex: 1 0 100%; }
+.agents-reviewers-said { min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.agents-reviewers-said[data-tone="warn"] { color: var(--status-warn-fg); }
+.agents-choice {
+    --agents-choice-air: calc(2 * var(--type-meta) * var(--line-meta));
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: var(--space-3);
+    margin-bottom: calc(max(var(--agents-choice-air), var(--agents-choice-room, 0px)) - var(--agents-choice-over, 0px));
+    position: sticky;
+    top: calc(var(--settings-pin-top) - var(--settings-pad-top));
+    z-index: 1;  /* over the rows, each a container and so a layer of its own */
+    padding-block: var(--space-2);
+    padding-inline: var(--space-4) var(--space-2);
+    border-radius: var(--radius-object);
+    background: var(--popup-float);
+    box-shadow: var(--elev-float);
+    outline: 1px solid transparent;  /* forced colours drop the shadow and paint this edge */
+}
+/* No check moves a row, nor does an ordinary answer. The bar holds both of its words in one place, the count and the
+   warning (`data-alone`: nobody on is chosen), and shows one; an answer takes the count's line, never the warning's. What
+   it needs beyond them (--agents-choice-over) comes out of the air kept under the bar, never over a row: at the top of the
+   list nothing can be scrolled out from under it. That air is as tall as an ordinary refusal: two lines, three in the
+   narrowest pane. A taller answer raises it to its own height as it comes (--agents-choice-room), and it stays so when the
+   answer goes: the press that dismisses it moves no row. agents_list_view.js measures both. */
+@container settingspane (max-width: 20rem) { .agents-choice { --agents-choice-air: calc(3 * var(--type-meta) * var(--line-meta)); } }
+.agents-choice-title { color: var(--text-primary); font-size: var(--type-body); font-weight: 600; line-height: var(--line-body); }
+.agents-choice-said, .agents-choice > .ui-result { grid-area: 2 / 1 / auto / -1; align-self: start; min-width: 0; }
+.agents-choice[data-alone] > .ui-result { grid-row: 3; }
+.agents-choice-said { display: grid; }
+.agents-choice-said > * { grid-area: 1 / 1; min-width: 0; overflow-wrap: anywhere; }
+.agents-choice[data-alone] .agents-reviewers-said,
+.agents-choice:not([data-alone]) .ui-status,
+.agents-choice:not([data-alone]) > .ui-result[data-tone] + .agents-choice-said { visibility: hidden; }
+/* The agents that stand under the reviewers while they are chosen. */
+.agents-choice-rest { margin: var(--space-2) 0 0; color: var(--text-meta); font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); }
+/* What opening the choice shows, and what the keyboard reaches under its bar, comes out from under it to its real edge: the
+   pin line and the bar's height as drawn (agents_list_view.js writes --agents-choice-h on the level). A check brings its
+   whole head, and so does Reviewer origin's summary among the lines between the bar and the rows. Their own margin, not
+   the level's scroll padding, which would move the list for the bar's own buttons too. */
+label.settings-head, label.settings-head .ui-checkbox, .agents-choice ~ :not(.settings-rows), .agents-choice ~ details > summary { scroll-margin-top: calc(var(--settings-pin-top) + var(--agents-choice-h, 0px) + var(--space-2)); }
 .agents-root .settings-head-open > .agents-head-use { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
 .agent-page { container: subagentcard / inline-size; }
 .agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }
 /* An unsaved agent's Available and Reviewer rows are the labels of their boxes: the box stands where a saved agent's
-   switch does, and the whole row is its press (ui.css gives a label holding a box the touch minimum). */
-label.agent-use { cursor: pointer; -webkit-user-select: none; user-select: none; }  /* as the switch it stands for (ui.css .ui-switch) */
+   switch does, and the whole row is its press (ui.css gives a label holding a box the touch minimum). So is a head while
+   who reviews is chosen; pressing either twice selects no words. */
+label:is(.agent-use, .settings-head) { cursor: pointer; -webkit-user-select: none; user-select: none; }  /* as the switch it stands for (ui.css .ui-switch) */
 label.agent-use > .ui-checkbox { grid-area: actions; justify-self: end; }
 .agent-status { margin: 0; }
 /* Give the Context explanation two tracks, beside its effort. Narrow cards stack fields. */
@@ -1372,6 +1433,7 @@ label.agent-use > .ui-checkbox { grid-area: actions; justify-self: end; }
 .model-role-row[data-solo] .model-role-meta { margin-top: 0; }
 .model-role-row[data-solo] > .model-role-details { margin-top: 0; }
 .models-role .model-role-copy { margin: 0; }
+.models-role .ui-disclosure .model-role-copy + .model-role-copy { margin-top: var(--space-2); }
 .local-model-state { margin: 0; }
 
 /* The plain pages (settings_ui.js): a slider with its value and its one action (the interface size, the app tone's

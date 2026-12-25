@@ -1,6 +1,7 @@
 import { apiClient } from './api_client.js';
 import { CONFIRMS, collectCustomSecretDraft, commitSetting, outcomeLine, paintWithRow, readCustomSecretDraft, readSettings, setButtonBusy, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, organizationSettingOwner } from './settings_policy.js';
+import { fmt, tx } from './i18n.js';
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
@@ -25,6 +26,8 @@ export function bindSecretReveal(input, button, { savedSelector, savedLabel = ()
     const preview = doc.createElement('div');
     preview.id = `${input.id}-reveal`;
     preview.className = 'settings-secret-value ui-control';
+    // Marked before it stands in the page: the overlay neither rewrites a shown value nor reports it as a missing word.
+    preview.setAttribute('data-i18n-authored', '');
     preview.tabIndex = 0;
     preview.setAttribute('role', 'region');
     const label = input.labels?.[0];
@@ -85,7 +88,7 @@ export function bindSecretReveal(input, button, { savedSelector, savedLabel = ()
             // it, when the caller says a value is saved and nothing was typed over it.
             if (saved ? saved() : value && value === applied && input.dataset.forceClear !== '1') {
                 const selector = savedSelector?.();
-                if (!selector) throw new Error('The saved value has no lookup identity. Enter a new value.');
+                if (!selector) throw new Error(tx('The saved value has no lookup identity. Enter a new value.'));
                 const sourceLabel = savedLabel();
                 button.setAttribute('aria-busy', 'true');
                 status.textContent = 'Loading…';
@@ -93,7 +96,7 @@ export function bindSecretReveal(input, button, { savedSelector, savedLabel = ()
                 status.hidden = false;
                 const response = await apiClient.revealSettingsSecret(selector);
                 if (!current()) return;
-                if (typeof response?.value !== 'string') throw new Error('The server did not return a secret value.');
+                if (typeof response?.value !== 'string') throw new Error(tx('The server did not return a secret value.'));
                 disclosed = response.value;
                 source.textContent = sourceLabel;
                 source.hidden = !sourceLabel;
@@ -109,7 +112,7 @@ export function bindSecretReveal(input, button, { savedSelector, savedLabel = ()
         } catch (error) {
             if (!current()) return;
             reset();
-            status.textContent = `Could not show this value: ${error.message || error}`;
+            status.textContent = fmt('Could not show this value: {error}', { error: error.message || error });
             status.dataset.tone = 'danger';
             status.hidden = false;
         } finally {
@@ -158,7 +161,7 @@ export function bindSecretInputs(root) {
                 return key ? { key } : null;
             },
             savedLabel: () => keyInput && keyInput.value.trim().toUpperCase() !== customRow.dataset.originalKey
-                ? `Saved value for ${customRow.dataset.originalKey}` : '',
+                ? fmt('Saved value for {name}', { name: customRow.dataset.originalKey }) : '',
             identityInputs: keyInput ? [keyInput] : [],
         });
     });
@@ -260,7 +263,7 @@ export function bindSecretRows(container, { rowOf, ask } = {}) {
             const { opener, state, remove } = parts(node);
             // A value the organization fixes is said, never offered for change (settings_policy.js).
             const owner = organizationSettingOwner(deploymentOf(known?._meta), node.dataset.settingRow);
-            const words = owner ? `Set by your organization for ${owner}` : isSet(node) ? 'Saved' : '';
+            const words = owner ? fmt('Set by your organization for {name}', { name: owner }) : isSet(node) ? 'Saved' : '';
             if (state.textContent !== words) state.textContent = words;
             const label = isSet(node) ? 'Replace' : 'Add';
             if (opener.textContent !== label) opener.textContent = label;
@@ -333,11 +336,14 @@ export function mountCustomKeyPage(container, { ctx = {}, left = () => {} } = {}
         }
         setButtonBusy(save, false);
         if (gone) return;
-        if (landed(outcome)) { left(`Added ${key}.`); return; }
+        if (landed(outcome)) { left(fmt('Added {name}.', { name: key })); return; }
         const input = container.querySelector(refused?.field === 'value' ? '[data-custom-secret-value]' : '[data-custom-secret-key]');
         if (refused) input?.focus?.();
         const line = outcome ? outcomeLine({ keys: [key], control: { kind: 'secret' } }, outcome) : null;
-        setResult(result, refused ? { text: `Not saved. ${refused.message}`, tone: 'danger' } : line ? { text: line.text, tone: line.tone, details: line.details } : {});
+        // The one refusal that names the key says its name as a value; the others are whole sentences.
+        const name = container.querySelector('[data-custom-secret-key]')?.value.trim().toUpperCase() || '';
+        const why = refused && fmt(`Not saved. ${refused.message.replace(` ${name}. `, ' {name}. ')}`, { name });
+        setResult(result, refused ? { text: why, tone: 'danger' } : line ? { text: line.text, tone: line.tone, details: line.details } : {});
     };
     const onInput = () => setResult(result, {});
     save.addEventListener('click', onSave);

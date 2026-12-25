@@ -1715,7 +1715,7 @@ def test_a_write_through_a_link_lists_the_target_it_wrote_never_the_one_the_link
 def test_partial_native_write_remains_production_when_its_capture_failed(tmp_path, monkeypatch, tool):
     """A disk/capture failure does not erase the writer's known landed paths or make the call successful."""
     from ouroboros import artifacts
-    from ouroboros.tools import edit_ops, git
+    from ouroboros.tools import git_repo_edit
     from ouroboros.tools.registry import ToolContext
     from ouroboros.tools.review_result import produced_material, required_material, result_review_at_delivery
 
@@ -1739,8 +1739,7 @@ def test_partial_native_write_remains_production_when_its_capture_failed(tmp_pat
         (folder / "second.txt").unlink()
         (folder / "second.txt").mkdir()  # actual second-destination failure, after the first write
     else:
-        writer = git if tool == "edit_text" else edit_ops
-        write = writer.write_text
+        write = git_repo_edit.write_text_atomic
 
         def interrupted_write(path, content):
             if path.name == "second.txt":
@@ -1749,7 +1748,7 @@ def test_partial_native_write_remains_production_when_its_capture_failed(tmp_pat
             if tool == "edit_text":
                 raise OSError("fixture: write landed before I/O failure")
 
-        monkeypatch.setattr(writer, "write_text", interrupted_write)
+        monkeypatch.setattr(git_repo_edit, "write_text_atomic", interrupted_write)
     args = {"write_file": {"files": [{"path": name, "content": "after\n"}
                                      for name in ("first.txt", "second.txt")]},
             "edit_text": {"path": "first.txt", "old_str": "before", "new_str": "after"},
@@ -2009,6 +2008,106 @@ def test_every_delivery_says_why_its_result_was_not_reviewed(tmp_path, monkeypat
         from ouroboros.outcomes import _review_axis
         assert _review_axis(trace)["eligibility"] == "not_eligible"
         assert _review_axis(trace)["mode"] == mode
+
+
+@pytest.mark.parametrize("mode", ["auto", "required"])
+def test_a_review_whose_row_went_to_the_archive_is_still_this_results_review(tmp_path, monkeypatch, mode):
+    """The reviewer said FAIL, then another task's record rotated the index: the objection is handed over and bound at
+    delivery, nothing is bought again, and the decision never says a review was not requested."""
+    from ouroboros.tools.review_result import result_review_at_delivery
+
+    ctx, sends, shown, trace = _floor_ctx(tmp_path, monkeypatch, mode=mode), [], [], {"tool_calls": []}
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends, {"t1": CRITICAL}))
+    answer, root = "The summary is in summary.md.", review_ledger.ledger_root(ctx)
+    record_id = run_review_change(ctx, subject="result", answer=answer)["record_id"]
+    with monkeypatch.context() as full:
+        full.setattr(review_ledger, "INDEX_MAX_BYTES", 1)
+        review_ledger.write_record(root, review_ledger.ReviewLedgerRecord(
+            record_id=review_ledger.new_record_id(), state="settled", task_id="another-task", surface="result",
+            verdict={"aggregate": "PASS"}))
+    assert record_id not in review_ledger.index_path(root).read_text(encoding="utf-8")
+
+    assert result_review_at_delivery(ctx, answer, trace, shown.append) is True
+    [run] = trace["review_runs"]
+    assert (run["record_id"], run["aggregate_signal"], len(sends)) == (record_id, "FAIL", 3) and "FAIL" in shown[0]
+    assert trace["review_decision"]["trigger"] == "review_run"
+
+
+@pytest.mark.parametrize("mode, plain", [("auto", "not_requested"), ("required", "no_production")])
+def test_review_records_that_cannot_be_read_are_said_so_and_hold_nothing(tmp_path, monkeypatch, mode, plain):
+    """An archive nobody can list, or a segment nobody can open, may hide this result's review: the delivery looks
+    twice, its decision says so and it goes, its ending untouched. The next one, on a folder that reads again, says
+    the plain reason."""
+    from ouroboros.outcomes import _review_axis
+    from ouroboros.tools.review_result import result_review_at_delivery
+
+    ctx, held = _floor_ctx(tmp_path, monkeypatch, mode=mode), []
+    segment = review_ledger.ledger_dir(review_ledger.ledger_root(ctx), create=True) / "index.20260101T000000.jsonl"
+    segment.write_text(json.dumps({"record_id": "rl-other", "revision": 1, "task_id": "another-task"}) + "\n", encoding="utf-8")
+
+    def decided():
+        trace = {"tool_calls": []}
+        assert result_review_at_delivery(ctx, "A short reply.", trace, held.append) is False and held == []
+        return trace["review_decision"], _review_axis(trace)["status"]
+
+    looks: list = []
+    with monkeypatch.context() as broken:
+        broken.setattr(review_ledger, "_index_segments",
+                       lambda _root, gaps=None: looks.append(1) or gaps.add("unlistable_archive") or [])
+        assert decided() == ({"mode": mode, "trigger": "records_unread",
+                              "reason": "review records read in part: unlistable_archive"}, "skipped")
+    assert len(looks) == 2
+    with monkeypatch.context() as broken:
+        broken.setattr(type(segment), "stat", lambda path, _stat=type(segment).stat, **kwargs: (_ for _ in ()).throw(
+            PermissionError(13, "denied")) if path == segment else _stat(path, **kwargs))
+        assert decided() == ({"mode": mode, "trigger": "records_unread",
+                              "reason": "review records read in part: unreadable_segment"}, "skipped")
+    assert decided() == ({"mode": mode, "trigger": plain}, "skipped")
+    # A damaged row stays for months and names nobody: every later answer keeps its plain reason, the row beside it.
+    with review_ledger.index_path(review_ledger.ledger_root(ctx)).open("a", encoding="utf-8") as index:
+        index.write('{"record_id": "rl-torn", "task_')
+    assert decided() == ({"mode": mode, "trigger": plain, "reason": "review records read in part: malformed_jsonl"}, "skipped")
+
+
+@pytest.mark.parametrize("reviewed_before", [False, True], ids=["an-archive-segment", "every-record-of-an-earlier-review"])
+def test_records_nobody_can_open_cost_no_finished_answer(tmp_path, monkeypatch, reviewed_before):
+    """Required: this result's review may be paid already in a record nobody can open, so none is bought over it, the
+    log names what was not read, and the finished answer leaves with the reason instead of ending in an internal error."""
+    from ouroboros.tools import review_result
+
+    ctx, sends, trace = _floor_ctx(tmp_path, monkeypatch), [], {"tool_calls": []}
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", _seam(sends, {"t1": CRITICAL}))
+    monkeypatch.setattr(review_result, "required_material", lambda *_args, **_kwargs: "observed_production")
+    segment = review_ledger.ledger_dir(review_ledger.ledger_root(ctx), create=True) / "index.20260101T000000.jsonl"
+    segment.write_text("{}\n", encoding="utf-8")
+    if reviewed_before:
+        assert review_result.result_review_at_delivery(ctx, "The summary is in summary.md.", {"tool_calls": []}, sends.append)
+        assert review_ledger.recent_records(review_ledger.ledger_root(ctx), ctx.task_id, limit=5, surface="result")
+        sends.clear()
+    denied = (lambda path: path.parent == segment.parent) if reviewed_before else (lambda path: path == segment)
+    monkeypatch.setattr(type(segment), "open", lambda path, *args, _open=type(segment).open, **kwargs: (
+        _ for _ in ()).throw(PermissionError(13, "denied")) if denied(path) else _open(path, *args, **kwargs))
+    logged = []
+    monkeypatch.setattr(review_result.log, "warning", lambda text, *args, **_kwargs: logged.append(text % args))
+
+    assert review_result.result_review_at_delivery(ctx, "The summary is in summary.md.", trace, sends.append) is False
+    assert sends == [] and trace["review_decision"]["trigger"] == "not_dispatched"
+    assert "could not be read; no review was sent" in trace["review_decision"]["reason"]
+    assert any("read in part: unreadable_segment" in line for line in logged), logged
+
+
+def test_a_busy_review_state_is_called_busy_and_costs_no_finished_answer(tmp_path, monkeypatch):
+    from ouroboros.tools import review_change_custody, review_result
+
+    def busy(*_args):
+        raise TimeoutError("Could not acquire review state lock")  # what ``ReviewStateLockError`` is
+
+    ctx, trace = _floor_ctx(tmp_path, monkeypatch), {"tool_calls": []}
+    monkeypatch.setattr(review_result, "required_material", lambda *_args, **_kwargs: "observed_production")
+    monkeypatch.setattr(review_change_custody, "open_change_round", busy)
+    assert review_result.result_review_at_delivery(ctx, "The summary is in summary.md.", trace, lambda _text: None) is False
+    assert trace["review_decision"]["trigger"] == "not_dispatched"
+    assert "The review state is busy; no review was sent" in trace["review_decision"]["reason"]
 
 
 @pytest.mark.parametrize("late, warning", [("PASS", ""), ("PASS", "receipt_absent"), ("FAIL", "receipt_absent")])
@@ -2690,7 +2789,6 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
     import pathlib
 
     from ouroboros.artifacts import copy_file_to_task_artifacts, task_artifact_dir_path
-    from ouroboros.tools import core as core_tools
 
     ctx = _floor_ctx(tmp_path, monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
@@ -2712,8 +2810,7 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
         ],
     })
     assert unchanged_and_rejected["is_error"] is True, unchanged_and_rejected
-    assert unchanged_and_rejected["result"].startswith("⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE"), unchanged_and_rejected
-    assert "WRITE_BLOCKED" in unchanged_and_rejected["result"], unchanged_and_rejected
+    assert unchanged_and_rejected["result"].startswith("⚠️ WRITE_BLOCKED: new content for 'summary.md'"), unchanged_and_rejected
     assert (shelf / "summary.md").read_bytes() == long_summary.encode("utf-8")
     shelf_meta = unchanged_and_rejected["tool_result_meta"]
     assert shelf_meta.get("operation_outcome") != "completed_no_effect", shelf_meta
@@ -2738,7 +2835,7 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
         return copy_file_to_task_artifacts(call_ctx, target, kind=kind)
 
     with monkeypatch.context() as mp:
-        mp.setattr(core_tools, "copy_file_to_task_artifacts", flaky_capture)
+        mp.setattr("ouroboros.artifacts.copy_file_to_task_artifacts", flaky_capture)
         capture_partial = _native_write(ctx, "write_file", {
             "root": "user_files",
             "files": [
@@ -2747,8 +2844,8 @@ def test_non_repo_write_file_batch_preserves_receipts_from_item_outcomes(tmp_pat
             ],
         })
     assert capture_partial["is_error"] is True, capture_partial
-    assert capture_partial["result"].startswith("⚠️ WRITE_FILE_BATCH_PARTIAL_FAILURE"), capture_partial
-    assert "ARTIFACT_OUTPUT_ERROR" in capture_partial["result"] and "ARTIFACT_OUTPUTS:" in capture_partial["result"]
+    assert capture_partial["result"].startswith("⚠️ ARTIFACT_OUTPUT_ERROR: notes/first.md WAS written"), capture_partial
+    assert "ARTIFACT_OUTPUTS:" in capture_partial["result"], capture_partial
     assert (user_root / "notes" / "first.md").read_bytes() == first_body.encode("utf-8")
     assert (user_root / "notes" / "second.md").read_bytes() == second_body.encode("utf-8")
     user_meta = capture_partial["tool_result_meta"]
@@ -3502,8 +3599,8 @@ def test_a_running_review_of_an_earlier_version_whose_text_is_lost_is_never_boug
 
 def test_a_childs_result_reviews_never_crowd_out_or_stand_for_this_tasks_own(tmp_path, monkeypatch):
     """R5 (6): a child's result reviews share this root's index (``root_task_id``), newer and of the same answer digest.
-    The delivery reads this task's own records alone, filtered before its window, so sixty of the child's neither stand
-    for this answer nor push this task's own review out of reach."""
+    The delivery reads this task's own records alone, so sixty of the child's, and sixty newer looks of this task's
+    advisers alone, neither stand for this answer nor push its own review out of reach."""
     from ouroboros.tools import review_result as rr
 
     ctx = _floor_ctx(tmp_path, monkeypatch)
@@ -3515,7 +3612,8 @@ def test_a_childs_result_reviews_never_crowd_out_or_stand_for_this_tasks_own(tmp
                 "root_task_id": ctx.task_id, "surface": "result", "panel": {"seats": 3},
                 "subject": {"diff_sha": "same-answer", "tree_sha": "same-tree"}, "verdict": {"aggregate": "PASS"}}
 
-    rows = [row("rl-own", ctx.task_id), *(row(f"rl-child-{index}", "child-task") for index in range(60))]
+    rows = [row("rl-own", ctx.task_id), *(row(f"rl-child-{index}", "child-task") for index in range(60)),
+            *({**row(f"rl-heard-{index}", ctx.task_id), "panel": {"seats": 0, "additional_seats": 1}} for index in range(60))]
     review_ledger.index_path(root).write_text("".join(json.dumps(item) + "\n" for item in rows), encoding="utf-8")
     assert [item["record_id"] for item in rr._result_rows(ctx)] == ["rl-own"]
 

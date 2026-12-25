@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import copy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -732,10 +731,7 @@ def test_nonempty_text_tool_calls_and_unknown_success_status_remain_supported():
     assert tool_observation.semantic_kind == "function_tool_call"
 
 
-def test_sync_and_async_normalization_reject_body_error_without_durable_evidence(
-    tmp_path,
-    monkeypatch,
-):
+def test_normalization_rejects_a_body_error_without_durable_evidence(tmp_path, monkeypatch):
     from ouroboros.llm import LLMClient
 
     target = {
@@ -765,7 +761,6 @@ def test_sync_and_async_normalization_reject_body_error_without_durable_evidence
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: target)
     monkeypatch.setattr(client, "_get_remote_client", lambda _target: remote_client)
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _target: remote_client)
     monkeypatch.setattr(
         client,
         "_build_remote_kwargs",
@@ -778,36 +773,16 @@ def test_sync_and_async_normalization_reject_body_error_without_durable_evidence
         lambda *_args, **_kwargs: response,
     )
 
-    async def async_response(*_args, **_kwargs):
-        return response
+    message, usage = client.chat([{"role": "user", "content": "hello"}], "openai/gpt-future")
+    assert usage["provider_error"]["kind"] == "provider_error"
+    assert usage["ledger_attempt_ids"] == []
 
-    monkeypatch.setattr(
-        client,
-        "_create_chat_completion_with_retries_async",
-        async_response,
-    )
-
-    messages = [{"role": "user", "content": "hello"}]
-    sync_message, sync_usage = client.chat(messages, "openai/gpt-future")
-    async_message, async_usage = asyncio.run(
-        client.chat_async(messages, "openai/gpt-future")
-    )
-    assert sync_usage["provider_error"]["kind"] == "provider_error"
-    assert async_usage["provider_error"] == sync_usage["provider_error"]
-    assert sync_usage["ledger_attempt_ids"] == []
-    assert async_usage["ledger_attempt_ids"] == []
-
-    candidate = _function_candidate(_payload(choice="auto"))
-    for message, usage in (
-        (sync_message, sync_usage),
-        (async_message, async_usage),
-    ):
-        with pytest.raises(ValueError, match="provider-error"):
-            observe_wire_semantics(
-                candidate=candidate,
-                normalized_response=message,
-                normalized_usage=usage,
-            )
+    with pytest.raises(ValueError, match="provider-error"):
+        observe_wire_semantics(
+            candidate=_function_candidate(_payload(choice="auto")),
+            normalized_response=message,
+            normalized_usage=usage,
+        )
     assert not any(path.is_file() for path in tmp_path.rglob("*"))
 
 

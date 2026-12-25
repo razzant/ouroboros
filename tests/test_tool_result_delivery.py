@@ -22,10 +22,7 @@ import pytest
 
 from ouroboros import artifacts
 from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
-from ouroboros.loop_tool_execution import (
-    _truncate_tool_result,
-    handle_tool_calls,
-)
+from ouroboros.loop_tool_execution import handle_tool_calls
 from ouroboros.tool_capabilities import (
     DEFAULT_TOOL_RESULT_LIMIT,
     TOOL_RESULT_LIMITS,
@@ -598,12 +595,16 @@ def test_chat_history_delivers_exact_byte_spellings_through_the_measured_frame(
     assert any(line.endswith(literal_text) for line in lines) is has_literal
 
 
-def test_truncate_tool_result_compat_invents_no_cap_without_an_allowance():
+def test_without_a_known_frame_no_tool_name_or_path_gets_an_invented_cap(tmp_path):
     big = "q" * 400_000
-    for tool in ("run_command", "read_file", "get_task_result", "web_fetch", "unknown_tool"):
-        assert _truncate_tool_result(big, tool) == big, tool
-        assert _truncate_tool_result(big, tool, {"path": "docs/architecture/06-1-loop-tools-and-safety.md"}) == big, tool
-    view = _truncate_tool_result(big, "run_command", {"cmd": ["x"]}, allowance_chars=1_000)
+    rows = [_row(f"{tool}-{index}", tool, big, args=args)
+            for tool in ("run_command", "read_file", "get_task_result", "web_fetch", "unknown_tool")
+            for index, args in enumerate(({}, {"path": "docs/architecture/06-1-loop-tools-and-safety.md"}))]
+    for fit in (None, measured_fit()):  # no measurement at all, and one that knows neither window nor target
+        messages, trace = _deliver(_ctx(tmp_path), rows, fit)
+        assert [message["content"] == big for message in messages] == [True] * len(rows)
+        assert all("result_partial" not in row for row in trace["tool_calls"])
+    view = render_result_view(big, head_chars=500, tail_chars=500, tool_name="run_command")[0]
     assert len(view) < 3_000 and FULL_SOURCE_UNAVAILABLE in view and "omitted 500\u2013399500" in view
 
 
@@ -1266,7 +1267,8 @@ def test_mains_next_send_fits_beside_a_page_grown_to_the_window(
 
 def test_the_page_line_is_counted_in_its_view_and_changes_no_range_or_reader():
     """The line belongs to the delivered view (its length counted), says exactly what is retained and readable, and
-    leaves every range, digest and reader unchanged; voice's compat cut renders it too, with no new budget."""
+    leaves every range, digest and reader unchanged. A cut that knows only the tool's name (voice's fallback range)
+    renders it for the file reader alone."""
     text = _page("page", _scene())[0]
     ref = {"root": "artifact_store", "path": "exact/page.txt", "read": {"tool": "read_file"}}
     plain, plain_view = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file",
@@ -1280,10 +1282,8 @@ def test_the_page_line_is_counted_in_its_view_and_changes_no_range_or_reader():
     unsaved = render_result_view(text, head_chars=900, tail_chars=300, tool_name="read_file")[0]
     assert unsaved.startswith(PAGE_CUT_UNSAVED + "\n" + text[:900]) and FULL_SOURCE_UNAVAILABLE in unsaved
     assert render_result_view(text, head_chars=len(text), tail_chars=0, tool_name="read_file") == (text, None)
-    voiced = _truncate_tool_result(text, "read_file", {"path": "scene.py"}, allowance_chars=2_000)
-    assert voiced.startswith((PAGE_CUT_NOTICE, PAGE_CUT_UNSAVED)) and RESULT_VIEW_MARKER in voiced
-    command = _truncate_tool_result(text, "run_command", {"cmd": ["cat"]}, allowance_chars=2_000)
-    assert RESULT_VIEW_MARKER in command and not command.startswith("[Partial view")
+    command = render_result_view(text, head_chars=900, tail_chars=300, tool_name="run_command")[0]
+    assert RESULT_VIEW_MARKER in unsaved and RESULT_VIEW_MARKER in command and command.startswith(text[:900])
 
 
 @pytest.mark.parametrize("saved", [True, False], ids=["saved", "unsaved"])
@@ -1807,23 +1807,82 @@ def test_failed_page_storage_rechecks_the_batch_without_trial_addresses(tmp_path
         assert artifacts.read_actor_source_bytes(tmp_path, "rollback", ref, retained=False) == original.encode()
 
 
-@pytest.mark.parametrize("opened", ["task_drive", "artifact_store", "runtime_data", "own_artifacts"])
-def test_a_page_a_host_reader_may_credit_keeps_the_unasked_share(tmp_path, opened):
-    """A read the host may credit as seen before any send keeps the eighth: a staged delegated answer is read through
-    a host store, and a held or woken exact source (``delegate_output.credit_exact_source``) lies in this task's own
-    artifact folder, whatever root opened it."""
+@pytest.mark.parametrize("opened,held", [
+    ("task_drive", True), ("artifact_store", True), ("runtime_data", True), ("persons_folder", False)])
+def test_only_a_page_a_host_reader_may_credit_keeps_the_unasked_share(tmp_path, opened, held):
+    """A host-store read may credit staged delegated output; an ordinary file may grow past the eighth."""
     task, content = "host-store", _scene()
-    own = artifacts.task_artifact_dir_path(tmp_path, task) / "source_handles" / "tool_results" / "held.txt"
-    root, target = ("active_workspace", own) if opened == "own_artifacts" else (opened, None)
+    text = _page("page", content)[0]
+    target = (tmp_path / "archive" / "task_results" / "artifacts" / task / "scene.py"
+              if opened == "persons_folder" else None)
+    root = "active_workspace" if target else opened
 
     def rows():
         return [_page("page", content, where=tmp_path, opened=root, target=target)[1]]
 
     window = _window_for(tmp_path, rows, 2_000, 100)
     messages, trace = _deliver(_page_ctx(tmp_path, task), rows(), measured_fit(window=window, reserve=2_000, tail=0))
-    assert messages[0]["content"].startswith(_page("page", content)[0].splitlines()[0])
-    assert _view_json(messages[0]["content"])["read_omitted"]["tool"] == "read_file"
-    assert trace["tool_calls"][0]["result_source_view"]["delivery"]["limiters"] == ["unsolicited_share"]
+    delivered, call = messages[0]["content"], trace["tool_calls"][0]
+    if not held:
+        assert delivered == text and "result_partial" not in call
+        return
+    assert delivered.startswith(text.splitlines()[0])
+    assert _view_json(delivered)["read_omitted"]["tool"] == "read_file"
+    assert call["result_source_view"]["delivery"]["limiters"] == ["unsolicited_share"]
+
+
+@pytest.mark.parametrize("placement", ["own", "shared", "former", "workspace_copy", "unawaited"])
+@pytest.mark.parametrize("ledger", ["hold", "wake"])
+def test_only_the_awaited_source_keeps_the_batch_at_its_unasked_share(tmp_path, monkeypatch, placement, ledger):
+    """Even the correct filename, parent directories and bytes in a workspace copy leave both pages room to grow."""
+    from ouroboros import delegate_output
+
+    ctx = _page_ctx(tmp_path, "host-store")
+    own, shared = tmp_path / "execution", tmp_path / "shared"
+    ctx.drive_root, ctx.budget_drive_root = own, shared
+    owner = ctx.task_id
+    former = shared / "task_drives" / owner
+    store = {"shared": shared, "former": former}.get(placement, own)
+    monkeypatch.setattr(delegate_output, "_READ_COVERAGE", {})
+    content = json.dumps({"held": [{"task_id": "kid", "identity": "stop-1"}], "note": _scene().splitlines()}, indent=2)
+    data = content.encode()
+    ref = artifacts.store_actor_source_bytes(store, owner, category="tool_results", source_id=ledger,
+                                             data=data, extension="txt")
+    saved = artifacts.task_artifact_dir_path(store, owner) / ref["path"]
+    target = ctx.repo_dir / "archive" / "task_results" / "artifacts" / owner / ref["path"] if placement == "workspace_copy" else saved
+    key = f"{ref['path']}|{ref['sha256']}"
+    pending = {key: {**ref, "order": 1}} if placement != "unawaited" else {}
+    state = "_held_dependency_sources" if ledger == "hold" else "_wake_sources"
+    setattr(ctx, state, pending)
+
+    def page(path):
+        # Use the normal batch consumer with the same raw-byte stamp as read_file and the same typed/published view.
+        text, row = _page("kept", content, target=path)
+        path.write_bytes(data)  # match the read's raw bytes across POSIX and Windows newline modes
+        view = row["tool_result"].meta["read_view"]
+        view["source_revision"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        row["result_meta"]["tool_result_meta"] = {"read_view": view}
+        return text, row
+
+    full, first = page(target)
+    adjacent, second = _page("adjacent", _scene(350), where=tmp_path)
+    assert saved.read_bytes() == target.read_bytes() == data and target.name == saved.name
+    reserve = 2_000
+    window = measured_fit()([{"role": "tool", "tool_call_id": row["tool_call_id"], "content": row["result"]}
+                             for row in (first, second)], [])["estimated_input_tokens"] + reserve + 500
+    shown, trace = _deliver(ctx, [first, second], measured_fit(window=window, reserve=reserve, tail=0))
+    if placement in {"workspace_copy", "unawaited"}:
+        assert [message["content"] for message in shown] == [full, adjacent]
+        assert not any(row.get("result_partial") for row in trace["tool_calls"])
+    else:
+        assert all(row["result_partial"] for row in trace["tool_calls"])
+        assert all(_view_json(message["content"])["delivery"]["limiters"] == ["unsolicited_share"] for message in shown)
+    assert getattr(ctx, state) == pending  # neither a partial original nor the whole copy completes the source
+    if pending:
+        _deliver(ctx, [page(saved)[1]], measured_fit())
+        assert getattr(ctx, state) == {}
+        if ledger == "hold":
+            assert ctx._held_dependencies_seen == {"kid": "stop-1"}
 
 
 def test_a_cut_page_names_no_read_its_actor_cannot_make(tmp_path):

@@ -27,7 +27,7 @@ _OPEN_AUDIT = {"trigger": "loop_exit", "audit_status": "ok", "unreconciled": ["r
 
 @pytest.mark.parametrize(("reason", "execution", "headline", "healed"), [
     ("completed", {"status": "ok", "reason_code": ""}, "Done with warnings", "Done"),
-    ("provider_unavailable", {"status": "infra_failed", "reason_code": "provider_unavailable"}, "Failed", "Failed"),
+    ("provider_unavailable", {"status": "infra_failed", "reason_code": "provider_unavailable"}, "Stopped", "Stopped"),
     ("round_limit", {"status": "best_effort", "reason_code": "round_limit"}, "Done with warnings", "Done with warnings"),
 ], ids=["ordinary", "provider-failure", "truncation-rail"])
 def test_an_open_custody_debt_stores_beside_the_cause_it_never_replaces(tmp_path, reason, execution, headline, healed):
@@ -78,14 +78,14 @@ def test_delegate_start_recipes_match_the_fresh_start_schema():
     tool_schema = next(
         entry.schema for entry in delegate.get_tools() if entry.name == "delegate_start"
     )
-    assert "the host attempts a start before the first round; read its receipt" in tool_schema["description"]
+    assert ("the host tried to start its run before my first round; the receipt is in my first request"
+            in tool_schema["description"])
     schema = tool_schema["parameters"]
     assert schema["required"] == []  # retry_of may omit prompt (#1614); recipes below still name it
     assert not ({"anyOf", "oneOf", "allOf"} & schema.keys())
-    assert "required for direct starts including continue_from" in schema["properties"]["subagent_id"]["description"]
-    assert "Omit subagent_id or receive a typed conflict" in (
-        schema["properties"]["retry_of"]["description"]
-    )
+    assert "A start needs it, with continue_from too" in schema["properties"]["subagent_id"]["description"]
+    assert "given alone: the rest comes from the record, and any other choice beside it is refused" in (
+        schema["properties"]["retry_of"]["description"])
 
     repo = pathlib.Path(__file__).parents[1]
     recipe_paths = (
@@ -112,10 +112,12 @@ def test_delegate_start_recipes_match_the_fresh_start_schema():
     # audit removed. Any recipe the prompt GAINS must still be schema-valid.
     # The two reference books are map-level: whether they carry a recipe at all
     # is prose, not contract, so they are tolerant too (decision 7A); any recipe
-    # they do carry must still be schema-valid.
+    # they do carry must still be schema-valid. control.py's one recipe, a
+    # continuation with an empty prompt, left with #6155.
     tolerant = {
         "docs/CHECKLISTS.md", "prompts/SYSTEM.md",
         "docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md",
+        "ouroboros/tools/control.py",
     }
     for relative in (*recipe_paths, "docs/CHECKLISTS.md"):
         text = governance_doc_text(relative, repo)

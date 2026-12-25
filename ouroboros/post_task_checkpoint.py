@@ -113,6 +113,9 @@ def post_task_synthesis_in_flight(drive_root: Any, task_id: str) -> bool:
     tid = str(task_id or "").strip()
     if not tid or not drive_root:
         return False
+    with POST_TASK_SYNTHESIS_LOCK:
+        if all(held != tid for _root, held in POST_TASK_SYNTHESIS_INFLIGHT):
+            return False  # asked of every relative, also under the queue lock: no path is resolved for a task not held
     try:
         root_key = str(pathlib.Path(drive_root).resolve(strict=False))
     except (TypeError, OSError, ValueError):
@@ -310,7 +313,7 @@ _ENDING_FIELDS = (
     "terminal_salvage_path", UNREGISTERED_FINAL_DELIVERY,
     "trace_summary", "trace_refs", "model_execution", "completion_observations", "tool_calls", "resource_limit",
     "child_status", "wake_summary", "wake_summary_own", "suggested_name", "model_coined_name", "own_time_title", "wake_silent", "fold_read", "read_spans",
-    "owner_message_sent", "main_message_sent", "main_message_sent_latest",
+    "owner_message_sent", "main_message_sent", "main_message_sent_latest", "spoke_elsewhere",
     "_result_text_present", "cancel_origin", "schedule_name", "review_overrides", "finalization_recovery",
     "body_adoptions",
     *_TERMINAL_ACCOUNTING_SCRUB_FIELDS,
@@ -405,12 +408,12 @@ def project_terminal_owner_word_copies(current: dict, selected: dict) -> None:
                             delegation_role=task.get("delegation_role"))["delegation_role"] != "subagent":
         return
 
-    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.owner_words import FIELD, ROOM_FIELD, ROOM_GAPS_FIELD
 
     held = current.get("metadata")
     held = held if isinstance(held, dict) else {}
     reduced = dict(metadata)
-    for key in (FIELD, ROOM_FIELD):
+    for key in (FIELD, ROOM_FIELD, ROOM_GAPS_FIELD):
         if key not in metadata and (not settled or key not in held):
             continue
         full = selected.get(key, current.get(key))

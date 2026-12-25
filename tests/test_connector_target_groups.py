@@ -333,13 +333,17 @@ def test_a_dm_author_cannot_send_into_its_busy_reply_thread(tmp_path, monkeypatc
 
 def test_an_older_host_refuses_a_2_5_connector_before_import_read_tools_included(tmp_path, monkeypatch):
     """minimum_api: a host serving 2.4 refuses the payload at negotiation, before its module is imported, so no tool
-    of it (its read included) runs with its groups ignored. Neither 2.4 nor 2.5 offered the running call's Stop."""
+    of it (its read included) runs with its groups ignored. Neither 2.4 nor 2.5 offered what came later: the running
+    call's Stop (2.6), model routers and the host's model and source calls (2.8)."""
     from ouroboros.contracts import plugin_api as papi
 
     recorded = papi.PLUGIN_API_SURFACE_FINGERPRINTS["2.4"]
+    later_always, later_matrix = {"get_stop_state", "ask_model", "read_source"}, {"register_model_router"}
     monkeypatch.setattr(papi, "PLUGIN_API_VERSION", "2.4")
-    monkeypatch.setattr(papi, "ALWAYS_AVAILABLE_CAPABILITIES", papi.ALWAYS_AVAILABLE_CAPABILITIES - {"get_stop_state"})
-    monkeypatch.delattr(papi.PluginAPI, "get_stop_state")
+    monkeypatch.setattr(papi, "ALWAYS_AVAILABLE_CAPABILITIES", papi.ALWAYS_AVAILABLE_CAPABILITIES - later_always)
+    monkeypatch.setattr(papi, "MATRIX_CAPABILITIES", papi.MATRIX_CAPABILITIES - later_matrix)
+    for method in sorted(later_always | later_matrix):
+        monkeypatch.delattr(papi.PluginAPI, method)
     assert papi.plugin_api_surface_fingerprint() == recorded
     monkeypatch.setattr(papi, "PLUGIN_API_SURFACE_FINGERPRINTS", {"2.4": recorded})
     loaded_now, _registry, _root, _payload = _mailer(tmp_path, monkeypatch,
@@ -512,7 +516,7 @@ def test_one_broad_place_keeps_both_accounts_in_the_safety_brief(tmp_path, monke
         "B": [conversation_key("mail", "B", EMITTED, EMITTED)]}
     notes = brief_evidence(prompts[0])["standing_delegation"]["place_notes"]
     assert [note["text"] for note in notes] == ["Shared account guidance."]
-    assert result["result"].count("[DESTINATION] Mail · All accounts:") == 1
+    assert result["result"].count("[DESTINATION] Mail · All accounts (any mailer chat without a place of its own):") == 1
     lease = _authoring(root, conversation_key("mail", "B", EMITTED, EMITTED))
     try:
         held = _run(registry, root, "send", args, "held")

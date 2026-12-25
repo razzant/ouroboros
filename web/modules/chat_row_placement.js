@@ -16,6 +16,10 @@ const taskKey = value => String(value || '').trim();
 const CARD_ROW_PHASES = new Map([['timeline', 'warn'], ['reviews', 'result']]);
 
 export function placedCardRow(msg) {
+    // A refusal a work waits on (model_wait.js) is said whole by that work's card: where this room has the card, the
+    // notice is a line of it; anywhere else (a Project work's portal in Main shows no lines) it stays the System line it is.
+    const waiting = msg?.system_type === 'model_capability_notice' && taskKey(msg.about_work_task_id);
+    if (waiting) return { placement: 'timeline', phase: CARD_ROW_PHASES.get('timeline'), taskId: waiting, opensCard: false, ownRoom: true };
     const taskId = taskKey(msg?.task_id);
     if (!taskId) return null;
     const system = msg.role === 'system' && msg.narration !== true && !msg.lifecycle && !msg.lifecycle_virtual
@@ -90,10 +94,10 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
 
     return {
         // Own progress can be a card's first line. A receipt that only names a task needs its card already here.
-        attach(msg, rawTs = '', options = {}) {
+        attach(msg, rawTs = '') {
             const placed = placedCardRow(msg);
             if (!placed) return undefined;
-            const { taskId, placement, opensCard } = placed, prior = get(taskId);
+            const { taskId, placement, opensCard, ownRoom } = placed, prior = get(taskId, ownRoom);
             if (!prior && !opensCard) return undefined;
             if (leaveFallback(msg) === false) return false;
             return withStableViewport(() => {
@@ -103,7 +107,7 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
                 if (opensCard && msg.cancelable === true) observeCancel(taskId, msg);
                 const changed = fresh && repaint(record);
                 updateCount(record);
-                show(record, rawTs, options);
+                show(record, rawTs);
                 if (fresh && placement === 'reviews') readReviews(taskId);
                 if (fresh && !msg.history_id && record.finished && msg.terminal_receipt) syncHistory();
                 return Boolean(changed || liveCardProjectionChanged(before, record));
@@ -239,7 +243,8 @@ export const childLineKey = (childId, row, ts = row.ts) => `subagent-line:${chil
 // What a row says for itself, without the ending its page stamped on it (that ending is the answer's): its words and every
 // fact its identity is read by.
 const ROW_WORDS = ['role', 'system_type', 'is_progress', 'source', 'text', 'content', 'notice', 'narration', 'ts', 'task_id',
-    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default'];
+    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default',
+    'delivery_id', 'task_attempt', 'terminal_origin'];
 const ownWords = row => Object.fromEntries(ROW_WORDS.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
 
 // A report with a known attempt keeps that placement on this card. A later page's

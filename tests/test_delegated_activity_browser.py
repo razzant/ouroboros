@@ -26,7 +26,7 @@ from ouroboros.agent import OuroborosAgent
 from ouroboros.subagent_messages import subagent_message_meta
 from ouroboros.task_results import write_task_result
 from supervisor import events_chat_delivery, message_bus
-from tests.test_delegated_activity import Daemon, _gateway, _harness, _run_event
+from tests.test_delegated_activity import Daemon, _gateway, _harness, _run_event, read_journal
 from tests.test_reconnect_feed_browser import HISTORY_LANDED
 from tests._room_browser_shared import history_client
 from tests._task_map_shared import pick_on_map
@@ -110,14 +110,12 @@ class Producer:
         ctx.emit_progress_fn(text, narration=True)
         return self._deliver(events)
 
-    def observe(self, worker, gateway, run_id, through, *, after, drain=None):
+    def observe(self, worker, gateway, run_id, through, *, after, drain=None, **bounds):
         """Publish one read through the current stream producer. An explicit legacy fence also exercises
         rendering of saved pre-feed records: their final gaps must remain readable in live/replayed views."""
-        from ouroboros.gateways.claudexor_run_events import read_run_events
-
         ctx, _events = worker
         after = delegate_activity.shown_cursor(ctx, ctx.task_id, run_id, after)
-        read = read_run_events(gateway, run_id, after_seq=after, through_seq=None, timeout_sec=2)
+        read = read_journal(gateway, run_id, after=after, **bounds)
         problem = read.problem
         reason = f"stream_error:{problem['code']}" if problem else "read_bound:time"
         gaps = [{"after_seq": read.through_seq, "through_seq": through, "reason": reason,
@@ -164,8 +162,6 @@ def _journals():
 
 
 def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(engine_ui, tmp_path, monkeypatch):
-    import ouroboros.gateways.claudexor_run_events as run_events
-
     ui = engine_ui
     page = ui["page"]
     data = tmp_path / "data"
@@ -228,15 +224,7 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     # final gap after the byte bound, verifying old records still render and replay.
     delegate_activity.reset_process_memo()
     child_daemon.revealed = 5
-    real_read = run_events.read_run_events
-
-    def bounded_read(*args, **kwargs):
-        read = real_read(*args, **{**kwargs, "max_bytes": 1800})
-        return read
-
-    with monkeypatch.context() as bounded:
-        bounded.setattr(run_events, "read_run_events", bounded_read)
-        push(producer.observe(kid_worker, child_gateway, "run-kid", 19, after=19, drain=1))
+    push(producer.observe(kid_worker, child_gateway, "run-kid", 19, after=19, drain=1, max_bytes=1300))
 
     root_card = page.locator(f'#chat-messages .chat-live-card[data-task-id="{ROOT}"]').first
     root_card.wait_for()
@@ -324,12 +312,12 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     daemon = Daemon.for_run(run, [_stream(1, words, K1, complete=False)])
     daemon.revealed = 1
     gateway = _gateway(daemon)
-    read_mid = real_read(gateway, run, after_seq=2, through_seq=3, timeout_sec=2)
+    original, read_mid = read_journal(gateway, run), read_journal(gateway, run, after=2)
+    read_mid.events, read_mid.through_seq, read_mid.ended = read_mid.events[:1], 3, False  # the fourth not said yet
     ctx = kid_worker[0]
     push(producer.publish(kid_worker, delegate_activity.stream_observations(ctx, run, read_mid, after=2)))
     backfill = kid_card.locator(f'.chat-live-line[data-run-id="{run}"]:visible')
     expect(backfill.locator(".chat-delegated-message")).to_have_text([words[2]])
-    original = real_read(gateway, run, after_seq=0, through_seq=4, timeout_sec=2)
     ref = delegate_activity._persist(ctx, KID, run, original.events)
     assert ref
     push(producer.publish(kid_worker, delegate_activity.retained_observations(
@@ -448,10 +436,9 @@ def test_later_permanent_refusal_updates_earlier_gap_without_losing_words(engine
         engine.journal, engine.tail = [], _refusal("run_expired_by_retention", False)
         if empty_tail:
             from ouroboros import delegate_progress
-            from ouroboros.gateways.claudexor_run_events import read_run_events
 
-            # The body's follow of the run's journal (``delegate_feed.Feed._beat``): the refusal arrives inside the read.
-            read = read_run_events(gateway, "run-1", after_seq=1, through_seq=None, timeout_sec=10)
+            # The body's follow of the run's journal (``delegate_feed.Feed.show``): the refusal arrives inside the read.
+            read = read_journal(gateway, after=1)
             delegate_progress.emit_stream(worker[0], "run-1", read, after_seq=1)
             updates = producer._deliver(worker[1])
         else:

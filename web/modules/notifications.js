@@ -6,8 +6,8 @@
    DOM, a socket or a provider. The SHELL half owns the browser surfaces
    (permission, banner, tone, click) and holds no rules of its own.
 
-   The subscription is CLIENT-level, not per chat instance. A chat instance dies
-   with its room — closing a Project panel destroys it — so wiring notifications
+   The subscription is CLIENT-level, not per chat instance. A room that the
+   owner left is hidden and quiet, and some are destroyed, so wiring notifications
    inside one would go silent in the very case they exist for: the owner left
    the window and the room is closed. `attach()` therefore subscribes once, on
    the shared socket, and decides from the frame plus the client's own room set.
@@ -57,7 +57,7 @@ import { TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { getLogTaskGroupId, taskPresentation, taskReasonDetail, taskTerminalPhase } from './log_events.js';
 import { setRowMeta } from './ui_primitives.js';
 import { shellBridgeApi } from './ui_helpers.js';
-import { tr } from './i18n.js';
+import { fmt, tr, tx } from './i18n.js';
 
 export const NOTIFY_PREFS_KEY = 'ouroboros.notifications';
 
@@ -159,12 +159,14 @@ function trimBody(value) {
 
 /* A finished root's body on both wire shapes: the work's name (`target_label`) and outcome word,
    else the word alone, then the cause its record holds: a row's `reason_detail`, else the card's
-   sentence over the same facts (`taskReasonDetail`; a live `task_done` carries facts, not prose).
+   sentence over the same facts (`taskReasonDetail`; a live `task_done` carries facts, not prose),
+   without what asks nothing of its reader, as in Main.
    Never the row's host sentence: its task id is for Ouroboros, and the row keeps it (DESIGN §9). */
 function conclusionBody(frame) {
     const word = taskPresentation(text(frame.outcome_phase) || taskTerminalPhase(frame)).headline;
     const name = text(frame.target_label).trim();
-    const reason = text(frame.reason_detail).trim() || taskReasonDetail(frame);
+    const reason = text(frame.reason_detail).trim()
+        || taskReasonDetail(frame, [], { includeDetails: false, leftoverFiles: false });
     return trimBody(`${name ? `${name} · ${word}` : word}${reason ? `: ${reason}` : ''}`);
 }
 
@@ -174,9 +176,9 @@ function conclusionBody(frame) {
    after that line. Never the row's sentence in the title (§9: private by default). */
 export function noticeTitle(systemType, source) {
     const author = text(source).trim();
-    if (systemType === 'skill_notice') return author ? `Notice from ${author}` : 'Notice from a skill';
-    if (systemType === 'safety_notice') return 'Safety Supervisor';
-    return `Reminder from ${author || 'Ouroboros'}`;
+    if (systemType === 'skill_notice') return author ? fmt('Notice from {author}', { author }) : tx('Notice from a skill');
+    if (systemType === 'safety_notice') return tx('Safety Supervisor');
+    return fmt('Reminder from {author}', { author: author || 'Ouroboros' });
 }
 
 function noticeBody(content) {
@@ -417,11 +419,11 @@ export function nativeStatusText({ enabled = true, shell = null, native = false,
             + `fall back to ${fallback}.`;
     }
     const status = text(capability?.status);
-    const why = (fact) => (text(fact?.reason) ? ` (${text(fact.reason)})` : '');
+    // The system's own reason and the app's version are values of the sentence: the words around them translate.
+    const because = (head, { reason }, tail) => fmt(`${head}${text(reason) && ' ({reason})'}${tail}`, { reason, version: shell.version });
     if (status === 'not_determined' && text(capability?.reason)) {
         // The system's own error to its question: not the owner's denial (desktop_notifications.MacNotifier).
-        return `The system could not ask whether Ouroboros may show notifications${why(capability)}, `
-            + `so alerts fall back to ${fallback}.`;
+        return because('The system could not ask whether Ouroboros may show notifications', capability, `, so alerts fall back to ${fallback}.`);
     }
     if (status === 'not_determined') {
         return 'The system has not been asked yet whether Ouroboros may show notifications; Test asks it. '
@@ -432,11 +434,11 @@ export function nativeStatusText({ enabled = true, shell = null, native = false,
             + 'Allow Ouroboros in the system notification settings to get them.';
     }
     if (status === 'unavailable') {
-        return `System notifications are unavailable to ${app} here${why(capability)}, so alerts fall back to ${fallback}.`;
+        return because(`System notifications are unavailable to this desktop app${shell.version ? ' ({version})' : ''} here`, capability, `, so alerts fall back to ${fallback}.`);
     }
     const last = text(outcome?.status);
     if (last === 'failed') {
-        return `The last alert could not be handed to the system${why(outcome)}, so it fell back to ${fallback}.`;
+        return because('The last alert could not be handed to the system', outcome, `, so it fell back to ${fallback}.`);
     }
     if (last === 'unknown') {
         return 'The system did not confirm the last alert in time; it may still appear there, so the app did not repeat it.';
@@ -784,7 +786,7 @@ export function createNotifier({
                 }, () => { if (!destroyed) void fallbackTone(decision); });
             } catch { void fallbackTone(decision); }
         } else void fallbackTone(decision);
-        const line = decision.body ? `${decision.title}: ${decision.body}` : decision.title;
+        const line = decision.body ? fmt('{title}: {text}', { title: decision.title, text: decision.body }) : decision.title;
         try {
             // The in-app surface reaches the source through its own Open (owner 26.11, A): its words stay words and
             // its close only hides it. A notice with no destination (Settings' test) offers none.

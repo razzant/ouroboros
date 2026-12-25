@@ -372,6 +372,43 @@ def test_a_router_publishes_its_rows_and_a_bad_declaration_refuses_its_load(tmp_
     assert error and 'needs plugin_api "2.8"' in error, error
 
 
+@pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "out_of_process"])
+@pytest.mark.parametrize("timeout", [30, 90])
+def test_a_search_adapter_alone_offers_a_model_and_uses_its_bound_deadline(tmp_path, monkeypatch, model, isolated, timeout):
+    from ouroboros import safety
+    from ouroboros.skill_token import WatchSettings, pinned_settings
+    from ouroboros.tools import extension_dispatch as dispatch
+    from ouroboros.tools.registry import ToolRegistry
+
+    descriptor = ('web_search_provider:\n  title: Finder\n  version: 1\n  tool: web_search_provider\n'
+                  '  endpoint: {url: "https://finder.example/search"}\n')
+    body = f'''def register(api):
+    def search(*, query):
+        return api.ask_model([{{"role": "user", "content": query}}])["text"]
+    api.register_tool("web_search_provider", search, description="Search.", timeout_sec={timeout},
+                      schema={{"type": "object", "properties": {{"query": {{"type": "string"}}}}}})
+'''
+    drive, error = _load(tmp_path, monkeypatch, api=API + descriptor, body=body, isolated=isolated,
+                         permissions=["tool", "ask_model"])
+    assert error is None, error
+    assert routing.model_tools() == [{"skill": SKILL, "title": SKILL}]
+    monkeypatch.setattr(safety, "check_safety", lambda *_args, **_kwargs: (True, ""))
+    model.bindings[(SKILL, False)] = dict(BINDING)
+    ctx = _ctx(drive)
+    registry = ToolRegistry(repo_dir=REPO, drive_root=drive)
+    registry.set_context(ctx)
+    name = extension_surface_name(SKILL, "web_search_provider")
+    assert registry.get_schema_by_name(name) is None
+    settings = WatchSettings((), WatchSettings.fingerprint((), {}))
+    with dispatch.extension_call_scope(), pinned_settings(SKILL, settings, lambda: True, tool_name=name):
+        selected, _ = dispatch.timeout_dispatch_candidate(ctx, name)
+        assert selected["timeout_sec"] == timeout
+        outcome = registry.execute_result(name, {"query": "synthetic question"})
+    assert outcome.status == "ok" and outcome.text == "fast", outcome.text
+    (request,) = model.sent
+    assert request["subject"] == SKILL and timeout - 20 < request["remaining"] <= timeout + 0.1
+
+
 # --- one dispatch, both execution modes ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "out_of_process"])

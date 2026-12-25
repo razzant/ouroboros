@@ -41,9 +41,6 @@ from ouroboros.review_execution import (  # noqa: F401  (compat re-exports)
     delivery_retrieves,
     _execute_slot_attempt,
     _messages_char_count,
-    _render_prompt,
-    _render_prompt_parts,
-    _request_messages,
     _review_route_executor,
     assert_cache_breakpoint_cap,
 )
@@ -847,6 +844,7 @@ class ReviewCoordinator:
                 getattr(actor, "_producer_payload", {"message": {"content": actor.raw_text}, "error": actor.error}))
             if not actor.response_ref:
                 raise OSError(f"Review producer outcome is not durable: {actor.operation_id}")
+            self._unvoted(actor, actor._producer_payload.get("message"))
         if producer or not actor.late_result_pending:
             publish_seat_execution(request, slot, actor, self.usage_ctx,
                                    fallback_root=self._custody_drive_root(), record_id=record_id)

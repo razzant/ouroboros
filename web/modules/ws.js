@@ -47,12 +47,15 @@ export const SERVER_ANSWERS_EVENT = 'server_answers';
 const POST_OPEN_RETRY_MS = 2000;
 const POST_OPEN_RETRY_MAX_MS = 30000;
 
-// The silence watchdog: its tick, the silence after which it closes (about three of the
-// core's 15 s heartbeats), and the application close code (RFC 6455 4000-4999) that tells
-// the core this page's own watchdog closed the socket.
+// The core's liveness frame (server_runtime.py WS_HEARTBEAT_INTERVAL_SEC). The silence watchdog: its
+// tick, the silence after which it closes, and the application close code (RFC 6455 4000-4999) that
+// tells the core this page's own watchdog closed the socket.
+const HEARTBEAT_MS = 15000;
 const WATCHDOG_TICK_MS = 10000;
-const WATCHDOG_SILENCE_MS = 45000;
+const WATCHDOG_SILENCE_MS = 3 * HEARTBEAT_MS;
 export const WATCHDOG_CLOSE_CODE = 4408;
+// The Telegram bridge closes an open socket with it when the window's sign-in has ended (skills/telegram, sidecar.py).
+export const SIGNED_OUT_CODE = 4401;
 // How long a hidden page that woke into that silence waits before judging: the frames received
 // while it slept are already in its receive buffer and need only its next turns.
 const WATCHDOG_WAKE_GRACE_MS = 2000;
@@ -367,6 +370,14 @@ export class WS {
         }, delay);
     }
 
+    /** One state read at once, beside the recovery's own: a message sent into its wait would leave with this page. */
+    async _leaveIfSignedOut(episode) {
+        try {
+            const { response } = await readState();
+            if (response.status === 401 && this._recoveryEpisode === episode && !this.isConnected()) openSignIn();
+        } catch { /* no answer: the recovery asks again in its own time */ }
+    }
+
     _startWatchdog(socket) {
         this._clearWatchdogTimer();
         let previousTick = Date.now();
@@ -591,6 +602,8 @@ export class WS {
                 if (!event.offerStateRead || first) return;
                 first = initial(owns); recover = retry;
             } };
+            // An earlier attempt ended unopened. A room mounted after that end never heard its `close` (#5848).
+            if (!previouslyConnected && attempt > 1) event.failedSetup = true;
             try {
                 this.emit('open', event);
             } finally {  // a throwing listener still surfaces; the version read and the queued frames do not wait on it
@@ -607,8 +620,10 @@ export class WS {
             try { socket.close(); } catch {}
         };
 
-        socket.onclose = () => {
+        socket.onclose = (event) => {
+            const signedOut = this.ws === socket && event?.code === SIGNED_OUT_CODE;
             handleDisconnect();
+            if (signedOut) void this._leaveIfSignedOut(this._recoveryEpisode);
         };
 
         socket.onmessage = (e) => {
@@ -687,6 +702,12 @@ export class WS {
 
     isConnected() {
         return this.ws?.readyState === WebSocket.OPEN;
+    }
+
+    /** Whether the core was heard within its beat. A socket silent for longer may be dead though it still says open,
+     *  until the watchdog closes it. */
+    heardLately() {
+        return Date.now() - this._lastMessageAt <= HEARTBEAT_MS;
     }
 
     /** Whether a socket of this page has opened: the `previouslyConnected` its next open carries. */

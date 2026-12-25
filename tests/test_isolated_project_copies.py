@@ -237,6 +237,9 @@ def test_a_drive_is_held_while_any_copy_names_a_source_in_it_and_unknown_records
     monkeypatch.setattr(subagent_worktrees, "_parse_record", real)
     assert workspace_copies.copy_source_hold(data, other) == ""  # the unknown answer was not remembered
     assert workspace_copies.copy_source_hold(data, other) == ""  # a complete reading is kept for the next check
+    with subagent_worktrees._record_lock("/copies/elsewhere", data, op="a maintenance pass's look"):
+        assert workspace_copies.copy_source_hold(data, other, fresh=False) == ""  # a lock moves no record
+    assert workspace_copies.copy_source_hold(data, other, fresh=False) == ""
     for unknown in (private_copy_read.RecordsRead(unlistable=True), private_copy_read.RecordsRead(import_pending=True)):
         record(f"moved-{len(unknown.rows)}-{unknown.unlistable}")  # the folder moves: the next check reads again
         monkeypatch.setattr(private_copy_read, "read_records", lambda _data, read=unknown: read)
@@ -277,7 +280,7 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     queue lock. With no copy the drive goes."""
     import contextlib
 
-    from ouroboros import private_copy_read, task_custody
+    from ouroboros import drive_use, private_copy_read, task_custody
     from ouroboros.task_custody import settle_child_drive
     from ouroboros.task_results import write_task_result
     from ouroboros.tools import services
@@ -313,13 +316,23 @@ def test_a_copy_recorded_while_its_sources_drive_retires_holds_it_and_the_move_r
     assert (held["status"], held["reason"]) == ("retained", "copy_source_in_use") and drive.is_dir()
     monkeypatch.setattr(services, "preserve_drive_service_logs", preserve)
     late.unlink()
+    # One that lands after the family is proven moves the records' generation: read again off the lock, it holds.
     changed = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(True))
-    assert (changed["status"], changed["reason"]) == ("retained", "copy_records_changed") and drive.is_dir()
+    assert (changed["status"], changed["reason"]) == ("retained", "copy_source_in_use") and drive.is_dir()
     # Asked again on the next pass, never laid to rest by a verdict a copy record cannot move (Fable REV3 R3-1).
     assert {"copy_source_in_use", "copy_records_unreadable", "copy_records_changed"} <= task_custody.TRANSIENT_RETENTIONS
     late.unlink()
+    # Another work's record that lands while the family is proven is read before Phase B: it holds nothing of this drive.
+    observe = drive_use.DriveUse.observe
+
+    def proven_meanwhile(probe, *args):
+        if probe.moving:
+            atomic_write_json(late, {"path": "/copies/late", "repo_dir": "/elsewhere", "git_dir": "/elsewhere/.git"})
+        return observe(probe, *args)
+
+    monkeypatch.setattr(drive_use.DriveUse, "observe", proven_meanwhile)
     gone = settle_child_drive(data, "parent", drive, live=lambda _task: False, guard=guard(False))
-    assert gone["status"] == "removed" and not drive.exists()
+    assert gone["status"] == "removed" and not drive.exists() and late.is_file()
 
 
 @pytest.mark.parametrize("mode", ["light", "advanced", "cyber_pro"])

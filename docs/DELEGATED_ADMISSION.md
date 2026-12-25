@@ -441,7 +441,7 @@ receipt. Prompt paths select nothing. Engine documents: `attachment_paths` (§3a
   a worktree within it, `path` a literal relative scope; empty uses the default/whole
   worktree. `range.json` binds endpoints, trees, statuses, paths (`path_base64` if
   needed), patch size/SHA-256 and any lossless UTF-8 view and inverse. The full binary
-  patch uses full indexes, short gitlinks, no renames, textconv or external diff.
+  patch uses full indexes, short gitlinks, names as they are written, no renames, textconv or external diff.
   Ambiguous Windows spellings refuse. Managed/Docker lacks equivalent path admission.
   Retained bytes survive ref movement or restaging; fresh rendering can differ.
 
@@ -537,7 +537,7 @@ before the posting mark. If it cannot confirm them, no run request or linked wor
 leave (`linked_inputs_withdrawn`), though the folder may have transferred. Unsent
 cleanup retires the copy and closes the permission; without confirmed closure the
 start stays pending. The sweep never resends linked words. Each prompt-bearing
-claim request rechecks its sources and recipient; [settlement](architecture/06-3-delegation-and-subagents.md#nanny-transport-and-custody)
+claim request rechecks its sources and recipient; [settlement](architecture/06-9-delegated-runs.md#claimed-starts)
 sends only the recorded claim identity, never creates work and never rereads the selection.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native

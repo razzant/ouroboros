@@ -190,10 +190,10 @@ def extension_has_native_deps(skill_dir: pathlib.Path) -> bool:
     return False
 
 
-def extension_requires_process_isolation(skill_dir: pathlib.Path, dependency_site_dirs_enabled: bool) -> bool:
-    """Policy hook for native-risk extension isolation."""
+def extension_requires_process_isolation(skill_dir: pathlib.Path, has_packages: bool) -> bool:
+    """A skill with packages of its own, or a native-risk one, runs outside the server's process."""
 
-    return bool(dependency_site_dirs_enabled) or extension_has_native_deps(skill_dir)
+    return bool(has_packages) or extension_has_native_deps(skill_dir)
 
 
 def _json_safe(value: Any) -> Any:
@@ -206,6 +206,27 @@ def _json_safe(value: Any) -> Any:
         if isinstance(value, (list, tuple, set)):
             return [_json_safe(v) for v in value]
         return str(value)
+
+
+def answer_data(value: Any) -> Any:
+    """A skill's answer as it is now: its words, or its data as JSON carries it (a handler may change its own later).
+    Data that contains itself is JSON to nobody, and the action already happened: its Python text is shown."""
+    if isinstance(value, str):
+        return str.__str__(value)
+    try:
+        return json.loads(json.dumps(_json_safe(value)))
+    except (ValueError, RecursionError):
+        return str(value)
+
+
+def answer_text(value: Any) -> str:
+    """A skill's answer as the text the mind and the host's readers get: its own words as they are, data as JSON.
+    Python's repr of the same data reads as no JSON, so a returned ``{"ok": False}`` was recorded as a success."""
+    data = "" if value is None else answer_data(value)
+    if isinstance(data, str):
+        return data
+    # Half an emoji in a remote answer is no UTF-8: it stays the escape JSON itself writes.
+    return json.dumps(data, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _protocol_json(payload: Dict[str, Any]) -> bytes:
@@ -1044,7 +1065,7 @@ def dispatch_extension_tool_subprocess(ext_tool: Dict[str, Any], ctx: ToolContex
     )
     if "result" not in result:
         raise _mark_child_spawned(ExtensionProcessError("extension child omitted tool result"))
-    return str(result["result"] or "")
+    return answer_text(result["result"])
 
 
 def _interaction_publication(name: str, generation: str) -> Dict[str, str]:
@@ -1263,6 +1284,7 @@ def _loaded_content_hash(skill_name: str) -> str:
 
 def _surface_catalog(skill_name: str) -> Dict[str, Any]:
     from ouroboros.extension_loader import get_tool, list_companion_names, list_routes, list_ws_handlers, snapshot
+    from ouroboros.extension_registry_state import _search_adapters
     from ouroboros.extension_routing import registered_routers
 
     snap = snapshot()
@@ -1276,6 +1298,9 @@ def _surface_catalog(skill_name: str) -> Dict[str, Any]:
                 if key != "handler"
             }
             for name in snap.get("tools", [])
+        ],
+        "search_adapters": [
+            {key: _json_safe(value) for key, value in spec.items() if key != "handler"} for spec in _search_adapters.values()
         ],
         "routes": [
             {
@@ -1400,11 +1425,9 @@ async def _request_from_payload(payload: Dict[str, Any], drive_root: pathlib.Pat
 
 
 async def _call_route(surface: str, request_payload: Dict[str, Any], drive_root: pathlib.Path,
-                      repo_dir: pathlib.Path, skill: Any, channel: Any) -> None:
+                      repo_dir: pathlib.Path, channel: Any) -> None:
     from ouroboros.extension_loader import list_routes
-    from ouroboros.extension_isolated_deps import async_isolated_site_dirs_scope
     from ouroboros.extension_registry_state import route_methods
-    from ouroboros.skill_dependencies import auto_install_specs_for_skill
 
     channel.bind()
     spec = list_routes().get(surface)
@@ -1418,11 +1441,7 @@ async def _call_route(surface: str, request_payload: Dict[str, Any], drive_root:
     result = await _run_maybe_async(spec["handler"](request))
     if not isinstance(result, Response):
         result = JSONResponse(_json_safe(result)) if isinstance(result, (dict, list)) else Response(str(result))
-    # Handler scope ended before its lazy body/background runs. The child owns
-    # this skill's response scope too, so delayed dependency imports still work.
-    async with async_isolated_site_dirs_scope(skill.skill_dir,
-            enabled=bool(auto_install_specs_for_skill(drive_root, skill))):
-        await result(request.scope, request.receive, channel.send)
+    await result(request.scope, request.receive, channel.send)
 
 
 async def _call_ws(surface: str, msg: Dict[str, Any]) -> Any:
@@ -1481,7 +1500,7 @@ def _child_main(input_path: str) -> None:
             if bound_interaction or mode in {"tool", "router"}:
                 lease.enter_context(_child_import_lease(drive_root, skill_name, payload,
                                                         bound_interaction=bound_interaction))
-            skill = _load_child_extension(
+            _load_child_extension(
                 skill_name, drive_root, repo_dir, skills_repo_path,
                 operator_settings=payload.get("operator_settings"),
                 catalog_settings=payload.get("catalog_settings") if mode == "catalog" else None,
@@ -1509,14 +1528,13 @@ def _child_main(input_path: str) -> None:
                         tool = _call_tool(str(payload.get("surface") or ""), dict(payload.get("args") or {}), ctx)
                         value = await await_stop_bound_call(tool, ctx, call)
                     # The wire snapshot owns even a mutable report while the loop finishes cleanup.
-                    frozen = value if type(value) is str else json.loads(json.dumps(_json_safe(value)))
-                    outcome = {"ok": True, "result": frozen}
+                    outcome = {"ok": True, "result": answer_data(value)}
                 except BaseException as exc:
                     outcome = _child_failure(skill_name, exc)
 
             asyncio.run(invoke())
         elif mode == "route":
-            asyncio.run(_call_route(str(payload.get("surface") or ""), dict(payload.get("request") or {}), drive_root, repo_dir, skill, channel))
+            asyncio.run(_call_route(str(payload.get("surface") or ""), dict(payload.get("request") or {}), drive_root, repo_dir, channel))
         elif mode == "router":
             from ouroboros.extension_routing import run_child_router
             result = run_child_router(skill_name, str(payload.get("surface") or ""), dict(payload.get("request") or {}))

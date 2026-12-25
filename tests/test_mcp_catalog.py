@@ -10,10 +10,12 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from ouroboros import config, mcp_catalog, mcp_client, server_boot, tool_effects
+from ouroboros import config, mcp_catalog, mcp_client, mcp_oauth, server_boot, tool_effects
+from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
-from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
+from tests._mcp_loopback import loopback, refuses  # noqa: F401 -- the HTTP fixture of a real answer
+from tests._mcp_task_harness import raw_server
 
 
 @pytest.fixture(autouse=True)
@@ -385,13 +387,15 @@ def test_next_registry_read_adopts_changed_file_but_resident_array_is_frozen(mon
 @pytest.mark.parametrize("complete_first", [False, True])
 def test_truncated_listing_cannot_replace_complete_catalog(complete_first):
     writer = publisher(items=listing("known") if complete_first else [])
-    if complete_first:
-        writer.refresh_server("demo")
+    before = writer.refresh_server("demo") if complete_first else None
     async def truncated(cfg, timeout):
         return listing("partial") + [{"_pagination_truncated": True}]
     writer._async_list_tools = truncated
-    assert writer.refresh_server("demo")["ok"]
+    result = writer.refresh_server("demo")
     envelope = json.loads(mcp_catalog.catalog_path("demo").read_text())
+    assert result["ok"] and result["published"] and not result["complete"] and result["partial"]
+    assert result["retained_previous"] is complete_first and result["tool_count"] == 1
+    assert result["listed_at"] == (before["listed_at"] if before else envelope["latest_attempt"]["at"])
     assert envelope["complete"] is complete_first
     assert envelope["latest_attempt"]["partial"]
     assert names(writer) == ["mcp_demo__known" if complete_first else "mcp_demo__partial"]
@@ -405,9 +409,12 @@ def test_empty_success_replaces_catalog_and_proves_absence():
     async def empty(cfg, timeout):
         return []
     writer._async_list_tools = empty
-    writer.refresh_server("demo")
+    result = writer.refresh_server("demo")
     assert names(writer) == []
     status = writer.status_payload()["servers"][0]
+    assert result["ok"] and result["complete"] and result["published"]
+    assert not result["partial"] and not result["retained_previous"] and result["tool_count"] == 0
+    assert result["listed_at"] == status["listed_at"]
     assert status["listed_at"] and status["complete"] and status["latest_attempt"]["ok"]
     miss = writer.resolve_tool_name("mcp_demo__ping").refusal("mcp_demo__ping")
     assert miss.code == "UNKNOWN_TOOL" and f"absent from the listing of {status['listed_at']}" in miss.text
@@ -425,6 +432,8 @@ def test_inflight_result_for_changed_or_removed_server_writes_nothing(failure, r
     writer._async_list_tools = changed
     result = writer.refresh_server("demo")
     assert not result["published"] and "stale" in result["error"]
+    assert result["code"] == "MCP_REFRESH_STALE" and result["not_started"] is False
+    assert result["complete"] is not failure and "tool_count" not in result and "listed_at" not in result
     assert not mcp_catalog.catalog_path("demo").exists() and names(writer) == []
 
 
@@ -471,6 +480,16 @@ def test_write_failure_keeps_local_listing_but_never_claims_publication(monkeypa
     assert mcp_catalog.catalog_path("demo").read_bytes() == before
     assert names(publisher()) == ["mcp_demo__ping"]
     assert "publication failed" in writer.catalog_notices()[0]["detail"]
+    assert writer.server_records()["facts"]["demo"]["publication_error"] == result["publication_error"]
+
+
+def test_readback_of_an_old_listing_cannot_confirm_publication(monkeypatch):
+    writer = publisher()
+    assert writer.refresh_server("demo")["published"]
+    monkeypatch.setattr(mcp_catalog, "publish", lambda cfg, envelope: None)  # read-back is still the old listing
+
+    result = writer.refresh_server("demo")
+    assert result["ok"] and result["complete"] and not result["published"] and result["publication_error"]
 
 
 @pytest.mark.parametrize("server_id", ["con", "aux", "com1"])
@@ -547,6 +566,7 @@ def test_settings_save_env_target_uses_full_fingerprint_and_prunes(monkeypatch):
     old = copy.deepcopy(value)
     value["SAVED"] = "two"
     request = Mock()
+    install_settings(value)
     _apply_settings_save_side_effects(request, value, old, ["SAVED"])
     assert schedule.call_count == 1 and not mcp_catalog.catalog_path("demo").exists()
     schedule.reset_mock()
@@ -555,8 +575,114 @@ def test_settings_save_env_target_uses_full_fingerprint_and_prunes(monkeypatch):
     assert writer.refresh_server("demo")["published"]
     old = copy.deepcopy(value)
     value["MCP_SERVERS"] = []
+    install_settings(value)
     _apply_settings_save_side_effects(request, value, old, ["MCP_SERVERS"])
     assert schedule.call_count == 1 and not mcp_catalog.catalog_path("demo").exists()
+
+
+def test_unreadable_settings_cannot_prune_tools_or_sign_in_on_reconciliation(monkeypatch):
+    from ouroboros.settings_integrity import SettingsDocumentUnknown
+
+    value = settings()
+    install_settings(value)
+    manager = publisher(value)
+    monkeypatch.setattr(mcp_client, "_manager", manager)
+    manager.become_lister()
+    manager.refresh_server("demo")
+    cfg = manager.server_config("demo")
+    mcp_oauth._save(cfg, {"sign_in": {"state": "sign_in_required", "reason": "expired"}})
+    paths = [mcp_catalog.catalog_path("demo"), mcp_oauth._path("demo")]
+    before = [path.read_bytes() for path in paths]
+    config.SETTINGS_PATH.write_text("{", encoding="utf-8")
+    for reconcile in (mcp_client.configuration_changed, mcp_client.ensure_configured_from_settings):
+        with pytest.raises(SettingsDocumentUnknown):
+            reconcile()
+        assert [path.read_bytes() for path in paths] == before
+        assert names(manager) == ["mcp_demo__ping"]
+
+
+def test_gateway_passive_settings_read_cannot_overwrite_a_newly_applied_save(monkeypatch):
+    from ouroboros.gateway import mcp as api
+    from ouroboros.gateway import owner_settings
+
+    old, new = settings(), settings(url="https://replacement.example.test/mcp")
+    install_settings(old)
+    writer = publisher(old)
+    monkeypatch.setattr(mcp_client, "_manager", writer)
+    monkeypatch.setattr(writer, "refresh_all_background", Mock())
+    observed, release = threading.Event(), threading.Event()
+    results, reads = [], []
+    read_view = owner_settings.settings_read_view
+
+    def read(**options):
+        snapshot = read_view(**options)
+        reads.append(snapshot)
+        if len(reads) == 1:
+            observed.set()
+            assert release.wait(10)
+        return snapshot
+
+    monkeypatch.setattr(owner_settings, "settings_read_view", read)
+    with TestClient(Starlette(routes=api.mcp_routes())) as client:
+        status = threading.Thread(target=lambda: results.append(client.get("/api/mcp/status").json()))
+        status.start()
+        try:
+            assert observed.wait(10)
+            install_settings(new)
+            mcp_client.configuration_changed(reason="settings")
+            assert writer.server_config("demo").url == new["MCP_SERVERS"][0]["url"]
+        finally:
+            release.set()
+            status.join(10)
+        assert not status.is_alive() and results
+        assert len(reads) == 2
+        effective, document = reads[-1]
+        assert results[0]["server_list_token"] == owner_settings.setting_tokens(
+            document, ("MCP_SERVERS",), effective=effective)["MCP_SERVERS"]
+        assert results[0]["servers"][0]["url"] == new["MCP_SERVERS"][0]["url"]
+        assert writer.server_config("demo").url == new["MCP_SERVERS"][0]["url"]
+        assert client.post("/api/mcp/refresh", json={"server_id": "demo"}).json()["published"]
+
+
+def test_status_refuses_two_changes_after_adopting_the_saved_snapshots(monkeypatch):
+    from ouroboros.gateway import mcp as api
+    from tests._client_contract import assert_bound
+
+    initial = settings()
+    install_settings(initial)
+    writer = publisher(initial)
+    monkeypatch.setattr(mcp_client, "_manager", writer)
+    status = writer.status_payload
+    snapshots = []
+
+    def changed():
+        payload = status()
+        snapshots.append(payload["servers"][0]["url"])
+        newer = settings(url=f"https://replacement-{len(snapshots)}.example.test/mcp")
+        install_settings(newer)
+        writer.reconfigure(newer)
+        return payload
+
+    monkeypatch.setattr(writer, "status_payload", changed)
+    with TestClient(Starlette(routes=api.mcp_routes())) as client:
+        response = client.get("/api/mcp/status")
+    assert response.status_code == 503 and assert_bound("GET /api/mcp/status", response) == "ErrorResponse"
+    assert set(response.json()) == {"error"}
+    assert snapshots == [initial["MCP_SERVERS"][0]["url"], "https://replacement-1.example.test/mcp"]
+
+
+@pytest.mark.parametrize("enabled", ["false", "on"])
+def test_broken_rows_use_the_same_enabled_flag_as_valid_settings(enabled):
+    value = settings()
+    entry = value["MCP_SERVERS"][0]
+    value["MCP_SERVERS"] = [{**entry, "enabled": enabled, "transport": "invalid"},
+                            {**entry, "id": "duplicate", "enabled": enabled},
+                            {**entry, "id": "Duplicate", "enabled": "false"}]
+    manager = publisher(value)
+    rows = manager.status_payload()["servers"]
+    assert [row["code"] for row in rows] == ["MCP_CONFIG_ERROR", "MCP_ID_AMBIGUOUS"]
+    assert all(row["enabled"] is (enabled == "on") for row in rows)
+    assert len(manager.catalog_notices()) == (2 if enabled == "on" else 0)
 
 
 def test_configuration_events_coalesce_one_more_pass(monkeypatch):
@@ -610,6 +736,59 @@ def test_same_server_refreshes_are_serial_without_blocking_manager_reads():
             thread.join(5)
             assert not thread.is_alive()
     assert len(results) == 2 and all(row["published"] for row in results)
+
+
+@pytest.mark.parametrize("pin", ["implicit", "identity", "consent"])
+def test_refresh_waiting_for_a_server_lock_does_not_list_its_replacement(pin):
+    writer = publisher()
+    before = writer.refresh_server("demo")
+    old = mcp_catalog.catalog_path("demo").read_bytes()
+    cfg = writer.server_config("demo")
+    if pin == "consent":
+        install_settings(settings())
+        mcp_oauth._save(cfg, {"consent_nonce": "old", "tokens": {"access_token": "synthetic-first"}})
+    waiting = threading.Event()
+    physical_lock = threading.Lock()
+    requests, results = [], []
+
+    class ObservedLock:
+        def __enter__(self):
+            waiting.set()
+            physical_lock.acquire()
+
+        def __exit__(self, *exc):
+            physical_lock.release()
+
+    async def list_tools(cfg, timeout):
+        requests.append(cfg.url)
+        return listing("replacement")
+
+    writer._listing_locks["demo"] = ObservedLock()
+    writer._async_list_tools = list_tools
+    kwargs = {"expected_identity": mcp_catalog.identity(cfg)} if pin != "implicit" else {}
+    if pin == "consent":
+        kwargs["expected_consent"] = mcp_oauth.listing_consent(cfg)
+    url = cfg.url if pin == "consent" else "https://replacement.example.test/mcp"
+    caller = threading.Thread(target=lambda: results.append(writer.refresh_server("demo", **kwargs)))
+    try:
+        with physical_lock:
+            caller.start()
+            assert waiting.wait(10)
+            if pin == "consent":
+                mcp_oauth._save(cfg, {"consent_nonce": "new", "tokens": {"access_token": "synthetic-second"}})
+            else:
+                writer.reconfigure(settings(url=url))
+    finally:
+        caller.join(10)
+    assert not caller.is_alive()
+    result, = results
+    assert result["code"] == "MCP_REFRESH_STALE" and result["not_started"] is True
+    assert not result["ok"] and not result["complete"] and not result["published"]
+    assert "tool_count" not in result and "listed_at" not in result and not requests
+    assert mcp_catalog.catalog_path("demo").read_bytes() == old
+    assert names(writer) == (["mcp_demo__ping"] if pin == "consent" else [])
+    assert writer.refresh_server("demo")["published"]  # a fresh request may use the new, configured server
+    assert before["tools"][0]["name"] == "ping" and requests == [url]
 
 
 def test_forked_manager_does_not_inherit_lister_role(monkeypatch):
@@ -688,6 +867,32 @@ def call_with(manager, outcome):
         return outcome
     manager._async_call_tool = call
     return manager._call_tool_result("mcp_demo__ping", {})
+
+
+@pytest.mark.parametrize("kind", ["auth", "stale", "busy"])
+@pytest.mark.parametrize("answered", [False, True])
+def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind, answered):
+    from ouroboros.store import StoreBusy
+
+    manager = publisher()
+    assert manager.refresh_server("demo")["published"]
+    assert call_with(manager, TimeoutError("no reply")).code == "MCP_TIMEOUT"
+    exc = {"auth": mcp_oauth.MCPAuthRequired("demo", "token_rejected"), "stale": mcp_oauth.StaleRequest(),
+           "busy": StoreBusy("store busy: try again")}[kind]
+    exc.mcp_unsent_joined = True  # the later request may never have been sent
+    exc.mcp_server_answered = answered
+    result = call_with(manager, exc)
+    assert result.meta["mcp_call_not_sent"] is not answered
+    assert call_now()["ok"] is answered
+    if answered:
+        assert (result.status, result.code) == ("error", "MCP_ERROR")
+        assert result.meta["mcp_server_answered"] is True and result.meta["operation_outcome"] == "unknown"
+        assert "server answered the tool call" in result.text
+        assert "Reconcile the original operation before repeating it." in result.text
+        assert "send_links place mcp-server/demo" in result.host_annotations[0]
+        assert "Nothing ran" not in result.text and "try again" not in result.text and "sign_in_reason" not in result.meta
+    elif kind == "auth":
+        assert result.code == "MCP_AUTH_REQUIRED" and result.meta["sign_in_reason"] == "token_rejected"
 
 
 class _ListingClock:
@@ -836,52 +1041,6 @@ def test_a_local_refusal_or_interruption_leaves_the_record_and_a_transport_failu
     assert call_now() == failing  # and an open series keeps its start
 
 
-RAW_SERVER = r'''import json, sys, time
-slow = 0  # a "slow_listing" call's seconds: the SDK's output-schema listing after it takes that long
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    reply = {"jsonrpc": "2.0", "id": request["id"]}
-    if request["method"] == "initialize":
-        reply["result"] = {"protocolVersion": request["params"]["protocolVersion"],
-                           "capabilities": {"tools": {}}, "serverInfo": {"name": "raw", "version": "1"}}
-    elif request["method"] == "tools/list":
-        if slow:
-            open(__file__ + ".listed", "w").close()
-            time.sleep(slow)
-        reply["result"] = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}},
-                                    {"name": "typed", "inputSchema": {"type": "object"},
-                                     "outputSchema": {"type": "object", "required": ["value"]}}]}
-    elif request["method"] == "tools/call":
-        mode = request["params"]["arguments"]["mode"]
-        if mode == "disconnect":
-            break
-        if mode == "protocol":
-            reply["error"] = {"code": request["params"]["arguments"].get("code", -32602),
-                              "message": "raw server: invalid params"}
-        elif mode == "invalid_result":  # the call's id with a result the SDK cannot parse
-            reply["result"] = {"content": [{"type": "text", "text": {"wrong": "type"}}]}
-        else:
-            slow = request["params"]["arguments"].get("seconds", 0) if mode == "slow_listing" else 0
-            reply["result"] = {"content": [{"type": "text", "text": mode}], "isError": mode == "tool_error"}
-            if mode == "bad_output":
-                reply["result"]["structuredContent"] = {}
-    else:
-        reply["result"] = {}
-    print(json.dumps(reply), flush=True)
-'''
-
-
-def raw_server(tmp_path, **extra):
-    import sys
-
-    script = tmp_path / "raw_server.py"
-    script.write_text(RAW_SERVER, encoding="utf-8")
-    return {"id": "demo", "enabled": True, "transport": "stdio", "command": sys.executable, "args": [str(script)],
-            **extra}
-
-
 def test_a_server_that_answered_is_answering_even_with_an_error_and_a_closed_connection_is_not(tmp_path):
     manager = mcp_client.MCPManager()
     manager.reconfigure({"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 20, "MCP_SERVERS": [raw_server(tmp_path)]})
@@ -911,6 +1070,7 @@ def test_a_task_session_server_answering_with_a_json_rpc_error_is_answering(tmp_
             # the closed session rather than the server.
             refused = call(registry, "ping", {"mode": "protocol", "code": -32000}, server_id="demo")
             assert refused.code == "MCP_ERROR" and "invalid params" in refused.text
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # answered: nothing is owed
             assert call_now()["ok"] is True
             assert call(registry, "ping", {"mode": "disconnect"}, server_id="demo").code == "MCP_ERROR"
             assert call_now()["ok"] is False
@@ -929,6 +1089,13 @@ def test_a_task_session_answer_stays_one_when_the_sdks_listing_after_it_runs_out
         with owner(registry):
             late = call(registry, "ping", {"mode": "slow_listing", "seconds": 6}, server_id="demo")
             assert (tmp_path / "raw_server.py.listed").exists() and late.code == "MCP_TIMEOUT", (late.code, late.text)
+            assert late.status == "timeout" and "client timed out" in late.producer_text
+            assert "did not answer" not in late.text
+            assert any("answered the tool call" in note and "before repeating it" in note
+                       for note in late.host_annotations)
+            assert late.meta["mcp_server_answered"] is True and late.meta["mcp_call_not_sent"] is False
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # the request is over
+            assert late.meta["operation_outcome"] == "unknown"
             assert call_now()["ok"] is True  # its session closed on the deadline; the server had answered first
     finally:
         mcp_task_session.close_context_sessions(registry._ctx)
@@ -959,34 +1126,16 @@ def test_an_answer_stays_one_when_the_sdks_output_schema_listing_runs_out_of_tim
     assert call_now()["ok"] is True  # but the server had answered the call itself
 
 
-def test_an_http_404_to_the_calls_post_is_no_answer_though_the_sdk_raises_an_error_for_it(loopback):  # noqa: F811
-    expired = threading.Event()
-
-    def expire(app):
-        async def route(scope, receive, send):
-            if not expired.is_set() or scope.get("type") != "http" or scope.get("method") != "POST":
-                return await app(scope, receive, send)
-            events = []
-            while not events or events[-1].get("more_body"):
-                events.append(await receive())
-            if json.loads(b"".join(event.get("body", b"") for event in events)).get("method") == "tools/call":
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b"session expired"})
-                return
-
-            async def replay():
-                return events.pop(0) if events else await receive()
-            return await app(scope, replay, send)
-        return route
-
-    _app, url = loopback("http", {}, wrap=expire)
+def test_an_http_404_to_the_calls_post_is_no_answer(loopback):  # noqa: F811
+    expired = threading.Event()  # the server lost the session: its POST answers 404 with no JSON-RPC message
+    _app, url = loopback("http", {}, wrap=refuses(404, "session expired", when=expired.is_set))
     manager = mcp_client.MCPManager()
     manager.reconfigure(settings(url=url, transport="streamable_http"))
     assert manager.refresh_server("demo")["ok"]
     assert manager._call_tool_result("mcp_demo__echo", {"text": "live"}).status == "ok" and call_now()["ok"] is True
-    expired.set()  # the server lost the session: its POST answers 404 with no JSON-RPC message
+    expired.set()
     lost = manager._call_tool_result("mcp_demo__echo", {"text": "expired"})
-    assert lost.code == "MCP_ERROR" and "Session terminated" in lost.text  # the SDK's own error for that id
+    assert lost.code == "MCP_ERROR" and "HTTP 404 Not Found, Retry-After: 60: session expired" in lost.text
     assert call_now()["ok"] is False
 
 
@@ -1001,20 +1150,8 @@ def test_an_http_404_at_the_end_of_a_same_origin_redirect_is_no_answer_either(lo
                 await send({"type": "http.response.start", "status": status, "headers": [(b"location", b"/mcp")]})
                 await send({"type": "http.response.body", "body": b""})
                 return
-            if not expired.is_set() or scope.get("type") != "http" or scope.get("method") != "POST":
-                return await app(scope, receive, send)
-            events = []
-            while not events or events[-1].get("more_body"):
-                events.append(await receive())
-            if json.loads(b"".join(event.get("body", b"") for event in events)).get("method") == "tools/call":
-                reached.append((scope["path"], dict(scope["headers"]).get(b"x-api-key")))
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b"session expired"})
-                return
-
-            async def replay():
-                return events.pop(0) if events else await receive()
-            return await app(scope, replay, send)
+            await refused(scope, receive, send)
+        refused = refuses(404, "session expired", when=expired.is_set, seen=reached)(app)
         return route
 
     _app, url = loopback("http", header, wrap=alias)
@@ -1024,8 +1161,9 @@ def test_an_http_404_at_the_end_of_a_same_origin_redirect_is_no_answer_either(lo
     assert manager._call_tool_result("mcp_demo__echo", {"text": "live"}).status == "ok" and call_now()["ok"] is True
     expired.set()
     lost = manager._call_tool_result("mcp_demo__echo", {"text": "expired"})
-    assert reached == [("/mcp", b"synthetic-alias-key" if key else None)]  # the redirected POST, its header as sent
-    assert lost.code == "MCP_ERROR" and "Session terminated" in lost.text and call_now()["ok"] is False
+    [(path, headers)] = reached  # the redirected POST, its header as sent
+    assert (path, headers.get(b"x-api-key")) == ("/mcp", b"synthetic-alias-key" if key else None)
+    assert lost.code == "MCP_ERROR" and "HTTP 404 Not Found" in lost.text and call_now()["ok"] is False
 
 
 @pytest.mark.parametrize("mode, answered", [("protocol", True), ("invalid_result", True), ("good", True),

@@ -140,7 +140,7 @@ def triad_api_messages(prompt: str, stable_prefix_len: int, content: str,
     """
     bible_text = ""
     if layer == "body":
-        bible_text = _rev().load_governance_doc(_rev()._REPO_ROOT, "BIBLE.md", on_missing="explicit")
+        bible_text = _rev().load_governance_doc(_rev()._REPO_ROOT, "BIBLE.md", on_missing="silent")
         if not bible_text:
             log.warning("Proceeding without BIBLE.md — constitutional compliance cannot be guaranteed")
     stable_head = triad_stable_head(layer, bible_text)
@@ -418,7 +418,7 @@ async def _multi_model_review_async(content: str, prompt: str,
         messages = []
         # The core layer carries no constitution on any delivery (review_body_fact.layer_for).
         bible_text = "" if layer != "body" else _rev().load_governance_doc(
-            _rev()._REPO_ROOT, "BIBLE.md", on_missing="explicit")
+            _rev()._REPO_ROOT, "BIBLE.md", on_missing="silent")
 
     # One round, one wave: each row sends its own request, so a fan-out without a paid-cycle
     # key names its round here (review_records.resolve_review_wave); attribution only.

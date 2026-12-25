@@ -179,7 +179,8 @@ def world(tmp_path, monkeypatch):
     page = json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id="1",
                       text="I checked the copper bridge yesterday; its eastern support is sound.",
                       covers={"from": format_address(row_address(rows["sealed-human"])),
-                              "to": format_address(row_address(rows["sealed-reply"]))}))
+                              "to": format_address(row_address(rows["sealed-reply"]))},
+                      told=[format_address(row_address(rows["sealed-human"]))]))
     assert page["ok"], page
     result.page = page["node_id"]
     for target, scope, text in (

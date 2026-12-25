@@ -8,7 +8,16 @@ texts for Main, a Project room, a delegated child and a storyless nanny; every f
 forms and the view at each stage of the ladder; the fits of Max, Low and Nano in a tight frame; the inventory; the
 ``memory_read`` listings (story, members, rooms, every record); the extensions' reader; what the Light fallback
 would consider. The digests were taken on the view as it stood before it learned to draw a telling: a change to
-any byte an old journal gets moves one of them, and the section's name says where.
+any byte an old journal gets moves one of them, and the section's name says where. The captures, the elements, the tight
+fits, the inventory and the extensions' reader were taken again on 23.12.2026, compared field by field with those before:
+a story record yields by its newest row, not by the first of its period (pages and parts too), a record of one sentence has
+no first-sentence form, a corrected account keeps the length of its own words, one without the lead mark is counted so,
+and the facts that name these forms and this order moved with them. No text of a view, of a stage of the ladder, of a
+room or of a reader's page did. Two sections moved on 24.12.2026, compared line by line, since my human's messages stand
+until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
+conversations no longer counts them among the words that await a page (``read.rooms``). With them, field by field against
+the development branch: the version of the forms and the order of the elements in each tight fit's receipt, and in Main's
+captured room the number of its last told reply (``replied``). No text of a view did.
 """
 from __future__ import annotations
 
@@ -32,33 +41,33 @@ LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "config
          "attribution": "helper draft, not lived"}
 # section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling
 DAY0 = {
-    "main.snapshot": "c201ec2b25868b316a2a", "main.story": "b883e480420a4fe14e02",
-    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "2edad7eb3efd05454d23",
+    "main.snapshot": "e37381bcc1ce1753e857", "main.story": "b883e480420a4fe14e02",
+    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "719221adf06fdd6fd2a8",
     "alpha.story": "b883e480420a4fe14e02", "alpha.room": "5211eefb0cc3e9644117",
-    "child.snapshot": "778829c53f73ef268885", "child.story": "b883e480420a4fe14e02",
-    "child.room": "ae1b02f8233eb78f6198", "nanny.snapshot": "f57a4edb5d14eac7377c",
+    "child.snapshot": "d2d8174cdb432c0a6ccb", "child.story": "b883e480420a4fe14e02",
+    "child.room": "ae1b02f8233eb78f6198", "nanny.snapshot": "a539c1c13fbfcfca87e0",
     "nanny.story": "12ae32cb1ec02d01eda3", "nanny.room": "db9bffcea6c7c1c718f5",
-    "nanny.alpha.snapshot": "f58a1c186c23d61e71eb", "nanny.alpha.story": "12ae32cb1ec02d01eda3",
+    "nanny.alpha.snapshot": "4319ca3b28bcf0375fb8", "nanny.alpha.story": "12ae32cb1ec02d01eda3",
     "nanny.alpha.room": "5e9bec40f90871c2eb94", "child.sources": "5fb12005b5dc1afb156d",
-    "main.elements": "50f4e8b13bc80664e72f", "main.at.task_facts": "7c6f55b7df50f6c019c6",
+    "main.elements": "9ba782a2e195b02b9427", "main.at.task_facts": "7c6f55b7df50f6c019c6",
     "main.at.work_progress": "f649d5480dd887ca3a60", "main.at.story_ordinary": "62c06ee0384c7f70e613",
     "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
     "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
-    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "bd1f6fc342710c15bfb6",
-    "main.fit.low.max": "e42d422bddf0af191e2d", "main.fit.low.low": "a40d97f9f5e269339ca5",
-    "main.fit.nano.nano": "05588943dbe6bb87f5ea", "alpha.elements": "4ec4efa71ddfd9421304",
+    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "764c8b8fa94276d89787",
+    "main.fit.low.max": "b0333c4bcc13d53f5f05", "main.fit.low.low": "f9c293ba278ff7b72886",
+    "main.fit.nano.nano": "76c498ab3effcad0e699", "alpha.elements": "708a1808cd9d06970009",
     "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
     "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
     "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
     "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "b1370b2b61bbc12c9a87", "alpha.fit.low.max": "a67649c0806d3ac92770",
-    "alpha.fit.low.low": "00ffaccfabcce05f818f", "alpha.fit.nano.nano": "45c2efb22c1d97f904f7",
-    "child.elements": "3fb2ec740dff4239bd5c", "child.at.story_ordinary": "03c30bea90dd12d024ae",
+    "alpha.fit.max.max": "9ffe79926e047b4d7e32", "alpha.fit.low.max": "5809ff7d30eebdfe646c",
+    "alpha.fit.low.low": "8e9b69c1bc5edc17afd8", "alpha.fit.nano.nano": "e25af63f9471347f8f58",
+    "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "03c30bea90dd12d024ae",
     "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "46229d4e76bc535ae9cb", "child.fit.low.max": "e79e695e476e18b6f9db",
-    "child.fit.low.low": "dba488f8b880ac84d8f6", "child.fit.nano.nano": "84f0cbbe0f672e820fe9",
-    "inventory": "4632f45f81ec07324cde", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
-    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "15dc8a801f28264fca1f",
+    "child.fit.max.max": "29bce8228c188c1c8fd9", "child.fit.low.max": "4c50d59a91afc4685015",
+    "child.fit.low.low": "838dc3db3a3a3d991f73", "child.fit.nano.nano": "67b11161027fb6121346",
+    "inventory": "7a84d0cb4b9d665ae60e", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "356c4d3613d447c91031",
+    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "f9f44fe9ff4b8ae00f27",
     "fallback": "acc607121f29c5c89ddc",
 }
 
@@ -259,7 +268,14 @@ def test_a_journal_without_a_telling_keeps_every_byte_of_its_view(tmp_path, monk
     main = mv.snapshot_from_json(found["main.snapshot"])
     kinds = {entry["kind"] for entry in main.story}
     assert kinds >= {"legacy", "page", "part", "account"} and any(entry.get("told_by") for entry in main.story)
-    assert main.waiting and {step for step, *_ in found["main.elements"]} >= {"F1", "F2", "F5l", "F5", "F5a", "F7", "F8"}
+    assert main.waiting and {step for step, *_ in found["main.elements"]} >= {"F1", "F2", "F5", "F5a", "F7", "F8"}
+    # A first sentence is a form only where it leaves words out, and no standing record here has room for one: a helper's two
+    # one-sentence pages had it before, so its bytes for them are pinned as they were drawn, with a second sentence given.
+    for name, attribution in (("draft", " (draft by Light, not yet accepted)"), ("beta", "")):
+        entry = next(entry for entry in main.story if entry["id"] == named[name])
+        assert mv._page_short(dict(entry, text=entry["text"] + " And more."), lead=True) == (
+            f"- {entry['label']}; {entry['period']}; page; memory_read(node_id='{entry['id']}'){attribution}"
+            f" (record opening, no lead)\n  {entry['text']}")
     assert found["main.fit.low.low"][3] and found["main.fit.nano.nano"][3] and found["child.fit.nano.nano"][3]  # tight frames
     assert not ChronicleStore(tmp_path).records(kinds=("telling",))
     got = digests(found)

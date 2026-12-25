@@ -64,6 +64,7 @@ from ouroboros.gateway.history_paging import (
     room_member_predicate,
     room_view_fingerprint,
 )
+from ouroboros.outcome_ending import recorded_notice
 from ouroboros.store import StoreError, StoreMigrating
 from ouroboros.subagent_messages import is_conversation_card_content, is_task_card_message, subagent_message_meta
 from ouroboros.utils import json_dumps_utf8, strip_markdown
@@ -228,7 +229,7 @@ def _candidate(entry, data_dir, answers=None, stop_notices=None) -> Dict[str, An
             if key in entry:
                 found[key] = str(entry.get(key) or "")
         if isinstance(entry.get("completion_notice"), dict):
-            found["completion_notice"] = dict(entry["completion_notice"])
+            found["completion_notice"] = recorded_notice(entry)
     return found
 
 

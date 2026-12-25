@@ -14,6 +14,7 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, comple
 import inspect
 import logging
 
+from ouroboros.tools.control_events import _emit_control_event, _handed_to
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import run_cmd, utc_now_iso
 
@@ -181,9 +182,10 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
             adopt_commit = run_cmd(["git", "rev-parse", "HEAD"], cwd=ctx.repo_dir).strip()
         if str(adopt_commit or "").strip():
             handoff = body_adoption.authorize(ctx, adopt_commit, reason=restart_reason)
-            relation = body_adoption.official_relation_text(handoff.get("official_relation") or {})
-            adoption_note = (f" It adopts candidate commit {handoff['cand'][:12]} onto {handoff['branch']} "
-                             "once this generation's readers have stopped." + (f" {relation}" if relation else ""))
+            said = (body_adoption.tests_text(handoff.get("tests") or {}),
+                    body_adoption.official_relation_text(handoff.get("official_relation") or {}))
+            adoption_note = " ".join((f" It adopts candidate commit {handoff['cand'][:12]} onto {handoff['branch']} "
+                                      "once this generation's readers have stopped.", *filter(None, said)))
     except body_adoption.AdoptionRefused as exc:
         return f"⚠️ RESTART_BLOCKED: {exc.code}: {exc.text}"
     if not adoption_note and body_candidate.is_bound(ctx):
@@ -351,7 +353,7 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
     else:
         unavailable, identity = deep_review_route()
     if unavailable:
-        return deep_review_unavailable_text(unavailable)
+        return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=deep_review_unavailable_text(unavailable)))
     # A consciousness turn names itself: the review root then goes through the ONE
     # admission door and its spend stays inside the consciousness allowance.
     ctx.pending_events.append({"type": "deep_self_review_request", "reason": reason, "reviewer": reviewer,
@@ -364,11 +366,11 @@ def _request_deep_self_review(ctx: ToolContext, reason: str, reviewer: str = "")
 # The schema beside its handler: _chat_history reads exactly these argument names, so one place owns them.
 CHAT_HISTORY_SCHEMA = {
     "name": "chat_history",
-    "description": "Retrieve live and archived chat messages. Supports exact provenance/date filters, substring search or words, and pagination.",
+    "description": "Live and archived chat messages: exact provenance/date filters, substring search or words, pagination.",
     "parameters": {"type": "object", "properties": {
         "count": {"type": "integer", "default": 100, "description": "How many rows to return. With words, the first of the requested order; otherwise the latest."},
         "offset": {"type": "integer", "default": 0, "description": "How many rows to skip in that order. Without words, skip that many from the latest."},
-        "search": {"type": "string", "default": "", "description": "Ignores case; not with words, room_id, voice or order. Without dates it reads every row."},
+        "search": {"type": "string", "default": "", "description": "Ignores case; not with words, room_id, voice or order. Reads every row unless dated, or conversation_id is sparse and indexed."},
         "provider": {"type": "string", "default": "", "description": "Transport provider"},
         "account_id": {"type": "string", "default": "", "description": "Transport account ID"},
         "conversation_id": {"type": "string", "default": "", "description": "Transport conversation ID"},
@@ -376,10 +378,10 @@ CHAT_HISTORY_SCHEMA = {
         "actor_id": {"type": "string", "default": "", "description": "Platform actor ID"},
         "date_from": {"type": "string", "default": "", "description": "Inclusive ISO-8601 start"},
         "date_to": {"type": "string", "default": "", "description": "Inclusive ISO-8601 end"},
-        "snapshot": {"type": "string", "default": "", "description": "Opaque token of the first page; reuse with offset to refuse shifted/mixed pages"},
+        "snapshot": {"type": "string", "default": "", "description": "Opaque first-page token; reuse with offset to refuse shifted/mixed pages"},
         "words": {"type": "array", "items": {"type": "string"}, "description": WORDS_DESCRIPTION},
         "room_id": {"type": "string", "description": "With words: one room's chat id (1 is Main)."},
-        "voice": {"type": "string", "enum": ["owner"], "description": "With words: only rows of my human's own words, a card they answered included."},
+        "voice": {"type": "string", "enum": ["owner"], "description": "With words: only my human's rows, an answered card's question too."},
         "order": {"type": "string", "enum": ["newest", "oldest"], "description": "With words: newest (default) or oldest first by recorded time; oldest puts an original before its later restatements."},
     }, "required": [], "additionalProperties": False},
 }
@@ -399,7 +401,7 @@ def _chat_history(
         query, room = dialogue_recall.check_arguments(words, search=search, room_id=room_id, voice=voice, order=order,
                                                       filters=filters)
     except ValueError as exc:
-        return argument_refusal(ctx, "TOOL_ARG_ERROR (chat_history)", [str(exc)], effect="Nothing was read.")
+        return argument_refusal(ctx, "TOOL_ARG_ERROR (chat_history)", dialogue_recall.refusal_problems(ctx, exc, words, room_id), effect="Nothing was read.")
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(
         getattr(ctx, "task_metadata", {}), dict
     ) else {}
@@ -599,9 +601,9 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
         return publish_no_effect(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=("⚠️ No active chat — cannot send proactive message.")))
     if not text or not text.strip():
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ Empty message.")))
-    if reply_to_relay == "" and not getattr(ctx, "_open_relays", None):
-        # Engines that fill every optional field send "" for a return they do not mean
-        # (Grok, 27.10 stand call); with nothing open to return to, it is an ordinary send.
+    if reply_to_relay == "" and not any(open_.get("quotes") or open_["source"].get("chat_id") for open_ in (getattr(ctx, "_open_relays", None) or {}).values()):
+        # Engines that fill every optional field send "" for a return they do not mean (Grok, 27.10 stand call); with
+        # nothing open to return to but a hidden work's bare note (chat 0), it is an ordinary send.
         reply_to_relay = None
     # Models may fill optional keys: an empty value is the omitted default.
     target = str(destination or "").strip().lower() or "current"
@@ -650,7 +652,7 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
     reply_meta = {}
     work = str(about_work or "").strip()
     if work:
-        if reply_to_relay is not None or not _confirmed_handoff(ctx, work) or owner_contact_refusal(ctx, chat_id):
+        if reply_to_relay is not None or not _handed_to(ctx, work) or owner_contact_refusal(ctx, chat_id):
             return publish_no_effect(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
                 "WORK_REPLY_TARGET_UNVERIFIED: choose a task this owner turn just started or told. Nothing was sent.")))
         reply_meta["about_work_task_id"] = work
@@ -1035,7 +1037,7 @@ def _toggle_evolution(ctx: ToolContext, enabled: bool, objective: str = "") -> s
         except Exception:
             block = ""
         if block:
-            return block
+            return publish_no_effect(ctx, ToolResult(status="blocked", code="LIGHT_MODE_BLOCKED", text=block))
     from ouroboros.consciousness_authority import consciousness_origin_metadata
 
     ctx.pending_events.append({
@@ -1146,10 +1148,11 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     if panic_blocks_wake(path.parent.parent):
         facts["panic_flag_kept"] = "state/panic_stop.flag is unreceived or unreadable: no wake starts until it is received"
     facts["configured_bounds_sec"] = {"min": get_bg_wakeup_min_sec(), "max": get_bg_wakeup_max_sec(),
-                                      "source": "owner settings, not the state file"}
+                                      "source": "owner settings, not the state file; max null: they gave no longest wait"}
     facts["notes"] = [
         "stored_next_wake_at is the last time the clock persisted and fires only while enabled; the running "
-        "clock keeps it no sooner than MIN after boot, and no event moves it; a changed daily limit retries "
+        "clock keeps it no sooner than MIN after boot; no event moves it, a sooner set_next_wakeup can shorten a sleep; "
+        "a changed daily limit retries "
         "an allowance_exhausted last_skip MIN after that skip and after boot instead of at its reset.",
         "last_skip is the newest skipped wake with the allowance window it met (null is unknown). Not in this "
         "read (held in the supervisor's memory): other wake outcomes and errors, failure backoff, the current "
@@ -1160,16 +1163,17 @@ def _consciousness_status_facts(ctx: ToolContext) -> str:
     return json.dumps(facts, ensure_ascii=False, indent=2)
 
 
-def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None) -> str:
-    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (clamped
-    into the owner's ``OUROBOROS_BG_WAKEUP_MIN``/``MAX`` and persisted as ``consciousness_next_interval_sec``), and
+def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | None = None, keep_awake: bool | None = None) -> str:
+    """Set the consciousness clock's two facts: ``seconds``, the interval from a wake-up's end to the next (never below
+    the owner's ``OUROBOROS_BG_WAKEUP_MIN`` nor above their ``MAX`` when they gave one, persisted as
+    ``consciousness_next_interval_sec``), and
     ``at``, a named time (``consciousness_clock``): at least one, stored in one state write or not at all.
 
     Any turn may call it (a wake-up picks its own rhythm; a Main turn may adjust it); with consciousness off both are
-    stored, not refused. The alarm clock (``consciousness.py``) reads them when a wake-up ends, so a wake-up already
-    pending keeps its time: with consciousness on, a named time at or before it is refused. The receipt names only
-    what the write set, so a Main turn is not promised a wake it did not move (astra scope, round 7), and a backup
-    copy that failed beside a written primary, where the choice stands.
+    stored, not refused. The alarm clock (``consciousness.py``) reads them when a wake-up ends; a choice that comes
+    sooner than the sleep under way is handed to it at once, and it alone moves that one, nearer or not at all (owner
+    23 Dec). The receipt names what the write set and what it asks of the pending wake-up, and a backup copy that
+    failed beside a written primary, where the choice stands.
     """
     import time
 
@@ -1185,26 +1189,30 @@ def _set_next_wakeup(ctx: ToolContext, seconds: int | None = None, at: str | Non
         return refused("⚠️ TOOL_ARG_ERROR (set_next_wakeup): give seconds (the interval), at (a named time) or both; "
                        "nothing was stored.")
     requested = target = None
+    now = time.time()
     if seconds is not None:
         try:
             requested = int(seconds)
-        except (TypeError, ValueError):
-            return f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}"
-    now = time.time()
+            consciousness_clock.utc_text(now + requested + 2 * 86400)  # its end is a day of every zone's calendar
+        except (TypeError, ValueError, OverflowError, OSError):
+            return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): invalid seconds={seconds!r}; nothing was stored.")
     if at is not None:
         target, why = consciousness_clock.named_time(at, now=now)
         if target is None:
             return refused(f"⚠️ TOOL_ARG_ERROR (set_next_wakeup): {why}. Nothing was stored.")
     low, high = get_bg_wakeup_min_sec(), get_bg_wakeup_max_sec()
-    interval = None if requested is None else max(low, min(high, requested))
+    interval = None if requested is None else max(low, requested if high is None else min(high, requested))
     try:
-        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now)
-    except consciousness_clock.PendingWakeKeepsItsTime as held:
-        return refused(consciousness_clock.pending_refusal(str(at).strip(), held.appointment_at, held.next_attempt))
+        seen = consciousness_clock.store_choice(interval=interval, at=str(at or "").strip(), target=target, now=now,
+                                                keep_awake=keep_awake)
     except StateUnavailable as exc:
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=(
             f"⚠️ CAPABILITY_UNAVAILABLE: nothing was stored: runtime state is unavailable ({exc.reason}).")))
-    clamp_note = f" (requested {requested} s, clamped into {low}-{high} s)" if interval != requested else ""
+    if seen["sooner"]:
+        _emit_control_event(ctx, {"type": "consciousness_wake_sooner", "at": seen["sooner"], "after": seen["after"],
+                                  "ts": utc_now_iso()})
+    clamp_note = ("" if interval == requested else f" (requested {requested} s; "
+                  f"my human's {'shortest' if interval > requested else 'longest'} wait is {interval} s)")
     return consciousness_clock.choice_receipt(seen, interval=interval, clamp_note=clamp_note, at=str(at or "").strip(),
                                               target=target, low=low, high=high, now=now) + seen.get("unsaved", "")
 
@@ -1239,21 +1247,22 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
     requested_effort = str(effort or "").strip().lower()
     if requested_effort and requested_effort not in EFFORT_SCALE:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(f"⚠️ Unknown effort: {effort}. Valid: {', '.join(EFFORT_SCALE)}")))
-    from ouroboros.tools.control_models import cited_switch_outcome, refuse, tactical_switch_refusal
+    from ouroboros.tools.control_models import cited_switch_outcome, own_switch_outcome, refuse, tactical_switch_refusal
 
     if ro_arg_err := switch_model_route_options_args_error(route_options, route_scope, route):
         return refuse(ctx, ro_arg_err)
     if scope not in {"work", "room", "new", "main"} or ((project_id or match_model) and scope != "room"):
         return refuse(ctx, "scope must be work, room, new or main; project_id and match_model belong to room only.")
     if (owner_words or scope != "work") and primary:
-        return refuse(ctx, "primary return/wait acts on this work; omit owner_words, scope and project_id.")
+        return refuse(ctx, "primary acts on this work; omit owner_words, scope and project_id.")
     ro_kw = dict(route_options=route_options, route_scope=route_scope, route=route, why=why)
-    if owner_words or scope != "work":
-        return run_cited_switch_with_route_options(ctx, cited_switch=cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
     requested_primary = str(primary or "").strip().lower()
+    own = requested_primary == "set" and bool(str(model or "").strip())  # this work's primary by my own decision
+    if owner_words or scope != "work" or own:
+        return run_cited_switch_with_route_options(ctx, cited_switch=own_switch_outcome if own else cited_switch_outcome, refuse=refuse, model=model, owner_words=owner_words, scope=scope, project_id=project_id, effort=requested_effort, model_as_typed=model_as_typed, ro_kw=ro_kw, match_model=match_model)
     route_rec = getattr(ctx, "primary_route", None)
     if requested_primary and (requested_primary not in ("return", "wait") or model):
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ primary must be 'return' or 'wait', without model.")))
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ primary must be 'return' or 'wait' without model, or 'set' with one.")))
     if requested_primary and not (isinstance(route_rec, dict) and route_rec.get("model")):
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="CAPABILITY_UNAVAILABLE", text=("⚠️ This turn has no recorded primary route to return to.")))
 
@@ -1303,9 +1312,9 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         ctx.route_choice = route_choice.explicit("switch_model")  # the mind's own route: Settings no longer move it
         # On a server engine its sends carry the role this switch was judged in (``tactical_switch_refusal``: the
         # primary's), never a held fallback's: the next rebind takes it (``loop_routes``); no return is requested.
-        from ouroboros.provider_models import claudexor_engine
+        from ouroboros.provider_models import provider_for_model
         judged = str(route_rec.get("role") or "") if isinstance(route_rec, dict) else ""
-        ctx._switch_role = judged if judged and claudexor_engine(model, use_local=use_local) else None
+        ctx._switch_role = judged if judged and provider_for_model(model, use_local=use_local) == "claudexor" else None
         changes.append(f"model={local_lane_label(model, use_local)}")
     elif route_options is not None:
         ro_note, ro_err = commit_route_options(ctx, **ro_kw)
@@ -1380,13 +1389,6 @@ def _effort_switch(ctx: ToolContext, requested: str) -> tuple[str, str]:
                 "delegated — schedule_subagent(effort=…).")
 
 
-def _confirmed_handoff(ctx: ToolContext | None, work: str) -> bool:
-    from ouroboros.tools.control_routing import ISSUER_OWNER_TURN, _routing_issuer
-
-    return (work in getattr(ctx, "_confirmed_reply_works", ())
-            and _routing_issuer(ctx)["kind"] == ISSUER_OWNER_TURN)
-
-
 def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:
     """A root with no place binding whose live text message of this run reached a conversation its human reads:
     the reply mark (``owner_delivery._retain_dialogue``), set only for a live ``send_message`` frame that lands there
@@ -1402,7 +1404,7 @@ def _spoke_live_to_my_human(ctx: ToolContext | None) -> bool:
 
 def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
                  answer_sha256: str | None = None, rationale: str = "",
-                 acceptance_subject: dict | None = None, pending_review: str | None = None,
+                 acceptance_subject: object = None, pending_review: str | None = None,
                  silent: bool = False, swarm_comparison: str | None = None, summary: str = "",
                  fold_read: bool = False, about_work: str = "") -> str:
     """Stage an author act; a finish that owes no one words may choose silence: a self-started run (an
@@ -1410,11 +1412,11 @@ def _finish_task(ctx: ToolContext, action: str, answer: str | None = None,
     for its human, a task that answers its place conversation or a program's note, a letter's own root, whose
     final is otherwise offered to the linked Ouroboros that wrote it, or a root with no place binding whose
     live text message of this run already reached a conversation its human reads, not the hidden task record
-    (``_spoke_live_to_my_human``), and whose contract owes no answer; inherited binding authority alone names
-    no speaker."""
+    (``_spoke_live_to_my_human``), and whose contract owes no answer; inherited binding authority alone names no
+    speaker. ``acceptance_subject`` comes only from a transcript an older version wrote; it is not read."""
     request, error = completion_request(ctx, {
         "action": action, "answer": answer, "answer_sha256": answer_sha256, "rationale": rationale,
-        "acceptance_subject": acceptance_subject, "pending_review": pending_review, "silent": silent,
+        "pending_review": pending_review, "silent": silent,
         "swarm_comparison": swarm_comparison, "summary": summary, "fold_read": fold_read, "about_work": about_work,
     })
     if error:
@@ -1466,14 +1468,16 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     ignored = ([*(["summary"] if summary else []), *(["fold_read"] if fold_read else [])]
                if summary and not (self_started or resolve_ctx_lineage(ctx)["is_root_task"]) else [])
     from ouroboros.peer_letters import is_letter_root
+    from ouroboros.promotion_intent import ACT_REFUSED
 
     # A retained legacy binding resolves too; a letter's own root may keep its final from its sender (peer_letters).
     if silent and not (self_started or carrier_now(ctx, metadata) or getattr(ctx, "_admission_author", None)
+                       or bool(getattr(ctx, "is_direct_chat", False)) and metadata.get(ACT_REFUSED)
                        or is_letter_root(metadata, str(getattr(ctx, "task_id", "") or ""))):
         if not _spoke_live_to_my_human(ctx):
             return None, ("silent needs a finish that owes no one words: a self-started run (a consciousness wake's "
                           "own turn, or a schedule-born root without a Presence binding), a task answering its own place "
-                          "conversation, a program's note or the root of a letter from a linked Ouroboros, or a root "
+                          "conversation, a program's note, a refused act or the root of a letter from a linked Ouroboros, or a root "
                           "without a place binding after its live text message of this run reached a conversation its "
                           "human reads (send_user_message, accepted live, not queued; the hidden task record does not "
                           "count)")
@@ -1484,15 +1488,15 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
                           "answer or an answer protocol), so it finishes visibly: give the answer in finish_task")
     work = arguments.get("about_work")
     if work is not None and not isinstance(work, str):
-        return None, "about_work must name a confirmed task"
+        return None, "about_work must name one task by its id"
     work = (work or "").strip()
-    if work and (action != "finish" or silent or not _confirmed_handoff(ctx, work)):
-        return None, "about_work requires a visible finish and an exact task this owner turn confirmed starting or telling"
+    if work and (action != "finish" or silent or not _handed_to(ctx, work)):
+        return None, "about_work requires a visible finish and an exact task this owner turn started or told"
     if silent and answer is None and not selector:
         answer = ""  # silence needs no words; complete bytes given anyway stay an internal result
     return checked_completion_request(ctx, {
         "action": action, "answer": answer, "answer_sha256": selector,
-        "rationale": arguments.get("rationale", ""), "acceptance_subject": arguments.get("acceptance_subject"),
+        "rationale": arguments.get("rationale", ""),
         "pending_review": arguments.get("pending_review"), "wake_silent": bool(silent) or None,
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,

@@ -85,10 +85,11 @@ def _stage_marker(repo):
 
 def _stub_preflight_lanes(repo, monkeypatch):
     """Keep runner/checkout/proof real; stub only lane execution in composition tests."""
-    from ouroboros import preflight_runner as pr
-    from tests.test_preflight_test_proof import _suite
+    from ouroboros import preflight_runner as pr, test_selection
+    from tests.test_preflight_test_proof import _suite, stub_inventory
 
     _suite(repo)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
     monkeypatch.setenv("OUROBOROS_PRE_PUSH_TESTS", "1")
     monkeypatch.setenv("OUROBOROS_PREFLIGHT_TEST_WORKERS", "2")
@@ -98,6 +99,7 @@ def _stub_preflight_lanes(repo, monkeypatch):
     monkeypatch.setattr(pr, "_verify_preflight_plugins", lambda *a: [])
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *a: {"gw0", "gw1"})
     monkeypatch.setattr(git, "_consecutive_test_failures", 0)
+    stub_inventory(monkeypatch)
     lanes = []
 
     def green_lane(python, worktree, temp_root, args, timeout):
@@ -876,6 +878,7 @@ def test_a_clean_staged_version_passes_the_syntax_check_over_a_broken_file_on_di
     calls = []
     _suite(monkeypatch, calls)
     _stage_marker(_make_agent_repo(candidate.repo_dir))
+    subprocess.run(["git", "commit", "-qm", "the body"], cwd=candidate.repo_dir, check=True)  # its marker is no new module
     (candidate.repo_dir / "change.py").write_text("value = 1\n")
     subprocess.run(["git", "add", "change.py"], cwd=candidate.repo_dir, check=True)
     (candidate.repo_dir / "change.py").write_text("value = (\n")
@@ -1304,7 +1307,7 @@ def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate
 
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused"))
     assert _gate(candidate) is None
-    assert label() == "not run: a passing run of this process already covers the candidate"
+    assert label() == "not run: an earlier run of this process already covers the candidate"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused", receipt={"status": "reused"}))
     assert _gate(candidate) is None
     assert label() == "not run: an unsigned durable receipt already covers the candidate"

@@ -169,6 +169,49 @@ def test_moving_a_family_reuses_only_signed_unchanged_compact_rows(env, monkeypa
     assert reads["lead"] == 1 and reads["member-0"] == before + 1
 
 
+@pytest.mark.parametrize("members", [1, 40])
+def test_a_move_checks_its_relatives_rows_once_at_its_barrier(env, monkeypatch, members):
+    """Each relative's ownership is asked of the row the family proof already signed. Asking the store again at every
+    step (seven times a relative, most of them under the queue lock) made one move of a large family thousands of
+    reads; the barrier compares every one of those rows in the transaction the drive moves under. A relative's row
+    written after the proof, and one outside the family that its review names, still hold the drive there."""
+    from pathlib import Path
+
+    from ouroboros.review_operation import OPERATIONS_FIELD
+
+    monkeypatch.setattr(queue, "owns_live_queue", lambda base: Path(base).resolve() == env.resolve())
+    drive = env / "task_drives" / TASK
+    drive.mkdir(parents=True)
+    task_results.write_task_result(env, "lead", "completed")
+    task_results.write_task_result(env, "outside", "completed")
+    task_results.write_task_result(env, TASK, "completed", parent_task_id="lead", root_task_id="lead", child_drive_root=str(drive))
+    for index in range(members):
+        link = {OPERATIONS_FIELD: {"review": {"control_only": True, "subject_task_id": "outside"}}} if not index else {}
+        task_results.write_task_result(env, f"member-{index}", "completed", parent_task_id="lead", root_task_id="lead", **link)
+    asked, real = [], task_store.signature
+
+    def signature(root, task, *, txn=None):
+        asked.extend([task] if txn is None else ())  # a store read of its own, not the stamp of a body being loaded
+        return real(root, task, txn=txn)
+
+    monkeypatch.setattr(task_store, "signature", signature)
+
+    def written_late(task):
+        @contextlib.contextmanager
+        def guard():
+            task_results.write_task_result(env, task, "completed", note=f"{len(asked)}")
+            with queue_transitions.task_settlement_interlock() as allowed:
+                yield allowed
+        return guard
+
+    for task in ("member-0", "outside"):
+        held = task_custody.settle_child_drive(env, TASK, drive, live=PROBE, guard=written_late(task))
+        assert (held["status"], held["reason"]) == ("retained", "canonical_changed") and drive.is_dir(), task
+    asked.clear()
+    assert _settle(env, drive)["status"] == "removed" and not drive.exists()
+    assert not {f"member-{index}" for index in range(members)} & set(asked), "a relative is compared at the barrier alone"
+
+
 @pytest.mark.parametrize("returns", [False, True], ids=["neighbor-only", "owner-returns"])
 def test_a_slow_drive_close_allows_neighbor_queue_and_store_work(env, tmp_path, monkeypatch, returns):
     """Force physical SQLite close to stop after preparation. Another queue user both

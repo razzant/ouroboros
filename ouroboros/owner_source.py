@@ -13,7 +13,33 @@ from typing import Any, Mapping, Optional
 
 
 DELIVERED_KEYS = ("chat_id", "client_message_id", "row_sha256", "ts")
-WORD_CLOCK_FIELDS = ("received", "delivered")  # optional evidence beside the row, never its identity
+# Optional evidence beside the row, never its identity; the last two as a chat told them (``owner_held_state.place_clock``).
+WORD_CLOCK_FIELDS = ("received", "delivered", "sent_at", "edited_at")
+# My human's speech in a live call is a program's recognition of it, never words they wrote (their decision, 7 Nov 2026).
+# Its stamp says so in the place where a typed message says ``owner`` (``owner_words.words_stamp``).
+SPEECH = {"live_call": "owner's speech in a live call as a program recognized it, not verbatim",
+          "call_transcript_revision": "a program's later recognition of the owner's speech, not a new message"}
+# The same fact in a frame that quotes such a row byte for byte (``owner_relay.carried_quote_line``).
+QUOTED_SPEECH = "as a program recognized their speech in a live call"
+
+
+def recognized_speech(row: Any) -> str:
+    """Which recognition of my human's speech in a live call a chat row holds, by its name in ``SPEECH``; ``""`` for any
+    other row, a program's note and another fact of the host about a call among them. A later one is the host's row
+    beside the first (``live_conversation.caption``): no owner row (``dialogue_provenance.non_owner_author``), yet it
+    corrects one."""
+    if (not isinstance(row, Mapping) or row.get("direction") != "in" or row.get("source") != "live_call"
+            or row.get("declared_author") or row.get("system_type")):
+        return ""
+    if not (fact := row.get("host_fact")):
+        return "live_call"
+    return "call_transcript_revision" if isinstance(fact, Mapping) and fact.get("kind") == "call_transcript_revision" else ""
+
+
+def speech_label(row: Any) -> str:
+    """The author's label of a call utterance for a reader of single rows; ``""`` for any other row."""
+    phrase = SPEECH.get(recognized_speech(row), "")
+    return phrase[:1].upper() + phrase[1:]
 
 
 def verified_delivery(row: Any) -> dict[str, str]:
@@ -31,15 +57,17 @@ def verified_delivery(row: Any) -> dict[str, str]:
 
 
 def word_clock_facts(item: Mapping[str, Any], *, corpus: bool = False) -> dict[str, Any]:
-    """The receipt and the source clock a verified delivery supplied, without that delivery's identity."""
+    """The receipt, when a chat's message was written and edited, and the source clock a verified delivery supplied,
+    without that delivery's identity."""
     from ouroboros.deadline_utils import parse_deadline_ts
 
-    received, delivered = item.get("received"), item.get("delivered")
+    delivered = item.get("delivered")
     if not isinstance(delivered, Mapping):
         delivered = {}
     elif corpus:
         delivered = verified_delivery(item)
-    facts = {"received": received} if isinstance(received, str) and parse_deadline_ts(received) else {}
+    facts = {key: item[key] for key in ("received", "sent_at", "edited_at")
+             if isinstance(item.get(key), str) and parse_deadline_ts(item[key])}
     room, when = delivered.get("chat_id"), delivered.get("ts")
     if (not item.get("row_sha256") and isinstance(room, str) and room
             and isinstance(when, str) and parse_deadline_ts(when)):
@@ -877,10 +905,12 @@ def start_answer(root: pathlib.Path, task_id: str, row: dict, drafter: str) -> O
             if physical not in (None, "") and (not isinstance(history_row, dict)
                                                 or physical != owner_row_identity(history_row)["row_sha256"]):
                 return None
-    card, reply = answered_card(block, words), answered_card_reply(block, asker)
+    card, reply, told = answered_card(block, words), answered_card_reply(block, asker), row.get("reply_to")
+    if isinstance(told, dict) and told.get("address") == msg_id:  # cited by its row (``owner_citation``), it names that row
+        told = {**told, "address": reply.get("address")}
     if (not card or not asker or not quiz_id or row.get("source_task_id", asker) != asker
             or row.get("quiz_id", quiz_id) != quiz_id
-            or "reply_to" in row and not same_answered_card_reply(row["reply_to"], reply, asker)):
+            or "reply_to" in row and not same_answered_card_reply(told, reply, asker)):
         return None
     if (source := start_answer_source(card, row)) is None:
         return None

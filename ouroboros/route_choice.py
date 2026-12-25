@@ -6,15 +6,15 @@ leaf answers both; it holds no model call and no checkpoint store of its own.
 
 Live view. ``ROUTE_SETTING_KEYS`` (the role model slots, the web search Source its Model belongs to,
 their local flags, accounts, windows, processing preferences, the OpenRouter routing preset, the owner's
-manual tariffs and every provider credential key) are read from the settings document as it is NOW, never from the
+manual tariffs, every provider key and the GitHub token) are read from the settings document as it is NOW, never from the
 task's entry snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
 stops every task's next send. The read has ``skill_settings()`` semantics (the full effective loader over
 ``skill_environ()``: an operator's own variable still stands in for a key the document leaves
 unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
 back from a reused worker's environment), memoised behind the document's stat and the operator
-variables. A document that exists but cannot be read makes credential keys unavailable; nothing
-answers from stale env. A process with no saved document (an operator-run one) has nothing to
-resurrect and keeps reading its environment as every other key. An absent key is not an empty one:
+variables. A document that exists but cannot be read makes provider keys unavailable, never read from stale env; the
+GitHub token stays as the task began: without one ``gh`` acts as its own sign-in, another person. A process with no
+saved document (an operator-run one) keeps reading its environment as every other key. An absent key is not an empty one:
 only a key the document holds answers for itself. A live owner choice for a role replaces its
 configured route (``model_slots.route_binding``), and a deployment policy's managed key is read last,
 as the policy lets it (``settings_integrity.runtime_setting``). Every other setting keeps the
@@ -33,18 +33,17 @@ including a recorded follow of Main. The owner's work in the Main chat takes tha
 saved choice the same way; a schedule born there keeps following Main. Continue, Resume and
 placement keep it; a separately started root reads its own destination. A carried model uses
 role ``lead``: Auto account, the model's own window and default processing. Place and circle
-models use the same carrier and derived role for place turns. Other Presence turns, delegated
-and autonomous work, role-named tasks and call turns keep their own routing. Failures use the
-ordinary chain walk.
+models use the same carrier and derived role for place turns; a place's work takes its Project's.
+Other Presence turns, delegated and autonomous work, role-named tasks and call turns keep their
+own routing. Failures use the ordinary chain walk.
 
 Processing. A room's own tier is stamped by the same admission into ``metadata.processing``
 (``{"source": "room", "tier": ...}``; a room without one records the decided Default,
-``{"source": "default"}``), and the owner's card act writes ``source: "owner"`` or, for Default,
-the decided Default. The carrier rides beside the lead, independent of it (a model act never
-changes it, a tier act never moves the route); Continue and Resume keep it as stored. Absent (work
-admitted before tiers), the work keeps the default resolution (``model_slots``) and its Continue
-records the decided Default; a separately started root, a promoted one too, reads its destination
-anew. A carrier binds the root's own calls only: a helper captures its tier when it starts.
+``{"source": "default"}``); an owner's card writes ``owner`` or Default. A model act never rewrites
+the tier, and a tier act never moves the route. Continue and Resume keep the admission choice.
+With no carrier (older work, or separate Place work outside its Project's ordinary route),
+``model_slots`` uses the acting role's default resolution and Continue records Default. A separate
+root reads its destination anew. The tier binds only its own calls; a helper captures its own.
 A tier its owner confirmed for one destination (the Main chat's Ultrafast) also carries that destination
 (``route``: ``[model, use_local, account]``) and answers only for a call bound to it (``task_processing``):
 on a fallback, another model or profile given to the work or a moved Main, and for every helper, the default
@@ -90,7 +89,7 @@ ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
-    "OUROBOROS_MANUAL_PRICING",  # the owner's tariff a call pins as it is built: a cleared table prices no next send
+    "OUROBOROS_MANUAL_PRICING", "GITHUB_TOKEN",  # a cleared tariff prices no next send, a removed token signs none
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
     "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send
@@ -431,12 +430,12 @@ def configured_references() -> dict:
 
 
 def lead_snapshot(value: Any) -> Optional[dict]:
-    """Validate the host carrier: a recorded follow, owner choice or Cyber Pro primary."""
+    """Validate the host carrier: a recorded follow (``chosen``: my human's own act), owner choice or Cyber Pro primary."""
     if not isinstance(value, Mapping):
         return None
     source = value.get("source")
     if source == "main":
-        return {"source": "main"}
+        return {"source": "main", **({"chosen": True} if value.get("chosen") is True else {})}
     if (source not in LEAD_SOURCES
             or not isinstance(value.get("model"), str) or not value["model"].strip()
             or not isinstance(value.get("use_local"), bool)):
@@ -558,25 +557,22 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
     Without a room, the owner's work takes the Main chat's own saved model and tier; a schedule
     born there records its follow of Main as before, whatever the chat chose.
 
-    The tier is captured on its own: a root that arrives with its own model (a ``start_task`` model,
-    the owner's words) still takes its room's tier, and a root without a room tier records the
-    decided Default, so a continuation or a retry never reads a later room tier.
+    Other roots take the room's tier even with a named model. Separate Place work takes the
+    Project tier only with its ordinary choice. Continue and retry keep their original tier.
     """
     from ouroboros.composer_cognition import (
         MAIN_REFERENCE, main_chat_choice, ordinary_model_choice, project_model_choice, project_processing_choice,
         read_room,
     )
     from ouroboros.extension_late_result import restricted_return
-    from ouroboros.route_rules import admission_carriers
+    from ouroboros.route_rules import INTENT_KEY, admission_carriers
     from ouroboros.settings_integrity import _actor_scope, SettingsIntegrityError
 
     given = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     canonical_root, actor = _actor_scope(task, drive_root)
-    # A root speaking for a place outside a schedule is autonomous: it takes no Main-chat model or tier, yet it is
-    # stamped with the recipient it starts on while that place's consent stands there, as a scheduled one is
-    # (``started_recipient(place=True)``), so a later settings change leaves it its own route. A Presence turn is
-    # stamped where it is admitted (``presence_context``); a role-named wake by its own start (``consciousness``).
-    place_root = bool(actor.get("presence") and not actor.get("scheduled") and not task.get("_presence_turn"))
+    place = bool(actor.get("presence") and not task.get("_presence_turn"))
+    # Autonomous Place roots get their own recipient stamp here, like scheduled ones; turns and wakes have their own doors.
+    place_root = place and not actor.get("scheduled")
     if (restricted_return(task)
             or str(task.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
             or str(given.get("model_role") or "").lower() in MODEL_ROLE_SETTINGS
@@ -584,22 +580,26 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
             or str(task.get("delegation_role") or given.get("delegation_role") or "").lower() == "subagent"
             or (task.get("actor_id") == "consciousness" and not actor.get("scheduled") and not place_root)):
         return
-    lead = not place_root and not (LEAD_KEY in given or task.get("model"))
-    # The tier is the first admission's: a resumed or retried step keeps what it carries and never reads the room's
-    # current tier (#2547's rule for the basis), so work admitted before tiers keeps the default resolution.
+    project_id = str(task.get("project_id") or given.get("project_id") or "")
+    # The new work of a schedule's turn inherits its writer, not its occurrence; do not change its routing authority.
+    separate_place = place_root or (place and bool(project_id) and task.get("source") == "presence_promote"
+                                    and not (given.get("schedule_id") or given.get("schedule_occurrence")))
+    # Only fresh admission captures a tier; older work without one keeps Default (#2547).
     try:
         first = int(task.get("_attempt") or 1) <= 1
     except (TypeError, ValueError):
         first = True
     from ouroboros.remote_recipients import STARTED_KEY
-    tier = not place_root and PROCESSING_KEY not in given and first
+    lead = not (LEAD_KEY in given or task.get("model")) and (  # a place's work already running stays on Main
+        not place_root or bool(project_id) and first and not given.get("continuation"))
+    named = task_lead(given) if separate_place and project_id and not given.get("continuation") else None
+    tier = (lead or not separate_place or named is not None) and PROCESSING_KEY not in given and first
     stamp = STARTED_KEY not in given and first
     if not (lead or tier or stamp):
         return
     metadata = task.setdefault("metadata", {})
     if not isinstance(metadata, dict):
         return
-    project_id = str(task.get("project_id") or metadata.get("project_id") or "")
     copied, bound = False, {}
     try:
         room = project if admitted else read_room(canonical_root, project_id)
@@ -619,13 +619,16 @@ def capture_lead(task: dict, drive_root: Any, *, project: Mapping | None = None,
                                             project_id or "Main", exc_info=True)
         return
     if lead:  # the room's, never called its owner's choice
-        metadata.update(admission_carriers(choice, copied, project_id, settings, live=not admitted))
-    if tier:
+        carriers = admission_carriers(choice, copied, project_id, settings, live=not admitted)
+        # Routing rules for owner work do not pass to a place's: its consent is judged on the ordinary model.
+        metadata.update({key: value for key, value in carriers.items() if not (place_root and key == INTENT_KEY)})
+    ordinary = ordinary_model_choice(choice)
+    if tier and (named is None or (named["model"], named["use_local"]) == (ordinary.get("model"), ordinary.get("use_local"))):
         # The room's own tier, once: a later change of the room reaches only work admitted after it.
         metadata[PROCESSING_KEY] = ({"source": "room", "tier": own, **bound}
                                     if own else dict(DEFAULT_PROCESSING))
     if stamp:
-        _stamp_started_recipient(task, room, project_id, actor, ordinary_model_choice(choice), settings)
+        _stamp_started_recipient(task, room, project_id, actor, ordinary, settings)
 
 
 def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, actor: Mapping,
@@ -647,11 +650,9 @@ def _stamp_started_recipient(task: dict, room: Mapping | None, project_id: str, 
         model, local = str(task["model"]), bool(task.get("use_local_model"))
     else:
         model, local = following_route("main", read=settings.get if settings is not None else _runtime)
-    # A place root carries no lead: whether its room follows Main is that room's own choice.
-    room_follows = bool(project_id and not task.get("model")
-                        and (carrier["source"] == "main" if carrier else choice.get("kind") != "model"))
-    stamp_room = room if project_id and not room_follows else None
     place = bool(actor.get("presence"))
+    stamp_room = room if project_id and (named or task.get("model") or (place or not carrier) and (
+        choice.get("kind") == "model")) else None  # a place's work may follow Main where its Project does not
     scope = "main"
     # A place's work with no model of its own runs on Main's route (``bind_task_route``) whoever started it: only Main's
     # consent can have stood for it there, never consciousness' alone.

@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import copy
-from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from ouroboros import config, mcp_client
 from ouroboros.gateway.settings import _mask_mcp_servers_payload, _rehydrate_mcp_servers_payload
 from ouroboros.secret_masking import mask_mcp_url, rehydrate_mcp_url
 from tests.test_settings_secret_mask import settings_client  # noqa: F401
@@ -82,7 +82,6 @@ def test_invalid_saved_authority_masks_secrets_and_can_still_roundtrip_or_be_rep
 
 
 def test_real_settings_get_post_uses_url_roundtrip(settings_client, monkeypatch):  # noqa: F811
-    from ouroboros import mcp_client
     monkeypatch.setattr(mcp_client.MCPManager, "refresh_all_background", lambda *args, **kwargs: None)
     client, on_disk, saved = settings_client
     on_disk.update(MCP_ENABLED=False, MCP_SERVERS=[server()])
@@ -99,16 +98,29 @@ def test_real_settings_get_post_uses_url_roundtrip(settings_client, monkeypatch)
 
 
 @pytest.fixture
-def test_candidate_client(monkeypatch):
+def test_candidate_client(tmp_path, monkeypatch):
     from ouroboros.gateway import mcp
+
     current = server()
     seen = []
-    def test(candidate, *, settings):
+    manager = mcp_client.MCPManager()
+    test_server = manager.test_server
+
+    def probe(candidate, *, settings, saved=False):
         seen.append(copy.deepcopy(candidate))
-        return {"ok": True, "tool_count": 0}
-    monkeypatch.setattr(mcp, "_ensure_configured", lambda: None)
+        return test_server(candidate, settings=settings, saved=saved)
+
+    async def list_tools(_cfg, _timeout):
+        return []
+
+    # URL userinfo is admitted only in this runtime mode; the transport stays fake.
+    monkeypatch.setattr(config, "_BOOT_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(mcp, "load_settings", lambda: {"MCP_SERVERS": [copy.deepcopy(current)]})
-    monkeypatch.setattr(mcp, "get_manager", lambda: SimpleNamespace(test_server=test))
+    monkeypatch.setattr(mcp, "get_manager", lambda: manager)
+    monkeypatch.setattr(manager, "test_server", probe)
+    monkeypatch.setattr(manager, "_async_list_tools", list_tools)
     with TestClient(Starlette(routes=[Route("/test", mcp.api_mcp_test, methods=["POST"])])) as client:
         yield client, current, seen
 

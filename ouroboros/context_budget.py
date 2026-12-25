@@ -296,6 +296,11 @@ NANO_MIN_HEADROOM_TOKENS = 8_192
 # window holds the difference (``memory_floor.optional_excerpt_fits``).
 NANO_MEMORY_RESERVE_TOKENS = 20_000
 NANO_WORK_RESERVE_MIN_TOKENS = 15_000
+# The window Main is promised to work in (owner, 29.11.2026; measured by scripts/nano_reference_capacity.py), and the least
+# it starts in: the same without the memory and the work it keeps room for. Setup and Settings say both of a smaller one
+# (web/modules/model_roles.js), and forbid nothing.
+MAIN_WINDOW_PROMISED = 80_000
+MAIN_WINDOW_STARTS = MAIN_WINDOW_PROMISED - NANO_MEMORY_RESERVE_TOKENS - NANO_WORK_RESERVE_MIN_TOKENS  # 45 000
 
 
 def nano_work_reserve_tokens(window_tokens: Optional[int]) -> int:
@@ -336,6 +341,9 @@ WHOLE_CATEGORY = 2**31 - 1
 # then memory's rest and a just-chosen body last (owner 2A, ``loop_model_call._apply_refusal_pass``). Where the refusal
 # gave no number of its own, the first pass's floor stops at my tellings in the frame shown, the Map whole (owner 29.11.2026, #4321).
 REFUSAL_PASSES = (("host_copies", "bodies", "floor"), ("books", "unseen_bodies"))
+# With all of that spent only reads I chose are left: a further refusal of the provider opens these alone, the shown ones
+# for the measured excess, and the one that just came once none of them yields (owner 2A, ``window_learning.past_estimate``).
+READ_PASSES = (("bodies",), ("chosen_bodies",))
 # After them a directly required handbook's excess on the refused view takes one yield per further refusal: optional
 # maps, then the book's own map, then ARCHITECTURE's (owner 23.11.2026, 1), each offered on the view the provider or the
 # final sender actually refused (``loop_round_limits.book_yield_due``), so a Max start the passes lowered reaches them.
@@ -343,7 +351,8 @@ BOOK_YIELD_PASSES = (("book_yield:1",), ("book_yield:2",), ("book_yield:3",))
 # A physical unfit of a directly required handbook is its owner's or caller's to resolve; the host switches nothing.
 # ``{}`` takes "; a Continue keeps it" exactly where that terminal's cause offers Continue (``owner_continue``).
 REQUIRED_BOOK_CHOICES = ("The choices are a route with a larger window, the owner's Context mode, or a new task "
-                         "without this requirement{}.")
+                         "without this requirement{}. The new task reads the chapters it needs at the addresses in its "
+                         "body map.")
 #: A round's size refusal on a known window that holds the view without the required handbook (``context_renewal``).
 REQUIRED_BOOK_UNFIT_KEY = "_context_required_book_unfit"
 

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
-import { costsMove, deadlineWords, heldWake, heldWakeState, splitWakes, totalBudgetNow } from '../modules/consciousness_words.js';
+import { authorWord, costsMove, deadlineWords, heldWake, heldWakeState, splitWakes, totalBudgetNow } from '../modules/consciousness_words.js';
+import { createHeldWake, heldWakeView } from '../modules/consciousness_held_wake.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { initActivity } from '../modules/activity.js';
 import { setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const now = Date.parse('2027-01-15T12:00:00Z');
 const facts = { enabled: true, status: 'due', next_wake_at: '2027-01-15T11:50:00Z', appointment_at: '2027-01-15T11:30:00Z' };
@@ -33,13 +35,13 @@ for (const [zone, past, future] of [['UTC', clock(11, 30), clock(13, 0)], ['Euro
             assert.equal(deadlineWords({ ...snapshot, status }, now), '', 'a passed explained outcome adds no time');
             assert.equal(deadlineWords({ ...snapshot, status, nextWakeAt: '2027-01-15T13:00:00Z' }, now), future);
         }
-        for (const allowanceResetsAt of ['2027-01-15T11:00:00Z', '2027-01-15T12:00:00Z', '2027-01-15T13:00:00Z']) {
-            assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', allowanceResetsAt }, now),
-                allowanceResetsAt.includes('13:00') ? future : '', 'an expired reset is not a coming check');
+        // A spent allowance names the clock's own next check, wherever the reset of the window shown beside it lies.
+        for (const reset of ['2027-01-15T11:00:00Z', '2027-01-15T12:30:00Z', '2027-01-16T13:00:00Z']) {
+            const spent = normalizeConsciousness({ ...facts, status: 'allowance_exhausted', allowance_resets_at: reset,
+                next_wake_at: '2027-01-15T13:00:00Z' });
+            assert.equal(deadlineWords(spent, now), future, reset);
         }
-        // a changed daily limit moved the next attempt before the reset: that sooner check is the time shown
-        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', nextWakeAt: '2027-01-15T13:00:00Z',
-            allowanceResetsAt: '2027-01-16T13:00:00Z' }, now), future);
+        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted' }, now), '');
         const localMidnight = Date.parse(zone === 'UTC' ? '2027-01-15T00:01:00Z' : '2027-01-14T21:01:00Z');
         const appointmentAt = new Date(localMidnight - 120000).toISOString();
         const previousDay = new Date(appointmentAt).toLocaleDateString([], { month: 'short', day: 'numeric' });
@@ -48,8 +50,8 @@ for (const [zone, past, future] of [['UTC', clock(11, 30), clock(13, 0)], ['Euro
         const tomorrow = new Date(localMidnight + 86400000).toISOString();
         const nextDay = new Date(tomorrow).toLocaleDateString([], { month: 'short', day: 'numeric' });
         assert.equal(deadlineWords({ ...snapshot, nextWakeAt: tomorrow }, localMidnight), `${nextDay} ${clock(0, 1)}`);
-        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', allowanceResetsAt: tomorrow, nextWakeAt: tomorrow },
-            localMidnight), `${nextDay} ${clock(0, 1)}`);
+        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', nextWakeAt: tomorrow }, localMidnight),
+            `${nextDay} ${clock(0, 1)}`);
     });
 }
 
@@ -138,4 +140,23 @@ test('whether the total budget has room now comes from the same body\'s accounti
         { available: true, remaining_known_usd: null }]) {
         assert.deepEqual(totalBudgetNow(accounting), { room: null, words: '' }, JSON.stringify(accounting));
     }
+});
+
+test('a held wake\'s sentence is asked for as the sentence it is, its amount a slot, and words saved while it was a code still answer', (t) => {
+    const note = 'Raising the limit alone resumes nothing.';
+    const page = overlayPage(t, { doc: setup(t).document, entries: { ['code:' + note]: { text: 'Поднять предел мало.', provenance: 'owner' } } });
+    const snapshot = normalizeConsciousness({ enabled: true, status: 'wake_paused', live_wake_task_id: 'quill-7f3a', live_wake_held: true,
+        live_wake_hold: { cause: 'allowance', ceiling_usd: 3.2 }, detail: 'Its own wake-up stopped at its allowance ($3.20).', detail_note: note });
+    const held = createHeldWake(page.doc);
+    page.doc.body.append(held.element);
+    held.paint(heldWakeView(snapshot));
+    page.read(page.doc.body);
+    assert.deepEqual(['.cx-held-text', '.cx-held-note'].map((name) => held.element.querySelector(name).textContent),
+        ['Its own wake-up stopped at its allowance ($3.20).', 'Поднять предел мало.']);
+    assert.ok(page.asked().includes('Its own wake-up stopped at its allowance (${n}).'));
+    assert.deepEqual(page.asked().filter((key) => /quill|^code:(Its own|Raising)|3\.20/.test(key)), []);
+    held.destroy();
+    // An author the page has no word for is a value of its own.
+    assert.equal(authorWord('quill'), 'added by quill');
+    assert.ok(page.asked().includes('added by {author}'));
 });

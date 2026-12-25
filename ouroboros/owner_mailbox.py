@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import pathlib
+import time
 import uuid
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -141,8 +142,8 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     the next settlement holds). Never held across a copy: a publisher's custody lock is a
     different lock, so a long copy-back never blocks a sender. ``admit`` is a check run
     INSIDE the lock before the write (a remote author's intake fact): False writes nothing.
-    A False from the append itself is NOT write-free: bytes of a torn row may have landed. They stay
-    as they are, and the record boundary keeps the next row from being glued onto them. ``once`` (a reminder
+    A False from the append itself is NOT write-free: a whole row may have landed. Half a row is blanked, one a power
+    cut left stays, and the record boundary keeps the next row from being glued onto it. ``once`` (a reminder
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
     it, settles a repeat before ``admit``. For a model wait, a held row cannot settle a repeat while a torn tail
     withholds the drain: if still admitted, append the same command on a new boundary, never amend the earlier bytes.
@@ -151,9 +152,9 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     A visible row does not replace the missing write confirmation."""
     from ouroboros.task_custody import task_mail_lock
     attention = (entry.get("work_attention") or {}).get("kind")
-    once = once or attention in {"deadline_expired", "child_resume_refused"}
-    # A late Resume notice retries independently of the admission job whose outcome it describes.
-    lock_options = {"timeout_sec": 0} if attention == "child_resume_refused" else {}
+    once = once or attention in {"deadline_expired", "child_resume_refused", "act_refused"}
+    # A late Resume notice, or a refused act's letter, is written on the supervisor's loop and retried by its own debt.
+    lock_options = {"timeout_sec": 0} if attention in {"child_resume_refused", "act_refused"} else {}
     with task_mail_lock(drive_root, task_id, **lock_options) as locked:
         if not locked:
             return False
@@ -307,6 +308,18 @@ def passive_facts(fact: dict) -> dict:
 def passive_mail(entry: dict) -> bool:
     carried = entry.get("host_carried")
     return isinstance(carried, dict) and bool(passive_facts(carried))
+
+
+def asks_this_work(entry: dict) -> bool:
+    """My human's own ask of this very work (words, an answer, a press, a direct Reply, a model choice) or its parent's
+    letter. A Pause, a Wrap up, a hurry, a closure, a tier act, a peer or service note and a passive copy are none."""
+    if passive_mail(entry):
+        return False
+    kind = entry.get("kind") or KIND_OWNER_TEXT
+    if kind == KIND_TASK_MESSAGE:
+        return str(entry.get("provenance") or "ancestor_task") not in CONTEXT_ONLY_TASK_PROVENANCES
+    return (entry.get("work_reply") is True or kind in {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_CARD_INPUT}
+            or kind == KIND_OWNER_MODEL and not tier_only(entry))
 
 
 def member_carriage(fact: dict) -> Optional[tuple]:
@@ -749,8 +762,8 @@ def write_task_message(
 
     ``relation`` is the peer_task sender's typed place relative to the
     recipient (a ``PEER_RELATION_LABELS`` key); stored only when non-empty.
-    ``sender_origin`` is the sending run's host-recorded origin (a Presence
-    room/event), never the author of the words it quotes. ``place_arrival``
+    ``sender_origin`` is the sending run's own facts (``note_signature``; a letter's
+    link), never the author of the words it quotes. ``place_arrival``
     keeps a place event's typed facts (source event, message, wake) unrendered;
     ``agent_note`` an agent's note's recorded author and row address. ``raise_on_unconfirmed``: an append that began
     without a receipt raises ``MailboxWriteUnconfirmed`` (its row may still be read whole) instead of returning False,
@@ -1032,10 +1045,8 @@ def deliver_task_message(
     elif provenance == PROVENANCE_INDEPENDENT_TASK:
         # A peer root's own words: never the ancestor fallback, which would
         # place a stranger above the recipient in its tree.
-        origin = entry.get("sender_origin") if isinstance(entry.get("sender_origin"), dict) else {}
-        prefix = f"[Message from independent task {source}" + (
-            "; that task's run started from " + json.dumps(origin, ensure_ascii=False, sort_keys=True)
-            + ", which does not make it the author of any words it quotes]" if origin else "]")
+        from ouroboros.note_signature import note_head
+        prefix = note_head(source, entry.get("sender_origin"))
     elif provenance == PROVENANCE_PEER_TASK:
         # A contribution from inside the tree without authority over the
         # recipient: the stamped relation names the sender's place, so a
@@ -1050,7 +1061,7 @@ def deliver_task_message(
     address = entry.get("reply_to")
     instruction = reply_instruction(address)
     context_note = ("[Context from another task only; not an owner directive or change to your assignment]"
-                    if provenance in (PROVENANCE_INDEPENDENT_TASK, PROVENANCE_PEER_TASK) else "")
+                    if provenance == PROVENANCE_PEER_TASK else "")
     head = "\n".join(part for part in (prefix, context_note, instruction) if part)
     append_message(f"{head}\n{entry.get('text') or ''}")
     if event_queue is not None:
@@ -1179,6 +1190,7 @@ def drain_owner_entries(
     lookup after transcript delivery; it writes no acknowledgement or mailbox row.
     ``_read_status`` distinguishes complete history, a framed read sufficient for model controls,
     and a successful scan (even with a torn tail) for memoizing this exact projection.
+    ``read_failed`` marks an aborted scan, not a completed scan that skipped malformed rows.
 
     A selective reader claims only its own kinds. The ordinary conversation
     drain excludes model-wait controls, whose consumer is the still-live call.
@@ -1187,6 +1199,7 @@ def drain_owner_entries(
     """
     def read_status(complete, *, framed_read=False, scanned=False):
         if _read_status is not None:
+            _read_status.pop("read_failed", None)
             _read_status["complete"] = complete
             if kinds is not None:
                 _read_status.update(framed_read=framed_read, scanned=scanned)
@@ -1271,7 +1284,7 @@ def drain_owner_entries(
                 for relay_field in ("relay", "owner_rows", "source_task_id", "source_row", "quiz_delivery", "card_delivery",
                                     "card_press", "relay_canonical_root", "sender_origin", "reply_reference", "host_carried",
                                     "origin_message_ref", "origin_message_row", "origin_suppressed", "work_reply",
-                                    "work_reply_fallback"):
+                                    "work_reply_fallback", "sent_at"):
                     if relay_field in entry:
                         drained[relay_field] = entry[relay_field]
                 if isinstance(entry.get("late_answer"), dict):
@@ -1311,19 +1324,41 @@ def drain_owner_entries(
         read_status(complete, framed_read=framed_read, scanned=scanned)
         return entries
     except Exception:
+        if _read_status is not None:
+            _read_status["read_failed"] = True
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
         return []
+
+
+def read_before_close(drive_root: pathlib.Path, task_id: str, seen_ids: Optional[set] = None, attempt_key: Any = None,
+                      *, _read_status: Dict[str, bool]) -> List[dict]:
+    """``drain_owner_entries`` before an answer leaves: a read that failed may hide the very words that answer has to
+    wait for, so it is tried twice more. Brief: the conversation's admission is locked meanwhile."""
+    for pause in (0.05, 0.15, 0):
+        entries = drain_owner_entries(drive_root, task_id, seen_ids, attempt_key, _read_status=_read_status)
+        if not _read_status.get("read_failed"):
+            break
+        time.sleep(pause)
+    return entries
 
 
 class OwnerMailboxPeek:
     """One wait's proven-empty mailbox snapshot; never delivery or ACK authority.
 
     ``waking_only`` (an ordinary wait's peek) does not count a ``False`` place arrival
-    (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act."""
+    (``place_arrival_wake``): it stays unread for the next drain. No peek counts a ``tier_only`` act.
+    ``once`` (a wait that drains at each wake and sleeps on) answers one unread state once: a row that
+    drain leaves unread cannot spin it. An aborted drain can rearm a reported wake."""
 
-    def __init__(self, *, waking_only: bool = False) -> None:
+    def __init__(self, *, waking_only: bool = False, once: bool = False) -> None:
         self._empty_key: Any = None
-        self._waking_only = waking_only
+        self._told_key: Any = None
+        self._waking_only, self._once = waking_only, once
+
+    def rearm_after_failed_drain(self) -> bool:
+        """Forget one reported wake and say whether it warrants re-entering delivery."""
+        told, self._told_key = self._told_key, None
+        return told is not None
 
     @staticmethod
     def _fingerprint(root: pathlib.Path, task_id: str, attempt: Any, seen: set) -> tuple:
@@ -1341,7 +1376,7 @@ class OwnerMailboxPeek:
             before = self._fingerprint(root, task_id, attempt, seen)
         except OSError:
             before = None
-        if before is not None and before == self._empty_key:
+        if before is not None and before in (self._empty_key, self._told_key):
             return False
         self._empty_key = None
         status: Dict[str, bool] = {}
@@ -1355,6 +1390,7 @@ class OwnerMailboxPeek:
                     self._empty_key = before
             except OSError:
                 pass  # uncertainty never becomes a remembered empty mailbox
+        self._told_key = before if entries and self._once else None
         return bool(entries)
 
 
@@ -1396,7 +1432,7 @@ def cleanup_task_mailbox(drive_root: pathlib.Path, task_id: str, *, canonical_ro
     host-layout owner. ``carry_inputs=False`` copies and hashes nothing (the loop thread): a
     mailbox with inputs to carry or verify is kept for an off-loop owner, whose generation
     ``stop()`` fences every copy, write and unlink. ``bridge`` is that caller's live bus for the receipts this
-    settlement moves (``unanswered_owner_mail``): the drive-custody sweep passes the serving process's, others none.
+    settlement moves (``unanswered_owner_mail``): the reconcile sweep passes the serving process's, others none.
     ``lane`` marks a caller
     that is the supervisor's event FIFO itself (its settlement is ordered past the turn's answers)."""
     from ouroboros.task_custody import custody_anchor, settle_task_mailbox
@@ -1516,7 +1552,7 @@ def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None,
     """Off-loop sweep of canonical mailboxes whose task settled without a cleanup (CPL4-C18:
     a task that never reached the task_done dispatch - crash, lost event, hard kill - leaked
     its mailbox forever) or whose cleanup the loop thread declined because unread rows carry
-    inputs to verify or copy (carried here). The drive-custody pass calls it. A
+    inputs to verify or copy (carried here). The reconcile sweep calls it. A
     mailbox goes only with a settled result, settled post-task work, no pending input copy and
     every unread row in verified canonical custody. No result keeps it. ``stop()`` (the
     maintenance generation) is asked before each mailbox and fences its cleanup's copies,

@@ -419,11 +419,13 @@ def test_floating_headers_gap_notice_and_immediate_selection(shell_ui, tmp_path,
             a.effect?.getTiming().iterations === Infinity || a.playState !== 'running')""")
         geometry = page.locator("#project-panel").evaluate("""panel => {
             const rect = s => panel.querySelector(s).getBoundingClientRect();
-            return {capsule: rect('.app-page-title-row'), caret: rect('.rw-caret'),
+            return {capsule: rect('.app-page-title-row'), title: rect('.app-page-title'),
                 mark: rect('.status-mark'), trigger: rect('.rw-trigger'), close: rect('#project-panel-close')};
         }""")
-        assert geometry["capsule"]["right"] - geometry["caret"]["right"] >= 10
-        assert geometry["caret"]["left"] - geometry["mark"]["right"] >= 4
+        # The mark ends the capsule as far in as the name starts it.
+        lead = geometry["title"]["left"] - geometry["capsule"]["left"]
+        assert abs(geometry["capsule"]["right"] - geometry["mark"]["right"] - lead) <= 2, geometry
+        assert geometry["mark"]["left"] - geometry["title"]["right"] >= 4
         if width < 720:
             assert geometry["trigger"]["height"] >= 44
         title = page.locator('#project-panel .app-page-title')
@@ -1759,50 +1761,139 @@ def test_toast_focus_timeout_and_disposal(shell_ui):
     }""")
 
 
-def test_status_fitting_skips_unchanged_paints_and_tracks_capsule_width(shell_ui):
-    page = shell_ui["new_page"](viewport={"width": 390, "height": 844}, timezone_id="UTC")
+def _settled(page):
+    """Paint what was asked for, let a real frame report the sizes, and paint what those reports ask for."""
+    settle_frames(page)
+    # A fixed page clock makes animation frames of timers. Sizes are still reported in a real frame, to the app's observers
+    # before one made later.
+    page.wait_for_function("""() => new Promise(done => {
+        const seen = new ResizeObserver(() => { seen.disconnect(); done(true); });
+        seen.observe(document.body);
+    })""")
+    settle_frames(page)
+
+
+@pytest.mark.parametrize("touch", [False, True], ids=["mouse", "finger"])
+def test_status_fitting_skips_unchanged_paints_and_tracks_capsule_width(shell_ui, touch):
+    # A mouse's narrow window and any docked bar fit the word to the room the capsule leaves; a phone (the stack layout
+    # under a finger) shows the mark alone and fits nothing.
+    page = shell_ui["new_page"](viewport={"width": 900 if touch else 390, "height": 844}, timezone_id="UTC", has_touch=touch)
     transport = Transport(page, activities=[activity("main-work", "thinking")], history={1: reading(14)})
     _fixed_wake(page, transport)
+    census = transport.body
+    probe = 0
+    transport.body = lambda **kwargs: {**census(**kwargs), "task_bindings": {"statusFitProbe": probe}}
+    page.add_init_script("""(() => {
+        // The test drives three forced reads. Leave animation frames and observers live, but not the room poll.
+        const interval = window.setInterval.bind(window);
+        window.setInterval = (fn, ms, ...args) => interval(
+            fn.name === 'pollShownRoomState' ? () => {} : fn, ms, ...args);
+        let bindings, applying = 0;
+        Object.defineProperty(window, '__ouroTaskBindings', {
+            get: () => bindings,
+            set(value) {
+                bindings = value;
+                applying = value.statusFitProbe || 0;
+                // Opening the socket retires pre-open reads. Observe the untagged census as the app applies it.
+                if (!applying && window.__ouroWs?.isConnected()) window.__statusFitOpenStateApplied = true;
+                queueMicrotask(() => { applying = 0; });
+            },
+        });
+        // Carry the response tag only into frames enqueued by its synchronous application.
+        const frame = window.requestAnimationFrame.bind(window);
+        window.__statusFitFrame = 0;
+        window.requestAnimationFrame = fn => {
+            const probe = applying;
+            if (!probe) return frame(fn);
+            return frame(time => {
+                window.__statusFitFrame = probe;
+                try { fn(time); } finally { window.__statusFitFrame = 0; }
+            });
+        };
+    })();""")
     page.goto(shell_ui["url"])
     page.wait_for_selector("#page-chat .rw-trigger:not(:disabled)")
-    # The first resize schedules a fit on the following frame. Let it finish before
-    # measuring the three unchanged paints, even when WebKit delays that frame.
     page.wait_for_function("document.querySelector('#page-chat .rw-trigger').title === 'Thinking'")
-    page.evaluate("() => document.fonts.ready.then(() => true)")
-    settle_frames(page)
-    page.evaluate("""() => {
-        const badge = document.querySelector('#page-chat .rw-trigger .status-badge');
-        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth').get;
-        window.__wordReads = 0;
-        Object.defineProperty(badge, 'scrollWidth', {get() { window.__wordReads++; return width.call(this); }});
+    # A start measures the word for its own reasons, however late they come: the dictionary, which the app reads again once
+    # connected (this read waits its turn behind that one), the fonts and the first size report. Only then count.
+    page.evaluate("""async () => {
+        const words = await import('/static/modules/i18n.js');
+        await words.pendingBootRead();
+        await words.refreshDictionary();
+        await document.fonts.ready;
     }""")
-    for _ in range(3):
-        transport.refresh()
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for(state="visible")
+    page.wait_for_function("scope => window.__statusFitOpenStateApplied && window.__ouroWs.isConnected()"
+                           " && window.__ouroWs.servingProfileScope() === scope", arg=PREVIEW_SCOPE)
+    _settled(page)
+    page.evaluate("""() => {
+        const trigger = document.querySelector('#page-chat .rw-trigger');
+        const badge = trigger.querySelector('.status-badge');
+        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth').get;
+        const title = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'title');
+        window.__wordReads = 0;
+        window.__statusFitPaints = [];
+        Object.defineProperty(badge, 'scrollWidth', {get() { window.__wordReads++; return width.call(this); }});
+        // paintTrigger reconciles this tooltip after its fit decision, even when the word has not changed.
+        Object.defineProperty(trigger, 'title', {
+            get() {
+                const probe = window.__statusFitFrame;
+                if (probe) window.__statusFitPaints.push(probe);
+                return title.get.call(this);
+            },
+            set(value) { title.set.call(this, value); },
+        });
+    }""")
+    for probe in range(1, 4):
+        before = transport.state_reads
+        transport.send({"type": "projects_changed"})
+        page.wait_for_function("probe => window.__statusFitPaints.includes(probe)", arg=probe)
+        _settled(page)
+        assert transport.state_reads == before + 1, "each command must drive one isolated census read"
+        assert page.evaluate("window.__statusFitPaints") == list(range(1, probe + 1))
     unchanged = page.evaluate("window.__wordReads")
     assert unchanged == 0, "unchanged census paints must not measure and rewrite the status word"
+    word_off = "document.querySelector('#page-chat .rw-trigger').dataset.word === 'off'"
     title = page.locator("#page-chat .app-page-title")
-    title.evaluate("el => { el.textContent = 'A long title that leaves room only for the mark and caret'; }")
-    page.wait_for_function("document.querySelector('#page-chat .rw-trigger').dataset.word === 'off'")
-    page.wait_for_timeout(250)
-    narrow = page.evaluate("window.__wordReads")
-    page.wait_for_timeout(250)
-    assert page.evaluate("window.__wordReads") == narrow, "observing the fitted capsule must settle"
-    title.evaluate("el => { el.textContent = 'Main'; }")
-    page.wait_for_function("document.querySelector('#page-chat .rw-trigger').dataset.word !== 'off'")
+    if touch:
+        # Docked under a finger the word is fitted; the turn to a phone's stack leaves the mark alone, whatever room the
+        # capsule has, with no word measured for it, and the turn back brings the word.
+        assert not page.evaluate(word_off), "the case: a word to take away"
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_function(word_off)
+        page.wait_for_timeout(250)
+        narrow = page.evaluate("window.__wordReads")
+        assert narrow == 0, "a phone fits no word beside a mark"
+        page.set_viewport_size({"width": 900, "height": 844})
+        page.wait_for_function(f"!({word_off})")
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_function(word_off)
+    else:
+        # Beside "Main Chat" the word may have no room here. Bring it back first, so the long title has a word to take away.
+        title.evaluate("el => { el.textContent = 'Main'; }")
+        page.wait_for_function(f"!({word_off})")
+        title.evaluate("el => { el.textContent = 'A long title that leaves room only for the mark'; }")
+        page.wait_for_function(word_off)
+        page.wait_for_timeout(250)
+        narrow = page.evaluate("window.__wordReads")
+        page.wait_for_timeout(250)
+        assert page.evaluate("window.__wordReads") == narrow > 0, "observing the fitted capsule must settle"
+        title.evaluate("el => { el.textContent = 'Main'; }")
+        page.wait_for_function(f"!({word_off})")
     capsule = page.locator("#page-chat .app-page-title-row")
     paint = "el => { const s = getComputedStyle(el); return s.backgroundImage + ' ' + s.backgroundColor; }"
     rest = capsule.evaluate(paint)
     title.hover()
     page.wait_for_timeout(160)
     hover = capsule.evaluate(paint)
-    assert hover != rest, "hovering the title answers across the whole capsule"
+    assert touch or hover != rest, "hovering the title answers across the whole capsule (a finger has no hover)"
     title.click()
     page.wait_for_selector("#page-chat .rw-shade:not([hidden])")
     title.click()
     page.wait_for_selector("#page-chat .rw-shade", state="hidden", timeout=2000)
     title.click()
     page.wait_for_selector("#page-chat .rw-shade:not([hidden])")
-    record(f"status-fit-{shell_ui['engine']}", {"unchangedReads": unchanged, "narrowReads": narrow,
+    record(f"status-fit-{'finger' if touch else 'mouse'}-{shell_ui['engine']}", {"unchangedReads": unchanged, "narrowReads": narrow,
                                                "rest": rest, "hover": hover})
     page.keyboard.press("Escape")
     assert page.locator("#page-chat .rw-trigger").evaluate("el => el === document.activeElement")

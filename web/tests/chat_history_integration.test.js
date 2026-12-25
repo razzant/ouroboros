@@ -20,7 +20,7 @@ const page = (messages, cursor = 'page:recent', next = null) => ({
 
 // `seed` runs on the fresh document before the room exists (this origin's saved preview); a response may be a promise
 // the test settles, or `{ httpStatus, body }` for a refused read.
-function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true, chatId = 2 } = {}) {
+function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true, chatId = 2, dom, readTask } = {}) {
     let response = initial, revision = 0;
     const calls = [], urls = [], handlers = socketListeners();
     const { prior, mount } = installDom(async (url, init) => {
@@ -32,8 +32,9 @@ function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShow
             if (data?.httpStatus) return { ok: false, status: data.httpStatus, json: async () => data.body };
             return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, ...data }) };
         }
+        if (readTask && String(url).startsWith('/api/tasks/')) return readTask(String(url));
         return { ok: true, json: async () => ({ active_direct_turns: [] }) };
-    });
+    }, dom);
     seed?.();
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
@@ -99,8 +100,8 @@ function offScreen(t) {
 }
 
 // The reader turned back into history: an upward wheel away from the top edge.
-function readUp(f) {
-    f.messages.scrollTop = 400;
+function readUp(f, top = 400) {
+    f.messages.scrollTop = top;
     for (const handler of f.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -1, target: f.messages, timeStamp: 0 });
 }
 
@@ -375,6 +376,117 @@ test('a Project final whose page was released mounts again with its Project refe
     assert.deepEqual(finals(), [again]);
     assert.equal(again.dataset.ts, String(Date.parse(final.ts)));
 });
+
+// #1698: the answer and the host's notice of one report lie in two sources, so the page budget can part them.
+for (const [selectTrace, cut, summaryFirst] of [[false, false], [true, false], [false, true], [true, true], [false, false, true]]) {
+test(`a report returns to the host's notice after its author's page is released${selectTrace ? ' and the trace selection ends' : ''}${cut ? ', enabling Show full in place' : ''}${summaryFirst ? ' with the status read first' : ''}`, async (t) => {
+    offScreen(t);
+    const child = { task_id: 'kid', subagent_task_id: 'kid', parent_task_id: 'root', root_task_id: 'root', delegation_role: 'subagent',
+        task_attempt: 1, narration: false }, delivery = 'final:kid:0123456789abcdef';
+    const answer = row('chat:800', 'KID_REPORT', { ...child, terminal_origin: 'model_final', delivery_id: delivery,
+        ts: '2026-09-12T11:00:00.000Z', row_address: 'row:2@2026-09-12T11:00:00.000Z#aaaaaaaaaaaa' });
+    const notice = row('progress:900', 'Subagent completed.', { ...child, role: 'system', system_type: 'subagent_terminal_notice', is_progress: true,
+        subagent_event: 'completed', status: 'completed', result: cut ? 'KID_REPO' : 'KID_REPORT', result_truncated: cut,
+        trace_summary: 'KID_TRACE', copied_final_delivery_id: delivery });
+    const summary = row('chat:801', 'Task summary', { ...child, role: 'system', system_type: 'task_summary',
+        task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true, ts: '2026-09-12T12:00:01.000Z' });
+    const root = row('progress:890', 'Root works', { task_id: 'root', is_progress: true });
+    const pages = [page([root, notice], 'page:recent', 'before:1'),
+        page([answer, summary], 'page:1', 'before:2'),
+        ...[2, 3, 4].map(index => page([row(`chat:${500 - index}`, `Older ${index}`)], `page:${index}`, index < 4 ? `before:${index + 1}` : null))];
+    const documentEvents = new EventTarget();
+    let readsFromStore = 0;
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])], {
+        dom: { timelineText: true },
+        readTask(url) {
+            if (url !== '/api/tasks/kid') return { ok: false, status: 404, json: async () => ({}) };
+            ++readsFromStore;
+            return { ok: true, json: async () => ({ task_id: 'kid', task_attempt: 1, status: 'completed',
+                ...(!summaryFirst && { copied_final_delivery_id: delivery, result: 'KID_REPORT FULL_MIDDLE', trace_summary: 'KID_TRACE' }) }) };
+        },
+        seed() {
+            document.addEventListener = documentEvents.addEventListener.bind(documentEvents);
+            document.removeEventListener = documentEvents.removeEventListener.bind(documentEvents);
+        },
+    });
+    if (summaryFirst) {
+        await f.refresh(page([root, summary], 'page:prior', 'before:1'));
+        const prior = walkCard(f.messages, 'kid');
+        prior.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+        assert.equal(prior.querySelector('[data-live-timeline]').children[0].dataset.sourceHistoryId, summary.history_id);
+    }
+    await f.refresh(pages[0]);
+    const card = walkCard(f.messages, 'kid'), timeline = card.querySelector('[data-live-timeline]');
+    if (card.dataset.expanded !== '1') card.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+    const [host] = timeline.children;
+    const press = (line) => timeline.listeners.get('click')[0]({
+        target: { closest: selector => selector === '.chat-live-line.expandable' ? line : null }, stopPropagation() {} });
+    if (!cut) press(host);
+    const saying = () => [...timeline.children].filter(line => line.textContent.includes('KID_REPO'));
+    assert.deepEqual(saying(), [host], 'the notice alone says the report');
+    await scrollEdge(f);
+    const [authored] = saying();
+    if (cut) {
+        const before = readsFromStore;
+        press(host);
+        press(authored);
+        assert.equal(readsFromStore, before, 'the whole authored answer and the uncut trace satisfy the notice');
+    }
+    assert.deepEqual([saying().length, authored.dataset.rowAddress, authored.dataset.expanded], [1, answer.row_address, '1']);
+    assert.equal(host.dataset.sourceHistoryId, notice.history_id, 'a later status summary does not own the notice’s report or trace');
+    assert.match(host.textContent, /KID_TRACE/);
+    let trace, words;
+    if (selectTrace) {
+        const body = host.querySelector('.chat-live-line-body');
+        const texts = document.createTreeWalker(body, 4); // NodeFilter.SHOW_TEXT
+        do { trace = texts.nextNode(); } while (trace && !trace.nodeValue.includes('KID_TRACE'));
+        assert.ok(trace, 'select a mounted text node inside the expanded trace body');
+        const startOffset = trace.nodeValue.indexOf('KID_TRACE'), endOffset = startOffset + 'KID_TRACE'.length;
+        const range = { startContainer: trace, endContainer: trace, startOffset, endOffset, collapsed: false,
+            intersectsNode: node => node.contains(trace) };
+        const selection = { isCollapsed: false, rangeCount: 1, getRangeAt: () => range,
+            anchorNode: trace, anchorOffset: startOffset, focusNode: trace, focusOffset: endOffset,
+            setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+                Object.assign(this, { anchorNode, anchorOffset, focusNode, focusOffset });
+                Object.assign(range, { startContainer: anchorNode, startOffset: anchorOffset, endContainer: focusNode, endOffset: focusOffset });
+            } };
+        document.getSelection = window.getSelection = () => selection;
+        words = () => selection.anchorNode.nodeValue.slice(selection.anchorOffset, selection.focusOffset);
+        assert.equal(words(), 'KID_TRACE');
+    }
+    // The reader walks on, past the whole card.
+    for (const node of [card, ...card.querySelectorAll('*')]) {
+        node.getBoundingClientRect = () => ({ top: 1000, bottom: 1020, left: 0, right: 100, width: 100, height: 20 });
+    }
+    for (let n = 0; n < 3; n += 1) await scrollEdge(f);
+    assert.equal(authored.isConnected, false, 'four older pages released the page holding the answer');
+    if (selectTrace) {
+        assert.deepEqual(saying(), [], 'restoring the copy waits while its trace is selected');
+        assert.equal(trace.isConnected, true);
+        assert.ok(host.contains(trace), 'the selected text node remains under the mounted notice');
+        assert.equal(words(), 'KID_TRACE');
+        assert.equal(host.dataset.expanded, '1');
+        document.getSelection = window.getSelection = () => null;
+        const reads = f.calls.length;
+        documentEvents.dispatchEvent(new Event('selectionchange'));
+        await settle(() => saying().length > 0);
+        assert.equal(f.calls.length, reads, 'releasing the selection repaints without fetching another page');
+    }
+    assert.deepEqual(saying(), [host], 'and its report is still on the card, once');
+    assert.equal(host.dataset.expanded, '1');
+    assert.match(host.textContent, /KID_TRACE/);
+    if (cut) {
+        const before = readsFromStore, target = host.querySelector('[data-live-line-read]');
+        assert.ok(target, 'the already-open notice offers Show full for the remaining cut');
+        assert.doesNotMatch(host.textContent, /FULL_MIDDLE/);
+        timeline.listeners.get('click')[0]({ target, stopPropagation() {} });
+        await settle(() => host.textContent.includes('FULL_MIDDLE'));
+        assert.equal(readsFromStore, before + 1);
+        assert.equal(host.dataset.expanded, '1');
+        assert.equal(host.querySelector('[data-live-line-read]'), null);
+    }
+});
+}
 
 test('a copy delivered before its answer\'s row was known learns the row from its saved row, in place', async (t) => {
     offScreen(t);
@@ -918,9 +1030,9 @@ for (const phase of ['unknown', 'done', 'error', 'warn', 'cancelled']) {
     });
 }
 
-for (const [extraAxes, expected] of [[{}, 'Done'], [{ review: { status: 'degraded' } }, 'Done with warnings'],
-    [{ artifacts: { status: 'missing' } }, 'Failed']]) {
-    test(`history keeps the recorded ending through row and page ordering: ${expected}`, async t => {
+for (const [extraAxes, expected, by] of [[{}, 'Done', 'a delivered answer'], [{ review: { status: 'degraded' } }, 'Done with warnings', 'its review'],
+    [{ artifacts: { status: 'missing' } }, 'Done with warnings', 'lost files'], [{ review: { status: 'fail' } }, 'Failed', 'its review']]) {
+    test(`history keeps the recorded ending through row and page ordering: ${expected} by ${by}`, async t => {
         recordRenderedMarkup(t);
         const id = 'recovered-report';
         const outcome = { status: 'failed', terminal_origin: 'model_final',
@@ -2787,7 +2899,7 @@ for (const insideBox of [false, true]) test(`a shared catch-up updates rows afte
         Object.assign(box, { scrollTop: 200, scrollHeight: 1000, clientHeight: 400 });
         document.defaultView = { getComputedStyle: node => ({ overflowY: node === box ? 'auto' : 'visible' }) };
         for (const handler of f.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: 1, target: box, timeStamp: 1000 });
-    } else readUp(f);
+    } else readUp(f, 200);  // within the shorter feed the present leaves
     const place = f.messages.scrollTop;
     recent.release(page(presentRows(905), 'page:fresh', 'before:1'));
     await drain();
@@ -3662,7 +3774,7 @@ test('an earlier episode stands alone with its own content when the newest episo
     assert.equal(walkCard(f.messages, 'A'), first, 'the same card, not a copy');
     assert.equal(first.dataset.episodeOf, undefined);
     assert.equal(first.querySelector('[data-live-timeline]'), own, 'with its original timeline');
-    assert.match(first.querySelector('[data-live-phase]').textContent, /Failed/, 'its own outcome redrawn');
+    assert.match(first.querySelector('[data-live-phase]').textContent, /Stopped/, 'its own outcome redrawn');
 });
 
 test('three episodes released newest first unfold one at a time, then nothing hidden is left', async (t) => {

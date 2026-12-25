@@ -26,11 +26,11 @@ from ouroboros.utils import (
     atomic_write_json,
     count_routing_lists,
     emit_log_event,
+    error_fields,
     get_git_info,
     read_json_dict,
     safe_relpath,
     sanitize_task_for_event,
-    truncate_for_log,
     utc_now_iso,
 )
 from ouroboros.budget_pause import BudgetPauseRequested
@@ -135,7 +135,7 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
     log.error("Task %s failed with an unexpected exception", task.get("id"), exc_info=exc)
     append_jsonl(drive_logs / "events.jsonl", {
         "ts": utc_now_iso(), "type": "task_error", "task_id": task.get("id"),
-        "error": repr(exc), "traceback": truncate_for_log(traceback.format_exc(), 2000),
+        **error_fields(exc, traceback.format_exc()),
     })
     try:
         from ouroboros.outcomes import collect_trace_refs, derive_loop_outcome
@@ -208,7 +208,7 @@ def _restore_saved_clocks(ctx: Any, task: Dict[str, Any], saved_wait: Optional[d
         from ouroboros.settings_integrity import restore_cognition
         from ouroboros.task_pacing import restore_cost_ceiling
 
-        ctx._held_note_capture = restored_capture(saved_wait)
+        ctx._held_note_capture, ctx._start_recovery = restored_capture(saved_wait), saved_wait if "_working_handoff" in saved_wait else None
         restore_cognition(saved_wait.get("cognition"))
         ctx._cost_ceiling = restore_cost_ceiling(ctx, saved_wait.get("cost_ceiling"))
     if saved_wait and ctx.model_wait_context is not None:
@@ -406,7 +406,7 @@ class OuroborosAgent:
             if not ack:
                 if request["action"] == "begin":
                     # An unanswered begin may still apply late. FIFO puts this release of its
-                    # own token after both sends; it never seals, and no review was admitted on it.
+                    # own token after both sends; it never seals.
                     try:
                         self._event_queue.put({**event, "action": "end", "outcome": "revision",
                                                "req": uuid.uuid4().hex, "ts": utc_now_iso()})
@@ -1028,7 +1028,7 @@ class OuroborosAgent:
         """The task's room and billing binding: its unsent preparation, inside its own wait owner.
 
         Positive storage contention keeps the unstarted input waiting visibly under its controls and
-        clocks, with no direct-turn idle window (owner 2026-10-21, A); only these reads repeat and the
+        clocks (owner 2026-10-21, A); only these reads repeat and the
         body runs once afterwards. The direct lane's money gate shares this owner and the payer root below; it
         judges a fresh input only, since a continuation's loop or reservation parks it with its saved work. None:
         the spent budget refuses this input before anything else is prepared; ``handle_task`` concludes it."""
@@ -1223,8 +1223,7 @@ class OuroborosAgent:
                     log.error("Deep self-review failed for task %s", task.get("id"), exc_info=e)
                     append_jsonl(drive_logs / "events.jsonl", {
                         "ts": utc_now_iso(), "type": "task_error",
-                        "task_id": task.get("id"), "error": repr(e),
-                        "traceback": truncate_for_log(tb, 2000),
+                        "task_id": task.get("id"), **error_fields(e, tb),
                     })
                     from ouroboros.deep_self_review import deep_review_error
 
@@ -1475,7 +1474,7 @@ class OuroborosAgent:
         try:
             self._event_queue.put({
                 "type": "task_heartbeat", "task_id": task_id,
-                "phase": phase, "ts": utc_now_iso(),
+                "phase": phase, "ts": time.time(),  # the start's own clock: ISO of the same tick can precede it
                 **self._subagent_progress_meta(phase),
             })
         except Exception:
@@ -1560,7 +1559,7 @@ def _resolve_intentional_empty(ctx: Any, usage: Dict[str, Any], text: Any) -> tu
         if ctx is not None:
             ctx._presence_completion_accepted = False
         usage.pop("wake_silent", None)
-        return True, False, "⚠️ Model returned an empty response. Try rephrasing your request."
+        return True, False, "⚠️ The model returned an empty response, and why is not known. What this work did before that stays recorded."
     return False, intentional_empty, text
 
 

@@ -34,7 +34,7 @@ def _trace(tool_calls=None):
 def test_marker_nudge_fires_on_work_plus_prose_without_marker(monkeypatch):
     dr, ctx, tools = _ctx_tools(monkeypatch)
     msgs: list = []
-    fired = L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "I computed it: the value is 42.", msgs, lambda *_: None)
+    fired = L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "I computed it: the value is 42.", msgs)
     assert fired is True
     assert getattr(ctx, "_final_marker_nudged") is True
     assert "FINAL ANSWER" in msgs[-1]["content"]
@@ -43,13 +43,13 @@ def test_marker_nudge_fires_on_work_plus_prose_without_marker(monkeypatch):
 def test_marker_nudge_one_shot(monkeypatch):
     dr, ctx, tools = _ctx_tools(monkeypatch)
     msgs: list = []
-    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "answer 42", msgs, lambda *_: None) is True
-    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "answer 42", msgs, lambda *_: None) is False
+    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "answer 42", msgs) is True
+    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "answer 42", msgs) is False
 
 
 def test_marker_nudge_suppressed_when_marker_present(monkeypatch):
     dr, ctx, tools = _ctx_tools(monkeypatch)
-    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "done.\nFINAL ANSWER: 42", [], lambda *_: None) is False
+    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "done.\nFINAL ANSWER: 42", []) is False
 
 
 def test_marker_nudge_fires_without_expected_output_under_protocol(monkeypatch):
@@ -60,7 +60,7 @@ def test_marker_nudge_fires_without_expected_output_under_protocol(monkeypatch):
     extra expected_output gate suppressed the only salvage surface)."""
     dr, ctx, tools = _ctx_tools(monkeypatch, expected_output="")
     msgs: list = []
-    fired = L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "some prose", msgs, lambda *_: None)
+    fired = L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "some prose", msgs)
     assert fired is True
     assert getattr(ctx, "_final_marker_nudged") is True
     assert "FINAL ANSWER" in msgs[-1]["content"]
@@ -72,7 +72,7 @@ def test_marker_nudge_suppressed_without_answer_protocol(monkeypatch):
     never prompted to emit FINAL ANSWER lines)."""
     dr, ctx, tools = _ctx_tools(monkeypatch, answer_protocol="")
     msgs: list = []
-    fired = L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "I computed it: 42.", msgs, lambda *_: None)
+    fired = L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "I computed it: 42.", msgs)
     assert fired is False
     assert getattr(ctx, "_final_marker_nudged", False) is False
 
@@ -85,10 +85,9 @@ def test_prose_only_deliverable_buys_no_extra_round(monkeypatch):
     for protocol in ("final_answer_line", ""):
         dr, ctx, tools = _ctx_tools(monkeypatch, answer_protocol=protocol)
         msgs: list = []
-        notes: list = []
         fired = L._maybe_inject_finalization_nudges(
-            tools, dr, "t", _trace(tool_calls=[]), "The answer is 42, because 6 x 7.", msgs, notes.append)
-        assert fired is False and msgs == [] and notes == []
+            tools, dr, "t", _trace(tool_calls=[]), "The answer is 42, because 6 x 7.", msgs)
+        assert fired is False and msgs == []
         assert not hasattr(ctx, "_noop_attempt_nudged")
         assert getattr(ctx, "_final_marker_nudged", False) is False
 
@@ -96,7 +95,7 @@ def test_prose_only_deliverable_buys_no_extra_round(monkeypatch):
 def test_marker_notice_states_the_protocol_without_commands(monkeypatch):
     dr, ctx, tools = _ctx_tools(monkeypatch)
     msgs: list = []
-    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "the value is 42", msgs, lambda *_: None)
+    assert L._maybe_inject_finalization_nudges(tools, dr, "t", _trace(), "the value is 42", msgs)
     text = msgs[-1]["content"]
     assert "`FINAL ANSWER: <answer>`" in text and "the response above has none" in text
     assert "If you are done" not in text and "keep working" not in text

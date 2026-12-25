@@ -18,6 +18,7 @@ import urllib.request
 from collections import OrderedDict
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
+from ouroboros.loopback_http import open_url
 from ouroboros.utils import json_dumps_utf8
 
 
@@ -56,6 +57,19 @@ def _read_http_error(exc: urllib.error.HTTPError, base_url: str) -> str:
         raise err from read_exc
 
 
+def _http_error(exc: urllib.error.HTTPError, base_url: str) -> CLIError:
+    raw = _read_http_error(exc, base_url)
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        parsed = None
+    payload = parsed if isinstance(parsed, dict) else None
+    err = CLIError(f"HTTP {exc.code}: {(payload or {}).get('error') or raw or str(exc)}")
+    err.status_code = exc.code  # type: ignore[attr-defined]
+    err.payload = payload  # type: ignore[attr-defined]
+    return err
+
+
 class OuroborosHTTPClient:
     started_here = False
 
@@ -83,21 +97,10 @@ class OuroborosHTTPClient:
             method=method.upper(),
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else timeout) as resp:
+            with open_url(req, timeout=self.timeout if timeout is None else timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            payload = None
-            try:
-                parsed = json.loads(raw)
-                payload = parsed if isinstance(parsed, dict) else None
-                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
-            except Exception:
-                message = raw or str(exc)
-            err = CLIError(f"HTTP {exc.code}: {message}")
-            err.status_code = exc.code  # type: ignore[attr-defined]
-            err.payload = payload  # type: ignore[attr-defined]
-            raise err from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (http.client.HTTPException, TimeoutError, ConnectionResetError, BrokenPipeError)):
                 raise StreamInterruptedCLIError(
@@ -119,7 +122,7 @@ class OuroborosHTTPClient:
         req = urllib.request.Request(self.base_url + path, method="HEAD" if verify_only else "GET",
                                      headers={"Accept": "application/octet-stream"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with open_url(req, timeout=self.timeout) as resp:
                 if verify_only:
                     if (resp.headers.get("x-ouroboros-artifact-sha256") != verify_only["sha256"]
                             or resp.headers.get("Content-Length") != str(verify_only["size"])):
@@ -127,20 +130,12 @@ class OuroborosHTTPClient:
                     return b""
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            payload = None
-            try:
-                parsed = json.loads(raw)
-                payload = parsed if isinstance(parsed, dict) else None
-                message = (parsed.get("error") if isinstance(parsed, dict) else None) or raw
-            except Exception:
-                message = raw or str(exc)
-            err = CLIError(f"HTTP {exc.code}: {message}")
-            err.status_code = exc.code  # type: ignore[attr-defined]
-            err.payload = payload  # type: ignore[attr-defined]
-            raise err from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot download from Ouroboros server at {self.base_url}: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise StreamInterruptedCLIError(
+                f"download from Ouroboros server at {self.base_url} broke off: {str(exc) or type(exc).__name__}") from exc
 
     def stream_sse(self, path: str, timeout: float = 120.0, *, body: Optional[dict] = None) -> Iterator[Dict[str, Any]]:
         headers = {"Accept": "text/event-stream"}
@@ -150,16 +145,15 @@ class OuroborosHTTPClient:
             data=json.dumps(body).encode("utf-8") if body is not None else None,
             method="POST" if body is not None else "GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_url(req, timeout=timeout) as resp:
                 yield from _parse_sse_lines(resp)
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            raise CLIError(f"HTTP {exc.code}: {raw}") from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot stream from Ouroboros server at {self.base_url}: {exc}") from exc
         except (TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             raise StreamInterruptedCLIError(
-                f"stream from Ouroboros server at {self.base_url} broke off: {exc or type(exc).__name__}") from exc
+                f"stream from Ouroboros server at {self.base_url} broke off: {str(exc) or type(exc).__name__}") from exc
 
 
 def _interactive_command(args: argparse.Namespace) -> int:
@@ -253,15 +247,15 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
     shadow (or be shadowed by) the file.
     """
     positional = " ".join(args.prompt).strip()
-    prompt_file = str(getattr(args, "prompt_file", "") or "").strip()
+    prompt_file = str(getattr(args, "prompt_file", "") or "")
     if prompt_file and positional:
         raise CLIError("pass the prompt either positionally or via --prompt-file, not both")
     if prompt_file:
         if prompt_file == "-":
             return sys.stdin.read().strip()
         try:
-            return pathlib.Path(prompt_file).expanduser().read_text(encoding="utf-8").strip()
-        except OSError as exc:
+            return _own_file(prompt_file, "--prompt-file").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
             raise CLIError(f"--prompt-file {prompt_file!r} is unreadable: {exc}")
     return positional
 
@@ -307,6 +301,8 @@ def _run_command(args: argparse.Namespace) -> int:
         if not isinstance(parsed_metadata, dict):
             raise CLIError("--task-metadata-json must be a JSON object")
         user_metadata = parsed_metadata
+    patch_out = _own_file(args.patch_out, "--patch-out") if args.patch_out else None
+    result_json_out = _own_file(args.result_json_out, "--result-json-out") if args.result_json_out else None
     client = _client(args, start=args.start)
     attachments = [{"path": p} for p in args.attach]
     workspace = args.workspace or ""
@@ -326,9 +322,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 value.strip() and not pathlib.Path(value.strip()).is_absolute() for value in (workspace, *args.attach)):
             raise CLIError("Could not verify the newly started server for caller-relative paths. Use absolute "
                            "paths for --workspace and --attach; no task was sent.")
-    disabled_tools = []
-    for raw in args.disable_tools or []:
-        disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
+    disabled_tools = [part.strip() for raw in args.disable_tools or [] for part in str(raw or "").split(",") if part.strip()]
     body = {
         "description": prompt,
         "title": getattr(args, "title", "") or "",
@@ -354,48 +348,63 @@ def _run_command(args: argparse.Namespace) -> int:
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise CLIError(f"task creation did not return task_id: {created}")
+    from ouroboros.cli_receipts import NOT_ATTACHED, rejected_files
+    if rejected := rejected_files(created):
+        print(NOT_ATTACHED + ", ".join(rejected), file=sys.stderr)
+    if args.jsonl and (args.detach or args.no_stream):
+        print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
+    elif args.detach:
+        print(task_id)
     if args.detach:
-        if args.jsonl:
-            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
-        else:
-            print(task_id)
         return 0
-    timeout = float(args.timeout or 0)
-    wait_timeout = _deadline_wait_timeout(timeout)
-    if args.no_stream:
-        if args.jsonl:
-            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
-        result = _wait_task(client, task_id, timeout_sec=wait_timeout)
-    else:
-        _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
-        result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
-    result = _await_cost_finality(client, task_id, result)
+    wait_timeout = _deadline_wait_timeout(float(args.timeout or 0))
+    try:
+        if args.no_stream:
+            result = _wait_task(client, task_id, timeout_sec=wait_timeout)
+        else:
+            _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
+            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
+    except (CLIError, KeyboardInterrupt) as exc:
+        exc.task_id = task_id  # type: ignore[attr-defined]
+        raise
+    if args.jsonl or result_json_out:  # these two show the cost; an answer does not wait for it
+        result = _await_cost_finality(client, task_id, result)
     exit_code = 0 if _is_terminal_success(result) else 1
     if not args.jsonl:
         from ouroboros.task_finalization import provider_terminal_body, terminal_notice_text
 
-        notice = terminal_notice_text(result)
-        if notice:
+        if notice := terminal_notice_text(result):
             print(provider_terminal_body("", notice), file=sys.stderr)
-    patch_bytes = None
-    if args.patch_out:
-        patch_bytes = _patch_bytes_from_result(client, task_id, result, strict=True)
-        pathlib.Path(args.patch_out).expanduser().write_bytes(patch_bytes)
-    if args.result_json_out:
-        pathlib.Path(args.result_json_out).expanduser().write_text(
-            json_dumps_utf8(result, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    undelivered: List[str] = []
+
+    def deliver(step, *given, **options):
+        """One delivery: a failure is named at the end and hides neither the answer nor the other files."""
+        try:
+            return step(*given, **options)
+        except (CLIError, OSError, ValueError) as exc:  # a path one can copy: Python's text doubles its backslashes
+            undelivered.append(f"{exc.strerror}: {exc.filename}" if getattr(exc, "filename", None) else str(exc))
+
+    patch = None
+    if patch_out or (args.patch and not args.jsonl):
+        patch = deliver(_patch_bytes_from_result, client, task_id, result, strict=True)
+    if patch_out and patch is not None:
+        deliver(patch_out.write_bytes, patch)
+    if result_json_out:
+        deliver(result_json_out.write_text, json_dumps_utf8(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.jsonl:
         print(json_dumps_utf8({"type": "final", "task_id": task_id, "result": result}, ensure_ascii=False))
-    elif args.patch:
-        if patch_bytes is None:
-            patch_bytes = _patch_bytes_from_result(client, task_id, result, strict=True)
-        patch = patch_bytes.decode("utf-8", errors="replace")
-        print(patch, end="" if patch.endswith("\n") else "\n")
-    else:
+    elif not args.patch:
         print(str(result.get("result") or ""))
-    return exit_code
+    elif patch is not None:
+        sys.stdout.buffer.write(patch if patch.endswith(b"\n") else patch + b"\n")  # its files may be in any encoding
+        sys.stdout.flush()
+    from ouroboros.cli_rooms import safe_text
+    from ouroboros.workspace_patch_rules import left_out_line
+    if not args.jsonl and (left_out := left_out_line(result)):
+        print(safe_text(left_out) + ". These files are still in the folder.", file=sys.stderr)
+    for problem in undelivered:
+        print(f"error: {problem} (task {task_id})", file=sys.stderr)
+    return 1 if undelivered else exit_code
 
 
 def _tasks_list_command(args: argparse.Namespace) -> int:
@@ -563,7 +572,7 @@ def _note_destination(args: argparse.Namespace, named: tuple[str, str]) -> Any:
 
 
 def _from_caller(value: str, flag: str) -> str:
-    """A note's path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
+    """A path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
     repository and hands over the calling folder. Refuse anything that still needs an unknown folder or drive."""
     if os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
         return value
@@ -591,11 +600,15 @@ def _caller_folder() -> str:
         return ""
 
 
+def _own_file(path: str, flag: str) -> pathlib.Path:
+    """A file this command itself reads or writes: a relative name belongs to the folder it was called from."""
+    return pathlib.Path(_from_caller(os.path.expanduser(path), flag))
+
+
 def _note_text_file(path: str) -> str:
     """A note's words from a UTF-8 file (``-``: stdin) exactly as written, a leading byte-order mark dropped."""
     try:
-        data = sys.stdin.buffer.read() if path == "-" else pathlib.Path(
-            _from_caller(os.path.expanduser(path), "--text-file")).read_bytes()
+        data = sys.stdin.buffer.read() if path == "-" else _own_file(path, "--text-file").read_bytes()
         return data.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise CLIError(f"--text-file {path!r} is not readable UTF-8 text ({exc}); nothing was sent") from None
@@ -702,13 +715,12 @@ def _schedule_command(args: argparse.Namespace) -> int:
         return 0
     if args.schedule_command == "add":
         prompt = " ".join(args.prompt).strip() or args.name
-        body = {
-            "name": args.name,
-            "description": prompt,
-            "timezone": args.timezone or "",
-            "trigger": {"type": "cron", "expr": args.cron},
-            "task": {"type": "task", "text": prompt, "description": prompt, **effort},
-        }
+        body = {"name": args.name, "description": prompt, "timezone": args.timezone or "", "until": args.until,
+                "trigger": {"type": "cron", "expr": args.cron},
+                "task": {"type": "task", "text": prompt, "description": prompt, **effort}}
+        from ouroboros.schedule_contract import until_refusal  # an older core drops an end it does not know
+        if args.until and (refusal := until_refusal(client.request)):
+            raise CLIError(refusal)
         _print_json(client.request("POST", "/api/schedules", body))
         return 0
     if args.schedule_command == "remove":
@@ -726,29 +738,56 @@ def _settings_get_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _show_settings_confirmation(preview: dict, token: str, prompt: str) -> int:
+    _print_json(preview)
+    print(f"{prompt} Repeat this command with --confirm {token}", file=sys.stderr)
+    return 1
+
+
 def _settings_set_command(args: argparse.Namespace) -> int:
-    value: Any = args.value
+    from ouroboros.search_sources import SOURCE_KEY, is_skill_source
+
     try:
         value = json.loads(args.value)
     except Exception:
-        pass
-    if args.confirm and args.key != "GITHUB_REPO":
-        raise CLIError("--confirm belongs to settings set GITHUB_REPO")
-    if args.key == "GITHUB_REPO":
-        if value is None or isinstance(value, str) and not value.strip():
-            _print_json(_client(args).request("POST", "/api/settings/github-origin", {"action": "local_only"}))
-            return 0
-        if not isinstance(value, str):
+        value = args.value
+    key, confirmation = args.key, args.confirm
+    if confirmation and key not in ("GITHUB_REPO", SOURCE_KEY):
+        raise CLIError(f"--confirm belongs to settings set GITHUB_REPO or {SOURCE_KEY}")
+    if key == "GITHUB_REPO":
+        if value is not None and not isinstance(value, str):
             raise CLIError("GITHUB_REPO must be a repository name or empty.")
-        body = {"action": "connect", "target": value.strip(), "confirmation": args.confirm}
+        body = ({"action": "connect", "target": value.strip(), "confirmation": confirmation}
+                if value and value.strip() else {"action": "local_only"})
         answer = _client(args).request("POST", "/api/settings/github-origin", body)
-        _print_json(answer)
-        if answer.get("status") != "preview":
-            return 0
-        print("Not connected yet. Check the account, repository and visibility above, then repeat this command with "
-              f"--confirm {answer.get('confirmation')}", file=sys.stderr)
-        return 1
-    _print_json(_client(args).request("POST", "/api/settings", {args.key: value}))
+        if answer.get("status") == "preview":
+            return _show_settings_confirmation(answer, answer.get("confirmation"),
+                "Not connected yet. Check the account, repository and visibility above.")
+    else:
+        client = _client(args)
+        if key == SOURCE_KEY and isinstance(value, str) and is_skill_source(source_id := value.strip()):
+            value = source_id
+            preview = client.request("GET", f"/api/settings?websearch_preview=1&backend={urllib.parse.quote(source_id, safe='')}")
+            source = preview.get("extension_source") if isinstance(preview, dict) else None
+            status = source.get("status") if isinstance(source, dict) and source.get("id") == source_id else None
+            if status == "unavailable":
+                raise CLIError(source.get("reason") or "This web search source is unavailable.")
+            if status not in ("ready", "needs_confirmation"):
+                raise CLIError(f"This server did not confirm support for {source_id}. Update it or choose a built-in source.")
+            if not source.get("recipient"):
+                raise CLIError(f"This server did not confirm the recipient for {source_id}. Nothing was saved.")
+            if status == "needs_confirmation":
+                token = source.get("confirmation_token")
+                if not isinstance(token, str) or not token.strip():
+                    raise CLIError("The server preview supplied no confirmation token. Nothing was saved.")
+                if not confirmation:
+                    return _show_settings_confirmation(source, token,
+                        "Not saved yet. Check the recipient above; confirmation covers its full configured address.")
+        body = {key: value}
+        if confirmation:
+            body["websearch_confirmation_token"] = confirmation
+        answer = client.request("POST", "/api/settings", body)
+    _print_json(answer)
     return 0
 
 
@@ -781,8 +820,7 @@ def _skills_command(args: argparse.Namespace) -> int:
 
 
 def _marketplace_command(args: argparse.Namespace) -> int:
-    client = _client(args)
-    hub = args.hub
+    client, hub = _client(args), args.hub
     query, slug, name = (getattr(args, key, "") or "" for key in ("query", "slug", "name"))
     if hub == "clawhub":
         paths = {
@@ -814,8 +852,8 @@ def _marketplace_command(args: argparse.Namespace) -> int:
     body: dict = {}
     if args.marketplace_command == "install":
         body = {"slug": slug} if hub == "clawhub" else {"id": slug}
-    elif args.marketplace_command == "update" and hub != "clawhub":
-        body = {"mode": "replace"}
+    elif args.marketplace_command == "update":
+        body = {**({} if hub == "clawhub" else {"mode": "replace"}), **({"author": args.author} if args.author else {})}
     _print_json(client.request(method, paths[args.marketplace_command], body if method == "POST" else None))
     return 0
 
@@ -895,7 +933,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--delegation-role", default="root")
     run.add_argument(
         "--prompt-file", default="",
-        help="read the task prompt from this file ('-' = stdin); mutually "
+        help="read the task prompt from this UTF-8 file ('-' = stdin); mutually "
         "exclusive with the positional prompt (E2BIG hygiene for bulk prompts)")
     run.add_argument("prompt", nargs=argparse.REMAINDER)
     run.set_defaults(func=_run_command)
@@ -969,30 +1007,26 @@ def build_parser() -> argparse.ArgumentParser:
     logs_follow.set_defaults(func=_logs_follow_command)
 
     evolve = subparsers.add_parser("evolve", help="control evolution mode")
+    evolve.set_defaults(func=_evolve_command)
     evo_sub = evolve.add_subparsers(dest="evolve_command", required=True)
-    for name in ("start", "stop", "status"):
-        p = evo_sub.add_parser(name)
-        if name == "start":
-            p.add_argument("objective", nargs="*", help="Optional evolution campaign objective")
-        p.set_defaults(func=_evolve_command)
-    evo_watch = evo_sub.add_parser("watch")
-    evo_watch.add_argument("--interval", type=float, default=5.0)
-    evo_watch.set_defaults(func=_evolve_command)
+    evo_sub.add_parser("start").add_argument("objective", nargs="*", help="Optional evolution campaign objective")
+    evo_sub.add_parser("stop")
+    evo_sub.add_parser("status")
+    evo_sub.add_parser("watch").add_argument("--interval", type=float, default=5.0)
 
     schedule = subparsers.add_parser("schedule", help="manage scheduled tasks")
+    schedule.set_defaults(func=_schedule_command)
     schedule_sub = schedule.add_subparsers(dest="schedule_command", required=True)
-    schedule_sub.add_parser("list").set_defaults(func=_schedule_command)
+    schedule_sub.add_parser("list")
     schedule_add = schedule_sub.add_parser("add")
     schedule_add.add_argument("--name", required=True)
     schedule_add.add_argument("--cron", required=True, help="5-field cron expression")
     schedule_add.add_argument("--timezone", default="", help="Optional IANA timezone")
+    schedule_add.add_argument("--until", default="", help="When the series ends: ISO 8601 with a UTC offset (blank = no end)")
     schedule_add.add_argument("--reasoning-effort", default=None,
                               help="explicit starting effort of each fired task; omitted = the Task default")
     schedule_add.add_argument("prompt", nargs="*", help="Task prompt to enqueue")
-    schedule_add.set_defaults(func=_schedule_command)
-    schedule_remove = schedule_sub.add_parser("remove")
-    schedule_remove.add_argument("schedule_id")
-    schedule_remove.set_defaults(func=_schedule_command)
+    schedule_sub.add_parser("remove").add_argument("schedule_id")
 
     _add_settings_parser(subparsers)
     _add_skills_parser(subparsers)
@@ -1014,7 +1048,8 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
     setp = sub.add_parser("set")
     setp.add_argument("key")
     setp.add_argument("value")
-    setp.add_argument("--confirm", default="", help="GITHUB_REPO only: the confirmation its preview returned")
+    setp.add_argument("--confirm", default="", help="for GITHUB_REPO or a skill as OUROBOROS_WEBSEARCH_BACKEND: the "
+                                                    "confirmation this command showed")
     setp.set_defaults(func=_settings_set_command)
     mode = sub.add_parser("runtime-mode")
     mode.add_argument("mode", choices=["light", "advanced", "pro", "cyber_pro"])
@@ -1029,45 +1064,37 @@ def _add_settings_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _add_skills_parser(subparsers: argparse._SubParsersAction) -> None:
     skills = subparsers.add_parser("skills", help="skills lifecycle wrappers")
+    skills.set_defaults(func=_skills_command)
     sub = skills.add_subparsers(dest="skills_command", required=True)
-    sub.add_parser("list").set_defaults(func=_skills_command)
-    sub.add_parser("queue").set_defaults(func=_skills_command)
+    sub.add_parser("list")
+    sub.add_parser("queue")
     toggle = sub.add_parser("toggle")
     toggle.add_argument("name")
     toggle.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=True)
-    toggle.set_defaults(func=_skills_command)
     grants = sub.add_parser("grants")
     grants.add_argument("name")
     grants.add_argument("items", nargs="+")
-    grants.set_defaults(func=_skills_command)
 
 
 def _add_marketplace_parser(subparsers: argparse._SubParsersAction) -> None:
     market = subparsers.add_parser("marketplace", help="marketplace wrappers")
     market.add_argument("hub", choices=["clawhub", "sources", "ouroboroshub"], help="ouroboroshub is an alias of sources")
+    market.set_defaults(func=_marketplace_command)
     sub = market.add_subparsers(dest="marketplace_command", required=True)
-    search = sub.add_parser("search")
-    search.add_argument("query", nargs="?")
-    search.set_defaults(func=_marketplace_command)
-    sub.add_parser("installed").set_defaults(func=_marketplace_command)
-    preview = sub.add_parser("preview")
-    preview.add_argument("slug")
-    preview.set_defaults(func=_marketplace_command)
-    install = sub.add_parser("install")
-    install.add_argument("slug")
-    install.set_defaults(func=_marketplace_command)
-    update = sub.add_parser("update")
-    update.add_argument("name")
-    update.set_defaults(func=_marketplace_command)
-    uninstall = sub.add_parser("uninstall")
-    uninstall.add_argument("name")
-    uninstall.set_defaults(func=_marketplace_command)
+    sub.add_parser("search").add_argument("query", nargs="?")
+    sub.add_parser("installed")
+    for verb in ("preview", "install"):
+        sub.add_parser(verb).add_argument("slug")
+    for verb in ("update", "uninstall"):
+        sub.add_parser(verb).add_argument("name")
+    sub.choices["update"].add_argument("--author", default="", help="ClawHub: whose skill a copy without a recorded author follows")
 
 
 def _add_local_model_parser(subparsers: argparse._SubParsersAction) -> None:
     local = subparsers.add_parser("local-model", help="local model lifecycle wrappers")
+    local.set_defaults(func=_local_model_command)
     sub = local.add_subparsers(dest="local_model_command", required=True)
-    sub.add_parser("status").set_defaults(func=_local_model_command)
+    sub.add_parser("status")
     start = sub.add_parser("start")
     start.add_argument("source")
     start.add_argument("--filename", default="")
@@ -1075,21 +1102,17 @@ def _add_local_model_parser(subparsers: argparse._SubParsersAction) -> None:
     start.add_argument("--n-gpu-layers", type=int, default=-1)
     start.add_argument("--n-ctx", type=int, default=0)
     start.add_argument("--chat-format", default="")
-    start.set_defaults(func=_local_model_command)
     for name in ("stop", "test", "install-runtime"):
-        sub.add_parser(name).set_defaults(func=_local_model_command)
+        sub.add_parser(name)
 
 
 def _add_mcp_parser(subparsers: argparse._SubParsersAction) -> None:
     mcp = subparsers.add_parser("mcp", help="MCP wrappers")
+    mcp.set_defaults(func=_mcp_command)
     sub = mcp.add_subparsers(dest="mcp_command", required=True)
-    sub.add_parser("status").set_defaults(func=_mcp_command)
-    refresh = sub.add_parser("refresh")
-    refresh.add_argument("--server-id", default="")
-    refresh.set_defaults(func=_mcp_command)
-    test = sub.add_parser("test")
-    test.add_argument("--server-id", default="")
-    test.set_defaults(func=_mcp_command)
+    sub.add_parser("status")
+    for verb in ("refresh", "test"):
+        sub.add_parser(verb).add_argument("--server-id", default="")
 
 
 def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPClient:
@@ -1326,29 +1349,18 @@ def _watch_task(
 
 
 def _wait_task(client: OuroborosHTTPClient, task_id: str, *, timeout_sec: float) -> Dict[str, Any]:
-    deadline = time.time() + timeout_sec if timeout_sec and timeout_sec > 0 else None
-    while True:
-        request_timeout: Optional[float] = None
-        if deadline is not None:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-            request_timeout = min(client.timeout, remaining)
+    deadline = time.time() + timeout_sec if timeout_sec and timeout_sec > 0 else float("inf")
+    while (remaining := deadline - time.time()) > 0:
         try:
-            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=request_timeout)
+            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=min(client.timeout, remaining))
         except ConnectionCLIError:
-            if deadline is not None and time.time() >= deadline:
-                raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-            raise
+            if time.time() < deadline:
+                raise
+            break
         if _is_terminal_result(result):
             return result
-        if deadline is not None and time.time() >= deadline:
-            raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
-        sleep_for = 1.0
-        if deadline is not None:
-            sleep_for = max(0.0, min(1.0, deadline - time.time()))
-        if sleep_for > 0:
-            time.sleep(sleep_for)
+        time.sleep(max(0.0, min(1.0, deadline - time.time())))
+    raise TaskTimeoutCLIError(f"task {task_id} did not finish within {timeout_sec:g}s")
 
 
 def _parse_sse_lines(resp: Iterable[bytes]) -> Iterator[Dict[str, Any]]:
@@ -1380,12 +1392,6 @@ def _render_event_for_stderr(event: Dict[str, Any]) -> str:
     if etype in {"cursor_replay", "history_gap"}:
         return f"{etype}: {event.get('reason', '')}"
     return ""
-
-
-def _patch_from_result(
-    client: OuroborosHTTPClient, task_id: str, result: Dict[str, Any], *, strict: bool,
-) -> str:
-    return _patch_bytes_from_result(client, task_id, result, strict=strict).decode("utf-8", errors="replace")
 
 
 def _patch_bytes_from_result(
@@ -1507,11 +1513,7 @@ def _await_cost_finality(
     # Wait ONLY when the result EXPLICITLY says cost is still partial. A record
     # without the checkpoint fields (older results, minimal test fixtures) has
     # nothing to wait for and reads immediately.
-    pending = (
-        result.get("cost_final") is False
-        or result.get("cost_with_children_partial") is True
-    )
-    if not pending:
+    if result.get("cost_final") is not False and result.get("cost_with_children_partial") is not True:
         return result
     deadline = time.time() + max(0.0, float(grace_sec))
     latest = result
@@ -1572,7 +1574,7 @@ def _terminal_available() -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    argv = sys.argv[1:] if argv is None else argv
+    console, argv = argv is None, sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     command = getattr(args, "func", _interactive_command if not argv and _terminal_available() else None)
     if command is None:
@@ -1580,20 +1582,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(command(args))
-    except PatchCLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except TaskTimeoutCLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except CLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+    except (CLIError, KeyboardInterrupt) as exc:
+        print("" if (stopped := isinstance(exc, KeyboardInterrupt)) else f"error: {exc}", file=sys.stderr)
+        answer = getattr(exc, "payload", None) or {}  # a start the server could not confirm names its task
+        if left := getattr(exc, "task_id", "") or (answer.get("status") == "unconfirmed" and answer.get("task_id")):
+            print(f"The task may be running. Look before you send it again: ouroboros tasks show {left}\n"
+                  f"To stop it: ouroboros tasks cancel {left}", file=sys.stderr)
+        if stopped and console:  # dies of the signal, all said above: a shell ends a loop of commands only then, not at 130
+            sys.excepthook = lambda *_: None
+            raise
+        return 130 if stopped else 1 if isinstance(exc, (PatchCLIError, TaskTimeoutCLIError)) else 2
 
 
 if __name__ == "__main__":
-    # ``python -m ouroboros.cli`` (as the app's command runs it) makes this file ``__main__``, a second copy of each
-    # class here; the canonical module's ``main`` catches what its helpers raise (``cli_local_http``, ``cli_peer``).
-    from ouroboros.cli import main as canonical_main
+    from ouroboros.cli import main as canonical_main  # its classes are the ones its helpers raise; this file's are a copy
 
     sys.exit(canonical_main())

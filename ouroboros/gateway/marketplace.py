@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.marketplace.clawhub import (
+    ClawHubAuthorNeeded,
     ClawHubClientError,
     ClawHubClientHostBlocked,
     ClawHubNotFoundError,
@@ -54,12 +55,15 @@ def _client_error_response(exc: Exception, *, default_status: int = 502) -> JSON
     """Map a registry-client exception to a JSON error response.
 
     Upstream status is preserved where meaningful: a missing slug surfaces as
-    404 (not a generic 502 bad-gateway), and rate limiting as 429.
+    404 (not a generic 502 bad-gateway), a name several authors publish as 409,
+    and rate limiting as 429.
     """
     if isinstance(exc, ClawHubClientHostBlocked):
         status = 400
     elif isinstance(exc, ClawHubNotFoundError):
         status = 404
+    elif isinstance(exc, ClawHubAuthorNeeded):
+        status = 409
     elif isinstance(exc, ClawHubRateLimitError):
         status = 429
     elif isinstance(exc, ClawHubClientError):
@@ -182,6 +186,7 @@ def _serialize_install_result(result: Any) -> Dict[str, Any]:
         "ok": bool(result.ok),
         "sanitized_name": result.sanitized_name,
         "error": result.error,
+        **({"code": result.error_code} if result.error_code else {}),
     }
     if result.target_dir is not None:
         payload["target_dir"] = str(result.target_dir)
@@ -307,6 +312,7 @@ async def api_marketplace_update(request: Request) -> JSONResponse:
             repo_dir,
             sanitized_name=sanitized,
             version=version,
+            author=str(body.get("author") or ""),
             progress_callback=update_progress.set,
             log_label="ClawHub update lifecycle operation",
         )

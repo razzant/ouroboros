@@ -392,6 +392,8 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
     from ouroboros.routing_wait import wait_for_promotion_admission, wait_for_routing_annotation
 
     for receipt in claim.get("control_receipts") or []:
+        if claim.get("state") == "returned" and receipt.get("type") in {"promote_chat_to_task", "steer_task"}:
+            continue  # it answered "queued" and ended: the saved act answers for itself now (``control_events.send_act``)
         token = str(receipt.get("routing_token") or "")
         if not token:
             return True
@@ -404,12 +406,14 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
                                                    timeout_sec=0, source_chat_id=room if type(room) is int else None,
                                                    source_row_address=receipt.get("source_row_address", ""))
         # ``read`` follows the receiver's durable acknowledgement: delivered and acknowledged.
-        if observed.get("status") not in {"scheduled", "delivered", "read", "rejected", "needs_manual_target"}:
+        if observed.get("status") not in {"scheduled", "delivered", "read", "rejected", "needs_manual_target", "not_started"}:
             return True
     return False
 
 
-_EFFECT_WORDS = {"shell_process": "started process", "mcp_transport": "MCP request",
+_EFFECT_WORDS = {**dict.fromkeys(("shell_process", "workspace_process", "skill_process", "supervised_process",
+                                  "work_domain_process", "extension_process"), "started process"),
+                 "backend_service": "started service", "mcp_transport": "MCP request",
                  "promote_chat_to_task": "task promotion", "steer_task": "message to a task",
                  "tell_task": "message to a task", "ensure_project_scope": "project placement"}
 
@@ -561,8 +565,8 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
 def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     """Strict read of existing canonical executor custody without backend I/O.
 
-    Kill identity (command hash/signalability) is not a completion predicate:
-    failed probes, access denial and exec must not hide a still-live process.
+    Kill identity (the recorded birth) is not a completion predicate: a failed
+    probe or a denied access must not hide a still-live process.
     Legacy unattributed records cannot prove a specific task's custody.
     """
     import pathlib

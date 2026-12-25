@@ -477,7 +477,7 @@ def test_escalate_invalid_payload_is_typed(tmp_path):
     assert out.startswith("⚠️ QUIZ_OPTIONS_INVALID")
     out = _escalate(ctx, question="?", options=["a", "b"], assumption="")
     assert out.startswith("⚠️ QUIZ_ASSUMPTION_REQUIRED")
-    assert "what you do meanwhile" in out  # the refusal names its own repair
+    assert "assumption is empty: say there what you do until the answer comes" in out  # the refusal names its own repair
 
 
 
@@ -687,16 +687,32 @@ def test_comment_edges_survive_verbatim(tmp_path, monkeypatch):
     assert resp.json()["comment"] == "  edges kept  "
 
 
-def test_comment_is_verbatim_or_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("option", [None, 1])
+@pytest.mark.parametrize("words", ["x" * 2001, "😀" * 2500, "Шаг, который нельзя потерять.\n" * 2000],
+                         ids=["ascii", "wide", "long-paste"])
+def test_a_long_answer_is_recorded_and_delivered_whole(tmp_path, monkeypatch, words, option):
+    """An answer is the owner's message: like any message it has no length limit, and no hop shortens it — alone or
+    beside a pressed option."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, drain_owner_entries
+    from tests._dialogue import chat_rows
+
+    record_asked(tmp_path, "task-1", quiz_id="q1", question="?", options=["A", "B"], chat_id=1)
+    app = _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1", "chat_id": 1})
+    answered = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "comment": words,
+                           **({} if option is None else {"option_index": option})})
+    assert answered.status_code == 200, answered.text[:400]
+    assert answered.json()["comment"] == words == quiz_states(tmp_path, "task-1")["q1"]["comment"]
+    letters = [entry for entry in drain_owner_entries(tmp_path, "task-1", set()) if entry.get("kind") == KIND_QUIZ_ANSWER]
+    assert [words in letter["text"] for letter in letters] == [True]
+    assert [row["quiz"]["comment"] for row in chat_rows(tmp_path) if row.get("type") == "quiz_answer"] == [words]
+
+
+def test_an_answer_that_is_no_text_is_refused(tmp_path, monkeypatch):
     record_asked(tmp_path, "task-1", quiz_id="q1", question="?", options=["A", "B"])
     app = _decision_app(tmp_path, monkeypatch, live_task={"id": "task-1"})
-    too_long = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1",
-                           "option_index": 0, "comment": "x" * 2001})
-    assert too_long.status_code == 400
-    assert too_long.json()["reason_code"] == "comment_too_long"
-    bad_type = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1",
-                           "option_index": 0, "comment": 7})
-    assert bad_type.status_code == 400
+    refused = _post(app, {"request_id": "r1", "decision_id": "quiz:task-1:q1", "option_index": 0, "comment": 7})
+    assert refused.status_code == 400 and refused.json()["reason_code"] == "comment_invalid"
+    assert quiz_states(tmp_path, "task-1")["q1"]["state"] == STATE_OPEN
 
 
 def test_own_answer_needs_no_option_index(tmp_path, monkeypatch):
@@ -968,8 +984,8 @@ def test_escalate_refusals_are_typed_per_branch_and_a_headless_root_still_asks(t
     headless = _tool_ctx(tmp_path)  # a queued root: not a direct chat, no owner_wait_callback
     assert _escalate(headless, question="?", options=["a", "b"], assumption="a").startswith("OK: quiz ")
     required = _escalate(headless, question="?", options=["a", "b"], assumption="", wait_for_answer=True)
-    assert required == ("⚠️ ESCALATE_UNAVAILABLE: required owner waiting needs a root task with a live "
-                        "continuation owner.")
+    assert required == ("⚠️ ESCALATE_UNAVAILABLE: the quiz was not sent: only a live root task can wait for its answer. "
+                        "Send it without wait_for_answer and say in assumption what you do meanwhile.")
 
 
 def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_alike(tmp_path):
@@ -982,7 +998,7 @@ def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_al
     out = _escalate(ctx, question="Which db?",
                     options=[{"label": "sqlite", "recommended": True}, {"label": "postgres", "recommended": True}],
                     assumption="sqlite meanwhile")
-    assert out == ("⚠️ QUIZ_RECOMMENDED_INVALID: mark at most one option as recommended. "
+    assert out == ("⚠️ QUIZ_RECOMMENDED_INVALID: more than one option is marked recommended; mark at most one. "
                    "The quiz was not sent.")
     assert not [e for e in ctx.pending_events if e.get("type") == "send_quiz"]
     assert quiz_states(tmp_path, "root-1") == {}

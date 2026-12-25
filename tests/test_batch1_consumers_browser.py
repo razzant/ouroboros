@@ -27,6 +27,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -280,11 +281,25 @@ class _Observer:
         self.rows = []
         self._heads = {}
         self.state_reads_finished = 0
+        self._boot_read = self._replaced = None
+        self._socket_heard = False
+        page.on("request", self._requested)
+        page.on("websocket", lambda socket: socket.on("framereceived", self._heard))
         page.on("pageerror", lambda error: self._add("pageerror", str(error)))
         page.on("console", lambda msg: msg.type == "error" and self._add("console", msg.text))
         page.on("requestfailed", self._failed)
         page.on("requestfinished", self._finished)
         page.on("response", self._response)
+
+    def _requested(self, req):
+        if req.is_navigation_request():  # a new document boots
+            self._boot_read = self._replaced = None
+            self._socket_heard = False
+        elif self._boot_read is None and urlsplit(req.url).path == "/api/state":
+            self._boot_read = req
+
+    def _heard(self, _frame):
+        self._socket_heard = True
 
     def _failed(self, req):
         url = urlsplit(req.url)
@@ -301,7 +316,9 @@ class _Observer:
                 # read_ahead.js accepts 304 only for the named tag it sent, never for a wildcard.
                 if sent and sent == returned and re.fullmatch(r'W/"[0-9a-f]{64}"', sent):
                     facts["benign"] = "same preferences read received its matching bodyless 304"
-        self._add("requestfailed", f"{req.method} {req.url} {req.failure}", **facts)
+        row = self._add("requestfailed", f"{req.method} {req.url} {req.failure}", **facts)
+        if req == self._boot_read and req.failure == "net::ERR_ABORTED":  # before its headers or in its body
+            self._replaced = row
 
     def _response(self, resp):
         # Read the event's local facts only. req.response() would pump the
@@ -317,9 +334,14 @@ class _Observer:
         if (status == 200 and req.method == "GET" and req.resource_type == "fetch"
                 and (url.scheme, url.netloc, url.path) == (*self.origin, "/api/state")):
             self.state_reads_finished += 1
+            if self._replaced and self._socket_heard:
+                self._replaced["benign"] = "the first socket's open retired the page's boot read, and a later one answered (app.js)"
+                self._replaced = None
 
     def _add(self, kind, text, **facts):
-        self.rows.append({"phase": self.phase, "kind": kind, "text": text, **facts})
+        row = {"phase": self.phase, "kind": kind, "text": text, **facts}
+        self.rows.append(row)
+        return row
 
     def outside(self, phases):
         return [row for row in self.rows if row["phase"] not in phases and not row.get("benign")]
@@ -432,6 +454,49 @@ def _send(page, text):
 def _direct_task(oracle, marker, timeout=120):
     return wait_until(lambda: next((row["task"] for row in oracle.events("task_received")
                                     if marker in str(row.get("task", {}).get("text", ""))), None), timeout)
+
+
+class _Event(SimpleNamespace):
+    __eq__, __hash__ = object.__eq__, object.__hash__
+
+
+def test_the_observer_forgives_only_the_boot_read_an_open_replaced():
+    listeners, base = {}, "http://127.0.0.1:1"
+    observer = _Observer(_Event(on=lambda event, fn: listeners.setdefault(event, []).append(fn)), base)
+
+    def fire(event, value):
+        for listener in listeners.get(event, []):
+            listener(value)
+
+    def request(path="/api/state"):
+        req = _Event(url=base + path, method="GET", resource_type="fetch", failure="net::ERR_ABORTED", headers={},
+                     is_navigation_request=lambda: path == "/")
+        fire("request", req)
+        return req
+
+    def answered():
+        req = request()
+        fire("response", _Event(request=req, status=200, headers={}, url=req.url))
+        fire("requestfinished", req)
+
+    for opens in (True, False):
+        request("/")
+        boot = request()
+        if opens:
+            fire("websocket", _Event(on=lambda _event, fn: fn("connection_profile")))
+        fire("requestfailed", boot)
+        answered()
+        fire("requestfailed", request())  # a later read, lost for no known reason
+        answered()
+    request("/")
+    boot = request()
+    fire("websocket", _Event(on=lambda _event, fn: fn("connection_profile")))
+    fire("requestfailed", boot)
+    request("/")  # the next document's socket and answer say nothing about this one's read
+    fire("websocket", _Event(on=lambda _event, fn: fn("connection_profile")))
+    answered()
+    assert [bool(row.get("benign")) for row in observer.rows] == [True, False, False, False, False]
+    assert len(observer.outside(set())) == 4
 
 
 def test_batch1_unknown_controls_and_tool_history_reach_the_real_spa(batch1_clone, tmp_path, monkeypatch):

@@ -392,17 +392,18 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version. Re-derived together.
-ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 221}, "by_budget": 419,
-                   "note": "d35bbcdec7e16b4f64a7faef998d5e8c0533c864059b32421876d9ec93cdd05d",
-                   "facts": "bfc7226b6e18c77b4ab9b776c29ee5a9b7a8ce78965a500884b2d2af71e21755",
-                   "room": "525f296c3cfac6146826686af4a9a3bc6dc8c1ff76ab887fc0dd1c9876d9b3d4"}
+# UTC minutes carry Z (#4036); the facts use the upstream forms version (5: words by count); the snapshot's account steps to its first
+# sentence as the pages beside it do (owner, 22.12.2026). Re-derived together, from the render without the memo.
+ONE_SHOT_RENDER = {"steps": {"F1": 163, "F5l": 35, "F6g": 215}, "by_budget": 413,
+                   "note": "954f6f071435feb8cf66b5f42f1c05dd4b99270417ae4cc9a04816ef53816b15",
+                   "facts": "2812b3112af5cd4af84d00627bfe6915c9fa5f7cec01a6f322793b8213c3ff34",
+                   "room": "80502ea29c8017853c8b50b4249a7f84917e457b971e226fd0be7c47b6bd98e1"}
 
 
 def test_one_shot_tool_names_are_read_where_each_note_read_them():
     """A walked render whose tool names are a one-shot iterable reads them where each level's receipt always did, with
     or without the memo: level, note, facts and room are the development branch's (``ONE_SHOT_RENDER``); a memo that
-    read the names once for the whole render would show them to every later note (F6g 225, by_budget 422)."""
+    read the names once for the whole render would show them to every later note (another note and room)."""
     import hashlib
 
     def digest(text):
@@ -422,9 +423,10 @@ def test_one_shot_tool_names_are_read_where_each_note_read_them():
 
 
 def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(tmp_path):
-    """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036) and the
-    story list naming every current id (#5102), both paths refuse at 82,759 by one token and fit with a runtime source
-    at 82,760 and 120,000. Skipping the Low walk would meet it in Nano and refuse the fitted start (K14REV1 Astra 1)."""
+    """The Low walk meets a transient write failure before leaving for Nano. With UTC minutes marked Z (#4036), the
+    story list naming every current id (#5102) and my account at its first sentence, both paths refuse at 82,278 by one
+    token and fit with a runtime source at 82,279 and 120,000. Skipping the Low walk would meet it in Nano and refuse the
+    fitted start (K14REV1 Astra 1)."""
     from ouroboros import artifacts, task_source_store as tss
 
     core = _core(tmp_path / "input", connections=240_000)
@@ -464,13 +466,13 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
         assert len(failed) == 1
         return result
 
-    for window in (82_759, 82_760, 120_000):
+    for window in (82_278, 82_279, 120_000):
         fit = fit_on(_env(core), core, window=window, mode="low")
         now = faulted(lambda: outcome(fit))
         with cold():
             then = faulted(lambda: outcome(fit))
         assert now == then, window
-        if window == 82_759:
+        if window == 82_278:
             assert now[0] == 'refused' and now[4] == 1, window
             continue
         assert now[0] == "plan" and now[1].initial_mode == "nano", window
@@ -945,3 +947,18 @@ def test_a_pickled_or_copied_snapshot_prices_a_new_level_as_a_fresh_one():
             assert mv.room_chars(moved, level) == mv.room_chars(fresh, level)
             assert _ordered(ff.holding_room(moved, level)) == _ordered(_scratch_holding(snap, level))
             assert _ordered(ff.form_counts(moved, level)) == _ordered(_scratch_counts(snap, level)[0])
+
+
+def test_a_works_fold_is_looked_up_never_searched_in_the_levels_ids():
+    """Every priced level of a room asks this of each finished work: a scan of the taken replies per work made a dense room's
+    start quadratic."""
+    from ouroboros.memory_view_work import task_gists_before_work_lines
+
+    class Ids(tuple):
+        def __contains__(self, _ident):
+            pytest.fail("a level's ids are read once, not searched")
+
+    tasks = [{"task": f"t{n}", "first": f"row:{n}", "gist": {"summary": "Told."}} for n in range(3)]
+    lane = [{"gist": {"summary": "Told."}, "kind": "ouroboros", "task_id": f"t{n}", "pos": n} for n in range(3)]
+    gone = {"F1": Ids(["row:0", "row:1"]), "F2": Ids(["work:t0:final"])}
+    assert [task["task"] for task in task_gists_before_work_lines({"lane1": lane, "lane2": tasks}, gone)] == ["t1"]

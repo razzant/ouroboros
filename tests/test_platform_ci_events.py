@@ -6,14 +6,16 @@ import json
 import re
 from fnmatch import fnmatchcase
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from tests._ci_workflow import desktop_plan, workflow_value as _value
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+ENGINE_GATE = yaml.safe_load((ROOT / ".github/workflows/claudexor-platform-gate.yml").read_text(encoding="utf-8"))
 
 
 THREE_SYSTEMS = ["ubuntu-latest", "macos-latest", "windows-latest"]
@@ -24,59 +26,6 @@ THREE_SYSTEMS = ["ubuntu-latest", "macos-latest", "windows-latest"]
 BATTERY = ("shard-plan", "lint", "full-test-runs", "journal-persist", "full-test", "test-verdict")
 DISPATCH_ONLY = ("sqlite-floor", "betterleaks-platform-smoke")
 TAG_ONLY = ("android-build", "release-preflight", "build", "windows-proof", "vendor-package-smoke", "release")
-
-
-class _Needs(dict):
-    """Every upstream job as if it ran green with a valid tag and no Android change: a job's own predicate decides."""
-
-    def __missing__(self, name):
-        return SimpleNamespace(result="success", outputs=SimpleNamespace(android_changed="", tag_valid="true"))
-
-
-def _value(expression, *, event, ref, base="", schedule="", cancelled=False, attempt=1, repository="razzant/ouroboros",
-           e2e_live="false", scope="", macos=False):
-    """Evaluate the workflow's small expression vocabulary against real event shapes.
-
-    ``scope``/``macos`` are the dispatch inputs; a tag push carries none (``inputs`` is empty there)."""
-    expression = expression.strip()
-    if expression.startswith("$" + "{{"):
-        expression = expression[3:-2]
-    expression = " ".join(expression.split()).replace("&&", " and ").replace("||", " or ")
-    expression = re.sub(r"!(?!=)", "not ", expression)
-    expression = re.sub(r"needs\.([\w-]+)", lambda match: f"needs[{match[1]!r}]", expression)  # hyphenated job ids
-    inputs = SimpleNamespace(e2e_live=e2e_live, scope=scope, macos=macos)
-    github = SimpleNamespace(
-        event_name=event, ref=ref, base_ref=base, run_id=77, run_attempt=attempt, repository=repository,
-        event=SimpleNamespace(
-            schedule=schedule, inputs=inputs, before="previous-tip",
-            pull_request=SimpleNamespace(number=42, base=SimpleNamespace(sha="pr-base")),
-        ),
-    )
-    return eval(expression, {"__builtins__": {}}, {
-        "github": github, "inputs": inputs, "needs": _Needs(), "vars": SimpleNamespace(ESIGNER_CERT_SHA1=""),
-        "fromJSON": json.loads,
-        "startsWith": lambda value, prefix: value.startswith(prefix),
-        "always": lambda: True, "cancelled": lambda: cancelled,
-        "format": lambda template, *values: template.format(*values),
-    })
-
-
-def _plan(monkeypatch, tmp_path, *, scope="", macos=""):
-    """(legs, systems, persist) `shard-plan` names for a run, by running its own step with the inputs it reads.
-
-    The step's env strings are the rendered inputs: empty on a tag push, `true`/`false` for the boolean."""
-    step = next(step for step in WORKFLOW["jobs"]["shard-plan"]["steps"] if step.get("id") == "legs")
-    assert step["shell"] == "python" and "if" not in step
-    assert step["env"]["SCOPE"] == "${{ inputs.scope }}" and step["env"]["MACOS"] == "${{ inputs.macos }}"
-    assert WORKFLOW["jobs"]["shard-plan"]["outputs"] == {
-        name: f"${{{{ steps.legs.outputs.{name} }}}}" for name in ("legs", "systems", "persist")}
-    output = tmp_path / "github-output"
-    for key, value in {"SCOPE": scope, "MACOS": macos, "SYSTEMS": step["env"]["SYSTEMS"],
-                       "GITHUB_OUTPUT": str(output)}.items():
-        monkeypatch.setenv(key, value)
-    exec(step["run"], {"__name__": "shard_plan"})  # noqa: S102 - the workflow's own step, as written
-    facts = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-    return json.loads(facts["legs"]), facts["systems"], json.loads(facts["persist"])
 
 
 def _triggered(workflow, event, ref):
@@ -144,7 +93,8 @@ def test_ordinary_matrix_requires_admitted_manual_or_tag_event(monkeypatch, tmp_
     assert WORKFLOW["jobs"]["journal-persist"]["needs"] == "shard-plan"
     assert WORKFLOW["jobs"]["journal-persist"]["strategy"]["matrix"] == {"os": "${{ fromJSON(needs.shard-plan.outputs.persist) }}"}
     assert "shard-plan" in WORKFLOW["jobs"]["full-test"]["needs"]
-    rows, systems, persist = _plan(monkeypatch, tmp_path, scope=scope, macos=macos) if admitted else ([], "", [])
+    rows, systems, persist = (desktop_plan(WORKFLOW, monkeypatch, tmp_path, scope=scope, macos=macos)
+                              if admitted else ([], "", []))
     actual = [row["os"] for row in rows]
     assert sorted(set(actual)) == sorted(platforms)
     # Every OS runs whole-file duration shards 1..N; macOS stays within the free plan's five slots.
@@ -193,23 +143,21 @@ def test_additional_pre_tag_checks_require_manual_dispatch(name, event, ref, exp
     assert admitted is expected
 
 
-def test_dormant_pr_predicates_keep_checkout_and_base_evidence_secret_free():
+def test_quick_test_reads_its_checkout_and_its_size_base_without_secrets():
     triggers = WORKFLOW.get("on") or WORKFLOW[True]  # PyYAML's YAML 1.1 spelling of "on".
     assert "pull_request" not in triggers
     assert "pull_request_target" not in triggers
     assert WORKFLOW["permissions"] == {"contents": "read"}
     job = WORKFLOW["jobs"]["quick-test"]
     assert "secrets." not in json.dumps(job)
-    # The book-growth exception reads PR label events and the accepted-failure check reads
-    # issue label events, without any write grant.
-    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "issues": "read"}
+    # The accepted-failure check reads issue label events, without any write grant.
+    assert job["permissions"] == {"contents": "read", "issues": "read"}
     checkout = job["steps"][0]
     assert checkout["uses"] == "actions/checkout@v4"
-    assert checkout["with"] == {"fetch-depth": 0}  # Default PR checkout tests the merge ref.
+    assert checkout["with"] == {"fetch-depth": 0}
     base = next(step["env"]["OURO_SIZE_RATCHET_BASE_REF"] for step in job["steps"]
                 if "OURO_SIZE_RATCHET_BASE_REF" in step.get("env", {}))
-    assert _value(base, event="pull_request", ref="refs/pull/42/merge", base="ouroboros") == "pr-base"
-    assert _value(base, event="push", ref="refs/heads/ouroboros-stable") == "previous-tip"
+    assert _value(base, event="push", ref="refs/tags/v7.7.0") == "previous-tip"
 
 
 # This workflow carries no schedule (owner, 2026-10-05): an event bearing any
@@ -289,6 +237,33 @@ def test_every_run_attempt_has_its_own_group_and_cancels_nothing(event, attempt,
     facts = {"event": event, "ref": "refs/heads/candidate", "attempt": attempt}
     assert _value(concurrency["group"], **facts) == group
     assert concurrency["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("ref,push_pays", [
+    ("refs/heads/candidate", False), ("refs/heads/ouroboros", False),
+    ("refs/heads/ouroboros-stable", True), ("refs/tags/v7.7.0", True),
+])
+def test_the_paid_engine_lane_obeys_the_tick_of_a_manual_run_and_the_ref_of_a_push(ref, push_pays):
+    """A manual run on Stable or on a release tag pays only for a ticked box, though a push there pays by itself."""
+    paid = ENGINE_GATE["jobs"]["live"]["if"]
+    for tick in (True, False):
+        assert bool(_value(paid, event="workflow_dispatch", ref=ref, run_live_lane=tick)) is tick
+    assert bool(_value(paid, event="push", ref=ref)) is push_pays and (_triggered(ENGINE_GATE, "push", ref) or not push_pays)
+    assert not _value(paid, event="pull_request", ref="refs/pull/42/merge", base="ouroboros")
+
+
+@pytest.mark.parametrize("event,ref,group,replaced", [
+    ("workflow_dispatch", "refs/heads/ouroboros", "77", False),
+    ("workflow_dispatch", "refs/tags/v7.7.0", "77", False),
+    ("push", "refs/heads/ouroboros", "refs/heads/ouroboros", False),
+    ("pull_request", "refs/pull/42/merge", "refs/pull/42/merge", True),
+])
+def test_a_started_engine_check_is_cut_only_by_a_newer_run_of_its_pull_request(event, ref, group, replaced):
+    """A manual run has a group of its own, so no push and no other manual run meets it. Older copies of the workflow
+    cancel in the group they knew, so the name differs from theirs."""
+    prefix, own = ENGINE_GATE["concurrency"]["group"].split("$", 1)
+    assert prefix not in ("", "claudexor-gate-") and str(_value("$" + own, event=event, ref=ref)) == group
+    assert _value(ENGINE_GATE["concurrency"]["cancel-in-progress"], event=event, ref=ref) is replaced
 
 
 def test_manual_and_tag_desktop_matrix_remains_available_to_forks():

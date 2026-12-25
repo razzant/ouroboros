@@ -140,18 +140,19 @@ def story_text(facts: Mapping[str, Any]) -> str:
 def owner_words_text(task: Mapping[str, Any], *, session: bool) -> str:
     """How many rows of my human's words the work carries by value: never a reply target (another author's words)
     nor a press or card input without words (their act, carried as such). A session's work order carries its rows,
-    one per identity
-    (``subagent_work_order.work_order_owner_rows``); a native child reads its room's, origin and marked rows at
-    its own start, so those are named as read there."""
+    one per identity (``subagent_work_order.work_order_owner_rows``), and names what its scheduling could not read;
+    a native child reads its room's, origin and marked rows at its own start, so those are named as read there."""
     from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_PRESS, REPLY_TARGET, task_governing_words
-    from ouroboros.subagent_work_order import work_order_owner_rows
+    from ouroboros.subagent_work_order import work_order_owner_rows, work_order_room_words
 
-    carried = work_order_owner_rows(task) if session else (task_governing_words(task)[0], "", True)
+    carried = work_order_owner_rows(task) if session else (task_governing_words(task)[0], "")
     rows = [row for row in (carried or ([],))[0] if isinstance(row, Mapping)
             and row.get("source") not in (REPLY_TARGET, OWNER_PRESS, OWNER_CARD_INPUT)]
     told = (_plural(len(rows), "row") + " by value") if rows else (
         "none by value" if carried is not None else "none: declared inputs omit them")
-    return told + ("" if session else "; room, origin and marked rows read at its start")
+    if not session:
+        return told + "; room, origin and marked rows read at its start"
+    return told + ("; some could not be read now: its work order names them" if work_order_room_words(task, gaps=True) else "")
 
 
 def note_gaps(named: Any) -> List[str]:

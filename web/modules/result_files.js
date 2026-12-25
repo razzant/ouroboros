@@ -7,12 +7,14 @@ import { escapeHtmlAttr, escapeHtmlText as escapeHtml } from './utils.js';
 import { formatBytes, number } from './storage_format.js';
 
 const RESULT_FILE_ROWS = 8;
-const FOLDER_TOOLTIP_PATHS = 20;
+const FOLDER_LIST_PATHS = 20;
 const EARLIER_CAPTURE_GAP = 'The earlier capture could not be linked to this run. The shared folder was not captured again. Earlier files may be incomplete.';
-const RETIRED_CAPTURE_GAP = 'The workspace capture is unavailable.';
-const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, RETIRED_CAPTURE_GAP,
+const TYPED_CAPTURE_GAPS = { retired_source: 'The workspace capture is unavailable.',
+    not_saved_at_stop: 'The changes in the task\'s folder could not be saved when it was stopped.' };
+const CAPTURE_GAPS = new Set([EARLIER_CAPTURE_GAP, ...Object.values(TYPED_CAPTURE_GAPS),
     'The task\'s execution files are no longer available. The shared folder was not captured again.',
-    'The shared folder was not captured again.']);
+    'The shared folder was not captured again.',
+    'The task was stopped while a session could still be writing in its folder, so the changes are not in the result. They are still in the folder.']);
 const FILE_NOTES = new Set(['ready', 'missing', 'failed', 'unavailable', 'download unavailable', 'released', 'checked on download', 'unverified']);
 
 // Display the original bytes as \xNN, not the renderer's replacement glyph.
@@ -54,7 +56,7 @@ function folderArchive(taskId, name, archives) {
 
 /**
  * A root file stays one row; every nested tree is one folder record (name, file count,
- * size, member paths in its tooltip). Files from earlier captures can be opened by exact
+ * size, member paths that open under its row). Files from earlier captures can be opened by exact
  * recorded address from that folder. A stat-only listing says `unverified`. A folder
  * offers its `.zip` only where the host's `artifact_archives` calls it available, with the
  * host's member count/size and `excluded` rows; a folder the host refuses says `no
@@ -118,15 +120,20 @@ export function syncResultFilesItem(record, detail) {
     if (!record || !isTerminalTaskDetail(detail)) return false;
     const records = Array.isArray(detail.artifacts) ? detail.artifacts : null;
     const captureStatus = detail.workspace_capture?.status || detail.artifact_status;
-    const retired = detail.workspace_capture_gap === 'retired_source';
-    const gap = captureStatus === 'missing' && !detail.workspace_capture?.manifest
-        && (retired || records?.some((row) => row?.kind === 'workspace_capture_history'));
+    const typedGap = TYPED_CAPTURE_GAPS[detail.workspace_capture_gap];
+    const gap = detail.workspace_capture_gap === 'not_saved_at_stop'
+        || (captureStatus === 'missing' && !detail.workspace_capture?.manifest
+            && (typedGap || records?.some((row) => row?.kind === 'workspace_capture_history')));
     if (!records && !detail.wrap_up_document && !gap) return false;
     let view = projectResultArtifacts(record.groupId, records, detail.artifact_archives, detail.wrap_up_document);
     if (gap) {
         view ??= { files: [], folders: [], fileCount: 0 };
         view.captureGap = (typeof detail.artifact_error === 'string' && detail.artifact_error.trim())
-            || (retired ? RETIRED_CAPTURE_GAP : EARLIER_CAPTURE_GAP);
+            || typedGap || EARLIER_CAPTURE_GAP;
+    }
+    const manifest = view && records?.find((row) => row?.kind === 'workspace_patch_manifest');
+    if (Array.isArray(manifest?.left_out) && manifest.left_out.length) {
+        view.leftOut = { rows: manifest.left_out, total: Number(manifest.left_out_total) || manifest.left_out.length };
     }
     const key = `files|${record.groupId}`;
     const index = record.items.findIndex((item) => item.dedupeKey === key);
@@ -152,11 +159,6 @@ function fileCountText(count, more = false) {
 }
 const metaTail = (parts) => parts.filter(Boolean).map((part) => ` · ${escapeHtml(part)}`).join('');
 
-function folderTooltip(folder) {
-    const shown = folder.relpaths.slice(0, FOLDER_TOOLTIP_PATHS);
-    const more = folder.relpaths.length - shown.length;
-    return shown.map(artifactNameText).join('\n') + (more > 0 ? `\n${fmt('… {count} more', { count: number(more) })}` : '');
-}
 
 function fileHtml(file) {
     const label = escapeHtml(artifactNameText(file.relpath || file.name));
@@ -168,10 +170,43 @@ function fileHtml(file) {
 
 const fileRow = (html) => `<span class="md-li">• ${html}</span>`;
 
+// A folder's row opens the list of its files with a tap, on a phone too.
+function folderHtml(folder, line) {
+    const shown = folder.relpaths.slice(0, FOLDER_LIST_PATHS).map((path) => fileRow(escapeHtml(artifactNameText(path))));
+    const more = folder.relpaths.length - shown.length;
+    if (more > 0) shown.push(`<span class="md-li">${escapeHtml(fmt('… {count} more', { count: number(more) }))}</span>`);
+    return `<details class="ui-disclosure md-li"><summary><span>${line}</span></summary><div>${shown.join('')}</div></details>`;
+}
+
 function earlierFilesHtml(files) {
     if (!files) return '';
     return `<details class="ui-disclosure md-li"><summary>${escapeHtml(tx('Files from earlier captures'))}</summary>`
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
+}
+
+// The capture's own names of its kinds, in a person's words; any other reason is shown as the host wrote it.
+const LEFT_OUT_REASONS = new Map([
+    ['dotenv secret', 'may hold passwords or keys'],
+    ['private key material (PEM private-key header)', 'holds a private key'],
+    ['junk artifact', 'named like a temporary or system file'],
+    ['incidental lockfile: no matching changed manifest found', 'a lock file, and no change of its project file was found'],
+    ['a folder with a Git repository of its own: no patch carries it', 'a folder with a Git repository of its own'],
+    ['a link to a folder: this patch does not carry it', 'a link to a folder'],
+    ['gone or unreadable when the patch was made', 'gone or unreadable when the result was saved'],
+    ['same workspace entry as a recovery-only path', 'another name of a file that was kept separately'],
+]);
+
+// Files of this task that the host left out of its result by its rules; a tap opens the reasons, on a phone too.
+function leftOutHtml({ rows, total }) {
+    const name = (row) => artifactNameText(String(row.path)) + (row.files ? ` (${fileCountText(row.files)})` : '');
+    const names = rows.slice(0, RESULT_FILE_ROWS).map(name);
+    const more = total - names.length;
+    if (more > 0) names.push(fmt('… {count} more', { count: number(more) }));
+    const why = (reason) => (LEFT_OUT_REASONS.has(reason) ? tx(LEFT_OUT_REASONS.get(reason)) : reason);
+    const reasons = rows.map((row) => fileRow(escapeHtml(`${name(row)}: ${why(row.reason)}`)));
+    return `<details class="ui-disclosure md-li"><summary>${escapeHtml(
+        fmt('Not included in the result: {names}', { names: names.join(', ') }))}</summary><div>${reasons.join('')}`
+        + `<span class="md-li">${escapeHtml(tx('Leaving a file out of the result does not delete it from the folder.'))}</span></div></details>`;
 }
 
 // Saved work and earlier captures that explain a gap stay reachable ahead of the ordinary file preview.
@@ -190,8 +225,7 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
         ...view.folders.map((folder) => ({
             files: folder.fileCount,
             historical: Boolean(folder.earlierFiles),
-            html: fileRow(`<span title="${escapeHtmlAttr(folderTooltip(folder))}">`
-                + (folder.archive?.available
+            html: folderHtml(folder, (folder.archive?.available
                     ? `<a class="md-link" href="${escapeHtmlAttr(folder.archive.url)}" download="${escapeHtmlAttr(folder.archive.name)}">${escapeHtml(artifactNameText(folder.name))}/</a>`
                     : `${escapeHtml(artifactNameText(folder.name))}/`)
                 + metaTail(folder.archive?.available
@@ -199,15 +233,15 @@ function resultArtifactsHtml(view, limit = RESULT_FILE_ROWS) {
                         folder.archive.excluded ? fmt('{count} not archived', { count: number(folder.archive.excluded), n: folder.archive.excluded }) : '']
                     : [tx('folder'), fileCountText(folder.fileCount), artifactBytes(folder.bytes),
                         folder.unavailableCount ? fmt('{count} unavailable', { count: number(folder.unavailableCount), n: folder.unavailableCount }) : '',
-                        folder.archive ? tx('no archive') : ''])
-                + '</span>') + earlierFilesHtml(folder.earlierFiles),
+                        folder.archive ? tx('no archive') : ''])) + earlierFilesHtml(folder.earlierFiles),
         })),
     ];
     const earlier = view.captureGap ? rows.filter((row) => row.historical) : [];
     const ordinary = view.captureGap ? rows.filter((row) => !row.historical) : rows;
     const hidden = ordinary.slice(limit).reduce((sum, row) => sum + row.files, 0);
     return gap + saved + [...earlier, ...ordinary.slice(0, limit)].map((row) => row.html).join('')
-        + (hidden ? `<span class="md-li">${escapeHtml(fileCountText(hidden, true))}</span>` : '');
+        + (hidden ? `<span class="md-li">${escapeHtml(fileCountText(hidden, true))}</span>` : '')
+        + (view.leftOut ? leftOutHtml(view.leftOut) : '');
 }
 
 /** The timeline markup of a Files item (`item.resultArtifacts`, see `syncResultFilesItem`). */

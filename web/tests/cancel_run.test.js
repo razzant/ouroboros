@@ -12,6 +12,7 @@ import {
 } from '../modules/log_events.js';
 import { isTerminalTaskPhase, rootProgressSummary, withTaskCostMeta } from '../modules/chat_activity.js';
 import * as settledCard from '../modules/settled_card.js';
+import { fmt } from '../modules/i18n.js';
 import { cancelRunEligibility } from '../modules/task_control_menu.js';
 import { captureLiveCardPhaseState, markCancelPending, restoreLiveCardPhaseState } from '../modules/task_phase_chip.js';
 import { ElementStub, TextStub } from './chat_dom_fixture.js';
@@ -79,15 +80,17 @@ test('cancellation wins over failure-shaped teardown side facts', () => {
     }), 'cancelled');
 });
 
-test('non-cancelled severities are unchanged', () => {
+test('a cut-off work reads Stopped like a cancelled one, a rejected result stays an error', () => {
     assert.equal(taskOutcomeSeverity({ status: 'done' }), 'done');
-    assert.equal(taskOutcomeSeverity({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'error');
+    assert.equal(taskOutcomeSeverity({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'cancelled');
+    assert.equal(taskOutcomeSeverity({ outcome_axes: { lifecycle: { status: 'failed' }, review: { status: 'fail' } } }), 'error');
     assert.equal(taskOutcomeSeverity({ outcome_axes: { execution: { status: 'degraded' } } }), 'warn');
 });
 
 test('taskTerminalPhase maps every severity to its card phase', () => {
     assert.equal(taskTerminalPhase({ status: 'cancelled' }), 'cancelled');
-    assert.equal(taskTerminalPhase({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'error');
+    assert.equal(taskTerminalPhase({ outcome_axes: { lifecycle: { status: 'failed' } } }), 'cancelled');
+    assert.equal(taskTerminalPhase({ outcome_axes: { review: { status: 'fail' } } }), 'error');
     assert.equal(taskTerminalPhase({ outcome_axes: { execution: { status: 'degraded' } } }), 'warn');
     assert.equal(taskTerminalPhase({ status: 'done' }), 'done');
 });
@@ -164,7 +167,7 @@ test('both cancel surfaces report a refused cancellation', () => {
     // ...and Activity no longer swallows a refused cancel (503) as a no-op click,
     // while keeping the documented 404 completion race graceful.
     assert.match(activity, /exc\?\.status !== 404/);
-    assert.match(activity, /catch \(exc\)[\s\S]{0,400}showToast\(`Action failed/);
+    assert.match(activity, /catch \(exc\)[\s\S]{0,400}showToast\(fmt\('Action failed: \{error\}'/);
 });
 
 const chat = readFileSync(new URL('../modules/chat.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -283,7 +286,7 @@ test('every Stop answer reconciles through the one helper; a refused one keeps i
         const stored = { status: 'running' };
         const calls = [], writes = [];
         const cancel = cardHandlers(['cancelRunFromCard'], {
-            ...settledCard, cancelableTaskIds: new Map(), currentActivity: () => undefined, taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
+            ...settledCard, fmt, cancelableTaskIds: new Map(), currentActivity: () => undefined, taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
             captureLiveCardPhaseState, restoreLiveCardPhaseState,
             withStableViewport: (write) => writes.push(write()),
             markLiveCardCancelPending: () => { record.cancelPendingPolicy = 'immediate'; },
@@ -310,7 +313,7 @@ test('a Stop that found no active task retires the attempt its read names; other
         const record = { groupId: 'r', cardAttempt: null, controlEpisode: {}, cancelRunBtn: { disabled: false } };
         assert.equal(grantStop(grants, record, 'r', undefined), true, 'a marker that named no attempt');
         const cancel = cardHandlers(['revokeManagedTaskCancelAuthority', 'cancelRunFromCard'], {
-            ...settledCard, taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
+            ...settledCard, fmt, taskKey, taskCancelPending, ACTION_FINALIZE: 'soft', liveCardRecords: new Map([['r', record]]),
             revokeStop, cancelableTaskIds: grants, currentActivity: () => undefined, syncCancelRunButton: () => false,
             captureLiveCardPhaseState, restoreLiveCardPhaseState, withStableViewport: (write) => write(),
             markLiveCardCancelPending: () => { record.cancelPendingPolicy = 'immediate'; },

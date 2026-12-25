@@ -59,26 +59,11 @@ import os
 import pathlib
 from typing import Any, Dict, Iterable, List, Optional
 
+from ouroboros.process_containment import pid_is_zombie
+
 log = logging.getLogger(__name__)
 
 WITNESS_SET = "local_custody_witnesses"  # legacy rows only: read and discharged, never written
-
-
-def _exited_unreaped(pid: int) -> bool:
-    """A zombie: exited, only its parent has not reaped it. macOS answers from the kernel
-    record the birth read already uses (``process_identity.process_zombie``), never a ``ps``
-    spawn; elsewhere ``process_containment``. An unreadable state proves nothing."""
-    from ouroboros.process_identity import process_zombie
-
-    known = process_zombie(pid)
-    if known is not None:
-        return known
-    try:
-        from ouroboros.process_containment import pid_is_zombie
-
-        return pid_is_zombie(pid)
-    except Exception:
-        return False
 
 
 def _this_session(proof: Dict[str, Any]) -> bool:
@@ -110,7 +95,7 @@ def owner_ended(pid: Any, birth: Any, proof: Any = None) -> bool:
         return False
     if pid == os.getpid() and custody:
         return not _this_session(proof)
-    if pid != os.getpid() and (pid_provably_gone(pid) or _exited_unreaped(pid)):
+    if pid != os.getpid() and (pid_provably_gone(pid) or pid_is_zombie(pid)):
         return True
     if kernel and different_birth(process_kernel_birth(pid) or "", kernel):
         return True
@@ -138,7 +123,7 @@ def owner_live(pid: Any, birth: Any, proof: Any = None) -> bool:
         return False
     if pid == os.getpid():
         return _this_session(proof)
-    if pid_provably_gone(pid) or _exited_unreaped(pid):
+    if pid_provably_gone(pid) or pid_is_zombie(pid):
         return False
     kernel = birth_identity(str(proof.get("kernel_birth") or ""))
     if kernel:
@@ -198,7 +183,7 @@ def unbound_owner_ended(pid: Any, proof: Any) -> bool:
     if pid == os.getpid():
         return bool(proof.get("session")) and not _this_session(proof)
     kernel = str(proof.get("kernel_birth") or "")
-    return (pid_provably_gone(pid) or _exited_unreaped(pid)
+    return (pid_provably_gone(pid) or pid_is_zombie(pid)
             or bool(kernel) and different_birth(process_kernel_birth(pid) or "", kernel))
 
 

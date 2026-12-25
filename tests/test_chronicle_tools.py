@@ -25,7 +25,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_fold_receipt import ACTING, CLOSE, UNMARKED
 from ouroboros.tool_capabilities import tool_result_limit
 from ouroboros.tools.chronicle import (
-    _chronicle_write, _memory_mark, _memory_read, check_quotes, host_stamp, page_covers,
+    _chronicle_write, _memory_mark, _memory_read, _quote_resolver, check_quotes, host_stamp, page_covers,
 )
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
@@ -81,6 +81,11 @@ def write(ctx, **args) -> dict:
     return json.loads(_chronicle_write(ctx, **args))
 
 
+def one(row) -> dict:
+    """A page's covers over one row, named as told when it is my human's: otherwise it stays open."""
+    return {"covers": {"from": addr(row), "to": addr(row)}, "told": [addr(row)] if row["direction"] == "in" else None}
+
+
 def snapshot(root: pathlib.Path) -> dict:
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(root.rglob("*")) if p.is_file()}
@@ -115,7 +120,7 @@ def test_range_page_publishes_its_room_rows_as_a_set_with_stamp_and_source_facts
     write_task_result(tmp_path, "taskA001", "failed", result="The build is red.")
     ctx = ctx_for(tmp_path)
     reply = write(ctx, kind="page", text="I found the build red; the reviewers rejected my fix.",
-                  covers={"from": addr(rows[0]), "to": addr(rows[3])})
+                  covers={"from": addr(rows[0]), "to": addr(rows[3])}, told=[addr(rows[0])])
     assert reply["ok"] and reply["reason"] == "saved" and reply["kind"] == "page" and reply["room_id"] == "1"
     assert reply["sequence"] == reply["room_head"] and reply["rows"] == 3
     assert reply["first"] == addr(rows[0]) and reply["last"] == addr(rows[3])
@@ -163,21 +168,23 @@ def test_task_page_takes_task_rows_and_bound_owner_words_and_leaves_an_interleav
     ctx = ctx_for(tmp_path)
     covered = page_covers(tmp_path, "1", task_ids=["taskA001"])
     assert [row for _address, row in covered["rows"]] == [rows[0], rows[3], rows[5]]
-    first = write(ctx, kind="page", text="I fixed the login; my child reported.", covers={"task_ids": ["taskA001"]})
+    first = write(ctx, kind="page", text="I fixed the login; my child reported.", covers={"task_ids": ["taskA001"]},
+                  told=[addr(ask_a)])
     assert first["ok"] and first["rows"] == 3
     assert first["coverage_facts"]["by_author"] == {"child": 1, "human": 1, "ouroboros": 1}
     # The interleaved task's page passes: its rows were never sealed by the first page.
-    second = write(ctx, kind="page", text="I drafted the release note.", covers={"task_ids": ["taskB001"]})
+    second = write(ctx, kind="page", text="I drafted the release note.", covers={"task_ids": ["taskB001"]}, told=[addr(ask_b)])
     assert second["ok"] and second["rows"] == 2  # promote annotation binds the owner's words
     # A page's receipt: what it covers by room and the works among its rows, its own words beside its rows' own words.
     assert second["effect"] == "\n".join(["this page covers rows by room: 1 (2); 0 notes; 1 work among its rows",
                                           "the page's own words: 8 tokens; its 2 rows' own words: 12 tokens",
+                                          "my human's messages: 0 quoted whole, 1 named as told",
                                           UNMARKED, CLOSE])  # written outside a sealed request: no lead mark
     sealed = ChronicleStore(tmp_path).sealed_row_refs("1")
     assert sha(unbound) not in sealed and sha(ask_a) in sealed and sha(ask_b) in sealed
     # A range over rows the task pages hold is refused with their ids, never their text.
-    again = json.loads(_chronicle_write(ctx, kind="page", text="dup", covers={"from": addr(rows[0]),
-                                                                              "to": addr(rows[1])}))
+    again = json.loads(_chronicle_write(ctx, kind="page", text="dup", covers={"from": addr(rows[0]), "to": addr(rows[1])},
+                                        told=[addr(ask_a), addr(ask_b)]))
     assert again["ok"] is False and again["reason"] == "already_sealed"
     assert again["conflict_ids"] == [first["node_id"], second["node_id"]]
     assert "login" not in json.dumps(again).lower()
@@ -218,7 +225,7 @@ def test_task_page_keeps_legacy_zero_stamp_owner_in_its_room(tmp_path, carrier):
     assert picked["rows"] == [(a, row) for a, row, _pos in whole]
     assert picked["covers"]["stream_span"] == [whole[0][2], whole[-1][2]]
     page = write(ctx_for(tmp_path), kind="page", text="The task's original words and steps.",
-                 covers={"task_ids": [task]})
+                 covers={"task_ids": [task]}, told=[addr(owners[0])])
     assert page["ok"], page
     assert ChronicleStore(tmp_path).get(page["node_id"])["covers"]["rows"] == expected
 
@@ -234,7 +241,7 @@ def test_a_task_page_after_a_sweep_takes_its_rows_still_open_and_a_sealed_task_i
     ])
     ctx, store = ctx_for(tmp_path), ChronicleStore(tmp_path)
     store.ensure_activated()
-    sweep = write(ctx, kind="page", text="The morning so far.", covers={"to": addr(rows[2])})
+    sweep = write(ctx, kind="page", text="The morning so far.", covers={"to": addr(rows[2])}, told=[addr(rows[0])])
     assert sweep["ok"] and sweep["rows"] == 3
     late = write(ctx, kind="page", text="I finished the audit.", covers={"task_ids": ["taskA001"]})
     assert late["ok"] and late["rows"] == 1 and store.get(late["node_id"])["covers"]["rows"] == [sha(rows[3])]
@@ -253,16 +260,18 @@ def test_stale_expected_sequence_returns_the_head_and_ids_without_text_and_a_cur
     assert other["ok"] and other["room_head"] == other["sequence"]
     stale = json.loads(_chronicle_write(ctx, kind="page", text="based on an old head",
                                         covers={"from": addr(rows[0]), "to": addr(rows[1])},
-                                        expected_sequence=head))
+                                        told=[addr(rows[0]), addr(rows[1])], expected_sequence=head))
     assert stale["ok"] is False and stale["reason"] == "revision_conflict"
     assert stale["current_head"] == other["sequence"] and stale["conflict_ids"] == [other["node_id"]]
     assert "SECRET-NOTE-TEXT" not in json.dumps(stale)
     assert ChronicleStore(tmp_path).records("1", kinds=["page"]) == []
     fresh = write(ctx, kind="page", text="based on the current head",
-                  covers={"from": addr(rows[0]), "to": addr(rows[1])}, expected_sequence=other["sequence"])
+                  covers={"from": addr(rows[0]), "to": addr(rows[1])}, told=[addr(rows[0]), addr(rows[1])],
+                  expected_sequence=other["sequence"])
     assert fresh["ok"] and fresh["sequence"] == fresh["room_head"] > other["sequence"]
     # Without expected_sequence a page of another arc is not held back by the head.
-    free = write(ctx, kind="page", text="another arc", covers={"from": addr(rows[2]), "to": addr(rows[3])})
+    free = write(ctx, kind="page", text="another arc", covers={"from": addr(rows[2]), "to": addr(rows[3])},
+                 told=[addr(rows[2]), addr(rows[3])])
     assert free["ok"]
 
 
@@ -341,7 +350,7 @@ def test_a_page_up_to_an_address_seals_exactly_the_rooms_open_rows_to_it(tmp_pat
     shas = {pos: address["row_sha256"] for address, _row, pos in chat_chain.iter_rows(tmp_path)}
     open_main = lambda: [pos for _address, _meta, pos in mi.open_room_rows(tmp_path, "1")]  # noqa: E731
     assert open_main() == [10, 11, 12, 15, 16, 18, 19]  # the transport's row 15 is Main's too; 17 is the hidden chat's
-    first = write(ctx, kind="page", text="The morning began.", covers={"to": at[12]})
+    first = write(ctx, kind="page", text="The morning began.", covers={"to": at[12]}, told=[at[11]])
     assert first["ok"] and first["rows"] == 3 and (first["first"], first["last"]) == (at[10], at[12])
     page = store.get(first["node_id"])
     assert page["covers"]["rows"] == [shas[10], shas[11], shas[12]]  # not 0, 1 or 5 of the era before the frontier
@@ -354,7 +363,7 @@ def test_a_page_up_to_an_address_seals_exactly_the_rooms_open_rows_to_it(tmp_pat
     by_task = write(ctx, kind="page", text="What I sent the transport.", covers={"task_ids": ["t3"]})
     tasks = store.get(by_task["node_id"])["covers"]
     assert by_task["ok"] and (tasks["rows"], tasks["mode"]) == ([shas[15]], "tasks") and open_main() == [16, 18, 19, 20]
-    second = write(ctx, kind="page", text="The rest of the morning.", covers={"to": at[19]})
+    second = write(ctx, kind="page", text="The rest of the morning.", covers={"to": at[19]}, told=[at[19]])
     assert second["ok"] and second["rows"] == 3 and (second["first"], second["last"]) == (at[16], at[19])
     assert store.get(second["node_id"])["covers"]["rows"] == [shas[16], shas[18], shas[19]] and open_main() == [20]
     # Nothing open up to an address already sealed: no page, and the head does not move.
@@ -364,7 +373,7 @@ def test_a_page_up_to_an_address_seals_exactly_the_rooms_open_rows_to_it(tmp_pat
     # {from, to} still seals the named range and refuses what a page already holds; both forms at once are refused.
     again = write(ctx, kind="page", text="dup", covers={"from": at[15], "to": at[16]})
     assert again["ok"] is False and again["reason"] == "already_sealed"
-    late = write(ctx, kind="page", text="the late word", covers={"from": at[20], "to": at[20]})
+    late = write(ctx, kind="page", text="the late word", covers={"from": at[20], "to": at[20]}, told=[at[20]])
     assert late["rows"] == 1 and store.get(late["node_id"])["covers"]["mode"] == "range" and open_main() == []
     assert "not both" in _chronicle_write(ctx, kind="page", text="x", covers={"to": at[20], "task_ids": ["t2"]})
 
@@ -391,7 +400,7 @@ def test_a_page_without_covers_refuses_unwritten_and_names_the_reader_of_real_ad
     printed = re.findall(rf"row:{side}@[^\s;\]]+#[0-9a-f]{{12}}", _memory_read(ctx, room_id=str(side), rows=True))
     assert printed == [addr(row) for row in rows]
     page = write(ctx, kind="page", room_id=str(side), text="The nightly build passed.",
-                 covers={"from": printed[0], "to": printed[1]})
+                 covers={"from": printed[0], "to": printed[1]}, told=[printed[0]])
     assert page["ok"] and page["rows"] == 2 and (page["first"], page["last"]) == (printed[0], printed[1])
     assert store.get(page["node_id"])["covers"]["rows"] == [sha(rows[0]), sha(rows[1])]
     assert [a["row_sha256"] for a, _m, _p in mi.open_room_rows(tmp_path, str(side))] == [sha(rows[2])]
@@ -487,7 +496,7 @@ def test_part_correction_and_decision_go_through_the_store_rules(tmp_path):
 def test_room_read_is_text_with_the_head_line_and_one_header_per_record(tmp_path):
     rows = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "owner words"}])
     ctx = ctx_for(tmp_path)
-    page = write(ctx, kind="page", text="PAGE TEXT\nsecond line", covers={"from": addr(rows[0]), "to": addr(rows[0])})
+    page = write(ctx, kind="page", text="PAGE TEXT\nsecond line", **one(rows[0]))
     mark = json.loads(_memory_mark(ctx, text="MARK TEXT", node_id=page["node_id"], quote="PAGE TEXT"))
     text = _memory_read(ctx)
     lines = text.split("\n")
@@ -527,7 +536,22 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     bounded = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(rows[1]), "to": addr(rows[2])})
     assert len(bounded.split("\n")) == 4
     missing = _memory_read(ctx_for(tmp_path), rows=True, **{"from": "row:1@" + ts(9) + "#" + "a" * 12})
-    assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing
+    assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing and "period={from, to}" in missing
+    wrong = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(rows[1])[:-12] + "a" * 12})
+    assert "TOOL_ARG_ERROR" in wrong and "row_mismatch" in wrong and addr(rows[1]) not in wrong  # it may be another room's
+    for period in ({"date_from": ts(4)}, {"from": ts(4), "until": ts(4)}):  # chat_history's names, or a made-up one
+        refused = _memory_read(ctx_for(tmp_path), rows=True, period=period)
+        assert "TOOL_ARG_ERROR" in refused and f"it takes no {[*period][-1]}" in refused and "message" not in refused
+    # A bound, a period or a task asks for rows without rows=true; blank fillers still read the room's records.
+    assert _memory_read(ctx_for(tmp_path), **{"from": addr(rows[1]), "to": addr(rows[2])}) == bounded
+    dated = _memory_read(ctx_for(tmp_path), period={"from": ts(4), "to": ts(5)})
+    assert dated == _memory_read(ctx_for(tmp_path), rows=True, period={"from": ts(4), "to": ts(5)}) and "; rows; period" in dated
+    records = _memory_read(ctx_for(tmp_path))
+    assert _memory_read(ctx_for(tmp_path), task_id=" ", period={"from": "", "to": " "}, **{"from": "", "to": ""}) == records
+    # An explicit false, another reading or a room that holds no rows stands, and the answer says so.
+    for other in ({"rows": False}, {"after_seq": 1}, {"room_id": "*"}, {"room_id": "legacy"}):
+        kept = _memory_read(ctx_for(tmp_path), period={"from": ts(4)}, **other)
+        assert kept.endswith("\nperiod ignored: only rows=true takes them") and "; rows" not in kept.split("\n")[0]
 
 
 @pytest.mark.parametrize("host_card", [False, True], ids=["task-card", "host-card"])
@@ -1160,18 +1184,16 @@ CHILD_META = {"delegation_role": "subagent", "parent_task_id": "root0001", "root
 
 
 def test_both_child_sets_read_write_knowledge_mark_and_draft_but_neither_writes_identity():
-    from ouroboros.tool_capabilities import (
-        ACTING_SUBAGENT_TOOL_NAMES, COGNITIVE_MEMORY_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-    )
+    from ouroboros.tool_capabilities import ACTING_SUBAGENT_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES
 
-    memory_names = COGNITIVE_MEMORY_TOOL_NAMES | {"chronicle_write"}
     child_memory = {"knowledge_read", "knowledge_list", "knowledge_write", "memory_read", "memory_mark", "chat_history",
                     "chronicle_write"}
+    memory_names = child_memory | {"update_identity", "update_world", "update_scratchpad"}
     # Parity: a read-only and an acting child hold the same memory tools; chat_history is new for acting.
     # chronicle_write publishes only the child's drafts (tests/test_child_chronicle_drafts.py).
     assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES & memory_names == child_memory
     assert ACTING_SUBAGENT_TOOL_NAMES & memory_names == child_memory
-    for name in ("update_identity", "update_scratchpad"):
+    for name in ("update_identity", "update_world", "update_scratchpad"):
         assert name not in LOCAL_READONLY_SUBAGENT_TOOL_NAMES and name not in ACTING_SUBAGENT_TOOL_NAMES
 
 
@@ -1330,15 +1352,18 @@ def test_withdrawing_a_page_restores_exact_open_words_and_discloses_the_account_
     original_refs = [entry[0]["row_sha256"] for entry in mi.open_room_rows(tmp_path, "1")]
     telling = "The first arc was ready for publication."
     if origin == "mind":
-        target = write(ctx, kind="page", text=telling, covers={"from": addr(rows[0]), "to": addr(rows[1])})["node_id"]
+        target = write(ctx, kind="page", text=telling, covers={"from": addr(rows[0]), "to": addr(rows[1])},
+                       told=[addr(rows[0])])["node_id"]
     else:
         draft = store.publish_page(room_id="1", text=telling, author=LIGHT,
                                    covers={"rows": [sha(row) for row in rows[:2]], "stream_span": [0, 1]},
-                                   metadata={"candidate": True} if origin == "candidate" else {})
+                                   metadata={"candidate": True} if origin == "candidate" else {},
+                                   quotes=[{"address": addr(rows[0]), "text": rows[0]["text"], "speaker": "human"}],
+                                   quote_resolver=_quote_resolver(tmp_path, {}))
         assert draft.ok
         target = draft.record["id"]
         assert write(ctx, kind="decision", target_id=target, accepted=True, reason="I adopt this draft")["ok"]
-    other = write(ctx, kind="page", text="A separate sealed matter.", covers={"from": addr(rows[2]), "to": addr(rows[2])})
+    other = write(ctx, kind="page", text="A separate sealed matter.", **one(rows[2]))
     account = write(ctx, kind="account", text="My unchanged account based on that arc.", sources=[target])
     selected = write(ctx, kind="selection", target_id=account["node_id"], replaces=[target], reason="My common account")
     assert other["ok"] and account["ok"] and selected["ok"]
@@ -1381,7 +1406,7 @@ def test_withdrawing_a_page_restores_exact_open_words_and_discloses_the_account_
 def test_tools_withdraw_the_part_before_its_page_and_keep_both_readable(tmp_path):
     ctx, store = ctx_for(tmp_path), ChronicleStore(tmp_path)
     row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep this source."}])[0]
-    page = write(ctx, kind="page", text="My page.", covers={"to": addr(row)})
+    page = write(ctx, kind="page", text="My page.", covers={"to": addr(row)}, told=[addr(row)])
     part = write(ctx, kind="part", text="My part.", member_ids=[page["node_id"]], expected_sequence=store.room_head("1"))
     assert page["ok"] and part["ok"]
     account = write(ctx, kind="account", text="My unchanged account of the part.", sources=[part["node_id"]])
@@ -1406,7 +1431,7 @@ def test_tools_withdraw_the_part_before_its_page_and_keep_both_readable(tmp_path
 def test_delegated_tools_cannot_withdraw_an_integrators_page(tmp_path, role):
     root = ctx_for(tmp_path)
     row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep my words."}])[0]
-    page = write(root, kind="page", text="My own page.", covers={"to": addr(row)})
+    page = write(root, kind="page", text="My own page.", covers={"to": addr(row)}, told=[addr(row)])
     meta = {"delegation_role": "subagent", "parent_task_id": "root0001", "root_task_id": "root0001"}
     if role == "nanny":
         meta["configured_subagent"] = {"route": {"kind": "agent_session"}}
@@ -1461,11 +1486,12 @@ def test_an_answer_row_can_only_supply_the_humans_entered_words(tmp_path, choice
     covers = {"from": address, "to": address}
     assert (label if choice == 0 else comment) in render_row_text(row)
     assert quote_words(row) == comment
-    refused = write(ctx_for(tmp_path), kind="page", text="I recorded the decision.", covers=covers, quotes=[cite])
+    refused = write(ctx_for(tmp_path), kind="page", text="I recorded the decision.", covers=covers, quotes=[cite],
+                    told=[address])
     assert refused["reason"] == "quote_mismatch"
     if comment:
         assert write(ctx_for(tmp_path), kind="page", text="The answer came with words.", covers=covers,
-                     quotes=[{**cite, "text": comment}])["ok"]
+                     quotes=[{**cite, "text": comment}], told=[address] if choice == 0 else None)["ok"]
 
 
 def test_a_late_answer_bubble_offers_only_the_comment_for_a_human_quote(tmp_path):
@@ -1531,7 +1557,7 @@ def test_a_pages_receipt_counts_the_distinct_works_of_its_rows_not_their_task_id
         {"chat_id": 1, "direction": "system", "ts": ts(5), "type": "task_summary", "task_id": "taskA001",
          "summary_kind": "host_task_facts", "status": "failed", "text": "Host facts for taskA001."}])
     reply = write(ctx_for(tmp_path), kind="page", text="I found the build red.",
-                  covers={"from": addr(rows[0]), "to": addr(rows[-1])})
+                  covers={"from": addr(rows[0]), "to": addr(rows[-1])}, told=[addr(rows[0])])
     assert reply["effect"].split("\n")[:2] == ["this page covers rows by room: 1 (4); 0 notes; 1 work among its rows",
                                                 "the page's own words: 6 tokens; its 4 rows' own words: 22 tokens"]
     assert not re.search(r"view|drew|itemized|capture", reply["effect"].replace(CLOSE, ""))  # no claim about the view
@@ -1574,7 +1600,7 @@ def test_a_parts_withdrawal_and_a_helpers_rejected_draft_part_name_the_members_t
     rows = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Matter {n}.", "client_message_id": f"c{n}"}
                            for n in range(1, 5)])
     ctx = ctx_for(tmp_path)
-    pages = [write(ctx, kind="page", text=f"Matter {n} done.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+    pages = [write(ctx, kind="page", text=f"Matter {n} done.", **one(r))["node_id"]
              for n, r in enumerate(rows)]
     store = ChronicleStore(tmp_path)
     mine = write(ctx, kind="part", text="Two matters.", member_ids=pages[:2], expected_sequence=store.room_head("1"))
@@ -1603,7 +1629,7 @@ def test_a_parts_receipt_states_its_members_lead_sentences_and_how_many_carry_no
     for n, row in enumerate(rows):
         texts.append(f"Matter {n} was settled on the second try. The first try lost the rows and the cache.")
         with calls.invocation_scope({} if n == 2 else {"chronicle_lead_rule": 1}):  # the third page is unmarked
-            pages.append(write(ctx, kind="page", text=texts[-1], covers={"from": addr(row), "to": addr(row)})["node_id"])
+            pages.append(write(ctx, kind="page", text=texts[-1], **one(row))["node_id"])
     lead = floor.view_tokens(mv.first_sentence(texts[0]))
     assert lead < floor.view_tokens(texts[0])
     store = ChronicleStore(tmp_path)
@@ -1615,7 +1641,7 @@ def test_a_parts_receipt_states_its_members_lead_sentences_and_how_many_carry_no
     # A corrected member's lead is its own opening, never the signed correction beside it (as the view draws it).
     row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(9), "text": "Gauge.", "client_message_id": "c9"}])[0]
     with calls.invocation_scope({"chronicle_lead_rule": 1}):
-        opening = write(ctx, kind="page", text="Recalibrated the gauge", covers={"from": addr(row), "to": addr(row)})
+        opening = write(ctx, kind="page", text="Recalibrated the gauge", **one(row))
     assert write(ctx, kind="correction", target_id=opening["node_id"], text="The reference weight was verified later.")["ok"]
     fixed = write(ctx, kind="part", text="The gauge.", member_ids=[opening["node_id"]], expected_sequence=store.room_head("1"))
     assert fixed["effect"].split("\n")[1].endswith(f"their lead sentences alone: "
@@ -1629,7 +1655,7 @@ def test_a_member_whose_lookup_fails_prints_size_not_read_never_zero(tmp_path, m
     rows = _room_rows(tmp_path)
     ctx = ctx_for(tmp_path)
     with calls.invocation_scope({"chronicle_lead_rule": 1}):  # marked: each has a lead sentence a lost read would hide
-        pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+        pages = [write(ctx, kind="page", text="Source words here.", **one(r))["node_id"]
                  for r in rows]
     real = ChronicleStore.get
     monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: None if ident == pages[0] else real(self, ident))
@@ -1674,7 +1700,7 @@ def test_a_source_that_is_a_decision_or_a_selection_is_measured_by_its_reason(tm
     from ouroboros.memory_floor import view_tokens
 
     ctx = ctx_for(tmp_path)
-    page, other = (write(ctx, kind="page", text="Told.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+    page, other = (write(ctx, kind="page", text="Told.", **one(r))["node_id"]
                    for r in _room_rows(tmp_path))
     reason = "I tell this matter again in a later page with the owner's correction beside it."
     decision = write(ctx, kind="decision", target_id=page, accepted=False, reason=reason)["node_id"]
@@ -1689,7 +1715,7 @@ def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tm
     from ouroboros import chronicle_store
 
     ctx = ctx_for(tmp_path)
-    pages = [write(ctx, kind="page", text="Source words here.", covers={"from": addr(r), "to": addr(r)})["node_id"]
+    pages = [write(ctx, kind="page", text="Source words here.", **one(r))["node_id"]
              for r in _room_rows(tmp_path)]
     captures, real = [], chronicle_store.capture
     monkeypatch.setattr(chronicle_store, "capture", lambda *a, **k: (captures.append(1), real(*a, **k))[1])
@@ -1700,13 +1726,13 @@ def test_member_reads_look_records_up_by_id_and_never_capture_the_whole_index(tm
 
 
 @pytest.mark.parametrize("kind, marked", [("page", False), ("page", True), ("part", False), ("part", True),
-                                          ("account", False), ("decision", False)])
+                                          ("account", False), ("account", True), ("decision", False)])
 def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_record(tmp_path, monkeypatch, kind, marked):
     from ouroboros import memory_fold_receipt as fr, tool_call_log as calls
 
     rows = _room_rows(tmp_path)
     ctx = ctx_for(tmp_path)
-    page = write(ctx, kind="page", text="A page.", covers={"from": addr(rows[0]), "to": addr(rows[0])})["node_id"]
+    page = write(ctx, kind="page", text="A page.", **one(rows[0]))["node_id"]
     head = ChronicleStore(tmp_path).room_head("1")
     if kind == "page":
         monkeypatch.setattr(fr, "_own_size", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
@@ -1723,13 +1749,13 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
         monkeypatch.setattr(ChronicleStore, "_commit", committed)
         monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: (_ for _ in ()).throw(OSError("index unreadable"))
                             if saved else get(self, ident))
-    args = {"page": dict(text="Next.", covers={"from": addr(rows[1]), "to": addr(rows[1])}),
+    args = {"page": dict(text="Next.", **one(rows[1])),
             "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
             "account": dict(text="About it.", sources=[page]),
             "decision": dict(target_id=page, accepted=False, reason="back")}[kind]
     with calls.invocation_scope({"chronicle_lead_rule": 1} if marked else {}):
         reply = write(ctx, kind=kind, **args)
-    fact = [UNMARKED] if kind in ("page", "part") and not marked else []  # the committed record's own fact survives
+    fact = [UNMARKED] if kind in ("page", "part", "account") and not marked else []  # the committed record's own fact survives
     assert reply["ok"] and reply["effect"] == "\n".join([f"saved: {kind} {reply['node_id']}; the rest of this receipt "
                                                           "could not be read back (OSError)", *fact, CLOSE])
     monkeypatch.undo()

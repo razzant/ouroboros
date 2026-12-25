@@ -1,7 +1,6 @@
 """Shared capacity, live-ticket fairness and physical sender ownership; no providers."""
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import multiprocessing
 import os
@@ -13,9 +12,10 @@ import time
 import pytest
 
 from ouroboros import model_concurrency as mc
+from tests._platform_locks import refuse_creates, refuse_evictions
 
-# Spawned processes race real file locks: run them outside xdist so host load cannot
-# starve a child past its bounded wait.
+# Spawned processes race real file locks inside CI's parallel xdist pass: owned children under a private root take no
+# `serial` mark (DEVELOPMENT "Parallel CI and the `serial` marker"). Host load may delay a child: bounds stay generous.
 
 ROUTE = {"provider": "test", "base_url": "https://provider.invalid/v1", "api_key": "fake-secret"}
 
@@ -42,13 +42,22 @@ def _until(predicate, timeout=30):
         time.sleep(0.01)
 
 
-def _worker(root, cap, name, entered, release, cancel=None, counts=None, route=ROUTE):
+class _Left(Exception):
+    """The waiter's own check ended its wait."""
+
+
+def _worker(root, cap, name, entered, release, leave=None, counts=None, route=ROUTE):
     from ouroboros import config
     config.SETTINGS_PATH = root / "settings.json"
     os.environ["OUROBOROS_DATA_DIR"] = str(root)
     os.environ["OUROBOROS_MODEL_MAX_CONCURRENCY"] = str(cap)
+
+    def check():
+        if leave.is_set():
+            raise _Left
+
     try:
-        with mc.model_call_slot(route.get("usage_model", "model"), route=route, cancel_event=cancel):
+        with mc.model_call_slot(route.get("usage_model", "model"), route=route, check=check if leave else None):
             if counts is not None:
                 with counts.get_lock():
                     counts[0] += 1
@@ -58,8 +67,8 @@ def _worker(root, cap, name, entered, release, cancel=None, counts=None, route=R
             if counts is not None:
                 with counts.get_lock():
                     counts[0] -= 1
-    except mc.ModelSlotCancelled:
-        entered.put((name, "cancelled"))
+    except _Left:
+        entered.put((name, "left"))
 
 
 @pytest.fixture
@@ -106,24 +115,52 @@ def test_processes_share_default_three_slots(isolated_queue, processes):
     assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
 
 
+def _all_running(children):
+    """True while every child the test still needs runs; one that ended fails here, with the exit codes."""
+    ended = {number: child.exitcode for number, child in children.items() if child.exitcode is not None}
+    assert not ended, f"children ended early, exit codes {ended}"
+    return True
+
+
+def _next_report(entered, owing, timeout=30):
+    """The next child's report. A child may end only after its report and release, so one that ended earlier failed."""
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            return entered.get(timeout=0.1)
+        except queue.Empty:
+            assert _all_running(owing) and time.monotonic() < until, "no child reported in time"
+
+
 def test_fifo_across_processes_and_dead_waiter(isolated_queue, processes):
     ctx, start = processes
     entered = ctx.Queue()
     releases = [ctx.Event() for _ in range(5)]
-    holder = start(isolated_queue, 1, 0, entered, releases[0])
-    assert entered.get(timeout=30) == (0, "entered")
-    waiting = []
+    children = {0: start(isolated_queue, 1, 0, entered, releases[0])}
+    assert _next_report(entered, children) == (0, "entered")
     for index in range(1, 5):
-        waiting.append(start(isolated_queue, 1, index, entered, releases[index]))
-        _until(lambda: len(_records(isolated_queue, "ticket")) == index)
-    waiting[1].kill()
-    waiting[1].join(5)
+        children[index] = start(isolated_queue, 1, index, entered, releases[index])
+        _until(lambda: _all_running(children) and len(_records(isolated_queue, "ticket")) == index)
+    # Kill a waiter that has its ticket and, while this process holds the queue's lock, no lock file of its own: one
+    # killed between creating that file and stamping it leaves it empty, which nobody may evict for 90 s.
+    ticket, = [path for path in _records(isolated_queue, "ticket") if f"-{children[2].pid}-" in path.name]
+    lock = ticket.with_name("queue.lock")
+    held = mc.platform_layer.acquire_exclusive_file_lock(lock, timeout_sec=30, owner_aware_stale=True)
+    try:
+        assert held is not None and _all_running(children)  # the waiter to be killed included
+        killed = children.pop(2)
+        killed.kill()
+        killed.join(5)
+        assert not killed.is_alive() and killed.exitcode < 0  # ended, and by the kill: its own exit is never negative
+        assert ticket.exists()  # the dead waiter still stands in line; only the living can pass it over
+    finally:
+        mc.platform_layer.release_exclusive_file_lock(lock, held)
     releases[0].set()
     for index in [1, 3, 4]:
-        assert entered.get(timeout=30) == (index, "entered")
+        owing = {number: child for number, child in children.items() if number >= index}
+        assert _next_report(entered, owing) == (index, "entered")
         releases[index].set()
-    holder.join(5)
-    for child in (waiting[0], waiting[2], waiting[3]):
+    for child in children.values():  # the first holder included
         child.join(5)
         assert child.exitcode == 0
     assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
@@ -153,15 +190,15 @@ def test_killed_holder_reclaimed_but_live_holder_never_expires(isolated_queue, p
     assert not _records(isolated_queue, "slot")
 
 
-def test_waiter_cancellation_releases_its_ticket(isolated_queue, processes):
+def test_a_waiter_whose_check_ends_its_wait_releases_its_ticket(isolated_queue, processes):
     ctx, start = processes
-    entered, release, cancel = ctx.Queue(), ctx.Event(), ctx.Event()
+    entered, release, leave = ctx.Queue(), ctx.Event(), ctx.Event()
     holder = start(isolated_queue, 1, "holder", entered, release)
     assert entered.get(timeout=30) == ("holder", "entered")
-    waiter = start(isolated_queue, 1, "waiter", entered, release, cancel)
+    waiter = start(isolated_queue, 1, "waiter", entered, release, leave)
     _until(lambda: len(_records(isolated_queue, "ticket")) == 1)
-    cancel.set()
-    assert entered.get(timeout=30) == ("waiter", "cancelled")
+    leave.set()
+    assert entered.get(timeout=30) == ("waiter", "left")
     waiter.join(5)
     assert waiter.exitcode == 0
     assert not _records(isolated_queue, "ticket")
@@ -406,91 +443,6 @@ def test_the_same_turn_s_work_after_its_answer_queues_as_background(tmp_path):
         model_wait._CURRENT.reset(token)
 
 
-def test_async_cancellation_has_no_orphan_ticket(monkeypatch, isolated_queue):
-    """An async waiter cancelled in line leaves no ticket; an async sender in line (``limit_physical_send``) does not
-    begin its send before its slot and the checks after it, and sends once admitted."""
-    from ouroboros import llm_attempt
-
-    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
-    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
-    started = []
-
-    async def send():
-        started.append(len(_records(isolated_queue, "slot")))
-
-    async def run():
-        async def wait():
-            async with mc.model_call_slot_async("model", route=ROUTE):
-                pytest.fail("cancelled waiter sent")
-        with mc.model_call_slot("model", route=ROUTE):
-            task = asyncio.create_task(wait())
-            for _ in range(100):
-                if _records(isolated_queue, "ticket"):
-                    break
-                await asyncio.sleep(0.01)
-            assert _records(isolated_queue, "ticket")
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not _records(isolated_queue, "ticket")
-            queued = asyncio.ensure_future(mc.limit_physical_send({**ROUTE, "usage_model": "model"}, send)())
-            for _ in range(100):
-                if _records(isolated_queue, "ticket"):
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.2)  # several of the waiter's polls
-            assert _records(isolated_queue, "ticket") and not started, "the send began before its slot"
-        await queued
-        assert started == [1]  # sent once, holding the slot it waited for
-        async with mc.model_call_slot_async("model", route=ROUTE):
-            assert len(_records(isolated_queue, "slot")) == 1
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("unsent", [True, False], ids=["accounted sender", "other caller"])
-def test_only_the_accounted_sender_turns_a_cancellation_in_line_into_unsent(monkeypatch, isolated_queue, unsent):
-    """A cancellation while the async queue waits proves only that the send after the wait never began. The attempt
-    its context last dispatched is that send's own for the accounted sender alone (``unsent``: ``limit_physical_send``,
-    whose attempt is dispatched just before its send), which rises as ``_usage_wait.PresendReadCancelled`` naming it,
-    for accounting to release. Any other caller keeps the plain cancellation: inside a sender whose bytes already left,
-    the dispatched attempt is that sent one (Astra, hf-fu1b), and it must not be recorded as unsent."""
-    from ouroboros import usage_accounting as ua
-    from ouroboros._usage_wait import PresendReadCancelled
-
-    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
-    seen = []
-
-    async def run():
-        async def wait():
-            ua.adopt_physical_attempt_capture(
-                ua.PhysicalAttemptCapture("dispatched-attempt", "model", "test", "dispatched", "opaque"))
-            try:
-                async with mc.model_call_slot_async("model", route=ROUTE, unsent=unsent):
-                    pytest.fail("a cancelled waiter entered its slot")
-            except asyncio.CancelledError as error:
-                seen.append(error)
-                raise
-
-        with mc.model_call_slot("model", route=ROUTE):  # another call holds the model's one slot
-            task = asyncio.create_task(wait())
-            for _ in range(500):
-                if _records(isolated_queue, "ticket"):
-                    break
-                await asyncio.sleep(0.01)
-            assert _records(isolated_queue, "ticket")
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        assert not _records(isolated_queue, "ticket")
-
-    asyncio.run(run())
-    [error] = seen
-    if unsent:
-        assert isinstance(error, PresendReadCancelled) and error.attempt_id == "dispatched-attempt"
-    else:
-        assert type(error) is asyncio.CancelledError
-
-
 def test_scope_and_backoff_hold_no_slot_and_each_physical_attempt_does(monkeypatch, isolated_queue):
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
     from ouroboros import llm_attempt
@@ -514,15 +466,68 @@ def test_scope_and_backoff_hold_no_slot_and_each_physical_attempt_does(monkeypat
     assert not _records(isolated_queue, "slot")
 
 
-def test_queue_lock_failure_refuses_but_recovery_runs(monkeypatch, isolated_queue):
+@pytest.mark.parametrize(("facts", "told"), [
+    ({"reason": "permission", "errno": 13}, ("permission", "errno 13")),
+    ({}, ("unknown", "errno None")),
+], ids=["reason and errno", "no facts"])
+def test_queue_lock_failure_refuses_but_recovery_runs(monkeypatch, isolated_queue, facts, told):
     acquire = mc.platform_layer.acquire_exclusive_file_lock
-    monkeypatch.setattr(mc.platform_layer, "acquire_exclusive_file_lock", lambda *a, **k: None)
-    with pytest.raises(mc.ModelSlotUnavailable):
+    monkeypatch.setattr(mc.platform_layer, "acquire_exclusive_file_lock",
+                        lambda *a, outcome, **k: outcome.update(facts))
+    with pytest.raises(mc.ModelSlotUnavailable) as refused:
         with mc.model_call_slot("model", route=ROUTE):
             pytest.fail("unlocked queue sent")
+    assert all(fact in str(refused.value) for fact in told), refused.value
     monkeypatch.setattr(mc.platform_layer, "acquire_exclusive_file_lock", acquire)
     with mc.model_call_slot("model", route=ROUTE):
         assert len(_records(isolated_queue, "slot")) == 1
+
+
+@pytest.mark.parametrize("left", [None, b""], ids=["deleted", "next holder"])
+def test_a_waiter_keeps_its_place_when_its_lock_create_meets_a_deletion(monkeypatch, isolated_queue, left):
+    """#5385: Windows refuses a waiter's lock create while the previous holder's name is being deleted; by the probe
+    the name is gone, or the next holder's and still empty. The waiter asks again at once and never gives up its
+    ticket over it."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    holder, waiter = [mc._Waiter("model", False, None, ROUTE, None) for _ in range(2)]
+    try:
+        assert holder.step() and not waiter.step()
+        ticket, lock = waiter.path, waiter.directory / "queue.lock"
+        holder.close()
+        with monkeypatch.context() as patch:
+            seen = refuse_creates(patch, lock, 1, left)
+            assert waiter.step() is (left is None) and seen.count("create") == 2
+            if left is not None:  # the lock is held, so the wait goes on with the same ticket
+                assert waiter.path == ticket and ticket.exists()
+                lock.unlink()
+                assert waiter.step()
+    finally:
+        holder.close()
+        waiter.close()
+    assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
+
+
+@pytest.mark.parametrize("refusal", [(13, 32), (2, 2)], ids=["open elsewhere", "deleted first"])
+def test_a_waiter_keeps_its_place_when_another_evicts_a_dead_owners_lock(monkeypatch, isolated_queue, refusal):
+    """#5385: two waiters judge the dead owner of the queue's lock at once. The other still has the file open, so
+    Windows refuses to delete it, or has deleted it first. The waiter asks again at its next poll, with the same
+    ticket."""
+    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
+    holder, waiter = [mc._Waiter("model", False, None, ROUTE, None) for _ in range(2)]
+    try:
+        assert holder.step() and not waiter.step()
+        ticket, lock = waiter.path, waiter.directory / "queue.lock"
+        holder.close()
+        lock.write_bytes(b"pid=424242\n")
+        with monkeypatch.context() as patch:
+            refuse_creates(patch, lock, 0)
+            refuse_evictions(patch, lock, [refusal])
+            assert not waiter.step() and waiter.path == ticket and ticket.exists()
+            assert waiter.step()
+    finally:
+        holder.close()
+        waiter.close()
+    assert not _records(isolated_queue, "ticket") + _records(isolated_queue, "slot")
 
 
 def test_a_saved_cap_reaches_work_started_under_the_old_one_and_the_save_says_so(isolated_queue):
@@ -596,8 +601,7 @@ def test_ordinary_api_and_builtin_defaults(monkeypatch, isolated_queue, document
         assert len(_records(isolated_queue, "slot")) == (1 if local > 0 else 0)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_an_immediate_slot_scan_cannot_cross_the_send_deadline(monkeypatch, isolated_queue, no_controls, asynchronous):
+def test_an_immediate_slot_scan_cannot_cross_the_send_deadline(monkeypatch, isolated_queue, no_controls):
     from types import SimpleNamespace
 
     from ouroboros.utils import atomic_write_json
@@ -617,15 +621,9 @@ def test_an_immediate_slot_scan_cannot_cross_the_send_deadline(monkeypatch, isol
     def send():
         pytest.fail("the slot scan outlasted the admission deadline, but the sender began")
 
-    async def send_async():
-        send()
-
-    dispatch = mc.limit_physical_send(ROUTE, send_async if asynchronous else send)
+    dispatch = mc.limit_physical_send(ROUTE, send)
     with mc.model_call_scope("test", deadline_ts=43.0), pytest.raises(mc.ModelSlotTimeout) as expired:
-        if asynchronous:
-            asyncio.run(dispatch())
-        else:
-            dispatch()
+        dispatch()
     assert expired.value.slot_acquired
     assert not _records(isolated_queue, "ticket") and not _records(isolated_queue, "slot")
 
@@ -792,12 +790,10 @@ def test_unset_local_limit_keeps_the_second_request_outside_the_server(monkeypat
                 pytest.fail("second request reached the server while the first held its slot")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_local_and_ordinary_api_senders_with_no_chosen_limit(monkeypatch, isolated_queue, asynchronous):
+def test_local_and_ordinary_api_senders_with_no_chosen_limit(monkeypatch, isolated_queue):
     """Every physical send goes through ``limit_physical_send``, which learns from the route alone whether the model
     runs on this computer: with no number chosen the local server's sender holds a slot (one at a time) and an API
     route's sender holds none. An OpenAI-compatible endpoint that happens to be on localhost is an API route."""
-    import asyncio
     from ouroboros import llm_attempt
     from ouroboros.utils import atomic_write_json
 
@@ -808,12 +804,7 @@ def test_local_and_ordinary_api_senders_with_no_chosen_limit(monkeypatch, isolat
     for name, route in (("local", {**LOCAL_ROUTE, "usage_model": "local-model"}), ("api", {**ROUTE, "usage_model": "model"}),
                         ("compatible", {"provider": "openai-compatible", "base_url": "http://127.0.0.1:1234/v1",
                                         "usage_model": "served"})):
-        if asynchronous:
-            async def send(name=name):
-                seen[name] = len(_records(isolated_queue, "slot"))
-            asyncio.run(mc.limit_physical_send(route, send)())
-        else:
-            mc.limit_physical_send(route, lambda name=name: seen.__setitem__(name, len(_records(isolated_queue, "slot"))))()
+        mc.limit_physical_send(route, lambda name=name: seen.__setitem__(name, len(_records(isolated_queue, "slot"))))()
     assert seen == {"local": 1, "api": 0, "compatible": 0}
 
 
@@ -1069,10 +1060,9 @@ def _behind_a_holder(isolated_queue, route, local, work):
     return outcome.get("value"), outcome.get("error")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("reader", ["after_wait", "prepare_send"])
 def test_a_send_that_waited_is_admitted_before_its_own_reread_and_again_after_it(monkeypatch, isolated_queue, no_controls,
-                                                                                 reader, asynchronous):
+                                                                                 reader):
     """After a wait that actually waited, a sender's own read of its server (native Ollama's ``after_wait``, a private
     compatible ``prepare_send``) stands between two queue-wait admissions of the prepared request by its caller: a
     consent gone while the send stood in line leaves that server unasked, one that goes during the read sends nothing
@@ -1092,23 +1082,17 @@ def test_a_send_that_waited_is_admitted_before_its_own_reread_and_again_after_it
     def send():
         sends.append(True)
 
-    async def send_async():
-        send()
-
     def reread(*_waited):
         order.append("reread")
         consent.gone = consent.gone or consent.goes
-        return send_async if asynchronous else send
+        return send
 
-    async def reread_async(waited):
-        return reread(waited)
-
-    own = {reader: reread_async if asynchronous and reader == "prepare_send" else reread}
+    own = {reader: reread}
 
     def call():
-        sender = mc.limit_physical_send(ROUTE, send_async if asynchronous else send, **own)
+        sender = mc.limit_physical_send(ROUTE, send, **own)
         with with_queue_wait_admission(admission):
-            asyncio.run(sender()) if asynchronous else sender()
+            sender()
 
     def behind_a_holder(gone=False, goes=False):
         order.clear()
@@ -1125,10 +1109,8 @@ def test_a_send_that_waited_is_admitted_before_its_own_reread_and_again_after_it
     assert order == (["reread"] if reader == "prepare_send" else []) and len(sends) == 2, "it waited for nothing"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("waited_on", ["slot", "accounting", "count"])
-def test_a_wait_of_one_call_counts_for_the_sender_it_prepares_next(monkeypatch, isolated_queue, no_controls, waited_on,
-                                                                   asynchronous):
+def test_a_wait_of_one_call_counts_for_the_sender_it_prepares_next(monkeypatch, isolated_queue, no_controls, waited_on):
     """A call may go on after its wait with a sender made later: another protocol once its server named another program,
     its request sealed again by the catalogue its reservation read, the generation after the built-in server's count.
     That sender finds its slot free while the consent may have gone since: it is admitted before its own read and
@@ -1151,20 +1133,13 @@ def test_a_wait_of_one_call_counts_for_the_sender_it_prepares_next(monkeypatch, 
     def send():
         sends.append(True)
 
-    async def send_async():
-        send()
-
     def reread(_waited):
         order.append("reread")
         return send
 
-    async def reread_async(waited):
-        reread(waited)
-        return send_async
-
     def leave(**own):
-        sender = mc.limit_physical_send(route, send_async if asynchronous else send, **own)
-        asyncio.run(sender()) if asynchronous else sender()
+        sender = mc.limit_physical_send(route, send, **own)
+        sender()
 
     def reroute():
         raise Rerouted
@@ -1185,7 +1160,7 @@ def test_a_wait_of_one_call_counts_for_the_sender_it_prepares_next(monkeypatch, 
                 wait()
             gone.extend([True] * goes)
             order.clear()
-            leave(prepare_send=reread_async if asynchronous else reread)
+            leave(prepare_send=reread)
 
     def delayed(**options):
         if waited_on == "accounting":
@@ -1204,9 +1179,7 @@ def test_a_wait_of_one_call_counts_for_the_sender_it_prepares_next(monkeypatch, 
 
 
 @pytest.mark.parametrize("cap", ["1", "0"], ids=["free-slot", "no-queue"])
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_send_whose_accounting_waited_is_admitted_again_though_its_slot_was_free(monkeypatch, no_controls,
-                                                                                   asynchronous, cap):
+def test_a_send_whose_accounting_waited_is_admitted_again_though_its_slot_was_free(monkeypatch, no_controls, cap):
     """Ledger contention between a request's preparation and its sender is a wait of that request too: its caller's
     admission runs again with the slot free at once, or with no queue, while the adapter's re-read stays a slot
     wait's own. A wait that ended before the request was prepared, and a send that waited for nothing, ask nothing."""
@@ -1225,15 +1198,12 @@ def test_a_send_whose_accounting_waited_is_admitted_again_though_its_slot_was_fr
         def send():
             sends.append(True)
 
-        async def send_async():
-            send()
-
-        return mc.limit_physical_send(ROUTE, send_async if asynchronous else send,
+        return mc.limit_physical_send(ROUTE, send,
                                       after_wait=lambda: pytest.fail("no slot was waited for"))
 
     def dispatch(sender, admit=admission):
         with with_queue_wait_admission(admit):
-            return asyncio.run(sender()) if asynchronous else sender()
+            return sender()
 
     _usage_wait._note_presend_wait()
     dispatch(prepared())
@@ -1457,10 +1427,9 @@ def test_only_a_holder_that_can_give_way_is_asked_to(monkeypatch, isolated_queue
 @pytest.fixture(params=["native", "windows"])
 def cut_path(request, monkeypatch):
     """Both ways a cut wakes a send's read: ``native`` as this platform does it (on macOS and Linux the shutdown wakes
-    the read), ``windows`` as Windows does it, taken on any platform (``net_transport._WINDOWS_CUT``: a sync read
-    checks its cut between slices, an async connection is closed on its loop) with a shutdown that sends its FIN but
-    wakes no read, as there (``SHUT_WR``). On Windows both are its own path; only Windows CI shows its sockets and its
-    Proactor loop behave so."""
+    the read), ``windows`` as Windows does it, taken on any platform (``net_transport._WINDOWS_CUT``: a read checks
+    its cut between slices) with a shutdown that sends its FIN but wakes no read, as there (``SHUT_WR``). On Windows
+    both are its own path; only Windows CI shows its sockets behave so."""
     from ouroboros import net_transport
 
     if request.param == "windows":
@@ -1512,29 +1481,10 @@ def _deaf_server(tls=None):
         thread.join(30)
 
 
-async def _held(held, bound=30):
-    """The next path ``_deaf_server`` holds, awaited without blocking the loop."""
-    until = time.monotonic() + bound
-    while held.empty():
-        assert time.monotonic() < until, "the server never held the request"
-        await asyncio.sleep(0.01)
-    return held.get_nowait()
-
-
-async def _no_task_left(bound=10):
-    """Every other task of this loop has ended, a cut's close on it among them (``net_transport._LOOP_CLOSES``)."""
-    from ouroboros import net_transport
-
-    until = time.monotonic() + bound
-    while asyncio.all_tasks() - {asyncio.current_task()} or net_transport._LOOP_CLOSES:
-        assert time.monotonic() < until, "a task outlived its send"
-        await asyncio.sleep(0.01)
-
-
 def _the_cut_woke(error, cut_path):
     """``error`` is that of a read its cut woke on this side, a connection closed, never the client's own 30 s
     timeout a read the cut did not wake would end in; as Windows does it, the cut's own ``httpcore.ReadError``
-    (``net_transport._RecordedStream.read``, or the connection closed on its loop)."""
+    (``net_transport._RecordedStream.read``)."""
     import httpx
 
     if cut_path == "windows":
@@ -1600,11 +1550,10 @@ def test_a_cut_send_raises_yielded_and_an_awaited_send_is_never_cut(monkeypatch,
 
 
 def _cut_where_the_server_ignores_it(base, held, cut_path):
-    """Against ``_deaf_server`` at ``base``, sync and async: a send blocked on its answer ends by its cut with its own
-    error (``_the_cut_woke``: never the client's own 30 s timeout, the server never closing), no task left behind; a
-    send whose cut came before its connection opened ends there, the server holding no request of it (as Windows does
-    it, an async one closed before its request is written: ``httpx.ConnectError``); an answer the server gave and its
-    client read whole stays the answer, and a cut after it severs nothing (its client closed the connection)."""
+    """Against ``_deaf_server`` at ``base``: a send blocked on its answer ends by its cut with its own error
+    (``_the_cut_woke``: never the client's own 30 s timeout, the server never closing); a send whose cut came before
+    its connection opened ends there; an answer the server gave and its client read whole stays the answer, and a cut
+    after it severs nothing (its client closed the connection)."""
     import httpx
 
     from ouroboros import net_transport
@@ -1629,48 +1578,18 @@ def _cut_where_the_server_ignores_it(base, held, cut_path):
     early, outcome = net_transport.SendCut(), []
     early.cut()
     post(early, "/early", outcome)
-    assert isinstance(outcome[0], httpx.TransportError) and early.severed, outcome
+    assert isinstance(outcome[0], httpx.TransportError) and early.severed and held.empty(), outcome
     answered, outcome = net_transport.SendCut(), []
     post(answered, "/answer", outcome)
     assert held.get(timeout=30) == "/answer"
     answered.cut()
     assert outcome[0].json() == {"ok": True} and not answered.severed, outcome
 
-    async def post_async(cut, path):
-        with net_transport.send_cut_scope(cut):
-            async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
-                return await client.post(base + path, json={})
-
-    async def cut_async():
-        cut = net_transport.SendCut()
-        task = asyncio.ensure_future(post_async(cut, "/deaf-async"))
-        assert await _held(held) == "/deaf-async"
-        cut.cut()
-        with pytest.raises(httpx.TransportError) as woken:
-            await asyncio.wait_for(task, 60)
-        early = net_transport.SendCut()
-        early.cut()
-        with pytest.raises(httpx.TransportError) as stopped:
-            await post_async(early, "/early-async")
-        answered = net_transport.SendCut()
-        reply = await post_async(answered, "/answer-async")
-        assert await _held(held) == "/answer-async"
-        answered.cut()
-        await asyncio.sleep(0)  # a close the cut asked of this loop has run
-        await _no_task_left()
-        return cut, woken.value, early, stopped.value, answered, reply
-
-    cut, woken, early, stopped, answered, reply = asyncio.run(cut_async())
-    assert _the_cut_woke(woken, cut_path) and cut.severed, woken
-    assert early.severed and held.empty(), stopped
-    assert cut_path != "windows" or type(stopped) is httpx.ConnectError, stopped
-    assert reply.json() == {"ok": True} and not answered.severed
-
 
 def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_connected(cut_path):
     """``net_transport.cuttable_transport``: a request blocked waiting for its answer on a loopback server is cut at
     once and the server sees its client leave; a cut made before the connection opens stops it there; with no cut
-    bound the request answers. Sync and async alike. The cut comes once the server holds the request: one made
+    bound the request answers. The cut comes once the server holds the request: one made
     between the connection opening and the request being written ends it before the server reads a request line, and
     ``http.server`` closes such a connection without a handler (a loaded machine can pause the sender just there).
     A server that never notices its client leave changes nothing: the cut wakes the read on this side
@@ -1744,26 +1663,6 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
         outcome = []
         post("/quick", None, outcome)
         assert outcome == [{"ok": True}]
-
-        async def async_post(cut):
-            with net_transport.send_cut_scope(cut):
-                async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
-                    return await client.post(base + "/async", json={})
-
-        async def cut_later(cut):
-            task = asyncio.ensure_future(async_post(cut))
-            until = time.monotonic() + 30
-            while not holding.is_set() and time.monotonic() < until:
-                await asyncio.sleep(0.01)
-            assert holding.is_set() and len(cut._sockets) == 1
-            cut.cut()
-            with pytest.raises(httpx.TransportError):
-                await asyncio.wait_for(task, 10)
-
-        holding.clear()
-        asyncio.run(cut_later(net_transport.SendCut()))
-        _until(lambda: any(path == "/async" for path, _ in seen))
-        assert [gone for path, gone in seen if path == "/async"][0] is not None
     finally:
         server.shutdown()
     with _deaf_server() as (deaf, held):
@@ -1773,9 +1672,9 @@ def test_the_cut_reaches_a_send_blocked_on_its_socket_and_one_that_has_not_conne
 def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path, cut_path):
     """An own server on HTTPS: TLS moves the connection's descriptor into a new socket object, so the socket recorded
     where the connection opened shuts nothing; the one the TLS stream reads is recorded too (``net_transport.
-    _RecordedStream``), and a request blocked on its answer is cut at once, the server seeing its client leave. Sync and
-    async alike, on a throwaway certificate the client trusts for this test only; against a server that never notices
-    its client leave too (``_cut_where_the_server_ignores_it``), as this platform cuts and as Windows does."""
+    _RecordedStream``), and a request blocked on its answer is cut at once, the server seeing its client leave, on a
+    throwaway certificate the client trusts for this test only; against a server that never notices its client leave
+    too (``_cut_where_the_server_ignores_it``), as this platform cuts and as Windows does."""
     import http.server
     import socket as _socket
     import ssl
@@ -1834,24 +1733,6 @@ def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path, cut_path):
         assert outcome and isinstance(outcome[0], httpx.TransportError) and cut.severed
         _until(lambda: seen, timeout=10)
         assert seen[0] is not None
-
-        async def cut_later(cut):
-            async def post_async():
-                with net_transport.send_cut_scope(cut):
-                    async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
-                        return await client.post(url, json={})
-
-            task = asyncio.ensure_future(post_async())
-            while not holding.is_set():
-                await asyncio.sleep(0.01)
-            cut.cut()
-            with pytest.raises(httpx.TransportError):
-                await asyncio.wait_for(task, 10)
-
-        holding.clear()
-        asyncio.run(cut_later(net_transport.SendCut()))
-        _until(lambda: len(seen) == 2, timeout=10)
-        assert seen[1] is not None
     finally:
         server.shutdown()
         server.server_close()
@@ -1861,11 +1742,11 @@ def test_the_cut_reaches_a_send_over_tls(monkeypatch, tmp_path, cut_path):
 
 def test_a_reply_that_arrived_stays_and_only_an_exception_becomes_the_yield(monkeypatch, isolated_queue, cut_path):
     """A send whose reply came back while its connection was shut returns that reply, never a yield; a cut send
-    ending with a cancellation or an exit (no ``Exception``) keeps it: those have their own paths."""
+    ending with an exit (no ``Exception``) keeps it: those have their own paths."""
     from ouroboros.transport_custody import YieldedToOwnerTurn
 
     assert _cut_background(monkeypatch, lambda _error: "late answer", cut_path)["background"] == "late answer"
-    for ending in (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+    for ending in (KeyboardInterrupt, SystemExit):
         def end(_error, ending=ending):
             raise ending()
 
@@ -1933,8 +1814,7 @@ def test_one_strict_send_is_never_cut_and_a_send_no_cut_reached_keeps_its_error(
         far.close()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_yield_carries_the_time_since_its_send_began(monkeypatch, isolated_queue, asynchronous):
+def test_a_yield_carries_the_time_since_its_send_began(monkeypatch, isolated_queue):
     """A cut send whose sender measures no time of its own (the built-in model's, native Ollama's) carries on its yield
     the time since its send began: ``limit_physical_send`` stamps the start, ``_yielded`` gives it to
     ``_usage_response.stamp_physical_timing``. On one clock both read, a send cut 250 ms after it began records 250. The
@@ -1965,13 +1845,10 @@ def test_a_yield_carries_the_time_since_its_send_began(monkeypatch, isolated_que
         cut.cut()
         raise ConnectionError("the connection its cut shut")
 
-    async def send_async():
-        send()
-
     try:
-        sender = mc.limit_physical_send(ENGINE, send_async if asynchronous else send)
+        sender = mc.limit_physical_send(ENGINE, send)
         with pytest.raises(YieldedToOwnerTurn) as raised:
-            asyncio.run(sender()) if asynchronous else sender()
+            sender()
     finally:
         near.close()
         far.close()
@@ -2024,8 +1901,7 @@ def test_a_windows_read_returns_what_arrives_and_only_a_slice_after_the_cut_ends
     """``net_transport._RecordedStream.read`` as Windows reads (``_WINDOWS_CUT``), in slices: what arrives returns as
     it is, after the cut too; slices that timed out before the cut never end the read, one after it ends it as the
     cut's ``ReadError``, and the caller's own timeout as ``ReadTimeout``; a read that does not wait, and every read
-    elsewhere, is the stream's own. The async wrapper reads with its stream's own ``read`` (a sliced sync one would
-    hand back a coroutine with one slice for its timeout)."""
+    elsewhere, is the stream's own."""
     import httpcore
 
     from ouroboros import net_transport
@@ -2065,8 +1941,6 @@ def test_a_windows_read_returns_what_arrives_and_only_a_slice_after_the_cut_ends
     finally:
         near.close()
         far.close()
-    inner = Inner(0)
-    assert net_transport._RecordedAsyncStream(inner, severed).read == inner.read
 
 
 def test_a_cut_keeps_a_tls_record_that_arrived_readable(tmp_path, monkeypatch):
@@ -2103,65 +1977,6 @@ def test_a_cut_keeps_a_tls_record_that_arrived_readable(tmp_path, monkeypatch):
             client.close()
             for sock in accepted:
                 sock.close()
-
-
-def test_an_async_background_send_yields_and_an_outside_cancellation_stays_one(monkeypatch, isolated_queue, cut_path):
-    """``dispatch_async``: the same cut, made from the holder's watch thread, wakes the event-loop read of a request a
-    loopback server holds without ever noticing its client leave (``_deaf_server``), and the send raises the yield with
-    no task left behind; a task cancelled from outside while it holds the slot ends cancelled, never as a yield."""
-    import httpx
-
-    from ouroboros import llm_attempt, net_transport
-    from ouroboros.transport_custody import YieldedToOwnerTurn
-
-    monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "1")
-    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
-    monkeypatch.setattr(mc, "_owner_awaits", lambda: threading.current_thread().name.startswith("owner"))
-    results = {}
-    with _deaf_server() as (base, held):
-        async def blocked_send():
-            async with httpx.AsyncClient(transport=net_transport.cuttable_transport(True), timeout=30) as client:
-                try:
-                    return await client.post(base + "/background", json={})
-                except httpx.TransportError as error:  # the read the cut woke
-                    results["woken"] = error
-                    raise
-
-        async def background_send():
-            try:
-                return await mc.limit_physical_send(ENGINE, blocked_send)()
-            finally:
-                await _no_task_left()
-
-        def background():
-            try:
-                results["background"] = asyncio.run(background_send())
-            except BaseException as error:
-                results["background"] = error
-
-        threads = [threading.Thread(target=background, name="background")]
-        threads[0].start()
-        try:
-            assert held.get(timeout=30) == "/background"
-            threads.append(threading.Thread(
-                target=lambda: results.setdefault("owner", mc.limit_physical_send(ENGINE, lambda: "answer")()),
-                name="owner"))
-            threads[1].start()
-        finally:
-            for thread in threads:
-                thread.join(60)
-        assert results["owner"] == "answer" and isinstance(results["background"], YieldedToOwnerTurn), results
-        assert _the_cut_woke(results["woken"], cut_path), results
-
-        async def cancelled():
-            task = asyncio.ensure_future(mc.limit_physical_send(ENGINE, blocked_send)())
-            assert await _held(held) == "/background"
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        asyncio.run(cancelled())
-    assert not _records(isolated_queue, "slot") + _records(isolated_queue, "ticket")
 
 
 def test_after_the_cap_is_lowered_every_background_holder_the_owners_call_needs_yields(monkeypatch, isolated_queue):
@@ -2404,34 +2219,30 @@ def _two_sends(route, root):
                 thread.join(30)
 
 
-@pytest.mark.parametrize("base_url, proxied, recorded, worker, engine", [
-    ("http://192.168.1.50:8080/v1", True, None, False, False),
-    ("http://192.168.1.50:8080/v1", False, None, False, True),
-    ("http://127.0.0.1:8080/v1", True, None, False, True),
-    ("http://192.168.1.50:11434", True, True, False, True),
-    ("http://192.168.1.50:11434", True, False, False, False),
-    ("http://192.168.1.50:8080/v1", True, None, True, True),
-], ids=["lan-proxied", "lan-direct", "loopback-proxied", "ollama-no-proxy", "ollama-proxied", "no-proxy-worker"])
+@pytest.mark.parametrize("base_url, proxy_for, forked, engine", [
+    ("http://192.168.1.50:8080/v1", "http", False, False),
+    ("http://192.168.1.50:8080/v1", "https", False, True),
+    ("http://192.168.1.50:8080/v1", "", False, True),
+    ("http://127.0.0.1:8080/v1", "http", False, True),
+    ("http://192.168.1.50:8080/v1", "http", True, True),
+], ids=["lan-proxied", "proxy-of-another-scheme", "no-proxy", "loopback-proxied", "forked-child"])
 def test_a_stated_engine_queues_and_is_cut_only_where_this_process_reaches_it_directly(
-        monkeypatch, isolated_queue, base_url, proxied, recorded, worker, engine):
+        monkeypatch, isolated_queue, base_url, proxy_for, forked, engine):
     """Fable Н1: an own server that stated itself a local engine but that this process reaches only through a
     configured proxy gets the plain client, whose sends record no connection and cannot be cut; there a blank limit
     keeps no queue, as before the queue (a second send is not held, no cut is bound), and a chosen number queues it
-    per model, uncut, as before. Reached directly (no proxy, a loopback address, or the send's own no-proxy setting:
-    the one its check recorded on the target, else this process's) it is queued and cut. The queue and both client
-    choices read one fact (``net_transport.reaches_directly``); the built-in model stays an engine."""
-    from ouroboros import llm_attempt, llm_ollama, net_transport, utils
+    per model, uncut, as before. Reached directly (no proxy for its address, a loopback address, or a child that may
+    not ask the system, which alone has one) it is queued and cut. The queue and every client choice read one fact
+    (``net_transport.reaches_directly``); the built-in model stays an engine."""
+    from ouroboros import llm_attempt, llm_ollama, net_transport
+    from tests._proxies import behind_a_proxy
 
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")
-    monkeypatch.setattr(net_transport, "env_proxies_configured", lambda: proxied)
-    monkeypatch.setattr(utils, "transport_no_proxy", lambda: worker)
+    behind_a_proxy(monkeypatch, forked=forked, system=forked, schemes=(proxy_for,) if proxy_for else ())
     monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
     route = {"provider": "openai-compatible", "base_url": base_url, "api_key": "k",
              "usage_model": "openai-compatible::m",
              "ollama_record": {"protocol": "ollama", "local_model": True}}  # stated itself a local engine
-    if recorded is not None:
-        route["ollama_probe_no_proxy"] = recorded  # as its check before the send records it (``llm_ollama._gate``)
-    no_proxy = worker if recorded is None else recorded  # the send's own, as ``llm.chat`` passes it on
 
     def recording(transport):
         return isinstance(getattr(getattr(transport, "_pool", None), "_network_backend", None),
@@ -2439,9 +2250,9 @@ def test_a_stated_engine_queues_and_is_cut_only_where_this_process_reaches_it_di
 
     assert mc.stated_local_engine(route) and mc._local_engine(False, route) is engine
     assert mc._local_engine(False, {"provider": "local"}) and mc._local_engine(True, None)
-    assert recording(llm_ollama._client_options(route, no_proxy, 2.0).get("transport")) is engine
-    client = net_transport.make_no_proxy_client(route, 2.0)[1] if no_proxy else net_transport.sdk_http_client(route)
-    assert recording(getattr(client, "_transport", None)) is engine
+    assert recording(llm_ollama._client_options(route, 2.0).get("transport")) is engine
+    for client in (net_transport.make_no_proxy_client(route, 2.0)[1], net_transport.sdk_http_client(route)):
+        assert recording(getattr(client, "_transport", None)) is engine
     held, cuts = _two_sends(route, isolated_queue)
     assert held is engine and all(isinstance(cut, net_transport.SendCut) is engine for cut in cuts.values()), cuts
     if not engine:

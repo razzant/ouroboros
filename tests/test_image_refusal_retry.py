@@ -5,12 +5,15 @@ count limit, a content filter look the same), never a fact about the route. So a
 completed 400/422 or 404/415 of a Main request that physically carried images, or
 a 5xx once the ordinary same-request retries used their whole attempt budget,
 earns ONE retry in the same round on the same model, route, account and output
-reserve, with only the refused images projected as text (Auto: a caption from a
-route that did not refuse them, else a marker; Inline: a marker). Success keeps
-that memory for the rest of the task, never on disk; failure keeps both errors and
-learns nothing. Auth, quota, rate limits, policy, context overflow, deadlines and
-unknown outcomes never earn it. A VLM or caption refusal is remembered the same way
-without a retry, and a route that refused an image is not offered it again.
+reserve, with only the images that route has not answered with yet projected as text
+(Auto: a caption from a route that did not refuse them, else a marker; Inline: a
+marker). When it has answered with each, when a 404 speaks for the route or when their
+number may be the reason, all of them go. Success keeps that memory for the rest of the
+task, never on disk; failure keeps both errors and learns nothing. Auth, quota, rate
+limits, policy, context overflow, deadlines and unknown outcomes never earn it.
+A VLM or caption refusal is remembered the same way without a retry, and a route that
+refused an image is not offered it again; the mind may still ask it about one image alone
+when the refusal was not certainly that image's own.
 
 Every provider call here is a real physical attempt of its own final candidate
 (reservation, sealing, the dispatch predicate, the ledger): only the provider's
@@ -39,7 +42,8 @@ MAIN = "openai::acme-vision-1"
 CAPTIONER = "openai::acme-captioner-1"
 IMAGE_A = "data:image/png;base64,QUFBQQ=="
 IMAGE_B = "data:image/png;base64,QkJCQg=="
-DIGEST_A, DIGEST_B = vr._url_digest(IMAGE_A), vr._url_digest(IMAGE_B)
+IMAGE_C = "data:image/png;base64,Q0NDQw=="
+DIGEST_A, DIGEST_B, DIGEST_C = vr._url_digest(IMAGE_A), vr._url_digest(IMAGE_B), vr._url_digest(IMAGE_C)
 WORDS = "Image input is not supported for this model"
 
 
@@ -455,6 +459,209 @@ def test_image_retry_size_failure_reaches_recovery_but_unknown_never_repeats(roo
             assert msg is not None and vr.REFUSED_IMAGES_KEY in ctx.accumulated_usage
 
 
+# ---------------------------------------------------------------------------
+# Several images: the route's own answers tell which of them pass
+# ---------------------------------------------------------------------------
+
+def _answered_with(root, *urls, progress=None):
+    """A task whose first round this route answered with ``urls``; its second round is next."""
+    provider = _Provider(root, lambda _n, _images: "ok")
+    ctx = _round(root, provider, messages=_messages(*urls), progress=progress)
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [frozenset(map(vr._url_digest, urls))]
+    provider.sent.clear()
+    ctx.round_idx = 2
+    return provider, ctx
+
+
+def _left_out(ctx, model=MAIN):
+    return set((ctx.accumulated_usage.get(vr.REFUSED_IMAGES_KEY) or {}).get(vr.image_route_key(model)) or {})
+
+
+@pytest.mark.parametrize("mode", ["auto", "inline"])
+def test_an_image_the_route_answered_with_stays_when_a_new_one_is_refused(root, monkeypatch, mode):
+    monkeypatch.setenv("OUROBOROS_IMAGE_INPUT_MODE", mode)
+    progress: list = []
+    provider, ctx = _answered_with(root, IMAGE_A, progress=progress)
+    provider.answer = _refuse_images(only=DIGEST_C)
+    ctx.messages = _messages(IMAGE_A, IMAGE_C)
+    assert loop._call_round_model(ctx)[0] is not None
+    assert provider.sent == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]  # one repeat, and A is still seen
+    assert _left_out(ctx) == {DIGEST_C}
+    assert "with 2 images; this one was new since its last answer (HTTP 400" in provider.texts[-1]
+    [event] = _events(root, "image_refusal_retry")
+    assert (event["request_images"], event["left_out_images"], event["new_since_last_answer"]) == (2, 1, True)
+    assert "with 2 images" in progress[0] and "1 of them (new since its last answer)" in progress[0]
+    # What the route answered with is plain data: a paused task takes it into its next process.
+    known = ctx.accumulated_usage[vr.ANSWERED_IMAGES_KEY]
+    assert json.loads(json.dumps(known)) == known == {vr.image_route_key(MAIN): [DIGEST_A]}
+    ctx.round_idx = 3
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent[2:] == [{DIGEST_A}]
+
+
+def test_a_refusal_over_images_that_all_passed_before_leaves_out_all_of_them(root):
+    provider, ctx = _answered_with(root, IMAGE_A, IMAGE_B)
+    provider.answer = _refuse_images()
+    assert loop._call_round_model(ctx)[0] is not None
+    assert provider.sent == [{DIGEST_A, DIGEST_B}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_B}
+    assert provider.texts[-1].count("with 2 images; none of them was new since its last answer") == 2
+
+
+def test_a_limit_on_the_number_of_images_does_not_hide_each_newest_one(root):
+    """A route that takes two at most refuses the third whatever it shows. The first time the new image is left out;
+    the second time their number may be the reason, so all go and the page opened next is seen."""
+    third, fourth = "data:image/png;base64,RERERA==", "data:image/png;base64,RUVFRQ=="
+    provider, ctx = _answered_with(root, IMAGE_A, IMAGE_B)
+    provider.answer = lambda _n, images: _ProviderError(400, "At most 2 images") if len(images) > 2 else "ok"
+    shown = [IMAGE_A, IMAGE_B]
+    for ctx.round_idx, (url, seen) in enumerate([
+            (IMAGE_C, {DIGEST_A, DIGEST_B}), (third, set()), (fourth, {vr._url_digest(fourth)})], 2):
+        shown.append(url)
+        ctx.messages = _messages(*shown)
+        assert loop._call_round_model(ctx)[0] is not None and provider.sent[-1] == seen
+    assert _left_out(ctx) == {DIGEST_A, DIGEST_B, DIGEST_C, vr._url_digest(third)}
+
+
+def test_a_route_that_takes_no_images_any_more_is_answered_without_each_of_them(root):
+    """A router's endpoints change in mid-task: its 404 is about the route, not about the image that came last."""
+    progress: list = []
+    provider, ctx = _answered_with(root, IMAGE_A, progress=progress)
+    provider.answer = _refuse_images(lambda: _ProviderError(404, "No endpoints found that support image input", "404"))
+    ctx.messages = _messages(IMAGE_A, IMAGE_C)
+    assert loop._call_round_model(ctx)[0] is not None
+    assert provider.sent == [{DIGEST_A, DIGEST_C}, frozenset()] and _left_out(ctx) == {DIGEST_A, DIGEST_C}
+    assert "refused a request with 2 images (HTTP 404" in progress[0]
+    # The route answered for each of them, so one alone is not asked there either.
+    assert provider.texts[-1].count("this route refused this image earlier in the task (HTTP 404") == 2
+    assert vr.refusal_check(ctx.accumulated_usage, [DIGEST_A], alone=True)(MAIN)
+
+
+@pytest.mark.parametrize("known", [(IMAGE_A, IMAGE_C), (IMAGE_A,)], ids=["all-known", "one-new"])
+def test_a_spent_server_failure_is_answered_without_any_image_and_blames_none(root, monkeypatch, known):
+    """A server whose image part broke while its text part lives (a local one started again without its projector)
+    still answers this very round. Which image it was, or whether any, nobody knows, and the words say so."""
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", CAPTIONER)
+    progress: list = []
+    provider, ctx = _answered_with(root, *known, progress=progress)
+    provider.answer = _refuse_images(lambda: _ProviderError(503, "upstream overloaded", "server_error"))
+    ctx.messages = _messages(IMAGE_A, IMAGE_C)
+    both = {DIGEST_A, DIGEST_C}
+    assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx) == both
+    assert provider.sent == [both] * (len(provider.sent) - 1) + [frozenset()]
+    assert provider.texts[-1].count("not known to be the cause (HTTP 503") == 2
+    assert "not known to be the cause (HTTP 503" in progress[0]
+
+
+def test_the_mind_may_ask_about_one_image_of_a_refused_group_alone(root, monkeypatch):
+    from ouroboros.tools import vision
+    from tests.test_image_capability_contract import _child_image_refusal, _record_vlm_calls, _vlm_ctx
+
+    provider = _Provider(root, _refuse_images())
+    ctx = _round(root, provider, messages=_messages(IMAGE_A, IMAGE_B))
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [{DIGEST_A, DIGEST_B}, frozenset()]
+    assert _left_out(ctx) == {DIGEST_A, DIGEST_B}
+    usage = ctx.accumulated_usage
+    assert provider.texts[-1].count("refused a request with 2 images (HTTP 400") == 2
+
+    def ask(url, model=MAIN, **answer):
+        calls = _record_vlm_calls(monkeypatch, **answer)
+        return calls, vision._vlm_query(_vlm_ctx(_accumulated_usage=usage), "Describe.", image_url=url, model=model)
+
+    assert ask(IMAGE_A) == ([MAIN], "the picture shows a cat")
+    assert ask(IMAGE_A, model="")[0] == [MAIN]  # no route named and no other left
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", CAPTIONER)
+    assert ask(IMAGE_A, model="")[0] == [CAPTIONER]  # a route that has refused nothing goes first
+    # A caption is Main's own choice of a route: it never sends the image back to the one that refused the group.
+    assert vr.refusal_check(usage, [DIGEST_A])(MAIN) and not vr.refusal_check(usage, [DIGEST_A], alone=True)(MAIN)
+    # Asked alone and refused: now it is this image's own refusal, and only this image's.
+    assert ask(IMAGE_A, error=_child_image_refusal(MAIN))[0] == [MAIN]
+    calls, said = ask(IMAGE_A)
+    assert calls == [] and "this route refused this image earlier in the task (HTTP 404" in said
+    assert ask(IMAGE_B)[0] == [MAIN]
+
+
+def test_a_refused_query_blames_an_image_only_when_it_carried_no_other(root):
+    from ouroboros.tools import vision
+    from tests.test_image_capability_contract import _child_image_refusal, _vlm_ctx
+
+    usage: dict = {}
+    vr.record_image_refusal(usage, MAIN, [DIGEST_A, DIGEST_B], {"status": 400})
+    assert vr.refusal_check(usage, [DIGEST_A], alone=True)(MAIN) == ""
+    assert "refused a request with 2 images (" in vr.refusal_check(usage, [DIGEST_A, DIGEST_B])(MAIN)
+    # One screenshot named in two forms, the transcript's and the prepared one, is still the only image of its call.
+    vision._vlm_failure(_vlm_ctx(_accumulated_usage=usage), "VLM_ANALYSIS_FAILED", _child_image_refusal(MAIN), MAIN,
+                        [{"url": IMAGE_C}, {"url": URL}])
+    for digest in (DIGEST_C, vr._url_digest(URL)):
+        assert "this route refused this image" in vr.refusal_check(usage, [digest], alone=True)(MAIN)
+
+
+def test_what_one_route_answered_with_is_known_of_no_other_model_or_account(root, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.test_llm_claudexor import MODEL as SUBSCRIPTION
+
+    provider, ctx = _answered_with(root, IMAGE_A)
+    provider.answer = _refuse_images(only=DIGEST_C)
+    ctx.messages = _messages(IMAGE_A, IMAGE_C)
+    for ctx.round_idx, (ctx.active_model, out) in enumerate([(CAPTIONER, {DIGEST_A, DIGEST_C}), (MAIN, {DIGEST_C})], 2):
+        assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx, ctx.active_model) == out
+    # Equal model strings with different accounts are different routes here too.
+    ctx.active_model = SUBSCRIPTION
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
+    answered = SimpleNamespace(candidate_image_digests=(DIGEST_A,), model=SUBSCRIPTION)
+    monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"main": "main-a"}))
+    assert vr.settle_round_images(ctx, {"role": "assistant"}, answered) is None
+    known = ctx.accumulated_usage[vr.ANSWERED_IMAGES_KEY]
+    assert known[vr.image_route_key(SUBSCRIPTION, "main")] == [DIGEST_A]
+    monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"main": "main-b"}))
+    assert vr.image_route_key(SUBSCRIPTION, "main") not in known
+
+
+@pytest.mark.parametrize("retry_error,then_left_out", [
+    (lambda: _ProviderError(400), {DIGEST_A, DIGEST_C}),
+    (lambda: _ProviderError(503, "upstream overloaded", "server_error"), {DIGEST_C}),
+], ids=["refused", "server-failure"])
+def test_an_image_refused_again_in_the_retry_is_no_longer_known_to_pass(root, retry_error, then_left_out):
+    """A route that stopped taking images it once answered with must not cost every later round two refusals."""
+    provider, ctx = _answered_with(root, IMAGE_A)
+    provider.answer = lambda _n, images: _ProviderError(400) if DIGEST_C in images else retry_error()
+    ctx.messages = _messages(IMAGE_A, IMAGE_C)
+    assert loop._call_round_model(ctx)[0] is None and provider.sent == [{DIGEST_A, DIGEST_C}, {DIGEST_A}]
+    assert _left_out(ctx) == set()
+    provider.answer, ctx.round_idx = _refuse_images(only=DIGEST_C), 3
+    assert loop._call_round_model(ctx)[0] is not None and _left_out(ctx) == then_left_out
+
+
+# What the version before this memory left in a task after one request with IMAGE_A and IMAGE_B, as that version itself
+# wrote it: a record per image, alike, with no word on how many images the request carried.
+_REFUSED_BEFORE = {"code": "image_not_supported", "kind": "bad_request", "message": WORDS, "model": MAIN,
+                   "projected": "marker", "status": 400, "via": "main"}
+_FAILED_BEFORE = {"code": "server_error", "kind": "provider_transient", "message": "upstream overloaded", "model": MAIN,
+                  "projected": "marker", "status": 503, "via": "main"}
+
+
+@pytest.mark.parametrize("facts,words,may_ask", [
+    (_REFUSED_BEFORE, "this route refused this image earlier in the task (HTTP 400", False),
+    (_FAILED_BEFORE, "hit a server error on a request with an image, not known to be the cause (HTTP 503", True),
+], ids=["refusal", "server-failure"])
+def test_a_task_from_the_version_before_keeps_those_images_out_until_it_ends(root, monkeypatch, facts, words, may_ask):
+    from ouroboros.tools import vision
+    from tests.test_image_capability_contract import _record_vlm_calls, _vlm_ctx
+
+    usage = {"_vision_refused_images": {"3b215bdc81f522b34f1eb4d9||acme-vision-1|": {
+        "6afaedefcf341ac540ce3ffdd2f8a22894eadb81738b798d4d9fea36544c05a1": dict(facts),
+        "e2fe610e79d8e04b8c46e98522a4b343298323b45416707d16688b51f611f8d2": dict(facts)}}}
+    provider = _Provider(root, _refuse_images(only=DIGEST_C))
+    ctx = _round(root, provider, messages=_messages(IMAGE_A, IMAGE_B), usage=usage)
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent == [frozenset()]
+    assert provider.texts[0].count(words) == 2
+    calls = _record_vlm_calls(monkeypatch)
+    vision._vlm_query(_vlm_ctx(_accumulated_usage=usage), "Describe.", image_url=IMAGE_A, model=MAIN)
+    assert calls == [MAIN] * may_ask  # the status alone tells that a server failure was not the image's own refusal
+    ctx.messages, ctx.round_idx = _messages(IMAGE_A, IMAGE_B, IMAGE_C), 2
+    assert loop._call_round_model(ctx)[0] is not None and provider.sent[1:] == [{DIGEST_C}, frozenset()]
+    assert _left_out(ctx) == {DIGEST_A, DIGEST_B, DIGEST_C}
+
+
 def test_a_new_task_sends_the_same_image_as_pixels_again(root):
     provider = _Provider(root, _refuse_images())
     assert loop._call_round_model(_round(root, provider))[0] is not None
@@ -486,7 +693,10 @@ def test_a_refusal_belongs_to_its_account_not_to_every_account_of_the_model(root
     """Equal model strings with different accounts are different routes (``model_slots.route_binding``)."""
     from tests.test_llm_claudexor import MODEL as SUBSCRIPTION
 
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)  # Vision follows Main's source, with its own account.
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"main": "main-a", "vision": "vision-b"}))
+    assert vr.image_route_key(SUBSCRIPTION, "main").endswith("|main-a")
+    assert vr.image_route_key(SUBSCRIPTION).endswith("|vision-b")
     usage: dict = {vr.REFUSED_IMAGES_KEY: {vr.image_route_key(SUBSCRIPTION, "main"): {DIGEST_A: {"status": 400}}}}
     main_send = vr.VisionRoutingContext(model=SUBSCRIPTION, llm=_Provider(root, None), accumulated_usage=usage)
     assert set(vr.refused_images(main_send)) == {DIGEST_A}, "the refusing account keeps its memory"
@@ -508,7 +718,9 @@ def test_the_owners_live_account_choice_binds_the_refusal_memory(root, monkeypat
     from ouroboros import model_wait
     from tests.test_llm_claudexor import MODEL as SUBSCRIPTION
 
+    monkeypatch.setenv("OUROBOROS_MODEL", SUBSCRIPTION)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"vision": "vision-b"}))
+    assert vr.image_route_key(SUBSCRIPTION).endswith("|vision-b")
     usage: dict = {}
     vr.record_image_refusal(usage, SUBSCRIPTION, [DIGEST_A], {"status": 400})  # the configured account refused it
     assert "refused this image" in vr.refusal_check(usage, [DIGEST_A])(SUBSCRIPTION)

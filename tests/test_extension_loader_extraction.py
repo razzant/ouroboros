@@ -73,12 +73,9 @@ _MOVED_OWNERS = {
     "_validate_child_tool_descriptor": extension_child_catalog,
     "_validate_child_ui_descriptor": extension_child_catalog,
     "_validate_child_ws_descriptor": extension_child_catalog,
-    "_IMPORT_SWEEP_GRACE_SEC": extension_import_staging,
     "_module_key": extension_import_staging,
     "_plugin_entry_path": extension_import_staging,
-    "_purge_extension_bytecode": extension_import_staging,
     "_stage_extension_import_tree": extension_import_staging,
-    "_sweep_stale_extension_imports": extension_import_staging,
     "_apply_deps_block": extension_liveness,
     "_apply_durable_extension_health": extension_liveness,
     "_deps_block_reason": extension_liveness,
@@ -108,10 +105,11 @@ _MOVED_OWNERS = {
 # one-lock reads over ``_ui_tabs``/``_extensions`` and live in the leaf that
 # owns those registries, re-exported by the facade for their gateway callers.
 # ``snapshot`` and the route/WS/companion listings followed them there.
-# ``_deactivate_extension`` is reconcile's turn-off step (unload, then the same receipt).
+# ``_deactivate_extension`` is reconcile's turn-off step (unload, then the same receipt);
+# ``_load_failure`` words what a failed load is recorded with.
 _STAYED = (
     "__all__", "_deactivate_extension", "_finalize_extension_reconcile", "_publish_out_of_process_registration",
-    "_run_unload_callback", "_unload_extension_locked", "_load_extension_locked",
+    "_run_unload_callback", "_unload_extension_locked", "_load_extension_locked", "_load_failure",
     "ensure_companions_running", "get_tool", "load_extension", "log",
     "reconcile_extension", "reload_all", "unload_extension",
 )

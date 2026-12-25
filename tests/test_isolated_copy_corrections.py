@@ -453,9 +453,9 @@ def assert_current_consumers(case, task, expected_status, *, expected_path="", o
         assert public["status"] == row["status"]
         if expected_status == "failed":
             with pytest.raises(cli.PatchCLIError):
-                cli._patch_from_result(reader, "native", public, strict=False)
+                cli._patch_bytes_from_result(reader, "native", public, strict=False)
         else:
-            assert expected_path in cli._patch_from_result(reader, "native", public, strict=True)
+            assert expected_path.encode() in cli._patch_bytes_from_result(reader, "native", public, strict=True)
             assert expected_path in comparison
         for path, content in dict(old_bytes).items():
             relpath = Path(path).relative_to(headless.task_artifacts_dir(data, "native")).as_posix()
@@ -793,20 +793,20 @@ def test_unindexed_delivery_crosses_two_native_captures_without_staging(case, mo
     assert indexed == (name.encode() + b"\n" if delivery == "git-hop" else b"")
 
 
-@pytest.mark.parametrize(("original", "drift", "proof", "outer_tracked"), [
-    pytest.param(b"a\r\nb\r\n", None, "observed", False, id="unchanged-crlf"),
-    pytest.param(b"a\r\nb\r\n", b"a\nb\n", "observed", False, id="crlf-to-lf"),
-    pytest.param(b"a\r\nb\n", None, "observed", False, id="unchanged-mixed"),
-    pytest.param(b"a\r\nb\n", b"a\nb\r\n", "observed", False, id="same-size-drift"),
-    pytest.param(b"a\nb\n", None, "observed", False, id="unchanged-lf"),
-    pytest.param(b"a\nb\n", b"a\r\nb\r\n", "observed", False, id="lf-to-checkout"),
-    pytest.param(b"a\r\nb\r\n", None, "unavailable", False, id="unavailable-proof"),
-    pytest.param(b"a\r\nb\r\n", None, "legacy", False, id="older-dispatch"),
-    pytest.param(b"a\r\nb\r\n", None, "observed", True, id="indexed-hop-unchanged-crlf"),
-    pytest.param(b"a\r\nb\r\n", b"a\nb\n", "observed", True, id="indexed-hop-crlf-to-lf"),
+@pytest.mark.parametrize(("original", "drift", "outer_tracked"), [
+    pytest.param(b"a\r\nb\r\n", None, False, id="unchanged-crlf"),
+    pytest.param(b"a\r\nb\n", None, False, id="unchanged-mixed"),
+    pytest.param(b"a\nb\n", None, False, id="unchanged-lf"),
+    pytest.param(b"a\r\nb\r\n", b"a\nb\n", False, id="line-endings-only"),
+    pytest.param(b"a\r\nb\r\n", b"A\r\nb\r\n", False, id="same-size-edit"),
+    pytest.param(b"a\r\nb\r\n", None, True, id="indexed-hop-unchanged-crlf"),
+    pytest.param(b"a\r\nb\r\n", b"a\nb\n", True, id="indexed-hop-line-endings-only"),
+    pytest.param(b"a\r\nb\r\n", b"A\r\nb\r\n", True, id="indexed-hop-same-size-edit"),
 ])
-def test_a_received_git_hop_promoted_to_file_requires_the_raw_source(
-        case, monkeypatch, original, drift, proof, outer_tracked):
+def test_a_received_git_hop_promoted_to_file_meets_the_source_as_git_sees_it(
+        case, monkeypatch, original, drift, outer_tracked):
+    """A tracked file that comes back whole lands where Git sees no change since the copy, whatever line endings lie on
+    disk, exactly as a patch does; an edit of its content refuses everything and loses nothing."""
     from hashlib import sha256
 
     from ouroboros import headless, workspace_file_outputs as outputs, workspace_patch_capture as capture
@@ -825,28 +825,12 @@ def test_a_received_git_hop_promoted_to_file_requires_the_raw_source(
     git(source, "commit", "-qm", "source")
     assert git(source, "show", f"HEAD:{name}") == normalized
 
-    with monkeypatch.context() as admission:
-        if proof == "unavailable":
-            def unavailable(*_args, **_kwargs):
-                raise OSError("fixture: raw Git measurement unavailable")
-
-            admission.setattr(outputs, "raw_blob_side", unavailable)
-        elif proof == "legacy":
-            finish = outputs.finish_native_preimages
-
-            def older_dispatch(*args):
-                result = finish(*args)
-                return {"received_git_preimages": result["received_git_preimages"]}
-
-            admission.setattr(outputs, "finish_native_preimages", older_dispatch)
-        outer, outer_task = admit(case, "outer", "parent")
+    outer, outer_task = admit(case, "outer", "parent")
     assert outer_task["workspace_copy"]["clean_dispatch"] is True
     assert (outer / name).read_bytes() == b"a\r\nb\r\n" and path.read_bytes() == original
     if not outer_tracked:
         git(outer, "rm", "--cached", "--", name)
     leaf, leaf_task = admit(case, "leaf", "outer", outer)
-    if outer_tracked:
-        assert outer_task["workspace_copy"]["git_file_preimages"][name]["sha256"] == sha256(original).hexdigest()
     for task in (outer_task, leaf_task):
         write_task_result(data, task["id"], "completed", **{k: v for k, v in task.items() if k != "id"})
     headless.finalize_task_artifacts(data, leaf_task)
@@ -886,15 +870,15 @@ def test_a_received_git_hop_promoted_to_file_requires_the_raw_source(
     owner.write_bytes(b"not yet staged\n")
     index = source / ".git" / "index"
     saved = index.read_bytes()
+    edited = drift is not None and drift.replace(b"\r\n", b"\n") != normalized
     if drift is not None:
         path.write_bytes(drift)
-        assert drift != original and git(source, "hash-object", f"--path={name}", name) == git(source, "rev-parse", f":{name}")
+        assert edited == (git(source, "hash-object", f"--path={name}", name) != git(source, "rev-parse", f":{name}"))
     reply = _integrate_subagent_patch(ctx, task_id="outer")
     assert owner.read_bytes() == b"not yet staged\n" and git(source, "show", ":owner.txt") == b"selected\n"
-    if drift is not None or proof != "observed":
-        expected = "file-result target changed from baseline" if drift is not None else "not verified at dispatch"
-        assert expected in reply and "No file or patch apply was attempted" in reply, reply
-        assert path.read_bytes() == (original if drift is None else drift)
+    if edited:
+        assert "file-result target changed from baseline" in reply and "No file or patch apply was attempted" in reply, reply
+        assert path.read_bytes() == drift
         assert (source / "a.txt").read_bytes() == b"base\n" and index.read_bytes() == saved
         assert patch.is_file() and outer.is_dir()
         outputs.verify_retained_outputs([row])
@@ -902,61 +886,113 @@ def test_a_received_git_hop_promoted_to_file_requires_the_raw_source(
         assert "✅ Integrated" in reply, (row["before"], reply)
         assert path.read_bytes() == returned and (source / "a.txt").read_bytes() == edits["a.txt"]
         assert git(source, "show", f":{name}") == returned.replace(b"\r\n", b"\n")
-    if proof == "observed":
-        assert row["before"]["sha256"] == sha256(original).hexdigest()
+    assert row["before"]["sha256"] == sha256(normalized).hexdigest()
+
+
+@pytest.mark.parametrize("behind_filter", [False, True])
+@pytest.mark.parametrize("edited", [None, "before", "between"])
+def test_a_large_file_returns_unless_a_person_edited_it(case, monkeypatch, tmp_path, behind_filter, edited):
+    """Git LFS and its like hold a large file on disk and a short pointer in Git: the limit reads the disk, Git compares.
+    An edit of the same size refuses the whole result, also one saved after the patch's own paths were compared."""
+    import sys
+
+    from ouroboros import headless, workspace_file_outputs as outputs, workspace_patch_capture as capture
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import subagent_integration as integration
+
+    source, data = case[1:3]
+    store, script = tmp_path / "store", tmp_path / "pointer.py"
+    store.mkdir()
+    script.write_text("""import hashlib, pathlib, sys
+data, store = sys.stdin.buffer.read(), pathlib.Path(sys.argv[2])
+if sys.argv[1] == "clean" and not data.startswith(b"pointer "):
+    name = hashlib.sha256(data).hexdigest()
+    (store / name).write_bytes(data)
+    data = b"pointer " + name.encode()
+elif sys.argv[1] == "smudge":
+    data = (store / data.split()[1].decode()).read_bytes()
+sys.stdout.buffer.write(data)
+""", encoding="utf-8")
+    for side in ("clean", "smudge"):
+        git(source, "config", f"filter.pointer.{side}",
+            f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}" {side} "{store.as_posix()}"')
+    (source / ".gitattributes").write_bytes(b"*.model filter=pointer\n" if behind_filter else b"*.model -text\n")
+    path, original = source / "weights.model", b"weights " * 100
+    path.write_bytes(original)
+    git(source, "add", "--", ".gitattributes", path.name)
+    git(source, "commit", "-qm", "model")
+    monkeypatch.setattr(capture, "_PATCH_FILE_REFERENCE_BYTES", 256)
+    child, task = admit(case, "child", "parent")
+    assert (child / path.name).read_bytes() == original
+    returned = original[:-1] + b"!"
+    (child / path.name).write_bytes(returned)
+    (child / "a.txt").write_bytes(b"base\nhelper\n")
+    write_task_result(data, "child", "completed", **{k: v for k, v in task.items() if k != "id"})
+    headless.finalize_task_artifacts(data, task)
+    ctx, compare = parent_context(case), integration._baseline_drifted_paths
+    patch, manifest, _ = integration._locate_child_patch(ctx, "child")
+    [row] = outputs.file_output_changes(manifest, patch.parent)
+    older = {**row, "before": outputs._side(path), "git_source_preimage": True}  # as captured before Git compared it
+    with outputs.prepare_file_outputs([older], source, baseline_sha=git(source, "rev-parse", "HEAD").decode().strip()):
+        pass
+
+    def late(*args, **kwargs):
+        found = compare(*args, **kwargs)
+        if edited == "between":
+            path.write_bytes(b"W" + original[1:])
+        return found
+
+    monkeypatch.setattr(integration, "_baseline_drifted_paths", late)
+    if edited == "before":
+        path.write_bytes(b"W" + original[1:])
+    reply = integration._integrate_subagent_patch(ctx, task_id="child")
+    if edited:
+        assert "file-result target changed from baseline" in reply, reply
+        assert path.read_bytes() == b"W" + original[1:] and (source / "a.txt").read_bytes() == b"base\n"
     else:
-        assert row["before"] is None and row["git_source_preimage"] is True
+        assert "✅ Integrated" in reply, reply
+        assert path.read_bytes() == returned and (source / "a.txt").read_bytes() == b"base\nhelper\n"
+        assert git(source, "show", f":{path.name}").startswith(b"pointer ") == behind_filter
 
 
-
-@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
-def test_native_preimages_read_once_and_keep_readable_neighbors(tmp_path, monkeypatch, object_format):
-    import hashlib
+def test_starting_a_copy_opens_no_file_git_calls_unchanged(tmp_path, monkeypatch):
+    """However many files a project has and whatever line endings they carry, only the edited ones are looked at."""
+    import builtins
+    import io
     import os
 
-    from ouroboros import workspace_file_outputs as outputs
-    from ouroboros.confined_files import ConfinedDirectory
+    from ouroboros import work_domain
 
-    names = ["locked.txt", "crlf.txt", "lf.txt", "drift.txt"]
-    lf = b"a\nb\n"
-    crlf = b"a\r\nb\r\n"
-    for name in names:
-        (tmp_path / name).write_bytes(lf if name == "lf.txt" else crlf)
-    opened = []
-    open_for_read = ConfinedDirectory.open_for_read
-    original_side = outputs._side
+    source = tmp_path / "source"
+    source.mkdir()
+    git(source, "init", "-q")
+    for key, value in (("user.name", "Fixture"), ("user.email", "f@example.invalid"), ("core.autocrlf", "false")):
+        git(source, "config", key, value)
+    (source / ".gitattributes").write_bytes(b"*.txt text eol=lf\n")
+    kept = {"crlf.txt": b"a\r\n", "same.bin": b"a\n", "folder/deep.txt": b"b\r\n"}
+    for name, content in {**kept, "edited.bin": b"old\n"}.items():
+        (source / name).parent.mkdir(exist_ok=True)
+        (source / name).write_bytes(content)
+    git(source, "add", "--", ".")
+    git(source, "commit", "-qm", "source")
+    (source / "edited.bin").write_bytes(b"new\n")
+    touched = set()
 
-    def one_read(directory, name):
-        opened.append(name)
-        if name == "locked.txt":
-            raise PermissionError("fixture: sharing violation")
-        return open_for_read(directory, name)
+    def watched(real):
+        def call(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)):
+                touched.add(os.path.basename(os.fspath(path)))
+            return real(path, *args, **kwargs)
+        return call
 
-    def old_reread(path, **kwargs):
-        opened.append(path.name)
-        return original_side(path, **kwargs)
-
-    def git(*command, stdin=b""):
-        if command == ("rev-parse", "--show-object-format"):
-            return object_format.encode() + b"\n"
-        assert command == ("hash-object", "--no-filters", "--stdin-paths") and b"locked.txt" in stdin
-        raise PermissionError("fixture: the old Git batch hits the locked file")
-
-    monkeypatch.setattr(ConfinedDirectory, "open_for_read", one_read)
-    monkeypatch.setattr(outputs, "_side", old_reread)
-    observed = outputs.observe_native_preimages(tmp_path, git, b"", names, set())
-    blob = hashlib.new(object_format, b"blob 4\0" + lf).hexdigest().encode()
-    inventory = b"".join(b"100644 blob " + blob + b"\t" + n.encode() + b"\0" for n in names)
-    drift = tmp_path / "drift.txt"
-    drift.write_bytes(b"b\r\na\r\n")  # same size, known metadata movement even on coarse filesystems
-    os.utime(drift, (946684800, 946684800))
-    receipt = outputs.finish_native_preimages(tmp_path, tmp_path, inventory, observed)
-    raw = receipt["git_file_preimages"]
-    assert receipt["received_git_preimages"] == {} and "lf.txt" not in raw
-    assert raw["locked.txt"] is None and raw["drift.txt"] is None
-    assert raw["crlf.txt"]["sha256"] == hashlib.sha256(crlf).hexdigest()
-    assert raw["crlf.txt"]["size"] == len(crlf)
-    assert opened == names  # one attempt each before staging, no regular byte read after checkout
+    with monkeypatch.context() as reads:
+        for owner, name in ((os, "open"), (io, "open"), (builtins, "open"), (work_domain, "lstat")):
+            reads.setattr(owner, name, watched(getattr(owner, name)))
+        handle = trees.provision_worktree(repo_dir=source, task_id="large", worktree_root=tmp_path / "copies",
+                                          data_dir=tmp_path / "data", source_is_system_repo=False)
+    assert not touched & {name.rpartition("/")[2] for name in kept}, touched
+    [row] = trees.list_worktrees(tmp_path / "data")
+    assert row["received_git_preimages"] == {} and (Path(handle.path) / "edited.bin").read_bytes() == b"new\n"
 
 
 def test_many_staged_removals_cross_two_native_captures_with_an_ordinary_patch(case):

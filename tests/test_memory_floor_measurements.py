@@ -63,6 +63,30 @@ def test_returning_from_global_unread_count_does_not_measure_every_conversation(
     assert measured <= 32, f"{groups} conversations needed {measured} complete measurements"
 
 
+@pytest.mark.parametrize("pages", [100, 1000])
+def test_pages_come_back_from_their_count_by_their_first_sentence_without_a_measure_a_page(pages):
+    """A story long enough to stand as one count while the window still has room: that room brings the newest pages back
+    to their first sentence. The count hid their addresses, so a page costs more than its own saving says and the first
+    batch never fits; a whole measure for each page of it made such a start's cost grow with my whole life story."""
+    snapshot, calls = syn.snapshot(story=syn.placed_pages(pages, 900)), []
+
+    def price(level):
+        calls.append(level)
+        return mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+
+    ids = tuple(page["id"] for page in snapshot.story)
+    led, counted = price(mv.FloorLevel((("F5l", ids),))), price(mv.FloorLevel((("F5", ids), ("F5a", ("story",)))))
+    bound = (led + counted) // 2
+    calls.clear()
+    level = mf.fit_memory_view(snapshot, {"margin": bound, "physical": 10**9}, measure=price)
+    measured, shown = len(calls), dict(level.addressed)
+    back = len(shown["F5l"])
+    assert shown["F5a"] == ("story",) and pages // 4 < back < pages and (*shown["F5"], *shown["F5l"]) == ids  # the newest came back
+    more = mv.FloorLevel((("F5l", ids[-back - 1:]), ("F5", ids[:-back - 1]), ("F5a", ("story",))))
+    assert price(level) <= bound < price(more)  # and not one more page fits
+    assert measured <= 10 + pages.bit_length(), f"{pages} pages took {measured} complete measurements"
+
+
 @pytest.mark.parametrize("rows", [100, 1000])
 def test_the_window_takes_my_humans_oldest_open_rows_without_a_measure_a_row(rows):
     """A long-lived Main whose every other form is already taken: this room's range stands and the window still needs
@@ -86,6 +110,29 @@ def test_the_window_takes_my_humans_oldest_open_rows_without_a_measure_a_row(row
     fewer = mv.FloorLevel(tuple((step, ids[:-1] if step == "F7" else ids) for step, ids in level.addressed))
     assert price(level) <= bound < price(fewer)  # and one row fewer does not fit
     assert measured <= walk + 2 + rows.bit_length(), f"{rows} rows took {measured - walk} measures beyond the walk"
+
+
+@pytest.mark.parametrize("rows", [100, 1000])
+def test_rows_a_range_hides_come_back_whole_where_they_fit_and_cost_no_measure_each(rows):
+    """Under this room's standing range a reply of mine reads alike by its address and by its opening, and a start undid the
+    address of each such reply with a whole measure of its own. They are undone for one measure, never skipped: a reply left
+    at its address there would not come back whole, whatever room there is."""
+    lane = [syn.spoken(i, "ouroboros", 600) for i in range(rows)]
+    snapshot, calls = syn.snapshot(room_facts=syn.room(lane1=lane)), []
+
+    def price(level):
+        calls.append(level)
+        return mf.tokens_of(mv.story_chars(snapshot, level)) + mf.tokens_of(mv.room_chars(snapshot, level))
+
+    least = price(mf.fit_memory_view(snapshot, {"margin": 0, "physical": 10**9}, measure=price))
+    for fitting in (0, 5):
+        calls.clear()
+        bound = least + fitting * mf.view_tokens(lane[-1]["line"]) + 40
+        level = mf.fit_memory_view(snapshot, {"margin": bound, "physical": 10**9}, measure=price)
+        taken, text = len(calls), mv.render_room(snapshot, level)
+        assert "F7a" in dict(level.steps) and price(level) <= bound
+        assert [row["line"] in text for row in lane] == [False] * (rows - fitting) + [True] * fitting  # the newest of them
+        assert taken <= 24, f"{rows} hidden rows, {fitting} of them back, took {taken} complete measurements"
 
 
 def test_a_row_an_import_kept_twice_is_one_choice_of_the_window():
@@ -576,9 +623,10 @@ def test_a_childs_floor_fact_counts_the_lines_its_view_shows_beside_its_floor_no
     shown = start.projection(start.initial_mode).memory_facts
     floor, level = shown['floor'], mf.kept_level(child, shown)
     assert floor['forms'] == mf.form_counts(child, level) and floor['note_forms'] == mf.floor_forms(child, level)[1]
-    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}}, floor['forms']
+    opening = {'story openings': {'lines': 2, 'sources': 1}}  # my account, which goes no lower than its opening
+    assert floor['forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 11}, **opening}, floor['forms']
     assert floor['note_forms']['sent'] == {'story pointers': {'lines': 3, 'sources': 3}}, floor['note_forms']
-    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}}, floor['note_forms']
+    assert floor['note_forms']['emergency'] == {'story lists': {'lines': 1, 'sources': 8}, **opening}, floor['note_forms']
 
 
 # ---- pieces of the view: each local form priced once, only the price stays, and a level costs what its text costs ------

@@ -51,7 +51,9 @@ ATTENTION_KINDS = (
     "blocker", "question", "interface_contract", REVIEW_REQUESTED_KIND,
     DELEGATION_CONSTRAINT_KIND,
 )
-DELEGATION_CONSTRAINT_DIRECTIVES = ("halt_fanout", "cap_children", "require_lane", "block_surface")
+# What a new note may ask. A saved require_lane still holds and is released (``effective_delegation_budget``); a new one
+# could only hold every helper, since no field of schedule_subagent picks a lane.
+DELEGATION_CONSTRAINT_DIRECTIVES = ("halt_fanout", "cap_children", "block_surface")
 CHILD_RESULT_DISPOSITION_TYPE = "child_result_disposition"
 CHILD_RESULT_DISPOSITIONS = frozenset({"integrated", "irrelevant", "deferred"})
 _CHILD_RESULT_DISPOSITION_FIELDS = frozenset({
@@ -197,6 +199,11 @@ def normalize_child_result_disposition_payload(payload: Any) -> Dict[str, str] |
     }
 
 
+def _refused(problem: str) -> str:
+    """``tree_ledger_append``'s refusal of a note: what does not fit, what would, and that no entry was made."""
+    return f"⚠️ TOOL_ARG_ERROR (tree_note): {problem}. Nothing was recorded."
+
+
 def tree_ledger_append(
     root_id: str,
     kind: str,
@@ -218,41 +225,35 @@ def tree_ledger_append(
     try:
         rid = validate_task_id(root_id)
     except ValueError:
-        return "⚠️ TOOL_ARG_ERROR (tree_note): no/invalid task-tree scope (root_task_id missing or malformed)."
+        return _refused("no/invalid task-tree scope (root_task_id missing or malformed)")
     kind_norm = str(kind or "note").strip().lower()
     if kind_norm not in LEDGER_KINDS:
-        return f"⚠️ TOOL_ARG_ERROR (tree_note): kind must be one of {LEDGER_KINDS}"
+        return _refused(f"kind={kind!r} is not one of {', '.join(LEDGER_KINDS)}")
     body = str(text or "").strip()
     if not body:
-        return "⚠️ TOOL_ARG_ERROR (tree_note): text is required"
+        return _refused("text is empty")
     if len(body) > _MAX_TEXT_CHARS:
-        return (
-            f"⚠️ TOOL_ARG_ERROR (tree_note): entry exceeds {_MAX_TEXT_CHARS} chars "
-            f"({len(body)}) — a ledger entry is a short coordination note; keep it terse "
-            "and move bulk detail to an artifact."
-        )
+        return _refused(f"text has {len(body)} characters, {len(body) - _MAX_TEXT_CHARS} more than the {_MAX_TEXT_CHARS} "
+                        "of one entry; longer detail can stand in an artifact that the note names")
     payload_out: Dict[str, Any] = {}
     if kind_norm == REVIEW_REQUESTED_KIND:
         normalized_review = normalize_review_request_payload(payload)
         if normalized_review is None:
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): review_requested payload must contain "
-                "exactly evidence_ref (1..1000 chars) and evidence_sha256 (64-char "
-                "lower/upper-case hex). The request is advisory and does not start review."
-            )
+            return _refused(
+                "review_requested payload must contain exactly evidence_ref (1..1000 chars) and evidence_sha256 "
+                "(64-char lower/upper-case hex). The request is advisory and does not start review")
         payload_out = normalized_review
     elif kind_norm == DELEGATION_CONSTRAINT_KIND:
         if not isinstance(payload, dict):
-            return "⚠️ TOOL_ARG_ERROR (tree_note): delegation_constraint requires a structured payload object."
+            return _refused("delegation_constraint requires a payload object whose directive is one of "
+                            + ", ".join(DELEGATION_CONSTRAINT_DIRECTIVES))
         directive = str(payload.get("directive") or "").strip().lower()
         if directive not in DELEGATION_CONSTRAINT_DIRECTIVES:
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): delegation_constraint payload.directive "
-                f"must be one of {DELEGATION_CONSTRAINT_DIRECTIVES}"
-            )
+            return _refused("delegation_constraint payload.directive must be one of "
+                            + ", ".join(DELEGATION_CONSTRAINT_DIRECTIVES))
         scope = payload.get("scope")
         if scope is not None and not isinstance(scope, (str, dict)):
-            return "⚠️ TOOL_ARG_ERROR (tree_note): delegation_constraint payload.scope must be a string or object."
+            return _refused("delegation_constraint payload.scope must be a string or object")
         raw_constraint_id = str(payload.get("constraint_id") or "").strip()
         if not raw_constraint_id:
             seed = "|".join([
@@ -288,11 +289,18 @@ def tree_ledger_append(
             # This flag is used only by join_ledger after direct-lineage and
             # current-result validation. Generic tree_note cannot bypass it.
             payload_out = normalized
-        else:
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): structured payload is supported only for "
-                "delegation_constraint and validated decision contracts."
-            )
+        elif not (task_id and set(payload) == {"created_by"}):  # a label alone is no content: the entry names its author
+            keys = ", ".join(sorted(map(str, payload)))
+            keys = keys if len(keys) <= 160 else f"{keys[:159]}…"
+            return _refused(
+                f"payload ({keys}) has no type={CHILD_RESULT_DISPOSITION_TYPE!r}, the one payload kind=decision takes: "
+                "with child_task_id, disposition and child_result_sha256, or with children, and no other key, since the "
+                "reason is the text. A decision about anything but a direct child's result is text alone"
+                if kind_norm == "decision" else
+                f"payload ({keys}) does not go with kind={kind_norm}: that note is text alone, which can hold what the "
+                "payload says, and the host records who wrote it. The notes that carry a payload mean something else: "
+                "review_requested asks the parent for a review, delegation_constraint limits further helpers, and "
+                f"decision with type={CHILD_RESULT_DISPOSITION_TYPE!r} records what became of a direct child's result")
     path = tree_ledger_path(rid, data_root=data_root)
     try:
         # Validated child-result dispositions are the sole disposition authority
@@ -306,10 +314,8 @@ def tree_ledger_append(
             and path.is_file()
             and path.stat().st_size > _MAX_LEDGER_BYTES
         ):
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): the task-tree ledger is full (>2MB) — it is for "
-                "coordination artifacts, not bulk data; summarize or move detail to artifacts."
-            )
+            return _refused("the task-tree ledger is full (>2MB) and takes no more notes of any length, only decisions "
+                            "about a direct child's result; an artifact can hold what the others need")
     except OSError:
         pass
     attention = bool(needs_parent_attention) or kind_norm in ATTENTION_KINDS
@@ -340,7 +346,8 @@ def tree_ledger_append(
             "⚠️ TREE_LEDGER_WRITE_FAILED: the task-tree ledger append was not confirmed. "
             "Check the ledger before repeating it."
         )
-    return f"OK: task-tree ledger[{rid}] += {kind_norm} entry ({len(body)} chars)."
+    label = " Its created_by label was not kept: the entry names the task that wrote it." if payload and not payload_out else ""
+    return f"OK: task-tree ledger[{rid}] += {kind_norm} entry ({len(body)} chars).{label}"
 
 
 def record_subscription_window_exhausted(

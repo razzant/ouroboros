@@ -6,6 +6,8 @@ import {
     bindWindowsHosting, outcomeLine, pendingLines, plannedActions, setupDialogText, windowsHostingCardHtml,
 } from '../modules/settings_win_hosting.js';
 import { keyRemovedLine, passkeysApi } from '../modules/settings_win_hosting_passkeys.js';
+import { fmt } from '../modules/i18n.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -21,8 +23,12 @@ function fakeWindow() {
 
 function fakeNode() {
     const listeners = new Map();
+    let own = '';
     return {
-        hidden: false, disabled: false, checked: false, textContent: '', innerHTML: '', dataset: {}, attrs: {},
+        hidden: false, disabled: false, checked: false, innerHTML: '', dataset: {}, attrs: {},
+        // Its words are its own, or the host's in a span marked as written (ui_primitives.js setResult).
+        get textContent() { return own + this.children.filter((child) => 'i18nServer' in child.dataset || 'i18nAuthored' in child.dataset).map((child) => child.textContent).join(''); },
+        set textContent(words) { own = String(words ?? ''); this.children.length = 0; },
         children: [], ownerDocument: fakeDocument(),
         append(...nodes) { this.children.push(...nodes); },
         addEventListener: (type, fn) => listeners.set(type, fn),
@@ -188,7 +194,7 @@ function fakeDocument() {
         createElement(tag) {
             const listeners = new Map();
             return {
-                tag, ownerDocument: doc, children: [], className: '', textContent: '', innerHTML: '', value: '',
+                tag, ownerDocument: doc, children: [], dataset: {}, className: '', textContent: '', innerHTML: '', value: '',
                 checked: false, type: '', placeholder: '', rows: 0, spellcheck: true, hidden: false,
                 append(...nodes) { this.children.push(...nodes); },
                 addEventListener: (type, fn) => listeners.set(type, fn),
@@ -459,7 +465,7 @@ test('on another device a passkey approves removing an own key after its words a
     await settle();
     await block.section.fire('click', keyRemoveClick());
     await settle();
-    assert.match(asked[0].body, /Windows account: example/, 'the host’s own words come before the passkey');
+    assert.match(fmt(asked[0].body, asked[0].bodyParams), /Windows account: example/, 'the host’s own words come before the passkey');
     assert.equal(asked[0].confirmLabel, 'Approve with passkey');
     assert.deepEqual(calls.map((call) => call[0]), ['begin', 'finish']);
     assert.deepEqual(calls[1][2], { id: 'cred', response: {} });
@@ -585,4 +591,56 @@ test('a cancelled or lost approval sends no press', async (t) => {
         dispose();
     }
     assert.deepEqual(sent, []);
+});
+
+test('the card asks the translator for its own words, never for a network, an account, a key, a path or an error', async (t) => {
+    const page = overlayPage(t, { entries: { 'this network': { text: 'эта сеть' } } });
+    const custom = { ...ACCOUNT, is_admin_target: false, key_file: 'custom', key_file_value: 'C:\\quill\\keys' };
+    const pending = [{ id: 'network_category', state: 'missing', code: 'public_network', offer: [{ id: 7, alias: 'Wi-Fi', name: 'Quill home' }] },
+        { id: 'key_authorized', state: 'missing', code: 'custom_key_file' }, { id: 'service_running_auto', state: 'missing', code: 'not_running' }];
+    const asked = [];
+    let answer = async () => { throw Object.assign(new Error('x'), { status: 500, body: { error: 'quill holds the port' } }); };
+    const win = withApi(t, {
+        windowsHostingStatus: async () => view(pending, { account: custom, hosting: true, door: { listening: false, error: 'port 22 is held by quill.exe' },
+            managed_keys: { keys: [{ sha: 'ab', type: 'ssh-ed25519', comment: 'quill@laptop', fingerprint: 'SHA256:quillprint' }] },
+            first_connect: { user: 'quill', computer: 'QUILL-PC', fingerprints: ['SHA256:quillhost'] } }),
+        windowsHostingPreview: async () => ({ preview_id: PREVIEW_ID, title: 'Turn off?', lines: ['Windows account: quill'], remote: true }),
+        setWindowsHosting: (...args) => answer(...args),
+        ...approvedHere([], 'approved'),
+        passkeys: { view: async () => ({ available: true, passkeys: [{ id: 'c1', name: 'Quill phone', origin: 'https://quill.example.test', fingerprint: 'AA quill', last_used: '2026-12-24T10:00:00Z' }],
+            pending: [{ pending_id: 'p1', name: 'Quill tablet', origin: 'https://quill.example.test', code: 'QUILL7' }] }) },
+    });
+    desktopApp(win, async () => ({ submitted: true }));
+    const block = fakePage();
+    const dispose = bindWindowsHosting(block.page, { ask: async (options) => { asked.push(options); return false; }, copy: async () => {} });
+    await settle();
+    await settle();
+    const { nodes } = block, said = [nodes['toggle-note'].textContent];
+    await nodes.setup.fire('click');
+    const container = fakeDocument().createElement('section');
+    asked[0].content.mount(container);
+    const choices = walk(container).map((node) => node.textContent).filter(Boolean);
+    // A switch refused by the host, one saved in part, and an outcome that names what went wrong.
+    nodes.toggle.checked = false;
+    await nodes.toggle.fire('change');
+    assert.equal(nodes.status.textContent, 'Quill holds the port.');
+    assert.equal(nodes.status.children.some((child) => 'i18nServer' in child.dataset), true, 'the host answered: its sentence is marked as its own');
+    answer = async () => ({ hosting: true, steps: { cli: { state: 'failed', error: 'quill.exe is open' } } });
+    nodes.toggle.checked = true;
+    await nodes.toggle.fire('change');
+    said.push(nodes.status.textContent, outcomeLine({ state: 'failed', outcome: 'incomplete', error: 'quill denied' }).text,
+        outcomeLine({ state: 'failed', outcome: 'undo_incomplete', differences: ['the network Quill home'] }).text, outcomeLine({ state: 'failed', error: 'quill denied' }).text,
+        keyRemovedLine({ removed: 'SHA256:quillprint', elsewhere: ['a line from quill'], keys_error: 'quill holds it' }).text, ...choices);
+    assert.match(said[1], /^Turned on, but not every part: the ouroboros command: quill\.exe is open\.$/);
+    assert.ok(choices.includes('Mark “Quill home” (Wi-Fi) as a home or work network'), choices.join(' | '));
+    const drawn = page.draw([...['list', 'keys', 'passkeys', 'first-connect'].map((name) => nodes[name].innerHTML), ...said.map((words) => `<p>${words}</p>`)].join(''));
+    assert.match(drawn.textContent, /Windows treats “Quill home” \(Wi-Fi\) as a public network.*keys from C:\\quill\\keys, which Set up does not write/s);
+    assert.match(drawn.textContent, /quill@laptop.*Quill phone.*https:\/\/quill\.example\.test · AA quill · last used 2026-12-24 10:00 UTC.*Quill tablet \(waiting to be added\).*match code QUILL7/s);
+    const templates = page.asked();
+    assert.deepEqual(templates.filter((words) => /quill/i.test(words)), []);
+    for (const words of ['Not running. Set up starts it and makes it start with Windows.', 'Mark {network} as a home or work network', '{name} (waiting to be added)', 'Undo could not put everything back: {differences}',
+        'Turned on, but not every part: {steps}.', 'the ouroboros command', 'On, but Ouroboros is not listening for linked computers yet: {error}',
+        'On your other computer, introduce this one by the SSH name <1></1> (or put this computer’s address after the @).']) assert.ok(templates.includes(words), words);
+    assert.ok(templates.some((words) => /^(?:· )?match code$/.test(words)));
+    dispose();
 });

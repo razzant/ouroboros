@@ -12,6 +12,7 @@ import logging
 import pathlib
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict
 from ouroboros.cost_projection import LIVE_ROOT_COSTS
 from ouroboros.deadline_utils import activity_now
@@ -225,7 +226,8 @@ def _beat(evt: Dict[str, Any], ctx: Any) -> None:
         cost_fields = LIVE_ROOT_COSTS.fields(ctx.DRIVE_ROOT, task_id, task, evt)
         try:
             ctx.bridge.push_log({
-                "ts": evt["ts"],
+                "ts": (evt["ts"] if isinstance(evt["ts"], str)  # live log readers parse ISO, never epoch seconds
+                       else datetime.fromtimestamp(spoken, timezone.utc).isoformat()),
                 "type": "task_heartbeat",
                 "task_id": task_id,
                 "task_type": task.get("type"),
@@ -343,21 +345,19 @@ def _handle_ui_i18n_updated(evt: Dict[str, Any], ctx: Any) -> None:
 
 def _handle_mcp_signed_in(evt: Dict[str, Any], ctx: Any) -> None:
     """A turn finished a remote MCP server's sign-in (``remote_mcp_sign_in``); this process owns the tool
-    catalog, so it lists that server again, on its own thread: a listing waits on the network."""
-    server_id = evt.get("server_id")
-    if not isinstance(server_id, str) or not server_id.strip():
+    catalog, so it lists the signed-in configuration again, on its own thread."""
+    server_id, expected, consent = (evt.get(key) for key in ("server_id", "expected_identity", "expected_consent"))
+    if not all(isinstance(value, str) and value.strip() for value in (server_id, expected, consent)):
         return
 
     def _list() -> None:
         try:
-            from ouroboros.mcp_client import ensure_configured_from_settings, get_manager
+            from ouroboros.mcp_client import get_manager
 
-            ensure_configured_from_settings()
-            get_manager().refresh_server(server_id.strip())
+            # Refresh reads the saved configuration under the listing lock before contacting this server.
+            get_manager().refresh_server(server_id.strip(), expected_identity=expected, expected_consent=consent)
         except Exception:
-            log.warning("MCP listing after sign-in failed for %s", server_id, exc_info=True)
-
-    import threading
+            log.warning("MCP listing after worker sign-in could not finish")
 
     threading.Thread(target=_list, name="mcp-signed-in", daemon=True).start()
 
@@ -515,6 +515,5 @@ def _handle_acceptance_fence(evt: Dict[str, Any], ctx: Any) -> None:
     try:
         atomic_write_json(ack_path, {**result, "ts": utc_now_iso()}, trailing_newline=True)
     except Exception:
-        # Loud: without the acknowledgement the worker fails closed rather than
-        # reviewing against a possibly-racing subtree.
+        # Loud: the worker that asked hears nothing and delivers over that gap, which its own row keeps.
         log.error("Could not acknowledge acceptance-fence transition", exc_info=True)

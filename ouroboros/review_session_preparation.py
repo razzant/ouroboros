@@ -281,6 +281,28 @@ def review_first_start_window(window: Optional[float], opened_at: float, now: Ca
         _FIRST_START_WINDOW.reset(token)
 
 
+SEAT_REGISTRATION_WAIT_SEC = 300.0
+
+
+@contextmanager
+def outwait_peers(state: Dict[str, Any]):
+    """The seats of a wave start together and queue for the same registration locks, each held over a durable write:
+    on a slow disk the last of them outlasts an ordinary start's wait and is sent nothing, while its peers answer for
+    minutes. So a seat waits longer, counted from its beginning, until its start is on record (``state``). A seat with
+    a window of its own keeps the ordinary wait: its request's limit is set before the last of these locks."""
+    import time
+
+    from ouroboros.delegate_custody_usage import registration_wait
+
+    until = time.monotonic() + SEAT_REGISTRATION_WAIT_SEC
+
+    def left() -> float:
+        started = state.get("pending_invocation_id") or state.get("delegated_run_id")
+        return 0.0 if started or first_start_remaining() is not None else until - time.monotonic()
+    with registration_wait(left):
+        yield
+
+
 def first_start_remaining() -> Optional[Fraction]:
     reading = _FIRST_START_WINDOW.get()
     if reading is None:

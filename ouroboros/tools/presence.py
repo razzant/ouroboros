@@ -8,11 +8,14 @@ from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
 # Frozen forced-finalization records still decode these wire outcomes.
 PRESENCE_OUTCOMES = ("message", "silent", "tool_delivered", "deferred")
+# What my human's word said elsewhere can order here: filing it, an activation, their own words leaving a place or circle.
+_CITED_ACTS = ("add_note", "set_state", "remove_note", "disconnect", "edit_circle", "delete_circle")
 
 
-def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", **params: Any) -> str:
+def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", owner_words: str = "", **params: Any) -> str:
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.knowledge import focus_signature
+    from ouroboros.owner_citation import cited_owner_basis, note_text
     from ouroboros.owner_words import owner_words_contain
     from ouroboros import places
     from ouroboros.place_projection import circle_summary, places_view, place_view, connect_declared_place
@@ -23,15 +26,25 @@ def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", **par
     metadata = getattr(ctx, "task_metadata", {}) or {}
     owner_turn = (bool(getattr(ctx, "is_direct_chat", False)) and run_origin({"metadata": metadata})["owner_ingress"]
                   and metadata.get("wake_cause") != "focus" and metadata.get("initiator") != "consciousness")
-    owner = owner_turn
+    basis, refusal = cited_owner_basis(ctx, owner_words)  # their word for this act, wherever they said it
+    if basis and action == "add_note" and params.get("text"):
+        refusal = "with owner_words the note is that whole message; leave text out, or add your own note without owner_words."
+    elif basis and not owner_turn and action not in _CITED_ACTS:
+        refusal = f"owner_words serves {', '.join(_CITED_ACTS)}; leave it out for {action}."
+    if refusal:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=f"ERROR: {refusal}"))
     words = params.get("description") if action == "set_description" else params.get("text")
-    if action in {"add_note", "set_description"} or (action in {"create_circle", "edit_circle"} and words is not None):
-        owner = owner and owner_words_contain(ctx, words)  # an act is ordered by the turn; a text is signed by its composer
+    owner = owner_turn or bool(basis) and action in ("add_note", "set_state")  # an act is ordered by the turn or those words
+    if basis and action == "add_note":
+        params["text"] = note_text(ctx, basis)
+    elif action in {"add_note", "set_description"} or (action in {"create_circle", "edit_circle"} and words is not None):
+        owner = owner_turn and owner_words_contain(ctx, words)  # a text is signed by its composer
     author = places.AUTHOR_OWNER if owner else places.AUTHOR_OUROBOROS
 
     def by() -> dict:  # my human's words leave by their turn's act, or where their own words woke this focus now
         speaking = metadata.get("wake_cause") == "focus" and focus_owner_now(ctx)
-        return {"owner_turn": owner_turn, "writer": focus_signature(ctx),
+        cited = {"owner_words": basis.get("msg_id") or basis["cited"]} if basis else {}
+        return {"owner_turn": owner_turn or bool(basis), "writer": {**focus_signature(ctx), **cited},
                 "owner_speaks_in": str((metadata.get("focus") or {}).get("place_id") or "") if speaking else ""}
     try:
         if action == "list":
@@ -80,12 +93,14 @@ def _configure_presence(ctx: ToolContext, action: str, place_id: str = "", **par
     except (places.PlaceError, ValueError, TypeError) as exc:
         if getattr(exc, "code", "") == "place_activation_owner_only":
             return _publish_tool_result(ctx, ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED",
-                text="Only your human switches a place to Active, on its sheet or by a word in Main; propose it there."))
+                text="Only your human switches a place to Active: on its sheet, by a word in Main, or by owner_words naming "
+                     "their message or press that asks for it. Propose it there."))
         if getattr(exc, "code", "") == "place_owner_words_owner_only":
             return _publish_tool_result(ctx, ToolResult(status="blocked", code="RESOURCE_CONSTRAINT_BLOCKED", text=(
                 "⚠️ RESOURCE_CONSTRAINT_BLOCKED: place_owner_words_owner_only: these are your human's words; only they "
                 "remove or replace them: in the app, by a word in Main, or speaking in that place themselves (a circle's "
-                "words: in a place of that circle). Propose it there; words you wrote stay yours to change.")))
+                "words: in a place of that circle). Said elsewhere: name that message or press in owner_words. Else propose "
+                "it there; words you wrote stay yours to change.")))
         blocked = getattr(exc, "code", "") in {"place_owner_confirmation_required", "place_history_unavailable"}
         return _publish_tool_result(ctx, ToolResult(status="blocked" if blocked else "error",
             code="RESOURCE_CONSTRAINT_BLOCKED" if blocked else "TOOL_ARG_ERROR",
@@ -117,10 +132,12 @@ def get_tools() -> list[ToolEntry]:
         "name": "configure_presence",
         "description": (
             'Inspect places/connector choices; edit state, wakes, notes, folder or model. Only my human '
-            'activates a place, on its sheet or by words in Main. Propose it there. Only an owner-door turn '
+            'activates a place or removes their words: on its sheet, in Main, or by their message or press that '
+            'owner_words names. Propose it there. Only an owner-door turn '
             'confirms an owner account. Replace/remove superseded standing notes in the turn my human changes '
-            'them. Safety reads current notes for host-identified places per call. Exact human words written in '
-            "an owner-door turn carry their authorship; my summary stays my own. A place inherits its circle's "
+            'them. Safety reads current notes for host-identified places per call; what they allow or limit there '
+            'elsewhere, file whole: add_note with owner_words. Exact human words '
+            "written in an owner-door turn carry their authorship; my summary stays my own. A place inherits its circle's "
             'words beside its own notes. create_circle/edit_circle take name, text and model. delete_circle '
             'preserves connections and notes. set_circle assigns place_id to one circle_id (empty clears). '
             'set_description sets a short purpose (empty clears, never a rule). Circle words follow note '
@@ -131,9 +148,8 @@ def get_tools() -> list[ToolEntry]:
             "from the connector's tools, connection metadata or event route, not display labels; an actor ID is "
             'not necessarily a conversation ID. For connect, omitting account_id or conversation_id is admitted '
             'only by a generic unrestricted declaration: then empty account_id leaves the account scope '
-            'unrestricted and empty conversation_id covers all conversations in that scope. contribution_id '
-            'selects one ordinary published declaration of the connector; omitted, it selects the single '
-            'non-projected one. Groups for your personal Telegram bot are connected in Circles. For '
+            'unrestricted and empty conversation_id covers all conversations in that scope. '
+            'Groups for your personal Telegram bot are connected in Circles. For '
             "confirm_owner_account/revoke_owner_account, omitted account_id inherits the place's account; empty "
             'targets only a confirmation with no account restriction. Connect starts Silent using the installed '
             "connector's declaration; disconnect keeps room history."
@@ -150,6 +166,8 @@ def get_tools() -> list[ToolEntry]:
             "state": {"type": "string", "enum": ["active", "silent", "paused"]},
             "fact": {"type": "string", "description": "A core wake fact or signal.<slug> declared by this live connector."},
             "text": {"type": "string"}, "note_id": {"type": "string"},
+            "owner_words": {"type": "string", "description": "My human's word for this act: the row address of their "
+                            "message or press, their exact words here, or the pressed label. With add_note: that whole message as their note."},
             "working_folder": {"type": "string"}, "model": {"type": "string"},
             "platform_actor_id": {"type": "string"}, "label": {"type": "string"},
             "circle_id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"},

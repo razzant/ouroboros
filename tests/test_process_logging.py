@@ -50,13 +50,25 @@ def _run(code: str, tmp_path: pathlib.Path, *, script: bool = False) -> subproce
 def test_server_bootstrap_writes_server_log_through_redacting_handlers(tmp_path):
     logs = tmp_path / "logs"
     completed = _run(f"""
-        import json, logging, pathlib, threading
+        import json, logging, pathlib, threading, time
         from ouroboros.observability import SecretRedactingLogFilter
+        from ouroboros import process_logging
         from ouroboros.process_logging import configure_process_logging
         configure_process_logging(drive_logs=pathlib.Path({str(logs)!r}))
         configure_process_logging(drive_logs=pathlib.Path({str(logs)!r}))  # idempotent
         root = logging.getLogger()
         logging.getLogger("probe").info("Authorization: Bearer sk-or-v1-{'a' * 64}")
+        def ask():
+            try:
+                raise ValueError("401 from https://me:sk-or-v1-{'b' * 64}@host.test/v1")
+            except ValueError as refused:
+                raise RuntimeError("the call failed") from refused
+        try:
+            ask()
+        except RuntimeError:
+            logging.getLogger("probe").error("first", exc_info=True, stack_info=True)
+            process_logging.RecordHandoff("probe").log(logging.getLogger("probe"), logging.ERROR, "second", exc_info=True)
+        process_logging.finish_record_handoffs(time.monotonic() + 30)
         for handler in root.handlers:
             handler.flush()
         print("STATE", json.dumps({{
@@ -74,6 +86,67 @@ def test_server_bootstrap_writes_server_log_through_redacting_handlers(tmp_path)
     assert state["httpx"] >= logging.WARNING
     server_log = (logs / "server.log").read_text(encoding="utf-8")
     assert "probe" in server_log and "a" * 64 not in server_log
+    # Logging adds an exception and a stack after the filter: the key they quote is masked, what failed and where is not.
+    assert "b" * 64 not in server_log + completed.stderr
+    for text in (server_log, completed.stderr):
+        for said in ("first", "second"):
+            told = text.partition(f"probe: {said}\n")[2]
+            assert "in ask" in told and "ValueError: 401 from https://" in told and "RuntimeError: the call failed" in told
+        assert "Stack (most recent call last):" in text
+
+
+def test_a_key_saved_in_settings_is_hidden_in_a_log_whatever_its_form(tmp_path, monkeypatch):
+    """Few providers' keys are known by their form: one in an address, or a plain password, stood whole in ``server.log``
+    and in the row of a crash. A log hides what its process last read from Settings and reads nothing itself."""
+    from urllib.parse import quote, urlencode
+
+    from ouroboros import config, redaction
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+    from ouroboros.observability import SecretRedactingLogFilter
+    from ouroboros.utils import error_fields
+
+    keys = {"GEMINI_API_KEY": "AIzaMadeUp0123456789_abcdefghijklmnopqrs", "WEATHER_APPID": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "OUROBOROS_NETWORK_PASSWORD": "correct horse battery", "SIGNED_FEED_KEY": "Zm9v+bar/baz=="}
+    monkeypatch.setattr(os, "environ", {**os.environ})
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    # Two saved values the rules themselves look for: a word before a token, and the beginning of another key.
+    config.SETTINGS_PATH.write_text(json.dumps({**keys, "AUTH_SCHEME": "Bearer", "SHORT_CODE": "abcdef123456"}), encoding="utf-8")
+    query = {"key": keys["GEMINI_API_KEY"], "appid": keys["WEATHER_APPID"], "s": keys["SIGNED_FEED_KEY"],
+             "p": keys["OUROBOROS_NETWORK_PASSWORD"]}
+    url = f"https://maps.example/{quote(keys['SIGNED_FEED_KEY'])}/api?{urlencode(query)}"
+    never_saved = ["NeverSaved9876543210token", "_THE_REST_OF_ANOTHER_KEY_9999"]
+    sent = f"Authorization: Bearer {never_saved[0]}, then sk-abcdef123456{never_saved[1]}"
+
+    def said():
+        try:
+            raise ConnectionError(f"403 for {url}, signed in with {keys['OUROBOROS_NETWORK_PASSWORD']}; {sent}")
+        except ConnectionError as exc:
+            record = logging.LogRecord("probe", logging.ERROR, __file__, 1, "GET %s failed; %s", (url, sent),
+                                       (type(exc), exc, exc.__traceback__))
+            assert SecretRedactingLogFilter().filter(record)
+            return [record.getMessage(), record.exc_text, *error_fields(exc, traceback.format_exc()).values()]
+
+    assert all(keys["WEATHER_APPID"] in text and never_saved[0] not in text for text in said())  # by the rules alone
+    config.apply_settings_to_env(config.load_settings())
+    with monkeypatch.context() as unread:
+        unread.setattr(config, "load_settings", lambda *_a, **_k: pytest.fail("a log line read the settings"))
+        hidden = said()
+    for text in hidden:
+        assert "https://maps.example/***/api?key=***&appid=***&s=***&p=***" in text
+        assert not [name for name, key in keys.items() if key in text or quote(key) in text or urlencode({"": key}) in text], text
+        assert not [rest for rest in never_saved if rest in text], text  # what the rules hid, they still hide
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(redaction, "configured_secret_values", lambda: ())
+        assert redaction.saved_key_values() == () and said() == hidden
+    # A key brought by any owner's save, which not every one follows with an export of the settings.
+    _owner_update_settings(lambda current: {**current, "LATER_KEY": "f9e8d7c6b5a4"})
+    assert redaction.mask_for_log("refused f9e8d7c6b5a4") == "refused ***"
+    with monkeypatch.context() as broken:  # by a self-edit: the row of the crash it causes is still written
+        broken.setattr(redaction, "redact_projection", lambda *_a, **_k: 1 / 0)
+        broken.setattr("ouroboros.observability.redact_projection", redaction.redact_projection)
+        assert error_fields(ValueError("no f9e8d7c6b5a4"))["error"] == "ValueError('no ***')"
+        broken.setitem(sys.modules, "ouroboros.redaction", None)
+        assert error_fields(ValueError("boom"), "where") == {"error": "ValueError('boom')", "traceback": "where"}
 
 
 def test_httpx_logger_quieted(tmp_path):
@@ -248,6 +321,13 @@ def test_worker_crash_goes_through_the_shared_appender_and_the_log(tmp_path, cap
     assert rows[-1]["type"] == "worker_crash" and rows[-1]["phase"] == "make_agent"
     assert rows[-1]["worker_id"] == 3 and rows[-1]["error"] == "RuntimeError('agent build failed')"
     assert "agent build failed" in rows[-1]["traceback"]
+    key = "sk-or-v1-" + "a" * 64
+    try:
+        raise ConnectionError(f"401 with {key}")
+    except ConnectionError as exc:
+        worker_process._log_worker_crash(3, tmp_path, "make_agent", exc, traceback.format_exc())
+    said = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    assert key not in said and said.count("401 with ***REDACTED***") == 2, "the row keeps the reason, not the key"
     record = next(r for r in caplog.records if r.name == "supervisor.worker_process")
     assert record.exc_info[0] is RuntimeError
 

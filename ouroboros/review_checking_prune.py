@@ -12,10 +12,16 @@ workers also take to prepare, refresh, hand on and capture it, so a pass never r
 in the middle of these; the custody row of a review's start is written after them, outside
 that lock. Threads live with their task. A held one-shot copy stays for a live author or the
 Skills continuation door, within recorded run limits. Failed captures retry; what no proof and
-no save covers stays regardless of age, with its typed reason. Only unmarked materialization
+no save covers stays regardless of age, with its typed reason, one of its own where the engine
+was asked and cannot say what became of the run (``run_fate_unknown``). Only unmarked materialization
 leftovers expire; a refresh's staging goes once its seat's lock is free, and an older body's
 staging inside a seat at once (a pristine copy). Evidence, markers and the frozen views needed
 by uncaptured copies stay.
+
+Copies are judged in name order, in turns: a pass ends at the first copy past its time (``enough``) and names where it
+stood (``cursor``) and what it kept so far (``lap``), which the job row carries to the next pass, a restarted server's
+too. The pass that judges the last copy ends the lap: only it reads what every copy that stays needs, and so only it
+retires the checkouts and the views below.
 
 The views pass runs once per process (``views_since``: when the process began), under the
 lock (``.views.lock`` beside ``views/``) a freeze takes to reuse or publish a view. It removes
@@ -51,6 +57,7 @@ import json
 import os
 import pathlib
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Mapping, Optional
@@ -134,25 +141,52 @@ def _started_after(started: Any, since: Any) -> bool:
         return False  # an unknown start proves nothing about this copy
 
 
-def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, created_at: Any, snapshot: Any = None) -> tuple:
-    """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
-    open). False/None terminality retains; only runs born in this copy prove completion. Their recorded
-    start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
-    from ouroboros import delegate_custody_current as current
-    from ouroboros.delegate_custody import TERMINAL_STATES
-    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
-
-    snapshot = current.task_snapshot(data_root, task_id) if snapshot is None else snapshot
+def _working_in(snapshot: Mapping[str, Any], area: pathlib.Path) -> tuple:
+    """``(starts, runs)`` of a task's custody SNAPSHOT that name AREA as their folder: its pending starts, its runs."""
     target = str(area.resolve(strict=False))
 
     def names(root: Any) -> bool:
         return bool(root) and str(pathlib.Path(str(root)).resolve(strict=False)) == target
 
-    runs = [entry for entry in snapshot["runs"].values() if names(entry.execution_root)]
-    if any(names(row.get("execution_root")) for row in snapshot["pending"]) or not all(
-            entry.terminal_state in TERMINAL_STATES for entry in runs):
+    return ([row for row in snapshot["pending"] if names(row.get("execution_root"))],
+            [run for run in snapshot["runs"].values() if names(run.execution_root)])
+
+
+def _custody_hold(starts: Any, runs: Any) -> tuple:
+    """``(class, since)`` of a copy that a start without a run (STARTS) or a run without a terminal (among RUNS) keeps;
+    ``("", "")`` when neither does. ``run_open`` while one of them may still end or be found. ``run_fate_unknown``, dated
+    by the oldest, once the engine was asked about each and cannot say what became of it
+    (``delegate_custody_reconcile.look_up_ended_review_starts``, a run closed as absent): such a copy stays too, counted
+    apart, for neither its age nor another "not found" releases it, only a start bound or proven unsent after all."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+
+    unended = [run for run in runs if run.terminal_state not in TERMINAL_STATES]
+    if not starts and not unended:
+        return "", ""
+    if not all(start.get("start_lookup") for start in starts) or not all(run.settled for run in unended):
+        return "run_open", ""
+    asked = [start["start_lookup"]["requested_at"] for start in starts]
+    asked += [str(run.request_event.get("ts") or run.started_ts or "") for run in unended]
+    return "run_fate_unknown", min(filter(None, asked), default="")
+
+
+def _copy_run_state(data_root: Any, task_id: str, area: pathlib.Path, marker: Mapping[str, Any], snapshot: Any = None) -> tuple:
+    """One custody read (or the caller's ``snapshot`` of the task's custody): (runs over, continuation window
+    open). False/None terminality retains; only runs born in this copy (``marker``) prove completion. A read that found
+    a run dates it by the finding: it counts when its start names this copy's holder or none, or was made after the copy
+    was (one handed on in place), so never when it names the earlier turn whose folder this copy took. Their recorded
+    start/cap bound continuation; no new deadline is invented for unbounded or unknown timing."""
+    from ouroboros import delegate_custody_current as current
+    from ouroboros.delegate_custody import TERMINAL_STATES
+    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
+
+    starts, runs = _working_in(current.task_snapshot(data_root, task_id) if snapshot is None else snapshot, area)
+    if starts or not all(entry.terminal_state in TERMINAL_STATES for entry in runs):
         return False, True
-    own = [entry for entry in runs if _started_after(entry.started_ts, created_at)]
+    made, turn = marker.get("created_at"), str(marker.get("holder_operation_id") or marker.get("operation_id") or "")
+    own = [entry for entry in runs if _started_after(entry.started_ts, made)
+           and (getattr(entry, "window_started_at", None) is None or not turn
+                or entry.request_event.get("operation_id") in (None, "", turn) or _started_after(entry.request_event.get("ts"), made))]
     ends = []
     for entry in own:
         start, cap = parse_deadline_ts(entry.window_origin), int(getattr(entry, "max_seconds", 0) or 0)
@@ -170,7 +204,7 @@ def _seat_proven_over(data_root: Any, task_id: str, home: pathlib.Path, live: An
     try:
         marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
         for area in (home / "area", home / "area.noindex"):
-            over, _window = _copy_run_state(data_root, task_id, area, marker.get("created_at"), snapshot)
+            over, _window = _copy_run_state(data_root, task_id, area, marker, snapshot)
             if over is True:
                 return True
         return False
@@ -199,21 +233,18 @@ def _proven(data_root: Any, proven: Dict[Any, Any], task_id: str, home: pathlib.
 
 
 def _ended_task_hold(data_root: Any, home: pathlib.Path, marker: Mapping[str, Any], snapshot: Any,
-                     proven: Dict[Any, Any], live: Callable[[str], Any]) -> Optional[str]:
-    """Why a copy that no receipt describes and no run of its own proves over (a start never sent, a worker that died, a
-    turn moved aside) stays although its task is over: ``run_open`` while a start of that task is pending or a run of it
-    has no terminal, whatever folder it names. Rows name a copy by a path it may no longer have, so "no row names it"
-    proves nothing; a task proven over whose custody (``snapshot``) is closed as a whole does: ``""``, nobody can use it.
-    ``None``: not this rule's copy (a pseudo owner, a task not proven over, a copy still being made or held for its
-    continuation, whose window no run of its own bounds)."""
-    from ouroboros.delegate_custody import TERMINAL_STATES
-
+                     proven: Dict[Any, Any], live: Callable[[str], Any]) -> tuple:
+    """Why, and since when, a copy that no receipt describes and no run of its own proves over (a start never sent, a
+    worker that died, a turn moved aside) stays although its task is over: ``_custody_hold`` while a start of that task is
+    pending or a run of it has no terminal, whatever folder it names. Rows name a copy by a path it may no longer have, so
+    "no row names it" proves nothing; a task proven over whose custody (``snapshot``) is closed as a whole does: ``""``,
+    nobody can use it. ``None``: not this rule's copy (a pseudo owner, a task not proven over, a copy still being made or
+    held for its continuation, whose window no run of its own bounds)."""
     task_id = str(marker.get("task_id") or "")
     if (task_id in _PSEUDO_SEAT_OWNERS or marker.get("materializing") or marker.get("held_for_continuation")
             or not _proven(data_root, proven, task_id, home, live)):
-        return None
-    closed = not snapshot["pending"] and all(run.terminal_state in TERMINAL_STATES for run in snapshot["runs"].values())
-    return "" if closed else "run_open"
+        return None, ""
+    return _custody_hold(snapshot["pending"], snapshot["runs"].values())
 
 
 def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, marker: Mapping[str, Any],
@@ -673,14 +704,44 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
         _PASS_LOCK.release()
 
 
+def prune_in_turns(data_root: Any, live_task_ids: Any, seconds: float, **options: Any) -> Dict[str, Any]:
+    """The server's pass of SECONDS. Until half of it is gone it takes up ended reviews' lost starts and asks the engine
+    about each, for a copy can only follow what became of its start; a failure there never keeps the copies from being
+    judged. The rest judges them from the place the last pass left on the job row: a lap over hundreds of copies outlives
+    a server; one that began again at the first name with every restart never reached the last."""
+    from ouroboros import maintenance_jobs
+    from ouroboros.delegate_custody_reconcile import look_up_ended_review_starts
+
+    live = live_task_ids if callable(live_task_ids) else (lambda: live_task_ids)
+    stop, until, errors = options.get("stop") or (lambda: False), time.monotonic() + seconds, []
+    try:
+        look_up_ended_review_starts(data_root, lambda task: task in live(),
+                                    lambda: time.monotonic() < until - seconds / 2 and not stop())
+    except Exception as exc:
+        errors.append(f"lost review starts: {type(exc).__name__}: {exc}")
+    row = maintenance_jobs.job(data_root, "review_checkout_prune") or {}
+    place = {"cursor": str(row.get("cursor") or ""), "lap": row.get("lap") or []}
+    report = prune_review_checkouts(data_root, live_task_ids, enough=lambda: time.monotonic() > until,
+                                    after=place["cursor"], lap=place["lap"], **options)
+    if errors:
+        report["errors"] = [*errors, *report["errors"]]
+    reached = {key: report.pop(key, value) for key, value in place.items()}
+    if reached != place:  # also of a pass a Restart ends
+        maintenance_jobs.record(data_root, "review_checkout_prune", **reached)
+    return report
+
+
 def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: Optional[float] = None,
                            retention_days: Optional[int] = None, now: Optional[float] = None,
-                           stop: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+                           stop: Optional[Callable[[], bool]] = None, enough: Optional[Callable[[], bool]] = None,
+                           after: str = "", lap: Any = ()) -> Dict[str, Any]:
     """One pass over ``state/review_checkouts`` (see the module docstring).
 
     ``live_task_ids`` is a set or a callable asked again for each thread seat; ``stop`` is
-    asked before each seat. ``views_done`` reports a completed views pass, ``partial`` one whose
-    checkouts were not judged (a busy or unread seat, a stop, an unreadable review state)."""
+    asked before each seat, ``enough`` before each copy after the first. ``after`` and ``lap`` are the last pass's
+    ``cursor`` and ``lap``, both empty once a lap ended. ``views_done`` reports a completed views pass, ``partial`` one
+    that did not end its lap or whose checkouts were not judged (a busy or unread seat, a stop, an unreadable review
+    state)."""
     from ouroboros import delegate_custody_current as current
     from ouroboros.body_candidate import _recorded_terminal
     from ouroboros.maintenance_jobs import Holds
@@ -689,9 +750,10 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
     base = (pathlib.Path(data_root) / "state" / "review_checkouts").resolve(strict=False)
     seats, view_root = base / "seats", base / "views"
     views = views_since is not None
-    holds = Holds()  # the shared retirer shape (maintenance_jobs.record_pass): each kept copy by its typed reason
+    holds = Holds(lap)  # the shared retirer shape (maintenance_jobs.record_pass): each kept copy by its typed reason
     report: Dict[str, Any] = {"released": 0, "removed": 0, "kept": 0, "busy": 0, "capture_failed": 0,
-                              "checkouts_removed": 0, "checkouts_kept": 0, "errors": [], "holds": holds.rows()}
+                              "checkouts_removed": 0, "checkouts_kept": 0, "errors": [], "holds": holds.rows(),
+                              "cursor": after, "lap": holds.rows()}
     checkouts = _checkout_entries(base)
     if not (seats.is_dir() or checkouts or views and view_root.is_dir()):
         return {**report, "views_done": views}
@@ -702,9 +764,6 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             return {**report, "skipped": "custody_unreadable", "rested": True}
         live = live_task_ids if callable(live_task_ids) else (lambda: live_task_ids)
         stopped = stop or (lambda: False)
-        if views:  # existing once-per-process recovery pass; no periodic historical scan
-            from ouroboros.workspace_preflight import restore_seat_scratch_notes
-            restore_seat_scratch_notes(data_root, stop=stopped)
         cutoff = age_cutoff(get_gc_retention_days() if retention_days is None else retention_days, now)
         named, kept_views, unread, busy, sources = set(), set(), [], [], set()
         unknown_source = False
@@ -735,14 +794,15 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             thread_home = bool(thread) and seat_dir(data_root, task_id, f"thread:{thread}").resolve(
                 strict=False) == home
             snapshot = current.task_snapshot(data_root, task_id)  # one read: this copy's runs, then the task's closure
-            over, window_open = _copy_run_state(data_root, task_id, area, marker.get("created_at"), snapshot)
+            over, window_open = _copy_run_state(data_root, task_id, area, marker, snapshot)
             # Finished managed authors cannot continue this seat. The canonical Skills
             # endpoint can; its explicit continuation still enforces the original limits.
             continuation = bool(marker.get("held_for_continuation")) and window_open and (
                 task_id == "api_skill_review" or task_id in live())
             if over is False or continuation or thread_home and task_id in live():
                 report["kept"] += 1
-                holds.note("run_open" if over is False else "task_live", home.name)
+                why, since = _custody_hold(*_working_in(snapshot, area)) if over is False else ("task_live", "")
+                holds.note(why, home.name, since)
                 return True
             receipt = _receipt(data_root, task_id, operation) if operation else {}
             # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host,
@@ -758,11 +818,11 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     holds.note("capture_failed", home.name)
                     return True
             receipted = receipt.get("status") in _RECEIPTED
-            ended = None if receipted or over or not local_git else _ended_task_hold(
+            ended, since = (None, "") if receipted or over or not local_git else _ended_task_hold(
                 data_root, home, marker, snapshot, proven, lambda task: task in live())  # "": nobody can use the copy
             if ended:
                 report["kept"] += 1
-                holds.note(ended, home.name)
+                holds.note(ended, home.name, since)
                 return True
             if receipted or over and local_git or ended == "":
                 if not receipted and _last_use(area) >= cutoff:
@@ -810,8 +870,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 if held:
                     remove(entry)
 
-        def seat(home: pathlib.Path) -> set:
-            """One seat home; returns the views it still needs."""
+        def seat(home: pathlib.Path, judge: bool) -> set:
+            """One seat home; returns the views it still needs. JUDGE: a copy this pass decides; any other stays."""
             nonlocal unknown_source
             area = unindexed(home, "area")
             if home.is_symlink():  # never followed; it names no copy this pass could own
@@ -829,7 +889,8 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             with _seat_locked(lock_home, wait=False) as held:  # same owner for active and relocated thread turns
                 if not held:  # a worker is changing it; the views it needs are read in a later pass
                     report["busy"] += 1
-                    holds.note("seat_busy", home.name)
+                    if judge:
+                        holds.note("seat_busy", home.name)
                     busy.append(home.name)
                     return set()
                 try:
@@ -851,7 +912,7 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         if not thread:  # a copy already gone holds no scratch (a handoff a crash interrupted)
                             scratch(home, str(task_id or ""))
                         return set()
-                    kept = retire(home, area)
+                    kept = retire(home, area) if judge else True
                 except Exception as exc:  # its views are known and stay; the views pass need not wait for it
                     report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
                     kept = True
@@ -863,21 +924,50 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
                 return views_of if kept else set()
 
-        for home in sorted(seats.iterdir()) if seats.is_dir() else ():
-            if stopped():
-                return {**report, "skipped": "stopped", "rested": True}
+        def visit(home: pathlib.Path, judge: bool = False) -> None:
+            seen.add(home.name)
             try:
                 if home.name.startswith(".next-"):
                     staging(home)
                 elif home.is_symlink() or home.is_dir():  # a stray file (.DS_Store) is not a seat
-                    kept_views |= seat(home)
+                    kept_views.update(seat(home, judge))
             except Exception as exc:  # a seat whose views are unknown never stops the pass; it keeps every view
                 unread.append(home.name)
                 report["errors"].append(f"{home.name}: {type(exc).__name__}: {exc}")
+
+        homes, seen = sorted(seats.iterdir()) if seats.is_dir() else [], set()
+        for home in homes:
+            if home.name <= after or not _copy_present(home):
+                continue
+            if stopped():  # what it released is on record; one that judged nothing rested
+                return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
+            if seen and enough is not None and enough():
+                return {**report, "partial": True}
+            visit(home, judge=True)
+            report["cursor"] = home.name
+        for home in homes:  # the lap ends: what the copies the passes before judged still need
+            if home.name > after:
+                break
+            if stopped():
+                return {**report, "skipped": "stopped", "rested": not seen, "partial": True}
+            if _copy_present(home):
+                visit(home)
+        report["lap"] = [dict(row) for row in holds.rows()]  # the copies' own: the checkouts are judged whole each time
         if checkouts and not unread and not busy and not unknown_source and not stopped():
             _retire_checkouts(data_root, checkouts, live, cutoff, sources, stopped, holds, report)
         elif checkouts:  # a seat could not be judged: the checkouts wait, and the row keeps their holds
             report["partial"] = True
+        if stopped():  # the lap's end, and the checkouts it had not judged, is the next pass's
+            return {**report, "skipped": "stopped", "partial": True}
+        report.update(cursor="", lap=[])  # before the homes that hold no copy: a busy installation has thousands
+        if views:  # existing once-per-process recovery pass; no periodic historical scan
+            from ouroboros.workspace_preflight import restore_seat_scratch_notes
+            restore_seat_scratch_notes(data_root, stop=stopped)
+        for home in homes:
+            if stopped():
+                return {**report, "skipped": "stopped"}  # the lap is whole, only the views wait
+            if home.name not in seen:
+                visit(home)
         if views and not unread and not stopped():
             doomed = []
             with _seat_locked(base, wait=False, name=VIEWS_LOCK_NAME) if view_root.is_dir() else contextlib.nullcontext(
@@ -902,6 +992,6 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
             report["views_done"] = True
         return report
     except Exception as exc:  # housekeeping never breaks startup or maintenance
-        return {**report, "errors": [*report["errors"], f"{type(exc).__name__}: {exc}"]}
+        return {**report, "partial": True, "errors": [*report["errors"], f"{type(exc).__name__}: {exc}"]}
     finally:
         _PASS_LOCK.release()

@@ -33,6 +33,7 @@ from ouroboros.cli_interactive_view import (
 from ouroboros.cli_receipts import Send
 from ouroboros.cli_rooms import Room
 from ouroboros.cli_work_controls import WorkActions, reply_items
+from ouroboros.owner_commands import read_command
 
 
 def run(args: Any) -> int:
@@ -203,9 +204,9 @@ class Session:
     def special(self, text: str, echo: Callable[[], None] | None = None) -> bool:
         word = text.strip().casefold()
         leaving = word in ("/exit", "/quit")
-        if not leaving and not word.startswith("/panic"):
+        panic = read_command(text).name == "/panic"
+        if not leaving and not panic and not word.startswith("/panic"):
             return False
-        panic = word in ("/panic", "/panic now")
         starting = panic and self.panic_task is None
         if starting:
             # The captured connection can carry Panic even when no room is ready. Keep its reader alive.
@@ -223,7 +224,9 @@ class Session:
         elif panic:
             self.term.say("Panic was already attempted in this session.", "system")
         else:
-            self.term.say("Use /panic or /panic now. Nothing was sent.", "system")
+            # An older core behind --url still takes any word that begins with /panic as Panic.
+            self.term.say("Nothing was sent: this can be taken for Panic. "
+                          "/panic stops everything; to send these words, begin with another one.", "system")
         self.term.refresh()
         return True
 

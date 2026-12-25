@@ -71,12 +71,43 @@ def test_real_crash_retry_carries_original_source_across_two_lost_receivers(
     assert load_task_result(host.root, target_id)["admitted_dispatch_attempt"] == 3
 
 
-@pytest.mark.parametrize("restart", [False, True], ids=["quit", "acknowledged-restart"])
+def test_a_worker_keeps_the_saved_work_it_has_read_when_its_next_read_fails(host, tmp_path, monkeypatch):  # noqa: F811
+    """A starting worker reads the saved work for its clocks, builds the context and reads it again for its loop. That
+    second read met a locked file, and the work began anew from its request, the answers it had paid for dropped."""
+    from ouroboros import agent, evidence_packs, loop
+
+    _running(host, tmp_path, monkeypatch, "main")
+    _crash(queue, workers, monkeypatch, "held")
+    sent = worker(host, monkeypatch)
+    workers.assign_tasks()
+    [task] = sent
+
+    def context():
+        return SimpleNamespace(task_id="held", task_attempt=2, drive_root=host.root, budget_drive_root=host.root,
+                               task_metadata={}, task_contract={}, model_wait_context=None)
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("fixture: locked for a moment")
+
+    ctx, messages = context(), []
+    read = agent._load_start_continuation(context(), task)
+    agent._restore_saved_clocks(ctx, task, read)
+    monkeypatch.setattr(evidence_packs, "handle_bytes", locked)
+    assert loop._load_working_recovery(ctx, messages)["messages"] == read["messages"] and read["messages"] and not messages
+    assert ctx.working_recovery == task["_working_recovery"], "its source retires once the loop has restored it"
+    assert loop._load_working_recovery(ctx, messages) == {} and "could not be restored" in messages[0]["content"]
+
+
+@pytest.mark.parametrize(("restart", "later_body"), [(False, False), (True, False), (False, True)],
+                         ids=["quit", "acknowledged-restart", "after-a-rollback"])
 def test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint(
-    host, tmp_path, monkeypatch, restart,  # noqa: F811
+    host, tmp_path, monkeypatch, restart, later_body,  # noqa: F811
 ):
     from supervisor.restart_retention import prepare_restart_returns
+    from tests.test_working_checkpoint_shared import freezes_the_file_itself
 
+    if later_body:  # the source a rolled-back body froze: its receiver has no save of its own yet (#4507)
+        freezes_the_file_itself(monkeypatch)
     receiver, original = _first_receiver(host, tmp_path, monkeypatch, "project")
     monkeypatch.setattr(workers, "WORKERS", {})
     if restart:
@@ -95,6 +126,8 @@ def test_real_stop_restores_a_dispatched_receiver_without_its_first_checkpoint(
         assert queue.resume_budget_paused_task("held")["ok"]
     workers.assign_tasks()
     assert len(sent) == 1 and sent[0]["_attempt"] == 3
+    third = SimpleNamespace(task_id="held", drive_root=host.root, working_recovery=sent[0]["_working_recovery"])
+    assert wc.load_recovery(third)["messages"][-1]["content"] == "done a"
 
 
 @pytest.mark.parametrize("damage", ["missing_mark", "later_mark", "newer_torn"])
@@ -121,3 +154,7 @@ def test_a_relay_never_guesses_missing_prior_dispatch_or_replaces_a_newer_source
                                   cause="worker_crash", prior_task=prior)
     assert next_task["_working_recovery"] == prior["_working_recovery"]
     assert not wc.recovery_source_for_task(host.root, next_task)
+    # A conversation's retry meets no queue: its own start refuses the older source, and says that work was lost.
+    start = SimpleNamespace(task_id="held", task_attempt=3, drive_root=host.root, working_recovery=next_task["_working_recovery"])
+    with pytest.raises(ValueError, match="earlier attempt"):
+        wc.load_recovery(start)

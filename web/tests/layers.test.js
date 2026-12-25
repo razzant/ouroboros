@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clearReloadParams, createLayerStack } from '../modules/layers.js';
+import { bindDialogLayer, clearReloadParams, createLayerStack, shellLayers } from '../modules/layers.js';
 
 test('a destination level sits under its jump; its named parent control closes that level alone', () => {
     const layers = createLayerStack({ doc: null, win: null }), closed = [];
@@ -670,6 +670,121 @@ test('Back gives a dialog over the layers its Escape and keeps the layer; with n
     assert.deepEqual(closed, []);
     w.layers.back('host-back');
     assert.deepEqual(closed, ['drawer']);
+    w.layers.destroy();
+});
+
+// What the page shows, in document order: a popup that answers its Escape, and a window as its module keeps it: mounted
+// last at each opening, its layer bound there and dropped in its one close, which a save in flight refuses.
+function shown(w, name, log, tag, parent = w.doc.body) {
+    const el = w.node(tag, parent);
+    el.name = name;
+    w.doc.dialogs = [...w.doc.dialogs, el];
+    return { el, gone() { w.doc.dialogs = w.doc.dialogs.filter((other) => other !== el); log.push(name); } };
+}
+function popup(w, name, log, parent) {
+    const { el, gone } = shown(w, name, log, 'div', parent);
+    el.onkey = (event) => { if (event.key === 'Escape') { event.preventDefault(); gone(); } };
+}
+function openWindow(w, name, log, { tag = 'dialog', parent, stays = () => false, onClose = () => {} } = {}) {
+    const { el, gone } = shown(w, name, log, tag, parent);
+    const release = bindDialogLayer(el, () => { if (stays()) return; release(); gone(); onClose(); }, w.layers);
+    return { el, release };
+}
+
+test('a window over the page is one layer from its opening to its close, for Back alone; opened again it is a new one', async () => {
+    const w = world(), log = [], sizes = [];
+    const field = w.node('textarea', w.content);
+    field.focus();
+    w.layers.onChange((snapshot) => sizes.push(snapshot.size));
+    const first = openWindow(w, 'document', log);
+    assert.deepEqual([w.layers.size(), w.layers.get(w.layers.top()).el === first.el], [1, true]);
+    assert.deepEqual([w.doc.activeElement === field, w.app.inert, w.content.inert], [true, false, false],
+        'the window moves the focus and holds the page itself');
+    await tick();
+    w.win.fire('popstate');
+    assert.deepEqual([log, w.layers.size()], [['document'], 0], 'the system Back closes it');
+    openWindow(w, 'document', log);
+    first.release();  // the first opening's own, spent
+    assert.equal(w.layers.size(), 1, 'a late release of the first opening leaves the second its layer');
+    await tick();
+    w.layers.back('host-back');
+    await tick();
+    assert.deepEqual([log, sizes], [['document', 'document'], [1, 0, 1, 0]]);
+    assert.deepEqual(w.win.history.calls.map(([kind]) => kind), ['push', 'push', 'back'], 'and it leaves no history entry behind');
+    w.layers.destroy();
+});
+
+test('a window opened from any door joins the shell\'s stack; a page without one opens and closes it all the same', () => {
+    const layers = createLayerStack({ win: null, doc: null, shell: true });
+    let closed = 0;
+    const release = bindDialogLayer({}, () => { closed++; release(); });
+    assert.equal(layers.size(), 1);
+    layers.back('host-back');
+    assert.deepEqual([closed, layers.size()], [1, 0]);
+    layers.destroy();
+    assert.equal(shellLayers(), null);
+    assert.doesNotThrow(bindDialogLayer({}, () => {}));
+});
+
+test('a window that stays (a save in flight) keeps its layer and every way Back; the press after it closes the window', async () => {
+    const w = world(), log = [];
+    let saving = true;
+    openWindow(w, 'form', log, { stays: () => saving });
+    await tick();
+    w.win.fire('popstate');
+    await tick();
+    assert.deepEqual([log, w.layers.size(), w.layers.historyArmed()], [[], 1, true], 'the system Back is armed again');
+    w.layers.back('host-back');
+    assert.deepEqual([log, w.layers.size()], [[], 1]);
+    saving = false;
+    w.layers.back('host-back');
+    assert.deepEqual([log, w.layers.size()], [['form'], 0]);
+    w.layers.destroy();
+});
+
+test('one Back takes what the page shows last: a menu, the window it is in, what lies under that window, one press each', () => {
+    const w = world(), log = [];
+    w.layers.push({ id: 'project', el: w.panel, onClose: () => { log.push('project'); } });
+    popup(w, 'menu under the sheet', log);
+    const sheet = openWindow(w, 'sheet', log);
+    const question = openWindow(w, 'question', log, { tag: 'div', parent: sheet.el });  // confirm_dialog.js mountQuestion
+    popup(w, 'menu in the question', log, question.el);
+    w.layers.push({ id: 'drawer', el: w.sidebar, onClose: () => { log.push('drawer'); } });  // a room arrives under the open windows
+    const order = ['menu in the question', 'question', 'sheet', 'menu under the sheet', 'drawer', 'project'];
+    const layers = () => w.layers.ids().map((id) => w.layers.get(id).el.name || id);
+    const left = () => [...new Set([...layers(), ...w.doc.dialogs.map((el) => el.name)])].sort();
+    for (const [press, taken] of order.entries()) {
+        w.layers.back('host-back');
+        assert.deepEqual([log.at(-1), left()], [taken, order.slice(press + 1).sort()], `press ${press + 1} takes one thing`);
+    }
+    w.layers.destroy();
+});
+
+test('what comes to the page while a native window is open lies under it: Back takes the window first', () => {
+    const w = world(), log = [];
+    openWindow(w, 'document', log);
+    popup(w, 'menu', log);  // the read it waited for ended after the document opened (dictation_chooser.js)
+    w.layers.back('host-back');
+    assert.deepEqual([log, w.layers.size()], [['document'], 0]);
+    w.layers.back('host-back');
+    assert.deepEqual(log, ['document', 'menu']);
+    w.layers.destroy();
+});
+
+test('a leave guard that asks: the next Back answers its question, and the place stays with its own Back', async () => {
+    const w = world(), log = [];
+    let asked = 0;
+    w.layers.push({ id: 'page-return-1', page: true, modal: false, focus: false, onClose: () => new Promise((resolve) => {
+        asked++;
+        openWindow(w, 'question', log, { onClose: () => resolve(false) });
+    }) });
+    await tick();
+    w.win.fire('popstate');
+    await tick();
+    assert.deepEqual([w.layers.size(), w.layers.historyArmed()], [2, true], 'the question is a layer over the place it guards');
+    w.win.fire('popstate');
+    await tick();
+    assert.deepEqual([log, asked, w.layers.ids(), w.layers.historyArmed()], [['question'], 1, ['page-return-1'], true]);
     w.layers.destroy();
 });
 

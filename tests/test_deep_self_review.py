@@ -543,10 +543,10 @@ class TestIsProbablyBinary:
 
 
 class TestNoProxyLlmChat:
-    """LLMClient.chat(no_proxy=True) — proxy-free httpx transport for macOS fork-safety."""
+    """LLMClient.chat(no_proxy=True): a client of one call, closed after it."""
 
-    def test_chat_no_proxy_uses_trust_env_false(self):
-        """chat(no_proxy=True) builds an httpx.Client with trust_env=False and mounts={}."""
+    def test_chat_no_proxy_builds_its_own_client(self):
+        """chat(no_proxy=True) builds an httpx.Client; with no proxy configured it mounts none."""
         import httpx
         from ouroboros.llm import LLMClient
 
@@ -573,7 +573,8 @@ class TestNoProxyLlmChat:
                 mock_oa.chat.completions.create.return_value = mock_resp
                 mock_openai_cls.return_value = mock_oa
 
-                with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-test"}, clear=False):
+                with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-test"}, clear=False), \
+                        mock.patch("urllib.request.getproxies", dict):
                     llm.chat(
                         messages=[{"role": "user", "content": "hi"}],
                         model="openai/gpt-5.5-pro",
@@ -583,9 +584,7 @@ class TestNoProxyLlmChat:
 
         # At least one httpx.Client was created
         assert len(captured_clients) >= 1
-        created = captured_clients[0]
-        # trust_env=False and mounts={} are the key invariants
-        assert created._mounts == {} or not created._mounts
+        assert not captured_clients[0]._mounts
 
     def test_chat_no_proxy_closes_http_client(self):
         """chat(no_proxy=True) closes the one-shot httpx.Client after the call."""

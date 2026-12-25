@@ -230,7 +230,7 @@ test('a recorded reason is escaped and bounded after the outcome it explains', (
     assert.ok(current.reason.length <= 420, `visible reason is bounded (${current.reason.length})`);
     assert.match(current.reason, /^ModuleNotFoundError: x+…\[truncated\]$/);
     assert.equal(current.title, null, 'nothing depends on a hover title; the full reason is a disclosure');
-    assert.ok(html.includes(`<summary>Full reason</summary><div>${giant}</div>`), 'complete reason is also touch/keyboard accessible');
+    assert.ok(html.includes(`<summary>Full reason</summary><div data-i18n-authored>${giant}</div>`), 'complete reason is also touch/keyboard accessible');
     // The tray names the cause too ("The review didn’t finish: …"); inside Details the outcome leads its reason.
     const record = html.slice(html.indexOf('skills-review-block'));
     assert.ok(record.indexOf(UNAVAILABLE_FAILED) < record.indexOf('ModuleNotFoundError'));

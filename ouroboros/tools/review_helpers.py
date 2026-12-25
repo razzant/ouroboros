@@ -12,7 +12,6 @@ import copy
 import logging
 import os
 import pathlib
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -468,50 +467,6 @@ def cached_prompt_blocks(stable_text: str, dynamic_text: str = "", *, ttl: str |
     return blocks
 
 
-# The canonical governance corpus a packed review surface owes IN FULL. Two of
-# the five are reference-book entrypoints, so their chapters are canonical too:
-# `is_canonical_governance_path` is the one predicate that answers for both
-# forms, and `canonical_governance_sources` resolves the actual population of a
-# given tree. Four surfaces used to keep their own copy of this list.
-CANONICAL_GOVERNANCE_DOCS = (
-    "BIBLE.md",
-    "docs/DEVELOPMENT.md",
-    "docs/DESIGN.md",
-    "docs/ARCHITECTURE.md",
-    "docs/CHECKLISTS.md",
-)
-
-
-def is_canonical_governance_path(path: str) -> bool:
-    """One of the canonical five, or a chapter of one of the two books."""
-    from ouroboros.reference_books import book_path_role
-
-    normalized = str(path or "").replace("\\", "/").lstrip("./")
-    return normalized in CANONICAL_GOVERNANCE_DOCS or book_path_role(normalized) == "chapter"
-
-
-def canonical_governance_sources(repo_dir: Path) -> tuple[str, ...]:
-    """Every canonical path a packed review inlines in full for THIS tree.
-
-    The five documents plus the chapters each book's entrypoint declares, so a
-    pack that inlined a composed book does not ALSO owe its chapters as
-    separate snapshots. A book that cannot be read contributes its entrypoint
-    alone — the reader that assembles it reports the failure; this resolver
-    must not turn an unreadable book into a claim of wider coverage.
-    """
-    from ouroboros.reference_books import BOOK_ENTRYPOINTS, load_reference_book
-
-    root = Path(repo_dir)
-    resolved = [doc for doc in CANONICAL_GOVERNANCE_DOCS if (root / doc).is_file()]
-    for book_id, entrypoint in BOOK_ENTRYPOINTS.items():
-        if entrypoint in resolved:
-            try:
-                resolved.extend(c.source_path for c in load_reference_book(root, book_id).chapters)
-            except (OSError, ValueError):
-                pass
-    return tuple(dict.fromkeys(resolved))
-
-
 def load_governance_doc(
     repo_dir: Path,
     rel_path: str,
@@ -525,8 +480,8 @@ def load_governance_doc(
     alone is an orientation page and a membership list: handing it to a review
     surface that believes it received the architecture map would deliver zero
     chapters while every caller's contract says "in full". An unassemblable
-    book takes the SAME miss policy as an unreadable file — one ladder, so a
-    failed book cannot render as a delivered one through a second wording.
+    book and a blank file take the SAME miss policy as an unreadable file — one
+    ladder, so none of them can render as a delivered one through a second wording.
     """
     from ouroboros.reference_books import BOOK_ENTRYPOINTS, compose_book, load_reference_book
 
@@ -536,7 +491,9 @@ def load_governance_doc(
         if book_id is not None:
             return compose_book(load_reference_book(Path(repo_dir), book_id))
         if path.is_file():
-            return path.read_text(encoding="utf-8")
+            if (text := path.read_text(encoding="utf-8")).strip():
+                return text
+            raise ValueError("the file is blank")
     except Exception as exc:
         if on_missing in ("silent", "placeholder"):
             return fallback
@@ -552,11 +509,6 @@ def load_governance_doc(
 GOVERNANCE_OMISSION = {"unloadable": "[⚠️ OMISSION: {rel_path} could not be loaded ({path}): {error}]",
                        "missing": "[⚠️ OMISSION: {rel_path} not found at {path}]", "placeholder": "({rel_path} not found)"}
 # File-classification constants shared by legacy pack helpers and generated atlases.
-
-
-# ---------------------------------------------------------------------------
-# Shared reviewer calibration text (DRY — injected into triad, scope, advisory prompts)
-# ---------------------------------------------------------------------------
 
 
 _COMMIT_SUBJECT_MAX_CHARS = 120
@@ -694,6 +646,14 @@ def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, froz
     return pulse
 
 
+def subject_lines(ctx: Any, plan: str, pulse: str) -> str:
+    """The same lines about a change on every seat's brief: the plan of its work
+    (``plan_delivery.plan_of_work_section``), ``review_subject_pulse``, then the selected composition's attribution gap."""
+    from ouroboros.mutation_attribution import selection_disclosure
+
+    return "\n\n".join(line for line in (plan, pulse, selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
+
+
 def intent_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the intent and scope sections
     over fixed placeholders, once per source of the intent (goal with a narrative commit body, scope, commit
@@ -722,28 +682,19 @@ def check_worktree_readiness(
     *, information: "list[str] | None" = None,
 ) -> "list[str]":
     """Run cheap deterministic pre-advisory checks; never crash."""
-    from ouroboros.git_observation import host_git_env
+    from ouroboros.commit_admission import changed_worktree_paths
     repo_dir = Path(repo_dir)
     warnings: list = []
 
     # 1. Uncommitted changes.
-    status_result = None
+    touched: "list[str]" = []
     try:
-        path_args = (["--"] + list(paths)) if paths else []
-        status_result = subprocess.run(
-            ["git", "status", "--porcelain"] + path_args,
-            cwd=str(repo_dir), capture_output=True, text=True, timeout=10, env=host_git_env(),
-        )
-        if status_result.returncode != 0:
-            stderr_text = (status_result.stderr or "").strip()
-            warnings.append(f"git status failed (rc={status_result.returncode}): {stderr_text}")
-        else:
-            status_output = (status_result.stdout or "").strip()
-            if not status_output:
-                warnings.append("No uncommitted changes detected — nothing to review.")
-                return warnings  # Blocking: no point running advisory on clean worktree
-    except Exception:
-        pass  # Skip this check on error
+        touched = changed_worktree_paths(repo_dir, paths, strict=True)
+        if not touched:
+            warnings.append("No uncommitted changes detected — nothing to review.")
+            return warnings  # Blocking: no point running advisory on clean worktree
+    except Exception as exc:  # unread is not clean: the checks below still run
+        warnings.append(str(exc) if isinstance(exc, RuntimeError) else f"git status did not answer: {exc}")
 
     # 2. Version-sync.
     try:
@@ -763,7 +714,6 @@ def check_worktree_readiness(
 
         inventory = collect_size_ratchet_inventory(repo_dir) if information is not None else None
         if information is not None and inventory is not None:
-            touched = parse_changed_paths_from_porcelain(status_result.stdout or "") if status_result is not None else []
             information.extend(size_headroom_lines(inventory, paths=touched))
         for finding in validate_size_ratchet(repo_dir, inventory=inventory):
             warnings.append(f"official CI will enforce: {finding}")
@@ -787,8 +737,8 @@ def check_worktree_readiness(
 def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, force: bool = False) -> Optional[str]:
     """Run pytest before expensive review steps unless disabled or unavailable.
 
-    The budget is owned by ``run_hermetic_pytest``: none for the full suite (owner 5A), and for
-    a bounded run ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` else the default, so callers do not re-pin
+    The budget is owned by ``run_hermetic_pytest``: none, unless the owner set
+    ``OUROBOROS_PREFLIGHT_TIMEOUT_SEC`` for an ordinary selected run, so callers do not re-pin
     a stale literal; an explicit ``timeout`` still bounds any tier (tests use it)."""
     if not force and os.environ.get("OUROBOROS_PRE_PUSH_TESTS", "1") != "1":
         return None
@@ -817,19 +767,14 @@ def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, fo
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported
 # here so this facade stays the single import surface for callers and tests.
 from ouroboros.tools.review_prompt_text import (  # noqa: E402, F401 -- intentional public re-exports
-    CRITICAL_FINDING_CALIBRATION,
     REPO_ANTI_PATTERN_LOCK_GUARD,
-    REPO_ANTI_PATTERN_LOCK_GUARD_CORE,
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
     REVIEW_REPAIR_JUDGMENT,
-    REVIEW_SEVERITY_THRESHOLDS,
-    REVIEW_THOROUGHNESS_BLOCK,
     _ANTI_THRASHING_RULE_VERDICT,
     _HISTORY_VERIFICATION_ONLY_RULE,
     _OBLIGATION_SUFFIX_RE,
     _make_fence,
-    anti_pattern_lock_guard,
     author_questions_block,
     build_anti_thrashing_rules_section,
     build_rebuttal_section,
@@ -863,16 +808,12 @@ from ouroboros.tools.review_file_pack import (  # noqa: E402, F401 -- intentiona
     _raw_bytes_binary,
     build_touched_file_pack,
     format_name_status_for_preflight,
-    iter_repo_pack_entries,
     list_changed_paths_from_git_status,
     list_git_tracked_paths,
     pack_exclusion_note,
     pack_omission_note,
-    parse_changed_paths_from_porcelain,
     parse_changed_paths_from_porcelain_z,
     parse_git_name_status,
-    paths_from_name_status,
-    paths_from_porcelain_line,
     span_only_release_carriers,
     triad_pack_exclusions,
 )

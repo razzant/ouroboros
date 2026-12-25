@@ -57,14 +57,15 @@ def test_recovered_apply_without_a_ready_restart_uses_only_this_generations_proo
     monkeypatch.setattr(worker, "send_with_budget", lambda *a, **k: observed.append(k["system_type"]))
     monkeypatch.setattr(quiz, "defer_quiz_turn", defer)
     monkeypatch.setattr(quiz, "_notice", not_started)
+    monkeypatch.setattr(lane, "_defer_chat_for_restart", lambda task, *a: observed.append(("ordinary words", a[-1])))
 
     assert lane.admit_owner_turn(1, "This is the recorded answer") is None
     if case in {"smoking", "waiting-for-cut"}:
         assert observed == ["tx", "defer"]
     elif case == "closed-cut":
         assert observed == ["not-started"]
-    else:
-        assert observed == (["managed_update_notice"] if case == "wrong-gate" else ["tx", "managed_update_notice"])
+    else:  # not this generation's proof: the answer waits as ordinary words, under no return of that Apply
+        assert observed == [*([] if case == "wrong-gate" else ["tx"]), ("ordinary words", "")]
 
 
 @pytest.fixture

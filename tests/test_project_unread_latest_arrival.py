@@ -197,9 +197,9 @@ def test_an_unreadable_row_after_the_newest_readable_one_leaves_its_arrival_unkn
 
 
 def test_a_projection_that_fails_part_way_leaves_the_arrival_unknown_and_discloses_the_gap(room, monkeypatch):
-    """Every row after a projection fault is missing: the last one projected is not the newest arrival."""
-    room.deliver("reply 1", 1)
-    room.deliver("reply 2", 2)
+    """The row at fault alone is missing, never the ones after it; it may be the newest arrival, and the page says so."""
+    for n in (1, 2, 3):
+        room.deliver(f"reply {n}", n)
     copy = history._copy_task_summary_metadata
 
     def fault(rec, entry):
@@ -209,14 +209,36 @@ def test_a_projection_that_fails_part_way_leaves_the_arrival_unknown_and_disclos
 
     monkeypatch.setattr(history, "_copy_task_summary_metadata", fault)
     partial = room.read()
-    assert texts(partial) == ["reply 1"], "the rows after the fault are not in the response"
+    assert texts(partial) == ["reply 1", "reply 3"], "the row after the fault is in the response"
     assert "chat_projection_failed" in partial["window"]["truncated_by"]
     assert partial["coverage"]["spans"]["chat"]["gaps"] == ["projection_failed"], "the span is not clean"
-    assert partial["window"]["latest_message"] is None, "reply 1 is not the message that arrived last"
+    assert partial["window"]["latest_message"] is None, "the missing row may be the message that arrived last"
     monkeypatch.setattr(history, "_copy_task_summary_metadata", copy)
     healed = room.read()
     assert "chat_projection_failed" not in healed["window"]["truncated_by"]
-    assert healed["window"]["latest_message"] == {"history_id": room.row_id("reply 2"), "out_of_order": False}
+    assert healed["window"]["latest_message"] == {"history_id": room.row_id("reply 3"), "out_of_order": False}
+
+
+def test_a_progress_row_that_fails_hides_no_other_and_a_busy_store_is_asked_again(room, monkeypatch):
+    from ouroboros.store import StoreBusy
+
+    for n in (1, 2, 3):
+        room.deliver(f"step {n}", n, is_progress=True)
+    view, fault = history.notice_view, {"is": RuntimeError("injected projection fault")}
+
+    def failing(entry, *args, **kwargs):
+        if "step 2" in (entry.get("text"), entry.get("content")):
+            raise fault["is"]
+        return view(entry, *args, **kwargs)
+
+    monkeypatch.setattr(history, "notice_view", failing)
+    partial = room.read()
+    assert [row["text"] for row in partial["messages"] if row.get("is_progress")] == ["step 1", "step 3"]
+    assert "progress_projection_failed" in partial["window"]["truncated_by"]
+    fault["is"] = StoreBusy("another writer")
+    response = asyncio.run(history.make_chat_history_endpoint(room.root)(
+        SimpleNamespace(query_params={"chat_id": str(room.chat_id)})))
+    assert response.status_code == 503, "a store that answers later: the read is asked again, never a page without the row"
 
 
 def test_an_unreadable_store_answers_the_whole_read_as_unavailable(room, monkeypatch):

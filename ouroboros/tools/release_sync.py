@@ -362,12 +362,13 @@ def _install_page_spans(tag: str, path: str) -> Tuple[VersionCarrierSpan, ...]:
 # by span substitution; a malformed or duplicate anchor degrades the file to
 # the ordinary assisted-conflict path (never a crash, never silent adoption),
 # and a conflict OUTSIDE a span keeps the file an ordinary conflict. The span
-# set is cut from THIS tree's carrier inventory — everything
-# ``sync_release_metadata`` writes and ``version_carrier_desyncs`` checks: the
-# classic carriers, README's badge + Version History + direct-download
-# reference block (and Windows download choice/quick-start spans), uv.lock's
-# editable root package, and the release-projection anchors of the two public
-# install pages.
+# set is cut from THIS tree's carrier inventory: what ``sync_release_metadata``
+# writes and ``version_carrier_desyncs`` checks (the classic carriers, README's
+# badge + direct-download reference block and its Windows download
+# choice/quick-start spans, uv.lock's editable root package, the
+# release-projection anchors of the two public install pages), and the two
+# written by hand: ``VERSION``, their source, and README's Version History.
+# ``release_metadata_findings`` checks them all.
 VERSION_CARRIER_SPANS: Tuple[VersionCarrierSpan, ...] = (
     VersionCarrierSpan(
         "version_file", "VERSION",
@@ -407,8 +408,8 @@ VERSION_CARRIER_SPANS: Tuple[VersionCarrierSpan, ...] = (
     VersionCarrierSpan("readme_windows_links", "README.md", _README_WINDOWS_LINKS_RE, optional=True),
     VersionCarrierSpan("readme_windows_quickstart", "README.md", _README_WINDOWS_QUICKSTART_RE, optional=True),
     VersionCarrierSpan("architecture_header", "docs/ARCHITECTURE.md", _ARCH_HEADER_RE),
-    # uv.lock mirrors the editable root package version (ARCHITECTURE "Version
-    # carriers"); the descriptor rides the same structural regex sync_version
+    # uv.lock mirrors the editable root package version (DEVELOPMENT "Release
+    # sync"); the descriptor rides the same structural regex sync_version
     # already writes through, so a managed-update or tactical-rebase conflict in
     # this section resolves by span policy instead of falling to assisted.
     VersionCarrierSpan("uv_lock_root_package", "uv.lock", _UV_LOCK_ROOT_RE),

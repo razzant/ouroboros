@@ -6,7 +6,6 @@ then ``measure_main_fit``); none rebuilds the plan from a fresh probe to learn t
 scenarios at the end are the exception by design: each owner Chat there is a new conversation with its own plan. What an answer cost
 is counted the same whatever its load statement binds: the totals below are the server's own counts.
 """
-import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -93,24 +92,17 @@ class _Turn:
                                        estimate_tokens=estimate, candidate=candidate)
         return usage
 
-    def send(self, *, asynchronous=False):
+    def send(self):
         """This plan's own native send: the load its physical context carries (``llm_routing.configured_window``)."""
-        from ouroboros.llm_ollama import chat_ollama, chat_ollama_async
+        from ouroboros.llm_ollama import chat_ollama
         from ouroboros.usage_accounting import UsageScope, last_physical_attempt_capture, usage_scope
 
         options = dict(target=dict(self.runner.target), messages=list(MESSAGES), tools=None, reasoning_effort="high",
-                       max_tokens=2048, tool_choice="auto", no_proxy=True, window=self.plan.requested_load_window)
-
-        async def sent():
-            result = await chat_ollama_async(**options)
-            return result, last_physical_attempt_capture()
+                       max_tokens=2048, tool_choice="auto", window=self.plan.requested_load_window)
 
         with usage_scope(UsageScope(drive_root=self.runner.drive_root, task_id="native-turn", root_task_id="native-turn")):
-            if asynchronous:
-                (message, usage), candidate = asyncio.run(sent())
-            else:
-                message, usage = chat_ollama(**options)
-                candidate = last_physical_attempt_capture()
+            message, usage = chat_ollama(**options)
+            candidate = last_physical_attempt_capture()
         assert message["content"] == "391"
         assert candidate.state == "settled"
         return self.settle(usage, candidate)
@@ -219,10 +211,9 @@ def test_parallel_manual_plan_does_not_discard_a_closing_load(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("sent,next_window", [(131_072, 98_304), (98_304, 131_072)])
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("status", [200, 400], ids=["answer", "refusal"])
 def test_manual_plan_overtaking_the_closing_read_keeps_its_window(
-        tmp_path, monkeypatch, install_http, sent, next_window, asynchronous, status):
+        tmp_path, monkeypatch, install_http, sent, next_window, status):
     """A second plan after /ps, even behind another pending plan, can't consume that older observation."""
     from ouroboros import capability_evidence as ce, context_window as cw, llm_ollama as native
     from ouroboros.size_refusal import stamp_failure
@@ -243,29 +234,18 @@ def test_manual_plan_overtaking_the_closing_read_keeps_its_window(
         assert plan.fit().window["tokens"] == next_window
         following.append(plan)
 
-    if asynchronous:
-        read = native._read_window_async
+    read = native._read_window
 
-        async def after_read(*args):
-            observed = await read(*args)
-            assert observed == sent
-            await asyncio.to_thread(between_read_and_publication)
-            return observed
+    def after_read(*args):
+        observed = read(*args)
+        assert observed == sent
+        between_read_and_publication()
+        return observed
 
-        monkeypatch.setattr(native, "_read_window_async", after_read)
-    else:
-        read = native._read_window
-
-        def after_read(*args):
-            observed = read(*args)
-            assert observed == sent
-            between_read_and_publication()
-            return observed
-
-        monkeypatch.setattr(native, "_read_window", after_read)
+    monkeypatch.setattr(native, "_read_window", after_read)
 
     def send():
-        return chat(asynchronous=asynchronous, target=dict(runner.target), window=first.plan.requested_load_window)
+        return chat(target=dict(runner.target), window=first.plan.requested_load_window)
 
     if status == 400:
         with pytest.raises(httpx.HTTPStatusError) as refused:
@@ -275,7 +255,7 @@ def test_manual_plan_overtaking_the_closing_read_keeps_its_window(
         cw.record_refusal(first.usage, first.plan)
         assert not any(row.get("refused") for row in _frontier(runner).get("observations", ()))
     else:
-        usage = first.send(asynchronous=asynchronous)
+        usage = first.send()
         assert usage["prompt_tokens"] == 23_000
         assert usage["ollama_context"]["loaded"] == sent
         assert usage["ollama_load_statement"] == [runner.scope, None]
@@ -662,9 +642,8 @@ def _auto_turn_at_80k(monkeypatch, tmp_path, install_http, server):
     return runner, turn, _frontier(runner)["reads"][0]["sequence"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("later", [120_000, 80_000], ids=["80k-then-120k", "steady-80k"])
-def test_an_auto_answer_stays_with_the_load_it_was_sent_under(tmp_path, monkeypatch, install_http, later, asynchronous):
+def test_an_auto_answer_stays_with_the_load_it_was_sent_under(tmp_path, monkeypatch, install_http, later):
     """Auto at 80k. While the answer is generated another client reloads the runner at 120k, first shown by this
     send's closing ``/api/ps``. The answer keeps its words and every count but stays bound to the 80k statement it
     went out under: its 42 tokens of runner padding are no capacity, and nothing it accepted floors the new load.
@@ -678,7 +657,7 @@ def test_an_auto_answer_stays_with_the_load_it_was_sent_under(tmp_path, monkeypa
         return completed(prompt_eval_count=80_042, eval_count=6)
 
     server.reply = reloaded_while_answering
-    usage = turn.send(asynchronous=asynchronous)
+    usage = turn.send()
     assert (usage["prompt_tokens"], usage["completion_tokens"]) == (80_042, 6)
     assert usage["ollama_load_statement"] == [runner.scope, dispatched]
     assert (usage["ollama_context"]["loaded"], usage["capacity_input_tokens"]) == (80_000, 80_000)
@@ -692,9 +671,8 @@ def test_an_auto_answer_stays_with_the_load_it_was_sent_under(tmp_path, monkeypa
                              "cache_write_tokens": 0}
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("later", [120_000, 80_000], ids=["80k-then-120k", "steady-80k"])
-def test_an_auto_refusal_stays_with_the_load_it_was_sent_under(tmp_path, monkeypatch, install_http, later, asynchronous):
+def test_an_auto_refusal_stays_with_the_load_it_was_sent_under(tmp_path, monkeypatch, install_http, later):
     """The refusal twin. A 90k request refused by the 80k load it went out under settles after another client
     reloaded the runner at 120k, first shown by its closing read. The refusal keeps the server's own numbers and
     names the 80k statement; that statement is no longer the runner's, so it caps nothing and the next round of
@@ -711,7 +689,7 @@ def test_an_auto_refusal_stays_with_the_load_it_was_sent_under(tmp_path, monkeyp
 
     server.reply = reloaded_while_refusing
     with pytest.raises(httpx.HTTPStatusError) as refused:
-        chat(asynchronous=asynchronous, target=dict(runner.target), window=0)
+        chat(target=dict(runner.target), window=0)
     assert (refused.value.nominal_context_window, refused.value.ollama_load_statement) == (80_000, (runner.scope, dispatched))
     fact = stamp_failure(turn.usage, refused.value)
     assert (fact.requested, fact.window, fact.token_window, fact.ollama_read_sequence) == (90_068, 80_128, 80_000, dispatched)
@@ -822,12 +800,8 @@ def test_an_unloaded_or_unread_runner_is_no_capacity(tmp_path, monkeypatch, inst
     assert _accepted(runner) == [3_000] and turn.totals()["prompt_tokens"] == 6_500
 
 
-@pytest.mark.parametrize("state,asynchronous", [
-    ("unloaded", False), ("unloaded", True), ("loaded", False), ("unread", False),
-    ("independent", False), ("manual", False),
-])
-def test_raised_native_reply_uses_current_load_or_independent_total(
-        tmp_path, monkeypatch, install_http, state, asynchronous):
+@pytest.mark.parametrize("state", ["unloaded", "loaded", "unread", "independent", "manual"])
+def test_raised_native_reply_uses_current_load_or_independent_total(tmp_path, monkeypatch, install_http, state):
     from ouroboros import context_fit, llm_ollama, response_limits, usage_accounting as ua
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
     from ouroboros.context_window import WindowLimit
@@ -861,7 +835,7 @@ def test_raised_native_reply_uses_current_load_or_independent_total(
         prospective = llm_ollama.prospective_request(dict(runner.target), MESSAGES, None, "high", 393_216, False,
                                                       requested=requested)
         assert prospective.max_completion_tokens == expected and not server.posts
-        msg, _ = chat(asynchronous=asynchronous, target=dict(runner.target), window=requested, max_tokens=393_216)
+        msg, _ = chat(target=dict(runner.target), window=requested, max_tokens=393_216)
         assert ua.current_physical_attempt_context() is ctx and ctx.window_record is record
         assert ua.last_physical_attempt_capture().candidate_raw_sha256 == prospective.candidate_raw_sha256
     [sent] = server.posts

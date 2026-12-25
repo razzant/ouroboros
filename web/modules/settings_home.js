@@ -26,10 +26,11 @@ import { needsSignIn, refreshActionKind } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { getHostModules, pageModuleCases } from './host_modules.js';
 import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
-import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { START_FAILED_LEAD, bootPhase, createHostStart, heldWords, startHeld, startingStatus, supervisorReady } from './host_starting_status.js';
+import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelKeyCounts } from './route_editor_primitives.js';
-import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
+import { mcpStatusSeen, refreshStatus } from './mcp_settings.js';
+import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, troubleFacts } from './mcp_recovery.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { ownSourceMark } from './model_source_mark.js';
 import { readNotifyPrefs } from './notifications.js';
@@ -82,7 +83,8 @@ export function needRows(facts = {}) {
     const start = supervisorReady(state) === false ? startingStatus(bootPhase(state)) : null;
     if (start?.kind === 'failed') {
         rows.push({ kind: 'start', id: 'start', owner: true, action: 'Restart', run: 'restart',
-            text: tr('room_work.failed.lead', START_FAILED_LEAD), note: start.detail });
+            text: tr('room_work.failed.lead', START_FAILED_LEAD),
+            note: startHeld(bootPhase(state)) ? heldWords(start.detail).words : start.detail });
     }
     // Only what needs the owner stands here: a fact that was not read, or whose read failed, is said by the row it
     // concerns (its answer on the home or its page), never as a line of the card with a Check.
@@ -96,7 +98,7 @@ export function needRows(facts = {}) {
                     : fmt('{n} {label} accounts need sign-in again', { n: list.length, label }) });
         }
     }
-    for (const server of (tools?.enabled === false ? [] : tools?.servers || []).filter(mcpNeedsSignIn)) {
+    for (const server of (tools?.enabled === false || tools?.sdk_available === false ? [] : tools?.servers || []).filter(mcpNeedsSignIn)) {
         rows.push({ kind: 'tool-sign-in', id: String(server.id ?? serverName(server)), owner: true, action: 'Open',
             open: `tools/${encodeURIComponent(String(server.id ?? serverName(server)))}`,
             text: fmt('MCP server {name} needs sign-in', { name: serverName(server) }) });
@@ -137,8 +139,8 @@ export function beingState({ connected = true, ready = false, boot = null } = {}
 function accessWords(settings) {
     const access = settings?._meta?.policy_state?.access;
     if (!access) return fmt('Not reported');
-    const now = policyValueLabel(access.current_process || access.effective);
-    return access.restart_required ? fmt('{now} now, {later} after restart', { now, later: policyValueLabel(access.configured) })
+    const now = { own: policyValueLabel(access.current_process || access.effective) };
+    return access.restart_required ? fmt('{now} now, {later} after restart', { now, later: { own: policyValueLabel(access.configured) } })
         : fmt('Access: {now}', { now });
 }
 
@@ -165,12 +167,14 @@ function accountsWords(accounts, settings) {
 
 function toolsWords(tools) {
     if (tools.enabled === false) return fmt('MCP servers off');
+    if (tools.sdk_available === false) return fmt('MCP client unavailable');
     const servers = Array.isArray(tools.servers) ? tools.servers : [];
     if (!servers.length) return fmt('No MCP servers');
     const on = servers.filter(mcpServerOn).length;
     const n = configuredServerCount(servers);
-    return { text: fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on, n }),
-        owner: servers.some(mcpNeedsSignIn) };
+    // A failing or silent server is a fact here; only a sign-in it waits for is the owner's move.
+    const words = fmt(n === 1 ? '{on} of {n} MCP server on' : '{on} of {n} MCP servers on', { on, n });
+    return { text: [words, ...troubleFacts(servers)].join(' · '), owner: servers.some(mcpNeedsSignIn) };
 }
 
 /** Extensions' one door: its skills and its MCP servers, with independent read outcomes, then how many page-module
@@ -233,7 +237,7 @@ export function homeAnswers(facts = {}) {
         const headline = headlineView(snapshot);
         const owner = consciousnessMark(snapshot).hue === 'owner';
         // A row holds one line: the position's short words when a linked Ouroboros makes the whole longer.
-        const position = snapshot.positionShort ? tr(snapshot.positionShort, snapshot.positionShort) : headline.position;
+        const position = snapshot.positionShort ? tx(snapshot.positionShort, snapshot.positionShort) : headline.position;
         const showDetail = owner || !position;
         return { text: showDetail ? headline.text : position, owner, ...(showDetail && headline.composed ? { composed: true } : {}) };
     });
@@ -256,7 +260,7 @@ export function homeAnswers(facts = {}) {
     if (extensions !== undefined) out['page:skills'] = extensions;
     say('appearance', device.theme, (theme) => (['system', 'light', 'dark'].includes(theme) ? fmt({ system: 'System', light: 'Light', dark: 'Dark' }[theme]) : undefined));
     say('notifications', device.notify, (prefs) => fmt(!prefs.enabled ? 'Off on this device' : prefs.sound ? 'On, with sound' : 'On, silent'));
-    say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine }) : fmt('Dictation not chosen')));
+    say('voice', device.dictation, (engine) => (engine ? fmt('Dictation: {engine}', { engine: { own: engine } }) : fmt('Dictation not chosen')));
     // Until the update status answers, the row says the version that runs, which the state snapshot already holds.
     if (update === undefined && state?.version) out.updates = { text: fmt('Version {version}', { version: String(state.version) }), owner: false };
     else say('updates', update, updateWords);
@@ -285,8 +289,8 @@ export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = 
     }
     for (const form of forms) {
         for (const section of form.sections) {
-            entries.push({ id: `skill:${form.skill}:${section.section_id || section.key || ''}`, name: String(section.title || form.name),
-                where: `Extensions › ${form.name}`, to: `skills:skill/${encodeURIComponent(form.skill)}`, row: '', glyph: 'skills',
+            entries.push({ id: `skill:${form.skill}:${section.section_id || section.key || ''}`, name: String(section.title || form.name), authored: !section.title,
+                where: fmt('Extensions › {skill}', { skill: form.name }), to: `skills:skill/${encodeURIComponent(form.skill)}`, row: '', glyph: 'skills',
                 words: [section.title, form.name, form.skill] });
         }
     }
@@ -372,14 +376,14 @@ function liveGlyphs({ settings, device = {}, modelSources = [] } = {}) {
     return out;
 }
 
-function doorHtml({ to, name, glyph, answer = '', result = '' }) {
+function doorHtml({ to, name, glyph, answer = '', result = '', authored = false }) {
     const outside = isDoorId(to);
     let label = outside ? settingsDoorName(name, to) : '';
     // An Extensions result's second line is its destination. Let both visible lines name the button.
-    if (result && to.startsWith('skills:')) label = answer ? '' : `${name}, Extensions`;
+    if (result && to.startsWith('skills:')) label = answer ? '' : authored ? fmt('{skill}, Extensions', { skill: name }) : `${name}, Extensions`;
     return `<button type="button" class="settings-door section-row" data-settings-open="${escapeHtml(to)}"${outside ? ' data-section-out' : ''}${label ? ` aria-label="${escapeHtml(label)}"` : ''}${result ? ` data-settings-result="${escapeHtml(result)}"` : ''}>`
         + `<span class="settings-door-glyph section-row-glyph" aria-hidden="true" data-settings-glyph>${glyphHtml(glyph)}</span>`
-        + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title">${escapeHtml(name)}</span> `
+        + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title"${authored ? ' data-i18n-authored' : ''}>${escapeHtml(name)}</span> `
         + `<span class="settings-door-answer section-row-answer" data-settings-answer${result ? '' : ' data-i18n-fmt="settings.answer"'}>${escapeHtml(answer)}</span></span>`
         + `<span class="settings-door-end section-row-end" aria-hidden="true">${result ? '' : statusMarkHtml('settings-door-mark')}${outside ? OUT_ICON : IN_ICON}</span></button>`;
 }
@@ -394,7 +398,7 @@ export function homeGroupsHtml(rows = HOME_ROWS) {
 
 /** Search results as rows, then the line that asks Ouroboros with the words. */
 export function resultsHtml(query, found) {
-    const hits = found.map((entry) => doorHtml({ to: entry.to, name: entry.name, glyph: entry.glyph, answer: entry.where, result: entry.id })).join('');
+    const hits = found.map((entry) => doorHtml({ to: entry.to, name: entry.name, glyph: entry.glyph, answer: entry.where, result: entry.id, authored: entry.authored })).join('');
     const ask = `<button type="button" class="settings-door section-row" data-settings-ask data-section-out><span class="settings-door-glyph section-row-glyph" aria-hidden="true">${glyphHtml('chat')}</span>`
         + `<span class="settings-door-words section-row-words"><span class="settings-door-title section-row-title" data-i18n-fmt="settings.ask">${escapeHtml(fmt('Ask Ouroboros: “{words}”', { words: query.trim() }))}</span>`
         + `<span class="settings-door-answer section-row-answer">The words wait in Main as a draft you send.</span></span><span class="settings-door-end section-row-end" aria-hidden="true">${OUT_ICON}</span></button>`;

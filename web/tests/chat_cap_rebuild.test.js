@@ -183,7 +183,7 @@ class ElementStub {
         const rect = this.getBoundingClientRect();
         return rect.top === -1000 ? [] : [rect];
     }
-    scrollBy(_x, y) { this.scrollTop += y; }
+    scrollTo({ top }) { this.scrollTop = top; }
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; } click() {}
 }
 function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) })) {

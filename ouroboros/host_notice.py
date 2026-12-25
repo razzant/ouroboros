@@ -67,8 +67,8 @@ STEPS: Dict[str, str] = {
     "retry_ollama_window": ("If this chat follows Main and the model supports that size, set Context window in Settings › "
                             "Models › Main and send the request again; Ollama may reload the model and use more memory. "
                             "Otherwise, choose a model with a larger window."),
-    "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
-                      "requirement."),
+    "required_book": ("Start a new task without this requirement: it reads only the chapters it needs. Or choose a "
+                      "route with a larger window, or change the Context mode."),
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
@@ -487,13 +487,14 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
     parts = [] if lines else notice.get("parts") or ([notice] if notice.get("template") else [])
     english_text = " ".join(_english_part(part) for part in parts) if parts else text
     from ouroboros import i18n_memory as memory
-    from ouroboros.ui_language import is_english, normalize_language_tag
+    from ouroboros.ui_language import is_english, words_tag
 
-    tag = normalize_language_tag(memory.current_language() if lang is None else lang) or ""
-    if not tag or is_english(tag):
-        return english_text, step_text
+    tag = words_tag(memory.current_language() if lang is None else lang)
+    english = is_english(tag)
     root = memory._drive_root(drive_root)
-    doc = memory.cached_memory(root, tag) or {}
+    doc = tag and memory.cached_memory(root, tag) or {}
+    if english and not doc.get("entries"):
+        return english_text, step_text
     entries = doc.get("entries", {})
     missing = {}
 
@@ -509,6 +510,8 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
         entry = entries.get(key)
         if memory.translates(entry, source) and (value := memory.entry_text(entry, doc, n)):
             return value
+        if english:
+            return source
         if record_misses and offer:
             missing[key] = source
         return None
@@ -609,7 +612,8 @@ def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, r
         parts = line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=record_misses)
     except Exception:  # a translation fault never holds the row: the English it was written in stays its line
         log.debug("host notice line not assembled; the stored words stand", exc_info=True)
-        parts = line_parts({**row, "notice": {"code": notice["code"], "step": notice.get("step")}}, "")
+        text = row.get("text") if row.get("text") is not None else row.get("content")
+        parts = str(text or ""), STEPS.get(str(notice.get("step") or ""), "")
     notice["line"], notice["phrase"] = " ".join(part for part in parts if part), parts[0]
     if step_text := STEPS.get(notice.get("step", "")):
         notice["step_text"] = step_text

@@ -896,7 +896,7 @@ class ChronicleStore(RecordRules):
             return self._commit(db, [*decisions, record], quotes_verified=True)
 
     def select_account(self, account_id: str, *, replaces: Iterable[Any], author: Dict[str, Any], reason: str,
-                       shown: bool = True) -> PublishResult:
+                       shown: bool = True, metadata: Optional[Dict[str, Any]] = None) -> PublishResult:
         """The mind's choice of the common view: show the account (or withdraw it) in place of the named records."""
         with self._publishing() as db:
             target = self._get(db, account_id)
@@ -904,7 +904,7 @@ class ChronicleStore(RecordRules):
                 return refuse("target_missing", conflict_ids=(str(account_id),))
             record = {"kind": "selection", "room_id": target["room_id"], "target_id": target["id"],
                       "replaces": [str(r) for r in (replaces or ())], "shown": shown, "reason": reason, "author": author}
-            return self._commit(db, [record])
+            return self._commit(db, [{**record, **({"metadata": metadata} if metadata else {})}])
 
     def correct(self, target_id: str, text: str, author: Dict[str, Any], *,
                 expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None) -> PublishResult:

@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any, Mapping
 
 if __package__ in {None, ""}:
@@ -34,9 +35,11 @@ from devtools.benchmarks.common.manifests import (
 from devtools.benchmarks.common.model_slots import (
     container_subagents_setting,
     fixed_model_actor_snapshot,
+    read_benchmark_settings as _host_settings,
+    review_pool_projection,
 )
 from devtools.benchmarks.common.run_roots import (
-    default_settings_path,
+    caller_settings_path,
     assert_outside_repo,
     ensure_outside_repo,
     repo_root_from_devtools,
@@ -72,7 +75,7 @@ FRONTIER_HARNESS_DATASET = "frontier-harness-eval/frontier-harness-v1.1"
 FRONTIER_BENCH_DATASET = "frontier-bench/frontier-bench"
 
 # Every model slot the in-container adapter forwards (plus the review pool, which rides the
-# roster: ``review_slots`` identical packet seats on the measured model, written as catalog rows).
+# roster: ``review_slots`` identical seats on the measured model, written as catalog rows).
 # Used by --all-model for a single-model run: review STAYS ON but lightened to ONE reviewer at the
 # task's effort by default (configurable). Exported to os.environ so the harbor subprocess and the adapter's forwarded-slot reads
 # (harbor_installed_agent._container_env) pick them up. This does NOT change repo config defaults.
@@ -93,7 +96,7 @@ REVIEW_EFFORT_AUTO = "auto"
 
 
 def apply_all_model(model: str, review_slots: int = 1,
-                    review_effort: str = "") -> dict[str, Any]:
+                    review_effort: str = "", *, settings: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Force every FORWARDED model slot to ``model`` for a single-model run. Mutates only this
     process's env, which propagates to the harbor subprocess and the in-container adapter; it does
     NOT edit repo config defaults. The container's internal Consciousness role defaults to Main,
@@ -119,6 +122,7 @@ def apply_all_model(model: str, review_slots: int = 1,
         review_effort=review_effort,
         target=os.environ,
         target_is_env=True,
+        roster_default=(settings or {}).get("OUROBOROS_SUBAGENTS"),
     )
 
 
@@ -153,6 +157,14 @@ class HarborCommandConfig:
     job_config_path: pathlib.Path | None = None
     job_name: str = ""
     reasoning_effort: str = ""
+    container_roster: str = ""
+    pin_all_models: bool = False
+
+    def roster(self, settings: Mapping[str, Any] | None = None) -> str:
+        if self.container_roster:
+            return self.container_roster
+        host = _host_settings(self.settings_path) if settings is None else settings
+        return container_subagents_setting(self.model, _host_roster_raw(host))
 
 
 def _host_roster_raw(settings: Mapping[str, Any] | None) -> Any:
@@ -250,15 +262,6 @@ def _planned_blank_search_models() -> list[str]:
     legs = route["legs"] + route["unavailable"]
     return list(dict.fromkeys(leg["model"] if leg["source"] == "openrouter" else f"{leg['source']}/{leg['model']}"
                               for leg in legs if leg["model"]))
-
-
-def _host_settings(settings_path: pathlib.Path) -> dict[str, Any]:
-    """The host settings file the container adapter falls back to (empty when absent)."""
-    try:
-        loaded = json.loads(pathlib.Path(settings_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
 
 
 def leaderboard_metadata(
@@ -574,6 +577,15 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
         "disable_agent_web": bool(config.disable_agent_web),
         "dataset": config.dataset,
     }
+    # Harbor resumes from these kwargs without the launcher's process environment.
+    # Store the fixed recipe, never an operator's free-text catalog in a portable job.
+    roster = config.roster()
+    if config.pin_all_models:
+        pool = review_pool_projection(roster)
+        kwargs.update(fixed_review_delivery=pool[0]["delivery"], fixed_review_slots=len(pool),
+                      fixed_review_effort=pool[0]["effort"])
+    else:
+        kwargs["container_roster_sha256"] = sha256(roster.encode("utf-8")).hexdigest()
     if config.allow_subagents:
         kwargs["allow_subagents"] = True
     if config.context_mode:
@@ -663,8 +675,7 @@ def augment_manifest(manifest: dict, config: HarborCommandConfig, *, merged_job_
     """Mirror the run's resolved models, container subagents, and review-cycle provenance into the manifest."""
     manifest["model_slots"] = resolved_model_slots(config)
     settings = _host_settings(config.settings_path)
-    host_raw = _host_roster_raw(settings)
-    raw = container_subagents_setting(config.model, host_raw) if config.model else host_raw
+    raw = config.roster(settings) if config.model else _host_roster_raw(settings)
     manifest["available_subagents"] = roster = configured_subagents_dict(parse_configured_subagents(raw)) if raw else {}
     selectable = config.allow_subagents and roster.get("enabled")
     manifest["available_subagents_selectable"] = [r["subagent_id"] for r in roster.get("items", []) if selectable
@@ -1080,13 +1091,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.websearch_backend:
             args.websearch_backend = "ddgs"
 
-    fixed_actor: dict[str, Any] = {}
     if args.all_model:
-        fixed_actor = apply_all_model(
-            args.all_model,
-            review_slots=args.review_slots,
-            review_effort="" if args.review_effort == REVIEW_EFFORT_AUTO else args.review_effort,
-        )
         args.model = args.all_model
         args.light_model = args.all_model
     if not args.model:
@@ -1118,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
         pathlib.Path(args.run_root).expanduser() if args.run_root else pathlib.Path.cwd() / "tb21_ouroboros_run",
         repo,
     )
-    settings_path = pathlib.Path(args.settings_path).expanduser() if args.settings_path else default_settings_path()
+    settings_path = caller_settings_path(args.settings_path)
     submission_root = assert_outside_repo(
         pathlib.Path(args.submission_root).expanduser()
         if args.submission_root
@@ -1217,15 +1222,6 @@ def main(argv: list[str] | None = None) -> int:
             ),
         },
     )
-    if fixed_actor:
-        manifest["model_slots"] = {
-            key: value for key, value in fixed_actor["model_slots"].items()
-            if key not in _UNFORWARDED_MODEL_SLOT_KEYS
-        }
-        manifest["available_subagents"] = fixed_actor["available_subagents"]
-        manifest["harness"]["fixed_model_actor"] = fixed_actor
-        # Durable before job-config discovery/version probes and the Harbor subprocess.
-        write_json(manifest_path, manifest)
     with finalize_run_manifest(manifest_path, manifest) as final:
         # Rendered FIRST inside the seam (after admission, before the submission
         # skeleton exists): a malformed reviewer panel, or a row the container
@@ -1233,11 +1229,25 @@ def main(argv: list[str] | None = None) -> int:
         # manifest — never a traceback, never a half-built submission tree.
         try:
             host_settings = _host_settings(settings_path)
+            if args.all_model:
+                fixed_actor = apply_all_model(
+                    args.all_model, review_slots=args.review_slots,
+                    review_effort="" if args.review_effort == REVIEW_EFFORT_AUTO else args.review_effort,
+                    settings=host_settings,
+                )
+                manifest["model_slots"] = {
+                    key: value for key, value in fixed_actor["model_slots"].items()
+                    if key not in _UNFORWARDED_MODEL_SLOT_KEYS
+                }
+                manifest["available_subagents"] = fixed_actor["available_subagents"]
+                manifest["harness"]["fixed_model_actor"] = fixed_actor
+                final.checkpoint("fixed_model_actor")
             metadata_text = leaderboard_metadata(
                 agent_name=args.agent_name, org_name=args.org_name, model=args.model,
                 light_model=args.light_model, disable_agent_web=bool(args.disable_agent_web),
                 settings=host_settings, websearch_backend=args.websearch_backend,
             )
+            roster = container_subagents_setting(args.model, _host_roster_raw(host_settings))
             # Typed provenance: the configured triad rows this container cannot run —
             # on the manifest, as a metadata comment, and (owner R40) said ONCE, loudly,
             # at admission: the run continues, but the operator must not learn this
@@ -1253,7 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
                     "pool's API seats only. Configure api seats for a submittable run.",
                     file=sys.stderr,
                 )
-        except ValueError as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             final.update({
                 "outcome": "refused", "exit_code": 1,
                 "refusal": {"stage": "leaderboard_metadata", "reason": str(exc), "exit_code": 1},
@@ -1274,6 +1284,8 @@ def main(argv: list[str] | None = None) -> int:
             task_filters=list(args.task or []),
             settings_path=settings_path,
             execute=bool(args.execute),
+            container_roster=roster,
+            pin_all_models=bool(args.all_model),
             light_model=args.light_model,
             safety_mode=args.safety_mode,
             task_review_mode=args.task_review_mode,

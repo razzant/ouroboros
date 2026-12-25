@@ -31,7 +31,6 @@ def _post(monkeypatch, path, initial, payload, *, bound_host):
     app = _settings_app(monkeypatch, path)
     app.state.bind_host = bound_host
     monkeypatch.setattr(settings, "_apply_settings_to_env", config.apply_settings_to_env)
-    monkeypatch.setattr(server_auth, "load_settings", config.load_settings)
     return TestClient(app).post("/api/settings", json=payload)
 
 
@@ -79,10 +78,12 @@ def test_explicit_empty_password_save_uses_existing_auth_path(isolated_settings,
     _assert_open_http_and_websocket()
 
 
-def test_specific_lan_bind_retains_supported_form_error(isolated_settings, access, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("host, password", [("192.0.2.10", ""), *((form, "synthetic-password") for form in ("::1", "[::1]", "::", "[::]"))])
+def test_specific_lan_bind_retains_supported_form_error(isolated_settings, access, monkeypatch, host, password):  # noqa: F811
+    """A LAN address stays manual; an IPv6 one would never open (the main listener is IPv4) and leave the next start dead."""
     initial = {"OUROBOROS_RUNTIME_MODE": access, "OUROBOROS_SERVER_HOST": "127.0.0.1"}
     response = _post(monkeypatch, isolated_settings, initial,
-        {"OUROBOROS_SERVER_HOST": "192.0.2.10", "OUROBOROS_NETWORK_PASSWORD": ""}, bound_host="127.0.0.1")
+        {"OUROBOROS_SERVER_HOST": host, "OUROBOROS_NETWORK_PASSWORD": password}, bound_host="127.0.0.1")
     assert response.status_code == 400 and response.json()["saved"] is False
     assert "Specific LAN IP" in response.json()["error"]
     assert json.loads(isolated_settings.read_text()) == initial

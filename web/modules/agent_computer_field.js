@@ -6,10 +6,11 @@
  * PR-era row's `route.engine`/`route.workspace` are read and never written back: the server moves that computer
  * beside the roster. */
 import { APP_SETTINGS_ORIGIN } from './api_client.js';
-import { AGENT_COMPUTERS_KEY, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerLabel, computersFromSettings, isLocal, readRemoteEngines, withAgentComputer } from './computers.js';
+import { AGENT_COMPUTERS_KEY, LOCAL, ORDER_SENTENCE, THIS_COMPUTER, agentComputerOptions, computerLabel, computersFromSettings, isLocal, readRemoteEngines, withAgentComputer } from './computers.js';
 import { saveCheckerSettings } from './consciousness_api.js';
 import { apiRouteParts } from './harness_presentation.js';
-import { ROUTE_KIND_AGENT_SESSION, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
+import { fmt } from './i18n.js';
+import { ROUTE_KIND_AGENT_SESSION, engineModelSources, remoteCatalogItems, routeModelFields, routeSupportsAccount, sameEngineAs, selectHtml, serializeRouteSpec, subagentEngineKey } from './route_editor_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 /** The field's `computers` from the settings document Settings adopted (Setup passes none). */
@@ -31,14 +32,15 @@ function accountOn(row, engine) {
     return pinEngine === engine ? String(row.route?.credential_profile_id || '').trim() : '';
 }
 
-/** Comparison projection only: use the same role-specific Engine and account that a new assignment will ask for. */
+/** The row as one role places it, for comparing and showing only: the Engine and account a new assignment of that role asks
+ *  for. It names that Engine outright, so whatever reads where the row goes (`awayEngine`) finds this role's place. */
 export function comparisonRow(row, computers, { review = false } = {}) {
     if (!row?.route) return row;
     const fields = routeModelFields(row.route);
     if (!routeSupportsAccount(row.route, fields)) return { ...row, route: serializeRouteSpec(row.route) };
     if (fields.remote) return row;
     const engine = selectedEngine(row, computers, review);
-    return { ...row, route: { ...row.route, engine, workspace: '', credential_profile_id: accountOn(row, engine) } };
+    return { ...row, _uiComputer: engine || LOCAL, route: { ...row.route, engine, workspace: '', credential_profile_id: accountOn(row, engine) } };
 }
 
 export const agentEngineKey = (row, inherited, computers, options) =>
@@ -143,10 +145,11 @@ export function awayAccountHtml(row, computers, ordinal, field) {
     const engine = awayEngine(row, computers), where = computerLabel(engine, computers);
     const pin = String(row.route?.credential_profile_id || '');
     const rides = Boolean(accountOn(row, engine));
-    const note = !pin ? '' : rides ? `${pin} is the account ${where} was given with this agent before; a session there asks it until Agents are saved again, then its automatic account.`
-        : `${pin} stays chosen for ${THIS_COMPUTER}; on ${where} a session takes its automatic account.`;
+    const say = (template) => fmt(template, { account: pin, engine: where });  // names are values: never asked of the translator
+    const note = !pin ? '' : rides ? say('{account} is the account {engine} was given with this agent before; a session there asks it until Agents are saved again, then its automatic account.')
+        : say(`{account} stays chosen for ${THIS_COMPUTER}; on {engine} a session takes its automatic account.`);
     return field('Account', selectHtml(`data-subagent-account-away aria-label="Account for Subagent ${ordinal}" disabled`,
-        [{ label: '', options: [{ value: '', label: rides ? `${pin} on ${where}` : `automatic on ${where}` }] }], ''))
+        [{ label: '', options: [{ value: '', label: say(rides ? '{account} on {engine}' : 'automatic on {engine}') }] }], ''))
         + (note ? `<span class="ui-field-help" data-subagent-account-note>${escapeHtml(note)}</span>` : '');
 }
 
@@ -167,17 +170,20 @@ export function readFieldEngines(state, settings, adopted, read = readRemoteEngi
 export function awayModels(row, computers, remoteEngines, { session = false, source = '', harness = '', label = '' } = {}) {
     const engine = awayEngine(row, computers), where = computerLabel(engine, computers);
     const entry = (remoteEngines || []).find((item) => item?.name === engine);
-    const served = entry?.state === 'connected' && !session && (entry.sources || []).some((item) => item?.id === source);
-    const items = served ? remoteCatalogItems([entry], { source })
+    const sources = engineModelSources(entry), descriptor = session ? null : sources?.find((item) => item?.id === source);
+    if (descriptor) label = descriptor.label || source;
+    const items = descriptor ? remoteCatalogItems([entry], { source })
         .map((item) => ({ ...item, value: `claudexor::${source}=${item.id}` })) : [];
     const named = 'the named model is sent there as written';
-    const note = !remoteEngines ? `What ${where} serves is not read yet; ${named}.`
-        : !entry ? `${where} lists nothing: it is not trusted, switched off or no longer saved.`
-        : entry.state !== 'connected' ? `${where} could not be read (${entry.state}); ${named}.`
-        : session ? ((entry.harnesses || []).includes(harness) ? `${where} runs ${label} and lists no models for its sessions; ${named}.`
-            : `${where} does not list ${label} among its programs.`)
-        : !served ? `${where} does not serve ${label}.` : items.length ? '' : `${where} lists no ${label} models; ${named}.`;
-    return { items, noteHtml: `<span class="ui-field-help" data-subagent-model-note${note ? '' : ' hidden'}>${escapeHtml(note)}</span>` };
+    const template = !remoteEngines ? `What {engine} serves is not read yet; ${named}.`
+        : !entry ? '{engine} lists nothing: it is not trusted, switched off or no longer saved.'
+        : entry.state !== 'connected' ? `{engine} could not be read ({state}); ${named}.`
+        : session ? ((entry.harnesses || []).includes(harness) ? `{engine} runs {program} and lists no models for its sessions; ${named}.`
+            : '{engine} does not list {program} among its programs.')
+        : !sources ? `{engine}'s model sources have not been checked; ${named}.`
+        : !descriptor ? '{engine} does not serve {program}.' : items.length ? '' : `{engine} lists no {program} models; ${named}.`;
+    const note = template && fmt(template, { engine: where, program: label, state: entry?.state });
+    return { items, sources, descriptor, noteHtml: `<span class="ui-field-help" data-subagent-model-note${note ? '' : ' hidden'}>${escapeHtml(note)}</span>` };
 }
 
 /** A late engine read patches the Model field's note where the form already stands (its fields and caret stay). */
@@ -192,14 +198,12 @@ export function draftedComputerSettings({ subagent_id: id, _uiComputer: choice }
     return (fresh) => ({ [AGENT_COMPUTERS_KEY]: withAgentComputer(fieldComputers(fresh).agents, id, choice) });
 }
 
-/** The roster editor's adapter to the owner's checker transaction, including both of the shared questions. */
-export function saveAgentSettings({ key, body, answer, fresh }, edit, dependencies = []) {
+/** The roster editor's adapter to the owner's checker transaction, including both of the shared questions. An edit can
+ *  depend on values it does not write: `dependencies` names them, and that same fresh read's tokens guard them. */
+export function saveAgentSettings({ body, answer, fresh }, dependencies = []) {
     const { if_unchanged: ifUnchanged, allow_empty_review_pool: allowEmpty, ...settings } = body;
-    if (edit) settings[key] = edit(settings[key], fresh);
-    // A bulk edit can depend on values it does not write. Use the same fresh read's conditions.
     const tokens = fresh?._meta?.tokens || {};
-    const guards = edit ? Object.fromEntries([AGENT_COMPUTERS_KEY, ...dependencies].filter((name) => tokens[name])
-        .map((name) => [name, tokens[name]])) : {};
+    const guards = Object.fromEntries(dependencies.filter((name) => tokens[name]).map((name) => [name, tokens[name]]));
     return saveCheckerSettings(settings, { allowEmptyReviewPool: allowEmpty === true,
         ifUnchanged: Object.keys(guards).length ? { ...ifUnchanged, ...guards } : ifUnchanged,
         headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer });

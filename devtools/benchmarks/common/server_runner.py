@@ -54,6 +54,7 @@ from ouroboros.provider_models import (
     LEGACY_MODEL_SETTING_KEYS,
     provider_credential_plan,
 )
+from ouroboros.routing_policy import SETTINGS_KEY as MODEL_ROUTING_SETTINGS_KEY
 
 _FINAL_STATUSES = {"completed", "failed", "cancelled", "rejected_duplicate"}
 
@@ -90,7 +91,7 @@ STALE_INHERITED_ENV_KEYS = (
 # credentials/endpoints, model slots, effort, and budget. Owner/control secrets and knobs
 # (GITHUB_TOKEN, OUROBOROS_NETWORK_PASSWORD, transport/skill secrets, owner chat ids, etc.)
 # are NEVER copied — the isolated data root is readable by untrusted benchmark tasks.
-# Model-slot / effort / local-model key families (all are model config — safe to copy).
+# Model-slot / effort / local-model key families; the private routing record is dropped below.
 # NOTE the absent `GIGACHAT_` prefix: every provider credential family, GigaChat's included,
 # is gated on the run's DECLARED slots below instead of riding an unconditional prefix.
 _ISO_SETTINGS_ALLOW_PREFIX = ("OUROBOROS_MODEL", "OUROBOROS_EFFORT", "LOCAL_MODEL_")
@@ -252,6 +253,8 @@ def build_isolated_settings(
     # names its renamed slot unless that slot is set, a blank included; an override keeps precedence.
     migrate_legacy_slot_keys(out)
     out.update(migrate_legacy_slot_keys(dict(overrides)))
+    # Rules, tool bindings and recipient approvals belong to the originating installation.
+    out.pop(MODEL_ROUTING_SETTINGS_KEY, None)
     # Historical manifest keys are never execution settings for a new run.
     for key in set(MODEL_SLOT_KEYS) - set(ACTIVE_MODEL_SLOT_KEYS):
         out.pop(key, None)

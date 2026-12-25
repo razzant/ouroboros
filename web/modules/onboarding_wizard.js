@@ -1,6 +1,7 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
-import { fetchJson } from './api_client.js';
+import { apiClient, fetchJson } from './api_client.js';
 import { fmt, tx } from './i18n.js';
+import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
     accessRowState, agentsStepHtml, mainSourceReason,
@@ -11,7 +12,7 @@ import {
     createAgentsStep,
     followKeptFallback, heldModelPreview, keptLocalFallback, onboardingSettingsDraft,
     postCompletion, setupMainBinding,
-    readCompletionAttempt,
+    ownChanges, readCompletionAttempt,
 } from './onboarding_agents_step.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindLanguageSettings, saveLanguageChoice } from './settings_language.js';
@@ -22,17 +23,18 @@ import { setupTiers, tierMapKey } from './model_role_values.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY,
     apiConnections, configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, isSubscriptionSource, setupProviderProfile,
-    spendGapsWords, subscriptionSlotDefaults } from './route_editor_primitives.js';
+    spendGapsWords, subscriptionSlotDefaults, fixedKeyPreset } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
 import { bindCompatibleModelLoader, createOnboardingCatalog, localCapabilityHold, setupCapabilityHold } from './onboarding_catalog.js';
+import { quotedHtml } from './account_resources.js';
 import { accountRows } from './claudexor_status_store.js';
 import { accountRowFacts } from './harness_accounts.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { createStarterSkillsStep, starterDraftHasKey } from './onboarding_starter_skills.js';
 import { createConsciousnessStep } from './onboarding_consciousness.js';
 import { createSummaryStep, subscriptionQuotaNote } from './onboarding_summary.js';
-import { createConnectionsEditor } from './settings_connections.js';
-import { KIMI, KIMI_CODE, kimiRowPlan } from './kimi_code_preset.js';
+import { connectionRows, createConnectionsEditor } from './settings_connections.js';
+import { KIMI, KIMI_CODE } from './kimi_code_preset.js';
 import { PROVIDER_CARDS, createFlatKeyChoices, providerSettingsCard } from './settings_provider_cards.js';
 import { bindSecretInputs, resetSecretReveals } from './settings_secrets.js';
 import { checkerFieldsNote, checkerReads, checkerUses, deploymentNote } from './settings_policy.js';
@@ -95,6 +97,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         // explicit "finish without agent defaults" choice, and the typed reason
         // a completion attempt refused to write the preset.
         agentsConnected: [],
+        modelsConnected: [],  // of them, the families whose account a model can use
         availableSubagents: null,
         skipSubscriptionPresets: false,
         preparingRecovery: false,
@@ -122,11 +125,11 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     const tierBase = tierMapKey(state.modelProcessingPreferences);
     const keptTier = () => state.retainedTier && { ...state.retainedTier,
         chosen: [...(state.retainedTier.chosen || []), ...state.tierChoices] };
-    const sentTiers = (draft) => setupTiers(draft, MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
+    const sentTiers = (draft) => setupTiers(ownChanges(draft, savedSettings, starts), MODEL_SLOTS, localSlot, { token: state.role_tiers_if_unchanged,
         base: tierBase, retained: state.retainedTier, chosen: state.tierChoices });
     let localStatusPollStarted = false;
-    const savedSettings = onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, trim });
-    savedSettings.LOCAL_MODEL_PORT = INITIAL_STATE.localPort;
+    const savedSettings = { ...onboardingSettingsDraft({ state: INITIAL_STATE, providerFields: PROVIDER_FIELDS, budgetFields: BUDGET_FIELDS, trim }), LOCAL_MODEL_PORT: INITIAL_STATE.localPort };
+    const starts = [];  // what each Start of this page sent: a key typed for one and taken out before the next is still cleared
     let localHold = localCapabilityHold(), localChanges = 0;
     let localStatusSequence = 0;  // a Start's or Stop's generation: a read begun before either, or answered after the reply of one it began in, never shows
     let localStatusReads = 0, localStatusShown = 0;  // every status read's number, and the newest shown: an older one never
@@ -238,7 +241,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function hasModelSubscription() {
-        return modelSources.some((source) => state.agentsConnected.includes(source.credentialHarness));
+        return modelSources.some((source) => state.modelsConnected.includes(source.credentialHarness));
     }
 
     // Models are reached through subscriptions and Kimi Code membership keys alone: no key that bills by use, so
@@ -305,7 +308,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function adoptSources() {
-        modelSources = (sourceRead.model_sources || []).filter(source => state.agentsConnected.includes(source.credentialHarness));
+        modelSources = (sourceRead.model_sources || []).filter(source => state.modelsConnected.includes(source.credentialHarness));
         clearFreshSubscriptionDefaults();
         const filtered = { ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources };
         modelRoles.adoptSources(filtered);
@@ -380,11 +383,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (quick) quick.hidden = !hasModelSubscription();
         const error = root.querySelector('.wizard-error');
         if (error) {
-            const text = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : '');
+            const said = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : ''), text = said.raw ?? said;
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
+            error.firstElementChild.toggleAttribute('data-i18n-server', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
         }
-        const access = accessRowState({ connected: state.agentsConnected, sources: sourceRead.model_sources || [],
+        const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
             read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
             previewError: agentsStep?.previewError, configured: hasApiAccess() || hasLocalModel(), continueBlocked: Boolean(next?.disabled) });
         const note = document.getElementById('onboarding-access-note');
@@ -494,7 +498,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             const hasRemote = hasApiAccess();
             if (!hasRemote && !localSource && !hasModelSubscription()) {
                 return mainSourceReason(state.agentsConnected, sourceRead.model_sources || [],
-                    { snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown });
+                    { models: state.modelsConnected, snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown });
             }
             if (trim(state.minimaxRegion) && !['global_en', 'cn_zh'].includes(trim(state.minimaxRegion).toLowerCase())) {
                 return 'MiniMax Region must be global_en or cn_zh.';
@@ -513,15 +517,17 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         // already carry a default. Don't force the owner to fill every slot.
         if (!trim(state.mainModel)) return 'Confirm the Main model before starting Ouroboros.';
         const { source } = parseModelSource(state.mainModel);  // a remote engine's Main is configured access there (server_runtime.has_remote_provider)
-        const supported = source.startsWith('remote:') || (source.startsWith('subscription:')
-            ? modelSources.some((entry) => entry.id === source.slice(13) && state.agentsConnected.includes(entry.credentialHarness))
-            : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source));
-        if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
+        const remote = source.startsWith('remote:'), subscription = source.startsWith('subscription:');
+        const connection = remote || subscription ? null : apiConnections(draftSettings(), PROVIDER_PROFILES).find(({ id }) => id === source);
+        const supported = remote || (subscription
+            ? modelSources.some((entry) => entry.id === source.slice(13) && state.modelsConnected.includes(entry.credentialHarness))
+            : connection?.enabled && connection.configured);
+        if (!supported && !localSlot('main')) {
             // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
             // over the FULL sources read, held records included) — never its raw id's spelling.
-            const name = source.startsWith('subscription:')
+            const name = subscription
                 ? sourcePresentation(source.slice(13), sourceRead.model_sources || []).label
-                : apiProviderLabel(source, PROVIDER_PROFILES);
+                : connection?.choiceLabel || apiProviderLabel(source, PROVIDER_PROFILES);
             return `Main uses ${name}, which has no configured access in this setup.`;
         }
         if (state.currentStep !== 'models') return '';
@@ -828,8 +834,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (!agentsStep) {
             agentsStep = createAgentsStep({
                 isVisible: () => ['accounts', 'models', 'budget'].includes(state.currentStep),
-                onChange: (connected) => {
-                    state.agentsConnected = connected;
+                onChange: (connected, models) => {
+                    Object.assign(state, { agentsConnected: connected, modelsConnected: models });
                     adoptSources();
                     syncCurrentStepActionState();
                 },
@@ -857,7 +863,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function renderAccountsStep() {
         return `
             ${stepHeader({ title: 'Accounts', copy: null })}
-            ${agentsStepHtml({ compact: true, showRoster: false })}
+            ${agentsStepHtml()}
             <div id="onboarding-access-row" class="wizard-access-row" hidden>
                 <div id="onboarding-access-note" class="wizard-inline-note" role="status" hidden></div>
                 <button id="onboarding-access-retry" class="btn btn-default" type="button" hidden>Retry model discovery</button>
@@ -877,7 +883,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep.refreshSubagentsPreview({ force: true });
         if (state.currentStep !== originStep) return;
         if (!ready) {
-            state.error = agentsStep.previewError || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
+            state.error = agentsStep.previewSaid || 'Setup suggestions could not be prepared. Try again or choose your models manually.';
             syncCurrentStepActionState(); return;
         }
         state.quickStarted = true;
@@ -898,9 +904,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const accountRead = agentsStep?.reads?.accounts || 'unread';
         const quotaRead = agentsStep?.reads?.quota || 'unread';
         const lines = accountRows(snapshot).filter((row) => row.enabled !== false).map((row) => {
-            const facts = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
-            return `<div class="subscription-quota-row"><strong>${escapeHtml(facts.name)}</strong>
-                <span>${escapeHtml([row.location_refusal ? facts.badge.label : '', facts.quota.label].filter(Boolean).join(' · '))}</span></div>`;
+            const { name, badge, quota } = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
+            return `<div class="subscription-quota-row"><strong data-i18n-authored>${escapeHtml(name)}</strong><span>${quotedHtml([row.location_refusal ? badge.label : '', quota.label].filter(Boolean).join(' · '), quota.quoted)}</span></div>`;
         }).join('');
         const note = subscriptionQuotaNote({ codex: state.agentsConnected.includes('codex'), fallback: Boolean(trim(state.fallbackModel)) });
         return `<div class="panel-card"><h3>Subscription quota</h3>${lines}
@@ -909,12 +914,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         ${membershipQuotaHtml()}`;
     }
 
-    // The servers this loader asks by the address typed. A profiled Kimi key is not one: its models come with its role's
-    // catalog, which reads it with its profile.
+    // The servers this loader asks by the address typed. A fixed-address key (Kimi, Hopscotch) is not one: its role's catalog reads it by profile.
     function compatibleSources() {
-        const connections = apiConnections(draftSettings(), PROVIDER_PROFILES);
-        return configuredApiProviders(draftSettings(), PROVIDER_PROFILES)
-            .filter((entry) => entry.id.split('@')[0] === 'openai-compatible' && !connections.some((key) => key.id === entry.id && kimiRowPlan(key)));
+        return apiConnections(draftSettings(), PROVIDER_PROFILES)
+            .filter((key) => key.enabled && key.configured && key.kind === 'openai-compatible' && !fixedKeyPreset(key));
     }
 
     function renderCompatibleModelLoader(sources) {
@@ -924,7 +927,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 <div class="compatible-model-actions">
                     <label class="ui-field">Server
                         <select class="ui-control" id="compatible-model-source">${sources.map((entry) =>
-                            `<option value="${escapeHtml(entry.id)}">${escapeHtml(entry.label)}</option>`).join('')}</select>
+                            `<option value="${escapeHtml(entry.id)}"${entry.id.includes('@') ? ' data-i18n-authored' : ''}>${escapeHtml(entry.label)}</option>`).join('')}</select>
                     </label>
                     <button type="button" class="btn btn-default" id="load-compatible-models">Load models</button>
                 </div>
@@ -1015,7 +1018,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
 
     function refreshSummary() {
-        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewError || '';
+        if (state.error === waitingForPreview && !agentsStep?.previewPending) state.error = agentsStep?.previewSaid || '';
         summary.refresh(root);
         syncCurrentStepActionState();
     }
@@ -1082,7 +1085,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     ${renderStepContent()}
                     ${state.completedRestartMode ? '' : `
                     <div class="wizard-footer">
-                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status">${escapeHtml(state.error)}</div></div>
+                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error?.raw ? ' data-i18n-server' : ''}>${escapeHtml(state.error?.raw ?? state.error)}</div></div>
                         <div class="footer-copy${saveUnknown ? ' footer-warning' : ''}">${escapeHtml(saveUnknown ? 'The last save did not return a confirmed result.' : meta.footer)}</div>
                         <div class="footer-actions">
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
@@ -1178,9 +1181,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             const mountedConnections = JSON.stringify(state.connections || []);
             const mountedConsent = consentState ? state[consentState] || '' : '';
             const changed = () => {
-                const rows = connectionsEditor?.collect().OUROBOROS_CONNECTIONS;
                 // collect() is a mount-relative patch; undo must restore that baseline too.
-                state.connections = rows ?? JSON.parse(mountedConnections);
+                state.connections = connectionsEditor?.collect().OUROBOROS_CONNECTIONS ?? JSON.parse(mountedConnections);
                 for (const field of compatibleCard.fields) {
                     const input = panel.querySelector(`#${field.id}`);
                     const stateKey = PROVIDER_FIELDS.find((entry) => entry.settingKey === field.settingKey)?.stateKey;
@@ -1191,7 +1193,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                 compatibleCatalogs = {};
                 markStepEdited();
             };
-            connectionsEditor = createConnectionsEditor({ root, onChange: changed });
+            connectionsEditor = createConnectionsEditor({ root, onChange: changed, test: (draft) => apiClient.providerTest({
+                ...draft, connections_if_unchanged: draft.connection ? INITIAL_STATE.connections_if_unchanged : undefined,
+            }) });
             for (const field of compatibleCard.fields) {
                 const input = panel.querySelector(`#${field.id}`);
                 input.value = draftSettings()[field.settingKey] || '';
@@ -1203,13 +1207,12 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             connectionsEditor.load({ ...draftSettings(), _meta: { policy_state: { deployment: bootstrap.deployment } } }, { modelSlots: MODEL_SLOTS, saved: INITIAL_STATE.connections || [], launchBacked: INITIAL_STATE.launchBackedConnections || [] });
             // Show and Test use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
-                const saved = (INITIAL_STATE.connections || []).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
+                const saved = connectionRows(INITIAL_STATE.connections).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
                 row.querySelectorAll('[data-connection-field]').forEach((input) => {
                     input.dataset.appliedValue = saved?.[input.dataset.connectionField] || '';
                 });
             });
-            // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
-            // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
+            // Back shows draft consent; Test sends only its changes against the saved projection in settings keys.
             connectionsEditor.rebaseConsent(savedSettings);
         }
         const localPreset = document.getElementById('local-preset');
@@ -1466,7 +1469,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.setSkipPresets(true, { replaceReviewers: true });
         if (disposed) return;
         Object.assign(state, { preparingRecovery: false, recoveryPrepared: Boolean(ready) });
-        state.error = ready ? '' : agentsStep?.previewError || 'Reviewer assignments could not be prepared. Retry before saving.';
+        state.error = ready ? '' : agentsStep?.previewSaid || 'Reviewer assignments could not be prepared. Retry before saving.';
         if (ready) state.recoveryMain = mainBinding();
         else { // a failed recovery must not latch the wizard (no reload in the desktop setup window): keep Finish and the Skip agent defaults retry
             state.skipSubscriptionPresets = false;
@@ -1482,11 +1485,10 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const budgetError = validateBudgetStep();
         agentsStep?.noteSaveAttempt?.();
         const needsPreview = agentsStep && !agentsStep.generatedPreviewReady;
-        const previewError = needsPreview
-            ? `Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? `: ${agentsStep.previewError}` : '.'}` : '';
         state.error = (state.skipSubscriptionPresets && !state.recoveryPrepared ? 'Press Skip agent defaults to prepare the reviewer assignments before saving.' : '')
             || providersError || modelsError || budgetError
-            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0] || previewError);
+            || (needsPreview && agentsStep.previewPending ? waitingForPreview : agentsStep?.validateSubagents?.()?.[0]) || (needsPreview
+                ? fmt(`Available subagents could not be refreshed from your latest setup choices${agentsStep.previewError ? ': {error}' : '.'}`, { error: agentsStep.previewError }) : '');
         if (state.error) return syncCurrentStepActionState();
         state.saving = true;
         state.error = '';
@@ -1498,8 +1500,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         render();
         const attempt = completionAttemptId();
         const sent = completionPayload();
+        starts.push(sent);
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt };  // not in `sent`: a re-read is no owner edit
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();
@@ -1513,7 +1516,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const ready = await agentsStep?.reloadSavedAgents();
         if (disposed) return;
         Object.assign(state, { assignmentsMoved: !ready, recoveryPrepared: false, recoveryMain: '',
-            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewError || '' });
+            error: ready ? 'Saved agents reloaded. Check them under Models → Available subagents, then start.' : agentsStep?.previewSaid || '' });
         render();
     }
 
@@ -1530,7 +1533,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
         if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
-        state.error = kept === earlier ? `${notice.text} — ${EARLIER_SAVE_KEPT_TEXT}` : notice.text;
+        state.error = kept === earlier ? fmt('{error} — {kept}', { error: notice.text, kept: { own: EARLIER_SAVE_KEPT_TEXT } }) : notice.authored ? { raw: notice.text } : notice.text;
         render();
     }
 

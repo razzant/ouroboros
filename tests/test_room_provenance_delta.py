@@ -156,13 +156,18 @@ def test_project_room_and_explicit_history_keep_the_row_author_and_its_body(tmp_
     assert "] project\n  second line" in room
     assert "] main" not in room and "sibling" not in room and "a2a" not in room
     memory = Memory(root)
+    from ouroboros.chat_chain import format_address, row_address
+    main, project, sibling = (format_address(row_address(row)) for row in dialogue_test.chat_rows(root)[:3])
+    # Main shows a chat no Project owns; with two claims on one room the reservations are unread, and the page says so.
+    unread = (" Note: rooms_unreadable (ValueError): project reservations could not be read; only confirmed"
+              " memberships are shown.") if ambiguous else ""
     expected_history = (
         "Showing 3 of 3 messages; 0 older remain. Continue with offset=3, snapshot=fixture."
         " Pagination used a live offset; repeating an offset without the returned snapshot"
-        " is shiftable if history changes.\n\n"
-        "← [2026-01-01T00:01] [Alex] main\n"
-        "← [2026-01-01T00:01] [Alex [provider=mail]] project\nsecond line\n"
-        "← [2026-01-01T00:01] [Alex] sibling"
+        f" is shiftable if history changes.{unread}\n\n"
+        f"{main} · Main · Alex\n  main\n"
+        f"{project} · {label} · Alex [provider=mail]\n  project\n  second line\n"
+        f"{sibling} · {'' if ambiguous else 'Main, '}Unknown room [chat_id=1501] · Alex\n  sibling"
     ).encode()
     for chat_id in (1, 1500):
         assert memory.chat_history(chat_id=chat_id).encode() == expected_history

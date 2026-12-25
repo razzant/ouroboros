@@ -7,7 +7,7 @@ import test from 'node:test';
 
 import { normalizeConnector, normalizePlace, normalizePlacesResponse, normalizePlaceStatus } from '../modules/consciousness_api.js';
 import { SILENT_CARD, WAKE_FACT_WORDS } from '../modules/consciousness_words.js';
-import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
+import { failureStatus, inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { createLayerStack } from '../modules/layers.js';
 import { buttonsIn } from './helpers/button_html.js';
@@ -16,6 +16,7 @@ import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 import { installCardDom } from './helpers/card_dom.js';
 import { doorIn, drawnDoor } from './helpers/door_sign.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
@@ -280,9 +281,64 @@ test('This is my account uses the existing confirm writer with the sending id, l
     assert.equal(body.querySelector('[data-place-act="confirm"]'), null);
     assert.equal(body.querySelector('[data-place-act="revoke"]').dataset.actor, sendingAccount.id);
     body.querySelector('[data-place-act="revoke"]').click(); await settled();
-    assert.deepEqual(writes[1].change, { revoke_owner_account: sendingAccount.id, expected_revision: 5 });
+    assert.deepEqual(writes[1].change, { revoke_owner_account: { platform_actor_id: sendingAccount.id, account_id: '' }, expected_revision: 5 });
     assert.doesNotMatch(body.textContent, /It writes here as you/);
     assert.ok(body.querySelector('[data-place-act="confirm"]'));
+});
+
+test('Remove names the pressed confirmation, and its answer says when the person still counts', async (t) => {
+    const { document } = statusSheetDom(t);
+    const own = (...accounts) => accounts.map((account_id) => ({ platform_actor_id: 'anton', label: 'Anton', account_id }));
+    const shared = [{ platform_actor_id: 'anton', label: 'Anton', account_id: '', place_label: 'Sales' }];
+    for (const [left, elsewhere, said] of [
+        [own('work'), [], /Removed; still yours for account work\./],
+        [own(''), shared, /Removed; still yours for every account\./],
+        [[], shared, /Removed here; still yours, confirmed in Sales\./],
+        [[], [], /Removed from your accounts\./],
+    ]) {
+        const writes = [];
+        const sheet = openPlaceSheet(identityPlace({ account_id: '', source: null, owner_accounts: own('work', 'home') }), { update: async (id, change) => {
+            writes.push(change);
+            return identityPlace({ account_id: '', source: null, revision: 5, owner_accounts: left, shared_owner_accounts: elsewhere });
+        } });
+        const body = document.body.querySelector('[data-place-body]');
+        const rows = body.querySelectorAll('[data-place-act="revoke"]');
+        assert.deepEqual(rows.map((row) => row.dataset.account), ['work', 'home']);
+        assert.match(body.textContent, /for account work[\s\S]*for account home/, 'two rows of one person are told apart');
+        assert.deepEqual(rows.map((row) => row.getAttribute('aria-label')), ['Not my account: remove Anton · for account work', 'Not my account: remove Anton · for account home']);
+        rows[1].click(); await settled();
+        assert.deepEqual(writes, [{ revoke_owner_account: { platform_actor_id: 'anton', account_id: 'home' }, expected_revision: 4 }]);
+        assert.match(body.textContent, said);
+        const line = body.querySelectorAll('.place-sheet-status').find((node) => said.test(node.textContent));
+        assert.equal(line.dataset.tone, /still yours/.test(line.textContent) ? 'warn' : 'ok', 'a person who still counts is no quiet success');
+        sheet.close();
+    }
+});
+
+test('a row names its account only where one person has several', () => {
+    const at = (...accounts) => placeSheetBodyHtml({ ...slack, ownerAccounts: accounts.map((accountId) => ({ actorId: 'U1', label: 'Anton', confirmedAt: '', accountId })) });
+    for (const accountId of ['T1', 'T2', '']) assert.doesNotMatch(at(accountId), /for account|for every account/);
+    assert.match(at('', 'T2'), /for every account<[\s\S]*for account T2</);
+});
+
+test('the translator is asked for the sheet\'s words, never for an account, a place, a thread, a connector\'s kind or a refusal', (t) => {
+    const page = overlayPage(t);
+    const place = { ...slack, serviceLabel: 'Settings', label: 'Settings', description: { text: 'Quill purpose', author: 'owner' }, workingFolder: '/quill/7',
+        facts: ['mention', 'signal.quill_mail'], wakes: [{ fact: 'mention', author: 'owner' }],
+        ownerAccounts: [{ actorId: 'U1', label: 'Settings', confirmedAt: '2026-11-07T13:09:35Z', accountId: 'quill-1' }, { actorId: 'U1', label: 'Settings', confirmedAt: '', accountId: '' }],
+        sharedOwnerAccounts: [{ actorId: 'U7', label: 'Quill 7', confirmedAt: '', accountId: '', placeLabel: 'Settings' }],
+        accountCandidates: [{ actorId: 'quill@private.test', label: '' }] };
+    const refused = failureStatus(Object.assign(new Error('Quill 7 is not here'), { status: 409 }));
+    const rooms = [{ room_chat_id: 7, label: 'Settings', address: 'quill', last_at: '', thread_id: 'quill-7', unanswered_count: 2 }];
+    const root = page.draw(placeSheetBodyHtml(place, { circles: [], roomIndex: { rooms }, serviceLabel: 'Settings', status: { state: refused },
+        identity: { sends_as: { id: 'Q2', label: 'Quill 2', kind: 'user' }, reads_as: [{ id: 'Q3', label: 'Settings', kind: 'user' }] } }));
+    assert.deepEqual(page.asked().filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(root.querySelectorAll('strong').map((node) => node.textContent), ['Settings', 'Settings', 'Quill 7', 'quill@private.test']);
+    assert.equal(root.querySelector('.place-room-row').getAttribute('title'), 'Thread quill-7');
+    assert.ok(root.querySelectorAll('[data-i18n-authored]').some((node) => node.textContent === 'Signal.quill mail'), 'a kind only its connector knows keeps its spelling');
+    for (const key of ['Not my account: remove {name}', 'confirmed in {place}', 'It writes here as {label}', 'Thread {id}', 'Mentions', 'This is me', '{n} open focuses']) {
+        assert.ok(page.asked().includes(key), key);
+    }
 });
 
 test('place and connector normalization keep labels and Safety without projected identity or confirm flags', () => {
@@ -1057,7 +1113,8 @@ test('each press asks for exactly one contract change, never a guess', () => {
     assert.deepEqual(placeChangeFor('confirm-typed', slack, { drafts: { actorId: ' U02 ', actorLabel: '' } }),
         { confirm_owner_account: { platform_actor_id: 'U02', label: '' } });
     assert.equal(placeChangeFor('confirm-typed', slack, { drafts: {} }), null);
-    assert.deepEqual(placeChangeFor('revoke', slack, { actor: 'U01ANTON' }), { revoke_owner_account: 'U01ANTON' });
+    assert.deepEqual(placeChangeFor('revoke', slack, { actor: 'U01ANTON', account: 'T1' }),
+        { revoke_owner_account: { platform_actor_id: 'U01ANTON', account_id: 'T1' } });
     assert.deepEqual(placeChangeFor('save-folder', slack, { drafts: { folder: ' ~/work/acme-2 ' } }), { working_folder: '~/work/acme-2' });
     assert.deepEqual(placeChangeFor('save-folder', slack, {}), { working_folder: '~/work/acme' });
     assert.deepEqual(placeChangeFor('save-model', mail, { drafts: { model: '' } }), { model: '' }, 'empty uses the consciousness model');

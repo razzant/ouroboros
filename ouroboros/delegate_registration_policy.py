@@ -764,8 +764,8 @@ def workspace_use_basis(uses):
 def registration_gates(drive, tasks, *ownership):
     """Take Keep for the actual users, and serialize each observed Continue edge with its claim writer. No queue
     probe or waiting for a task gate while held. Extra line locks are needed only through the marks, not the POST."""
-    from ouroboros.owner_keep import gate
-    from ouroboros.task_custody import CustodyBusy, task_custody_lock
+    from ouroboros.owner_keep import gate, hold_ended
+    from ouroboros.task_custody import CustodyBusy
 
     lineage = set().union(*ownership)
     with contextlib.ExitStack() as keep, contextlib.ExitStack() as line:
@@ -773,7 +773,7 @@ def registration_gates(drive, tasks, *ownership):
         for task_id in sorted(lineage | set(tasks)):
             try:
                 reason = (keep.enter_context(gate(drive, task_id, timeout_sec=0)) if task_id in tasks else
-                          "" if line.enter_context(task_custody_lock(drive, task_id, timeout_sec=0)) else "busy")
+                          "" if hold_ended(line, drive, task_id) else "busy")
             except CustodyBusy:
                 reason = "busy"
             if reason:

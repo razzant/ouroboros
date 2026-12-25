@@ -9,16 +9,18 @@
 # Tier 3 (Build+Release): Tag v*                                                       → PyInstaller builds start WITH the tests; the release job joins both
 # Opt-in (System E2E):    Manual / tag (no schedule)                                     → KEYLESS tests/system_e2e/ scenario lane (Ubuntu, ≤60 min)
 # Manual (Live E2E):      Dispatch input e2e_live=true only (no schedule)                → PAID devtools/e2e_live stand, $30 cap, OUROBOROS_E2E_LIVE_OPENROUTER_KEY (skipped honestly without it)
-# Tests scope:            Dispatch input scope=tests                                     → the default battery alone: shard-plan, lint, full-test-runs (Ubuntu + Windows; macOS with macos=true),
-#                                                                                          journal-persist (Ubuntu), full-test, ci-durations, test-verdict; no provider, smoke or build job
+# Tests scope:            Branch dispatch with scope=tests                              → shard-plan, lint, full-test-runs (Ubuntu + Windows; macOS with macos=true),
+#                                                                                          journal-persist (Ubuntu), full-test, test-verdict; no provider, smoke, build or ci-durations job
 #
-# Test lanes (owner decision 1A, 2026-10-21): every test pass runs under scripts/ci_retry.py. A
+# Test lanes (owner decision 1A, 2026-10-21): the pytest passes of quick-test, full-test-runs,
+# journal-persist, system-e2e-mock and the UI shards (ui-browser.yml) run under scripts/ci_retry.py. A
 # test that fails and then passes on its ONE retry in the same job is recorded as FLAKY by name
 # and does not block; a test that fails again, or never runs, blocks. A failure listed in
 # tests/accepted_failures.json whose issue is open and carries the owner's `not-a-product-bug`
 # label is ACCEPTED: reported in the summary and the release notes, not blocking. A stopped
 # session (dead worker) is CONTINUED for the tests it never ran. The retry never applies to the
-# live skill-review legs (a second verdict is a new opinion) or to the provider canaries.
+# live skill-review legs (a second verdict is a new opinion) or to the provider canaries; the other
+# test steps run once, the Node browser-module tests (`scripts/run_tests.py --node`) among them.
 # Every OS and the UI lane split their tests by the durations earlier runs recorded, frozen
 # per run (`shard-plan`); every split is reconciled against an unsharded manifest.
 #
@@ -40,15 +42,14 @@ on:
   push:
     tags:
       - 'v*'
-  # Plain dispatch (`scope=release`) retains the provider and skill-review jobs
-  # and can spend money. `scope=tests` is the operators' battery before a PR's
-  # review freeze (owner 6A/7A, 2026-11-05): the default-suite jobs and `lint`
-  # alone, nothing paid; `shard-plan` names its legs. The separate paid e2e-live
-  # stand additionally requires its opt-in input (`-f e2e_live=true`).
+  # `scope=release` retains the provider and skill-review jobs and can spend money.
+  # On a branch, `scope=tests` is the pre-review battery (owner 6A/7A, 2026-11-05).
+  # Dispatch on a valid `v*` tag starts builds and may incur signing charges even
+  # with `scope=tests`. The separate paid e2e-live stand requires `-f e2e_live=true`.
   workflow_dispatch:
     inputs:
       scope:
-        description: 'release: the whole graph; tests: the default battery alone (shard-plan, lint, full-test-runs, journal-persist, full-test, ci-durations, test-verdict)'
+        description: 'release: release checks; tests: default battery and verdict. Valid v* tags still build and may incur signing charges.'
         type: choice
         options: [release, tests]
         default: release
@@ -91,7 +92,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # The desktop legs of this run, read by the matrix, `journal-persist` and `full-test`:
+    # The desktop legs of this run, read by the matrix, `journal-persist`, `full-test` and `test-verdict`:
     # a release tag and the release scope run three systems; `scope=tests` runs Ubuntu and
     # Windows (their post-merge red lists are disjoint), macOS only when the `macos` input
     # asks, and the PERSIST leg on Ubuntu alone (owner 7A, 2026-11-05).
@@ -146,7 +147,7 @@ jobs:
         if: ${{ !cancelled() }}
         id: setup_pnpm
         with:
-          version: 11.9.0
+          version: 11.29.1
           run_install: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: ${{ !cancelled() }}
@@ -184,11 +185,9 @@ jobs:
   quick-test:
     if: (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && inputs.scope != 'tests'
     needs: shard-plan
-    # The growth-mode step reads the pull request's label events; the accepted-failure
-    # check reads issue label events.
+    # The accepted-failure check reads issue label events.
     permissions:
       contents: read
-      pull-requests: read
       issues: read
     strategy:
       fail-fast: false
@@ -270,38 +269,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/3
-      # Whom the reference-book rule binds (scripts/book_growth_mode.py): the size
-      # lane below blocks, warns or passes a grown book by this mode.
-      - name: Decide the reference-book growth mode
-        id: book_mode
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
-          EVENT: ${{ github.event_name }}
-          ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-        run: python scripts/book_growth_mode.py
       # OFFICIAL-CI-ONLY enforcement of the repository size gates: manifest
       # exactness against this tree plus the pairwise base-vs-tip shrink-only
       # transition. Local runs exclude the `size_ratchet` marker and surface
       # the same validator findings as warnings (docs/DEVELOPMENT.md "Pytest
       # marker lanes"). Deliberately NOT the `-m "..."` double-quoted form:
       # tests/test_preflight_runner.py pins that form to the two-pass split
-      # above. The base env: PR -> the PR base SHA; push -> the previous
-      # branch tip. An all-zeros (new-branch/tag) or unresolvable base
-      # degrades to the tip's tree-verified parent manifest — never a skip;
-      # a resolvable base without the manifest fails closed.
+      # above. The base env is the commit a replaced tag stood on; a new tag's
+      # is all zeros and a manual run has none. Without a base this clone can
+      # resolve the lane compares with the tip's tree-verified parent manifest —
+      # never a skip; a resolvable base without the manifest fails closed.
       - name: Run tests (size-ratchet lane — blocking here, warning-only locally)
         id: tests_size
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
         env:
-          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          OURO_BOOK_GROWTH_MODE: ${{ steps.book_mode.outputs.mode }}
+          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event.before }}
         run: python -m pytest tests/ -m size_ratchet -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/size"
       - name: Guard extracted transport imports stay out of core
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
@@ -380,11 +363,9 @@ jobs:
   full-test-runs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: shard-plan
-    # The growth-mode step reads the pull request's label events; the accepted-failure
-    # check reads issue label events.
+    # The accepted-failure check reads issue label events.
     permissions:
       contents: read
-      pull-requests: read
       issues: read
     strategy:
       fail-fast: false
@@ -508,33 +489,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/${{ matrix.shards }}
-      # Whom the reference-book rule binds (scripts/book_growth_mode.py): the size
-      # lane below blocks, warns or passes a grown book by this mode.
-      - name: Decide the reference-book growth mode
-        id: book_mode
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
-          EVENT: ${{ github.event_name }}
-          ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-        run: python scripts/book_growth_mode.py
-      # Same size-ratchet enforcement contract as quick-test (see its comment).
-      # PRs carry their base SHA; branch pushes carry event.before; dispatch runs leave
-      # the env empty and tag pushes carry an all-zeros before — both degrade to
-      # the tip's parent manifest (never a skip: a skip would let a recreated
-      # branch grandfather debt in one green run).
+      # Same size-ratchet enforcement contract and base env as quick-test (see its comment).
       - name: Run tests (size-ratchet lane — blocking here, warning-only locally)
         id: tests_size
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) && matrix.shard == 1 }}
         env:
-          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          OURO_BOOK_GROWTH_MODE: ${{ steps.book_mode.outputs.mode }}
+          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event.before }}
         run: python -m pytest tests/ -m size_ratchet -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/size"
       - name: Guard extracted transport imports stay out of core
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) && matrix.shard == 1 }}
@@ -853,32 +814,47 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  # One table of the run's FLAKY, ACCEPTED, FAILED and never-run tests over every
-  # wrapped lane, complete (not the ten annotations a step may show). The release
-  # notes carry its FLAKY and ACCEPTED rows. Diagnostic: the lanes decide.
+  # Every reported FLAKY, ACCEPTED, FAILED and never-run test, and named gaps against
+  # the run plan. On reruns, older reports alone do not attest to the current attempt.
+  # The release notes carry the gaps and FLAKY/ACCEPTED rows. The lanes decide.
   test-verdict:
-    needs: [full-test, ui-smoke, quick-test, system-e2e-mock]
+    needs: [shard-plan, full-test, ui-smoke, quick-test, system-e2e-mock]
     if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Download the test evidence of this run
+        id: evidence
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: ci-evidence-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/verdict/evidence
       - name: Download the UI shard evidence of this run
+        id: ui_evidence
+        if: ${{ inputs.scope != 'tests' }}
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: ui-ci-full-shard-*-${{ github.sha }}-${{ github.run_id }}-*
           path: ${{ runner.temp }}/verdict/evidence
+      # The plan is `shard-plan`'s legs and PERSIST systems and, outside `scope=tests`, the
+      # other wrapped lanes with the shards this checkout's matrices list. No lane is asked for
+      # its own count: a red one may hand on none, and its silence is what the table names.
       - name: Summarize every verdict
+        env:
+          SCOPE: ${{ inputs.scope }}
+          LEGS: ${{ needs.shard-plan.outputs.legs }}
+          PERSIST: ${{ needs.shard-plan.outputs.persist }}
+          EVIDENCE: ${{ steps.evidence.outcome }}
+          UI_EVIDENCE: ${{ steps.ui_evidence.outcome }}
         run: >-
-          python3 -I -S tests/ci_evidence.py run-verdict --evidence-root "${{ runner.temp }}/verdict/evidence"
-          --summary "$GITHUB_STEP_SUMMARY" --out "${{ runner.temp }}/verdict/test-verdict.json"
+          python3 -I -S tests/ci_evidence.py run-verdict --evidence-root "$RUNNER_TEMP/verdict/evidence"
+          --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/verdict/test-verdict.json"
+          --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          --scope "$SCOPE" --legs "$LEGS" --persist "$PERSIST"
+          --download "test evidence=$EVIDENCE" --download "UI shard evidence=$UI_EVIDENCE"
       - name: Upload the verdict table
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -3280,8 +3256,8 @@ jobs:
           done < "$RUNNER_TEMP/attestation-targets.tsv"
           echo "android_result=$ANDROID_RESULT" >> "$GITHUB_OUTPUT"
 
-      # The run's FLAKY and ACCEPTED tests, for the notes. Every attempt that re-ran
-      # `test-verdict` uploaded its own table; the newest describes the lanes released.
+      # The run's verdict table, for the notes. Every attempt that re-ran
+      # `test-verdict` uploaded its own; the newest describes the lanes released.
       - name: Download the run's test verdicts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

@@ -83,6 +83,46 @@ def live_direct_writers(root, task_id, target) -> list:
               if writes_target(request, request.get("target_root") or request.get("execution_root")))]
 
 
+def in_place_writers(root, task) -> dict:
+    """Every session that has written in this task's own copy, those already ended included, as its capture records them."""
+    from ouroboros.delegate_custody_current import task_snapshot
+    from ouroboros.headless import _workspace_root_from_task, native_capture_owner
+
+    task_id = str(task.get("id") or task.get("task_id") or "")
+    pending = dict(task.get("native_capture_pending") or {})
+    if not task_id or not native_capture_owner(root, task_id, _workspace_root_from_task(task)):
+        return pending
+    snapshot = task_snapshot(root, task_id)
+    for entry in snapshot["runs"].values():
+        if is_in_place_run(entry) and native_capture_owner(root, task_id, entry.target_root):
+            pending[entry.run_id] = {"run_id": entry.run_id, "invocation_id": entry.invocation_id,
+                                     "target_root": entry.target_root, "effect": IN_PLACE}
+    for request in snapshot["pending"]:
+        if is_in_place_run(request) and native_capture_owner(root, task_id, request.get("target_root")):
+            pending["invocation:" + request["invocation_id"]] = {
+                "invocation_id": request["invocation_id"], "target_root": request["target_root"], "effect": IN_PLACE}
+    return pending
+
+
+def run_folder_parameters(whose: str, waits: str, without_right: str = "") -> dict:
+    """``workspace``, ``directory_strategy`` and ``scope_paths`` as ``delegate_start`` and ``schedule_subagent`` share
+    them; ``whose`` opens each with the run it speaks of, ``waits`` says for whom the changes of a copy wait,
+    ``without_right`` what a task that may not write gets."""
+    return {
+        "workspace": {"type": "string", "enum": ["copy", IN_PLACE], "description": (
+            f"{whose} that writes in Git. copy (default): it works in a private copy, and what it brings waits {waits}. in_place: "
+            "it edits the folder its task may write; nothing waits, only Git takes the edits back, and they mix with those of "
+            "anyone else who writes there. The folder of a self_worktree helper is a private copy already.")},
+        "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description": (
+            f"{whose} that writes in a folder without Git. direct (default): it edits the files themselves, and nothing takes "
+            "that back whole. copy: it works on copies of the scope_paths, and what it brings waits to be applied." + without_right)},
+        "scope_paths": {"type": "array", "items": {"type": "string"}, "description": (
+            f"{whose} in a folder without Git: relative paths, also of files still to be made; ['.'] is all of it. With copy: "
+            "what it gets and can bring back, never empty. With direct: what the host records as changed, which may be "
+            "incomplete without them.")},
+    }
+
+
 def in_place_refusal(authority, selector_root, workspace, mode, strategy, scope_paths):
     """The shape rule for ``workspace``: only a Git writer may work in place."""
     from ouroboros.delegate_shared import _fail

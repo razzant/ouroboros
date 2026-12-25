@@ -86,7 +86,7 @@ from ouroboros.skill_starter import (
     reset_selection_for_completion,
 )
 from ouroboros.settings_setup_contract import (
-    ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
+    CONNECTIONS_READ_FIELD, ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
     parse_completion_attempt, parse_subscription_intent, setup_tier_read_token, validate_setup_choices,
 )
 from ouroboros.subscription_install_presets import (
@@ -360,6 +360,8 @@ def verified_harness_discoveries(
     profiles = _profile_index(roster.get("profiles"))
     wanted = [h for h in PRESET_HARNESSES if h in routable]
     if not wanted:
+        if (snapshot.get("reads") or {}).get("accounts") != "ok":  # nobody was counted: not "no account"
+            return (), PresetFailure("daemon_unavailable", "The agent engine is running, but its accounts were not read just now. Try again in a moment.")
         detail = "; ".join(f"{harness}: {reason}" for harness, reason in sorted(refused.items()))
         return (), PresetFailure(
             "no_verified_account",
@@ -643,14 +645,19 @@ def _assignments_refusal(
     if not (isinstance(sent, dict) and set(sent) == set(_assignment_keys(body))
             and all(isinstance(value, str) for value in sent.values())):
         return unsaved_error(f"{ASSIGNMENTS_FIELD} must be the object the setup preview answered; nothing was saved.", 400)
-    from ouroboros.gateway.owner_settings import _owner_settings_document, check_setting_tokens
+    from ouroboros.gateway.owner_settings import check_setting_tokens
 
+    settings = None
     try:
-        check_setting_tokens(dict(document) if document is not None else _owner_settings_document(strict=True),
-                             dict(sent))
+        if document is None:
+            settings, document = _setup_read()
+        check_setting_tokens(dict(document), dict(sent))
     except SettingsDocumentUnreadable as exc:
         return unsaved_error(str(exc), 409, code="settings_unreadable")
     except SettingsChangedElsewhere:
+        # A tier change can also move the automatic roster. Only a page reload refreshes both reads.
+        if settings is not None and (refusal := _tiers_refusal(body, settings, document)) is not None:
+            return refusal
         return unsaved_error(ASSIGNMENTS_CHANGED, 409, code=ASSIGNMENTS_CODE)
     return None
 
@@ -748,7 +755,7 @@ def _held_roles(body: Mapping[str, Any], settings: Mapping[str, Any],
     operator = operator_variables(skill_environ(), set(_role_keys()) - stored.keys() - {_SAFETY_KEY})
     held = {**operator, **{key: stored[key] for key in _role_keys() if key in stored and (stored[key] or key != _MAIN_KEY)}}
     lanes = local_routing_flags(str(body.get("LOCAL_ROUTING_MODE") or "").strip(),
-                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()))
+                                bool(str(body.get("LOCAL_MODEL_SOURCE") or "").strip()), settings)
     for role, local in zip(("main", "light", "consciousness", "fallback"), lanes):
         if not local and box_checked(settings.get(f"USE_LOCAL_{role.upper()}")):
             held.pop(MODEL_ROLE_SETTINGS[role], None)
@@ -780,6 +787,18 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     # Like bootstrap and the starter list, ``read`` is the current document with operator env, not our old mirrors.
     # It wrote nothing; only completion persists the compatibility upgrades first (``migrate=True``).
     old_settings = dict(read)
+    if CONNECTIONS_KEY in body and CONNECTIONS_READ_FIELD in body:
+        # A full list can echo a blank from another window. Bind the read before restoring keys;
+        # _write_precondition already protects this deciding read through the write.
+        from ouroboros.gateway.owner_settings import check_setting_tokens
+
+        token = body[CONNECTIONS_READ_FIELD]
+        if not isinstance(token, str):
+            return old_settings, {}, set(), {}, f"{CONNECTIONS_READ_FIELD} must be the setup read token."
+        try:
+            check_setting_tokens(dict(stored), {CONNECTIONS_KEY: token}, effective=old_settings)
+        except SettingsChangedElsewhere as exc:
+            raise LaunchRowsChanged("API connections changed. Reload setup before saving your changes.") from exc
     # The read shows the local-only choice as Main's local label, never a chain. A body that names Fallbacks untouched
     # (``propose_models``, ``initialState.localFallbackOnly``) or leaves it out authors none: the label is judged and
     # saved as the blank it reads, which stays the install's own with the box ticked or cleared.
@@ -853,18 +872,18 @@ def _tiers_refusal(body: Mapping[str, Any], settings: Mapping[str, Any], stored:
     return None
 
 
-def _setup_read(*, strict: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def _setup_read() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """``(settings, document)``: ONE read of the saved settings, as a skill reads them (operator variables,
     never our mirrors) and as authored, from the same bytes (``settings_read_view``). The preview takes its guard, the
     install's own catalog, where each agent runs and the settings it judges a draft on from it; completion takes its
     deciding read. So no second, lenient read can show a saved roster as the automatic one or drop its computers while
     the guard still vouches for them. Only an absent document is new: one that cannot be read raises
-    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``) except for the display-only bootstrap."""
+    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``)."""
     from ouroboros.gateway.owner_settings import settings_read_view
     from ouroboros.settings_integrity import settings_read_environ
 
     with settings_read_environ(skill_environ()):
-        return settings_read_view(strict=strict, snapshot_out=None if strict else {})  # bootstrap still distinguishes an unreadable file
+        return settings_read_view(strict=True)
 
 
 def install_catalog_kept(document: Mapping[str, Any]) -> bool:

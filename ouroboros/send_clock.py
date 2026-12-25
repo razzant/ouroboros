@@ -13,7 +13,8 @@ Scope: only a Main send binds a policy (``loop_llm_call._send_main_candidate``);
 delegated children, Presence, reviewers and helper calls made inside a Main call
 (vision, reclaim summaries) bind none and their bytes are unchanged. Every loop that
 sends through that seam still keeps a recovery send's omission of replayed reasoning
-(below); the native review episode calls ``chat`` directly and does not.
+(below); native review calls ``chat`` directly and adopts only an answered
+omission of a bound Z.ai echo.
 
 Identity: every new physical send samples anew, including compatibility and
 processing retries. Request-wire rebinding preserves the canonical tool source
@@ -138,7 +139,7 @@ _SCOPE: contextvars.ContextVar[Optional[MainSendClock]] = contextvars.ContextVar
 @contextlib.contextmanager
 def main_send_scope(policy: Optional[SendClockPolicy],
                     canonical: Optional[List[Dict[str, Any]]] = None, *,
-                    source_target: tuple | None = None) -> Iterator[MainSendClock]:
+                    source_target: tuple | None = None, adopt_general_reasoning: bool = True) -> Iterator[MainSendClock]:
     """Bind one Main send's clock; when the provider returned, replay its line.
 
     The consumed line is appended to ``canonical`` (the loop's transcript) before
@@ -149,21 +150,23 @@ def main_send_scope(policy: Optional[SendClockPolicy],
     a provider may bind a thinking block to the prefix it was produced on, so
     restoring the omitted blocks can get every later request refused. A raised send
     replays nothing. Without a policy the scope suspends any outer clock and adds
-    no line.
+    no line. A native review adopts only a bound echo omission, keeping its existing
+    treatment of other providers' reasoning.
     """
-    from ouroboros.reasoning_artifacts import pop_replay_omission
+    from ouroboros.reasoning_artifacts import omit_bound_reasoning_echo, pop_replay_omission
 
     pop_replay_omission()  # only an omission by this scope's own send counts
     clock = MainSendClock(policy)
     with clock.bound():
         yield clock
-    if pop_replay_omission() and isinstance(canonical, list):
+    omission = pop_replay_omission()
+    if isinstance(canonical, list) and (isinstance(omission, list) or (omission and adopt_general_reasoning)):
         from ouroboros.context_renewal import preserve_native_fold_holds
         from ouroboros.llm import LLMClient
 
-        canonical[:] = preserve_native_fold_holds(
-            canonical, LLMClient._strip_openrouter_roundtrip_metadata(canonical, keep_reasoning_content=True),
-            source_target=source_target)
+        prepared = (omit_bound_reasoning_echo(canonical, omission) if isinstance(omission, list)
+                    else LLMClient._strip_openrouter_roundtrip_metadata(canonical, keep_reasoning_content=True))
+        canonical[:] = preserve_native_fold_holds(canonical, prepared, source_target=source_target)
         log.warning("The answered recovery send omitted the replayed reasoning; the transcript adopts the omission")
     note = clock.consumed_note() if policy is not None else None
     if note and isinstance(canonical, list):

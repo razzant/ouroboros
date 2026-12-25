@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    confirmedTelegramBot, connectChoices, connectListHtml, openConnectPlace, openConnectorSettings,
+    adoptHtml, confirmedTelegramBot, connectChoices, connectListHtml, openConnectPlace, openConnectorSettings,
     parseOwnerBotStatus, parseSeparateBotStatus, parseTelegramGroupFeed, telegramGroupChoices,
     validatedTelegramInviteUrl,
 } from '../modules/place_connect.js';
@@ -11,8 +11,9 @@ import {
 } from '../modules/consciousness_api.js';
 import { initCircles } from '../modules/circles.js';
 import { openPlaceSheet } from '../modules/place_sheet.js';
-import { telegramFacts, telegramGroupsHtml } from '../modules/telegram_groups_connect.js';
+import { requestFailure, telegramFacts, telegramGroupsHtml } from '../modules/telegram_groups_connect.js';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const raw = { connector: 'github', label: 'GitHub', icon: { kind: 'svg', svg: '<svg viewBox="0 0 24 24"><circle r="7"/></svg>' },
     source: { url: '/api/extensions/github/status', refresh_s: 60 }, settings: 'connection',
@@ -53,6 +54,27 @@ test('a pending modern group intake never offers an invitation; an absent legacy
     }
     assert.match(html(feed), /data-connect-invite="personal"/);
     assert.match(html({ ...feed, intake_ready: true }), /data-connect-invite="personal"/);
+});
+
+test('the translator is asked for the words of Add a place, never for a room, a circle, a bot or what the server answered', (t) => {
+    const page = overlayPage(t);
+    const named = normalizeConnector({ ...raw, label: 'Settings', readiness: { text: 'Off in Skills', tone: 'warn' } });
+    const answered = (message) => Object.assign(new Error(message), { status: 409, body: { ok: false } });
+    const where = page.draw(connectListHtml({ connectors: [named], selected: named, circle: { id: 'gone', name: 'Quill 3' }, circles: [{ id: 'c', name: 'Settings' }],
+        choices: connectChoices({ connect: [{ account_id: 'a', conversation_id: 'b', label: 'Settings' }] }), status: requestFailure(answered('Quill 7 owns this room')) }));
+    assert.equal(where.querySelector('h3').textContent, 'Where · Settings');
+    assert.deepEqual(where.querySelectorAll('strong').map((node) => node.textContent), ['Whole account', 'Settings']);
+    page.draw(adoptHtml({ adopt: place, circle: { id: 'c', name: 'Quill 3' }, circles: [{ id: 'c', name: 'Quill 3' }], words: 'Quill words', description: 'Quill purpose' }));
+    // The Telegram chooser: the bot by its @name, and the group whose connection was not confirmed.
+    const identity = { sends_as: { id: '101', label: '@quill_7_bot', kind: 'bot' } };
+    const groupFeed = parseTelegramGroupFeed({ v: 1, state: 'ready', owner_bound: true, capable: true, enabled: false, account_id: '101', identity });
+    const view = { connectors: [{ connector: 'telegram-bot', contributionId: 'owner_bot' }], tgBranch: 'personal', tg: { groupFeed } };
+    page.draw(telegramGroupsHtml(view, 'It starts Silent.') + telegramGroupsHtml({ ...view, tgConnectPending: { choice: { label: 'Quill family 2' } } }, ''));
+    assert.deepEqual(page.asked().filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Off in Skills', 'Whole account', '{circle} no longer exists. Choose another circle or Not in a circle.', 'Put it in {circle}',
+        'Allow {bot} in groups', 'Could not confirm whether {group} was connected.']) assert.ok(page.asked().includes(key), key);
+    // The page's own words for a read that never finished still translate.
+    assert.equal(requestFailure(Object.assign(new Error('state read expired'), { name: 'StateReadEnded', reason: 'expired' })).authored, false);
 });
 
 test('the reader keeps the single projection: service label, revision, sanitized icon, readiness and declarations', () => {

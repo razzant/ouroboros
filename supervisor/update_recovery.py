@@ -452,6 +452,20 @@ def assisted_owner_control(drive_root, task_id: str) -> str:
     return "pause" if fence_closed(read_fence(drive_root, task_id)) else ""
 
 
+def assisted_start_count(tx: Dict[str, Any], tree: str) -> int:
+    """How many starts in a row have brought this merge nothing. A start that finds it further along than the last one
+    left it, or its resolver waiting for money, is the first again; one that cannot read the merge is not counted."""
+    from ouroboros.work_stop import current_stop
+    from supervisor import workers
+
+    parked = [{"_budget_pause": row.get("_budget_pause")} for row in list(workers.PENDING) if row.get("id") == tx.get("task_id")]
+    waits = any(current_stop(row).get("cause") == "money" for row in parked)
+    if waits or tree and tree != tx.get("resolution_tree", tree):
+        tx["resolution_attempts"] = 0
+    tx["resolution_tree"] = tree or tx.get("resolution_tree", "")
+    return int(tx.get("resolution_attempts") or 0) + bool(tree)
+
+
 @local_git_objects()
 def assisted_head_state(tx: Dict[str, Any]) -> str:
     """Classify HEAD: known merge, original base, other descendant, or unknown."""

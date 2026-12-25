@@ -18,6 +18,11 @@ final class RuntimeClient {
 
     static String baseUrl() { return "http://localhost:" + port; }
 
+    /** A connection to this phone's own core. A Wi-Fi proxy set without exceptions takes even localhost, Panic included. */
+    static HttpURLConnection open(String url) throws java.io.IOException {
+        return (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
+    }
+
     /** The core took a command but did not confirm it: a Panic still stops, and it must not be resent. */
     static final class Unconfirmed extends java.io.IOException {
         Unconfirmed(String message, Throwable cause) { super(message, cause); }
@@ -38,7 +43,7 @@ final class RuntimeClient {
     }
 
     static JSONObject request(String path, String method, JSONObject payload) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl() + path).openConnection();
+        HttpURLConnection connection = open(baseUrl() + path);
         connection.setConnectTimeout(3000);
         connection.setReadTimeout(5000);
         connection.setRequestMethod(method);
@@ -94,6 +99,35 @@ final class RuntimeClient {
             port = discovered;
         }
         return output;
+    }
+
+    /** Stop, saved where the launcher of a core that is starting, or hangs, ends it. The same root call says the port
+     *  to ask, when it can read one. */
+    static void saveStop() throws Exception {
+        String[] said = rootCommand(CONTROL + " panic owner", null).trim().split(" ");
+        if (!said[0].equals("saved")) throw new java.io.IOException("Stop was not saved: " + said[0]);
+        if (said.length > 1) port = Integer.parseInt(said[1]);
+    }
+
+    /** What stands at Panic's name, as Start's last argument: digits or one word. Empty when nobody could say (an older
+     *  script takes no such question): the start then looks itself. */
+    static String stood() {
+        try {
+            String said = control("stood", "owner");
+            if (said.matches("none|[0-9]+ [0-9]+")) return " '" + said + "'";
+        } catch (Exception unknown) { /* Start asks root again, and says what is wrong with it. */ }
+        return "";
+    }
+
+    /** How the script's status begins when the core has ended at a saved Stop. */
+    static final String ENDED = "Stopped with Panic";
+
+    /** What stands of a Stop, in the words of the script's status: empty when none stands, null when nobody could say. */
+    static String standingStop() {
+        try {
+            String said = control("status", "owner");
+            return said.startsWith("Recorded runtime endpoint") ? "" : said;  // so begins a status without a Stop
+        } catch (Exception unknown) { return null; }
     }
 
     static String dnsConfiguration(List<InetAddress> servers) {

@@ -352,7 +352,7 @@ def test_both_runners_run_a_selected_node_floor_alone_and_every_web_test_without
     narrow = pn.run_node_tests(worktree, tmp_path / "floor", 120, 8000, floor)
     assert (narrow["files"], narrow["returncode"], narrow["error"], narrow["ran"]) == (len(floor), 0, None, list(floor))
     whole = pn.run_node_tests(worktree, tmp_path / "whole", 120, 8000)
-    assert whole["files"] == len(floor) + 1 and "boom_marker_test" in whole["error"] and "ran" not in whole
+    assert whole["files"] == len(whole["ran"]) == len(floor) + 1 and "boom_marker_test" in whole["error"]
     spec = importlib.util.spec_from_file_location("node_floor_cli", REPO_ROOT / "scripts" / "run_tests.py")
     cli = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli)
@@ -418,8 +418,8 @@ def _stub_pytest_passes(monkeypatch, calls, nodes=None):
 @requires_node
 def test_gate_blocks_on_the_candidate_worktrees_web_tests(tmp_path, monkeypatch):
     """The glob runs against the ASSEMBLED candidate: an uncommitted failing
-    web test activates the lane, and its block returns before any pytest pass
-    starts — the node lane is the first consumer of the shared budget."""
+    web test activates the lane. The pytest passes run beside its red, asked again
+    alone, and the commit it started from has no such test: the change broke it."""
     from ouroboros import preflight_runner as pr
 
     repo = _gate_repo(tmp_path)
@@ -429,10 +429,12 @@ def test_gate_blocks_on_the_candidate_worktrees_web_tests(tmp_path, monkeypatch)
     calls = []
     _stub_pytest_passes(monkeypatch, calls)
 
-    result = pr.run_hermetic_pytest(repo, timeout=120)
+    result = pr.run_hermetic_pytest(repo, timeout=120, phase=pr.PRE_COMMIT_PHASE)
 
     assert result is not None and "NODE_TESTS_FAILED" in result
-    assert calls == [], "a red node lane must return before any pytest pass spawns"
+    broken = result[result.index("BROKEN BY THIS CHANGE (1)"):]
+    assert "web/tests/boom.test.js::boom_marker_test" in broken and "without the change: no such test" in broken
+    assert len(calls) == 2, "a red Node lane must not hide what the passes would say"
 
 
 @requires_node
@@ -484,7 +486,7 @@ def test_gate_import_and_call_site_are_wired():
 
     assert pr.run_node_tests is pn.run_node_tests
     source = inspect.getsource(pr._run_hermetic_pytest)
-    assert source.index("_assemble_live_source(") < source.index("run_node_tests(") < source.index("for spec in passes:")
+    assert source.index("_assemble_live_source(") < source.index("run_node_tests(") < source.index("for spec in runs:")
     assembly = inspect.getsource(pr._assemble_live_source)
     assert assembly.index("_copy_untracked(repo, worktree)") < assembly.index("source_evidence(")
 

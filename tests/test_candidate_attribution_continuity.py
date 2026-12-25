@@ -466,11 +466,13 @@ def test_the_assembled_review_brief_names_the_selected_compositions_gap(body, mo
 
 
 def _commit_until_handback(monkeypatch, reviewer):
-    """The real commit gate up to the advisory handback; only seats, tests and publication are stand-ins."""
+    """The real commit gate up to the advisory handback; only seats, tests, the check of the files' contents
+    (these are one-line stand-ins without a row in the body map) and publication are not real."""
     from ouroboros import commit_admission
     from ouroboros.tools import git as git_tools
-    from ouroboros.tools import review_helpers
+    from ouroboros.tools import review, review_helpers
 
+    monkeypatch.setattr(review, "_preflight_check", lambda *_a, **_kw: None)
     monkeypatch.setattr(review_helpers, "check_worktree_readiness", lambda *a, **kw: [])
     monkeypatch.setattr(commit_admission, "release_metadata_diagnostics",
                         lambda *a, **kw: {"status": "not_applicable", "findings": [], "unavailable": []})

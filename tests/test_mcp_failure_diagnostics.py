@@ -11,13 +11,11 @@ from __future__ import annotations
 
 import json
 import sys
-from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import mcp_client
-from ouroboros.mcp_catalog import (_HTTP_REJECTION, _POST_EXCHANGE, _note_rejected_notification,
-                                   carrying_http_rejection)
+from ouroboros.mcp_catalog import _HTTP_REJECTION, _note_rejected_notification, carrying_http_rejection
 from ouroboros.mcp_client import _list_tools_async, _run_async, normalize_server_config
 from ouroboros.mcp_schema import _exception_text
 from tests.test_mcp_client import _FakeTransport, _good_server, _settings, _wire_manager
@@ -101,8 +99,12 @@ def test_refresh_test_and_call_show_every_nested_cause_and_keep_their_classifica
             fake.call_error.mcp_unsent_joined = True  # the transport's proof, never inferred from the text
         result = manager._call_tool_result("mcp_svc__echo", {})
         assert (result.status, result.code) == ("error", "MCP_ERROR")
-        assert result.meta == {"dynamic_provider": True, "mcp_call_not_sent": unsent}
-        assert result.text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + SHOWN)
+        assert result.meta == {
+            "dynamic_provider": True, "mcp_call_not_sent": unsent,
+            "operation_outcome": "completed_no_effect" if unsent else "unknown",
+        }
+        assert (result.text if unsent else result.producer_text).endswith("\n\n⚠️ MCP_TOOL_ERROR: " + SHOWN)
+        assert ("The remote outcome is unknown" in result.text) is not unsent
     assert TOKEN not in json.dumps([refreshed, status, result.text])
 
 
@@ -112,7 +114,7 @@ def test_an_ordinary_failure_keeps_its_exact_text():
     expected = "RuntimeError: connection refused with <redacted:mcp-auth-token>"
     assert manager.refresh_server("svc")["error"] == expected
     assert manager.test_server(_good_server(id="svc"))["error"] == expected
-    assert manager._call_tool_result("mcp_svc__echo", {}).text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + expected)
+    assert manager._call_tool_result("mcp_svc__echo", {}).producer_text.endswith("\n\n⚠️ MCP_TOOL_ERROR: " + expected)
 
 
 @pytest.mark.parametrize("had_listing", [False, True])
@@ -501,7 +503,6 @@ def test_note_joins_only_the_closed_stream_family():
 def test_hook_records_only_a_standard_stage_name():
     class Response:
         status_code = 500
-        request = SimpleNamespace(extensions={_POST_EXCHANGE: object()})
 
     slot = {}
     token = _HTTP_REJECTION.set(slot)
@@ -510,8 +511,7 @@ def test_hook_records_only_a_standard_stage_name():
         _note_rejected_notification(Response(), {"method": "tools/call"})
         assert slot == {}
         _note_rejected_notification(Response(), {"method": "notifications/initialized"})
-        assert slot == {"method": "notifications/initialized", "status": 500,
-                        "exchange": Response.request.extensions[_POST_EXCHANGE]}
+        assert slot == {"method": "notifications/initialized", "status": 500}
     finally:
         _HTTP_REJECTION.reset(token)
 

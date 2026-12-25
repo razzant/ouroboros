@@ -8,6 +8,7 @@ not block by itself; a covered but denied key still blocks.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -326,6 +327,26 @@ def test_a_grant_on_edited_files_reaches_those_files_only(root, monkeypatch, aut
                                                                else edited)
 
 
+def test_a_grant_is_never_written_over_grants_that_were_not_read(root, monkeypatch):
+    """Not read: the earlier approval stays and this one says it was not saved. Damaged: the page can still approve,
+    and asks again for what the file no longer says."""
+    from ouroboros.skill_grant_follow import _grant_path
+
+    one, two = "OPENROUTER_API_KEY", "OPENAI_API_KEY"
+    approve = lambda key: save_skill_grants(root, "demo", [key], content_hash="ab" * 32, requested_keys=[one, two])  # noqa: E731
+    approve(one)
+    path, real = _grant_path(root, "demo"), Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == path else real(self, *a, **k))
+        with pytest.raises(OSError, match="injected"):
+            approve(two)
+    assert load_skill_grants(root, "demo")["granted_keys"] == [one]
+    path.write_text(f'{{"granted_keys": ["{one}"', encoding="utf-8")
+    approve(two)
+    assert load_skill_grants(root, "demo")["granted_keys"] == [two]
+
+
 def test_an_installed_builtin_rebinds_once_and_reinstalling_exact_bytes_keeps_the_grant_file(root, tmp_path):
     from ouroboros.skill_builtin import install_builtin_skill
 
@@ -385,7 +406,7 @@ def test_a_registration_child_holds_public_rows_without_any_saved_secret(root):
     folder = root / "skills" / "external" / "demo"
     payload(folder, keys=("OUROBOROS_UI_LANGUAGE", "MCP_SERVERS", "OUROBOROS_CONNECTIONS"), perms=("read_settings",))
     accept(root)
-    grant(root, keys=("OUROBOROS_CONNECTIONS",))
+    grant(root, keys=("MCP_SERVERS", "OUROBOROS_CONNECTIONS"))
     repo = pathlib.Path(__file__).resolve().parents[1]
     readable = _catalog_context(find_skill(root, "demo"), root, repo)[2]
     manifest = (folder / "SKILL.md").read_text(encoding="utf-8").replace("\n---\n", (
@@ -393,7 +414,7 @@ def test_a_registration_child_holds_public_rows_without_any_saved_secret(root):
         "  environment: []\n---\n"), 1)
     (folder / "SKILL.md").write_text(manifest, encoding="utf-8")
     accept(root)
-    grant(root, keys=("OUROBOROS_CONNECTIONS",))
+    grant(root, keys=("MCP_SERVERS", "OUROBOROS_CONNECTIONS"))
     declared = _catalog_context(find_skill(root, "demo"), root, repo)[2]
     for sent in (readable, declared):
         assert not any(secret[:8] in json.dumps(sent) for secret in secrets), "not even a prefix of a saved secret"

@@ -14,7 +14,7 @@ import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/w
 import { installDom, modelChromeOverlay, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
-import { applyPayload, currentPayload, setMissTransport, SCOPE_SEPARATOR } from '../modules/i18n.js';
+import { applyPayload, currentPayload, pendingMisses, setMissTransport, SCOPE_SEPARATOR, tx } from '../modules/i18n.js';
 import { createTaskEpisodes, namedFacts } from '../modules/task_episodes.js';
 import { SERVER_CASES, projection, room, work } from './work_fixture.js';
 const work_ = work;  // a test-local name where `work` is a mounted list
@@ -760,6 +760,9 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
     } finally { applyPayload({ language: '', english: true, entries: {} }); shade?.destroy(); restoreDom(prior); }
 });
 
+// What the status control draws, in order: its hidden nodes and the words kept for its name (.rw-sr) draw nothing.
+const drawnIn = (trigger) => trigger.children.filter((el) => !el.hidden && !el.classList.contains('rw-sr'));
+
 test('the one mark after the word is the room\'s shape, in the owner\'s hue while the owner\'s move stands, Online\'s own dot at rest', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
@@ -778,15 +781,13 @@ test('the one mark after the word is the room\'s shape, in the owner\'s hue whil
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
             works: () => workState(works, room('queued')), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find(el => el.classList.contains('rw-trigger'));
-        // The word leads; its one mark follows it, then the caret, and nothing else is a mark.
-        const order = trigger.children.map(el => el.className.split(' ').find(c => /^(status-badge|status-mark|rw-caret)$/.test(c)))
-            .filter(Boolean);
-        assert.deepEqual(order, ['status-badge', 'status-mark', 'rw-caret']);
+        // The word leads and its one mark ends the control: no caret and no ⋯ follow it (owner 25.12.2026).
         const mark = trigger.children.find(el => el.classList.contains('status-mark'));
         assert.equal(mark.getAttribute('aria-hidden'), 'true', 'the mark is drawn; the word and the note say it');
         const waitNote = trigger.children.find(el => el.classList.contains('rw-sr'));
         // The producer (work_status.roomStatusView) hands its view through setStatus: word, tone, mark and the
         // owner's move together, as chat.js writes them.
+        const name = () => trigger.getAttribute('aria-label');
         const paint = (view) => {
             badge.textContent = view.text;
             badge.title = view.title || '';  // a failed start's cause (chat.js setStatus), the list's Details
@@ -812,10 +813,13 @@ test('the one mark after the word is the room\'s shape, in the owner\'s hue whil
         // dot in the mark's place, beside any word, said in words too.
         assert.deepEqual(paint(roomStatusView(inRoom('working', question))),
             ['live', 'moving', 'owner', 'A question waits for your answer'], 'Working keeps its word and ink');
+        assert.deepEqual(drawnIn(trigger), [badge, mark], 'the note is said, not drawn');
+        assert.equal(name(), 'Working · A question waits for your answer', 'the control\'s name says the status, then what waits');
         assert.deepEqual(paint(roomStatusView(inRoom('queued', question))), ['queued', 'dot', 'owner', 'A question waits for your answer']);
         assert.deepEqual(paint(roomStatusView(inRoom('paused', action))), ['held', 'dot', 'owner', 'Something here waits for you']);
         // The word already says it: the amber dot beside the amber word, and no note repeats it.
         assert.deepEqual(paint(roomStatusView(inRoom('waiting', question))), ['wait', 'dot', 'owner', '']);
+        assert.equal(name(), 'Waiting for your answer', 'said once');
         // At rest the room says Online beside its green dot; the client's own facts lay their marks over the room.
         assert.deepEqual(paint(roomStatusView(emptyWorkState())), ['online', 'dot', 'ok', '']);
         // A question whose work ended keeps the room the owner's turn: Online stands beside the owner's dot, said in words.
@@ -894,13 +898,42 @@ test('on a phone-width bar a preparing room drops its start step before its word
             { supervisor_ready: true, ...structuredClone(SERVER_CASES.direct_preparing) }, 1);
         assert.deepEqual(paint(preparing), [whole, whole], 'a wide bar says both');
         assert.deepEqual(resize(90), ['Preparing', whole], 'room for the word, not for its step');
+        assert.equal(trigger.getAttribute('aria-label'), whole, 'the step not drawn is still said');
         assert.deepEqual(resize(40), ['', whole], 'narrower still: the word goes whole, the mark stays');
+        assert.equal(trigger.getAttribute('aria-label'), whole, 'so is a word not drawn');
         assert.deepEqual(resize(90), ['Preparing', whole], 'a wider bar brings the word back first');
         assert.deepEqual(resize(600), [whole, whole]);
         // A room without a step is fitted by its word alone.
         assert.deepEqual(paint(workState([], room('working'))), ['Working', 'Working']);
         assert.deepEqual(resize(40), ['', 'Working']);
+        // With no mark drawn the word is all the capsule says: its step goes, and the word stays however narrow the row.
+        const starting = [emptyWorkState(), { ready: false, boot: { phase: 'starting', dialogue_ready: true, jobs: {}, error: null,
+            steps: [{ name: 'startup:prune', state: 'running' }] } }];
+        const [start, startName] = paint(...starting);
+        assert.deepEqual([start, trigger.dataset.word, trigger.dataset.step], ['Chat ready', 'cut', 'off']);
+        assert.ok(startName.startsWith('Chat ready · '), startName);
+        assert.equal(trigger.getAttribute('aria-label'), startName);
         resize(600);
+        // The stack layout in a desk's narrow window (a mouse) still fits the word; under a finger (a phone) it is the mark
+        // alone in every marked state, however wide the row, and no word is measured. The switch moves it both ways.
+        const shell = document.documentElement.dataset;
+        const turn = (facts) => { Object.assign(shell, facts); window.dispatchEvent(new Event('ouro:layout-changed')); nextFrame(); };
+        turn({ layout: 'stack', pointer: 'fine' });
+        assert.deepEqual(paint(workState([], room('working'))), ['Working', 'Working'], 'a mouse: the word that fits shows');
+        assert.deepEqual(resize(40), ['', 'Working']);
+        assert.deepEqual(resize(600), ['Working', 'Working']);
+        turn({ pointer: 'coarse' });
+        assert.deepEqual([shown(), trigger.getAttribute('aria-label')], ['', 'Working'], 'a finger: the mark alone, still named');
+        turn({ pointer: 'fine' });
+        assert.equal(shown(), 'Working', 'and back');
+        turn({ pointer: 'coarse' });
+        const unmeasured = measured;
+        for (const state of [preparing, workState([], room('working')), workState([], room('queued')), workState()]) {
+            assert.equal(paint(state)[0], '');
+        }
+        assert.equal(measured, unmeasured, 'a phone fits no marked word');
+        assert.equal(paint(...starting)[0], startName, 'a markless state keeps its word there too');
+        delete shell.layout; delete shell.pointer;
         paint(preparing);
         modelChromeOverlay(document, [trigger, badge], [badge]);
         const badgeTitle = 'Preparation details';
@@ -1149,12 +1182,10 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
             works: () => workState(works), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
-        const caret = trigger.children.find((el) => el.classList.contains('rw-caret'));
         const surface = bar.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0];
         const [head, list, note] = ['.rw-title', '.rw-list', '.rw-note'].map((selector) => surface.querySelector(selector));
         assert.ok(head.classList.contains('rw-title') && list.classList.contains('rw-list'), 'the name comes first');
         assert.equal(trigger.disabled, false, 'an empty Project\'s title still opens its list');
-        assert.equal(caret.hidden, false, 'and its caret says so');
         titleRow.click();
         assert.equal(work.isOpen(), true, 'a press on the name opens the list');
         assert.deepEqual([head.textContent, head.hidden], [whole, false], 'the whole name, never cut');
@@ -1370,7 +1401,7 @@ test('Search this chat heads Room commands in every room: an idle Main opens for
             made.push(createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search,
                 ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, stateSnapshots: PROVEN,
                 works: () => workState(works), liveCardRecords: new Map(), pendingSubmissions: new Map() }));
-            const parts = Object.fromEntries(['rw-trigger', 'rw-caret', 'rw-commands', 'rw-extras', 'rw-note', 'rw-shade-body']
+            const parts = Object.fromEntries(['rw-trigger', 'rw-commands', 'rw-extras', 'rw-note', 'rw-shade-body']
                 .map((name) => [name, [titleRow, header].map((root) => (root.classList.contains(name) ? root
                     : root.querySelector(`.${name}`))).find(Boolean)]));
             return { work: made.at(-1), ...parts };
@@ -1381,7 +1412,7 @@ test('Search this chat heads Room commands in every room: an idle Main opens for
         assert.deepEqual([bare['rw-trigger'].disabled, bare['rw-commands'].hidden, commands(bare)], [true, true, []]);
         const main = mainRoom(searchOf('main'));
         const { work, 'rw-trigger': trigger } = main;
-        assert.deepEqual([trigger.disabled, main['rw-caret'].hidden], [false, false], 'an idle Main opens for its commands');
+        assert.equal(trigger.disabled, false, 'an idle Main opens for its commands');
         assert.deepEqual(commands(main), ['search']);
         assert.deepEqual([main['rw-commands'].textContent, main['rw-commands'].hidden, main['rw-extras'].getAttribute('role'),
             main['rw-extras'].getAttribute('aria-labelledby')], ['Room commands', false, 'group', main['rw-commands'].id]);
@@ -1419,12 +1450,12 @@ test('Search this chat heads Room commands in every room: an idle Main opens for
     } finally { for (const work of made) work.destroy(); restoreDom(prior); }
 });
 
-// DESIGN "Room work status" (owner 27.11.2026, #4371 item 6): a bar that has folded its own controls into the room's list
-// ends its status in the shell's ⋯, and a bar that folds nothing (a Project's) keeps its caret. A narrow bar draws a
-// question waiting for the owner's answer as the question glyph in the owner's dot's place, whether or not it folded
-// anything, and a bar out of sight keeps its last answer. Moving work keeps its moving dots, an action only the owner
-// takes and an answer whose delivery is unknown keep the dot, and a wide bar keeps its caret, its dot and its word.
-test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting question as the question glyph; an action, moving work and a wide bar do not', () => {
+// DESIGN "Room work status" (owner 27.11.2026, #4371 item 6; 25.12.2026): a narrow bar draws a question waiting for the
+// owner's answer as the question glyph in the owner's dot's place, whether or not it folded its own controls into the
+// room's list, and a bar out of sight keeps its last answer. Moving work keeps its moving dots, an action only the owner
+// takes and an answer whose delivery is unknown keep the dot, and a wide bar keeps its dot and its word. A folded
+// command adds nothing to the status.
+test('a narrow bar draws a waiting question as the question glyph; an action, moving work and a wide bar do not, and a folded command adds no sign', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
     try {
@@ -1440,9 +1471,7 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
             works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
         const part = (name) => trigger.children.find((el) => el.classList.contains(name));
-        const [mark, question, caret] = ['status-mark', 'rw-question', 'rw-caret'].map(part);
-        assert.deepEqual(trigger.children.map((el) => el.className.split(' ')[0]).filter((name) => name !== 'rw-sr'),
-            ['status-badge', 'status-mark', 'rw-question', 'rw-caret'], 'the glyph stands in the mark\'s place');
+        const [mark, question] = ['status-mark', 'rw-question'].map(part);
         assert.equal(question.getAttribute('aria-hidden'), 'true', 'drawn; the word and the note say it');
         assert.ok(question.innerHTML.startsWith('<svg') && question.innerHTML.includes('M9.09 9a3 3 0 0 1 5.83 1'),
             'the shared question glyph (page_icons.js), never one cloned from the page');
@@ -1460,31 +1489,27 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
         const root = document.documentElement;
         const cases = () => [inRoom('waiting', asked), inRoom('queued', asked), inRoom('idle', unanswered),
             inRoom('working', asked), inRoom('paused', action), inRoom('idle', delivery), inRoom('idle')].map(paint);
-        // A wide bar: the caret, and the owner's dot wherever nothing moves.
+        // A wide bar: the owner's dot wherever nothing moves.
         assert.deepEqual(cases(), [['dot owner', ''], ['dot owner', ''], ['dot owner', ''], ['moving owner', ''],
             ['dot owner', ''], ['dot owner', ''], ['dot ok', '']]);
-        assert.deepEqual([caret.hidden, Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, false, '']);
-        // A narrow bar that folds nothing (a Project's, only Search in its list): the caret stays, and the question glyph
-        // keeps its own rule.
+        // A narrow bar that folds nothing (a Project's, only Search in its list) keeps the question glyph's own rule.
         root.dataset.layout = 'stack';
         assert.deepEqual(paint(inRoom('waiting', asked)), ['', 'question']);
-        assert.deepEqual([caret.hidden, Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, false, '']);
-        // A narrow bar that folded its Restart into the list (page_header.js placement, which then updates the room): ⋯,
-        // and the question glyph only where the producer says a question waits on the owner's dot.
+        assert.deepEqual(drawnIn(trigger), [badge, question], 'the glyph stands in the mark\'s place');
+        // A narrow bar that folded its Restart into the list (page_header.js placement, which then updates the room): the
+        // question glyph only where the producer says a question waits on the owner's dot, and no sign for the fold.
         const restart = document.createElement('button');
         restart.dataset.chatCommand = 'restart';
         header.querySelector('.rw-extras').appendChild(restart);
         work.update(); nextFrame();
-        assert.deepEqual([caret.hidden, caret.dataset.more], [false, '1']);
-        assert.ok(caret.innerHTML.includes('data-glyph="fluent"'), 'the shell\'s one ⋯ (page_icons.js SHELL_ICONS.more)');
+        assert.deepEqual(drawnIn(trigger), [badge, question]);
         assert.deepEqual(cases(), [['', 'question'], ['', 'question'], ['', 'question'], ['moving owner', ''],
             ['dot owner', ''], ['dot owner', ''], ['dot ok', '']]);
         assert.equal(trigger.children.filter((el) => el.classList.contains('status-mark')).length, 1, 'one mark node still');
-        // Wide again, its Restart back in the bar: the caret and the dot come back.
+        // Wide again, its Restart back in the bar: the dot comes back.
         restart.remove();
         delete root.dataset.layout;
         assert.deepEqual(paint(inRoom('waiting', asked)), ['dot owner', '']);
-        assert.deepEqual([Object.hasOwn(caret.dataset, 'more'), caret.innerHTML], [false, '']);
         // A desk bar measured under a full row is narrow; out of sight (no width, an update in the background) it decides
         // nothing and keeps its last answer until it has a width again (review P9).
         let width = 500;
@@ -1499,10 +1524,9 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
     } finally { delete document.documentElement.dataset.layout; work?.destroy(); restoreDom(prior); }
 });
 
-// The ⋯ takes its caret's own slot (room_work.css; its rendered slot is pinned in tests/test_room_work_browser.py), so
-// the switch either way moves nothing and measures no word: a paint that changes nothing measures nothing, a new word
-// is measured once (the lane's 390 px phone, tests/test_floating_shell_browser.py status fitting).
-test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint that changes nothing, measures no word', () => {
+// A command folded into the list or returned to the bar changes nothing the status draws, so it measures no word, like a
+// paint that changes nothing; a new word is measured (tests/test_floating_shell_browser.py status fitting).
+test('folding a command into the list and back, like a paint that changes nothing, measures no word', () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let work;
     try {
@@ -1518,8 +1542,6 @@ test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint th
         work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
             works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
-        const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
-        const caret = trigger.children.find((el) => el.classList.contains('rw-caret'));
         const paint = (state) => {
             const view = roomStatusView(state);
             badge.textContent = view.text;
@@ -1531,18 +1553,16 @@ test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint th
         const fitted = paint(working);
         assert.ok(fitted > 0, 'a new word is measured');
         assert.equal(paint(working), fitted, 'a paint that changes nothing measures nothing');
-        // The bar folds its Restart into the list (page_header.js placement, which then updates the room): ⋯.
+        // The bar folds its Restart into the list (page_header.js placement, which then updates the room).
         const restart = document.createElement('button');
         restart.dataset.chatCommand = 'restart';
         header.querySelector('.rw-extras').appendChild(restart);
         work.update(); nextFrame();
-        assert.equal(caret.dataset.more, '1');
-        assert.equal(measured, fitted, 'the switch to ⋯ measures nothing');
+        assert.equal(measured, fitted, 'a folded command measures nothing');
         assert.equal(paint(working), fitted, 'nor does an unchanged paint after it');
         restart.remove();
         work.update(); nextFrame();
-        assert.equal(Object.hasOwn(caret.dataset, 'more'), false);
-        assert.equal(measured, fitted, 'nor the switch back to the caret');
+        assert.equal(measured, fitted, 'nor its return to the bar');
         assert.ok(paint(workState([], room('idle'))) > fitted, 'a new word is measured again');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -2311,6 +2331,30 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
     } finally { shade?.destroy(); restoreDom(prior); }
 });
 
+test('a Project\'s latest task that was cut off says why while its wrap-up still runs, never its last step', () => {
+    const { prior, mount } = installDom();
+    let shade;
+    try {
+        const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+        const panel = node('project-panel', mount), page = node('page', panel), header = node('project-panel-bar', page);
+        page.closest = selector => selector === '.project-panel' ? panel : null;
+        const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+        const badge = node('status-badge', node('app-page-actions', header)), messages = node('chat-messages', page);
+        const record = { root: node('chat-live-card', messages), groupId: 't-run', phase: 'working', finalizingHold: true, collapsedActivity: 'Reading the map.',
+            observedOutcome: 'cancelled', observedCause: { outcome: 'cancelled', text: 'The workers restarted.' } };
+        shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, asPanel: true,
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState([]), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map() });
+        titleRow.children.find(el => el.classList.contains('rw-trigger')).click();
+        const list = header.children.find(el => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+        const focus = () => list.querySelector('.rw-focus');
+        assert.deepEqual([focus().textContent, focus().hidden], ['The workers restarted.', false]);
+        Object.assign(record, { finalizingHold: false, observedOutcome: '', observedCause: null });
+        shade.update(); nextFrame();
+        assert.equal(focus().hidden, true, 'a task still at work says no closing words');
+    } finally { shade?.destroy?.(); restoreDom(prior); }
+});
+
 test('a settled row of a work named by its closing sentence says the longer line once, as its name; another name keeps its line', () => {
     const line = 'Проверил оба формата, в т. ч. таблицы.';
     const cut = 'Проверил оба формата, в т.';
@@ -2592,6 +2636,70 @@ test('Back to reading restores the +74 px neighbour message when a straddling te
     }
 });
 
+// Main lets a silent work's card go once the reader has left it (task_origin.js) and keeps its record, until its page goes too.
+for (const [name, start, kept, words] of [
+    ['stands the card he read again', 2000, true, 'Returned to where you were reading.'],
+    ['stands the card he had below the last line of a message again', 1940, true, 'Returned to where you were reading.'],
+    ['to a card let go with its page takes the row below it', 2000, false, 'Returned to the nearest loaded place.'],
+]) {
+    test(`Back from View question ${name}, and reads no page`, async () => {
+        const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount);
+            const header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+            const messages = node('chat-messages', page);
+            messages.offsetHeight = messages.clientHeight = 750;
+            messages.scrollHeight = 5000;
+            let scrollTop = start;
+            Object.defineProperty(messages, 'scrollTop', { get: () => scrollTop, set: (value) => { scrollTop = Math.max(0, Math.min(4250, value)); } });
+            messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+            const placed = (cls, y, height) => {
+                const el = node(cls, messages);
+                el.y = y;
+                el.getBoundingClientRect = () => ({ top: el.y - scrollTop, bottom: el.y - scrollTop + height, left: 0, right: 600, width: 600, height });
+                el.getClientRects = () => [el.getBoundingClientRect()];
+                el.closest = (selector) => ((selector === '[data-history-id]' && el.dataset.historyId)
+                    || (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) ? el : null);
+                return el;
+            };
+            const above = placed('chat-bubble', 1700, 250), card = placed('chat-live-card', 1960, 300), below = placed('chat-bubble', 2274, 120);
+            card.dataset.taskId = 't-wake';
+            above.dataset.historyId = 'chat:41';
+            below.dataset.historyId = 'chat:42';
+            const record = { root: card, groupId: 't-wake', items: [] }, records = new Map([['t-wake', record]]);
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+            const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+            const read = [];
+            shade = createRoomWork({
+                page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading,
+                historyReveal: createHistoryReveal({ feed: messages, records, reading, present: () => true,
+                    pager: { pageOf: () => 'replay:left', revisit: async (cursor) => { read.push(cursor); return { status: 'applied' }; } },
+                    show: () => { messages.insertBefore(card, below); below.y = 2274; } }),
+                revealQuestion: async () => { scrollTop = 3600; return true; },
+                captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+                works: () => workState([asking('t-ask', 'q-1')], room('working')), liveCardRecords: records, pendingSubmissions: new Map(),
+            });
+            titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
+            header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list').children[0]
+                .querySelector('.rw-verb').children[0].click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            card.remove();
+            below.y = 1960;  // the rows below close up
+            if (!kept) records.delete('t-wake');
+            page.children.find((el) => el.classList.contains('rw-back')).click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.equal(card.isConnected, kept);
+            assert.equal((kept ? card : below).getBoundingClientRect().top, (kept ? 1960 : 2274) - start, 'where he read it');
+            assert.equal(page.children.find((el) => el.getAttribute('role') === 'status').textContent, words);
+            assert.deepEqual(read, []);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    });
+}
+
 test('navigating from the bottom edge through View question and Back keeps auto-follow for the next 160 px reply', async () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
     let shade;
@@ -2669,8 +2777,10 @@ test('a queued row\'s details say behind which work it stands only while it is l
 
 test('an open room menu withdraws actions whose target changed under the same label while keeping unchanged commands actionable', async () => {
     const posts = [];
+    let failing = null;  // a task read that fails, by its answer or by none
     const { prior, mount } = installDom(async (url, init) => {
         if ((init?.method || 'GET') === 'POST') posts.push([String(url), init?.body ? JSON.parse(init.body) : null]);
+        else if (failing) return failing();
         return { ok: true, json: async () => ({ ok: true, status: 'completed', state: 'paused' }) };
     });
     const priorObserver = globalThis.IntersectionObserver;
@@ -2764,6 +2874,24 @@ test('an open room menu withdraws actions whose target changed under the same la
         await settle();
         assert.deepEqual(posts.map(([url]) => url), ['/api/tasks/p-2/pause'],
             'reopened menu dispatches Pause to the fresh proven target p-2');
+
+        // A read that fails says so. On another interface language the server's reason is never asked for; the page's own is.
+        const speak = (payload) => { const page = globalThis.document; globalThis.document = undefined; try { applyPayload(payload); } finally { globalThis.document = page; } };
+        const warn = console.warn; console.warn = () => {};
+        setMissTransport(() => Promise.resolve(null));
+        speak({ language: 'ru', english: false, revision: 1, entries: {} });
+        try {
+            const said = [];
+            for (const answer of [() => ({ ok: false, status: 500, json: async () => ({ error: 'Quill 7 keeps this record' }) }),
+                () => { throw new TypeError('Load failed'); }]) {
+                failing = answer;
+                press(more());
+                await settle();
+                said.push(document.body.querySelectorAll('.toast-words').map((node) => node.textContent).find((words) => words.startsWith('Task state') && !said.includes(words)));
+            }
+            assert.deepEqual(said.map((words) => tx(words)), ['Task state did not refresh. Quill 7 keeps this record.', "Task state did not refresh. Couldn't reach Ouroboros."]);
+            assert.deepEqual(pendingMisses().filter((key) => /quill|^Task state|reach/i.test(key)), ['Task state did not refresh. {reason}', "Couldn't reach Ouroboros."]);
+        } finally { console.warn = warn; speak({ language: '', english: true, entries: {} }); }
     } finally {
         shade?.destroy();
         for (const toast of document.body.querySelectorAll('.toast')) toast.dispose?.();

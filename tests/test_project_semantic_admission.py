@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
+from supervisor import queue as queue_module
 from tests.test_schedule_occurrence import q, _row, _rows  # noqa: F401
 
 
@@ -381,7 +382,8 @@ def test_never_admitted_refusal_is_durable_but_not_a_late_project_completion(roo
     registry.bind_task_to_project(room.root, "refused", "target", origin={"absent": "system"})
     _persist_promote_rejection(SimpleNamespace(DRIVE_ROOT=room.root),
                               {"task_id": "refused", "project_id": "target", "objective": "Never started"},
-                              {"task_id": "refused", "reason": "project_routing_fence_changed", "never_admitted": True})
+                              {"task_id": "refused", "reason": "project_routing_fence_changed", "never_admitted": True,
+                               "project_id": "target"})
     assert load_task_result(room.root, "refused")["admission_outcome"] == "never_admitted"
     queued = []
     monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery", lambda *a, **kw: queued.append(a) or True)
@@ -528,6 +530,35 @@ def test_subagent_foreign_reservation_reason_never_becomes_acceptance_refusal():
     for reason in ("admission_reservation_owned", "admission_reservation_lost"):
         result = scheduled_admission_rejection({"_admission_blocked": reason}, project_id="target", root_task_id="root")
         assert result["reason_code"] == reason and result["persist_result"] is False
+
+
+@pytest.mark.parametrize("blocked, code, said", [
+    (queue_module._INTAKE_CLOSED, "restart_intake_closed", "not scheduled: a restart is under way"),
+    ({"_admission_blocked": "billing_authority_unavailable"}, "billing_authority_unavailable",
+     "not scheduled: the spending record could not be read"),
+    ({"_admission_blocked": "restart_admission_unconfirmed"}, "restart_admission_unconfirmed",
+     "not confirmed: the queue did not confirm that it saved it, and may still hold it"),
+    ({"_admission_blocked": "a_later_code", "_admission_detail": "the row left the queue"}, "a_later_code",
+     "not scheduled: the row left the queue"),
+    ({"_admission_blocked": "a_later_code"}, "a_later_code", "not scheduled: a_later_code"),
+])
+def test_a_refused_child_is_told_the_queues_own_reason_never_an_ending_of_its_root(blocked, code, said):
+    from supervisor.task_admission import scheduled_admission_rejection
+
+    result = scheduled_admission_rejection(blocked, project_id="", root_task_id="root")
+    assert result["reason_code"] == code and said in result["detail"] and result["persist_result"] is True
+    assert "closing" not in result["detail"] and result["extra_fields"] == {}
+
+
+def test_a_child_refused_by_its_roots_ending_keeps_the_fences_identity():
+    from supervisor.task_admission import scheduled_admission_rejection
+
+    result = scheduled_admission_rejection(
+        {"_admission_blocked": "task_acceptance_fence", "_acceptance_fence_token": "t", "_acceptance_fence_status": "sealed"},
+        project_id="", root_task_id="root")
+    assert result["detail"] == "Subagent not scheduled: the task tree is closing after its author stopped it."
+    assert result["reason_code"] == "task_acceptance_fence"
+    assert result["extra_fields"] == {"acceptance_fence_token": "t", "acceptance_fence_status": "sealed"}
 
 
 def corrupt_neighbor(root, **fields):
@@ -686,7 +717,7 @@ def test_named_project_consumers_keep_healthy_neighbor_available(room, tmp_path,
         ctx = SimpleNamespace(drive_root=room.root, task_id="caller", project_id="", task_metadata={},
                               event_queue=None, pending_events=events)
         answer = _start_task(ctx, "Separate work", title="Project work", project_id="target")
-        assert answer.startswith("Not confirmed yet:"), answer
+        assert answer.startswith("Queued to start: separate task"), answer
         assert len(events) == 1 and events[0]["project_id"] == "target"
     else:
         handler = {"create": projects.api_projects_create, "rename": projects.api_project_update,

@@ -133,7 +133,7 @@ def session_copies(root: pathlib.Path, task_id: str, manifest: dict, session_roo
     file: the room snapshot, and each retained exhibit when a read-only seat reads it there (a writable one gets them
     through its checking instructions, ``plan_packet.evidence_delivery``). Their stored bytes, verified against their
     refs, go once per distinct file in one placement (``review_session_preparation.plan_work_copy``) with a body plan's
-    ``books`` (``plan_packet.work_engine_books``); a copy is named by ``session_file`` and ``placed`` maps each book to
+    ``books`` (``plan_body_pack.BodyPack.books``); a copy is named by ``session_file`` and ``placed`` maps each book to
     its own. A source that cannot be read or placed carries ``session_gap`` instead (a book stays out of ``placed``),
     which the seat's reading names. Unmanaged, or with no session seat, ``(manifest, {})``. ``file`` stays this
     computer's address, which other readers name."""
@@ -330,17 +330,20 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         # The council's snapshot also spells out the author and detail; ordinary room views keep their bytes.
         from ouroboros.answer_facts import host_written_card
 
-        author = "the host's" if host_written_card(quiz) else "the asking task's"
+        host = host_written_card(quiz)
+        author = "the host's" if host else "the asking task's"
         label = f" (the choice is my human's; the option's words are {author})" if provenance else ""
         options = [button["label"] for button in _offered(quiz)] if provenance else options
         # The council's view also keeps the answer's attachment facts: a file this work received by
         # its name, a declaration whose file never arrived by the transport's own reason (the
         # chat_uploads shapes: name and reason only, never a stored id, a path, a URL or contents).
-        # A reception the recorded facts do not state is never claimed; ordinary views keep the
-        # host frame's own words for every answer shape.
+        # A reception the recorded facts do not state is never claimed. Every view names files that are
+        # the whole answer, else the frame, card included, would stand as my human's own words; an
+        # addressed read prints that frame too, as the host's record written to the task that asked.
         received: list[str] = []
         missed: list[str] = []
-        if provenance:
+        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
+        if provenance or not (pressed or quiz.get("comment")):
             from ouroboros.chat_uploads import DELIVERY_FAILURES, delivery_failure_line
 
             for ordinal, ref in enumerate(quiz.get("attachments") or []):
@@ -353,7 +356,6 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
                     missed.append(f"- {name}: unavailable ({ref['unavailable']})")
                 else:
                     received.append(name)
-        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
         files_only = bool(received or missed) and not quiz.get("comment") and not pressed
         chosen = (f"chose ({index + 1}) {options[index]}{label}" if pressed
                   # Files alone carry no words: the row's text is then the host's frame, never quoted as theirs.
@@ -365,10 +367,21 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         comment = str(quiz.get("comment") or "")
         # Beside a press or written words the answer's files are named by the host, never in owner words.
         note = f"[answer attachments: {', '.join(received)}]" if received and not files_only else ""
+        asker, about = row.get("task_id"), []
+        if provenance and row.get("mailbox_deliveries"):
+            # The work also got this decision as a letter, joined to the row as one more delivery (``dialogue_evidence``).
+            # Whose question it was and what that task went on under come from the row's own card, never from the
+            # letter's envelope. A snapshot older than the join names no such delivery and keeps its view.
+            from ouroboros.owner_quiz import asker_went_on
+
+            about = [f"[question {qid} of task {asker}] {quiz.get('question') or 'not recorded'}"
+                     + (" (the question's words are the host's)" if host else "")]
+            about += [f"[host record] {went_on}"] if (went_on := asker_went_on(quiz, asker)) else []
+        to = f"task {asker}, which asked" if asker else "the task that asked"
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
-            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
-            note, *missed) if part)
+            f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""), note, *missed, *about,
+            f"[recorded by the host, to {to}] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
     text = question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)
@@ -583,6 +596,11 @@ def session_input_limits(slots: list) -> dict:
             gateway.close()
 
 
+def seat_line(seat_id: str) -> str:
+    """Each send ends with its own seat, after the cache-stable prefix, so a participant knows which seat it answers as."""
+    return f"\n## YOUR PANEL SEAT\n\n`{seat_id}`\n"
+
+
 def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
                          session_task: str, manifest: dict, slot_messages: dict,
                          native_mandatory_chars: int, data_root: Any = "",
@@ -603,7 +621,8 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     seat's first send, a session seat's prompt plus the instruction room it keeps (a writable
     seat's own checking instructions are written at dispatch).
     """
-    from ouroboros.tools.plan_review_runtime import PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, slot_retrieves, slot_is_session
+    from ouroboros.tools.plan_review_runtime import (
+        PLAN_REVIEW_MAX_TOKENS, ROOM_SNAPSHOT_ROLE, packet_input_limits, slot_retrieves, slot_is_session)
     from ouroboros.tools.review_brief_coupling import SESSION_INLINE_DIFF_CEILING_CHARS
     from ouroboros.tools.review_synthesis import build_plan_review_messages, per_slot_input_token_limits
     from ouroboros.tools.plan_packet import plan_user_stable_len
@@ -619,9 +638,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     own = manifest.get("own_dialogue") or {}
     room = room or RoomReading(own)
     messages, tasks, lengths, coverage, restarted = dict(slot_messages), {}, {}, {}, {}
-    api = [slot for slot in slots if not slot_retrieves(slot)]
-    limits = per_slot_input_token_limits([s.model for s in api], output_reserve=PLAN_REVIEW_MAX_TOKENS,
-                                       tokenizer_margin=155_000, slots=api)
+    limits = packet_input_limits(slots)
     # What each retrieving reviewer may read of the room: the snapshot declared as an OBSERVED
     # source (never a required manifest, which would order multi-MB reads), so the host's or
     # the harness journal's fold records per-reviewer coverage as a fact.
@@ -632,9 +649,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
     task_seams = (seams[0] + shift, seams[1] + shift) if seams and session_task.endswith(user_content) else None
     for slot in slots:
         sid = str(slot.slot_id)
-        # Each slot's send ends with its own seat, after the cache-stable prefix, so a
-        # participant always knows which seat it answers as.
-        seat = f"\n## YOUR PANEL SEAT\n\n`{sid}`\n"
+        seat = seat_line(sid)
         if not slot_retrieves(slot):
             capacity = int(limits[sid]) * 4
             existing = messages.get(sid)
@@ -713,7 +728,7 @@ def dialogue_slot_inputs(slots: list, *, system_prompt: str, user_content: str,
             coverage[sid]["delivery"] = ("delegated_session" if slot_is_session(slot) else
                                          "native_retrieving" if slot_retrieves(slot) else "packet")
     return {"slot_messages": messages, "slot_session_tasks": tasks, "slot_prompt_chars": lengths,
-            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in api},
+            "packet_sizing": {slot.slot_id: (slot, limits[slot.slot_id]) for slot in slots if slot.slot_id in limits},
             "dialogue_delivery": coverage, "continuation_restarted": restarted,
             "native_mandatory_read_chars": native_mandatory_chars,
             "request_policy": {"output_contract": contract,
