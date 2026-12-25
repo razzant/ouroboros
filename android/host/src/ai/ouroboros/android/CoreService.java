@@ -109,25 +109,34 @@ public final class CoreService extends Service {
                 if (request != operation.get()) return;
                 boolean starting = false;
                 if ("panic".equals(action)) {
-                    try {
-                        RuntimeClient.control("port", "owner");
-                        RuntimeClient.panic();
-                    } catch (RuntimeClient.Unconfirmed unconfirmed) {
-                        // The stop runs; only its saved mark is unconfirmed. Not an ongoing "Action failed" (#5015).
-                        android.util.Log.e("OuroborosHost", "Panic requested; not confirmed", unconfirmed);
-                        getSystemService(NotificationManager.class).notify(2, new Notification.Builder(this, CHANNEL)
-                                .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("Ouroboros")
-                                .setContentText("Stop requested. The core has not confirmed it; open status to check.")
-                                .setContentIntent(PendingIntent.getActivity(this, 0,
-                                        new Intent(this, MainActivity.class),
-                                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
+                    // Saved first: a core that is starting, or hangs, is ended by its launcher at that file. Then the
+                    // core is asked, whatever became of that: it stops at once and says so.
+                    boolean saved = false, confirmed = false;
+                    try { RuntimeClient.saveStop(); saved = true; }
+                    catch (Exception unsaved) { android.util.Log.e("OuroborosHost", "Stop was not saved", unsaved); }
+                    try { RuntimeClient.panic(); confirmed = true; }
+                    catch (Exception unanswered) {
+                        android.util.Log.e("OuroborosHost", "Panic was not confirmed by the core", unanswered);
                     } finally { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId); }
+                    // Never an ongoing "Action failed" with the agent's own controls (#5015).
+                    if (!confirmed) getSystemService(NotificationManager.class).notify(2, new Notification.Builder(this, CHANNEL)
+                            .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("Ouroboros")
+                            .setContentText(saved ? "Stop saved. The core has not confirmed it; open status to check."
+                                    : "Stop was not confirmed. Open status and press Stop again.")
+                            .setContentIntent(PendingIntent.getActivity(this, 2,
+                                    new Intent(this, MainActivity.class).putExtra("status", true),
+                                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)).build());
                     return;
                 }
                 if (bridgeFailure != null)
                     android.util.Log.e("OuroborosHost", "Native Android tools unavailable", bridgeFailure);
                 if ("start".equals(action) || "boot".equals(action)) {
-                    String result = RuntimeClient.control("start", "boot".equals(action) ? "automatic" : "owner");
+                    // What this start answers is read before this looks again: a Stop pressed until now ends it here,
+                    // and one pressed later is another file, at which the launcher ends.
+                    String stood = RuntimeClient.stood();
+                    if (request != operation.get()) return;
+                    String result = RuntimeClient.control("start", ("boot".equals(action) ? "automatic" : "owner") + stood);
+                    if (request != operation.get()) return;
                     if (result.equals("stopped")) {
                         getSystemService(NotificationManager.class).notify(1, notification("Stopped by the owner. Choose Start core to continue."));
                         stopForeground(STOP_FOREGROUND_DETACH);

@@ -2,7 +2,7 @@
 
 Skills reach me through a local server, and every message goes to one chat.
 
-That chat is Main, a Project, an outside conversation, the hidden chat or a chat between agents ("Chat-id delivery" below).
+"Chat-id delivery" below lists the chats and their numbers.
 
 ### Host Service boundary
 
