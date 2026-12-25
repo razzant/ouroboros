@@ -37,8 +37,9 @@ never written as a result:
   DELTA is running when the server process dies (SIGKILL): the next boot shows
   its saved work held under its own id until the owner's Resume (owner S1:
   after a crash, save and show, continue manually). Resumed, DELTA runs again
-  until its worker process dies (SIGKILL), which existing policy keeps
-  terminal as a technical interruption. Continue with a LOST answer (the
+  and its worker process dies (SIGKILL) twice: after the first death it goes on
+  by itself from its saved state, the second ends it as a technical
+  interruption. Continue with a LOST answer (the
   admission lands, its response is dropped) says "not confirmed"; pressing
   again answers the SAME successor; after a reload the collapsed card still
   points to it (the history projection carries the offer; nothing has to be
@@ -738,21 +739,30 @@ def test_continue_after_a_crash_rejoins_a_lost_answer_and_survives_reload(direct
                 _wait(lambda: model.main_calls("DELTA") == 2, 90, "DELTA resumed under its own id")
                 assert _task(page, url, DELTA)["status"] == "running"
 
-                # Its worker process dies (SIGKILL) while the application stays up. A signal death takes
-                # the task's one retry, and this resumed run already is DELTA's retry (its first attempt
-                # died with the application), so the death is terminal and Continue is its manual path.
+                # Its worker process dies (SIGKILL) while the application stays up, twice. The first such death takes
+                # the task's one retry, from its saved state: that it once died with the application was no crash of
+                # its worker (#6320). The second is terminal and Continue is its manual path.
                 # The pool's other live worker is the conversation lane's ready spare (#2654):
                 # the kill names DELTA's own carrier, never "the" worker of the pool.
                 from tests._shared import live_worker_pids
-                carriers = _wait(lambda: (lambda rows: rows if any(task == DELTA and pid for task, pid in rows)
-                                          else None)(_carriers(data_dir)), 30, "DELTA's carrier in its RUNNING row")
-                workers = live_worker_pids(data_dir)
-                record["workers"] = {"carriers": carriers, "live": sorted(workers)}
-                # One row, one live carrier: never a second actor for DELTA, nothing else running.
-                assert [task for task, _pid in carriers] == [DELTA], record["workers"]
-                carrier = carriers[0][1]
-                assert carrier in workers, record["workers"]
-                os.kill(carrier, signal.SIGKILL)
+
+                def kill_carrier(but=None):
+                    carriers = _wait(lambda: (lambda rows: rows if any(
+                        task == DELTA and pid and pid != but for task, pid in rows) else None)(_carriers(data_dir)),
+                        30, "DELTA's carrier in its RUNNING row")
+                    workers = live_worker_pids(data_dir)
+                    record.setdefault("workers", []).append({"carriers": carriers, "live": sorted(workers)})
+                    # One row, one live carrier: never a second actor for DELTA, nothing else running.
+                    assert [task for task, _pid in carriers] == [DELTA], record["workers"]
+                    carrier = carriers[0][1]
+                    assert carrier in workers, record["workers"]
+                    os.kill(carrier, signal.SIGKILL)
+                    return carrier
+
+                lost = kill_carrier()
+                _wait(lambda: model.main_calls("DELTA") == 3, 90, "DELTA going on by itself after its worker's first death")
+                assert _task(page, url, DELTA)["status"] == "running"
+                kill_carrier(but=lost)
                 delta = _wait(lambda: (lambda t: t if t["status"] == "failed" else None)(_task(page, url, DELTA)),
                               120, "DELTA settled by its worker's death")
                 record["delta"] = {key: delta.get(key) for key in ("status", "reason_code", "cancel_origin",
