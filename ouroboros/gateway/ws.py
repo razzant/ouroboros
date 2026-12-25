@@ -516,8 +516,8 @@ def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, kin
     return json.dumps(row)
 
 
-def _unconfirmed(exc: BaseException, client_message_id: str) -> tuple[str, dict]:
-    """The words of a failure that has no name of its own (a full disk, a damaged store, a broken change): the log
+def _unconfirmed(exc: BaseException, client_message_id: str, chat_id: int) -> str:
+    """The notice of a failure that has no name of its own (a full disk, a damaged store, a broken change): the log
     keeps it whole, the sender reads its root cause, never a path or a value. A repeat joins the first one by the
     message's id; without one (a control's command, a client's own frame) nothing is promised of it."""
     from ouroboros.store import StoreMigrating
@@ -530,7 +530,7 @@ def _unconfirmed(exc: BaseException, client_message_id: str) -> tuple[str, dict]
                                                type(exc).__name__)
     kind = "ws_unconfirmed" if client_message_id else "ws_unconfirmed_send"
     text, said = host_notice.phrase(kind, WS_NOTICE_TEMPLATES[kind], cause=cause)
-    return "⚠️ " + text, said
+    return _initialization_notice(client_message_id, chat_id, reason="⚠️ " + text, said=said)
 
 
 def _no_bridge_notice(websocket: WebSocket, client_message_id: str, chat_id: int) -> str:
@@ -586,11 +586,10 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
         elif isinstance(exc, _RoomWordLapsed):
             kind = "ws_room_word_lapsed"
             code = exc.reason_code
-        if not kind and not reason:
-            reason, said = _unconfirmed(exc, client_message_id)
         try:
-            await websocket.send_text(_initialization_notice(
-                client_message_id, chat_id, kind=kind, reason=reason, reason_code=code, said=said))
+            await websocket.send_text(
+                _initialization_notice(client_message_id, chat_id, kind=kind, reason=reason, reason_code=code, said=said)
+                if kind or reason else _unconfirmed(exc, client_message_id, chat_id))
         except Exception:
             _LIFECYCLE_LOG.log(log, logging.DEBUG, "WebSocket closed before its chat failure notice", exc_info=True)
 
@@ -811,8 +810,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     raise
                 except Exception as exc:
                     message_id = str(msg.get("client_message_id") or "") if msg_type == "chat" else ""
-                    reason, said = _unconfirmed(exc, message_id)
-                    await websocket.send_text(_initialization_notice(message_id, thread_id, reason=reason, said=said))
+                    await websocket.send_text(_unconfirmed(exc, message_id, thread_id))
     except WebSocketDisconnect as exc:
         close_code, close_reason = (exc.code if type(exc.code) is int else None), exc.reason
     except Exception as exc:
