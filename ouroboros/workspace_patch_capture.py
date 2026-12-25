@@ -1094,7 +1094,7 @@ def untracked_capture_veto_reason(root: pathlib.Path, rel: str, *, file_outputs:
     copy's Git does not ignore (``subagent_worktrees.snapshot_commit``).
     Returns the human-readable patch exclusion reason, or "" for a Git input.
     ``file_outputs`` receives eligible binary/large files which use file
-    artifacts rather than Git blobs; credential/junk exclusions never enter it.
+    artifacts rather than Git blobs; an excluded file never enters it.
     ``binary_verdicts`` comes from one :func:`untracked_binary_verdicts` batch over
     the whole inventory (``None`` = per-file git verdict, see the blob check), and
     ``environments`` from one ``standing_environments`` over it.

@@ -22,7 +22,6 @@ import pytest
 from ouroboros.headless import (
     ARTIFACT_STATUS_FAILED,
     ARTIFACT_STATUS_READY_WITH_CHANGES,
-    _incidental_lockfile_excludes,
     build_workspace_patch,
     finalize_task_artifacts,
     task_artifacts_dir,
@@ -30,6 +29,7 @@ from ouroboros.headless import (
 )
 from ouroboros.task_results import write_task_result
 from ouroboros.utils import utc_now_iso
+from ouroboros.workspace_patch_rules import _incidental_lockfile_excludes
 
 
 from tests._headless_cli_shared import (  # noqa: F401  (autouse fixture applies on import)
