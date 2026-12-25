@@ -599,17 +599,17 @@ def ledger_record_panel(record: Dict[str, Any]) -> Dict[str, Any]:
 def task_ledger_records(task: Dict[str, Any], drive_root: Any) -> tuple:
     """This task's own newest review-ledger records, oldest first, each read whole (an
     index row lacks the panel and the answers a card prints), and whether older ones
-    exist: ``0``, ``"1+"`` or ``"unknown"`` (an archived segment may hold some), as
-    ``## Review records`` says it. The ledger lives on the canonical data root."""
+    exist: ``0``, ``"1+"`` or ``"unknown"`` (a part of the index did not read). The archive
+    is read too: the index rotates while a work goes on. The ledger lives on the canonical data root."""
     task_id, root = str(task.get("id") or ""), task.get("budget_drive_root") or drive_root
     if not task_id or not root:
         return [], 0
     try:
-        from ouroboros import review_ledger as ledger
-
-        rows, next_offset = ledger.task_record_page(root, task_id, limit=LEDGER_RECORD_PANELS, hot_only=True)
-        records = _read_record_rows(root, rows)
-        more = "1+" if next_offset is not None else ("unknown" if ledger.archived_segments_exist(root) else 0)
+        rows, unread = _task_index(root, task_id)
+        if unread and not rows:
+            return [review_record_gap("", "index_unavailable")], "unknown"
+        records = _read_record_rows(root, rows[:LEDGER_RECORD_PANELS])
+        more = "1+" if len(rows) > LEDGER_RECORD_PANELS else "unknown" if unread else 0
     except Exception:
         logging.getLogger(__name__).debug("Review ledger records unavailable for task %s", task_id, exc_info=True)
         return [review_record_gap("", "index_unavailable")], "unknown"
@@ -685,6 +685,15 @@ def current_ledger_panels(projection: Any, drive_root: Any, task_id: str) -> Any
     return {**projection, "panels": panels}
 
 
+def _task_index(root: Any, task_id: str) -> tuple:
+    """``(rows, unread)`` of this exact task in the whole review index, newest first (the delivery's own reader), and
+    which part of the index did not read. A damaged line names nobody and makes no part unread."""
+    from ouroboros.review_history import DAMAGED_ROWS, task_rows
+
+    rows, gaps = task_rows(root, task_id)
+    return rows, gaps - DAMAGED_ROWS
+
+
 def _read_record_rows(root: Any, rows: list) -> list:
     from ouroboros import review_ledger as ledger
 
@@ -700,11 +709,14 @@ def _read_record_rows(root: Any, rows: list) -> list:
 
 
 def task_review_history(root: Any, task_id: str, *, offset: int, limit: int) -> dict:
-    """Explicit archived history read; local gaps never hide the neighboring records."""
-    from ouroboros import review_ledger as ledger
-
-    rows, next_offset = ledger.task_record_page(root, task_id, offset=offset, limit=limit)
-    projection = compact_review_projection([], records=list(reversed(_read_record_rows(root, rows))))
+    """Explicit archived history read. A record that does not read hides none of its neighbors; an index that did not
+    read whole is refused."""
+    rows, unread = _task_index(root, task_id)
+    if unread:  # what it hides would pass for the end of the history
+        raise OSError(f"the review index was read in part: {', '.join(sorted(unread))}")
+    end = offset + limit
+    next_offset = end if len(rows) > end else None
+    projection = compact_review_projection([], records=list(reversed(_read_record_rows(root, rows[offset:end]))))
     projection["review_records_omitted"] = "1+" if next_offset is not None else 0
     return {"task_id": task_id, "review_projection": projection, "next_offset": next_offset}
 
