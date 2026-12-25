@@ -67,6 +67,7 @@ from ouroboros.failure_classification import (avoid_profiles_scoped, carry_round
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
 from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
+from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
 from ouroboros.context_renewal import notes_as_input
 from ouroboros.window_learning import NANO_STEP_KEY, last_step
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
@@ -1204,7 +1205,6 @@ def run_llm_loop(
                     free_redial = True
                     continue
                 return _end_round_with_provider_failure(limit_ctx, transport_wait)
-            from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
             from ouroboros.context_renewal import renew_after_refusal
             if msg is None and (last_step(limit_ctx, tools) or renew_after_refusal(limit_ctx, tools) or (
                     free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
