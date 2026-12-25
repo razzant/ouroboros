@@ -20,10 +20,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
 from ouroboros.llm_attempt import (
     _applied_payload_cache_ttl, apply_processing_preference, attach_processing_receipt, body_error_facts,
-    openai_family_route, supports_message_cache_control,
+    gemini_family_route, openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, STRING_ROLE_JOIN, alternating_turns,
+    ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, STRING_ROLE_JOIN, alternating_turns, close_declared_system_prefix,
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
     strip_empty_sdk_fields, system_spans,
 )
@@ -35,8 +35,9 @@ from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.qwencloud import is_qwencloud_target, qwencloud_completion_tokens, qwencloud_effort
 from ouroboros import kimi_code
-from ouroboros.kimi_code import project_reasoning_echo, stamp_reasoning_echo, tool_schemas
+from ouroboros.kimi_code import tool_schemas
 from ouroboros.kimi_payg import payg_k3
+from ouroboros.reasoning_artifacts import preserves_zai_thinking, project_reasoning_echo, stamp_reasoning_echo
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
@@ -145,7 +146,8 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
 
     A local server (``local_server_route``) gets one system message and the notice before the task
     (``project_local_system_prefix``), stamped with its insertion fact on ``target["wire_layout"]`` as the
-    OpenAI-family split is; every other route goes through ``_project_openai_family_system``, unchanged off
+    OpenAI-family split is; Gemini on OpenRouter gets that shape behind a closing turn, stamped the same way
+    (``close_declared_system_prefix``); every other route goes through ``_project_openai_family_system``, unchanged off
     that family. The person's own server is sent that system message as one string whatever moved
     (``_one_system_string``), each block's place in it and its role stamped as ``wire_layout["system_spans"]`` for
     the readers of the sent copy (with the stable blocks before C as the notice's ``stable_blocks``, C's head the
@@ -155,6 +157,11 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]],
     rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``). ``layered``: the
     local server's paged form (``local_request_pages.paged_route_system``); every count and fit prices the one notice."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
+    if gemini_family_route(target):
+        projected, moved_blocks, notice = close_declared_system_prefix(messages)
+        if moved_blocks:
+            target["wire_layout"] = {"closed_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice}
+        return projected
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
     projected, moved_blocks, notice = project_local_system_prefix(messages, layered=layered)
@@ -283,7 +290,7 @@ class _OpenAICompatibleLaneMixin:
         explicit_kimi = kimi_code.adjustable_effort(target) and str(reasoning_effort or "").strip()
         target["requested_reasoning_effort"] = normalize_reasoning_effort(
             reasoning_effort, default="unknown" if explicit_kimi else "medium")
-        messages = self._normalize_system_message_placement(messages)
+        messages = conversation = self._normalize_system_message_placement(messages)
         resolved_model = str(target.get("resolved_model") or "")
         provider = str(target.get("provider") or "")
         # Image blocks are encoded as received: whether this route gets pixels,
@@ -325,7 +332,8 @@ class _OpenAICompatibleLaneMixin:
                     tool_cache_boundary=not local,
                 ),
                 keep_reasoning_content=(
-                    provider in {"minimax", "openai-compatible"} or bool(target.get("requires_reasoning_echo"))
+                    provider in {"minimax", "openai-compatible"} or preserves_zai_thinking(target)
+                    or bool(target.get("requires_reasoning_echo"))
                 ),
                 keep_reasoning_details=bool(target.get("reasoning_split")),
             )
@@ -465,9 +473,9 @@ class _OpenAICompatibleLaneMixin:
         cache_identity = self._explicit_cache_affinity_identity(
             str(target.get("usage_model") or resolved_model),
             cache_affinity,
-        ) or self._openrouter_session_identity(
+        ) or self._openrouter_session_identity(  # the work's own rows: a host row of the send copy opens them all alike
             str(target.get("usage_model") or resolved_model),
-            messages,
+            conversation,
         )
         if cache_identity:
             # The OpenAI SDK forwards extra_body members as top-level
@@ -704,34 +712,19 @@ class _OpenAICompatibleLaneMixin:
         msg.pop("annotations", None)
         if isinstance(usage.get("server_tool_use"), dict):
             usage["server_tool_use"] = dict(usage["server_tool_use"])
-        # Provider-private reasoning text on the direct lanes: Cloud.ru/Z.ai/OpenAI
-        # keep their strip (v6.39 B1: Cloud.ru rejects echoed ``reasoning_content``
-        # with 400). Generic ``openai-compatible`` follows "unknown is not no":
-        # string ``reasoning_content`` (explicit ``""`` included) stays on the
-        # canonical message and replays on the same route, while strict servers
-        # refusing it adapt via ``request_wire_recovery`` (``messages.reasoning_content``).
-        # DeepSeek requires its echo on tool-bearing turns; MiniMax keeps both
-        # continuation carriers verbatim. Non-string extras leave before display
-        # splitting so a malformed extra never masks ``<think>`` separation.
+        # Cloud.ru rejects echoes (400). MiniMax keeps both carriers verbatim;
+        # DeepSeek, generic compatible and direct Z.ai keep only strings. A server
+        # refusing the field adapts via request_wire_recovery; Z.ai and Kimi check
+        # their producer stamp, our own dispatch, on each send (reasoning_artifacts).
         provider = str(target.get("provider") or "")
-        if provider == "openai-compatible":
-            if "reasoning_content" in msg and not isinstance(msg.get("reasoning_content"), str):
-                msg.pop("reasoning_content", None)
-            if not isinstance(msg.get("reasoning_content"), str):
-                # Native Ollama and compatible local servers share the built-in lane's reader.
-                # Explicit string reasoning_content (including "") means the server already separated it.
-                from ouroboros.llm_local import split_message_reasoning
-                split_message_reasoning(msg)
-        # MiniMax's two continuation carriers stay verbatim, including unknown
-        # shapes. Retention does not make an opaque value displayable or portable.
-        if provider not in {"deepseek", "minimax", "openai-compatible"}:
+        echo = provider in {"deepseek", "openai-compatible"} or (
+            preserves_zai_thinking(target) and msg.get("role", "assistant") == "assistant")
+        if provider != "minimax" and not (echo and isinstance(msg.get("reasoning_content"), str)):
             msg.pop("reasoning_content", None)
-        elif provider == "deepseek" and not isinstance(msg.get("reasoning_content", ""), str):
-            # The SDK surfaces server extras verbatim (same hazard the
-            # refusal/annotations pops above guard): a null here would live on
-            # the canonical assistant turn forever and the direct lane has no
-            # message-level 400 recovery. Only strings enter the transcript.
-            msg.pop("reasoning_content", None)
+        if provider == "openai-compatible" and "reasoning_content" not in msg:
+            # Explicit strings (even "") signal separation; malformed extras must not mask <think> splitting.
+            from ouroboros.llm_local import split_message_reasoning
+            split_message_reasoning(msg)
 
         # The billing-shaped counters hold a reported count or nothing: a malformed one (negative, fractional,
         # not a number) is neither lifted nor left for a later fold or tariff to read as a number.

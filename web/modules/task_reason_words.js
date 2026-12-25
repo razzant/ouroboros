@@ -53,6 +53,7 @@ export const TASK_CAUSE_PHRASES = {
     plan_review_unreadable: "The plan record could not be read, so the state of the plan review is unknown.",
     host_child_status_suffix: "A child task had not settled when the answer was delivered",
     invalid_delivery_control_after_repair: "Ouroboros's final delivery instruction could not be read even after repair, so the answer stands as delivered.",
+    calls_disabled: "Calls (beta) were switched off",
     budget_exhausted: "The task ran out of budget before it could finish cleanly",
     billing_authority_unreadable: "Ouroboros could not read this task's billing authority, so it admitted no further paid call; budget exhaustion was not established",
     billing_authority_refused: "This task's billing lineage was missing or not its own, so it admitted no further paid call; budget exhaustion was not established",
@@ -82,6 +83,14 @@ export const TASK_CAUSE_PHRASES = {
     subagent_inputs_unprepared: "No start sent: input files not prepared; nothing was spent",
     delegate_tools_invisible: "This subagent could not start because the tools that run its session are hidden from it; it spent nothing",
     delegate_visibility_unverified: "This subagent could not start because its tools could not be checked; it spent nothing",
+    // Work the host refused or lost before admitting it.
+    request_lost_with_server: "This subagent could not start because the server ended before admitting it; it is not retried by itself",
+    preparation_interrupted_by_restart: "This subagent could not start because the server stopped while its working folder was being prepared; it is not retried by itself",
+    preparation_interrupted_by_generation_exit: "This subagent could not start because the preparation of its working folder was interrupted; it is not retried by itself",
+    root_owner_paused: "This subagent could not start because its work is paused; that work takes no new subagents until it is resumed",
+    delegation_rights_may_fan_out: "This subagent could not start because its parent may have only one",
+    project_routing_fence_changed: "This work could not start because its Project changed while it was being prepared",
+    consciousness_task_limit: "This task could not start because the limit on tasks Ouroboros runs on its own initiative was reached",
     // #869: the provider-death rail's terminal words (twin of project_dialogue.TASK_CAUSE_PHRASES).
     provider_unavailable: "The task could not get a usable model answer, so it could not finish",
     resource_refusal_no_resend: "Model access did not become available, so the task could not finish.",
@@ -127,6 +136,7 @@ export const TASK_CAUSE_PHRASES = {
     worker_crash_budget_pausing: "The worker process died while a continuation was being saved; no exact continuation was available",
     orphaned_running_after_worker_restart: "The workers restarted while the task was running, and it recorded no ending",
     interrupted_retry_lost: "The task was interrupted, and its retry was lost when the workers restarted",
+    presence_attempt_lost: "The turn was cut off. Whether its last words or actions took effect is unknown, and it will not run again by itself.",
     // Recovery finalized a dead attempt from its registered answer; the Done card's delivery
     // disposition keys (the row's typed terminal_delivery), rendered by terminalDeliveryClause.
     finalization_incomplete: "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
@@ -136,8 +146,9 @@ export const TASK_CAUSE_PHRASES = {
     // Beside an author's finish, a card's row fact: the sender's receipt of that exact answer, else its sending unconfirmed.
     answer_sent: "Ouroboros sent this exact answer to the task's room.",
     answer_delivery_unconfirmed: "Sending this exact answer to the task's room is not confirmed.",
-    // Presentation only; no producer stamps this as a reason code.
+    // Presentation only; no producer stamps these as reason codes. The second: a cut-off work never reads a bare Stopped.
     reason_undescribed: "The recorded reason has no description yet.",
+    cause_unrecorded: "The task was cut off before it could finish, and no cause was recorded.",
 };
 
 // The codes above of a helper the host could not start: its only result is the host's notice to its parent (codes,

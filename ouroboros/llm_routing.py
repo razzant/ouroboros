@@ -310,7 +310,7 @@ class OriginalNotHeld(ProviderNotDispatched):
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
     carrying an attached original and each profiled client (``net_transport.profiled_client``: compatible profiles,
-    AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
+    AI/ML API, Z.ai) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
     model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
 
@@ -382,9 +382,9 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # accepted for foreign turns — probed 2026-09-01).
         return {"api_key": get("api_key", ""), "base_url": DEEPSEEK_BASE_URL, "default_headers": {},
                 "requires_reasoning_echo": True, **_DIRECT_LANE}
-    if provider == "zai":  # the plan selects the endpoint (provider_models.ZAI_PLAN_ENDPOINTS)
+    if provider == "zai":  # the plan selects the endpoint (ZAI_PLAN_ENDPOINTS); no redirect gets the key
         return {"api_key": get("api_key", ""), "base_url": resolve_zai_base_url(get("plan", "")),
-                "default_headers": {}, **_DIRECT_LANE}
+                "default_headers": {}, "follow_redirects": False, **_DIRECT_LANE}
     if provider == "aimlapi":  # fixed: its key goes only to AIMLAPI_BASE_URL, which answers no redirect
         return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {},
                 "follow_redirects": False, **_DIRECT_LANE}

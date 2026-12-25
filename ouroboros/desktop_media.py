@@ -35,6 +35,7 @@ LINUX_DESKTOP_KEYS = (
 )
 _HOST_PREFIX = "OUROBOROS_DESKTOP_HOST_"
 _HOST_SAVED = "OUROBOROS_DESKTOP_ENV_SAVED"
+HOST_GLES = "libGLESv2.so.2"  # never shipped: scripts/bundle_linux_gtk.py HOST_LIBRARIES
 
 
 def host_environment(base=None) -> dict[str, str]:
@@ -193,6 +194,23 @@ def prepare_linux_bundle(bundle_dir) -> None:
     os.environ["XDG_DATA_DIRS"] = ":".join([share, *(p for p in existing if p != share)])
     os.environ["PYWEBVIEW_GUI"] = "gtk"
     os.chdir(root)
+
+
+def require_host_gles() -> None:
+    """Refuse the packaged window before GTK starts when this computer's GLES library does not load.
+
+    The shipped libepoxy opens it at the first GLES call and abort()s the
+    launcher on failure, which no later handler can turn into the browser
+    fallback. GTK and Qt outside the package keep their own answer.
+    """
+    if os.environ.get(_HOST_SAVED) != "1":
+        return
+    import ctypes
+
+    try:
+        ctypes.CDLL(HOST_GLES)
+    except OSError as exc:  # the frozen launcher's ctypes keeps the loader's own reason in __cause__
+        raise OSError(f"this computer's {HOST_GLES} does not load: {exc.__cause__ or exc}") from exc
 
 
 def display_ready(backend) -> tuple[bool, str]:

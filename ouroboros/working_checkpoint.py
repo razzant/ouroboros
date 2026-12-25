@@ -878,8 +878,8 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
 
 _CAUSES = {"worker_crash": "its worker process ended unexpectedly",
            "idle_timeout": "its stalled attempt was stopped and retried",
-           "restart": "the application restarted", "app_stop": "the application stopped",
-           "update_aborted": "the managed update was aborted before restart"}
+           "restart": "its worker was stopped for a planned restart", "app_stop": "the application stopped",
+           "update_aborted": "an update or a Restore was refused before its restart"}
 
 
 def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace: dict,
@@ -972,7 +972,7 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     opaque = (state.get("working") or {}).get("opaque_values") or []
     question = (" It was waiting for the owner's answer to its question; that question stays open and an "
                 "answer that arrives is delivered to this task as a message — never assume one you have not "
-                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT else "")
+                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nThis task continued from its working checkpoint ({boundary}, saved "
         f"{handoff.get('saved_at') or 'earlier'}) because {_CAUSES.get(str(handoff.get('cause') or ''), 'it was interrupted')}"
@@ -980,8 +980,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
            "review state does not carry over")
         + ". Work after that point may be lost. Cumulative spend, rounds and elapsed time were NOT reset; prior "
         "tool results remain recorded; do not repeat completed effects. The previous browser process and "
-        "task-local services ended; their recorded results are evidence, not proof they still run. Re-read "
-        "files before building on them."
+        "task-local services ended or are out of reach; their recorded results are evidence, not proof they still "
+        "run. Re-read files before building on them."
         + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result and were NOT "
            "re-executed (host rows above); their execution state is unknown." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question

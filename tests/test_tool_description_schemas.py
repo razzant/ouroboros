@@ -156,6 +156,7 @@ _SQL_ONLY = "db, query, max_rows, snapshot and timeout_sec are op=sql only"
 # + plane (canonical: a fork explicitly reads the installation's logs), #1701.
 # wait_tasks: + view, sleep_mode, wake_after_sec, wake_at and no timeout_sec default (an omitted
 # window stays distinguishable, PR1696 native task wait); before it c806a86311a0a965.
+# + keep_awake (whether the named hour keeps the computer awake), #6013; before it 50667317e4bef21f.
 # schedule_subagent: + memory_view (the fields a parent may widen a child's view by), #2924; its lead pays the
 # custom-tool budget again; before it 3d5b8e7b8e317503 / 2e04edea50ceb1b6.
 # delegate_wait: + sleep_mode (optional, in_slot|warm|cold: the task waits' choice), every profile; before it
@@ -175,7 +176,7 @@ _STRUCTURE = {
     "query_data": {"full": "d7100565e686c951", "readonly": "d7100565e686c951", "acting": "d7100565e686c951"},
     "delegate_start": {"full": "f4e4295d5c48857e", "readonly": "28495bc74dbc3f5a", "acting": "28495bc74dbc3f5a"},
     "delegate_wait": {"full": "a5b3b83441b79479", "readonly": "a5b3b83441b79479", "acting": "a5b3b83441b79479"},
-    "wait_tasks": {"full": "50667317e4bef21f", "readonly": "50667317e4bef21f", "acting": "50667317e4bef21f"},
+    "wait_tasks": {"full": "6e0038741507b376", "readonly": "6e0038741507b376", "acting": "6e0038741507b376"},
     # readonly prunes write_surface, write_root, protected_paths_grant and external_tool_grants, and the
     # write-side geometry workspace, directory_strategy and scope_paths (before those three: 89f5c5b9ba37c901).
     "schedule_subagent": {"full": "1dfd3e3bd6dbabf2", "readonly": "05b43a27c58303d3", "acting": "1dfd3e3bd6dbabf2"},
@@ -205,7 +206,7 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
             assert "computer_confirmation" not in stripped.get("required", ())
             assert stripped["properties"].pop("computer_confirmation") == {"type": "string"}
             persistent = function["parameters"]["properties"]["persistent"]
-            assert "Quote my human's exact words choosing Persistent for this task." in persistent["description"]
+            assert "My human's exact words choosing Persistent for this task, or their row address." in persistent["description"]
             assert "persistent" not in stripped.get("required", ())
             assert stripped["properties"].pop("persistent") == {"type": "string"}
         if name == "schedule_subagent":

@@ -74,7 +74,7 @@ def _records_state(data):
 
 
 def _lock_held(path, data):
-    return bool(_lock_identity(sw._record_file(path, data).with_suffix(".lock")))
+    return bool(_lock_identity(sw._records_dir(data) / "locks" / sw._record_file(path, data).with_suffix(".lock").name))
 
 
 @pytest.mark.parametrize("retention_days", [7, 0])

@@ -1600,7 +1600,7 @@ def test_a_root_that_already_carries_a_tier_is_never_restamped(room, carrier):
     ({"actor_id": "consciousness", "metadata": {"schedule_writer_kind": "consciousness", "work_kind": "consciousness"}},
      True),
     ({"_presence_turn": True}, False),
-    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, False),
+    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, True),  # a messenger's work in this Project
     ({"metadata": {"work_kind": "consciousness"}}, False),
     ({"actor_id": "consciousness"}, False),
     ({"type": "evolution"}, False),
@@ -1935,7 +1935,7 @@ def test_a_schedule_template_cannot_carry_a_tier_and_its_occurrence_takes_the_ro
 
 
 @pytest.mark.parametrize("carried", [None, {"source": "owner", "tier": "standard"}, DEFAULT])
-def test_a_promoted_root_reads_its_rooms_tier_anew(room, monkeypatch, carried):
+def test_a_promoted_root_reads_its_rooms_tier_anew(room, carried):
     """A promotion starts a separate root (start_task's promote event carries at most a chosen lead): its admission
     reads the destination's tier, and a tier put on the event by anything else is not its carrier."""
     from ouroboros.tools.control_routing import _start_task
@@ -1943,13 +1943,11 @@ def test_a_promoted_root_reads_its_rooms_tier_anew(room, monkeypatch, carried):
 
     root, client = room
     client.post(CHAT_PROCESSING, json={"processing": "economy", "project_id": "alpha"})
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission",
-                        lambda *a, **kw: {"status": "scheduled"})
     events = []
     ctx = types.SimpleNamespace(pending_events=events, event_queue=None, current_chat_id=1, drive_root=root,
                                 project_id="alpha", task_id="owner-turn", task_metadata={"origin_suppressed": True},
                                 _owner_directives=[{"source": "initial_user", "content": "Do the work."}])
-    assert _start_task(ctx, "Do the work", title="Report", workspace="none").startswith("OK: task")
+    assert _start_task(ctx, "Do the work", title="Report", workspace="none").startswith("Queued to start: separate task")
     event = events[0]
     assert "processing" not in (event.get("metadata") or {}), "the start's promote event carries no tier"
     if carried is not None:

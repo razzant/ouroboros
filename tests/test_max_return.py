@@ -918,7 +918,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b")
+BOUND_ENGINE = ("6.10.0", "df63fb4ed0cc400bb1b82af2881e2d21830d7cce")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):
@@ -1138,7 +1138,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     monkeypatch.setattr(llm_claudexor, "_attempt_request", late_size)
     monkeypatch.setattr(llm_claudexor, "model_sources", lambda **_kw: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "economy"]}]})
-    monkeypatch.setattr(model_slots, "send_processing_options", lambda *_a, **_kw: {"processing_preference": "economy"})
+    monkeypatch.setenv(model_slots.MODEL_PROCESSING_PREFERENCES_KEY, '{"main":"economy"}')
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **kw: (plan, kw["start_mode"]))
     monkeypatch.setattr(loop, "_measure_round_main_fit", lambda *_a, **_kw: measured)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda *_a: None)

@@ -229,19 +229,16 @@ def _windows_service_creation_time(pid: int) -> str:
 def record_service_binding(drive_root: pathlib.Path, service: str, host: str, port: int,
                            *, pid: int, model_launch: dict | None = None) -> dict:
     """Publish the observed endpoint and, for the built-in model, its optional exact launch evidence."""
-    from ouroboros.platform_layer import process_start_time
-    from ouroboros.process_custody import _live_cmd_sha256
+    from ouroboros.process_custody import process_fingerprint
 
     if service not in _BOUND_SERVICES or not host or not 0 < int(port) < 65536 or pid <= 0:
         raise ValueError("invalid runtime service binding")
     if os.name == "nt":
         fingerprint = {"source": "windows_creation_time", "creation_time": _windows_service_creation_time(pid)}
-    else:
-        started = process_start_time(pid)
-        if not started:
+    else:  # the custody rows' own pair: a client in another language or time zone still knows this process
+        fingerprint = {"source": "process_start_time", **process_fingerprint(pid)}
+        if not (fingerprint.get("start_time_boot") or fingerprint["start_time"]):
             raise RuntimeError("runtime service process identity is unavailable")
-        fingerprint = {"source": "process_start_time", "start_time": started,
-                       "cmd_sha256": _live_cmd_sha256(pid)}
     binding = {"pid": int(pid), "host": str(host), "port": int(port), "fingerprint": fingerprint}
     if service == "local_model" and model_launch is not None:
         binding["model_launch"] = model_launch
@@ -781,12 +778,17 @@ def previous_fault_parts(held: int) -> list[dict]:
 
 def restored_queue_parts(restored: int, pending: Any, drive_root: Any) -> list[dict]:
     """The startup notice's restored-queue clause: the count taken at restore, then what the queue's rows need now
-    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count)."""
+    (``work_stop.restored_rows_parts``: empty when a row cannot be read, and not bound to sum to that count). A
+    correspondent's returned turn is its place's: never counted among my human's tasks."""
     from ouroboros.work_stop import restored_rows_parts
     from supervisor.queue import BUDGET_ROOT_FENCES as fences
+    from supervisor.restart_retention import presence_turn
 
+    pending = list(pending or ())
+    rows = [row for row in pending if not presence_turn(row, drive_root)]
+    restored -= len(pending) - len(rows)
     return [{"template": "Restored pending queue: {n} tasks.", "values": {"n": restored}},
-            *restored_rows_parts(drive_root, pending, fences)] if restored > 0 else []
+            *restored_rows_parts(drive_root, rows, fences)] if restored > 0 else []
 
 
 def held_saved_work_ids(pending: Any, since: str) -> List[str]:

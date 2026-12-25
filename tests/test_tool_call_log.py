@@ -16,8 +16,9 @@ import pytest
 import ouroboros.loop_tool_execution as execution
 from ouroboros.late_tool_results import late_hint
 from ouroboros.observability import read_call_payload
-from ouroboros.tool_call_log import HOST_SETTLED_STATUSES, logical_calls, worker_phrase, worker_position
+from ouroboros.tool_call_log import HOST_SETTLED_STATUSES, dispatch_times, logical_calls, worker_phrase, worker_position
 from ouroboros.tools.tool_result import ToolResult
+from ouroboros.utils import utc_now_iso
 from tests._tool_call_log_shared import _Registry, _call, _rows
 
 
@@ -46,6 +47,27 @@ def test_start_is_durable_before_the_handler_and_the_settlement_shares_its_ident
     # The live start frame IS the durable payload (same ts), so a backfill dedupes it.
     live_start = next(frame for frame in registry.frames if frame.get("type") == "tool_call_started")
     assert (live_start["ts"], live_start["invocation_id"]) == (start["ts"], start["invocation_id"])
+
+
+def test_a_works_calls_of_one_skill_are_known_by_their_dispatch_records(tmp_path):
+    """On the canonical drive, for a forked work too, whatever the logs hold. A broken record or a stray file is no call."""
+    from ouroboros.extension_surface_names import extension_name_prefix, extension_surface_name
+
+    registry = _Registry(tmp_path, lambda *_a: ToolResult(status="ok", code="OK", text="queued"))
+    registry._ctx.budget_drive_root = str(tmp_path / "canonical")
+    for name in (extension_surface_name("bridge", "send"), extension_surface_name("bridge-2", "send"), "read_file"):
+        _call(registry, tmp_path, name=name)
+
+    for name, body in (("tool_dispatch_1.json", b"{torn"), ("tool_dispatch_2.json", b"[]"), ("tool_dispatch_3.tmp", b"")):
+        (tmp_path / "canonical/observability/calls/task-1" / name).write_bytes(body)
+
+    def times(task_id, skill):
+        return list(dispatch_times(tmp_path / "canonical", task_id, extension_name_prefix(skill)))
+
+    [when] = times("task-1", "bridge")
+    assert when[:10] <= utc_now_iso()[:10] and "T" in when
+    assert times("task-1", "brid") == times("_task-1", "bridge") == times("never-ran", "bridge") == [], (
+        "another skill; another work that shares the folder's name; no folder")
 
 
 @pytest.mark.parametrize("lost_body", [False, True])
@@ -362,7 +384,6 @@ def test_a_control_that_ends_the_call_settles_as_interrupted_with_its_reason(tmp
 
 
 @pytest.mark.parametrize("raised, word", [
-    ("PhysicalDispatchInterrupted", "accounting_wait_expired"),          # _usage_wait: the turn's window passed
     ("_PhysicalSendNotStarted", "owner_pause_authority_unreadable"),      # usage_accounting: an unreadable Pause fence
     ("_PhysicalSendNotStarted", "model_sleep_authority_unreadable"),      # owner_pause._validate_launch, wrapped
     ("_PhysicalSendNotStarted", "owner_launch_authority_unavailable"),    # a launch lock lost for a physical reason

@@ -192,6 +192,11 @@ class _Operation:
         self.stopped = False
         self.failure: Optional[BaseException] = None
 
+    @property
+    def older_tables(self) -> bool:
+        """Whether the saved parts hold a table's earlier form: their requests repeat as they were saved."""
+        return bool(self.record and self.record["parts"] and not self.record.get("text_format"))
+
     def failed(self, exc: BaseException) -> None:
         """The handler ended in ``exc`` (its ``_report_failure``): unreached waiting parts are not superseded."""
         self.failure = exc
@@ -229,6 +234,8 @@ class _Operation:
                 record = self.record
             elif record.get("bot") and client.bot_id != record["bot"] and _delivered(record):
                 await self._token_changed(None)
+            if not record["parts"] and getattr(client, "native_tables", False):
+                record["text_format"] = 2  # its tables go as Telegram's own, after a restart too
             part = {"n": index, "method": method, "fingerprint": fingerprint, "state": "pending", "attempts": 0}
             if self.replacing is not None:
                 part["replaces"] = self.replacing

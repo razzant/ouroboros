@@ -604,6 +604,10 @@ def test_place_request_shapes_cover_the_owner_journey(client, monkeypatch):
     # ``peer`` belongs to a linked Ouroboros's place only: tests/test_peer_caller_gate.py writes it here.
     assert _declared("PlaceUpdateRequest") == set(change) | set(remove) | {"peer"}
     assert not validate_ingress(remove, update_type)
+    listed = {key: place["owner_accounts"][0][key] for key in ("platform_actor_id", "account_id")}
+    assert _declared("PlaceOwnerAccountRemoval") == set(listed)
+    assert not validate_ingress({"revoke_owner_account": listed}, update_type)
+    assert validate_ingress({"revoke_owner_account": {**listed, "account_id": None}}, update_type)
     removed = client.post(path, json=remove)
     assert removed.status_code == 200, removed.text
     assert [n["text"] for n in removed.json()["place"]["notes"]] == [connect["note"]]

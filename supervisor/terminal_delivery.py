@@ -1257,11 +1257,13 @@ def _receipt_lead(tid: str, outcome: str, *, completed: bool, cause: str, status
     restore = {"text": CANCEL_SOURCE_PHRASES["snapshot_restore"], "code": "cancel.source.snapshot_restore"}
     known = {"text": TASK_CAUSE_PHRASES[cause], "code": f"task.cause.{cause}"} if cause in TASK_CAUSE_PHRASES else None
     settled = str(status or "").strip().lower()
-    status_term = {"status": {"text": OUTCOME_PHASE_HEADLINE["error"], "code": "task.headline.error"}} if settled == "failed" else None
+    # A failed lifecycle is said by its card's word (``terminal_cascade._cascade_root_outcome``); any other status is its own.
+    words = {word.lower(): {"status": {"text": word, "code": f"task.headline.{phase}"}}
+             for phase, word in OUTCOME_PHASE_HEADLINE.items()} if settled == "failed" else {settled: None}
     forms = [[clause("Task {task} completed before the stop (result preserved).", task=tid)]] if completed else [
         [stopped], [stopped, clause("{cause}.", cause=restore["text"], terms={"cause": restore})],
-        [clause("Task {task} was already settled as {status} before the stop (result preserved).", task=tid,
-                status=settled, terms=status_term)]]
+        *([clause("Task {task} was already settled as {status} before the stop (result preserved).", task=tid,
+                  status=word, terms=term)] for word, term in words.items())]
     if cause and not completed:
         forms = [[clause("Task {task} was stopped by the supervisor.", task=tid),
                   clause("{cause}.", cause=TASK_CAUSE_PHRASES.get(cause, cause), terms=known and {"cause": known})]]

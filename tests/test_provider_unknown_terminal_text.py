@@ -42,8 +42,7 @@ def _ctx(tmp_path, accumulated, messages=None):
 
 def _text(accumulated, **over):
     kwargs = {
-        "is_context_overflow": False, "is_transport_wait": True, "waited_sec": 0.0,
-        "interactive": False, "is_deadline_exhausted": False,
+        "is_context_overflow": False, "is_transport_wait": True, "waited_sec": 0.0, "is_deadline_exhausted": False,
     }
     kwargs.update(over)
     return loop_transport.provider_terminal_fallback_text(accumulated, **kwargs)
@@ -75,7 +74,7 @@ class TestTheSourcePredicate:
         )
         assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
         assert loop_transport.UNKNOWN_ATTEMPT_COST_NOTE not in text
-        assert text.startswith("⚠️ The request did not reach the provider; the task waited")
+        assert text.startswith("⚠️ The request did not reach the provider; the work waited")
         assert "Retry when connectivity" not in text and "consciousness" not in text
 
     def test_the_repeat_record_path_is_unchanged(self, tmp_path):
@@ -108,12 +107,9 @@ class TestWhatTheOwnerReads:
         # The generic terminal (the `provider_outcome_unknown_no_resend` no-call
         # rail) used to name neither the wait nor the price.
         generic = _text(unknown, is_transport_wait=False, waited_sec=600.0)
-        assert "The task spent 10.0 min in the provider wait" in generic
+        assert "The work spent 10.0 min in the provider wait" in generic
         assert generic.endswith("Any files written so far are preserved in the workspace.")
         assert loop_transport.UNKNOWN_ATTEMPT_COST_NOTE.strip() in generic
-        # An interactive turn speaks for the turn, not the task.
-        assert "This turn spent 10.0 min in the provider wait" in _text(
-            unknown, is_transport_wait=False, waited_sec=600.0, interactive=True)
         # A zero wait claims none.
         assert "waited" not in _text(unknown, is_transport_wait=False, waited_sec=0.0)
 

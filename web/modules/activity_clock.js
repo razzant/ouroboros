@@ -47,13 +47,75 @@ export function queueClockWords(elapsed, execution = null) {
  * said in), else this viewer's. One fixed English format inside the English line (never the browser's locale, which
  * mixed two languages in one line); the exact UTC instant stays in `datetime`/`title`. Records stay UTC; an
  * unparseable value is shown raw rather than guessed. */
-export function scheduleInstantHtml(value, { timeZone, includeYear = false } = {}) {
+export function scheduleInstantHtml(value, { timeZone, includeYear = false, disambiguate = false } = {}) {
     const raw = String(value || '');
     const parsed = new Date(raw);
     if (!raw || Number.isNaN(parsed.getTime())) return esc(raw);
     // Storage's sentence shape ("16 Oct at 18:10", storage_format.whenLabel), in the given zone.
     const date = parsed.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(includeYear ? { year: 'numeric' } : {}), timeZone });
-    const time = parsed.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone });
+    const clock = parsed.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone });
+    const offset = disambiguate ? repeatedTimeOffset(parsed, timeZone) : '';
+    const time = offset ? `${clock} (${offset})` : clock;
     const exact = parsed.toISOString().replace('.000Z', 'Z');
     return `<time datetime="${esc(exact)}" title="${esc(exact)}">${esc(fmt('{date} at {time}', { date, time }))}</time>`;
+}
+
+// The fractional digits of an ISO instant as the server wrote them («.250000» in «…:00.250000+00:00»); a Date keeps
+// milliseconds only, so the exact boundary is read from the source text. Absent or all zeros is ''.
+const sourceFraction = (raw) => (/\d:\d\d[.,](\d+)\s*(?:Z|[+-]\d\d(?::?\d\d)?)?$/i.exec(raw)?.[1] || '').replace(/0+$/, '');
+
+/** «UTC+2» when the zone's clock shows this instant's wall time twice (it was put back), else ''. */
+function repeatedTimeOffset(instant, timeZone) {
+    const format = new Intl.DateTimeFormat('en-GB', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric',
+        day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+    const at = Math.floor(instant.getTime() / 1000) * 1000;
+    const offset = (moment) => {
+        const wall = Object.fromEntries(format.formatToParts(moment).map((part) => [part.type, Number(part.value)]));
+        return Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second) - moment;
+    };
+    const own = offset(at);
+    // A twin instant exists when the offset of a neighbouring day reads the same wall time back.
+    const twice = [-864e5, 864e5].some((day) => {
+        const other = offset(at + day);
+        return other !== own && offset(at + own - other) === other;
+    });
+    if (!twice) return '';
+    const minutes = Math.abs(own) / 60000, rest = minutes % 60;
+    return `UTC${own < 0 ? '-' : '+'}${Math.floor(minutes / 60)}${rest ? `:${String(rest).padStart(2, '0')}` : ''}`;
+}
+
+/** A recurring schedule's end (`until`, exclusive: nothing starts at or after it) for the owner in ONE zone, the
+ * schedule's own like every time on its row. The end is a boundary, so it never hides its precision: the minute alone
+ * while the seconds and fraction are zero, else the seconds, and the server's fractional digits when it has them
+ * («13:00:00.25»). The exact source text, not a rounded Date, stays in `datetime`/`title`. The year is named when it
+ * differs from today's year in that same zone (so a viewer elsewhere never decides it), never read from the viewer's.
+ * A wall time the zone's clock shows twice also names its offset, since the two are an hour apart. */
+export function scheduleEndHtml(value, { timeZone, now = Date.now() } = {}) {
+    const raw = String(value || '').trim();
+    const parsed = new Date(raw.replace(/([.,]\d{3})\d+/, '$1').replace(',', '.'));  // engines differ past milliseconds
+    if (!raw || Number.isNaN(parsed.getTime())) return esc(String(value || ''));
+    const yearIn = (instant) => instant.toLocaleDateString('en-GB', { year: 'numeric', timeZone });
+    const date = parsed.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(yearIn(parsed) !== yearIn(new Date(now)) ? { year: 'numeric' } : {}), timeZone });
+    const clock = parsed.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone });
+    const fraction = sourceFraction(raw);
+    const offset = repeatedTimeOffset(parsed, timeZone);
+    const time = (fraction ? `${clock}.${fraction}` : clock.endsWith(':00') ? clock.slice(0, -3) : clock)
+        + (offset ? ` (${offset})` : '');
+    return `<time datetime="${esc(raw)}" title="${esc(raw)}">${esc(fmt('{date} at {time}', { date, time }))}</time>`;
+}
+
+// The row decides whether a next run is visible. This formatter keeps cadence, end, next and audit times on their
+// stated clocks: an unnamed bounded cron keeps the server's cadence, with end and next in the viewer's zone.
+export function scheduleTiming(s, { once, recurring, viewerZone }) {
+    const trigger = s.trigger || {};
+    const zone = String(s.timezone || '').trim();
+    const timeZone = zone || viewerZone || undefined;
+    const cadence = once ? `Once on ${scheduleInstantHtml(trigger.run_at, { timeZone })}` : esc(s.cadence || trigger.expr || s.cron || '');
+    const unreadable = s.until_unreadable === true;  // the host could not read the stored end: never «no end»
+    const serverClock = recurring && !unreadable && Boolean(s.until) && !zone;
+    const cadenceZone = zone && zone !== viewerZone ? ` (${esc(zone)})` : serverClock ? ' (server time)' : '';
+    const viewerClock = serverClock ? ' (your time)' : '';
+    const end = !recurring ? '' : unreadable ? ' · until unreadable' : s.until ? ` · until ${scheduleEndHtml(s.until, { timeZone })}${viewerClock}` : ' · no end';
+    const next = s.next_run_at ? scheduleInstantHtml(s.next_run_at, { timeZone, disambiguate: recurring && !unreadable && Boolean(s.until) }) : '';
+    return { zone, timeZone, timing: cadence + cadenceZone + end, next: next && next + viewerClock };
 }

@@ -334,7 +334,7 @@ def test_host_status_phase_mirrors_the_browser_over_the_shared_fixture():
     """S5-03: one status-word family. The same fixture is read by
     ``web/tests/reason_detail.test.js``, so a divergence between the browser's
     severity fold and the host's durable label fails on both sides."""
-    from ouroboros.project_dialogue import completion_status_label, outcome_phase
+    from ouroboros.project_dialogue import _completion_verdict, completion_status_label, outcome_phase
 
     cases = _parity_cases()
     assert len(cases) >= 10
@@ -345,6 +345,10 @@ def test_host_status_phase_mirrors_the_browser_over_the_shared_fixture():
         # The event frame is the other half of the same merge: a record read
         # from the task_done event alone must resolve identically.
         assert outcome_phase({}, record) == case["phase"], case["name"]
+        # Stopped always says why, unless a person stopped it: a cut-off never loses its cause with the red.
+        persons_stop = (record.get("status") in {"cancelled", "cancel_requested"}
+                        or record.get("reason_code") == "owner_requested_finalization")
+        assert case["phase"] != "cancelled" or persons_stop or _completion_verdict(record, {}), case["name"]
 
 
 def test_host_status_phase_folds_the_legacy_partial_result_status_to_a_warning():
@@ -614,7 +618,7 @@ def test_terminal_row_reports_the_depth_request_only_when_one_exists(tmp_path):
 
 
 def test_a_host_salvage_row_is_never_a_bare_headline_and_reason(tmp_path):
-    """Owner item I26: the blank Failed card over applied work.
+    """Owner item I26: a blank ending over applied work.
 
     ``result`` ALREADY held the salvaged text, so the row had the bytes and
     published only a headline plus a reason code. The row now labels those
@@ -640,7 +644,7 @@ def test_a_host_salvage_row_is_never_a_bare_headline_and_reason(tmp_path):
         for line in dialogue_test.log_text(tmp_path / "logs" / "chat.jsonl").splitlines()
         if line.strip()
     )
-    assert row["outcome"] == "Failed"
+    assert row["outcome"] == "Stopped"
     assert (
         f"{SALVAGE_EXCERPT_LABEL}: Applied Rewrote the atlas builder and reran the suite."
         in row["text"]

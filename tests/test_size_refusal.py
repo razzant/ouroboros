@@ -1149,6 +1149,28 @@ def test_returned_body_counts_read_the_same_size_statement_as_the_loop():
     assert row["provider_counts"] == {"input": 90000, "input_given": "stated", "window": 80000}
 
 
+@pytest.mark.parametrize("extra,source,cause,has_counts", [
+    ({"nativeCompaction": {"trigger": "auto", "preTokens": 190000}}, "claude", "context_overflow", True),
+    ({}, "claude", "context_overflow", True),
+    ({}, "claude", "unknown", False),
+    ({}, "codex", "context_overflow", False),
+], ids=["compacted", "outgrown", "other-incomplete", "other-source"])
+def test_a_returned_claude_size_refusal_is_bound_to_its_observed_send(extra, source, cause, has_counts):
+    capture = _capture(provider="claudexor")
+    result = {"outcome": "incomplete", "message": None, "route": {"source": source}, "problem": {
+        "code": "context_overflow" if cause == "context_overflow" else "provider_incomplete",
+        "message": "No model reply returned.", "context": {**extra, "failure": {"cause": cause}},
+    }}
+    row = sr.response_counts(capture, result)
+    if not has_counts:
+        assert row is None
+        return
+    assert row["physical_attempt_id"] == capture.attempt_id and row["host"]["input"] == 1500
+    assert not row["provider_counts"]  # pre-compaction usage is not the provider's rejected window or input count
+    assert sr.response_counts(_capture(provider="claudexor", state="released"), result) is None
+    assert sr.response_counts(capture, {**result, "modelMismatch": {"requested": "a", "observed": "b"}}) is None
+
+
 @pytest.mark.parametrize("n", [0, 140_001])
 def test_typed_input_without_a_token_limit_is_display_only(n):
     inner = {"error": {"type": "invalid_request_error", "message": f"Input too long: {n} input tokens, limit is 120000 for this model"}}

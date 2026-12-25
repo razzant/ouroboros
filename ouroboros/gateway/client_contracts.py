@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.delegate_custody_usage import CostCustody
 from ouroboros.cost_projection import CostPresentation
+from ouroboros.gateway.model_route_contracts import WebSearchSource
 from ouroboros.gateway.peer_contracts import PeerLinkView
 from ouroboros.gateway.reference_contracts import HostNotice
 from ouroboros.gateway.work_contracts import (  # the owner's model and tier choices live with the routes they name
@@ -273,6 +274,7 @@ class SettingsSaveRequest(TypedDict, total=False):
     recipient_confirmation: RecipientConfirmation
     undo: Dict[str, str]
     role_options: Literal["fallback"]  # positional map entries only, with the chain's read tokens
+    websearch_confirmation_token: str  # the preview's token: the owner confirms who a skill's web search sends to
 
 
 class SettingsChange(TypedDict, total=False):
@@ -314,6 +316,7 @@ class SettingsReadResponse(TypedDict, total=False):
     ``...``) and ``_meta``. Sending a masked value back means "unchanged"; ``""`` clears."""
 
     _meta: _contracts.SettingsMeta
+    websearch_sources: List[WebSearchSource]  # skills Settings can offer as the web search Source, the saved one always
 
 
 class _MainMemoryBudgetCounts(TypedDict, total=False):
@@ -564,6 +567,7 @@ class OwnerSafetyModelRequest(TypedDict):
 
 class OwnerSafetyModelResponse(SettingsReceipt):
     ok: bool
+    warnings: NotRequired[List[str]]  # the review pool's, as in ``SettingsSaveResponse``
 
 
 class OwnerEnabledRequest(TypedDict):
@@ -605,6 +609,7 @@ class RecentWake(_RecentWakeIdentity):
     rounds: NotRequired[Optional[int]]
     checks: List[RecentWakeCheck]
     said_owner: NotRequired[bool]
+    spoke_elsewhere: NotRequired[bool]  # a quiet wake that answered someone in another place: never labelled "no message"
     accounted_upper_bound_usd: NotRequired[Optional[float]]
     accounted_upper_bound_usd_with_children: NotRequired[Optional[float]]
     cost_presentation: NotRequired[Optional[CostPresentation]]
@@ -815,6 +820,13 @@ class PlaceOwnerAccountRequest(TypedDict):
     account_id: NotRequired[str]
 
 
+class PlaceOwnerAccountRemoval(TypedDict):
+    """One listed confirmation: send the account_id the place lists it with; omitted, the place's account."""
+
+    platform_actor_id: str
+    account_id: NotRequired[str]
+
+
 class PlaceUpdateRequest(TypedDict, total=False):
     """Atomic owner choices. Send a nonempty body; expected_revision compares before writing."""
 
@@ -825,7 +837,7 @@ class PlaceUpdateRequest(TypedDict, total=False):
     working_folder: str
     model: str
     confirm_owner_account: PlaceOwnerAccountRequest
-    revoke_owner_account: str
+    revoke_owner_account: Union[str, PlaceOwnerAccountRemoval]  # a bare id: its confirmation for the place's account
     peer: Dict[str, bool]  # a linked Ouroboros's {mine, may_start}: my human's door only
     circle_id: str  # "" takes it out of its circle
     description: str  # "" clears it
@@ -1089,6 +1101,7 @@ class ScheduleUpsertRequest(TypedDict, total=False):
     description: str
     enabled: bool  # default true
     timezone: str  # an IANA name
+    until: str  # cron: the exclusive end, an ISO 8601 instant with its UTC offset; omitted keeps it, "" is no end
     trigger: Required[ScheduleTriggerRequest]
     task: ScheduleTaskTemplate
     reason: str
@@ -1103,6 +1116,7 @@ class ScheduleActionRequest(TypedDict):
     expected_hold_id: NotRequired[str]
     relation: NotRequired[str]
     expected_assignment_revision: NotRequired[str]  # required for make_owner; echo the listed definition's revision
+    history_only: NotRequired[bool]  # Restore to Finished or release the exact hold on ended history
 
 
 # `accept_unknown` returns the opaque IDs of the refusal's `acceptable_unknown`, never reconstructed ones;

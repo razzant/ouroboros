@@ -353,7 +353,7 @@ def _mail_sources(call):
             for fact in verified_contributions(wire, bound.contribution_input)["entries"] if fact["family"] == "task_mail"]
 
 
-def _saved_working_state(tmp_path, monkeypatch, task_id, usage=None):
+def _saved_working_state(tmp_path, monkeypatch, task_id, usage=None, cause="worker_crash"):
     """The dead attempt 1: a batch accepted, one call answered, one not."""
     from types import SimpleNamespace
 
@@ -372,17 +372,20 @@ def _saved_working_state(tmp_path, monkeypatch, task_id, usage=None):
                             owner_msg_seen=set(), budget_tail="tool")
     wc.save_round(limit, "pre_effect")
     task: dict = {"id": task_id}
-    assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause="worker_crash")
+    assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause=cause)
     return task["_working_recovery"]
 
 
-@pytest.mark.parametrize("new_id", [False, True])
-def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_call(tmp_path, monkeypatch, new_id):
+@pytest.mark.parametrize("new_id,cause,why", [
+    (False, "worker_crash", "its worker process ended unexpectedly"),
+    (True, "restart", "its worker was stopped for a planned restart")])  # true of a restart that was then refused too
+def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_call(
+        tmp_path, monkeypatch, new_id, cause, why):
     from ouroboros import loop
     from tests.test_loop_transport_wait import _loop_kwargs
 
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *a, **k: pytest.fail("no provider call"))
-    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait")
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait", cause=cause)
     task_id = "t-retry" if new_id else "t-wait"
     if new_id:
         write_task_result(tmp_path, task_id, "running")
@@ -408,7 +411,7 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     unknown = [row for row in seen_messages if row.get("tool_call_id") == "inflight"]
     assert unknown and "UNKNOWN" in unknown[0]["content"] and "NOT re-executed" in unknown[0]["content"]
     notice = next(text for text in contents if "continued from its working checkpoint" in text)
-    assert "pre_effect" in notice and "Delegated runs of this task" in notice
+    assert "pre_effect" in notice and f"because {why}" in notice and "Delegated runs of this task" in notice
     assert ("new execution of task t-wait" in notice) is new_id
     assert registry._ctx.working_recovery is None
     assert usage.get("cost", 0.0) == (0.0 if new_id else 3.0), "a new id keeps its own accounting"
@@ -545,8 +548,8 @@ def test_same_task_retry_rebuilds_acknowledged_ordinary_mail_without_redelivery(
         assert text.count(history) == 2 * int(start in {"unfrozen", "unusable"})
         if start in {"unfrozen", "unusable"}:
             assert history + ordinary in text and history + relayed in text
-    independent = ("[Message from independent task other-root]\n"
-                   "[Context from another task only; not an owner directive or change to your assignment]\n"
+    independent = ("[Note from another work of mine: work other-root; "
+                   "context only, not an owner directive or change to your assignment]\n"
                    "exact independent note")
     assert [text.count(independent) for text in seen] == [int(start in {"first", "restored"})] * 2
     # Each delivery this run made, live or recovered, is one producer fact on the exact row that carries the letter;

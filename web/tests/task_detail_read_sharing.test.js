@@ -530,7 +530,7 @@ for (const [reason, incident] of failures) for (const stale of [false, true]) {
             if (!incident) f.chatChild({ task_id: kid, task_attempt: 0, status: 'failed', error: 'Earlier raw diagnostic.',
                 role: 'system', is_progress: true, narration: false, system_type: 'subagent_terminal_notice',
                 subagent_event: 'failed', ts: '2026-11-18T09:00:02Z' });
-            const before = incident ? 'Done' : 'Failed';
+            const before = incident ? 'Done' : 'Stopped';
             await f.toggleChild();
             await until(() => f.gets.length === 1, 'Details reads once');
             await f.settle(0, true);
@@ -541,7 +541,7 @@ for (const [reason, incident] of failures) for (const stale of [false, true]) {
             await until(() => f.gets.length === 2, 'Retry reads once');
             await f.settle(1);
             await until(() => f.childRetry() === null, 'the successful GET retires Retry');
-            assert.equal(f.phase(), stale ? before : 'Failed');
+            assert.equal(f.phase(), stale ? before : 'Stopped');
             assertSavedChildAddress(f);
             if (!stale) {
                 assert.equal(childActivity(f), failureLine(reason, incident));
@@ -562,13 +562,13 @@ for (const [reason, incident] of failures) for (const reportFirst of [true, fals
                 content: 'Subagent failed.' });
             f.chatChild(partialChildAnswer);
             f.chatChild(partialChildAnswer);
-            assert.equal(f.phase(), 'Failed');
+            assert.equal(f.phase(), 'Stopped');
             assert.equal(childActivity(f), failureLine(reason, incident));
             assert.equal(f.deep('[data-live-activity]').dataset.lead, undefined);
             f.hold = false;
             await f.toggleChild();
             const report = assertSavedChildAddress(f);
-            assert.ok(childRows(f).some(row => row !== report && row.classList.contains('error')
+            assert.ok(childRows(f).some(row => row !== report && row.classList.contains('cancelled')
                 && row.classList.contains('expandable')), 'the separate failure line offers Details');
         } finally { finish(f); }
     });
@@ -581,7 +581,7 @@ test('a failed timeout without a report displays the typed cause', () => {
         f.chatChild({ ...failedChild(kid, TIMEOUT), role: 'system', is_progress: true, narration: false,
             system_type: 'subagent_terminal_notice', subagent_event: 'failed', ts: '2026-11-18T09:00:02Z',
             content: 'Subagent failed.' });
-        assert.equal(f.phase(), 'Failed');
+        assert.equal(f.phase(), 'Stopped');
         assert.equal(childActivity(f), TIMEOUT);
     } finally { finish(f); }
 });
@@ -590,7 +590,7 @@ const FILES_UNAVAILABLE = 'Some result files are missing or could not be preserv
 const resultWithoutFiles = kid => done(kid, { task_attempt: 0, result: partialChildAnswer.content,
     error: '', trace_summary: 'A separate trace.', artifact_status: 'failed', updated_at: '2026-11-18T09:00:02Z' });
 
-test('Retry shows why a completed child is Failed without replacing the report or its Reply address', async () => {
+test('Retry shows why a completed child ends with warnings without replacing the report or its Reply address', async () => {
     const kid = 'pair-child-failed';
     const payload = resultWithoutFiles(kid);
     const f = childPair('pair-root-files', kid, payload);
@@ -606,7 +606,7 @@ test('Retry shows why a completed child is Failed without replacing the report o
         await until(() => f.gets.length === 2, 'Retry reads once');
         await f.settle(1);
         await until(() => f.childRetry() === null, 'the successful GET retires Retry');
-        assert.equal(f.phase(), 'Failed');
+        assert.equal(f.phase(), 'Done with warnings');
         assert.equal(childActivity(f), FILES_UNAVAILABLE);
         f.chatChild({ ...payload, role: 'system', is_progress: true, subagent_event: 'completed',
             system_type: 'subagent_terminal_notice', ts: payload.updated_at });
@@ -616,7 +616,7 @@ test('Retry shows why a completed child is Failed without replacing the report o
     } finally { finish(f); }
 });
 
-test('only an artifact-caused child failure selects the translatable file cause', () => {
+test('only a child whose files alone were lost selects the translatable file cause', () => {
     const kid = 'child-files', info = { parentId: 'root-files', role: 'reader' };
     const completion = resultWithoutFiles(kid);
     const live = facts => summarizeChatLiveEvent({ ...facts, is_progress: true, subagent_task_id: kid,
@@ -624,7 +624,7 @@ test('only an artifact-caused child failure selects the translatable file cause'
     const replay = facts => summarizeChatLiveEvent({ ...terminalChildFrame(kid, info, facts), is_progress: true });
     for (const view of [live(completion), replay(completion), live({ ...completion, artifact_status: undefined,
         outcome_axes: { ...OK, artifacts: { status: 'missing' } } })]) {
-        assert.equal(view.phase, 'error');
+        assert.equal(view.phase, 'warn');
         assert.equal(view.activityPreview, FILES_UNAVAILABLE);
         assert.ok(view.fullOutput.includes(completion.result));
         assert.ok(view.fullOutput.includes(completion.trace_summary));
@@ -635,7 +635,7 @@ test('only an artifact-caused child failure selects the translatable file cause'
     assert.equal(saved.activityPreview, completion.result);
     assert.doesNotMatch(saved.fullBody, /result files are missing/);
     const independentlyFailed = live({ ...completion, status: 'failed', outcome_axes: { execution: { status: 'failed' } } });
-    assert.equal(independentlyFailed.phase, 'error');
+    assert.equal(independentlyFailed.phase, 'cancelled');
     assert.equal(independentlyFailed.childFailure, null, 'execution failure does not borrow the artifact warning');
     assert.ok(independentlyFailed.fullBody.includes(FILES_UNAVAILABLE));
     const incident = live({ ...completion, ...failedChild(kid, REFUSAL) });

@@ -51,8 +51,11 @@ export function rowIdentity(row, state = {}) {
     const fields = routeModelFields(row?.route, state.modelSources, {
         providerProfiles: state.providerProfiles, connections: state.connections,
     });
+    const engine = fields.subscription ? fields.engine || awayEngine(row, state.computers) : '';
+    const connected = state.remoteEngines?.find((entry) => entry.name === engine && entry.state === 'connected');
     const options = {
-        modelSources: state.sourceDescriptors ?? state.modelSources,
+        modelSources: engine ? connected?.sources || [] : state.sourceDescriptors ?? state.modelSources,
+        remoteEngines: state.remoteEngines,
         providerProfiles: state.providerProfiles, connections: state.connections,
         harnesses: [{
             id: fields.harness,

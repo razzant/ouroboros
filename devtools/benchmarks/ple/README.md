@@ -41,7 +41,8 @@ registered built-in, so no local file, data, memory, shell, web, messaging or
 review-request tool can read the trial's serving settings. Helpers scheduled by
 the task inherit that contract, and the bundled skills that register tools are
 turned off before admission. Safety and required result review are host organs
-of the runtime and still run.
+of the runtime and still run; the reviewer is a packet seat, so it opens no file
+there either.
 
 The root's admission sets `review_answer`, so the required result review has the
 final answer to review on every trial. That review reads the task's recorded

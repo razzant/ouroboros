@@ -1,4 +1,5 @@
-"""Private Darwin ABI: a process's kernel birth record and a folder's kept spelling, read without a subprocess.
+"""Private Darwin ABI: a process's kernel birth record, a folder's kept spelling, and the power requests
+``stay_awake.py`` makes, all without a subprocess.
 
 ``sysctl({CTL_KERN, KERN_PROC, KERN_PROC_PID, pid})`` fills one LP64
 ``struct kinfo_proc`` (648 bytes on arm64 and x86_64). ``kp_proc.p_starttime``
@@ -65,6 +66,12 @@ def kernel_birth(pid: int) -> tuple[int, int, bool] | None:
     if echoed_pid != pid or sec <= 0 or not 0 <= usec < 1_000_000:
         return None
     return sec, usec, raw[36] == _SZOMB
+
+
+def start_token(pid: int) -> str:
+    """The kernel start of ``pid`` as the birth token ``process_identity`` validates; ``""`` where ``kernel_birth`` is None."""
+    birth = kernel_birth(pid)
+    return f"darwin-start:{birth[0]}.{birth[1]:06d}" if birth else ""
 
 
 def local_boot_witness(nonce: str, *paths) -> tuple[str, str] | None:
@@ -154,3 +161,61 @@ def wait_child_status(pid: int, *, nohang: bool) -> tuple[int, int]:
             continue
         raise OSError(code, os.strerror(code))
     return info.pid, ((info.status & 0xFF) << 8 if info.code == 1 else info.status)
+
+
+@functools.lru_cache(maxsize=1)
+def _power():
+    """CoreFoundation and IOKit with the signatures used here (IOPMLib.h, IOPowerSources.h, IOPSKeys.h)."""
+    import ctypes
+
+    frameworks = "/System/Library/Frameworks/{0}.framework/{0}"
+    cf, io = (ctypes.CDLL(frameworks.format(name)) for name in ("CoreFoundation", "IOKit"))
+    ref, u32 = ctypes.c_void_p, ctypes.c_uint32
+    for library, name, result, arguments in (
+        (cf, "CFStringCreateWithCString", ref, (ref, ctypes.c_char_p, u32)),
+        (cf, "CFEqual", ctypes.c_ubyte, (ref, ref)),
+        (cf, "CFRelease", None, (ref,)),
+        (io, "IOPMAssertionCreateWithDescription", ctypes.c_int,
+         (ref, ref, ref, ref, ref, ctypes.c_double, ref, ctypes.POINTER(u32))),
+        (io, "IOPMAssertionRelease", ctypes.c_int, (u32,)),
+        (io, "IOPSCopyPowerSourcesInfo", ref, ()),
+        (io, "IOPSGetProvidingPowerSourceType", ref, (ref,)),
+    ):
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, arguments
+    return cf, io
+
+
+def _cf_text(value: str):
+    return _power()[0].CFStringCreateWithCString(None, value.encode("utf-8"), 0x08000100)  # kCFStringEncodingUTF8
+
+
+def hold_idle_sleep(name: str, seconds: float):
+    """Ask macOS not to idle-sleep the system for ``seconds``; the call that withdraws it. The display may sleep."""
+    import ctypes
+
+    cf, io = _power()
+    held, texts = ctypes.c_uint32(), [_cf_text(value) for value in ("PreventUserIdleSystemSleep", name, "TimeoutActionRelease")]
+    try:
+        code = io.IOPMAssertionCreateWithDescription(texts[0], texts[1], None, None, None, float(seconds), texts[2],
+                                                     ctypes.byref(held))
+    finally:
+        for text in texts:
+            cf.CFRelease(text)
+    if code != 0:  # kIOReturnSuccess
+        raise OSError(f"IOPMAssertionCreateWithDescription answered {code:#x}")
+    return lambda: io.IOPMAssertionRelease(held)  # already gone after ``seconds``: its refusal changes nothing
+
+
+def on_mains() -> bool | None:
+    """Whether macOS now draws from the power adapter (a desktop always does); None when it does not say."""
+    cf, io = _power()
+    if not (info := io.IOPSCopyPowerSourcesInfo()):
+        return None
+    mains = _cf_text("AC Power")
+    try:
+        source = io.IOPSGetProvidingPowerSourceType(info)
+        return bool(cf.CFEqual(source, mains)) if source else None
+    finally:
+        cf.CFRelease(mains)
+        cf.CFRelease(info)

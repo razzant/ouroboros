@@ -631,7 +631,7 @@ def completion_notice(record: dict) -> dict:
     execution, objective = axes.get("execution") or {}, axes.get("objective") or {}
     delivery = record.get("terminal_delivery") or {}
     detail = dialogue._join_cause_clauses([
-        dialogue._completion_verdict(record, {}, include_review_details=False),
+        dialogue._completion_verdict(record, {}, include_review_details=False, leftover_files=False),
         dialogue.terminal_delivery_clause(delivery),
     ])
     full, phase = dialogue._completion_verdict(record, {}), dialogue.outcome_phase(record, {})
@@ -759,14 +759,15 @@ def completion_event_view(root: Any, event: dict, record: dict, *, receipts=None
 
 def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dict | None = None,
                  sent_to: dict | None = None) -> dict:
-    from ouroboros import project_dialogue as dialogue
-    from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT
+    from ouroboros import outcome_ending, project_dialogue as dialogue
+    from ouroboros.delivery_facts import silence_facts, told_nobody
+    from ouroboros.project_completion_facts import ANSWER_DELIVERY_UNCONFIRMED, ANSWER_SENT, completed_tool_metrics, recorded_task_name
     from ouroboros.project_facts import resolve_project_id
     from ouroboros.project_naming import summary_name_word
-    from ouroboros.task_finalization import quiet_finish, schedule_report_fields, work_label
+    from ouroboros.task_finalization import schedule_report_fields, work_label
 
     report = schedule_report_fields(row)
-    quiet = quiet_finish(row)
+    silence = silence_facts(row)
     lineage = _lineage(tid, row)
     is_root = lineage["is_root_task"]
     role = str(row.get("role") or ("root" if is_root else "child"))
@@ -812,11 +813,9 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         dialogue._completion_verdict(row, event),
         dialogue.terminal_delivery_clause(delivery),
     ])
-    from ouroboros.project_completion_facts import completed_tool_metrics, recorded_task_name
-
     notice = completion_notice({**event, **row, "terminal_delivery": delivery})
-    excerpt = "" if quiet else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
-    text = dialogue.QUIET_RUN_HEADLINE if quiet and phase == "done" else " ".join(filter(None, (text, verdict, excerpt)))
+    excerpt = "" if silence["quiet_effective"] else dialogue._completion_excerpt(row, chat_id=chat_id, salvage_only=True)
+    text = dialogue.QUIET_RUN_HEADLINE if phase == "done" and told_nobody(row) else " ".join(filter(None, (text, verdict, excerpt)))
     from ouroboros.dialogue_provenance import presence_provenance_fields
     from ouroboros.project_placement import had_main_delivery
     from ouroboros.subagent_messages import initiator_meta
@@ -836,7 +835,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         **({"main_message_sent": True} if had_main_delivery(row) else {}),
         "delegation_role": str(row.get("delegation_role") or ""), "role": role,
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
-        "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
+        "wake_silent": row.get("wake_silent") is True, **silence,
         **({} if is_root else completed_tool_metrics(row)),
         **recorded_task_name(row),
         **{key: row[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
@@ -851,6 +850,7 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         if "result" in row else row.get("_result_text_present") is True,
         "terminal_origin": str(row.get("terminal_origin") or ""),
         **{key: dict(row[key]) for key in ("cancel_origin", "finalization_recovery", "review_overrides") if isinstance(row.get(key), dict) and row[key]},
+        **outcome_ending.accepted_wrap_up(row),
         "result_ref": {"kind": "task_result", "task_id": tid, "reader": "get_task_result"}, "text": text, **work_label(row),
         **({"reason_detail": verdict} if verdict else {}),
         "completion_notice": notice,

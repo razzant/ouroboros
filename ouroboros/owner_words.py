@@ -17,23 +17,24 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from ouroboros.answer_facts import (
     AFTER_ANSWER, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, OWNER_CARD_INPUT, OWNER_PRESS, accepted_answer_stamp, answer_input_view,
     answer_limits_text, answered_card, answered_card_reply, answered_card_source,
-    card_input, card_reference, card_reference_view, carried_form_reading, entry_unrecorded, flat_answer_view,
+    card_input, card_reference, card_reference_view, carried_form_reading, flat_answer_view,
     fuller_reading, has_living_card, is_answered_card, is_card_input_row as _card_input_row, preferred_form_reading, press_record,
     qualify_reconstructed_card_reference, retained_card_input, retained_reads_more,
     row_source, same_form_citation as _same_form_citation, selected_card_reading, submitted_fields_line,
     unrecorded_entry_input, unrecorded_form_key, with_answer_limits, word_spans,
 )
-from ouroboros.chat_references import _same_selection as _same_selection, accepted_work_card, reply_target as reply_target, selected_reply_target
+from ouroboros.chat_references import accepted_work_card, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
-from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, REPLY_ADDRESS, REPLY_FACTS,
-                                                  WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, reply_context,
-                                                  unconfirmed_words)
+from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, PEER_BODY_POINTER, REPLY_ADDRESS, REPLY_FACTS,
+                                                  WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, named_parts, reply_context,
+                                                  same_passage, unconfirmed_words, _carried_selection, _reply_bodies, _reply_body_key)
 from ouroboros.store import StoreError
 from ouroboros.owner_source import (
     conflicting_living_card_alias, exact_twin_mail_kind, held_twin, list_safety_reading, original_owner_ts, safety_addressed_reading,
     read_held_answer, safety_reading_id, same_answer_submission, same_corpus_answer, WORD_CLOCK_FIELDS, word_clock_facts,
     place_source_rows,
 )
+from ouroboros.owner_citation import cited_owner_basis as cited_owner_basis
 from ouroboros.owner_source import same_corpus_source as _same_corpus_source
 
 log = logging.getLogger(__name__)
@@ -169,33 +170,12 @@ def _held_origin(ref: Mapping[str, Any], held: Any) -> Mapping[str, Any] | None:
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
-def _reply_body_key(address: Any, view: Any = None, author: Any = None) -> tuple:
-    """A stored row can supply a whole-row notice and a distinct authored body (or no readable body)."""
-    return str(address or ""), str(view or ""), str(author or "author not recorded") if view else ""
-
-
-def _reply_bodies(rows: List[Dict[str, Any]]) -> dict:
-    return {_reply_body_key(row["ref"], row.get("reply_view"), row.get("author")): row
-            for row in rows if row["source"] == REPLY_TARGET}
-
-
-def _carried_selection(citation: Any, bodies: dict, *, attachments: bool = False) -> dict:
-    """Rejoin one reply's citation to its by-value source view, never to an ordinary Reply's display."""
-    citation = _mapping(citation)
-    if not (address := citation.get("address")):
-        return {}
-    # An older field did not distinguish the target's views; never infer authored words from that row.
-    author, view = citation.get("author") or "", citation.get("reply_view")
-    body = bodies.get(_reply_body_key(address, view, author), {}) if view else {}
-    return {"address": address, "author": author, "excerpt": citation.get("excerpt"), "text": body.get("text", ""),
-            **({"attachments": body["attachments"]} if attachments and body.get("attachments") else {})}
-
-
 def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_reading=None) -> List[Dict[str, Any]]:
     """Drop empty rows and repeats: by compatible reference, else normalized words, time and any unrecorded form data.
     Two "yes" under different stamps stay two (P1). The first carrier and date stand; a twin can supply missing files.
     Reply targets repeat by address and view; a whole twin can supply its proved author with the proof. Only a stored
     list's own order can name a pair (``task_governing_words``), never an adjacency created by a merge."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.project_dialogue import _text_sha256
 
     hashes: Dict[str, dict] = {}
@@ -233,6 +213,7 @@ def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_readin
             kept.append(seen.setdefault(key, row))
             continue
         first = seen[key]
+        peer_reply.enrich_target(first, row)
         if not digest and conflicting_living_card_alias(first, row):
             kept.append(row)  # a second reading contradicting this unproved alias keeps its own card facts
             continue
@@ -257,7 +238,7 @@ def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_readin
             # Two carriers of the same reply can differ only in whether they could read the original.
             if (row["ref"] and row["text"] == first["text"] and prior.get("reply_view") == "unread"
                     and citation.get("reply_view") == "authored" and citation.get("address") and citation.get("excerpt")
-                    and _same_selection(prior, citation)):
+                    and same_passage(prior, citation)):
                 first["reply_citation"] = citation
         if row.get("attachments") and not first.get("attachments"):
             first["attachments"] = row["attachments"]
@@ -422,6 +403,7 @@ def _words_rows(item: Mapping[str, Any], *, carrier: str, task_id: str, content:
     """One corpus item's rows: its words verbatim (images by reference), a press without words as the host's record
     of the act (``answer_facts.press_record``), under its typed identity (``row_ref``) and its time (``_item_time``),
     then the message they reply to, under that message's own author. An explicit empty field record stays distinct from absence."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.dialogue_provenance import PROGRAM_REPLY_SOURCES
     from ouroboros.review_evidence_sections import _owner_content_projection
 
@@ -444,7 +426,8 @@ def _words_rows(item: Mapping[str, Any], *, carrier: str, task_id: str, content:
                                   or not (is_answered_card(target) or target.get("card_id"))):
         replied = _row(target.get("text"), source=REPLY_TARGET, carrier=carrier, task_id=task_id,
                        ref=target["address"], author=target.get("author") or "author not recorded",
-                       attachments=target.get("attachments")) | {key: kept[key] for key, kept in ((AUTHORED_SOURCE, target), (CARD_FACTS, item)) if kept.get(key)}
+                       attachments=target.get("attachments")) | peer_reply.context_facts(target) | {
+                           key: kept[key] for key, kept in ((AUTHORED_SOURCE, target), (CARD_FACTS, item)) if kept.get(key)}
         if target.get("excerpt"):  # each reply selects its own words; the associated source body can be shared
             replied["reply_view"] = "authored" if replied["text"] else "unread"
             rows[0]["reply_citation"] = {"address": target["address"], "author": target.get("author") or "",
@@ -710,88 +693,6 @@ def place_confirmed_words(confirmed: bool, text: Any, message: Any) -> str:
     return words if confirmed is True and words.strip() and not forwarded_message(message) else ""
 
 
-def _my_post(ctx: Any, item: Mapping[str, Any]) -> bool:
-    """A confirmed place row whose provider identity my send receipts now name: my own echo, never my human's."""
-    identity = (str(item.get("conversation_id") or ""), str(item.get("message_id") or ""))
-    if not all(identity) or not getattr(ctx, "drive_root", None):
-        return False
-    from ouroboros.own_sends import sent_identities
-    from ouroboros.tool_access import canonical_data_root
-
-    return identity in sent_identities(canonical_data_root(ctx))
-
-
-def cited_owner_basis(ctx: Any, owner_words: Any, *, call_speech: bool = False,
-                      select_press: Any = None, press_only: bool = False) -> Tuple[Dict[str, Any] | None, str]:
-    """``(basis, error)`` for words a run cites as my human's order for the work it starts.
-
-    Verify only provenance: ``quote_in`` matches exact words (emphasis aside) inside one owner message that
-    reached THIS run. Keep it whole with its source, ``basis: cited`` and the selected span in ``cited``.
-    Accept owner-door ``OWNER_WORD_SOURCES`` or a confirmed place account (``place_owner``; never forwarded,
-    unauthenticated or our own echo per ``_my_post`` at citation time). A wordless choice can cite the whole
-    pressed label: carry the card and act together, never attribute the label to the owner. Keep any later limits.
-    The citing mind judges applicability. No citation: ``(None, "")``, my work. No match: refusal, no start.
-    ``select_press`` resolves matching presses to ``(match, error)``; ``press_only`` excludes prose.
-    The owner's decision of 11 November 2026 admits their own call speech only for a model choice:
-    its caller opts in with ``call_speech`` and carries the returned ``live_call`` span only on the lead,
-    never as the new work's owner corpus (the caption rules of 7 November otherwise stand)."""
-    from ouroboros.chronicle_quotes import quote_in
-    from ouroboros.owner_held_state import post_answer_context
-
-    wanted = str(owner_words or "").strip()
-    if not wanted:
-        return None, ""
-    for row in () if press_only else directive_owner_rows(ctx):  # owner-door rows that reached this run (never a reply target's words)
-        fact = _mapping(row.get("answer_input"))
-        if row["source"] in OWNER_WORD_SOURCES and quote_in(wanted, word_spans(row["text"], fact)):
-            if row["source"] == "owner_quiz_answer" or fact.get("quiz_id") or fact.get("card_id"):
-                for item, _, ref, _ in _dated_directives(ctx):
-                    if (item["source"] == row["source"] and item.get("content") == row["text"]
-                            and (ref or row_ref(item)) == row["ref"] and item.get("row_sha256") == row.get("row_sha256")
-                            and all(not fact.get(key) or fact[key] == item.get(key) for key in ("quiz_id", "source_task_id"))):
-                        return with_answer_limits({**accepted_answer_stamp(row, retained=True), **item, "cited": wanted,
-                                                   "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
-            return {"source": row["source"], "content": row["text"], "cited": wanted, "basis": CITED, "carried": True,
-                    **({"msg_id": row["ref"]} if row.get("ref") else {}), **copy_facts(row, cited=True)}, ""
-    presses = []
-    for item, _, _, _ in _dated_directives(ctx):
-        if (item["source"] != OWNER_PRESS or not isinstance(item.get("content"), str)
-                or entry_unrecorded(OWNER_PRESS, item.get("reply_to"))):
-            continue
-        # A quiz bubble has the host's one-based display prefix. A living action's label is already whole.
-        if item.get("quiz_id") or is_answered_card(item.get("reply_to")):
-            number, sep, label = item["content"].partition(". ")
-            if not sep or not number.isascii() or not number.isdecimal() or number.startswith("0"):
-                continue
-        else:
-            label = _mapping(item.get("reply_to")).get("pressed_label")
-        if isinstance(label, str) and wanted == label.strip():
-            presses.append((item, label))
-            if not select_press:
-                break
-    match, error = select_press(presses) if select_press else (presses[0] if presses else None, "")
-    if error or (press_only and not match):
-        return None, error or "owner_choice has no held press of the complete label in owner_words."
-    if match:
-        item, label = match
-        return with_answer_limits({**item, "cited": label, "basis": CITED, "carried": True}, post_answer_context(ctx)), ""
-    for item in getattr(ctx, "_owner_directives", None) or []:  # confirmed place events, with what they replied to
-        if (isinstance(item, dict) and item.get("source") == PLACE_CONFIRMED
-                and quote_in(wanted, str(item.get("content") or "")) and not _my_post(ctx, item)):
-            return {"source": "place_owner", "content": str(item.get("content") or ""), "cited": wanted, "basis": CITED,
-                    "carried": True, **{key: item[key] for key in ("msg_id", "reply_to") if item.get(key)}}, ""
-    # Only the own-call owner-caption branch records live_call directives; heard speech and
-    # Presence calls do not. A model choice may cite it without granting authority to the work.
-    for item in (getattr(ctx, "_owner_directives", None) or []) if call_speech else ():
-        if (isinstance(item, dict) and item.get("source") == "live_call"
-                and quote_in(wanted, str(item.get("content") or ""))):
-            return {"source": "live_call", "cited": wanted,
-                    **({"msg_id": item["msg_id"]} if item.get("msg_id") else {})}, ""
-    return None, ("owner_words were not found verbatim in any message of your human that reached this run (their "
-                  "confirmed account, not forwarded). Copy their exact words or the complete label they pressed, or "
-                  "omit owner_words to start the work as your own.")
-
-
 def owner_words_contain(ctx: Any, text: Any) -> bool:
     """``text`` is my human's own words that reached this run: exact, as a quote is (``chronicle_quotes.quote_in``),
     inside one row of their words in the run, never a reply target (another author's words beside theirs) or a
@@ -858,20 +759,23 @@ def task_governing_words(task: Mapping[str, Any], *, addressed: bool = False, un
     return named_by_adjacency(rows), str(holder.get(ABSENT_FIELD) or "")  # this stored list's own pairs, never a merge's
 
 
-def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, task_id: str = "",
-                root: Any = None, addressed: bool = False, attachments: Any = None) -> List[Dict[str, Any]]:
+def _chat_words(row: Mapping[str, Any], *, key: str, carrier: str, source: str, task_id: str = "", root: Any = None,
+                addressed: bool = False, attachments: Any = None, targets: bool = True) -> List[Dict[str, Any]]:
     """One chat row of my human's (held by a focus, or read from its room) as rows of the set: its words under the
     carriers' one reference (its room and client id; ``key``, its address, for a row with no client id), its files
     named beside them, then the card it answers, else the message it replies to, under that message's own author
-    (``answered_card_reply``: the one card projection). ``root`` reads a chat reply target; without one the target
-    rides by its address."""
+    (``answered_card_reply``: the one card projection). ``root`` reads a chat reply target; without one it rides by its
+    address. ``targets`` False leaves all unread but a selected passage's: its citation beside the words names its author."""
+    from ouroboros import peer_letter_reply as peer_reply
     from ouroboros.owner_relay import owner_row_identity, owner_text
     from ouroboros.safety_evidence import verified_chat_mail_kind
 
     reference, (block, asker) = _mapping(row.get("reply_to")), answered_card_source(row, root)
+    reader = root if targets or reference.get("excerpt") else None
     living = card_input(row, root, source) or carried_form_reading(row)
     replied = living.get("reply_to") or answered_card_reply(block, asker) or row.get("_owner_reply_target") or reply_target(
-        root, reference if root is not None or reference.get("excerpt") else {**reference, "unresolved": True}, with_source=True)
+        reader, reference if reader is not None or reference.get("excerpt") or peer_reply.is_key(reference.get("address"))
+        else {**reference, "unresolved": True}, with_source=True)
     carried = _mapping(row.get("corpus_answer"))
     item = living or {"source": row_source(row, source, root), "content": owner_text(row),
                       "reply_to": carried.get("reply_to") or replied,
@@ -913,7 +817,7 @@ def _held_words(held: Any, drive_root: Any, task_id: str, *, context: Any = None
 
 
 def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
-                addressed: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
+                addressed: bool = False, targets: bool = True) -> Tuple[List[Dict[str, Any]], List[str]]:
     """``(rows, gap lines)`` read live at a handoff: my human's rows of the bound Project room (carrier ``room``),
     the Project's retained origin rows (``origin``), then the rows that marks in force target (``marked``: the
     room's and the global marks; Main's for a tree outside every Project). ``marks``: every room's acting marks
@@ -921,7 +825,8 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     as the store cuts them for the room, so the chronicle is not entered once more; None (a review subject, a
     session's scheduling read) reads them from the store. Each store read or mark target read that fails is one typed
     gap line, as is a room read that may lack rows (``room_appearances.read_gaps``); the rows that could be read stay,
-    and nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too."""
+    and nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too.
+    ``targets`` False (there alone): the messages they reply to are left unread, as ``_chat_words`` says."""
     from ouroboros.chat_chain import format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
@@ -933,7 +838,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         if not quotable_owner_row(row, drive_root, accounts=accounts):
             return []
         found = _chat_words(row, key=format_address(row_address(row)), carrier=carrier, source=source,
-                            root=drive_root, addressed=addressed)
+                            root=drive_root, addressed=addressed, targets=targets)
         if addressed and carrier == "room":  # only this row passed room_rows; its quoted target did not
             found[0]["room_id"] = str(room)
         return found
@@ -1092,11 +997,12 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
     """Corpus, inherited field and addressed held rows, under their source and answer identities; never room or marks.
 
     ``carried`` says how a copy reached this reader, not whom the original addressed. An exact source can complete its
-    card or mail kind; an unconfirmed place supplies context only. ``_private`` keeps digests and ``_ids`` aliases off-wire.
-    Listed by carrier, not by time; writes nothing."""
+    card or mail kind; an unconfirmed place supplies context only. ``_private`` keeps digests, letter captures and
+    ``_ids`` aliases off-wire. Listed by carrier, not by time; writes nothing."""
     from ouroboros.chat_chain import _FULL_DIGEST, format_address
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_relay import owner_row_address, owner_row_identity
+    from ouroboros.peer_letter_reply import context_facts, with_letter_once
     from ouroboros.safety_evidence import complete_held_mail_kind, held_owner_source, place_mail_context, stamp_when
 
     rows, kept, cite_row = [], {}, None  # ambiguous references index no listed row; tuple keys are lookup-only
@@ -1154,7 +1060,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
                   or card_reference_view(card_reference(fact, bodies.get(_reply_body_key(fact.get("reply_address")), {})))
                   or row.get(WORK_CARD_REPLY))
         if not target and (body := bodies.get(_reply_body_key(row.get(REPLY_ADDRESS)))):
-            target = {"address": body["ref"], "author": body.get("author") or "", "text": body["text"]}
+            target = {"address": body["ref"], "author": body.get("author") or "", "text": body["text"], **context_facts(body)}
         add({"source": row["source"], "content": row["text"], "msg_id": row["ref"], **came,
              **{key: row[key] for key in ("row_sha256", COPY_EVENT, "mail_kind", *WORD_CLOCK_FIELDS) if row.get(key)},
              **accepted_answer_stamp(row, retained=True),
@@ -1174,7 +1080,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "", _ids=No
         for ref, listed in kept.items():
             if isinstance(ref, str) and listed is not None:
                 _ids.setdefault(id(listed), set()).add(ref)
-    return rows if _private else [{k: v for k, v in row.items() if k not in ("row_sha256", ANSWER_SUBMISSION, COPY_EVENT, COPY_WORDS)} for row in rows]
+    return rows if _private else [{k: v for k, v in row.items() if k not in ("row_sha256", ANSWER_SUBMISSION, COPY_EVENT, COPY_WORDS)} for row in map(with_letter_once, rows)]
 
 
 def safety_owner_ids(ctx: Any, *, with_rows: bool = False) -> List[Any]:
@@ -1513,10 +1419,10 @@ def render_owner_words(rows: Any, absent: str = "", *, audience: str, root_task_
     """One verbatim section for a child, session, reviewer, plan review or page writer. ``indent`` prefixes every
     line of the words so an owner line starting with ``## `` never reads as a section. Files follow on a host line;
     ``gaps`` close the section. ``current=False`` keeps ``_LAUNCHED_SESSION``; ``typed_stamps=False`` keeps
-    pre-update stamp bytes for records predating ``TYPED_STAMPS_FACT``."""
+    pre-update stamp bytes for records predating ``TYPED_STAMPS_FACT``. ``named_parts`` identifies nonadjacent letter targets."""
     if audience not in _HEADINGS:
         raise ValueError(f"unknown owner-words audience {audience!r}; expected one of {sorted(_HEADINGS)}")
-    rows = [row for row in (rows if isinstance(rows, list) else []) if isinstance(row, Mapping) and _kept(row)]
+    rows = named_parts([row for row in (rows if isinstance(rows, list) else []) if isinstance(row, Mapping) and _kept(row)])
     gaps = [str(line) for line in gaps or () if str(line).strip()]
     if not rows:
         none = f"No words of my human are recorded for this work (host marker: {absent})." if absent and not gaps else ""
@@ -1528,8 +1434,12 @@ def render_owner_words(rows: Any, absent: str = "", *, audience: str, root_task_
 
 def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool = True, form_text=None) -> str:
     """One row as every section prints it: its stamp, its words (a reply target's unread fact) and its files line."""
-    text = str(row.get("text") or "") or (unread_target(row) if row.get("source") == REPLY_TARGET else "")
     from ouroboros.dialogue_provenance import excerpt_citation
+    from ouroboros.peer_letter_reply import is_key
+
+    text = str(row.get("text") or "")
+    if row.get("source") == REPLY_TARGET and (not text or is_key(row.get("ref"))):
+        text = unread_target(row)
     source, text = flat_answer_view(fact := _mapping(row.get("answer_input")), row.get("source"), text, historical=form_text is not None)
     body = (text, submitted_fields_line(fact)) if form_text is None else form_text(fact, text)
     text = "\n".join(part for part in (*body, attachments_line(row.get("attachments")),
@@ -1541,19 +1451,26 @@ def words_block(row: Mapping[str, Any], indent: str = "", *, typed_stamps: bool 
 
 def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: str = "") -> List[Dict[str, Any]]:
     """A project root's rows of its human that left the open conversation: the set's room rows (``_live_words``,
-    carrier ``room``; never a reply target) whose reference or chat address no shown row (``open_rows``: lane 1, the origins) holds,
-    oldest first, whole (``line``) and as the dated address the floor folds it into (``short``: its stamp, its size
-    and the address that reads it; never a retelling); a store gap closes the list as a line with no address."""
-    rows, gaps = _live_words(drive_root, room, owner_place_accounts(drive_root), [], addressed=True)
+    carrier ``room``; only passages load a source, letter parts get a locator) whose reference or chat address no shown row
+    (``open_rows``: lane 1, the origins) holds, oldest first, whole (``line``) and as the dated address the floor folds it into
+    (``short``: its stamp, its size and the address that reads it; never a retelling); a store gap closes the list as a line with no address."""
+    rows, gaps = _live_words(drive_root, room, owner_place_accounts(drive_root), [], addressed=True, targets=False)
     held = {key for item in open_rows for key in (item.get("ref"), item.get("address")) if key}
     return [{"address": row["address"], "ref": row["ref"], "ts": row["ts"], "line": words_block(row, indent),
              "short": f"{words_stamp(row)} (words, {len(row['text'])} chars — read by address {row['address']})"}
-            for row in _deduped(rows) if row.get("carrier") == "room" and row.get("source") != REPLY_TARGET
-            and not {row["ref"], row["address"]} & held] + [{"line": line} for line in gaps]
+            for row in named_parts([row for row in _deduped(rows) if row.get("carrier") == "room" and row.get("source") != REPLY_TARGET])
+            if not {row["ref"], row["address"]} & held] + [{"line": line} for line in gaps]
 
 
 def unread_target(row: Mapping[str, Any]) -> str:
-    """An empty read, an exact address with no body, or a connector's platform locator alone."""
+    """An empty read, an exact address with no body, or a connector's platform locator alone. A letter part prints its
+    verified words, each line quoted, or its proved same-request pointer; its stamp tells empty from unavailable."""
+    from ouroboros import peer_letter_reply as peer_reply
+
+    if peer_reply.is_key(row.get("ref")):
+        if row.get(PEER_BODY_POINTER) and peer_reply.captured(row):
+            return row["text"]
+        return peer_reply.quoted_words(row)
     return ("(Source read; no text.)" if row.get("source_available") is True else
             UNREAD_TARGET if str(row.get("ref") or "").startswith("row:") else UNREAD_PLATFORM)
 
@@ -1562,9 +1479,11 @@ def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:
     """One row's stamp in every form, whole or by reference: ``[ts · owner · source of task · ref]``; a row held as
     context adds where it went (``went to <task>``) before its reference, the last part (a room, origin or marked
     row's source names its carrier); a reply target's own author, never my human (``REPLY_TARGET``)."""
-    source, task_id, ref = str(row.get("source") or ""), str(row.get("task_id") or ""), str(row.get("ref") or "")
-    carrier = str(row.get("carrier") or "")
-    if source == REPLY_TARGET:  # context beside the words, under its own author: never my human's words
+    source, task_id, ref, carrier = (str(row.get(key) or "") for key in ("source", "task_id", "ref", "carrier"))
+    if source == REPLY_TARGET:
+        from ouroboros import peer_letter_reply
+        if peer_letter_reply.is_key(ref):
+            return peer_letter_reply.source_header(row)
         stamp = [f"{row.get('author') or 'author not recorded'}: the message my human replied to, "
                  "not my human's words", ref]
     elif source == SCHEDULE_TEXT:  # the work's assignment under its recorded supplier: never my human's words

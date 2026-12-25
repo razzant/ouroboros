@@ -4,7 +4,7 @@ in force at a result ask (the readings, and the room's late reviews kept apart).
 
 Each section carries its sources' own text and discloses omissions. Readers: result
 review (``tools.review_result``), delivery criteria (``loop_delivery``), owner
-words, post-task synthesis and plan facts; ``review_evidence`` re-exports them.
+words, post-task synthesis and plan facts.
 The retired task-acceptance packet's budget and content revision stay below only
 while other modules' acceptance branches still name them.
 """
@@ -236,8 +236,9 @@ def _accept_receipt_exhibits(receipts: list) -> list:
 
 
 def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
-    """``(room, marks)``: the room a result ask reads (``"Main"``, also for a tree outside every Project, or
-    ``"Project room <chat id>"``) and the marks in force there and globally, beside the rows they target. A reading
+    """``(room, marks)``: the room a result ask reads and the marks in force there and globally, beside the rows they
+    target. The room is ``"Project room <chat id>"`` as the tree is bound now, else the one the work's own memory view
+    reads (``memory_view.view_room_id``): a place turn's ``"conversation <chat id>"``, otherwise ``"Main"``. A reading
     has its ``id``, ``scope``, ``text``, author (``who``: ``chronicle_store.draft_signer`` for the mind, else the
     author's kind), the day it was marked (``date``), its ``target`` as the marks block names it (a chat row's address
     carries the row's own time, never the day the mark was placed; an incomplete one reads ``?``) and whether the work
@@ -246,12 +247,14 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
     advice. Raises what the store raised: the caller names it."""
     from ouroboros.chronicle_store import ChronicleStore, draft_signer, is_late_review_mark
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.memory_view import view_role, view_room_id
     from ouroboros.memory_view_marks import late_review_entry, mark_entry
     from ouroboros.projects_registry import project_chat_for_task_tree
 
     meta, store = getattr(ctx, "task_metadata", None) or {}, ChronicleStore(ctx.drive_root)
-    room = str(project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
-               or WEB_UI_CHAT_ID)
+    task = {"metadata": meta, "task_contract": getattr(ctx, "task_contract", None)}
+    project = project_chat_for_task_tree(ctx.drive_root, task_id, meta.get("parent_task_id"), meta.get("root_task_id"))
+    room = str(project or view_room_id(task, ctx, ctx.drive_root, project_chat_ids=(), presence=view_role(task) == "presence"))
     readings = []
     for mark in store.active_marks(room) if store.log_path.exists() else []:
         if is_late_review_mark(mark):  # its full source by the path a reading seat opens, not a reader it cannot call
@@ -262,7 +265,8 @@ def marks_in_force(ctx: Any, task_id: str) -> Tuple[str, List[Dict[str, Any]]]:
                          "who": draft_signer(author) if author.get("kind") == "mind" else author.get("kind") or "not recorded",
                          "date": str(mark.get("ts") or "")[:10] or "date not recorded",
                          "target": mark_entry(mark, str)["target"], "own": str(author.get("task_id") or "") == task_id})
-    return ("Main" if room == str(WEB_UI_CHAT_ID) else f"Project room {room}"), readings
+    name = f"Project room {room}" if project else "Main" if room == str(WEB_UI_CHAT_ID) else f"conversation {room}"
+    return name, readings
 
 
 def _runtime_path(mark: Any) -> str:
@@ -329,10 +333,10 @@ def readings_lines(ctx: Any, task_id: str) -> List[str]:
 
 def readings_words_material() -> List[str]:
     """The result ask's own words for the marks in force over fixed placeholders, in every branch ``readings_lines``
-    writes (Main or a Project room, both scopes, a reading the work under review set or not, the late reviews, an
+    writes (each kind of room, both scopes, a reading the work under review set or not, the late reviews, an
     unreadable store): they belong to the result review's contract (``tools.review_result.result_contract_words``)."""
     item = {"id": "⟨id⟩", "who": "⟨who⟩", "date": "⟨date⟩", "target": "⟨target⟩", "text": "⟨text⟩"}
-    rooms = ("Main", "Project room ⟨room⟩")
+    rooms = ("Main", "Project room ⟨room⟩", "conversation ⟨room⟩")
     return [*(_READINGS["head"].format(room=room) for room in rooms),
             *(_READINGS["reading"].format(**item, scope=scope, own=own)
               for scope in ("room", "global") for own in ("", _READINGS["own"])),

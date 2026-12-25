@@ -336,6 +336,8 @@ def setting_effect(key: str) -> str:
         return "next_call"
     if key == "OUROBOROS_EXTRA_CA_BUNDLE":  # also a Claudexor's next own start (claudexor_ca), never a restart of ours
         return "next_task_engine"
+    if key == "OUROBOROS_CLAUDE_MODEL_SOURCE":  # only that next own start (claudexor_model_source); Settings says so
+        return "next_task_engine"
     return "next_task"
 
 

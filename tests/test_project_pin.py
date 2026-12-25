@@ -9,6 +9,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros.gateway.client_contracts import ProjectUpdateRequest
+from ouroboros.gateway.contracts import ProjectEntry
 from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros import projects_registry as registry
@@ -195,6 +196,24 @@ def test_pin_contract_is_optional_and_update_is_partial(pin_client):
         assert validate_ingress({"pinned": value}, ProjectUpdateRequest) == ["pinned must be a JSON boolean"], value
     assert set(typing.get_type_hints(ProjectUpdateRequest)) == {"name", "pinned", "closed"}
     assert not ProjectUpdateRequest.__required_keys__
+
+
+def test_an_answered_row_carries_only_published_fields(pin_client):
+    """An update answers the full registry row, here of a room whose title was too long to keep."""
+    from ouroboros.project_admission import named_project_view
+
+    client, root = pin_client
+    title = "Планы для сада и яблоневого участка " * 3
+    pid = named_project_view(root, title)["project_id"]
+    registry.create_project(root, pid, chosen_from=title)
+    row = client.post(f"/api/projects/{pid}/update", json={"pinned": True}).json()["project"]
+    assert row["name"] == title[:79].rstrip() + "…" and row["name_is_fallback"] is True and row["name_key"]
+    assert set(row) - set(typing.get_type_hints(ProjectEntry)) == set()
+    [listed] = client.get(f"/api/projects?id={pid}").json()["projects"]
+    assert listed["name"] == row["name"] and listed["name_is_fallback"] is True and "name_key" not in listed
+    renamed = client.post(f"/api/projects/{pid}/update", json={"name": listed["name"]}).json()["project"]
+    assert renamed["name"] == row["name"] and renamed["name_is_fallback"] is False and "name_key" not in renamed
+    assert named_project_view(root, title)["project"] is None
 
 
 def _seed_rooms(root, count=500):

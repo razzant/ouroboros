@@ -70,7 +70,7 @@ _OPENAI_FAMILY_ROUTES = [
 ]
 _OTHER_FAMILY_ROUTES = [
     ("anthropic/claude-opus-5", _OPENROUTER),
-    ("google/gemini-3.8-flash", _OPENROUTER),
+    ("x-ai/grok-4.7", _OPENROUTER),
     ("deepseek::deepseek-v4", {"DEEPSEEK_API_KEY": "unused"}),
     ("openai-compatible::gpt-6", {"OPENAI_COMPATIBLE_API_KEY": "unused",
                                   "OPENAI_COMPATIBLE_BASE_URL": "https://compat.invalid/v1"}),
@@ -242,8 +242,9 @@ def test_openai_family_route_never_admits_a_compatible_server_serving_the_family
 # ---------------------------------------------------------------------------
 def test_declared_system_prefix_is_left_whole_on_every_other_family(subtests, monkeypatch):
     """Catches ``openai_family_route`` admitting too much: a predicate returning True for
-    an Anthropic/Gemini OpenRouter id, direct DeepSeek or an OpenAI-compatible server
-    would split these systems and stamp ``wire_layout``. Also catches the
+    an Anthropic or Grok OpenRouter id, direct DeepSeek or an OpenAI-compatible server
+    would split these systems and stamp ``wire_layout`` (Gemini on OpenRouter has a copy of its
+    own: ``tests/test_gemini_closed_prefix.py``). Also catches the
     ``_copy_messages_with_cache_policy`` pop: the declaration must not reach these wires."""
     for model, env in _OTHER_FAMILY_ROUTES:
         with subtests.test(model=model, env=env), monkeypatch.context() as monkeypatch:

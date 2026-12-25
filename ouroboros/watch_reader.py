@@ -171,26 +171,13 @@ def _sign_in_pins(root: Path, loaded):
 
 
 def _granted_read_settings(loaded, grants: dict):
-    """Pin exactly what the skill's PluginAPI reads: its readable keys and their values in the effective document
-    (``skill_settings`` — the task's own variables inside a task, the operator's outside one). An isolated child
-    reads that same document through the operator settings its dispatch forwards (``_operator_settings_for_child``
-    in the filtered private payload), which stand in only where the document leaves a key unset, so a document
-    save during a long call still reaches its next read."""
-    from ouroboros.extension_plugin_api import readable_settings_keys
+    """The permissions this read holds and the settings its skill reads (``readable_settings_pin``)."""
+    from ouroboros.extension_plugin_api import readable_settings_pin
     from ouroboros.provider_models import MODEL_PROVIDER_CREDENTIAL_KEYS
-    from ouroboros.settings_integrity import skill_settings
-    from ouroboros.skill_token import WatchSettings
 
-    granted = [str(key).strip().upper() for key in grants.get("granted_keys") or []]
-    if set(granted) & MODEL_PROVIDER_CREDENTIAL_KEYS:
+    if {str(key).strip().upper() for key in grants.get("granted_keys") or []} & MODEL_PROVIDER_CREDENTIAL_KEYS:
         raise _AccessLost("Watch extension holds model-provider credentials.")
-    manifest = loaded.manifest
-    declared = list(manifest.env_from_settings or [])
-    keys, document = (), {}
-    if declared and "read_settings" in {str(item).strip() for item in manifest.permissions or []}:
-        document = skill_settings(strict=True)
-        keys = tuple(readable_settings_keys(declared, document, env_allow=declared, granted_upper=granted))
-    return sorted(grants.get("granted_permissions") or []), WatchSettings(keys, WatchSettings.fingerprint(keys, document))
+    return sorted(grants.get("granted_permissions") or []), readable_settings_pin(loaded.manifest, grants)
 
 
 def _extension_retry_reason(root: Path, tool: str, binding: dict) -> str:

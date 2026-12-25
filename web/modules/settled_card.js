@@ -11,8 +11,8 @@ import { cardMetaKeys, closingWords, isReplayEvidenceRow, positiveTaskTerminalFa
     TERMINAL_SUBAGENT_EVENTS, TERMINAL_TASK_STATUSES } from './chat_activity.js';
 import { anchorCard, referencesTaskOnly } from './chat_row_placement.js';
 import { resetToolFoldRow, retireToolFoldRow } from './chat_render_batch.js';
-import { noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
-import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskTerminalPhase } from './log_events.js';
+import { awaitsNamedWait, noteToolAttempt, noteToolCount, noteToolGap, noteToolHostMetrics, noteZeroBased, toolEvidenceIncomplete, toolEvidenceView } from './tool_evidence.js';
+import { childCauseFacts, childFailureText, childLineCause, isTerminalTaskDetail, taskCancelPending, taskDoneIsTerminal, taskFellShort, taskTerminalPhase } from './log_events.js';
 import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
@@ -246,10 +246,11 @@ const selectedChildAttempt = record => Math.max(record.cardAttempt ?? -1, record
 export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) {
     const attempt = attemptOf(detail) ?? -1;
     if (!record?.isSubagent || detail?.task_id !== id || !isTerminalTaskDetail(detail)
-            || taskTerminalPhase(detail) !== 'error' || attempt !== selectedChildAttempt(record)) return false;
+            || attempt !== selectedChildAttempt(record)) return false;
     const prior = record.childFailure?.attempt === attempt ? record.childFailure : null;
-    const next = childLineCause({ ...detail, subagent_event: 'failed' }).failure;
-    if (record.finished && record.phaseEl?.dataset.phase === 'error' && (!next || prior && (next.priority < prior.priority
+    const next = childLineCause({ ...detail, subagent_event: detail.status }).failure;
+    if (next === undefined) return false;  // this ending owes its line no cause
+    if (record.finished && record.phaseEl?.dataset.phase === taskTerminalPhase(detail) && (!next || prior && (next.priority < prior.priority
             || next.priority === prior.priority && next.source.kind === prior.source.kind
                 && next.source.value === prior.source.value))) return false;
     if (!acceptLiveFrame({ ...detail, ts: detail.terminal_time?.occurred_at || detail.updated_at || detail.ts },
@@ -263,21 +264,23 @@ export function reconcileFailedChildDetail(record, id, detail, settleChildFrom) 
 }
 
 function noteChildFailure(record, evt, summary) {
-    const attempt = attemptOf(evt) ?? -1;
-    if (summary.terminal && attempt >= selectedChildAttempt(record)) {
-        const previous = record.childFailure;
-        if (summary.phase !== 'error' || previous?.attempt !== attempt) record.childFailure = null;
-        const failure = summary.childFailure;
-        if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
-            record.childFailure = { attempt, priority: failure.priority, source: failure.source };
-        }
+    const selected = selectedChildAttempt(record), failure = summary.childFailure;
+    // An unnumbered end names no attempt's failure; words that name no cause (priority 0) it may say of the card's own.
+    const attempt = attemptOf(evt) ?? (failure?.priority === 0 ? selected : -1);
+    if (!summary.terminal || attempt < selected) return;
+    if (failure === undefined || record.childFailure?.attempt !== attempt) record.childFailure = null;
+    if (evt.result || evt.trace_summary) record.childReport = attempt;
+    if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
+        record.childFailure = { attempt, priority: failure.priority, source: failure.source };
     }
 }
 
 export function childFailureLine(record) {
-    const failure = record.childFailure;
-    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase === 'error'
-        && failure?.attempt === selectedChildAttempt(record) ? childFailureText(failure.source) : null;
+    const failure = record.childFailure, attempt = selectedChildAttempt(record);
+    // Words that name no cause are said last: the attempt's own report, a row or a result, stands before them.
+    const reported = record.childReport === attempt || record.answerRow && (attemptOf(record.answerRow) ?? attempt) === attempt;
+    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase !== 'done'
+        && failure?.attempt === attempt && (failure.priority || !reported) ? childFailureText(failure.source) : null;
 }
 
 export const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
@@ -321,7 +324,7 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
 export function terminalChildFrame(childId, info, evt, phase = taskTerminalPhase(evt)) {
     const status = String(evt.status || '').toLowerCase();
     const event = status === 'interrupted' ? 'interrupted'
-        : phase === 'error' ? 'failed'
+        : phase === 'error' || (phase === 'cancelled' && taskFellShort(evt)) ? 'failed'
             : phase === 'cancelled' ? 'cancelled'
                 : status === 'rejected_duplicate' ? 'rejected'
                     : phase === 'warn' ? 'completed_warn' : 'completed';
@@ -488,6 +491,12 @@ export function noteCardGap(record, order) {
     return true;
 }
 
+/** Whether a card marked by such a gap still waits for that proof, however many calls it has shown (none included) and
+ *  even if it has ended since. One that had ended before the gap keeps its count unmarked, but a wait it left open may
+ *  have settled unheard, so it asks too. One that became a portal after the mark says its census's count. */
+export const owesToolProof = (record, order) => order != null && !portalCard(record)
+    && (record.toolsGap === order || record.finished && awaitsNamedWait(record.toolFold, order));
+
 // A numbered ending/metric owns only its presentation. The task's anchor, money, history and review receipts
 // survive a new physical attempt of the same task. An unnumbered carrier cannot assert a metric for it.
 // `order` is the history read that carried the selection (api_client.js `readOrder`); a read sampled before a
@@ -499,8 +508,7 @@ export function selectCardAttempt(record, attempt, order) {
         record.controlEpisode = {};  // invalidate open commands even before a new state body
         if (record.root?.dataset?.portal === '1') {
             record.portalOutcome = null;
-            record.observedOutcome = '';
-            record.finalizingHold = false;
+            Object.assign(record, { observedOutcome: '', observedCause: null, finalizingHold: false });
         }
     }
     if (record.causeHeld || ownsOutgoingLine(record)) record.collapsedActivity = '';
@@ -526,7 +534,7 @@ export function selectCardAttempt(record, attempt, order) {
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? (observed ? journal.displayCount : null), toolErrors: journal?.errors ?? null,
         toolCallsAtLeast: observed && journal.atLeast ? journal.calls : null,
-        quietEffective: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
+        quietEffective: false, spokeElsewhere: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
 }
 
 /** A live card that missed its start (the page opened while its work ran) is told its attempt by the first live body that
@@ -829,7 +837,7 @@ export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
         if (row._is_direct_chat === true || row.direct_chat === true) noteCardLane(card, attempt);
         selectCardAttempt(card, attempt);
         if (card.finished) {
-            Object.assign(card, { finished: false, finalizingHold: false, observedOutcome: '', historicalTerminal: null });
+            Object.assign(card, { finished: false, finalizingHold: false, observedOutcome: '', observedCause: null, historicalTerminal: null });
             card.root.dataset.finished = '0';
         }
         return true;
@@ -983,7 +991,7 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         if (ending.detail.suggested_name == null && frozen.suggested_name != null) {
             takeOwnTimeTitle(ending.detail, frozen);
         }
-        for (const key of [...ENDING_WORDS, 'quiet_effective']) {
+        for (const key of [...ENDING_WORDS, 'quiet_effective', 'spoke_elsewhere']) {
             if (frozen[key] != null && ending.detail[key] == null) ending.detail[key] = frozen[key];
         }
     }

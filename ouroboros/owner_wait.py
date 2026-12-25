@@ -253,7 +253,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
                                  if (value := getattr(ctx, key, None)) is not None},
         "round_idx": round_idx, "tool_schemas": tool_schemas,
         **capture_schema_choices(ctx),
-        "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []),
+        "seen": sorted(seen), "owner_directives": getattr(ctx, "_owner_directives", []), "owner_evidence": list(getattr(ctx, "_owner_evidence", None) or ()),
         "sleep_interaction_seen": dict(getattr(ctx, "_sleep_interaction_seen", None) or {}),
         "held_dependencies_seen": dict(getattr(ctx, "_held_dependencies_seen", None) or {}),
         "held_dependencies_order": dict(getattr(ctx, "_held_dependencies_order", None) or {}),
@@ -268,13 +268,9 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         "open_relays": dict(getattr(ctx, "_open_relays", None) or {}),
         # An unreadable record leaves an unsettled seed (``owner_held_state``).
         "held_state_seed": None if (seed := getattr(ctx, "_held_state_seed", None)) is None else sorted(seed),
-        # Own routing acts still unconfirmed: a resumed turn reports their outcomes too.
+        # Own queued acts: a resumed turn tells what became of each once too, and may still reply about the works they
+        # name (finish_task / send_user_message about_work); restore guards the task identity for that.
         "unconfirmed_routing_acts": list(getattr(ctx, "unconfirmed_routing_acts", None) or []),
-        # Confirmed handoffs this owner turn may reply about (finish_task / send_user_message
-        # about_work). A start/tell confirmed at call time never enters unconfirmed_routing_acts,
-        # so the exact set rides the same-task continuation itself; restore guards the task identity
-        # and nothing is guessed from a fresher id.
-        "confirmed_reply_works": sorted(getattr(ctx, "_confirmed_reply_works", ()) or ()),
         "restart": {
             "request": dict(getattr(ctx, "pending_restart_request", None) or {}),
             "reason": getattr(ctx, "pending_restart_reason", None),
@@ -297,7 +293,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
             "_completion_observation", "_completion_held_sha256", "_completion_offered", "_completion_riding_send", "_presence_completion",
             "_presence_completion_owner_revision", "_acceptance_observation",
-            "_place_message_calls", "_records_only_noted", "_restored_send_unknown",
+            "_place_message_calls", "_records_only_noted", "_restored_send_unknown", "_message_address_unknown", "_place_words_told",
             "_presence_forced_declaration", "_presence_forced_pending", "_presence_completion_accepted",
             "_presence_selection_seq", "_presence_released", "_presence_delivered", "_presence_covered",
             "_swarm_handoff_attempt", "_task_acceptance_sealed_fence_token", "_task_acceptance_sealed_fence_generation",
@@ -1275,16 +1271,18 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     restore_read_coverage(str(ctx.task_id), state.get("read_coverage"))
     ctx._pending_task_wait = dict(state.get("pending_task_wait") or {}) or None  # a legacy state owes none
     ctx._wait_attention_cursors = cursors_json(state.get("wait_attention_cursors"))
-    ctx._owner_directives = state["owner_directives"]
+    ctx._owner_directives, ctx._owner_evidence = state["owner_directives"], list(state.get("owner_evidence") or ())
     ctx._open_relays = dict(state.get("open_relays") or {})
     restore_held_rows(ctx, state)
-    ctx.unconfirmed_routing_acts = [dict(act) for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]
-    # The confirmed reply set survives only this same task's continuation: a successor (a different
-    # task id, e.g. working_checkpoint's idle retry) borrows no reply authority. An empty or legacy
-    # state leaves the attribute absent, exactly as a fresh turn that confirmed nothing.
-    if str(state.get("task_id") or "") == str(ctx.task_id):
-        if confirmed := {w for w in state.get("confirmed_reply_works") or () if isinstance(w, str) and w}:
-            ctx._confirmed_reply_works = confirmed
+    # The works a reply may name survive only this same task's continuation: a successor (a different task id, e.g.
+    # working_checkpoint's idle retry) borrows no reply authority. ``confirmed_reply_works``: a wait saved before the
+    # acts themselves carried it.
+    same = str(state.get("task_id") or "") == str(ctx.task_id)
+    ctx.unconfirmed_routing_acts = [{key: value for key, value in act.items() if same or key != "about_work"}
+                                    for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]
+    if same:
+        ctx.unconfirmed_routing_acts += [{"about_work": work, "told": True} for work in state.get("confirmed_reply_works") or ()
+                                         if isinstance(work, str) and work]
     restart = state.get("restart") or {}
     request = restart.get("request") or {}
     # Cold Pause/Resume keeps the requester's obligation without sending again.
@@ -1409,7 +1407,7 @@ def _continuation_fit_route(ctx: Any, state: dict, messages: list, *, initial_ef
         {"model_role": (getattr(preview, "active_role_override", None) or getattr(preview, "_switch_role", None)
                         or state.get("context_model_role")),
          "task_metadata": preview.task_metadata}, context_fit_plan=getattr(preview, "context_fit_plan", None),
-        overrides=preview.model_wait_context.overrides)
+        overrides=preview.model_wait_context.overrides, send_route=(preview.active_model, preview.active_use_local))
     load_window = _saved_native_load_window(ctx, state)
     return {"model": preview.active_model, "use_local_model": preview.active_use_local,
             "model_role": role, "task_metadata": preview.task_metadata, "credential_profile_id": account,
@@ -1539,9 +1537,9 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     ctx.owner_wait_resume = None
     plan, mode = rebind_restored_route(tools, state, messages)
     messages.append({"role": "user", "content": (
-        "[SYSTEM NOTICE]\nThis task continued from its saved owner wait after a planned restart. "
+        "[SYSTEM NOTICE]\nThis task continued from its saved owner wait in a new process. "
         "Prior tool results remain recorded; do not repeat completed effects. "
-        "The restart ended the previous browser process and task-local services; "
+        "The previous browser process and task-local services ended or are out of reach; "
         "their recorded results remain evidence, not proof they are still running.")})
     left = getattr(ctx, "_left_review_wait", None)
     if isinstance(left, dict) and left.get("done") and not left.get("noticed") and left.get("notice"):

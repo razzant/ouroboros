@@ -341,9 +341,9 @@ _OWED_TEXT = "The west trail marker is green."
 _TERMINAL_CASES = (
     (_LATE_ANSWER, "Done", "The answer was delivered. The task stopped before its review evidence, "
      "artifacts and cost accounting were stored.", "final_answer_delivered"),
-    (_OWED_ANSWER, "Failed", "The answer was authored, but the task's finalization did not complete, "
+    (_OWED_ANSWER, "Stopped", "The answer was authored, but the task's finalization did not complete, "
      "so its review evidence, artifacts and cost accounting are incomplete.", "finalization_delivery_unconfirmed"),
-    (_QUOTA_TASK, "Failed", "Model subscription quota ran out before the task could finish.", ""),
+    (_QUOTA_TASK, "Stopped", "Model subscription quota ran out before the task could finish.", ""),
 )
 
 
@@ -470,7 +470,7 @@ def _seed_project_terminal_history(root, *, late_answer_receipt=True):
                     assert sender._handle_send_message(event, host)
                 else:
                     # The answer reaches the room exactly once, but its receipt has not been registered yet:
-                    # the open card must keep its exhausted Failed state until that late receipt arrives.
+                    # the open card must keep its exhausted Stopped state until that late receipt arrives.
                     def hold_receipt(_ctx, did, *, emitted):
                         assert did == event["delivery_id"]
                         (root.parent / "held-receipt.json").write_text(json.dumps(emitted), encoding="utf-8")
@@ -485,7 +485,7 @@ def _seed_project_terminal_history(root, *, late_answer_receipt=True):
                 assert recovered["answer"] == "exhausted"
                 assert recovered["delivery_bound"] is late_answer_receipt
                 if not late_answer_receipt:
-                    # The original Failed ending reached Main. The late answer receipt will revise its
+                    # The original Stopped ending reached Main. The late answer receipt will revise its
                     # portal, not pay a second Main publication or create a new completion notice.
                     failed = load_task_result(root, tid, strict=True)
                     _, queued = project_completion_delivery_outcome(root, {}, tid, task, failed, {}, event_queue=queue)
@@ -502,10 +502,10 @@ def _seed_project_terminal_history(root, *, late_answer_receipt=True):
                 continue
             notice = queue.get_nowait()
             assert (notice["delivery_id"], notice["role"]) == (f"project-completion:{tid}", "system")
-            expected_phase = "done" if tid == _LATE_ANSWER and late_answer_receipt else "error"
+            expected_phase = "done" if tid == _LATE_ANSWER and late_answer_receipt else "cancelled"
             assert notice["progress_meta"]["completion_notice"]["phase"] == expected_phase
             if tid == _LATE_ANSWER:
-                # Main mirrors the saved model answer even while its Project delivery reads Failed.
+                # Main mirrors the saved model answer even while its Project delivery reads Stopped.
                 assert notice["progress_meta"]["completion_answer"] == _LATE_TEXT
             else:
                 assert not notice["progress_meta"].get("completion_answer")
@@ -775,7 +775,7 @@ def test_open_failed_card_turns_done_when_the_late_receipt_arrives(direct_server
             badge = card.locator(':scope > [data-live-summary-button] [data-live-phase]')
             activity = card.locator(':scope > [data-live-summary-button] [data-live-activity]')
             expect(card).to_have_count(1)
-            expect(badge).to_have_text("Failed")
+            expect(badge).to_have_text("Stopped")
             expect(activity).to_contain_text("finalization did not complete")
             expect(page.locator(f"{feed} .chat-bubble.assistant .message").filter(
                 has_text=_LATE_TEXT)).to_have_text([_LATE_TEXT])
@@ -793,7 +793,7 @@ def test_open_failed_card_turns_done_when_the_late_receipt_arrives(direct_server
             expect(portal).to_have_count(1)
             expect(portal).to_have_attribute("data-portal", "1")
             expect(main_badge).to_be_visible()
-            expect(main_badge).to_have_text("Failed")
+            expect(main_badge).to_have_text("Stopped")
             expect(reference).to_have_attribute("aria-label", f"Open project {project['name']}")
             mirror = main.locator(f"{MAIN} .chat-bubble.assistant .message").filter(has_text=_LATE_TEXT)
             expect(mirror).to_have_text([_LATE_TEXT])
@@ -817,7 +817,7 @@ def test_open_failed_card_turns_done_when_the_late_receipt_arrives(direct_server
             before_terminal = terminal_rows()
             assert len(before_terminal) == 1
             assert before_terminal[0]["status"] == "failed"
-            assert before_terminal[0]["outcome_phase"] == "error"
+            assert before_terminal[0]["outcome_phase"] == "cancelled"
             assert before_terminal[0]["terminal_delivery"]["state"] == "exhausted"
             assert len(answer_rows()) == 1
             before_main = main_completion_rows()

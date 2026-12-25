@@ -25,6 +25,7 @@ from ouroboros.capability_evidence import utc_now_iso
 from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
 from ouroboros.memory_inventory import VIEW_TRACE_KEY
 from ouroboros.tools.tool_result import ToolResult
+from tests._native_model_testing import run_simulated_model_loop as _run
 from tests._tool_result_delivery_shared import measured_fit
 from tests._usage_store_testing import attempt_rows_in_start_order
 from tests.test_llm_claudexor import MODEL, ROUTE, result
@@ -751,14 +752,6 @@ def _unobserved_upstream(monkeypatch):
 
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {})
-
-
-def _run(ctx, tools, events, plan):
-    from ouroboros import loop
-
-    ctx.context_fit_plan = tools._ctx.context_fit_plan = plan
-    return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_kw: None, queue.Queue(),
-                             task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high")
 
 
 def _drained(events):

@@ -30,15 +30,17 @@ disclosed on the later rows. Nothing here vetoes execution.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import threading
 import time
 import uuid
 from contextvars import ContextVar
-from contextlib import contextmanager
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from contextlib import contextmanager, suppress
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional
 
 from ouroboros._outcome_tool_errors import HOST_INTERRUPTED, SAFETY_HELD_STATUSES
+from ouroboros.claudexor_model_source import leaves_argument_types
 from ouroboros.utils import append_jsonl, truncate_for_log
 
 CALL_STARTED = "tool_call_started"
@@ -50,12 +52,11 @@ HOST_SETTLED_STATUSES = frozenset({"host_error", HOST_INTERRUPTED})
 TOOL_NOT_STARTED = "not_started"  # a member its cut batch never reached: no attempt, so only its answer
 _HANDLED_TOOL_REFUSALS = frozenset({"git_error", "review_blocked"})
 # Words the interruption types also carry when the host itself failed and no control of the work ended the call: an
-# authority the send needs could not be read (the owner-Pause fence, the model-sleep authority, the launch lock) or the
-# accounting wait outlived the turn's window. The loop ends or parks such work on its technical rails
-# (``loop_round_limits._handle_model_wait_control``), and ``tool_result.launch_refusal_result`` reads the same
-# authority words as an authority it could not read.
-_HOST_FAILURE_WORDS = frozenset({"accounting_wait_expired", "owner_pause_authority_unreadable",
-                                 "model_sleep_authority_unreadable", "owner_launch_authority_unavailable"})
+# authority the send needs could not be read (the owner-Pause fence, the model-sleep authority, the launch lock). The
+# loop parks such work on its technical rail (``loop_round_limits._handle_model_wait_control``), and
+# ``tool_result.launch_refusal_result`` reads the same words as an authority it could not read.
+_HOST_FAILURE_WORDS = frozenset({"owner_pause_authority_unreadable", "model_sleep_authority_unreadable",
+                                 "owner_launch_authority_unavailable"})
 _FROZEN_KEYS = ("invocation_id", "tool_call_id", "task_attempt", "execution_id", "round_id", "llm_call_id", "args_source_ref", "args_source_status", "chronicle_lead_rule")
 _ACTIVE_CALL = ContextVar("active_tool_call", default=None)
 
@@ -88,7 +89,8 @@ def invocation_scope(invocation):
 
 
 def new_invocation(tool_call_id: Any, correlation: Dict[str, Any], task_attempt: Any) -> Dict[str, Any]:
-    """The immutable identity of one call, captured before submission."""
+    """The immutable identity of one call, captured before submission; privately, whether the reply that asked for it
+    left its JSON types to us, so a body that starts late never adopts a later round's route."""
     frozen = {
         "invocation_id": uuid.uuid4().hex,
         "tool_call_id": str(tool_call_id or ""),
@@ -98,6 +100,8 @@ def new_invocation(tool_call_id: Any, correlation: Dict[str, Any], task_attempt:
         "llm_call_id": correlation.get("llm_call_id"),
     }
     return {**{key: value for key, value in frozen.items() if value not in (None, "")},
+            "_check_types": leaves_argument_types(
+                correlation.get("physical_provider") or correlation.get("provider"), correlation.get("observed_route")),
             "_started_mono": time.monotonic(), "_settlement_lock": threading.Lock()}
 
 
@@ -129,6 +133,22 @@ def persist_dispatch_source(meta: Dict[str, Any], drive_logs: pathlib.Path, task
         invocation["args_source_status"] = "ready"
     except Exception as exc:
         invocation["args_source_status"] = f"unavailable:{type(exc).__name__}"
+
+
+def dispatch_times(root: pathlib.Path, task_id: str, tool_prefix: str) -> Iterator[str]:
+    """When this work called a tool so named, by its own dispatch records (``persist_dispatch_source``), which no log
+    rotation removes: the host's proof of who called. A caller may stop early. What cannot be read now raises; a broken
+    record, or one of another work whose id gives the same folder, is passed over."""
+    from ouroboros.observability import call_manifest_directory
+
+    folder = call_manifest_directory(root, task_id)
+    for path in folder.iterdir() if folder.exists() else ():
+        if path.name.startswith("tool_dispatch_") and path.suffix == ".json":
+            with suppress(ValueError, AttributeError):  # broken, or no object
+                record = json.loads(path.read_bytes())
+                ours = [record.get(key) for key in ("call_type", "task_id", "call_id")] == ["tool_dispatch", task_id, path.stem]
+                if ours and str(record.get("tool")).startswith(tool_prefix):
+                    yield str(record.get("created_at"))
 
 
 def elapsed_ms(invocation: Optional[Dict[str, Any]]) -> Optional[int]:

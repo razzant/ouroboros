@@ -142,6 +142,17 @@ test('without a query a room\'s list is Main to follow, the pinned models, the r
         `${key(PINNED)} -pin`, `${key(RECENT)} -pin`]);
 });
 
+test('Main shows an unavailable source only when the latest source list proves its omission, and remains selectable', () => {
+    const main = { model: 'claudexor::claude=fixture', use_local: false };
+    for (const complete of [true, false]) {
+        const catalog = { items: [], model_sources: [], model_sources_complete: complete };
+        const list = mountList({ main, follows: false, store: storeOf({ catalog }) });
+        assert.deepEqual(list.entry('main').tags, complete ? ['Unavailable'] : []);
+        list.press('main');
+        assert.deepEqual(list.said.routes, [null]);
+    }
+});
+
 test('a room\'s composer says its one line between Main\'s row and the models; while it follows Main only that row is marked', () => {
     const facts = () => 'Follows Settings › Models · model-main';
     const l = mountList({ lead: () => 'A pick is this room\'s own.', mainFacts: facts, recents: [MAIN, RECENT] });

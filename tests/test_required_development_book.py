@@ -2095,7 +2095,7 @@ def test_the_overflow_terminal_names_the_book_and_what_fits_without_it():
     from ouroboros.loop_transport import provider_terminal_fallback_text
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
-    flags = dict(round_idx=1, is_context_overflow=True, is_transport_wait=False, waited_sec=0, interactive=False,
+    flags = dict(round_idx=1, is_context_overflow=True, is_transport_wait=False, waited_sec=0,
                  is_deadline_exhausted=False)
     physical = PhysicalAttemptContext(profile="owner_low", rendered_mode="low", measurement_basis="fresh_route_usage",
                                       route_fp="r", round_id="e:round:1", target_total_tokens=None,

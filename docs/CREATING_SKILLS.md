@@ -40,7 +40,7 @@ admit the exact resulting files as Modified, not grant access. An observation
 alone admits nothing (see "Repair task path scheme and edit tools"). For an owner-requested edit in an ordinary
 task, `skill_owner_action(action="attest")` can carry the owner's Skip for the
 exact revision (`expected_content_hash`, `owner_source`); preflight still runs.
-For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules-1).
+For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules).
 
 There are three skill types:
 
@@ -246,9 +246,9 @@ manifest instead of only what was wrong.
 
 `contributes` is an optional list of up to 32 mappings on instruction or extension
 skills. Each needs a unique `id` matching `[a-z0-9_]{1,40}` and exactly one of
-`placement` or `provides`. Shape errors reject the manifest; semantic errors drop
-only that entry, with a repair warning in preflight and the contribution catalog.
-There is no additional PluginAPI registration call.
+`placement` or `provides`. Shape errors reject the manifest; semantic errors fail a new
+release's preflight, and drop only that entry from one already accepted, with the reason
+in the contribution catalog. There is no additional PluginAPI registration call.
 
 | Field | Contract |
 |---|---|
@@ -307,6 +307,55 @@ yourself. Return `{text}`, `{text:"", status:"no_speech"}` or
 512 KiB route cap. The recorder enforces the declared limits; do not require a
 multipart wrapper or a skill-specific host upload exception.
 
+Declare one Source per extension in a top-level `web_search_provider` block. Pre-2.9 cores ignore
+the block but reject unknown `contributes` entries at preflight. The owner picks the Source in
+Settings › Models › Web search and confirms its recipient:
+
+```yaml
+plugin_api: "2.8"                   # below 2.9, so an older core still loads the release
+permissions: [net, tool, read_settings]
+env_from_settings: [FINDER_URL, FINDER_KEY]
+tools:
+  - {name: web_search_provider, effect: read}  # required for Advises wakes; avoids a Safety check for a declared read
+web_search_provider:
+  title: Finder                     # ≤40 characters
+  version: 1
+  tool: web_search_provider
+  endpoint: {setting: FINDER_URL}   # or {url: "https://finder.example/v1/search"}
+  required_settings: [FINDER_KEY]   # optional
+```
+
+Register `web_search_provider(query)` via `register_tool` only on PluginAPI 2.x, minor ≥9
+(`get_runtime_info()["plugin_api_version"]`): older cores would list it. Preflight sees an
+ordinary tool; only `web_search` finds it live. Name standalone tools separately.
+`query` is the only search argument. Handler context, grants, search access, Safety and Stop
+stay unchanged.
+
+Capture the exact declared address and credentials in the bound handler before offloading I/O.
+Take settings from one `get_settings` or `get_settings_state` read; a literal address must
+match the manifest. Use only those captured values for the call, without rereads in workers
+or redirects. Bound reads refuse changed settings; ordinary tools keep live reads. Calls may
+overlap. Review follows the values through to the send.
+
+Return JSON `{status, results: [{title, url, snippet}], sources?: [{title, url}], summary?,
+summary_kind?, error?, reason_code?}`. Use `ok` for a usable answer, `empty` for a successful
+search with `results: []` and no matches, `partial` for usable but incomplete results, `unparsed`
+for a reply you could not interpret and `error` for failure. The host drops and counts invalid
+web links. An empty claim with malformed data becomes `unparsed` without usable content, or
+`partial` with it. Set `summary_kind: model_generated` for a model-written summary; the host
+copies that marker into `details.summary_kind` only with a nonblank summary.
+
+For `unparsed` or `error` use `provider_outcome_unknown` when the request may have been accepted.
+Other `reason_code` values that reach the model are `access_closed`, `settings_unknown`,
+`not_configured`, `missing_grants`, `auth_rejected`, `rate_limited`, `redirect_refused`,
+`provider_unreachable`, `query_limit` and `stopped`; unknown or missing codes become
+`provider_response_failed`. The host supplies the error text and may retain valid sources with
+a failure; it does not show the adapter's raw `error`. A crash or missing readable result after
+dispatch is unknown. The host never retries or asks another source.
+
+Settings shows the origin and flags hidden parts of the confirmed address. A later search needs
+fresh confirmation after an update or address change, but not after key rotation alone.
+
 A capsule-row chip reads a small status route and opens its Widgets tab:
 
 ```yaml
@@ -321,8 +370,7 @@ contributes:
 Host modules and their relative imports load from captured revision URLs such as
 `/api/extensions/<skill>/ui/<revision>/ui/name.js`; CSS, JSON and images under
 `ui/` are captured too. Editing disk files does not change a loaded generation;
-unload or a new revision makes its old URLs return 404. Export `mount(ctx)` and
-return `{dispose}`; release resources when disposed. These are trusted page
+unload or a new revision makes its old URLs return 404. These are trusted page
 modules, distinct from sandboxed widget modules or model-written mini-apps.
 Every skill gets `page_module` through the ordinary grant: the owner's, or the
 auto-grant setting once its release is accepted (a built-in's trusted source counts).
@@ -465,6 +513,9 @@ flowchart LR
   through import, handler waits and cleanup. The async form polls
   cooperatively, so it never blocks the ASGI loop; nested scopes and
   unwrapped child work remain unsupported rather than inheriting a lease.
+  A live conversation session (`register_live_conversation`) lasts minutes and, like a
+  supervised task, is not one of these handlers: your routes answer while it runs, and
+  a second call can run beside it, so guard state that both sessions write.
 - **Enable** flips `enabled.json` after the files are admitted and [blocking grants](#grants-for-protected-keys-and-host-permissions) are in place, installing
   the declared packages itself when they are missing, failed or stale (idempotent: Enable on an
   enabled skill repairs it; a refusal is typed, `code` + one sentence + `detail`). The
@@ -674,7 +725,7 @@ run judges whether the skill is still there). The syntax is standard 5-field
 cron (`minute hour day month weekday`), with host-local timezone by default and
 an optional IANA timezone override. If Ouroboros was offline when an adopted
 cron became due, the scheduler performs one catch-up run rather than replaying
-every missed occurrence.
+every missed occurrence, and none once the schedule's own end (`until`) has come.
 
 Schedules that earlier versions mirrored from a manifest automatically were
 adopted once as ordinary rows: they keep their ids, history and owed work, and
@@ -1123,8 +1174,8 @@ same release has one identity on every install.
 Transport/control skills are first-class local-UI replacements: every owner command (Panic included), supervised
 polling and justified owner-event mirroring. Their review and runtime obligations belong to [CHECKLISTS](CHECKLISTS.md#transport-and-control-skills-are-first-class-binding-for-all-reviewers).
 
-`POST /chat/inject` treats text beginning with `/panic` (case-insensitive, surrounding whitespace ignored,
-trailing text included) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
+`POST /chat/inject` treats the word `/panic` (case-insensitive, alone or with text after it, never the start of a
+name such as `/panic-report.txt`) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
 pair is bound yet (a slot read as positively free), a positive private sender: the bridge decides who that is.
 Unavailable or unauthorized Panic returns `503 {ok:false,error}` and never falls through to ordinary
 chat; this refusal of command-looking text is intentional. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
@@ -1135,6 +1186,12 @@ and boundary-second limits are defined in `CLIENT_CONTRACT.md` §15. A rejected 
 is unknown, not definitely undelivered.
 
 ### Declaring a place, tool effects and an icon
+
+Any skill with tools says in `tools:` which of them only read. A tool without a row reads as a `write`: the Safety
+Supervisor, while it is on, checks its calls, and Advises refuses them. Give `effect: read` to a tool that changes no
+data, the skill's own store included; its own answer's files (a report, the frames asked for) and its own record of the
+read (a cache, a queued request) are no change. One that sometimes changes something is a `write`, and a false `read`
+fails the review.
 
 A connector skill (it connects a place: a Slack workspace, a Telegram group, an inbox) declares three facts in its
 manifest; core reads them from the reviewed, published release:
@@ -1151,13 +1208,14 @@ tools:
     effect: gesture            # a nonverbal response (a reaction) on one message
     target: channel
     conversation: channel
-    message: timestamp         # required for gesture: the message id argument
+    message: timestamp         # required for gesture, wanted for a deletion or an edit: the message id argument
   - name: slack_history
     effect: read
     target: channel_id
   - name: slack_api            # a generic tool: its own effect, and the calls that deliver words
     effect: write
     target: []
+    description: Calls any Slack Web API method as the connected bot.   # one sentence, shown to Safety with the call
     sends:
       when: {path: [chat.postMessage, chat.update]}   # each (dotted) selector holds one of its values
       target: body.channel
@@ -1200,6 +1258,10 @@ contributes:
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
+- `description` is one plain sentence on what the tool does and where it acts. Safety reads it (600 characters at most)
+  beside the call as your words, never as the owner's: without it a check sees a name and arguments, and an address it cannot place reads as
+  an unknown recipient. `message` lets it see the text and author of the message a call reacts to, edits or deletes, or
+  that this turn did not receive it.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
   `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card
@@ -1373,8 +1435,9 @@ the same connector and provider holds the confirmation (one confirmation per bot
 in every place that holds it removes it.
 This says whose credential writes or reads, independently of who sent an incoming message. Never return your own
 sends as incoming events: from the owner's confirmed account they would read as the owner's words. A post Ouroboros
-makes as that account through another tool (an MCP server signed in as the owner) does come back through you: the
-host knows it by the event's `conversation_id` and `message.message_id`, so report the provider's own ids there
+makes as that account through another tool (an MCP server signed in as the owner) or another connector does come back
+through you: the host knows it by `conversation_id` and `message.message_id` (another connector's by its delivery
+receipt, only where the message is opened by its address), so report the provider's own ids in events and receipts
 (the Slack `ts`, the Telegram `message_id`). Where the
 provider lets you tell them apart (GitHub does), do report the account's other activity (its edits, merges and posts
 made by other tools acting as it): the host settles an event whose actor is `sends_as.id`, not reported
@@ -1504,8 +1567,14 @@ Use the connector's ordinary content-hash-bound skill token for:
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
-  exists only where the mind cites their exact words (`owner_words` of `start_task`, `schedule_followup`,
-  `manage_schedules` update) and the host verifies the bytes inside a message of theirs that reached that run.
+  exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
+  and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
+  An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
+  `previous_source_event_id` names the earlier event); `event_kind: "edit"` identifies a revision and
+  `"message_deleted"` a deletion. An app's post carries `provider_facts.posted_via_app`: Safety sees this
+  qualification by address even through a preview that omits it, and no order can cite it. The turn hears the account.
+  Slack Bridge before 1.11.1 called the app marker `provider_facts.actor_is_bot`. At an address, `actor.is_bot` or
+  `from_bot` without an app marker identifies a program; an app marker never overrides `actor.is_bot: true`.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
@@ -1689,8 +1758,9 @@ final-drain admission lock. After that author ends, normal late-answer intake
 starts an unrestricted Main owner turn with the source snapshot, current child
 work and exact owner words. Roots that turn starts, and their Continue, are the
 owner's ordinary work related to the source binding: they keep the owner's tools and
-admission, and the place lists, reads, tells and cancels them. A place's `tell_task`
-arrives as a task's words, context the work judges, never an owner directive; nothing
+admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
+running work as a task's words, signed with the place and who opened the turn it comes from:
+context the work judges, never an owner directive. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding
@@ -1717,7 +1787,7 @@ conversation/thread, actor ID and text. Keep those facts stable on retry;
 returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
 not another room's answer. Admitted attempts with an unknown outcome, lost local
 stack or cancellation return `disposition: retained`, `turn_ref` for the original,
-optional `work_ref` for a real admitted child, and `delivery_reporting_version`.
+optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
 as new work. A work view is `pending` (202) while its attempt can still change.
@@ -1836,17 +1906,19 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   - Promoted children and retained refusals keep their own references and carry no anchor.
   - A turn answered within the request (`status: "completed"`) carries the same anchor.
 
-**Saved work of a moved turn.** When the owner has moved a text turn to a Project, the owner's Pause,
-spent money or a technical stop saves it instead of ending it: the server's queue keeps its work under
-the same task id until the owner resumes it or a restart returns it. Once that custody is durable the
-request answers at every version: 1 and 2 take the `continuing` envelope; a request without
+**Saved work of a turn.** An update or a Restart that cuts a text turn returns it: the server's queue keeps
+its work under the same task id and the next process continues it from its last saved step. A request still
+waiting then answers 503 `presence_turn_interrupted` at every version. When the owner has moved the turn to a
+Project, their Pause, spent money or a technical stop saves it too, until they resume it, and once that custody
+is durable the request answers: 1 and 2 take the `continuing` envelope; a request without
 `continuation_version` answers HTTP 409 `{ok: false, code: "presence_turn_parked", disposition:
 "retained", custody: "queued", turn_ref}` instead of waiting. A resend of the same event gets the same
 answer, never a rerun. While the server's queue is unrestored or unreadable, a resend of a turn it
 may keep answers 409 `presence_turn_custody_unknown` (`custody: "unknown"`, `retained`): neither
 lost nor running; resend later. Its poll answers 202 `pending` while the queue keeps or may keep the
-work and the terminal once it ends; the resumed author reacquires the conversation and receives the
-facts since it was saved before it speaks again. Live calls and turns not moved keep the behaviour above.
+work and the terminal once it ends; the returned author reacquires the conversation and receives the
+facts since it was saved before it speaks again. A new event that meets a server already stopping for a
+restart answers 503 `presence_turn_not_started`, `retry`. Live calls keep the behaviour above.
 
 Before speaking again, the same author reacquires the conversation and active slot and receives
 observed conversation and delivery facts since its yield. Reentry retains the exact observed text,
@@ -1942,26 +2014,37 @@ The Host establishes source identity, and a task reference grants no authority.
 Reports stay in chat history, where the room view names them as delivery facts.
 
 Report physical parts separately. Preserve resolved DM IDs, actual chunk or
-fallback text, captions and provider message IDs in the receipt snapshot.
+fallback text, captions and provider message IDs (`message.message_id`, or
+`provider_message_id`) in the receipt snapshot. A receipt of a reaction or another
+operation says `message.kind: "operation"`, else the message it names reads as yours. An operation replacing
+words (`replacement_text` or `replacement_caption`) concerns a revision, not the original post; keep
+`target_message_id` and the provider-confirmed `edited_at` when available. Speech reported beside a
+reaction needs its new message ID distinct from `reaction.target.message_id`.
 For email, `accepted` means SMTP acceptance; include actual accepted/refused
 recipients and Message-ID/References, without claiming inbox arrival or reading.
 Only confirmed sent/accepted content becomes outgoing speech; failure and
 uncertainty are typed System facts. Do not report queued text as delivered.
 
-An unreadable or malformed retained chat chain makes receipt-index rebuilding
-return HTTP 503. Provider sending continues; durable receipts remain pending
-for reporting. Restore the retained history's readability before retrying the
-reports, without resending provider messages or treating missing history as empty.
+A message that did not arrive can go back to whoever sent it. Once a send tool has
+answered `queued`, a later `failed` or `uncertain` report of that message carries
+`message.answered: true`, its cause in `message.error` and, in `text`, the words
+that did not arrive. The Host checks that the named task called this skill and
+writes it one letter, which ends with the other facts of `message` (a file's name,
+the parts that did arrive): into its mailbox while it runs or is paused, later to its
+root, the owner's room or its result; a place's ended turn gives Main one System
+row too, and a reaction stays mail. It never sends the message again. Mark no end
+that the tool itself answered, and only one part of a message, once. The tool may
+promise this return only where `GET /identity` advertises
+`presence_undelivered_return: 1`; to an older Host the mark, and to any Host a value
+other than `true`, is one more provider fact.
 
-Keep report acknowledgement and backoff in the existing outbox. A Host failure
-must never put an already delivered provider message back into its send queue
-or hold later provider messages behind a failed report. Retrying the same
-immutable report returns `duplicate: true`; changed facts for the same identity
-return HTTP409. Successful response shape is
-`{ok: true, recorded: true, duplicate: false}`. The existing shared autobiography
-is the only canonical history; no separate memory or reporting scheduler is
-needed. Expose unsupported reporting or pending report failures through ordinary
-transport status and receipts.
+Keep report acknowledgement and backoff in the existing outbox. HTTP 503 means the
+Host could not read or write now: send the same report again, never the message, and
+hold no later message behind it. Retrying the same immutable report returns
+`duplicate: true`; changed facts for the same identity return HTTP 409. Successful
+response shape is `{ok: true, recorded: true, duplicate: false}`. Chat history is the
+only canonical record. Expose unsupported reporting or pending report failures
+through ordinary transport status and receipts.
 
 #### Importing earlier history
 
@@ -2180,9 +2263,10 @@ The frozen ABI is documented in
 This section shows the practical shape.
 
 Extensions declare the PluginAPI generation they bind against in the manifest
-(PluginAPI 2.8; a payload declaring any 2.x minimum negotiates the host's 2.8, methods included; a tool row
+(PluginAPI 2.9; a payload declaring any 2.x minimum negotiates the host's 2.9, methods included; a tool row
 with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6", a connector that stops following work for
-finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import):
+finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import;
+2.9 adds only the `web_search_provider` block, which a payload detects at run time instead of declaring it):
 
 ```yaml
 plugin_api: "2.8"            # major strict; minor = required minimum
@@ -2374,7 +2458,7 @@ def register(api):
     # Read-only runtime info.
     info = api.get_runtime_info()
     # {runtime_mode, app_version, data_dir, server_port, skill_dir, state_dir,
-    #  execution_mode, capabilities}  # execution_mode/capabilities: negotiate OOP availability
+    #  execution_mode, capabilities, plugin_api_version}  # execution_mode/capabilities: negotiate OOP availability
 
     # Read settings keys allow-listed in env_from_settings.
     keys = api.get_settings(["OPENROUTER_API_KEY"])
@@ -2597,9 +2681,9 @@ Inside the router's call, and inside a tool call made for a task:
   "truncated", "usage"}` (`usage`: `input_tokens`, `output_tokens`, `cost_usd`, each `None` when unknown), paid from
   the calling work's budget.
 - `api.read_source(ref, *, start=0, limit=None)` (permission `read_sources`) reads `"work"` or a granted ref from
-  this invocation. Join `text` slices via `next` before parsing JSON. A message read can give a verified Reply ref;
-  read that target separately and use its kind to distinguish published terms from a recorded answer. Non-text
-  files report `text_unavailable`. Use the source contract above for page fields and further references.
+  this invocation. Join `text` slices via `next` before parsing JSON. Read a message's verified Reply ref separately;
+  its kind distinguishes published terms from a recorded answer. MultiBrain letter parts give no ref (`reply` gap).
+  Non-text files report `text_unavailable`. See the source contract above for page fields and links.
 
 Both calls are synchronous; call them off the event loop in process. Bindings end when the handler returns, including
 in a child before async cleanup, and expired calls cannot answer. Registration, routes, WebSocket handlers,

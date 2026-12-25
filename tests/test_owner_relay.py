@@ -29,8 +29,8 @@ def test_only_held_rows_can_be_quoted_and_note_is_never_substituted(tmp_path, mo
     row, handle = source(tmp_path)
     ctx = context(tmp_path, row)
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     assert "QUOTE_NOT_HELD" in _tell_task(ctx, "receiver", "note", [handle + "0"])
     assert not events
     _tell_task(ctx, "receiver", "my own note", [handle])
@@ -48,8 +48,8 @@ def test_a_note_quoting_several_messages_keys_its_receipt_on_one_quote_s_own_roo
               {"text": "Words in the room", "source": {"chat_id": 42, "client_message_id": "owner-2", "address": "second"}}]
     monkeypatch.setattr("ouroboros.owner_relay.quote_rows", lambda ctx, handles: (quotes, ""))
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     _tell_task(context(tmp_path), "receiver", "context", ["first", "second"])
     assert (events[0]["chat_id"], events[0]["client_message_id"]) == (42, "owner-2")
 
@@ -296,12 +296,13 @@ def test_quoted_file_is_staged_on_the_recipient_drive_with_its_original_hash(tmp
 def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path, monkeypatch):
     """The teller writes one line for the owner; the saved row names the room the note came from and the work it was
     written for, by the title it had then (Main's note card reads the receiver from it)."""
-    from ouroboros.owner_relay import publish_relay, relay_sender_facts
+    from ouroboros.note_signature import card_sender
+    from ouroboros.owner_relay import publish_relay
     from ouroboros.task_results import write_task_result
     from ouroboros.tools.control_relay import _tell_task
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     _tell_task(context(tmp_path), "receiver", "a0e1:research-done,no-safe-restore", summary="  Research is done; no safe fix yet  ")
     assert events[0]["summary"] == "Research is done; no safe fix yet"
     entry, _ = write_relay(tmp_path, "receiver", relay_id="s1", note=events[0]["message"], quotes=[], chat_id=1,
@@ -321,7 +322,7 @@ def test_note_carries_the_tellers_summary_and_the_card_names_its_rooms(tmp_path,
     saved = next(found.row for found in dialogue_store.rows_by_client_id(tmp_path, entry["msg_id"]))
     assert saved["relay"]["sender"]["name"] == "Main", "history draws the same card as the live frame"
     assert saved["relay"]["target"] == relay["target"]
-    assert relay_sender_facts(tmp_path, "ghost") == {} and relay_sender_facts(tmp_path, "") == {}
+    assert card_sender(tmp_path, "ghost") == {} and card_sender(tmp_path, "") == {}
     # A row saved before the stamp (or by an older install) publishes as it is: no backfill, no invented receiver.
     older, _ = write_relay(tmp_path, "receiver", relay_id="s3", note="older", quotes=[], chat_id=1, teller_task_id="teller")
     log_chat = __import__("supervisor.message_bus", fromlist=["log_chat"]).log_chat
@@ -350,8 +351,8 @@ def test_a_note_from_a_task_turned_into_a_project_returns_to_that_project(tmp_pa
     write_task_result(tmp_path, "teller", "running", chat_id=1, title="teller")
     bind_task_to_project(tmp_path, "teller", alpha["id"], alpha["chat_id"], origin={"absent": "system"})
     events = []
-    monkeypatch.setattr("ouroboros.tools.control_routing._emit_and_wait_for_routing",
-                        lambda ctx, evt: (events.append(evt) or "live", {"status": "delivered"}))
+    monkeypatch.setattr("ouroboros.tools.control_routing.send_act",
+                        lambda ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     moved = context(tmp_path)  # current_chat_id stays 1: the admitted chat
     _tell_task(moved, "receiver", "Please give me your result.")
     assert events[0]["chat_id"] == alpha["chat_id"]
@@ -2663,8 +2664,8 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
         ctx, "Audit the seed counts", title="Seed counts audit",
         project_id=project["id"], workspace="none", owner_source=handle,
     )
-    assert out.startswith("OK: task"), out
-    assert "(no words of theirs)" in out and "counts.csv (staged at start)" in out
+    assert out.startswith("Queued to start: separate task"), out
+    assert "(no words of theirs)" in out and "counts.csv (pending with its admission)" in out
     assert "(file attached)" not in out and "Host frame" not in out and "unavailable" not in out
 
     [evt] = emitted
@@ -2712,8 +2713,9 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
     assert resolve_owner_message_source(tmp_path, owner_row_source(empty_row)[0]) is None
     empty_handle = owner_row_address(empty_row)
     held_owner_messages(ctx)[empty_handle] = {**empty_row, "_owner_source_root": str(tmp_path)}
-    refused = _start_task(ctx, "Should refuse", title="Refuse", owner_source=empty_handle)
-    assert not refused.startswith("OK: task") and len(task_queue.PENDING) == 1, refused
+    _start_task(ctx, "Should refuse", title="Refuse", owner_source=empty_handle)
+    assert load_task_result(tmp_path, emitted[-1]["task_id"])["promotion_admission"]["status"] == "rejected"
+    assert len(task_queue.PENDING) == 1
 
     option_row = {**quiz_row, "quiz": {**quiz_block, "answered_index": 0, "attachments": []}}
     pressed_oob_row = {**quiz_row, "quiz": {**quiz_block, "answered_index": 5}}
@@ -2832,7 +2834,7 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
 
     out = _start_task(ctx, "Audit east counts", title="East counts audit",
                       project_id=project["id"], workspace="none", owner_source=handle)
-    assert out.startswith("OK: task") and "east-counts.csv (staged at start)" in out, out
+    assert out.startswith("Queued to start: separate task") and "east-counts.csv (pending with its admission)" in out, out
     assert "Check east counts" in out and "(no words of theirs)" not in out
 
     [task] = task_queue.PENDING

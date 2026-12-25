@@ -28,7 +28,8 @@ from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix)
+                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS, take_shortest_prefix, last_forms,
+                                    take_last_forms)
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_parts import StoryPrices
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
@@ -48,13 +49,13 @@ _LIST_FORMS = {'F7a': ('F2', 'F7p', 'F7'), 'F5a': ('F5',), 'F8a': ('F8',)}
 _SHOWN = (("F2", "{} of my replies"), ("F7", "{} owner rows"), ("F7p", "{} other spoken rows"),
           ("F6w", "{} words of my other conversations"), ("F6g", "{} other conversations as their lines"),
           ("F6a", "{} count line of my other conversations (the window's last rung)"), ("F4", "{} room records"),
-          ("F5l", "{} story pages by first sentence"), ("F5", "{} pages or parts of my story"), ("F3", "{} retold rooms"),
+          ("F5l", "{} story records by first sentence"), ("F5", "{} pages or parts of my story"), ("F3", "{} retold rooms"),
           ("F1", "{} task fact lines"))
 _SHOWN += (("F7a", "{} aggregate row ranges"), ("F5a", "{} aggregate story lists"))
 _SHOWN += (("F8", "{} unsealed notes by label"), ("F8a", "{} aggregate note lists"))
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 3
+FORMS_VERSION = 5
 
 
 def program_history_head(snapshot):
@@ -148,7 +149,7 @@ class _Elements:
     addresses and every element's token prices, so a level is one pass over its own steps. The texts priced here are
     not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
-    def __init__(self, listed: List[Tuple[str, str, str, str]], stages):
+    def __init__(self, listed: List[Tuple[str, str, str, str]], stages, last=()):
         priced, whole_prices = [], {}
         for step, ident, whole, short in listed:
             if step in ("F5l", "F5", "F6g", "F6a"):
@@ -161,8 +162,9 @@ class _Elements:
                 whole_price = view_tokens(whole)
             priced.append((step, ident, whole_price, view_tokens(short)))
         self.priced = tuple(priced)
-        self.listed, self.ids, self.stages = tuple((step, ident) for step, ident, *_ in listed), {}, stages
-        for step, ident in self.listed:
+        self.listed, self.ids, self.last = tuple((step, ident) for step, ident, *_ in listed), {}, last
+        self.stages = {**{pair: "window_count" for group in last for pair in group}, **stages}
+        for step, ident in dict.fromkeys((*self.listed, *(pair for group in last for pair in group))):
             self.ids.setdefault(step, []).append(ident)
         self.ids = {s: tuple(ids) for s, ids in self.ids.items()}
 
@@ -214,13 +216,13 @@ def _elements(snapshot: mv.MemoryViewSnapshot) -> _Elements:
     ladder, table = snapshot.__dict__.get("_floor_elements") or ((), None)
     if ladder != LADDER:
         listed = [element for element in _list_elements(snapshot) if element[0] in LADDER]
-        table = _Elements(listed, snapshot.__dict__.get("_form_stages", {}))
+        table = _Elements(listed, snapshot.__dict__.get("_form_stages", {}), last_forms(snapshot))
         object.__setattr__(snapshot, "_floor_elements", (LADDER, table))
     return table
 
 
 def floor_elements(snapshot: mv.MemoryViewSnapshot) -> Tuple[Tuple[str, str, str, str], ...]:
-    """Ordered addressable forms, oldest first; F5 by covered-period start then sequence, across kinds.
+    """Ordered addressable forms, the longest untouched first: a story record by its newest row then its sequence, across kinds.
     Display order is independent. Core and governing words have no rung. F7 holds a project root's
     sealed rows of its human before the open ones: dated addresses, never a retelling. The elements are the
     snapshot's table's (``_elements``, listed once); their texts, which the table does not keep, are drawn here."""
@@ -451,7 +453,7 @@ def pages_text(pages: Mapping[str, Any], *, rooms: int = 3) -> str:
 
 
 def addressed_text(steps: Mapping[str, Any]) -> str:
-    """``3 task fact lines, 2 owner rows``: what a view shows only by address, in its floor note's words."""
+    """``3 task fact lines, 2 owner rows``: the reduced forms a view holds, in its floor note's words."""
     return ", ".join(text.format(steps[step]) for step, text in _SHOWN if steps.get(step))
 
 
@@ -461,7 +463,7 @@ def measure_text(fact: Mapping[str, Any], *, parts: bool = False, pages: Optiona
     (``gate_need``: the Body Map, my memory at the gate's level, the work's room, the reply reserve) against the window,
     the ordinary need (my memory with no shortened form) under that name and the need with no memory; with ``parts``
     the measure by whose part it is (``WHOSE``), else the tool schemas and the need without them too; ``composition``
-    names my memory at the gate's level by kind (``context_view_facts.telling_parts``). ``pages``
+    names my memory at the gate's level by kind and by room (``context_view_facts.start_facts``). ``pages``
     (``unfolded_pages`` of the same snapshot) names how many unfolded pages there are and where they pile up."""
     window, gate = fact["window"], gate_need(fact)
     unfolded = pages_text(pages) if pages is not None else f"pages no part or account holds yet {fact['unfolded']:,}"
@@ -572,12 +574,13 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                     kept: mv.FloorLevel = mv.FULL_VIEW, saving: int = 0,
                     measure: Optional[Callable[[mv.FloorLevel], int]] = None,
                     floor: Optional[frozenset] = None, floor_bound: Optional[int] = None,
-                    keeps: frozenset = frozenset()) -> mv.FloorLevel:
+                    keeps: frozenset = frozenset(), final: Optional[int] = None) -> mv.FloorLevel:
     """One ordered walk, then give back new cuts that fit. Previously chosen forms stay selected. A level is priced
     from the snapshot's pieces (``render_view_for_mode``'s ``measure``, by default its story and room characters).
     ``floor``: the stages this walk may take for its bound (``keeps``: steps it may not take at all); any other form
     is taken only while the view exceeds ``floor_bound`` (the window's own start bound), never with no such bound,
-    and a target's count (``by_budget``) never names it."""
+    and a target's count (``by_budget``) never names it. ``final``: every other form was refused, so ``last_forms`` free the window's bound
+    and what the refusal itself still asks (its number, 0 where it gave none)."""
     table = _elements(snapshot)
     elements = table.priced
     work_prices = WorkPrices(snapshot.room or {}, elements, view_tokens)
@@ -686,6 +689,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                     taken.discard(form)
                     if marked:
                         forced.discard(form)
+    if final is not None and physical is not None:
+        take_last_forms(table.last, taken, min(physical, measure(kept) - final), level, measure, forced)
     return level(taken)
 
 
@@ -750,22 +755,19 @@ PLACED_STEPS = ("F5l", "F5", "F7")  # found again by their records' places; a re
 PARENT_LEVEL = "the level my parent sent my story at"  # what a child's floor note names for those forms
 
 
-def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[int]]:
+def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[Any]]:
     """Each story form's place in its step's order (``memory_forms.list_elements``), from what its record keeps in every
-    capture of the same chronicle: its stage, its ``floor_order`` (covered-period start, then sequence) and, for a
-    carried human quote (F7), its index on the page. A form whose record keeps no order has no place."""
+    capture of the same chronicle: its stage, then its ``floor_order`` (its newest row, then sequence) or, for a carried
+    human quote (F7), its own ``place`` (``story_quote_rows``). A form whose record keeps no order has no place."""
     table = _elements(snapshot)
     previous, places = snapshot.__dict__.get("_story_places", (None, None))
     if previous is not table:
         orders = {str(entry["id"]): entry["floor_order"] for entry in snapshot.story
                   if isinstance(entry.get("floor_order"), list)}
-        places = {}
-        for step in PLACED_STEPS:
-            for ident in table.ids.get(step, ()):
-                record, _sep, index = ident.removeprefix("quote:").rpartition(":") if step == "F7" else (ident, "", "")
-                if (step != "F7" or ident.startswith("quote:")) and record in orders:
-                    places[step, ident] = [STAGES.index(table.stages[step, ident]), *orders[record],
-                                           *([int(index)] if step == "F7" else [])]
+        orders |= {ident: row["place"] for ident, row in mv.story_quote_rows(snapshot).items()
+                   if ident.removeprefix("quote:").rpartition(":")[0] in orders}
+        places = {(step, ident): [STAGES.index(table.stages[step, ident]), *orders[ident]]
+                  for step in PLACED_STEPS for ident in table.ids.get(step, ()) if ident in orders}
         object.__setattr__(snapshot, "_story_places", (table, places))
     return places
 
@@ -788,7 +790,7 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
         chosen.setdefault(step, set()).update(ids)
     floor: Dict[str, Any] = {"F3": sorted(chosen.get("F3", ()))}
     for step in PLACED_STEPS:
-        runs: List[List[List[int]]] = []
+        runs: List[List[List[Any]]] = []
         last = None  # the position of the run's last form in this step's order; a run never spans two stages
         for n, ident in enumerate(table.ids.get(step, ())):
             if ident in chosen.get(step, ()) and (step, ident) in places:
@@ -1125,7 +1127,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                          max_room: Optional[Mapping[str, Any]] = None, stated_window_tokens: Optional[int] = None,
                          shortest: bool = False, level: Optional[mv.FloorLevel] = None,
                          report_nano_miss: bool = False, start_saving: int = 0, telling_only: bool = False,
-                         telling_floor: bool = False, request_limit: Optional[int] = None,
+                         telling_floor: bool = False, request_limit: Optional[int] = None, final: Optional[int] = None,
                          prices: Optional[Dict[Any, Any]] = None, choose_level: Optional[Callable] = None) -> ViewFit:
     """One mode's projection, the floor decided once.
 
@@ -1215,7 +1217,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
     priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
     walk = dict(kept=select(kept or inherited_level(snapshot)), measure=priced,
-                floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None)
+                floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None, final=final)
     if telling_only:  # TELLING_STAGES also prices openings and conversation forms that omit untold words.
         level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=priced, floor=ORDINARY_STAGES, saving=math.inf)
     elif shortest and level is None:  # A saving no form can pay takes every form in walk order; no physical bound

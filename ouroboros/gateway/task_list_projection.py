@@ -1,8 +1,9 @@
 """Compact public projections for ``GET /api/tasks`` list rows and queue snapshots.
 
 Full task envelopes live behind ``GET /api/tasks/{id}`` (``ouroboros tasks show``).
-List rows summarize swarm receipts and omit trace carriers before the public deep
-copy, then compact other evidence and custody. Queue-only reads skip task results.
+List rows summarize swarm receipts and omit trace carriers and peer-letter words
+before the public deep copy, then compact other evidence and custody. Queue-only
+reads skip task results.
 """
 from __future__ import annotations
 
@@ -130,9 +131,31 @@ def _swarm_receipt_summary(receipt: Dict[str, Any], task_id: Any) -> Dict[str, A
     return summary
 
 
+def _without_letter_words(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """A row or its metadata with each Reply on a peer-letter part as its stored, shallow reference.
+
+    The part's whole words ride a turn's ``reply_reference`` and a session child's frozen
+    ``work_order_reply_views``; the durable record and ``GET /api/tasks/{id}`` keep them.
+    """
+    reply, views = fields.get("reply_reference"), fields.get("work_order_reply_views")
+    if not isinstance(reply, dict) and not isinstance(views, dict):
+        return fields
+    from ouroboros.chat_references import stored_reply
+    from ouroboros.peer_letter_reply import is_key
+
+    if isinstance(reply, dict) and is_key(reply.get("address")):
+        fields = {**fields, "reply_reference": stored_reply(reply)}
+    if isinstance(views, dict) and any(map(is_key, views)):
+        fields = {**fields, "work_order_reply_views": {
+            address: stored_reply(view) if is_key(address) else view for address, view in views.items()}}
+    return fields
+
+
 def _prepare_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
     receipt, comparison = row.get("swarm_receipt"), row.get("swarm_comparison")
-    out = dict(row)
+    out = dict(_without_letter_words(row))
+    if isinstance(metadata := out.get("metadata"), dict):
+        out["metadata"] = _without_letter_words(metadata)
     for key in _TRACE_DETAIL_FIELDS:
         out.pop(key, None)
     out.pop("swarm_comparison_omitted", None)  # this marker belongs to the projection

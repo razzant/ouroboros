@@ -1,4 +1,3 @@
-import './api_types.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { clearChatPreviews, documentScope, provenScope } from './chat_preview.js';
 
@@ -720,17 +719,6 @@ export const apiClient = {
         throw new Error('Unrecognized settings save reply.');
     }),
     /**
-     * Finish first-run onboarding in ONE atomic owner-scoped save (D-8):
-     * settings + runtime mode + safety default + the completion fact land
-     * together, or nothing does. The install-time agent preset and its marker
-     * ride the same write only when the response says `preset.applied` —
-     * `not_requested`, `skipped_by_owner` and `not_install_time` are ordinary
-     * successes that persist no preset.
-     * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteRequest`.
-     * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteResponse`.
-     */
-    completeOnboarding: (payload) => jsonPost('/api/onboarding/complete', payload),
-    /**
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OnboardingSubagentsPreviewResponse`.
      */
@@ -750,14 +738,10 @@ export const apiClient = {
      * @param {Object} choice — Python contract: `ouroboros/gateway/work_contracts.py::OwnerChatProcessingRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/work_contracts.py::OwnerChatProcessingResponse`. */
     ownerChatProcessing: (choice) => jsonPost('/api/owner/chat-processing', choice, { headers: APP_SETTINGS_ORIGIN }),
-    /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OwnerSafetyModeResponse`. */
-    ownerSafetyMode: (mode) => jsonPost('/api/owner/safety-mode', { mode }),
     /** A log's newest rows; `view` 'compact' bounds each row and keeps its `ts` and `type` (ouroboros/gateway/logs.py). */
     logsTail: (name, limit = 2000, view = '') => fetchJson(`/api/logs/${encodeURIComponent(name)}?limit=${encodeURIComponent(limit)}${view ? `&view=${encodeURIComponent(view)}` : ''}`, { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/model_route_contracts.py::ResponseLimitAckResponse`. */
     ownerCapabilityAck: (payload) => jsonPost('/api/owner/capability-ack', payload),
-    /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::OpenAICompatibleModelsResponse`. */
-    openAICompatibleModels: (payload) => jsonPost('/api/openai-compatible/models', payload),
     /**
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::ProviderTestRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::ProviderTestResponse`.

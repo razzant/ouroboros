@@ -323,6 +323,11 @@ def _preflight(config: PreflightConfig) -> dict[str, Any]:
             )
             details["target_runtime_actor"] = target_actor
             mismatches.extend(target_actor["mismatches"])
+            if "declared_runtime_actor" in details:
+                declared = [seat["delivery"] for seat in details["declared_runtime_actor"]["review_pool"]]
+                serving = [seat["delivery"] for seat in target_actor["review_pool"]]
+                if serving != declared:
+                    mismatches.append(f"review delivery: server={serving!r} expected={declared!r}")
         details["server_scaffold_settings"] = {
             k: server_settings.get(k)
             for k in (

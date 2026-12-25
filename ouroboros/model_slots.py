@@ -13,7 +13,7 @@ import copy
 import dataclasses
 import json
 import logging
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import AbstractSet, Mapping
 
@@ -144,22 +144,9 @@ def model_role_option(key: str, role: str, *, settings: dict | None = None, mode
 
 def model_role_option_with_owner(key: str, role: str, *, settings: dict | None = None, model: str | None = None,
                                  use_local: bool | None = None) -> tuple[str | int, str]:
-    """Read the declaration and its owning role (``fallback:<index>`` for a chain entry).
-
-    Unlabelled calls use Auto, not Main inferred by string equality. Reviewers
-    and configured agents carry their own existing route credential field.
-    ``model`` is the route a send of the role uses: an account pin and an
-    acknowledged window are the own facts of the engine the role's configured
-    route names (``_configured_engine``). On another engine a window reads Auto
-    (0: unknown, discovered there, never a capacity); an account pin is refused
-    typed (``account_pinned_on_another_engine``): it names an account of another
-    computer, and quietly sending under that engine's Auto account instead would
-    spend an account the owner did not choose. A model of another kind (an API key, the local runtime) is no
-    engine of the configured route either: its pin reads Auto, never the configured engine's. Processing is no
-    engine fact. Inherited tiers and context windows apply only while ``(model, use_local)`` matches the owning
-    role's physical route (``_same_physical_route``); an explicit override to another destination never carries
-    the followed role's tier or window. ``use_local`` is the send's real lane, never its text (``parse_model_route``).
-    """
+    """Read the option and its owning role. With a send route, refuse a pin on another subscription
+    source or engine. API/local routes have no subscription pins; a window from another subscription reads Auto.
+    Inherited tiers and windows apply only on the owning role's physical route."""
     value, owner = _authored_role_option_with_owner(key, role, settings=settings)
     if (model is not None and value and owner != role
             and key in (MODEL_PROCESSING_PREFERENCES_KEY, MODEL_CONTEXT_WINDOWS_KEY)):
@@ -167,25 +154,25 @@ def model_role_option_with_owner(key: str, role: str, *, settings: dict | None =
             return ("" if key == MODEL_PROCESSING_PREFERENCES_KEY else 0), role
     if model is None or key == MODEL_PROCESSING_PREFERENCES_KEY or not value:
         return value, owner
-    from ouroboros.provider_models import claudexor_engine, provider_for_model
+    from ouroboros.provider_models import parse_model_route, subscription_binding_mismatch
 
-    if key == MODEL_ACCOUNTS_KEY and provider_for_model(str(model), use_local=use_local) != "claudexor":
-        return "", role
-    if claudexor_engine(str(model), use_local=use_local) == _configured_engine(role, settings):
-        return value, owner
+    actual = parse_model_route(model, use_local=use_local)
+    configured, local = _configured_option_route(owner, settings)
+    declared = parse_model_route(configured, use_local=local)
     if key == MODEL_ACCOUNTS_KEY:
-        from ouroboros.llm_attempt import ConnectionUnavailable
+        if actual.kind != "claudexor":
+            return "", role
+        if reason := subscription_binding_mismatch(actual, declared):
+            from ouroboros.llm_attempt import ConnectionUnavailable
 
-        raise ConnectionUnavailable(str(model)[:120], "account_pinned_on_another_engine")
-    return 0, role
+            raise ConnectionUnavailable(model[:120], reason)
+    elif "claudexor" in (actual.kind, declared.kind) and subscription_binding_mismatch(actual, declared):
+        return 0, role
+    return value, owner
 
 
-def _configured_engine(role: str, settings: dict | None) -> str:
-    """The remote engine the route ``role`` is configured with names ("" for this computer's engine or another kind):
-    a chain entry its own, on the chain's one lane; every other role the route it follows now, by
-    ``route_choice.following_route``'s one slot rule: a missing or blank slot reads blank (the Supervisor's follows
-    Light's, an empty Light Main's), never the shipped model of that slot."""
-    from ouroboros.provider_models import claudexor_engine
+def _configured_option_route(role: str, settings: dict | None) -> tuple[str, bool]:
+    """A chain entry uses its own configured route; a single slot uses the route it follows."""
     from ouroboros.route_choice import box_checked, following_route
 
     def read(key: str) -> str:
@@ -198,10 +185,9 @@ def _configured_engine(role: str, settings: dict | None) -> str:
         index = int(position) if position.isdigit() else -1
         model = chain[index] if 0 <= index < len(chain) else ""
         local = box_checked(read("USE_LOCAL_FALLBACK"), typed=settings is None)
-    else:
-        model, local = following_route(family, read=lambda key: (
-            settings.get(key) if settings is not None else runtime_setting(key, "")) or "")
-    return claudexor_engine(model, use_local=local)
+        return model, local
+    return following_route(family, read=lambda key: (
+        settings.get(key) if settings is not None else runtime_setting(key, "")) or "")
 
 
 def _role_breaks_follow(role: str, *, settings: dict | None = None) -> bool:
@@ -246,10 +232,8 @@ def _follow_chain(role: str, *, settings: dict | None = None) -> tuple[str, ...]
 def _same_physical_route(owner_role: str, model: str, use_local: bool | None, settings: dict | None) -> bool:
     """Whether physical destination ``(model, use_local)`` matches ``owner_role``'s configured route."""
     from ouroboros.provider_models import parse_model_route
-    from ouroboros.route_choice import following_route
 
-    cfg_model, cfg_local = following_route(owner_role, read=lambda key: (
-        settings.get(key) if settings is not None else runtime_setting(key, "")) or "")
+    cfg_model, cfg_local = _configured_option_route(owner_role, settings)
     if not cfg_model and not cfg_local:
         return True
     actual = parse_model_route(model, use_local=use_local)
@@ -517,11 +501,13 @@ def acting_model_role(ctx: object, *, model_role: str = "") -> str:
 
 
 def task_model_binding(task: dict, *, context_fit_plan: object = None,
-                       overrides: dict | None = None) -> tuple[str, str | None]:
+                       overrides: dict | None = None, send_route: tuple[str, bool] | None = None,
+                       settings: dict | None = None) -> tuple[str, str | None]:
     """Bind an acting call to its explicit role, active fit plan or frozen actor.
 
     Callers may pass their live owner's overrides; this pure projection never
     captures another task's ambient wait or turns an observed Auto account into a pin.
+    A live inherited pin is read against the actual send or fit, not the supervisor's captured model.
     Owner work carrying a lead uses Auto, never Main's pin.
     """
     from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, lead_snapshot
@@ -542,31 +528,29 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
     metadata_role = metadata.get("model_role") if metadata.get("model_role") != LEAD_ROLE else ""
     role = str(task.get("model_role") or getattr(context_fit_plan, "model_role", "")
                or lead_role or metadata_role or actor_role)
-    pin = task.get("credential_profile_id")
+    choice = (overrides or {}).get(role, {})
+    pin = choice.get("model_account_override", task.get("credential_profile_id"))
     if pin is None and role == LEAD_ROLE:
         pin = ""
     elif pin is None and role == actor_role and actor_role != "main":
-        followed = str((cognitive or {}).get("follows_role") or "")  # a nanny following its parent's role: that role's current pin
-        if followed:  # on the engine that role runs on now (a pin is its engine's own)
-            from ouroboros.route_choice import following_route
+        if followed := (cognitive or {}).get("follows_role"):
+            from ouroboros.route_choice import following_route, live_route_scope
 
-            model, local = following_route(followed)
-            pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, model=model, use_local=local) or "")
+            with live_route_scope() if settings is None else nullcontext():
+                model, local = (send_route if send_route is not None else (
+                    following_route(followed) if settings is None else following_route(followed, read=lambda k: settings.get(k, ""))))
+                pin = str(model_role_option(MODEL_ACCOUNTS_KEY, followed, settings=settings,
+                                            model=model, use_local=local) or "")
         else:
             pin = str((cognitive or route).get("credential_profile_id") or "")
-    pin = (overrides or {}).get(role, {}).get("model_account_override", pin)
     return role, pin
 
 
 def route_binding(model: str, use_local: bool, role: str, *,
                   overrides: dict | None = None) -> tuple[str, bool, str]:
-    """The complete identity a send on ``role`` uses: model, locality and account.
+    """Actual route after a wait-card switch, with its explicit account or the source-bound role pin.
 
-    A live owner choice for the role (a wait-card switch) replaces the configured
-    route exactly as the send applies it; the account is the configured pin or
-    empty Auto, never an observed Auto account, and routes without accounts have
-    none; a pin binds only on its own engine (``model_role_option``). Equal model
-    strings with different accounts are different routes.
+    Empty means Auto for a subscription and no account for an API/local route; a receipt cannot pin Auto.
     """
     from ouroboros.provider_models import provider_for_model
 
@@ -581,7 +565,7 @@ def route_binding(model: str, use_local: bool, role: str, *,
 
 
 def kept_route_binding(model: str, use_local: bool, role: str, *, overrides: dict | None = None) -> tuple:
-    """``route_binding`` of a refusal kept by value; ``()`` once Settings pinned the role's model on another engine."""
+    """``route_binding`` of a refusal kept by value; ``()`` if the saved pin no longer applies."""
     from ouroboros.llm_attempt import ConnectionUnavailable
     try: return route_binding(model, use_local, role, overrides=overrides)
     except ConnectionUnavailable: return ()

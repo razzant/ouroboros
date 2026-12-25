@@ -62,10 +62,13 @@ def test_scanners_see_the_shape_they_refuse():
 
 # One glass and one shadow for what floats: each object below rests on the float shadow token, the toast and the staged
 # file wear the float surface and the one glass with no visible rim (the staged file also its resting shadow, its edge on a
-# light room), the status badge the one glass, and the three named veils soften with the one scrim filter. Every
+# light room), the status badge the one glass, and the three named veils soften with the one scrim filter. The bars whose
+# own words stand over words that scroll under them (Search in a chat, Agents' choice of who reviews) wear the menus'
+# opaque backing instead: a glass under a scroller's edge mask is flattened and lets those words through. Every
 # unconditioned rule naming the bare selector (alone or in a list) counts, so a later override is seen too.
 FLOAT_SHADOW = (".toast", ".files-preview-image", ".files-drop-card", ".onboarding-restart-card",
-                ".chat-file-dialog", ".document-reader", ".project-panel")
+                ".chat-file-dialog", ".document-reader", ".project-panel", ".agents-choice")
+OPAQUE = (".chat-find", ".agents-choice")
 FLOAT_SURFACE = (".toast", ".attach-badge")
 GLASS = (".toast", ".attach-badge", ".status-badge")
 SCRIMS = (".onboarding-overlay-backdrop", ".files-drop-overlay", ".project-panel-backdrop")
@@ -92,6 +95,9 @@ def floating_material_drift(css: str) -> list[str]:
     for selector in FLOAT_SHADOW:
         if set(_declarations(css, selector).get("box-shadow", ["missing"])) != {"var(--elev-float)"}:
             found.append(f"{selector} shadow")
+    for selector in OPAQUE:
+        if set(_declarations(css, selector).get("background", ["missing"])) != {"var(--popup-float)"}:
+            found.append(f"{selector} backing")
     for selector in FLOAT_SURFACE:
         decls = _declarations(css, selector)
         rims = [v for name in ("border", "border-color") for v in decls.get(name, [])]
@@ -105,9 +111,10 @@ def floating_material_drift(css: str) -> list[str]:
     for selector in SCRIMS:
         if set(_declarations(css, selector).get("backdrop-filter", ["missing"])) != {"var(--scrim-filter)"}:
             found.append(f"{selector} veil")
-    # Forced colours drop the shadow: the toast's transparent outline is the edge they paint.
-    if set(_declarations(css, ".toast").get("outline", ["missing"])) != {"1px solid transparent"}:
-        found.append(".toast forced-colours edge")
+    # Forced colours drop the shadow: a transparent outline is the edge they paint.
+    for selector in (".toast", ".agents-choice"):
+        if set(_declarations(css, selector).get("outline", ["missing"])) != {"1px solid transparent"}:
+            found.append(f"{selector} forced-colours edge")
     return found
 
 
@@ -118,7 +125,8 @@ GOOD = (".toast { background: var(--surface-float); box-shadow: var(--elev-float
         ".files-preview-image { box-shadow: var(--elev-float); } .files-drop-card { box-shadow: var(--elev-float); }"
         ".onboarding-restart-card { box-shadow: var(--elev-float); }"
         ".chat-file-dialog, .document-reader { box-shadow: var(--elev-float); }"
-        ".project-panel { box-shadow: var(--elev-float); }"
+        ".project-panel { box-shadow: var(--elev-float); } .chat-find { background: var(--popup-float); }"
+        ".agents-choice { background: var(--popup-float); box-shadow: var(--elev-float); outline: 1px solid transparent; }"
         ".onboarding-overlay-backdrop { backdrop-filter: var(--scrim-filter); }"
         ".files-drop-overlay { backdrop-filter: var(--scrim-filter); }"
         ".project-panel-backdrop { backdrop-filter: var(--scrim-filter); }")
@@ -133,6 +141,7 @@ def test_floating_material_scanner_sees_drift():
             (".status-badge { backdrop-filter: blur(8px); }", [".status-badge glass"]),
             (".attach-badge { box-shadow: none; }", [".attach-badge edge"]),
             (".x, .files-drop-overlay { backdrop-filter: blur(3px); }", [".files-drop-overlay veil"]),
+            (".agents-choice { background: var(--surface-float); }", [".agents-choice backing"]),  # its rows would read through
             (".toast { outline: none; }", [".toast forced-colours edge"])):
         assert floating_material_drift(GOOD + broken) == expected, broken
 
@@ -140,5 +149,5 @@ def test_floating_material_scanner_sees_drift():
 def test_floating_objects_wear_the_shared_material():
     from pathlib import Path
 
-    css = (Path(__file__).resolve().parents[1] / "web" / "style.css").read_text(encoding="utf-8")
-    assert floating_material_drift(css) == []
+    web = Path(__file__).resolve().parents[1] / "web"
+    assert floating_material_drift("\n".join((web / name).read_text(encoding="utf-8") for name in ("style.css", "settings.css"))) == []

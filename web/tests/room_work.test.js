@@ -2311,6 +2311,30 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
     } finally { shade?.destroy(); restoreDom(prior); }
 });
 
+test('a Project\'s latest task that was cut off says why while its wrap-up still runs, never its last step', () => {
+    const { prior, mount } = installDom();
+    let shade;
+    try {
+        const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+        const panel = node('project-panel', mount), page = node('page', panel), header = node('project-panel-bar', page);
+        page.closest = selector => selector === '.project-panel' ? panel : null;
+        const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+        const badge = node('status-badge', node('app-page-actions', header)), messages = node('chat-messages', page);
+        const record = { root: node('chat-live-card', messages), groupId: 't-run', phase: 'working', finalizingHold: true, collapsedActivity: 'Reading the map.',
+            observedOutcome: 'cancelled', observedCause: { outcome: 'cancelled', text: 'The workers restarted.' } };
+        shade = createRoomWork({ page, statusBadge: badge, messagesDiv: messages, asPanel: true,
+            ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
+            works: () => workState([]), liveCardRecords: new Map([['t-run', record]]), pendingSubmissions: new Map() });
+        titleRow.children.find(el => el.classList.contains('rw-trigger')).click();
+        const list = header.children.find(el => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list');
+        const focus = () => list.querySelector('.rw-focus');
+        assert.deepEqual([focus().textContent, focus().hidden], ['The workers restarted.', false]);
+        Object.assign(record, { finalizingHold: false, observedOutcome: '', observedCause: null });
+        shade.update(); nextFrame();
+        assert.equal(focus().hidden, true, 'a task still at work says no closing words');
+    } finally { shade?.destroy?.(); restoreDom(prior); }
+});
+
 test('a settled row of a work named by its closing sentence says the longer line once, as its name; another name keeps its line', () => {
     const line = 'Проверил оба формата, в т. ч. таблицы.';
     const cut = 'Проверил оба формата, в т.';
@@ -2591,6 +2615,70 @@ test('Back to reading restores the +74 px neighbour message when a straddling te
         } finally { shade?.destroy(); restoreDom(prior); }
     }
 });
+
+// Main lets a silent work's card go once the reader has left it (task_origin.js) and keeps its record, until its page goes too.
+for (const [name, start, kept, words] of [
+    ['stands the card he read again', 2000, true, 'Returned to where you were reading.'],
+    ['stands the card he had below the last line of a message again', 1940, true, 'Returned to where you were reading.'],
+    ['to a card let go with its page takes the row below it', 2000, false, 'Returned to the nearest loaded place.'],
+]) {
+    test(`Back from View question ${name}, and reads no page`, async () => {
+        const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount);
+            const header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+            const messages = node('chat-messages', page);
+            messages.offsetHeight = messages.clientHeight = 750;
+            messages.scrollHeight = 5000;
+            let scrollTop = start;
+            Object.defineProperty(messages, 'scrollTop', { get: () => scrollTop, set: (value) => { scrollTop = Math.max(0, Math.min(4250, value)); } });
+            messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+            const placed = (cls, y, height) => {
+                const el = node(cls, messages);
+                el.y = y;
+                el.getBoundingClientRect = () => ({ top: el.y - scrollTop, bottom: el.y - scrollTop + height, left: 0, right: 600, width: 600, height });
+                el.getClientRects = () => [el.getBoundingClientRect()];
+                el.closest = (selector) => ((selector === '[data-history-id]' && el.dataset.historyId)
+                    || (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) ? el : null);
+                return el;
+            };
+            const above = placed('chat-bubble', 1700, 250), card = placed('chat-live-card', 1960, 300), below = placed('chat-bubble', 2274, 120);
+            card.dataset.taskId = 't-wake';
+            above.dataset.historyId = 'chat:41';
+            below.dataset.historyId = 'chat:42';
+            const record = { root: card, groupId: 't-wake', items: [] }, records = new Map([['t-wake', record]]);
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+            const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+            const read = [];
+            shade = createRoomWork({
+                page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading,
+                historyReveal: createHistoryReveal({ feed: messages, records, reading, present: () => true,
+                    pager: { pageOf: () => 'replay:left', revisit: async (cursor) => { read.push(cursor); return { status: 'applied' }; } },
+                    show: () => { messages.insertBefore(card, below); below.y = 2274; } }),
+                revealQuestion: async () => { scrollTop = 3600; return true; },
+                captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+                works: () => workState([asking('t-ask', 'q-1')], room('working')), liveCardRecords: records, pendingSubmissions: new Map(),
+            });
+            titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
+            header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list').children[0]
+                .querySelector('.rw-verb').children[0].click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            card.remove();
+            below.y = 1960;  // the rows below close up
+            if (!kept) records.delete('t-wake');
+            page.children.find((el) => el.classList.contains('rw-back')).click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.equal(card.isConnected, kept);
+            assert.equal((kept ? card : below).getBoundingClientRect().top, (kept ? 1960 : 2274) - start, 'where he read it');
+            assert.equal(page.children.find((el) => el.getAttribute('role') === 'status').textContent, words);
+            assert.deepEqual(read, []);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    });
+}
 
 test('navigating from the bottom edge through View question and Back keeps auto-follow for the next 160 px reply', async () => {
     const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));

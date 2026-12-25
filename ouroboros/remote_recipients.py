@@ -74,6 +74,9 @@ UNCONFIRMED = "remote_recipient_unconfirmed"
 SEND_REFUSAL = "remote_scope_unconfirmed"
 CHECKER_CHOICES = ("keep", "send")
 IDENTITY = ("engine", "ssh_host", "engine_home", "store", "principal", "source")
+#: What a work may point one check at (``owner_citation.shown_rows``).
+_SHOWN_WORDS = ("; a work can also show its checks a message or a card answer of yours from another conversation, a private "
+                "one included, with what you wrote in that chat after it and how it was changed")
 #: What each scope carries there, as the owner reads it before confirming.
 SCOPES: Dict[str, str] = {
     "main": "Main's conversations, work in Main on its own model, the rooms that follow Main (a room set to follow it "
@@ -82,7 +85,7 @@ SCOPES: Dict[str, str] = {
                      "which can include other rooms' memory. Not Safety, other model roles or Projects.",
     "safety": "Safety checks of actions in every room and place: each action as the check reads it (what it would "
               "send or change, and where), the messages that led to it, your rules and the places' notes, and earlier "
-              "verdicts",
+              "verdicts" + _SHOWN_WORDS,
     "light": "Light's short jobs: memory drafts, names and translations, each with the text it needs",
     "vision": "Image reading: the images and the request about them",
     "consciousness": "Background consciousness and its turns in places: its wakes, the place conversations it answers "
@@ -91,7 +94,7 @@ SCOPES: Dict[str, str] = {
             "rooms' memory",
     "work": "This work's calls in this role until it ends: its conversation and the memory it can read",
     "work_safety": "This work's Safety checks until it ends: each action as the check reads it, the messages that led to "
-                   "it, your rules and the places' notes",
+                   "it, your rules and the places' notes" + _SHOWN_WORDS,
 }
 SETTINGS_SCOPES = ("main", "safety", "light", "vision", "consciousness", MAIN_CHAT_SCOPE)
 FOLLOWING_ROLES = ("light", "safety", "vision", "consciousness")  # the slots an empty value lets follow Main
@@ -517,12 +520,16 @@ def confirm_routing_recipients(recipients: list[dict], fingerprint: str) -> None
 
 # --- the three writers' judgements --------------------------------------------------------------------------------
 
-def _effective(document: Mapping[str, Any], *, present: bool = True) -> Dict[str, Any]:
+def _effective(document: Mapping[str, Any], *, present: bool = True, network: bool = False) -> Dict[str, Any]:
     """The settings a document runs on (defaults, environment, proposals, deployment policy), as routes read them."""
     from ouroboros import config
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
-    return apply_runtime_provider_defaults(config.settings_of_document(dict(document), present=present))[0]
+    raw = dict(document)
+    if network:
+        # Resolve proposals too without temporary Local choices, not just the lane on the resulting route.
+        raw.update(dict.fromkeys(("USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_CONSCIOUSNESS", "USE_LOCAL_FALLBACK"), False))
+    return apply_runtime_provider_defaults(config.settings_of_document(raw, present=present))[0]
 
 
 def _saved_settings() -> Dict[str, Any]:
@@ -607,42 +614,63 @@ def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: 
         return False
 
 
-def _clear_following_options(prepared: Dict[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
-                             removed: set) -> str:
-    """Do not carry an unchanged account or manual window to a different engine via an inherited role."""
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
+def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
+                           removed: set, explicit_options: Mapping[str, str]) -> str:
+    """Drop carried choices only where the stored network binding moves, including through Light to Safety."""
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_ROLE_SETTINGS,
+                                       _parse_model_list, normalize_model_role_options)
+    from ouroboros.provider_models import parse_model_route
     from ouroboros.route_choice import following_route
     from ouroboros.settings_launch_inputs import has_role_map_layer, write_role_map_edits
 
-    def location(role, settings):
-        return _remote_engine(*following_route(role, read=settings.get))
+    def binding(model):
+        route = parse_model_route(model, use_local=False)
+        return route.kind, route.connection, _source(model) if route.kind == "claudexor" else ""
 
-    moved = [role for role in FOLLOWING_ROLES if _follows(role, after.get)
-             and location(role, before) != location(role, after)]
+    def route(role, settings):
+        return binding(following_route(role, read=settings.get)[0])
+
+    moved = [role for role in ("main", *FOLLOWING_ROLES) if route(role, before) != route(role, after)]
+    old_chain, new_chain = ([binding(model) for model in _parse_model_list(settings.get(MODEL_ROLE_SETTINGS["fallback"]))]
+                            for settings in (before, after))
+    positions = [i for i in range(max(len(old_chain), len(new_chain))) if old_chain[i:i + 1] != new_chain[i:i + 1]]
     cleared = {}
     for key, label in ((MODEL_ACCOUNTS_KEY, "account"), (MODEL_CONTEXT_WINDOWS_KEY, "manual window")):
-        if not moved or key in removed:
+        if key in removed or (not moved and not positions):
             continue
         old, _ = normalize_model_role_options(key, before.get(key))
         new, _ = normalize_model_role_options(key, after.get(key))
-        reset = [role for role in moved if new.get(role) and new[role] == old.get(role)]
-        if reset:
-            for role in reset:
+        chosen = explicit_options.get(key)
+        empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
+        edits = {role: empty for role in moved if chosen not in ("", role) and new.get(role) and new[role] == old.get(role)
+                 and (key != MODEL_ACCOUNTS_KEY or route(role, before)[0] == "claudexor")}
+        if positions and chosen not in ("", "fallback"):
+            previous, kept = old.get("fallback", []), list(new.get("fallback", []))
+            for i in positions:
+                if (i < len(kept) and kept[i] and kept[i:i + 1] == previous[i:i + 1]
+                        and (key != MODEL_ACCOUNTS_KEY or (i < len(old_chain) and old_chain[i][0] == "claudexor"))):
+                    kept[i] = empty
+                    edits["fallback"] = kept
+        if edits:
+            for role in edits:
                 cleared.setdefault(role, []).append(label)
             if key not in prepared or has_role_map_layer(prepared, key):
-                empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
-                write_role_map_edits(prepared, prepared, {key: dict.fromkeys(reset, empty)})
+                write_role_map_edits(prepared, prepared, {key: edits})
             else:
-                prepared[key] = normalize_model_role_options(key, {role: value for role, value in new.items() if role not in reset})[1]
+                kept = {role: value for role, value in new.items() if role not in edits}
+                if "fallback" in edits:
+                    kept["fallback"] = edits["fallback"]
+                prepared[key] = normalize_model_role_options(key, kept)[1]
     if not cleared:
         return ""
-    names = "; ".join(f"{_ROUTE_NAMES[role]}: {' and '.join(options)}" for role, options in cleared.items())
-    return (f"These choices won't follow to another engine ({names})."
+    names = "; ".join(f"{_ROUTE_NAMES.get(role, 'Fallback models')}: {' and '.join(options)}" for role, options in cleared.items())
+    return (f"These choices won't follow to another source or engine ({names})."
             + (" Keeping the current Safety checker also keeps its options." if "safety" in cleared else ""))
 
 
 def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str, Any], *,
-                         authority: bool = False, unset: Iterable[str] = ()) -> None:
+                         authority: bool = False, unset: Iterable[str] = (),
+                         explicit_options: Optional[Mapping[str, str]] = None) -> None:
     """``config.prepare_settings_for_persist``'s judgement of ``prepared`` replacing ``stored`` (``None``: no document
     yet), under the settings lock, as it lands (``unset`` removed afterwards); ``authority``: the door may move
     Safety's checker. Refuses or previews before anything is saved, else writes the record: the grants still standing
@@ -652,17 +680,29 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
 
     document, removed = (dict(stored) if isinstance(stored, Mapping) else {}), {*unset, SCOPES_KEY}
     main_chat_only = _MAIN_CHAT_CHOICE.get()
-    if not main_chat_only and not _ANSWER.get() and not _may_reach_a_server(document, prepared):
+    local_only = not main_chat_only and not _ANSWER.get() and not _may_reach_a_server(document, prepared)
+    if local_only:
+        from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+
+        route_keys = tuple(MODEL_ROLE_SETTINGS[role] for role in ("main", *FOLLOWING_ROLES, "fallback"))
+        if not removed.intersection(route_keys) and all(prepared.get(key) == document.get(key) for key in route_keys):
+            _keep_stored(prepared, document)
+            return
+    present = isinstance(stored, Mapping)
+    candidate = without_unset(prepared, removed)
+    options_note = "" if main_chat_only else _clear_rebound_options(
+        prepared, _effective(document, present=present, network=True), _effective(candidate, network=True),
+        removed, explicit_options or {})
+    if local_only:
         _keep_stored(prepared, document)
         return
-    before = _effective(document, present=isinstance(stored, Mapping))
-    after = _effective(without_unset(prepared, removed))
+    before = _effective(document, present=present)
+    after = _effective(candidate)
     known = engines(after)
     kept_checker = None
     if main_chat_only:
         view = _main_chat_preview(before, after, known)
     else:
-        options_note = _clear_following_options(prepared, before, after, removed)
         pinnable = not removed & set(_PIN_KEYS) and str(before.get(_PIN_KEYS[0]) or "") == str(after.get(_PIN_KEYS[0]) or "")
         view = preview(before, after, engine=(_ANSWER.get() or {}).get("engine", ""), authority=authority,
                        following=_following_rooms, pinnable=pinnable, options_note=options_note)

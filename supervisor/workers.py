@@ -380,7 +380,7 @@ def repo_writer_gate_held() -> bool:
 
 def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> bool:
     """Publish stopped saved work before any writer can use a released update gate."""
-    from supervisor.restart_retention import recover_aborted_update
+    from supervisor.restart_retention import panic_recorded, recover_aborted_update
     from supervisor.update_merge import active_update_tx
 
     with _queue_lock:
@@ -389,8 +389,8 @@ def open_repo_writer_admission_after_update_abort(expected_reason: str = "") -> 
         with _repo_writer_gate_lock:
             if expected_reason and _repo_writer_gate_reason != expected_reason:
                 return False
-        if not recover_aborted_update(DRIVE_ROOT, RUNNING, PENDING):
-            log.warning("Update abort retains writer admission: saved-work handoff is unconfirmed")
+        if not recover_aborted_update(DRIVE_ROOT, RUNNING, PENDING) or panic_recorded(DRIVE_ROOT):
+            log.warning("Update abort retains writer admission: Panic, or the saved-work handoff is unconfirmed")
             return False
         return open_repo_writer_admission(expected_reason=expected_reason)
 
@@ -419,10 +419,16 @@ def repo_writer_admission_fact(*, quiz: bool = False) -> tuple[str, str, dict]:
 
 
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
-    """Only the tx-authorized resolver may dispatch while the gate is closed."""
+    """Only the tx-authorized resolver may dispatch while the gate is closed, and beside it, as a new conversation
+    does, one its lane continues or a closed door saved (``worker_chat_lane.owner_conversation_gate_open``)."""
     metadata = task.get("metadata")
     if not isinstance(metadata, dict) or "managed_update" not in metadata:
-        return not repo_writer_admission_closed()
+        if not repo_writer_admission_closed():
+            return True
+        from supervisor.conversation_lane import resumes_on_lane
+        from supervisor.worker_chat_lane import owner_conversation_gate_open
+
+        return resumes_on_lane(task) and owner_conversation_gate_open()
     # A restored resolver needs its original transaction even if a foreign/missing checkout has no active marker.
     try:
         from supervisor.update_merge import authorized_assisted_task
@@ -440,9 +446,8 @@ def drain_repo_writers(timeout: Optional[float] = None) -> List[str]:
     return get_direct_activity_registry().wait_until_empty(float(REPO_WRITER_DRAIN_SEC if timeout is None else timeout))
 
 
-def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_only: bool = False,
-                              *, closed_reason: str | None = None) -> bool:
-    if not (repo_writer_admission_closed() if closed_reason is None else closed_reason):
+def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "") -> bool:
+    if not repo_writer_admission_closed():
         return True
     try:
         from ouroboros.host_notice import carried, phrase
@@ -453,7 +458,6 @@ def _repo_writer_turn_allowed(chat_id: int, client_message_id: str = "", local_o
             chat_id,
             f"🔒 {text}",
             **carried(host_operation_reply_kwargs(None, "", client_message_id), said),
-            **({"local_only": True} if local_only else {}),
             role="system", system_type="managed_update_notice")
     except Exception:
         log.debug("Could not report managed-update writer gate", exc_info=True)
@@ -1533,7 +1537,7 @@ def kill_workers(
         for w in doomed:
             if WORKERS.get(w.wid) is w:
                 WORKERS.pop(w.wid)
-        orphaned_ids, drained_ids, terminalization_retry_ids, preserved_successors = [], [], [], []
+        orphaned_ids, drained_ids, terminalization_retry_ids, preserved_successors, retained_running_ids = [], [], [], [], []
         # Exact pauses retain their queued marker and durable row across stops;
         # restore revalidates the same task instead of cancelling it as interrupted.
         retained_paused_ids: list = []
@@ -1744,6 +1748,10 @@ def kill_workers(
         log.warning("Failed to persist queue snapshot after worker shutdown", exc_info=True)
     if not snapshot_ok:
         log.error("Worker shutdown completed without a durable final queue snapshot")
+    from ouroboros.presence_carrier import settle_ended_turn
+
+    for task_id in (*retained_running_ids, *preserved_successors):  # kept work gets no ``task_done``: the request
+        settle_ended_turn(task_id)  # waiting on a correspondent's turn ends here, and its resend reads the queue's custody
     global _LAST_WORKER_EXIT_CENSUS
     _LAST_WORKER_EXIT_CENSUS = {
         "ts": utc_now_iso(),

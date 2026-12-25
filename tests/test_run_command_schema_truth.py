@@ -1,5 +1,5 @@
 """The ``run_command`` schema states exactly what its handler does (CHECKLISTS
-critical surface 2: the schema is the tool's contract).
+item 14(a): the schema is the tool's contract).
 
 Two handler facts the description used to misstate or omit:
 

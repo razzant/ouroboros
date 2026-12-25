@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.14
+version: 1.6.18
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -84,10 +84,10 @@ boundary second are accepted. The owner's Panic cancels earlier commands and Min
 batch that would start work. If the app exits before saving the poll position, that cancellation still
 holds when Telegram delivers the same unconfirmed batch after relaunch. Ordinary pending replies can
 still arrive. An update whose sender cannot be read binds no chat and cancels nothing; the log names
-only its error class, after that batch's commands. Other slash commands keep their command-mode rules
-even in replies. Allowed global commands such as
-`/status` still run without a quote if the Project target is unavailable. Quote a literal command as code or
-include it inside an explanation to send it as a quiz answer.
+only its error class, after that batch's commands. Other host commands keep their command-mode rules
+even in replies; a path or a sentence that begins with a slash is no command in any mode. Allowed global
+commands such as `/status` still run without a quote if the Project target is unavailable. Quote a literal
+command as code or include it inside an explanation to send it as a quiz answer.
 
 The native Consciousness panel opens on published Dashboard status and reads the switch
 preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
@@ -140,6 +140,18 @@ note between works that quotes none of his words stays in its room.
 Quiz buttons and replies keep their decision path; earlier parts of a long
 question carry ordinary references. A late answer's own turn replies through the
 bot and chat the answer came from.
+
+A table in a message Ouroboros writes to the private chat arrives as Telegram's own table with
+every cell whole; text beside it shares its message while both fit an ordinary one. An older
+Telegram app shows a placeholder instead of that whole message. What such a table cannot hold (a
+header alone, over 20 columns, 500 blocks with each row one of them, or 32,768 characters) goes as
+ordinary messages, as does a table whose form Telegram refuses: in the aligned grid when that loses
+nothing, else the header once in bold and each row a paragraph. Cells are joined by ` | ` or a
+longer run of pipes if that divider occurs in a cell. Pipes in code and formulas stay as written.
+Denied access and flood control change no form, and a
+part whose fate is unknown is never sent again in another. Groups, progress, host notices, answers
+without a table and parts an earlier version saved keep their form. The bot cannot read a table
+sent or forwarded to it, and says so.
 
 Mirrored messages, files, cards and their updates leave through one outbox that
 survives restarts (`outbox/` in this skill's state): each is saved before it is sent
@@ -250,6 +262,8 @@ its whole tree: `$3.42` when final, `up to $3.42` while costs may still arrive,
 `Tracked:` when some step has no price; an unknown cost adds nothing.
 The bridge sends Wrap up's saved-work receipt, which the host types as a terminal
 receipt, even with progress mirroring off; other card rows still follow that toggle.
+So it does the host's two lines about a reply asked for here whose model is out of reach:
+that it waits, once a minute of redials has not helped, and that the model answers again.
 The bridge sends no finish notification for a run that finished quietly.
 The bridge paints the Mini App's connecting page in the interface's light or dark:
 the Mini App's saved Light or Dark, else Telegram's own, as the page that follows it does.

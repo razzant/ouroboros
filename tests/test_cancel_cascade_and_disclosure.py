@@ -143,8 +143,8 @@ def test_cascade_over_a_settled_root_with_live_children_still_delivers(qenv, mon
     (row,) = delivered
     from supervisor.terminal_delivery import lineage_chat_id
     assert lineage_chat_id(qenv.drive, row["task"], row["task_id"]) == 77
-    # A-F21: the root's REAL status, never "cancelled" over a failed root.
-    assert "failed" in row["outcome"]
+    # A-F21: the root's REAL ending, the word its own card says, never "stopped" by this cascade.
+    assert row["outcome"] == "already settled as stopped before the stop (result preserved)"
 
 def test_cascade_mints_child_intents_and_records_scope(qenv, monkeypatch):
     """A-F9: a crash mid-cascade leaves every live descendant fenced, and the

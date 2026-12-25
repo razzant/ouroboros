@@ -11,7 +11,7 @@ import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    lineReason, memberState, openWorkControls, reasonText, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, reasonText, resumeTargets, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -29,7 +29,7 @@ import { turnConsciousness } from './consciousness_switch.js';
 import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
 import { patchMarkupRows } from './kept_rows.js';
-import { elapsedWords, queueClockWords, scheduleInstantHtml } from './activity_clock.js';
+import { elapsedWords, queueClockWords, scheduleInstantHtml, scheduleTiming } from './activity_clock.js';
 import { isWatch, watchRow } from './activity_watch.js';
 
 const esc = escapeHtml;
@@ -122,7 +122,7 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const elapsed = spent ? said(` · ${spent}`) : '';
     const truth = work && (tailOnly || PARKED_PHASES.has(a.phase)) ? workRowView(work) : null;
     const late = a.late_work && typeof a.late_work === 'object' ? lateWorkSub(a, a.late_work, truth && work) : null;
-    const own = !late && slot ? ownOutcomePhase(tailOnly ? { status: work.outcome } : a) : null;
+    const own = !late && slot ? ownOutcomePhase(tailOnly ? shownOutcome(work.outcome) : a) : null;
     const outcome = own && truth ? { ...own, secondary: truth.word } : own;
     const presence = a.kind === 'presence';
     // A Presence turn or tail-only row says its work's name, an answered root its own, another census row its producer's
@@ -198,20 +198,20 @@ export function scheduleStatus(s) {
     const once = String((s.trigger || {}).type || 'cron') === 'once';
     if (s.status) return String(s.status);
     if (s.delete_requested_at) return 'delete_pending';
-    if (once && s.completed_at) return 'consumed';
+    if (s.completed_at && (once || s.until)) return 'consumed';
     return s.enabled === false ? 'disabled' : 'active';
 }
 
 // Known work in flight keeps a withdrawn row in the standing list. Other
-// withdrawn rows, fired one-shots and switched-off one-shots whose moment has
-// passed (the server's `time_passed_on`) remain reachable as finished.
+// withdrawn rows, fired one-shots, ended series and switched-off one-shots whose
+// moment has passed (the server's `time_passed_on`) remain reachable as finished.
 export function isRetainedSchedule(s) {
     const status = scheduleStatus(s);
     return status === 'consumed' || (status === 'disabled' && Boolean(s.time_passed_on))
         || (status === 'delete_pending' && Boolean(s.withdrawal) && s.withdrawal.work_in_flight !== true);
 }
 
-/** The retained group's label, by what it holds: finished one-shots, withdrawn rows, or both. */
+/** The retained group's label, by what it holds: finished rows, withdrawn rows, or both. */
 function retainedLabel(rows) {
     const withdrawn = rows.filter((s) => scheduleStatus(s) === 'delete_pending').length;
     const finished = rows.length - withdrawn;
@@ -251,13 +251,9 @@ function scheduleRunHtml(s, timeZone, saidReason = '') {
 export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone()) {
     const trigger = s.trigger || {};
     const once = String(trigger.type || 'cron') === 'once';
-    const zone = String(s.timezone || '').trim();
-    const timeZone = zone || undefined;
-    // Times use the schedule's zone; name it on the row only if it differs from the viewer's.
-    const cadence = once ? `Once on ${scheduleInstantHtml(trigger.run_at, { timeZone })}` : esc(s.cadence || trigger.expr || s.cron || '');
-    const timing = `${cadence}${zone && zone !== viewerZone ? ` (${esc(zone)})` : ''}`;
+    const watched = isWatch(s), recurring = !once && !watched;
+    const { zone, timeZone, timing, next } = scheduleTiming(s, { once, recurring, viewerZone });
     const note = ['note', 'notify'].includes(s.kind);
-    const next = s.next_run_at ? scheduleInstantHtml(s.next_run_at, { timeZone }) : '';
     const status = scheduleStatus(s);
     const runs = ['active', 'waiting'].includes(status);  // a switched-off or withdrawn row has no next run
     const own = s.author === 'own';
@@ -276,7 +272,7 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     const waiting = waitText ? ` · <span class="activity-tag">waiting: ${esc(waitText)}</span>` : '';
     // A watch has no cron cadence: its own module says what it checks, what the last check said and what comes next.
     // Held, waiting or switched off, it promises no next check. A watch always starts a task.
-    const watch = isWatch(s) ? watchRow(s, { own, running: status === 'active' && !waitText && !followupWait, viewerZone }) : null;
+    const watch = watched ? watchRow(s, { own, running: status === 'active' && !waitText && !followupWait, viewerZone }) : null;
     const relation = String(s.relation || 'unknown');
     const hold = s.followup_hold || {};
     const work = s.billing_group || {};
@@ -288,9 +284,15 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         pending_binding_unavailable: 'Fired task awaits verified work binding',
     };
     const withdrawal = s.withdrawal;
-    const statusLabel = watch && consumed ? watch.finished : !pendingDelete ? status : withdrawal?.work_in_flight === true
+    // Ended history may never save an observed restriction, so only a saved hold is offered or called pending there.
+    const ended = recurring && (consumed || withdrawal?.ended === true);
+    const unsaved = ended && !s.hold_persisted;
+    const holdWords = !ended || !hold.hold_id ? '' : s.hold_persisted ? ' · releasing the hold starts no new runs'
+        : unsaved ? ' · checked again if a later end is set' : '';
+    // Say «ended» inline only when an exact hold takes the action slot from «ended · history».
+    const statusLabel = consumed && !once ? (watch ? watch.finished : hold.hold_id && !unsaved ? 'ended' : '') : !pendingDelete ? status : withdrawal?.work_in_flight === true
         ? 'deletion pending · work in flight' : withdrawal?.restorable === true
-            ? 'withdrawn · restorable' : withdrawal ? 'withdrawn' : 'deletion pending';
+            ? `withdrawn · ${withdrawal.ended ? 'ended' : 'restorable'}` : withdrawal ? 'withdrawn' : 'deletion pending';
     const destination = s.destination || s.task || {};
     const address = `${destination.project_id ? ` · project ${esc(destination.project_id)}` : ''}${destination.chat_id != null ? ` · chat ${esc(destination.chat_id)}` : ''}`;
     // The main line: what kind, when, its next run, its state and what holds it; the codes and ids are its Details.
@@ -299,7 +301,7 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     const ownWaitText = { panic: ' · held by Panic', off: ' · until Consciousness is on',
         unknown: ' · Consciousness state unavailable' }[ownWait] || '';
     const schedule = watch ? watch.summary : `${kindLabel}${timing}${next && runs ? ` · ${due ? 'due' : 'next'} ${next}` : ''}`;
-    const sub = `${schedule} · ${esc(statusLabel)}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
+    const sub = `${schedule}${statusLabel ? ` · ${esc(statusLabel)}` : ''}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${holdWords}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
     const withdrawalDetail = withdrawal ? [
         withdrawal.at ? `withdrawn ${scheduleInstantHtml(withdrawal.at, { timeZone, includeYear: true })}` : '',
         withdrawal.by ? `by ${esc(withdrawal.by)}` : '',
@@ -310,22 +312,25 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         own ? 'Ouroboros’s assignment' : s.author === 'owner' ? 'Your assignment'
             : s.author === 'peer' ? 'Assignment from a linked Ouroboros' : 'Assignment author unknown',
         s.requires_consciousness === true ? 'Runs only while Consciousness is on' : '',
+        status === 'active' && s.keeps_awake === true ? 'Keeps this computer from falling asleep on mains power' : '',
         `relation ${esc(relation)}${binding}${address}`,
         s.deadline_at ? `deadline ${scheduleInstantHtml(s.deadline_at, { timeZone, includeYear: true })}` : '',
-        s.completed_at && !watch ? 'already fired' : '', s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,
+        s.completed_at && once ? 'already fired' : '', ended ? 'Ask Ouroboros for a later end to run it again' : '',
+        s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,
     ].filter(Boolean).join(' · ');
     // Each lifecycle button carries its own outcome word; Enable sends restore but reports enabled.
-    const toggle = (label, action, done, holdId = '') => `<button type="button" class="btn btn-sm btn-default" data-done="${done}" data-act="schedule-toggle" data-id="${id}" data-action="${action}"${holdId ? ` data-hold-id="${esc(holdId)}"` : ''}>${label}</button>`;
+    const toggle = (label, action, done, holdId = '', historyOnly = false) => `<button type="button" class="btn btn-sm btn-default" data-done="${done}" data-act="schedule-toggle" data-id="${id}" data-action="${action}"${historyOnly ? ' data-history-only="1"' : ''}${holdId ? ` data-hold-id="${esc(holdId)}"` : ''}>${label}</button>`;
     const lifecycle = (() => {
         if (status === 'waiting' && !ownWait && followupWait) return '<span class="activity-tag">waiting for existing control</span>';
         // Exact hold release is separate, even on withdrawn rows: it never enables the schedule.
-        if (hold.hold_id) return relation === 'unknown'
+        if (hold.hold_id && !unsaved) return relation === 'unknown'
             ? '<span class="activity-tag">resolve relationship in conversation</span>'
             : !s.hold_persisted ? '<span class="activity-tag">hold persistence pending</span>'
-                : toggle('Restore hold', 'restore', 'restored', hold.hold_id);
-        // Restore follows the server's withdrawal offer; the legacy fallback excludes fired one-shots.
-        if (pendingDelete) return (withdrawal ? withdrawal.restorable === true : !(once && s.completed_at)) ? toggle('Restore', 'restore', 'restored') : '';
-        if (consumed) return `<span class="activity-tag">${watch ? watch.history : 'consumed once · history'}</span>`;
+                : toggle('Restore hold', 'restore', 'restored', hold.hold_id, ended);
+        // Restore follows the server's withdrawal offer, naming history when the series ended; legacy excludes fired one-shots.
+        if (pendingDelete) return !(withdrawal ? withdrawal.restorable === true : !(once && s.completed_at)) ? ''
+            : withdrawal?.ended ? toggle('Restore to Finished', 'restore', 'restored to Finished', '', true) : toggle('Restore', 'restore', 'restored');
+        if (consumed) return `<span class="activity-tag">${watch ? watch.history : once ? 'consumed once · history' : 'ended · history'}</span>`;
         return enabled ? toggle('Disable', 'disable', 'disabled') : toggle('Enable', 'restore', 'enabled');
     })();
     const text = (note ? s.notification?.text : s.task?.text || s.task?.objective) || s.description || s.objective_preview || '';
@@ -778,7 +783,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         const outcome = await fetchJson(`/api/schedules/${encodeURIComponent(id)}/action`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action, reason, expected_hold_id: expectedHoldId, expected_assignment_revision: words.revision }),
+            body: JSON.stringify({ action, reason, expected_hold_id: expectedHoldId, expected_assignment_revision: words.revision, history_only: words.historyOnly }),
         });
         const toast = scheduleOutcomeToast(action, outcome, words);
         if (toast) showToast(...toast);
@@ -922,7 +927,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 // The outcome speaks the pressed word (Enable sends `restore` and says "enabled").
                 const action = btn.dataset.action === 'disable' ? 'disable' : 'restore';
                 await scheduleAction(id, action, `owner chose ${action} from Activity`, btn.dataset.holdId || '',
-                    { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '' });
+                    { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '', historyOnly: btn.dataset.historyOnly === '1' || undefined });
             } else if (switching) {
                 // The one switch (consciousness_switch.js): it names what changes, then sends the Dashboard's /bg.
                 const enable = btn.dataset.enabled !== '1';

@@ -160,7 +160,7 @@ const CASES = [
     { answers: ALL, when: 'a detail read answered with an error proves nothing', detail: null, card: UNREAD },
     { answers: ALL, when: 'a detail read that gets no answer proves nothing', detail: new Error('offline'), card: UNREAD },
     { answers: [ACCEPTED], when: 'a failed record shows its own outcome and cause', detail: CAUSED,
-        card: { finished: '1', phase: 'Failed', line: taskTerminalSummary(CAUSED).activityPreview } },
+        card: { finished: '1', phase: 'Stopped', line: taskTerminalSummary(CAUSED).activityPreview } },
     { answers: [ACCEPTED], when: 'the terminal alias done closes the card', detail: { status: 'done' },
         card: { finished: '1', phase: 'Done' } },
     { answers: [ACCEPTED], when: 'the card stays open while post-task synthesis is open',

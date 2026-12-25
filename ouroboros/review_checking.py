@@ -156,13 +156,17 @@ def _move_area(source: pathlib.Path, target: pathlib.Path, git: Optional[Mapping
 
 def _release_area(area: pathlib.Path, summary: Dict[str, Any],
                   git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Delete a copy whose receipt is durable (``git``: its marker's facts); a residual is named and retried later."""
+    """Delete a copy whose receipt is durable (``git``: its marker's facts); a residual is named and retried later.
+    Git takes a linked worktree whole first, in a process of its own: in the server each of a copy's thousands of
+    unlinks waits for the interpreter behind the other threads. Never a link, a Windows junction included: Git would
+    follow it to whatever worktree it names."""
     if not _checking_area_present(area):
         return summary
     try:
         if area.is_symlink():
             area.unlink()  # the link itself, never its target
-        else:
+        elif delegate_named_evidence.linked(area) or not _worktree(
+                _common_dir(area, git), "remove", "--force", "--force", str(area)) or _checking_area_present(area):
             _remove_checking_area(area, git)
     except (CheckingAreaUnavailable, OSError) as exc:
         log.warning("captured review checking copy %s was not removed", area, exc_info=True)

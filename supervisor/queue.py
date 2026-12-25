@@ -180,16 +180,6 @@ _SETTLE_UNTIL: List[float] = [0.0]  # the monotonic end of the current stop's on
 _queue_lock = MeasuredRLock()
 
 
-class QueueReadTimeout(RuntimeError):
-    """A bounded observation could not take Q; it did not sample the queue."""
-
-
-def queue_read_options(deadline: float) -> dict[str, bool | float]:
-    """Spend the remaining monotonic budget; let Q record the actual acquisition site."""
-    remaining = deadline - _monotonic() if deadline else 0.0
-    return {"timeout": remaining} if remaining > 0 else {"blocking": False}
-
-
 class QueueReturnCut(list):
     """The rows the door could actually see, and whether the saved queue still owed rows then."""
 

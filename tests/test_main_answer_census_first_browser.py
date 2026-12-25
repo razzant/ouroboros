@@ -568,7 +568,7 @@ def test_main_copy_survives_census_before_ack_and_shows_recorded_answer(
                         assert chosen in rounds[0], record["answer_round"]
 
                         # Only the Main copy went: the exact question still opens in its Project, with the record.
-                        final_phase = {"completed": "done", "failed": "error", "cancelled": "cancelled"}[result["status"]]
+                        final_phase = {"completed": "done", "failed": "cancelled", "cancelled": "cancelled"}[result["status"]]
                         since = page.evaluate("window.__historyReads.length")
                         page.evaluate("""([project, task, quiz]) => window.dispatchEvent(new CustomEvent('ouro:open-project',
                             {detail: {project, task_id: task, quiz_id: quiz}}))""", [project, task_id, quiz_id])

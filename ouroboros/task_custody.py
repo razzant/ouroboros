@@ -48,11 +48,12 @@ commit, and every write owner asks it right before each copy, placement or unlin
 (``publication_fence``): a close observed there starts no further effect. Phase B
 runs under the caller's ``guard`` (the queue lock that admission and assignment hold).
 The fresh family proof, SQLite census and closing handles precede it. The census
-must still attest the same execution-store evidence after its checkpoint. When only the
-installation-wide process carriers moved under that proof, the guard and every lock are left
+must still attest the same execution-store evidence after its checkpoint. When other work
+moved something under that proof (``drive_use.Overtaken``), the guard and every lock are left
 and proof and Phase B are taken again (``drive_use.MOVE_PROOFS`` in all). Custody
-and mail locks protect the occupant and Continue's loans; frontier locks and an
-addressed store barrier protect the family through the rename. Nothing
+and mail locks protect the occupant and Continue's loans; an addressed store
+barrier protects the family's rows, a Continue's claim among them, through the
+rename, and no lock of another task's is awaited for it. Nothing
 under the queue lock copies or hashes, so Phase A is not atomic with queue admission:
 an owner admitted after its probe can meet the settled attempt's create-only canonical
 files, while the attempt basis refuses the row write and Phase B's probe keeps the
@@ -92,8 +93,9 @@ from ouroboros.task_results import load_task_result, validate_task_id, write_tas
 from ouroboros.utils import utc_now_iso
 from ouroboros.owner_mailbox import _mailbox_path, _MAILBOX_DIR as _OWNER_MAILBOX_DIR
 from ouroboros.question_answers import mail_store_key, mail_stores, settle_quiz_mailbox_receipts
+from ouroboros.unanswered_owner_mail import owner_words_closed
 from ouroboros.store import (
-    StoreBusy, StoreError, WalIndexRefused, acquisition_budget, open_store, prepare_store_move, store_path,
+    StoreBusy, StoreError, WalIndexRefused, acquisition_budget, prepare_store_move, store_path,
 )
 from ouroboros.confined_files import lexical_relative, physical_path
 from ouroboros.workspace_capture_result import (
@@ -648,7 +650,7 @@ def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str,
                           basis: Optional[tuple] = None, closed: Optional[Callable[[], bool]] = None) -> None:
     """Same-status write of the custody fields ``fields_for(CURRENT)`` yields for the row-locked CURRENT (never a row
     read earlier): a changed attempt basis aborts, a generation ``closed()`` at the commit retains, and a covered
-    projection writes nothing: no timestamp churn, and no fold of the tree for a swarm receipt only a write changes."""
+    projection writes nothing: no timestamp churn. No swarm receipt reads these fields (``repair_open_receipt``)."""
     wrote = [False]  # the projector's last run produced a patch (the store may run it more than once for one write)
     def project(current: Dict[str, Any], _incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         wrote[0] = False
@@ -660,11 +662,11 @@ def _write_custody_fields(canonical_root: Any, task_id: str, observed: Dict[str,
         wrote[0] = bool(patch)
         return {**patch, "status": current["status"]} if patch else None
 
-    stored = write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
-                               strict_existing_dict=True, _refresh_swarm_receipt=False)
-    if wrote[0]:  # the receipt folds its whole tree: only for a row this write changed
-        from ouroboros.swarm_receipt import refresh_for_task
-        refresh_for_task(canonical_root, stored)
+    write_task_result(canonical_root, task_id, str(observed.get("status") or ""), _field_projector=project,
+                      strict_existing_dict=True, _refresh_swarm_receipt=False)
+    if wrote[0]:
+        from ouroboros.swarm_receipt import repair_open_receipt
+        repair_open_receipt(canonical_root, task_id)
 
 
 # ------------------------------------------------------------ store view (pure)
@@ -1190,9 +1192,7 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("canonical_not_settled")  # only the DURABLE row settles; a projection is not custody
     if not settled_mailbox_cleanup_allowed(current):
         raise _Retained("post_work_open")
-    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
-
-    if settle_unanswered_owner_words(canonical, task_id, result=current) is None:
+    if not owner_words_closed(canonical, task_id, getattr(live, "words", None), result=current):
         raise _Retained("owner_receipt_owed")  # a declined receipt of words the turn left unanswered: the next pass
     cancelled = cancellation_blocks_child_result(current)
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
@@ -1412,7 +1412,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     generation closed): file census, addressed rechecks and rename under it; database prep and process reads off it.
     ``stop()`` closes a maintenance generation between phases. ``admission_rollback`` excepts one never-started occupant.
     Returns ``{"status": "removed" | "retained", "reason", "published"}``, plus ``detail`` ``drive_use.SHARED_MOVED`` when
-    only installation-wide process carriers moved under the reads and proofs it took (they name no owner). A prune
+    the installation-wide process carriers overtook the last proof it may take (``drive_use.renewed``). A prune
     ``report`` also gets a kept drive, the moved entry (``trash``) and step seconds (``under_q_sec`` per entry of the
     guard, ``move_phases_sec``, in the ``headless_task_drive_prune`` event, not the job row). ``owed``: the pass's one read
     of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
@@ -1422,7 +1422,6 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     canonical = spellings[0]
     tid = validate_task_id(task_id)
     from ouroboros import drive_use
-    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
 
     drive = pathlib.Path(drive).resolve(strict=False)
     base = drive.parent if drive.parent.name == tid and drive.name == "data" else drive
@@ -1487,10 +1486,11 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             raise _Retained("generation_closed")
         # Phase A may have secured a late owner row: close its unanswered words before any observation the move carries into Q.
         for item in prepared:
-            if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
+            if not owner_words_closed(canonical, item["task_id"], getattr(live, "words", None)):
                 raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
         refusal = prepared[0].get("refusal_stamp") if rollback else None
-        for left in reversed(range(drive_use.MOVE_PROOFS)):  # a fresh proof and barrier while only shared process carriers move
+
+        def proven_move() -> None:
             probe = selection.for_move() if not rollback or refusal is not None else None
             if probe is None:
                 proof = drive_use.Use()
@@ -1508,6 +1508,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             with contextlib.ExitStack() as phase_b:
                 if closed():
                     raise _Retained("generation_closed")
+                phase_b.enter_context(getattr(live, "drained", contextlib.nullcontext)(base))  # the serving process's handles there
                 trash = canonical / _TRASH_DIR / f"{tid}-{uuid.uuid4().hex[:12]}"
                 with measured("trash_mkdir"):
                     trash.parent.mkdir(parents=True, exist_ok=True)
@@ -1539,41 +1540,40 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 _require_not_live(occupants, live)
                 marks.append(time.monotonic())
                 with contextlib.ExitStack() as stack:
-                    for member in sorted(set(occupants) | proof.frontier):
-                        timeout = _INTERLOCK_LOCK_TIMEOUT_SEC if member in occupants else 0
-                        if not stack.enter_context(task_custody_lock(canonical, member, timeout_sec=timeout)):
+                    for occupant in occupants:
+                        if not stack.enter_context(task_custody_lock(canonical, occupant, timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):
                             raise _Retained("custody_busy")
                     for occupant in occupants:
                         if not stack.enter_context(task_mail_lock(canonical, occupant, timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):
                             raise _Retained("mailbox_busy")
                     if hold := ("generation_closed" if closed() else source_lending_hold(canonical, drive, forget=True)):
-                        raise _Retained(hold)  # closed while the locks were awaited, or lent by a Continue under its owner's lock: no move
+                        raise (drive_use.Overtaken if hold == "copy_records_changed" else _Retained)(hold)  # or closed, or lent, meanwhile
                     for item in prepared:
                         _recheck_occupant(canonical, drive, item)
                     marks.append(time.monotonic())
                     with measured("service_logs_recheck"):
                         if not drive_service_logs_current(drive, occupants, logs):
                             raise _Retained("service_logs_uncustodied")
-                    if probe is not None:
-                        txn = stack.enter_context(open_store(canonical, write=True, wait_sec=0, barrier=True))
-                        if hold := probe.recheck(proof, txn):
-                            raise _Retained(hold)
+                    stands = lambda: recheck_store() == stamp and (_identity(base), _identity(drive)) == drive_identity
                     with measured("store_stamp_recheck"):
-                        if recheck_store() != stamp or (_identity(base), _identity(drive)) != drive_identity:
+                        if not stands():
                             raise _Retained("drive_occupant_changed")
-                        if hold := drive_use.process_sources_changed(proof.scopes, proof.shared):
-                            if hold == drive_use.SHARED_MOVED and left:
-                                continue  # only shared carriers moved: leave Q and every lock, then prove this family again
+                        if probe is not None and (hold := probe.sources_changed(proof)):
+                            raise (drive_use.Overtaken if hold == drive_use.SHARED_MOVED else _Retained)(hold)
+                    if probe is not None:  # last: no writer of the canonical store waits while a large family's files are compared
+                        if hold := probe.recheck(proof, stack.enter_context(drive_use.barrier(canonical))):
                             raise _Retained(hold)
-                    if closed():
-                        raise _Retained("generation_closed")
+                    goes_on = getattr(live, "goes_on", lambda: not closed())  # asked of the serving process, where the pass runs apart
+                    if not goes_on() or not stands():  # the drive itself once more, after the rows
+                        raise _Retained("generation_closed" if closed() else "drive_occupant_changed")
                     with measured("rename"):
                         os.replace(base, trash)
                     if report is not None and "trash" in report:  # at the move: whatever fails later, the drive is this entry
                         report["trash"][tid] = trash.name
-            break
+
+        drive_use.renewed(proven_move)
         outcome.update(status="removed")  # the moved drive is deleted by the maintenance child (remove_custody_trash)
-    except _Retained as retained:
+    except (_Retained, drive_use.Overtaken) as retained:
         # A fenced write surfaces as its caller's own failure reason: a closed generation names the close.
         outcome["reason"] = "generation_closed" if closed() else str(retained)
     except StoreBusy:

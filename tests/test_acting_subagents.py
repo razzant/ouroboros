@@ -512,6 +512,7 @@ def test_integrate_apply_happy(tmp_path):
     ctx = _integrate_ctx(repo, drive)
     out = _integrate_subagent_patch(ctx, task_id="child1", reason="best of N")
     assert "Integrated subagent patch" in out
+    assert out.endswith("\nDecision recorded: integrated; no separate tree_note is needed."), out
     assert (repo / "a.txt").read_text(encoding="utf-8") == "hi\nworld\n"
     # verdict artifact written
     from ouroboros.artifacts import task_artifact_dir_path
@@ -565,6 +566,38 @@ def test_reject_branch_also_discloses_exclusions(tmp_path):
     )
     assert "Rejected subagent patch" in out, out[:300]
     assert "EXCLUDED from this patch by capture policy" in out, out[:400]
+
+
+def test_integrate_empty_result_succeeds_unless_capture_left_a_file_out(tmp_path):
+    """Nothing to apply is no failure: the call succeeds and records the decision it carries. A file the capture policy
+    left out means the empty patch is not the whole result, and an older manifest's ``ready`` may still carry a patch:
+    there the warning stays and nothing is decided."""
+    from ouroboros.task_status import load_effective_task_result
+    from ouroboros.tools.subagent_integration import _integrate_subagent_patch
+    from ouroboros.tools.tool_result import LegacyTextResultAdapter
+
+    repo = tmp_path / "repo"
+    _init_repo(repo, {"a.txt": "hi\n"})
+    drive = tmp_path / "data"; drive.mkdir()
+    left_out = [{"path": "token_report.json", "reason": "credential-like filename"}]
+    for child_id, status, excluded in (("clean", "ready_no_changes", []), ("partial", "ready_no_changes", left_out),
+                                       ("older", "ready", [])):
+        art = _make_child_patch(repo, drive, child_id, "a.txt", "hi\nworld\n")
+        manifest = {**json.loads((art / "workspace_patch.json").read_text(encoding="utf-8")), "status": status}
+        if status == "ready_no_changes":
+            (art / "workspace.patch").unlink()
+            manifest.update(sha256="", patch_size=0, tracked_changed=[], diffstat="", sensitive_blocked=excluded)
+        (art / "workspace_patch.json").write_text(json.dumps(manifest), encoding="utf-8")
+        out = _integrate_subagent_patch(_integrate_ctx(repo, drive), task_id=child_id)
+        typed = LegacyTextResultAdapter.from_text("integrate_subagent_patch", out)
+        decision = load_effective_task_result(drive, child_id).get("child_result_disposition")
+        if child_id != "clean":
+            assert (typed.status, typed.code, decision) == ("blocked", "INTEGRATION_BLOCKED", None), out
+            assert out.startswith("⚠️ INTEGRATE_NO_CHANGES") and ("token_report.json" in out) == bool(excluded), out
+        else:
+            assert (typed.status, typed.code, decision) == ("ok", "OK", "integrated"), out
+            assert out.startswith("OK: child clean has no changes to apply.") and "Decision recorded: integrated" in out, out
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "hi\n"
 
 
 def test_integrate_reject_records_verdict(tmp_path):

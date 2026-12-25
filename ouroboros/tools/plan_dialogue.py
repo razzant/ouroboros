@@ -336,11 +336,13 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         # The council's view also keeps the answer's attachment facts: a file this work received by
         # its name, a declaration whose file never arrived by the transport's own reason (the
         # chat_uploads shapes: name and reason only, never a stored id, a path, a URL or contents).
-        # A reception the recorded facts do not state is never claimed; ordinary views keep the
-        # host frame's own words for every answer shape.
+        # A reception the recorded facts do not state is never claimed. Every view names files that are
+        # the whole answer, else the frame, card included, would stand as my human's own words; an
+        # addressed read prints that frame too, as the host's record.
         received: list[str] = []
         missed: list[str] = []
-        if provenance:
+        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
+        if provenance or not (pressed or quiz.get("comment")):
             from ouroboros.chat_uploads import DELIVERY_FAILURES, delivery_failure_line
 
             for ordinal, ref in enumerate(quiz.get("attachments") or []):
@@ -353,7 +355,6 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
                     missed.append(f"- {name}: unavailable ({ref['unavailable']})")
                 else:
                     received.append(name)
-        pressed = type(index) is int and 0 <= index < len(options)  # a bool is no press
         files_only = bool(received or missed) and not quiz.get("comment") and not pressed
         chosen = (f"chose ({index + 1}) {options[index]}{label}" if pressed
                   # Files alone carry no words: the row's text is then the host's frame, never quoted as theirs.
@@ -368,7 +369,7 @@ def _quiz_text(row: Mapping[str, Any], *, provenance: bool = False, addressed: b
         return "\n".join(part for part in (
             # Their words once: beside a press, or as the own answer itself.
             f"[answer {qid}] {chosen}" + (f' — "{comment}"' if comment and pressed else ""),
-            note, *missed) if part)
+            note, *missed, f"[recorded by the host as] {row.get('text')}" if addressed and files_only else "") if part)
     from ouroboros.answer_facts import host_written_card, question_text
 
     text = question_text(row, {**quiz, "options": _offered(quiz)} if provenance else quiz)

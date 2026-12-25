@@ -351,14 +351,19 @@ def test_only_the_planned_restart_record_triggers_the_boot_auto_resume(tmp_path,
                            chat_turn_liveness=lambda: False)
     monkeypatch.setattr(worker_chat_lane, "_pool", lambda: pool)
     monkeypatch.setattr(worker_chat_lane.time, "sleep", lambda _s: None)
-    woke = threading.Event()
+    woke, gate = threading.Event(), [True]
     monkeypatch.setattr(worker_chat_lane, "handle_chat_direct",
                         lambda *_a, **_k: woke.set() or {"task": {"id": "resume-1"}})
+    monkeypatch.setattr(worker_chat_lane, "owner_conversation_gate_open", lambda: gate[0])
 
     worker_chat_lane.auto_resume_after_restart()
     assert not woke.wait(0.2), "a log-tail launcher line alone never auto-resumes"
 
     (tmp_path / "state" / "pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    gate[0] = False
+    worker_chat_lane.auto_resume_after_restart()
+    assert not woke.wait(0.2), "a closed update door would save words nobody typed as my human's"
+    gate[0] = True
     worker_chat_lane.auto_resume_after_restart()
     assert woke.wait(5), "the planned restart's verify record works independently of scratchpad content"
     [row] = [row for row in _supervisor_rows(tmp_path) if row["type"] == "auto_resume_triggered"]

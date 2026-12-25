@@ -1,6 +1,7 @@
 // The served wizard shares the SPA's escaping, request, login and status owners.
 import { fetchJson } from './api_client.js';
 import { fmt, tx } from './i18n.js';
+import { startSurface } from './client_surface.js';
 import { localModelDiagnostic, localModelStatusWords } from './local_model_status.js';
 import {
     accessRowState, agentsStepHtml, mainSourceReason,
@@ -95,6 +96,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         // explicit "finish without agent defaults" choice, and the typed reason
         // a completion attempt refused to write the preset.
         agentsConnected: [],
+        modelsConnected: [],  // of them, the families whose account a model can use
         availableSubagents: null,
         skipSubscriptionPresets: false,
         preparingRecovery: false,
@@ -238,7 +240,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function hasModelSubscription() {
-        return modelSources.some((source) => state.agentsConnected.includes(source.credentialHarness));
+        return modelSources.some((source) => state.modelsConnected.includes(source.credentialHarness));
     }
 
     // Models are reached through subscriptions and Kimi Code membership keys alone: no key that bills by use, so
@@ -305,7 +307,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     }
 
     function adoptSources() {
-        modelSources = (sourceRead.model_sources || []).filter(source => state.agentsConnected.includes(source.credentialHarness));
+        modelSources = (sourceRead.model_sources || []).filter(source => state.modelsConnected.includes(source.credentialHarness));
         clearFreshSubscriptionDefaults();
         const filtered = { ...sourceRead, model_sources: modelSources, sourceDescriptors: sourceRead.model_sources };
         modelRoles.adoptSources(filtered);
@@ -384,7 +386,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
             error.toggleAttribute('data-empty', !text);
         }
-        const access = accessRowState({ connected: state.agentsConnected, sources: sourceRead.model_sources || [],
+        const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
             read: catalogReadState(sourceRead), checking: discovery.pending, readErrors: summarizeReadErrors(sourceRead.errors),
             previewError: agentsStep?.previewError, configured: hasApiAccess() || hasLocalModel(), continueBlocked: Boolean(next?.disabled) });
         const note = document.getElementById('onboarding-access-note');
@@ -494,7 +496,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             const hasRemote = hasApiAccess();
             if (!hasRemote && !localSource && !hasModelSubscription()) {
                 return mainSourceReason(state.agentsConnected, sourceRead.model_sources || [],
-                    { snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown });
+                    { models: state.modelsConnected, snapshot: agentsStep?.snapshot, catalogKnown: agentsStep?.catalogKnown });
             }
             if (trim(state.minimaxRegion) && !['global_en', 'cn_zh'].includes(trim(state.minimaxRegion).toLowerCase())) {
                 return 'MiniMax Region must be global_en or cn_zh.';
@@ -514,7 +516,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (!trim(state.mainModel)) return 'Confirm the Main model before starting Ouroboros.';
         const { source } = parseModelSource(state.mainModel);  // a remote engine's Main is configured access there (server_runtime.has_remote_provider)
         const supported = source.startsWith('remote:') || (source.startsWith('subscription:')
-            ? modelSources.some((entry) => entry.id === source.slice(13) && state.agentsConnected.includes(entry.credentialHarness))
+            ? modelSources.some((entry) => entry.id === source.slice(13) && state.modelsConnected.includes(entry.credentialHarness))
             : configuredApiProviders(draftSettings(), PROVIDER_PROFILES).some((entry) => entry.id === source));
         if (!supported && !(hasLocalModel() && state.localRoutingMode === 'all')) {
             // The unsupported source is named by the one visual answer every summary row draws (sourcePresentation
@@ -828,8 +830,8 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (!agentsStep) {
             agentsStep = createAgentsStep({
                 isVisible: () => ['accounts', 'models', 'budget'].includes(state.currentStep),
-                onChange: (connected) => {
-                    state.agentsConnected = connected;
+                onChange: (connected, models) => {
+                    Object.assign(state, { agentsConnected: connected, modelsConnected: models });
                     adoptSources();
                     syncCurrentStepActionState();
                 },
@@ -857,7 +859,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
     function renderAccountsStep() {
         return `
             ${stepHeader({ title: 'Accounts', copy: null })}
-            ${agentsStepHtml({ compact: true, showRoster: false })}
+            ${agentsStepHtml()}
             <div id="onboarding-access-row" class="wizard-access-row" hidden>
                 <div id="onboarding-access-note" class="wizard-inline-note" role="status" hidden></div>
                 <button id="onboarding-access-retry" class="btn btn-default" type="button" hidden>Retry model discovery</button>
@@ -1499,7 +1501,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const attempt = completionAttemptId();
         const sent = completionPayload();
         const draft = JSON.stringify(sent);
-        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt };  // not in `sent`: a re-read is no owner edit
+        const payload = { ...sent, ...agentsStep?.assignmentGuard, attempt_id: attempt, client_surface: startSurface(state.languageChoice) };  // not in `sent`: a re-read is no owner edit
         try {
             await saveWizardPayload(payload);
             starterSkills.destroy();

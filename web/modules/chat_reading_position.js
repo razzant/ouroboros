@@ -1016,7 +1016,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const opener = !keep && !dragging ? menuPlace() : null;
             if (opener && !excludeAnchorNode?.contains?.(opener)) keep = opener;
             const limited = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
-            const keepDrawn = !follow && keep?.isConnected && !dragging && !pulled() && Number.isFinite(keepViewportTop);
+            const keepDrawn = !follow && keep?.isConnected && !drags() && !flight() && !pulled() && Number.isFinite(keepViewportTop);
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: flowTop(keep) }
                 : limited ? viewportAnchor : anchors.capture(excludeAnchorNode, { duringWrite: true });
             // Capture before the write. Only a newly drawn reply chooses this alternative;

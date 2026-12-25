@@ -101,6 +101,10 @@ export function receiptBubble(feed, frame, chatId) {
     return matches.length === 1 ? matches[0] : null;
 }
 
+/** An owner bubble's last live routing receipt, by its order: a history page asked for before it (`readOrder`) knows no
+ * more of the route, so its row takes neither the picker nor the receipt away (chat_decision.js). */
+export const routedAt = new WeakMap();
+
 export function routingAckBubble(feed, frame, chatId, own) {
     return own ? receiptBubble(feed, frame, chatId) : chatId === 1 ? null : foreignReceiptBubble(feed, frame, chatId);
 }
@@ -839,12 +843,24 @@ export const historyStamps = root => [['[data-history-id]', 'historyId'], ['[dat
  * protected: read before any row leaves, all in one layout. */
 export function classifyHistoryStamps(feed, ids, retained, protect) {
     const byId = new Map();
+    const due = new Set([...ids].filter(id => !retained.has(id)));
     const stamps = historyStamps(feed);
-    for (const [key, node] of stamps) {
+    for (const stamp of stamps) {
+        const [id, node] = stamp;
+        const sources = node.letterHistory;
+        if (sources && id === node.dataset.historyId) {
+            for (const source of sources.keys()) if (!retained.has(source)) sources.delete(source);
+            // Keep the mounted part while another retained row draws it. Its Reply still names its own source.
+            if (due.has(id) && sources.size) {
+                const [next, position] = sources.entries().next().value;
+                stampHistoryNode(node, next, position);
+                stamp[0] = next;
+            }
+        }
+        const key = stamp[0];
         if (!byId.has(key)) byId.set(key, []);
         byId.get(key).push(node);
     }
-    const due = new Set([...ids].filter(id => !retained.has(id)));
     return { byId, due, held: protect(stamps) };
 }
 
@@ -886,12 +902,13 @@ export function retireHistoryNodes(ids, { byId, due, held }, pending, seen, { re
     return released;
 }
 
-/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert. */
-export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained) {
+/** An exact node's gesture or portalled menu holds it. A room's range still holds its nodes while WebKit is inert.
+ *  `focus` false asks about the rest: its caller hands the keyboard on itself. */
+export function historyNodeIsHeld(node, selection = node?.ownerDocument?.getSelection?.() ?? globalThis.getSelection?.(), retained, focus = true) {
     if (!node?.isConnected) return false;
     const { rowHeld, rowMenuOpen, rowPress, rowSwipe } = node.dataset || {};
     if (rowHeld === '1' || rowMenuOpen === '1' || rowPress === 'hold' || rowPress === 'lift' || rowSwipe === 'drag') return true;
-    const active = node.ownerDocument?.activeElement;
+    const active = focus && node.ownerDocument?.activeElement;
     if (active && node.contains(active)) return true;
     const live = selection?.isCollapsed ? null : selection;
     return Boolean((live?.rangeCount || retained?.length) && heldWithin(node, { selection: live }, retained));

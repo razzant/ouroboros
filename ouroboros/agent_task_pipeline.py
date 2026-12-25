@@ -31,6 +31,7 @@ from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
 from ouroboros.settings_integrity import copy_task_settings_context
 from ouroboros.cost_projection import cost_projection, resolve_cost_pair
+from ouroboros.delivery_facts import spoke_elsewhere
 from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_results import (
     STATUS_CANCELLED,
@@ -59,8 +60,7 @@ from ouroboros.outcome_receipt_store import task_verification_receipts
 from ouroboros.contracts.task_contract import build_task_contract
 from ouroboros.subagents import effort_result_fields, envelope_from_task, substrate_result_fields
 from ouroboros.subagent_messages import initiator_meta, subagent_message_meta
-from ouroboros.utils import utc_now_iso, append_jsonl, truncate_review_artifact as _truncate_with_notice
-from ouroboros.utils import in_worker_process
+from ouroboros.utils import append_jsonl, in_worker_process, truncate_review_artifact as _truncate_with_notice, utc_now_iso
 from ouroboros.post_task_checkpoint import (
     POST_TASK_SYNTHESIS_INFLIGHT as _POST_TASK_SYNTHESIS_INFLIGHT,
     POST_TASK_SYNTHESIS_LOCK as _POST_TASK_SYNTHESIS_LOCK,
@@ -923,6 +923,8 @@ def emit_task_results(
     if notice:
         set_terminal_host_notice(usage, str(usage.get("terminal_host_notice") or ""), notice)
     quiet, published = legacy_schedule or (usage.get("wake_silent") is True and not notice), notice or text
+    if quiet and not usage.get("owner_message_sent") and spoke_elsewhere(custody_root, task.get("id")):
+        usage["spoke_elsewhere"] = True
     receipt_root = pathlib.Path(str(getattr(env, "drive_root", None) or "."))
     verification_receipts = task_verification_receipts(ctx, receipt_root, task)
     # Apply FR3 once so events and the durable result share the same flagged outcome.

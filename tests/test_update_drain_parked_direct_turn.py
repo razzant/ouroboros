@@ -528,7 +528,7 @@ def test_update_handoff_and_boot_retention_for_all_three_parked_direct_wait_kind
         )
         assert resumed_tuple[4] == limit.round_idx
         assert any(
-            "continued from its saved owner wait after a planned restart" in str(m.get("content") or "")
+            "continued from its saved owner wait in a new process" in str(m.get("content") or "")
             for m in messages
         )
         assert owner_wait.OwnerMailboxPeek().pending(tmp_path, task_id, seen, 1) is True
@@ -662,14 +662,14 @@ def test_aborted_update_with_live_parked_direct_turn_keeps_single_live_owner(
 
 
 @pytest.mark.parametrize("gate_reason", ["managed update (smart)", "managed_update_abort_unconfirmed"])
-def test_resume_during_closed_update_admission_refuses_with_notice_and_preserves_pause(
+def test_resume_during_closed_update_admission_refuses_in_its_answer_and_preserves_pause(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     gate_reason: str,
 ) -> None:
     """R5: pressing Resume while repo_writer_admission is closed (including on the
-    managed_update_abort_unconfirmed path) is refused with a visible owner notice and
-    typed update_in_progress outcome, leaving the pause fence intact."""
+    managed_update_abort_unconfirmed path) is refused with a typed update_in_progress outcome
+    whose words answer the press itself, with no chat row beside it, leaving the pause fence intact."""
     from supervisor.queue_transitions import resume_budget_paused_task
 
     task_id = f"direct-resume-gate-{gate_reason.split()[0]}"
@@ -707,9 +707,7 @@ def test_resume_during_closed_update_admission_refuses_with_notice_and_preserves
         assert refused["reason"] == gate_reason
         assert refused["action"] == "resume_after_restart"
         assert "An update is in progress; press Resume after the restart." in refused["message"]
-        assert len(notices) == 1
-        assert "press Resume after the restart" in notices[0][1]
-        assert notices[0][2].get("system_type") == "managed_update_notice"
+        assert notices == []
         assert owner_pause.fence_closed(owner_pause.read_fence(tmp_path, task_id))
         assert worker.is_alive()
 
@@ -775,23 +773,28 @@ def test_late_finalize_after_admitted_wake_keeps_the_resuming_turn_a_drain_block
         workers.open_repo_writer_admission()
 
 
-def test_update_admission_notice_falls_back_to_the_saved_chat_address(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Review finding (Astra, advisory): a queue row without chat_id still gets the
-    Resume notice through the task's saved chat address."""
-    from supervisor.budget_resume import _restart_or_update_refusal
-
-    task_id = "resume-notice-fallback"
-    write_task_result(tmp_path, task_id, STATUS_RUNNING, chat_id=7, _is_direct_chat=True)
-    sent: list[tuple] = []
-    q = SimpleNamespace(
-        DRIVE_ROOT=tmp_path,
-        repo_writer_admission_closed=lambda: "managed update (smart)",
-        repo_writer_task_allowed=lambda _task: False,
-        send_with_budget=lambda chat_id, text, **kw: sent.append((chat_id, text, kw)),
+def test_a_sleeper_the_host_wakes_during_an_update_is_refused_without_a_chat_row(tmp_path, monkeypatch) -> None:
+    """The host asks again on every pass, so its own refusal is no news to a person (827 rows in one week);
+    the sleep goes on by itself once the update is over."""
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests.test_budget_pause_monetary_selection import (
+        CHILD, ROOT, _cold_sleep_park, _fixed_price, _install, _member_ctx, _sup, _tree,
     )
-    refused = _restart_or_update_refusal(q, {"id": task_id}, tmp_path, task_id)
-    assert refused and refused["error"] == "update_in_progress"
-    assert [(chat_id, kw.get("system_type")) for chat_id, _text, kw in sent] == [
-        (7, "managed_update_notice")]
+    from tests.test_model_sleep import _mail
+
+    queue_mod, _state, pool = _tree(tmp_path, monkeypatch)
+    _ctx, limit = _member_ctx(tmp_path)
+    _fixed_price(monkeypatch)
+    _install(_sup(tmp_path, queue_mod, pool), CHILD, _cold_sleep_park(monkeypatch, limit, senders=[ROOT]))
+    _mail(tmp_path, CHILD, "done", sender=ROOT)
+    said: list[tuple] = []
+    pool.close_repo_writer_admission("managed update (smart)")
+    try:
+        for owner in (queue_mod, pool):
+            monkeypatch.setattr(owner, "send_with_budget", lambda *args, **kw: said.append((args, kw)), raising=False)
+        for _pass in range(3):
+            assert [outcome["error"] for outcome in wake_ready_sleepers(queue_mod)] == ["update_in_progress"]
+    finally:
+        pool.open_repo_writer_admission()
+    assert said == []
+    assert [outcome.get("ok") for outcome in wake_ready_sleepers(queue_mod)] == [True]

@@ -15,10 +15,11 @@ import pytest
 
 from ouroboros import extension_companion as companion_mod
 from ouroboros import extension_process_runner as extension_runner
+from ouroboros.contracts.skill_manifest import SkillManifest
 from ouroboros.extension_companion import CompanionDescriptor, CompanionSupervisor, init_server_process_pid
 from ouroboros.extension_loader import PluginAPIImpl, _PluginAPIConfig
 from ouroboros.tools.extension_dispatch import dispatch_extension_tool
-from ouroboros.skill_loader import compute_content_hash, save_skill_grants
+from ouroboros.skill_loader import LoadedSkill, compute_content_hash, save_skill_grants
 from ouroboros.tools import shell_process, skill_exec
 from ouroboros.tools.registry import ToolContext
 from ouroboros.usage_accounting import UsageScope, usage_scope
@@ -29,6 +30,13 @@ from tests._usage_store_testing import ledger_rows
 
 def _external_rows(drive_root: pathlib.Path) -> list[dict]:
     return [row for row in ledger_rows(drive_root) if row.get("kind") == "external_unmetered"]
+
+
+def _extension_skill(skill_dir: pathlib.Path) -> LoadedSkill:
+    """The extension the dispatch mocks resolve: the dispatcher reads its manifest before it spawns."""
+    return LoadedSkill(name="alpha", skill_dir=skill_dir, content_hash="release",
+                       manifest=SkillManifest(name="alpha", description="dispatch disclosure", version="1",
+                                              type="extension"))
 
 
 def _lineage(budget_root: pathlib.Path, root_task_id: str) -> None:
@@ -272,7 +280,7 @@ def test_extension_dispatch_surfaces_disclose_once(kind, tmp_path, monkeypatch):
     repo_dir.mkdir()
     skill_dir = tmp_path / "skill"
     skill_dir.mkdir()
-    skill = SimpleNamespace(name="alpha", skill_dir=skill_dir, content_hash="release")
+    skill = _extension_skill(skill_dir)
     monkeypatch.setattr(extension_runner, "_skill_for_dispatch", lambda *_args, **_kwargs: skill)
     monkeypatch.setattr(extension_runner, "_base_env_for_skill", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(extension_runner, "_extension_has_model_credentials", lambda *_args: True)
@@ -365,7 +373,7 @@ def test_ordinary_extension_process_is_not_false_unmetered(tmp_path, monkeypatch
     repo_dir.mkdir()
     skill_dir = tmp_path / "skill"
     skill_dir.mkdir()
-    skill = SimpleNamespace(name="alpha", skill_dir=skill_dir)
+    skill = _extension_skill(skill_dir)
     monkeypatch.setattr(extension_runner, "_skill_for_dispatch", lambda *_args, **_kwargs: skill)
     monkeypatch.setattr(extension_runner, "_base_env_for_skill", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(extension_runner, "_extension_has_model_credentials", lambda *_args: False)

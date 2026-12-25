@@ -1,4 +1,4 @@
-# Ouroboros v7.14.7-alpha.0 — Architecture & Reference
+# Ouroboros v7.14.9-alpha.0 — Architecture & Reference
 
 I use my body map (BIBLE P6) to find each part's capability, address and choice-changing limits in its chapter opening. Before changing a part, read its chapter and §10 (invariants and closed roads); the Reference Atlas lists other books and specs.
 

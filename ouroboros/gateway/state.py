@@ -677,7 +677,7 @@ def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = Non
     continuation = metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
     facts = {key: row[key] for key in ("_budget_pause_hold", "_budget_pause", "_working_recovery", "title", "suggested_name", "focus",
                                         "root_task_id", "parent_task_id", "original_task_id", "budget_drive_root", "owner_wait",
-                                        "_presence_turn", "silence_attention", "lane_wait") if row.get(key)}
+                                        "_presence_turn", "silence_attention", "lane_wait", "connection_wait") if row.get(key)}
     if not facts.get("budget_drive_root") and (payer := payer_root(row)):
         facts["model_payer_root"] = payer  # model display only; controls keep their original source
     if (view or {}).get("archive_root_actor"):
@@ -806,26 +806,24 @@ def _owner_inputs(row):
 
 
 def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, owners_only=False, note_waits=False,
-                         queue_deadline=None, authors=None, folder_waits=None):
-    """Copy census inputs. A deadline selects the history capture order with a bounded Q wait."""
+                         authors=None, folder_waits=None):
+    """Copy census inputs. ``owners_only`` (a history page's) samples Q first and opens stores after its release."""
     from ouroboros.post_task_checkpoint import post_task_model_waits
     from supervisor import queue as queue_mod
     from supervisor.owner_pause_control import warm_paused_member
+    from supervisor.task_model_wait import connection_wait
 
     direct_rows = direct_turns
-    if queue_deadline is None:  # ordinary in-server census keeps its existing read order
+    if not owners_only:  # ordinary in-server census keeps its existing read order
         direct_rows = direct_turns if direct_turns is not None else _direct_turns_snapshot_safe(availability=availability)
         presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability, authors=authors,
                                                       listed={row.get("activity_id") for row in direct_rows})
     lane_rows = []
-    lock = queue_mod._queue_lock
-    if queue_deadline is not None and not lock.acquire(**queue_mod.queue_read_options(queue_deadline)):
-        raise queue_mod.QueueReadTimeout("live activity inputs unavailable for the history reader")
     try:
-        with lock if queue_deadline is None else nullcontext():
+        with queue_mod._queue_lock:
             from supervisor.queue_publication import note_lane_waits
 
-            if queue_deadline is not None and direct_rows is None:
+            if owners_only and direct_rows is None:
                 from supervisor.conversation_lane import lane_turn_rows
 
                 lane_rows = lane_turn_rows(queue_held=True)
@@ -849,16 +847,14 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
                     "owner_wait": dict(meta.get("owner_wait") or {}),
                     # The live silence fact is the RUNNING row's, never its task's (silence_attention.observe).
                     "silence_attention": dict(meta.get("silence_attention") or {}),
+                    "connection_wait": connection_wait(meta),
                     "_owner_pause_warm": warm_paused_member(meta)}) if isinstance(meta, dict) else {},
                  _epoch_or_zero(meta.get("started_at")) if isinstance(meta, dict) else 0.0)
                 for task_id, meta in queue_mod.RUNNING.items()]
     except Exception:
         _gap(availability)
         pending_rows, fence_rows, running_rows = [], {}, []
-    finally:
-        if queue_deadline is not None:
-            lock.release()
-    if queue_deadline is not None:  # direct handles and Presence may consult their stores; Q is already released
+    if owners_only:  # direct handles and Presence may consult their stores; Q is already released
         if direct_rows is None:
             direct_rows = _direct_turns_snapshot_safe(availability=availability, lane_rows=lane_rows)
         presence_rows = _presence_turns_snapshot_safe(drive_root, availability=availability, authors=authors,
@@ -1052,8 +1048,7 @@ def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_fact
             entry["queue_attempt"] = attempt  # observed RUNNING ordinal, not the physical attempt or a display default
         if row.get("_presence_turn"):
             entry["_presence_turn"] = True
-        if row.get("silence_attention"):  # its silence: RUNNING's
-            entry["silence_attention"] = row["silence_attention"]
+        entry.update({key: row[key] for key in ("silence_attention", "connection_wait") if row.get(key)})  # RUNNING's own
 
 
 def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_rows, fence_rows,

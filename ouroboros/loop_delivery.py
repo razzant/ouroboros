@@ -25,7 +25,7 @@ import queue
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import extension_late_result, working_checkpoint
+from ouroboros import delivery_seal, extension_late_result, working_checkpoint
 from ouroboros.config import get_context_mode
 from ouroboros.conversation_lease import follow_loop_admission
 from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts, settle_repair
@@ -37,7 +37,6 @@ from ouroboros.observability import timed_phase
 from ouroboros.outcomes import reviewable_effect_projection
 from ouroboros.task_finalization import schedule_report_ctx, set_terminal_host_notice, set_terminal_plan_review_open
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.task_carrier import execution_kind
 from ouroboros.tools.service_stop import finalization_evidence
 from ouroboros.utils import json_dumps_utf8
 
@@ -401,7 +400,7 @@ def _publish_delivery_candidate(
         "effective_criteria": redact_projection(candidate.effective_criteria).value,
         "material_tool_indices": list(candidate.material_tool_indices),
         "owner_source_sha256": candidate.owner_source_sha256,
-        "owner_source_current": not _loop()._owner_generation_changed(tools._ctx),
+        "owner_source_current": not delivery_seal._owner_generation_changed(tools._ctx),
         "subject_sha256": subject,
         **({} if subject else {"evidence_status": "unavailable"}),
     }
@@ -515,7 +514,7 @@ def _current_delivery_candidate(
     """Return a retained answer only after checking live answer-invalidating evidence."""
 
     candidate = _live_delivery_candidate(ctx)
-    if candidate is None or getattr(ctx, "tools", None) is None or _loop()._owner_generation_changed(ctx.tools._ctx):
+    if candidate is None or getattr(ctx, "tools", None) is None or delivery_seal._owner_generation_changed(ctx.tools._ctx):
         return None
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(
         ctx.tools, ctx, llm_trace,
@@ -1119,42 +1118,11 @@ def _plan_review_only_awaited(llm_trace: Dict[str, Any]) -> bool:
 
 @timed_phase("admission_seal")
 def _seal_admission_before_delivery(tools: ToolRegistry, limit_ctx: Any, llm_trace: Dict[str, Any]) -> bool:
-    """Seal root admission at an author stop, right before delivery; False holds the answer.
-
-    Only owner facts revise: a generation mismatch (also one seen locally while the transport
-    was silent) or pending owner mail. A begin ``refused`` because the root is already ``sealed``
-    is the worker's own lost ack; a pooled attempt refused ``stale_attempt`` lost its queue
-    ownership and never publishes. Any other refusal, like ``unknown``, is the host's own state:
-    delivered with ``admission_released=False`` (``supervisor_ack_unavailable`` keeps the cause)."""
-    tool_ctx = tools._ctx
-    from ouroboros.task_results import resolve_ctx_lineage
-    if not resolve_ctx_lineage(tool_ctx, limit_ctx.task_id)["is_root_task"]:
-        return True  # Local child completion has no authority to seal its parent's root.
-    opened, _token = _loop()._begin_task_acceptance_fence(tool_ctx, limit_ctx.task_id)
-    answer = opened and _loop()._end_task_acceptance_fence(tool_ctx, outcome="author_stop")
-    own_seal = (opened.status, opened.reason) == ("refused", "sealed")
-    if own_seal:
-        answer = _loop()._end_task_acceptance_fence(tool_ctx, outcome="author_stop")
-        own_seal = bool(answer)
-    from ouroboros.loop_messages import _pending_owner_input_kinds
-
-    # The wait for a silent supervisor is long enough for the owner to write: their mail is durable
-    # before any generation moves, so the local mailbox is read once more before a gap delivers.
-    superseded = answer.reason == "stale_attempt" and execution_kind(tool_ctx) == "pooled"  # lost its queue ownership
-    gap = not answer and not own_seal and not superseded and not _pending_owner_input_kinds(tool_ctx)  # owner facts revise
-    if getattr(tool_ctx, "_task_acceptance_fence_generation_mismatch", False) or not (answer or own_seal or gap):
-        _loop()._release_for_owner_followup(tool_ctx, llm_trace)
-        admission_lock = getattr(tool_ctx, "owner_message_admission_lock", None)
-        admission_agent = getattr(tool_ctx, "owner_message_admission_agent", None)
-        if admission_lock is not None and admission_agent is not None:
-            with admission_lock:
-                admission_agent._accepting_owner_messages = True
-                follow_loop_admission(tool_ctx, True)
-        _loop()._arm_delivery_control(tools, limit_ctx, llm_trace, control="owner_revision_required")
-        return False
-    if not answer and not own_seal:
-        llm_trace.setdefault("review_decision", {})["admission_released"] = False
-    return True
+    """Ask the root seal whether an author stop may be delivered; False holds the answer for an owner revision."""
+    if delivery_seal.seal_author_stop(tools._ctx, limit_ctx.task_id, llm_trace):
+        return True
+    _loop()._arm_delivery_control(tools, limit_ctx, llm_trace, control="owner_revision_required")
+    return False
 
 
 def _void_presence_completion(tool_ctx: Any, messages: list) -> None:
@@ -1303,9 +1271,7 @@ def _no_tool_final_answer(
                 stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
                 note = "Subagent handoff status refreshed before final response." + (
                     " Pre-delivery facts shown with it." if notice else "")
-                if not getattr(tools._ctx, "_nanny_route_dispatched", False):  # no nanny line in the owner's chat
-                    emit_progress(note)
-                llm_trace["reasoning_notes"].append(note)
+                llm_trace["reasoning_notes"].append(note)  # what the host told the mind is no news to a person
                 _note_delivery_facts(tools, limit_ctx, llm_trace)
                 return held("subagent_handoff", (_hold_cause(tools._ctx) or "pre_delivery_notice") if notice else "")
             if not ready:  # child news is delivered even while selection remains owed
@@ -1318,12 +1284,11 @@ def _no_tool_final_answer(
                 if content and content.strip() and not explicit_candidate:  # a selection is already its own row
                     messages.append({"role": "assistant", "content": content})
                 messages.extend(review_rows)
-                emit_progress("Review answers that arrived before delivery were shown first.")
                 _loop()._arm_delivery_control(tools, limit_ctx, llm_trace)
                 tools._ctx._completion_pair_appended = bool(explicit_candidate)
                 return held("review_update")
             if _loop()._maybe_inject_finalization_nudges(
-                tools, limit_ctx.drive_root, limit_ctx.task_id, llm_trace, content, messages, emit_progress,
+                tools, limit_ctx.drive_root, limit_ctx.task_id, llm_trace, content, messages,
                 **({"restored": True} if resume_candidate else {}),
             ):
                 cause = _hold_cause(tools._ctx)
@@ -1379,7 +1344,6 @@ def _no_tool_final_answer(
         if content and str(content).strip():
             messages.append({"role": "assistant", "content": str(content)})
         _loop()._append_or_merge_user_message(messages, text)
-        emit_progress("Result review outcome shown before delivery.")
         llm_trace["reasoning_notes"].append("Result review outcome shown before delivery.")
 
     from ouroboros.tools.review_result import record_review_decision, result_review_at_delivery
@@ -1404,7 +1368,7 @@ def _no_tool_final_answer(
         if admission_lock is not None and admission_agent is not None:
             with admission_lock:
                 if release_seal:
-                    _loop()._release_for_owner_followup(tools._ctx, llm_trace, admission_locked=True)
+                    delivery_seal._release_for_owner_followup(tools._ctx, llm_trace, admission_locked=True)
                 if (getattr(admission_agent, "_busy", False)
                         and str(getattr(admission_agent, "_current_task_id", "") or "") == limit_ctx.task_id):
                     admission_agent._accepting_owner_messages = True

@@ -54,16 +54,19 @@ from ouroboros.tools.control_routing import OWN_TIME_WAIT_NOTE
 from ouroboros.deadline_utils import naive_instant
 from ouroboros.dialogue_provenance import presence_caller_binding, presence_root_carrier, presence_root_relation
 from ouroboros.project_facts import placed_project_id
-from ouroboros.schedule_contract import CARRIED_PLACE_CAPTURE_SHA, PLACE_CAPTURE_SHA, inherited_place_capture_sha
+from ouroboros.schedule_contract import CARRIED_PLACE_CAPTURE_SHA, NO_END, PLACE_CAPTURE_SHA, inherited_place_capture_sha
 from ouroboros.settings_scales import EFFORT_SCALE, requested_effort
 from ouroboros.tools.arg_feedback import ignored_argument_note
 from ouroboros.tools.followup_trigger import (
     NO_OWNER_CHOICE, WATCH_SCHEMA, WINDOW_CADENCE_NOTE, _is_delegated_subagent, _root_schedule_mutation_authorized,
-    bind_read, creation_trigger, receipt_words, schedule_owner_basis, watch_patch,
+    awake_words, bind_read, creation_trigger, end_argument, receipt_words, schedule_owner_basis, watch_patch,
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
 
 FOLLOWUP_SOURCE = "task_followup"
+_KEEP_AWAKE_PARAM = (
+    "true keeps the computer awake until due, on mains only. false allows sleep and one catch-up on waking "
+    "unless until has come. Defaults: true for run_at (use false for a distant note), false for cron (true prevents idle sleep).")
 _MAX_OBJECTIVE_CHARS = 4_000
 _MAX_CONTEXT_CHARS = 8_000
 
@@ -73,7 +76,7 @@ def _manage_schedules(
     offset: int = 0, limit: int = 20, expected_hold_id: str = "", relation: str = "",
     name: str = "", objective: str = "", context: str = "", run_at: str = "",
     cron: str = "", timezone: str = "", reasoning_effort: str = "", owner_words: str = "",
-    mine: Any = None, watch: Any = None, owner_choice: Any = NO_OWNER_CHOICE,
+    mine: Any = None, watch: Any = None, owner_choice: Any = NO_OWNER_CHOICE, keep_awake: Any = None, until: str = "",
 ) -> str:
     """See, or apply one narrow audited change to, the rows already in the table.
 
@@ -129,6 +132,11 @@ def _manage_schedules(
     if owner_choice is not NO_OWNER_CHOICE and operation != "update":
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "⚠️ TOOL_ARG_ERROR (manage_schedules): owner_choice applies only when updating watch.")))
+    if str(until or "").strip() and operation in SCHEDULE_ACTIONS:  # taken in silence, it would end nothing
+        return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            f"⚠️ TOOL_ARG_ERROR (manage_schedules): until is set by update; {operation} keeps the schedule's own end, "
+            "none if it has none. To end a paused series and turn it on: update with until, then restore. "
+            "Nothing changed.")))
     if error := _mine_error("manage_schedules", mine, owner_words, other=operation != "update" or not (
             str(objective or "").strip() or str(context or "").strip()), other_words=(
             "an update that replaces objective or context declares a new assignment; other changes keep the recorded "
@@ -163,11 +171,11 @@ def _manage_schedules(
             owner_basis, cite_error = schedule_owner_basis(ctx, owner_words, owner_choice, watch=watch is not None)
             if cite_error:
                 return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                         text=f"⚠️ OWNER_WORDS_UNVERIFIED (manage_schedules): {cite_error}"))
+                                                         text=f"⚠️ OWNER_WORDS_UNVERIFIED (manage_schedules): {cite_error} Uncited, work from a place turn or wake is your own."))
             return _update_schedule(ctx, root, schedule_id, reason, {
                 "name": name, "objective": objective, "context": context, "run_at": run_at,
-                "cron": cron, "timezone": timezone, "reasoning_effort": reasoning_effort}, owner_basis=owner_basis,
-                mine=mine is True, owned_by=owned_by, watch=watch, watch_row=row)
+                "cron": cron, "timezone": timezone, "until": until, "reasoning_effort": reasoning_effort}, owner_basis=owner_basis,
+                mine=mine is True, owned_by=owned_by, watch=watch, watch_row=row, keep_awake=keep_awake)
         if operation not in SCHEDULE_ACTIONS:
             return publish_no_effect(ctx, json.dumps({"ok": False, "status": "invalid_action",
                                "allowed": ["list", "get", "update", *sorted(SCHEDULE_ACTIONS)]}, sort_keys=True), tool_name="manage_schedules")
@@ -269,11 +277,11 @@ def _own_time_status(root: Any, row: Any, requires_own_time: bool | None = None)
     Write receipts based on an audit row take the dispatch predicate from the locked full row.
     """
     from supervisor.consciousness_carriers import observe_own_time
-    from supervisor.schedule_view import _is_consumed_once
+    from supervisor.schedule_view import finished
 
     if not isinstance(row, dict) or not row:
         return None
-    if not row.get("enabled", True) or row.get("delete_requested_at") or _is_consumed_once(row):
+    if not row.get("enabled", True) or row.get("delete_requested_at") or finished(row):
         return None
     required = schedule_requires_own_time(row) if requires_own_time is None else requires_own_time
     return observe_own_time(root) if required else None
@@ -294,8 +302,10 @@ def _own_time_sentence(status: str | None) -> str:
     return future
 
 
-def _own_time_note(root: Any, row: Any, requires_own_time: bool | None = None) -> str:
-    return _own_time_sentence(_own_time_status(root, row, requires_own_time))
+def _hour_notes(root: Any, row: Any) -> str:
+    """What the hour waits for besides its coming, then what this computer is asked until it comes."""
+    status = _own_time_status(root, row)
+    return _own_time_sentence(status) + awake_words(row, off=status == "off")
 
 
 def _mine_error(tool: str, mine: Any, owner_words: Any, *, other: bool = False, other_words: str = "") -> str:
@@ -323,20 +333,24 @@ def _schedule_definition_reply(ctx: ToolContext, row: dict, **facts) -> str:
     from ouroboros.schedule_contract import schedule_recipient
     from ouroboros.tool_access import canonical_data_root
     from supervisor.queue import schedule_activity_projection
+    from supervisor.schedule_view import told_end
 
     root = canonical_data_root(ctx)
     recipient = schedule_recipient(_schedule_room(ctx), drive_root=root)
     view = schedule_activity_projection({"tasks": [row]}, agent_audience=(recipient, recorded_id(root)))
-    return json.dumps({**facts, "schedule": view["tasks"][0]}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps({**facts, "schedule": {**view["tasks"][0], **told_end(row)}}, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
 
 
 def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str, fields: dict,
                      owner_basis: dict | None = None, mine: bool = False, owned_by: Any = None, watch: Any = None,
-                     watch_row: dict | None = None) -> str:
+                     watch_row: dict | None = None, keep_awake: Any = None) -> str:
     from supervisor.queue import patch_scheduled_task
     from supervisor.schedule_view import apply_own_time_observation
 
     patch = {key: str(value).strip() for key, value in fields.items() if value is not None and str(value).strip()}
+    if isinstance(keep_awake, bool):
+        patch["keep_awake"] = keep_awake
     if sum(("run_at" in patch, "cron" in patch, watch is not None)) > 1:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             "ERROR: FOLLOWUP_TRIGGER_REQUIRED: supply only one of run_at, cron or watch. Nothing changed.")))
@@ -352,6 +366,16 @@ def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str,
                 f"ERROR: FOLLOWUP_EFFORT_INVALID: {exc}. Nothing changed.")))
         if effort:
             patch["reasoning_effort"] = effort
+    if "until" in patch:
+        try:
+            patch["until"] = end_argument(patch["until"])
+        except ValueError as exc:
+            return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+                f"ERROR: FOLLOWUP_UNTIL_INVALID: {exc}; {NO_END!r} removes the end. Nothing changed.")))
+        if patch["until"] and ("run_at" in patch or watch is not None):
+            return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+                "ERROR: FOLLOWUP_UNTIL_NOT_RECURRING: until ends a cron series; run_at starts once, and a watch ends "
+                "at watch.max_runs. Nothing changed.")))
     if patch.get("timezone") and naive_instant(patch.get("run_at", "")):
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
             f"ERROR: FOLLOWUP_TIMEZONE_WITH_RUN_AT: run_at={patch['run_at']!r} carries no UTC offset and "
@@ -400,6 +424,8 @@ def _update_schedule(ctx: ToolContext, root: Any, schedule_id: str, reason: str,
             "own": "future runs are your own work and wait while the Consciousness switch is off",
             "peer": "future runs follow a linked Ouroboros's letter",
         }.get(schedule_author(row), "the replacement no longer has a confirmed assignment author")
+    if patch.keys() & {"keep_awake", "trigger"}:
+        notes += awake_words(row, off=own_time == "off")
     if notes:
         facts["argument_note"] = notes.strip()
     if watch is not None and row["trigger"]["mode"] == "windows":
@@ -438,22 +464,16 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "schedule_followup",
                 "description": (
-                    "Create a named future task or note in the supervisor schedule table: run_at "
-                    "for a one-shot ISO 8601 instant (naive = UTC), cron for a recurring 5-field "
-                    "expression with an optional IANA timezone, or watch to start when the answer of a "
-                    "read my human asked to follow changes. The receipt gives the next due instant "
-                    "and this task's pending count. Schedules fire only while Ouroboros runs; after downtime "
-                    "a missed occurrence catches up once, not per missed cron tick. "
-                    "A task wakes as an ordinary root through normal admission; objective becomes its text "
-                    "and can name the skill or knowledge with the living procedure. With notify=true "
-                    "nothing wakes: the host shows objective verbatim in the owner's chat as a System row "
-                    "with written/due times, without a model call or context. Choose related work to keep "
-                    "the original verified money/deadline and Stop controls, or independent work; notes are "
-                    "independent. Either task relation can read this task's task_drive/artifact_store "
-                    "read-only, one hop, at paths you name. Root tasks only; Presence cannot leave notes. "
-                    "Independent work from a Presence conversation or work acting for a place names destination: "
-                    "without one nothing is scheduled. Elsewhere omit it. "
-                    "manage_schedules reads, updates, disables or withdraws it."
+                    "Schedule a named task or note: one-shot run_at, recurring cron, or watch for changes to a read "
+                    "my human asked to follow. Receipt: next due and this task's pending count. Fires only while "
+                    "Ouroboros runs; after downtime a missed occurrence catches up once, not per missed cron tick, "
+                    "unless its until has come. Tasks use ordinary root "
+                    "admission; objective becomes their text and can name the skill or knowledge with the procedure. "
+                    "With notify=true nothing wakes: objective appears verbatim as a System row in the owner's chat, "
+                    "with written/due times. Related tasks keep verified money/deadline and Stop controls. Either task "
+                    "relation can read named paths in this task's task_drive/artifact_store, read-only and one hop. "
+                    "Root tasks only; Presence cannot leave notes. From a Presence conversation or work acting for "
+                    "a place, independent work needs destination; elsewhere omit it. Use manage_schedules to manage it."
                 ),
                 "parameters": {
                     "type": "object",
@@ -478,6 +498,10 @@ def get_tools() -> List[ToolEntry]:
                             "type": "string",
                             "description": "Optional IANA timezone for cron (blank = system local timezone). Not for run_at: put the UTC offset into run_at itself (a zone beside an offset-carrying run_at is ignored).",
                         },
+                        "until": {"type": "string", "description": (
+                            "Exclusive end of a cron series: ISO 8601 with UTC offset (e.g. 2026-08-19T18:00:00+03:00). "
+                            "No new firings at or after it; admitted work may finish. Omit only for indefinite series.")},
+                        "keep_awake": {"type": "boolean", "description": _KEEP_AWAKE_PARAM},
                         "objective": {
                             "type": "string",
                             "description": (
@@ -487,7 +511,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "notify": {
                             "type": "boolean",
-                            "description": "true = a note shown to the owner at the trigger without a model call (objective only, no context). Default false = a wake-up task.",
+                            "description": "true = an owner note at the trigger (objective only, no model call or context); false (default) = a wake-up task.",
                         },
                         "context": {
                             "type": "string",
@@ -523,47 +547,41 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("manage_schedules", {
             "name": "manage_schedules",
             "description": (
-                "Read and change existing supervisor schedules. list pages bounded previews with "
-                "offset/limit and total/next_offset. get returns one full authored definition and current "
-                "lifecycle/outcome facts; oversized results stay readable through the persisted result source. "
-                "update changes supplied name, objective, context, run_at, cron or watch, timezone, and starting "
-                "reasoning_effort in place; blank strings mean unchanged. objective is the future task's "
-                "text, naming the skill or knowledge with its living procedure, or a note's verbatim words "
-                "shown without waking a model. Every change requires a reason and is audited. Update "
-                "preserves policy holds and paused state; its receipt says if an unstarted claim was "
-                "reconsidered. Ordinary timing and lifecycle changes keep the assignment's author. "
-                "Taking over future firings is a separate action in the owner's Schedules interface. "
-                "A consumed one-shot re-arms only with a new run_at, cron or watch, a finished watch only with "
-                "owner_words for more; watch_status shows its checks. "
-                "disable/delete stop future dispatch; admitted work keeps running. delete withdraws the "
-                "record, restorable for a while and retained until its accepted work settles and retention "
-                "expires. Generic restore cancels withdrawal (the row comes back enabled, even if paused before) or enables a paused row; a consumed row "
-                "stays consumed. Held restore needs the observed hold_id; an unknown relation must first "
-                "be resolved. Exact hold release preserves enabled/deletion state, pending task identity, "
-                "money/deadline and other holds. Changes belong to a root turn; delegated tasks may "
-                "list/get only; Observe cannot update; "
-                "a Presence conversation lists, gets and deletes only the follow-ups related to its place: its own "
-                "and those of the owner's work begun by answering one of its questions. "
-                "Schedules fire only while Ouroboros runs, with one late catch-up after downtime."
+                "Manage existing schedules. list: bounded previews by offset/limit, with total/next_offset. get: one full "
+                "authored definition and current lifecycle/outcome; oversized results have a persisted source. "
+                "update edits supplied fields in place; blank strings keep values. Task objective can name a skill or "
+                "knowledge procedure; notes show it verbatim without a model call. Changes require an audited reason. "
+                "Update keeps holds and pause; its receipt reports reconsidered unstarted claims. Timing and lifecycle "
+                "edits keep the author; taking over future firings is separate, in the owner's Schedules UI. "
+                "To re-arm: consumed one-shot needs new run_at, cron or watch; ended cron needs a later until or 'never'; "
+                "finished watch needs owner_words for more (checks in watch_status). disable/delete stop future dispatch; "
+                "admitted work may finish. delete withdraws the row, temporarily restorable and retained until work "
+                "settles and retention expires. Restore enables pauses and live withdrawals. Ended rows stay history. "
+                "Held restore needs hold_id and a resolved relation; exact hold release preserves "
+                "enabled/deleted state, pending task ID, money/deadline and other holds. Root changes only; delegates "
+                "list/get only; Observe cannot update. Presence conversations list/get/delete only this place's follow-ups "
+                "and those from owner work begun by answering its questions."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["list", "get", "update", "disable", "delete", "restore"]},
                 "schedule_id": {"type": "string", "description": "Schedule id for get or a change."},
                 "reason": {"type": "string", "description": "Why this change is needed."},
-                "name": {"type": "string", "description": "Update: your label for the schedule. Blank means unchanged."},
-                "objective": {"type": "string", "description": f"Update: task objective or exact note text (max {_MAX_OBJECTIVE_CHARS} chars). Blank means unchanged."},
-                "context": {"type": "string", "description": f"Update: task context (max {_MAX_CONTEXT_CHARS} chars). Blank means unchanged; clearing context is not offered."},
-                "run_at": {"type": "string", "description": "Update: one-shot ISO 8601 instant (naive = UTC). Omit with cron or watch; blank means unchanged."},
-                "cron": {"type": "string", "description": "Update: recurring 5-field cron expression. Omit with run_at or watch; blank means unchanged."},
+                "name": {"type": "string", "description": "Update: your schedule label."},
+                "objective": {"type": "string", "description": f"Update: task objective or exact note text (max {_MAX_OBJECTIVE_CHARS} chars)."},
+                "context": {"type": "string", "description": f"Update: task context (max {_MAX_CONTEXT_CHARS} chars); cannot clear it."},
+                "run_at": {"type": "string", "description": "Update: one-shot ISO 8601 instant (naive = UTC); omit with cron or watch."},
+                "cron": {"type": "string", "description": "Update: recurring 5-field cron; omit with run_at or watch."},
                 "watch": WATCH_SCHEMA,
-                "timezone": {"type": "string", "description": "Update: IANA timezone. Blank means unchanged."},
+                "timezone": {"type": "string", "description": "Update: IANA timezone."},
+                "until": {"type": "string", "description": "Update only: exclusive cron end, ISO 8601 with UTC offset. 'never' removes it; omit or leave blank to keep the end."},
+                "keep_awake": {"type": "boolean", "description": "Update: the keep_awake of schedule_followup; omit it to keep the choice."},
                 "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update: starting effort for future tasks, applied in Cyber Pro only. Otherwise ignored with a disclosure. Omit it to leave the effort unchanged."},
                 "expected_hold_id": {"type": "string", "description": "Exact hold_id from list, required to restore a held row. A stale identity refuses."},
                 "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve a legacy unknown relationship on restore. Related must bind the existing origin; no fresh budget is inferred."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
                 "owner_words": {"type": "string", "description": (
-                    "Update: read the whole message; cite verbatim words or the complete pressed label for a new "
+                    "Update: read the whole message; cite verbatim words, the complete pressed label or its row address for a new "
                     "assignment or watch change. A message can give two requests. A spent press cannot authorize "
                     "a new assignment. Ordinary edits keep the author; independent owner work does not wait for Consciousness.")},
                 "owner_choice": owner_choice,
@@ -576,13 +594,14 @@ def get_tools() -> List[ToolEntry]:
 
 
 def _pending_followups(records: List[Dict[str, Any]], task_id: str) -> List[Dict[str, Any]]:
+    from supervisor.followup_policy import origin_of
+
     out = []
     for record in records:
         if not isinstance(record, dict) or not record.get("enabled", True):
             continue
         if str(record.get("source") or "") != FOLLOWUP_SOURCE:
             continue
-        from supervisor.followup_policy import origin_of
         if origin_of(record).get("task_id") == task_id:
             out.append(record)
     return out
@@ -640,6 +659,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
     if refusal:
         return refusal
     trigger, timezone, timezone_note = timing["trigger"], timing["timezone"], timing["note"]
+    keep_awake = params.get("keep_awake") if isinstance(params.get("keep_awake"), bool) else None
     objective = str(params.get("objective") or "").strip()
     if not objective:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("ERROR: FOLLOWUP_OBJECTIVE_REQUIRED: write the future task's objective in plain language.")))
@@ -683,7 +703,7 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
                                                   params.get("owner_choice", NO_OWNER_CHOICE), watch=timing["watch"] is not None)
     if cite_error:
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (schedule_followup): {cite_error}"))
+                                                 text=f"⚠️ OWNER_WORDS_UNVERIFIED (schedule_followup): {cite_error} Uncited, work from a place turn or wake is your own."))
     origin = {"task_id": task_id, "root_task_id": str(getattr(ctx, "root_task_id", "") or
               (getattr(ctx, "task_metadata", None) or {}).get("root_task_id") or task_id)}
     if notify and str(params.get("relation") or "") == "related":
@@ -714,11 +734,12 @@ def _handle_schedule_followup(ctx: ToolContext, **params) -> str:
             if notify:
                 return _register_note(ctx, task_id, drive_root, objective, trigger, str(params.get("cron") or ""), timezone,
                                       timezone_note, origin, relation, name=str(params.get("name") or "").strip(),
-                                      owner_basis=owner_basis, mine=mine is True)
+                                      owner_basis=owner_basis, mine=mine is True, keep_awake=keep_awake, until=timing["until"])
             return _register_followup(ctx, task_id, drive_root, objective, context,
                                       trigger, str(params.get("cron") or ""), timezone, timezone_note, origin, relation,
                                       reasoning_effort=effort, name=str(params.get("name") or "").strip(),
-                                      owner_basis=owner_basis, mine=mine is True, workspace=workspace, host_watch=host_watch)
+                                      owner_basis=owner_basis, mine=mine is True, workspace=workspace, host_watch=host_watch,
+                                      keep_awake=keep_awake, until=timing["until"])
     except ScheduleStoreUnreadable as exc:
         # A missed table lock (ScheduleLockTimeout) or an unparseable table: the
         # follow-up was NOT registered, and the refusal says so in the text ABI
@@ -753,10 +774,17 @@ def followup_resource_intent(ctx: Any, metadata: Any, project_id: str) -> Dict[s
 
 
 def _pending_for_task(task_id: str, drive_root: Any) -> list:
-    """This task's pending follow-ups (notes included): a fact for the reply, never a cap."""
+    """Read this task's enabled follow-ups (notes included) before writing the new one."""
     from supervisor.queue import load_schedule_store
 
     return _pending_followups(load_schedule_store(drive_root)["tasks"], task_id)
+
+
+def _pending_count(previous: list, stored: dict) -> int:
+    """Count the known rows at receipt time; expiry need not have been swept to storage."""
+    from supervisor.schedule_view import finished
+
+    return sum(not finished(row) for row in (*previous, stored))
 
 
 def _audit_note(stored: dict) -> str:
@@ -770,7 +798,7 @@ def _audit_note(stored: dict) -> str:
 def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: str,
                    trigger: Dict[str, Any], cron: str, timezone: str, notes: str,
                    origin: dict, relation: dict, *, name: str = "", owner_basis: dict | None = None,
-                   mine: bool = False) -> str:
+                   mine: bool = False, keep_awake: bool | None = None, until: str = "") -> str:
     """A note: the same table and lifecycle as a follow-up, but no task template.
 
     The row keeps the words and when they were written; the scheduler tick shows
@@ -793,7 +821,8 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
     record = {
         "id": f"followup-{task_id}-{uuid.uuid4().hex[:6]}", "name": name or f"Reminder of task {task_id}",
         "kind": "notify", "source": FOLLOWUP_SOURCE, "enabled": True,
-        "timezone": timezone, "trigger": trigger,
+        "timezone": timezone, "trigger": trigger, **({} if keep_awake is None else {"keep_awake": keep_awake}),
+        **({"until": until} if until else {}),
         "notification": {"text": objective, "set_at": utc_now_iso()},
         **({NOTE_DESTINATION: destination} if destination else {}),
         **({"task": {"metadata": {"owner_corpus": corpus}}} if corpus else {}),  # never the delivered note
@@ -820,9 +849,10 @@ def _register_note(ctx: ToolContext, task_id: str, drive_root: Any, objective: s
         f"FOLLOWUP_SCHEDULED: note {stored.get('id')} registered {timing}. "
         f"Next due: {due}. Nothing wakes then: the host shows "
         "your objective verbatim in the owner's chat as a System row signed with when you wrote it and when "
-        "it was due (after downtime, at the next start with both times). Pending follow-ups for this task: "
-        f"{len(pending) + 1}; the owner can disable or delete it from the Schedules "
-        f"surface.{_audit_note(stored)}{notes}{_own_time_note(drive_root, stored)}"
+        "it was due (after downtime, at the next start with both times"
+        f"{', unless its end has come' if stored.get('until') else ''}). Pending follow-ups for this task: "
+        f"{_pending_count(pending, stored)}; the owner can disable or delete it from the Schedules "
+        f"surface.{_audit_note(stored)}{notes}{_hour_notes(drive_root, stored)}"
     )
 
 
@@ -830,8 +860,9 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
                        objective: str, context: str, trigger: Dict[str, Any], cron: str,
                        timezone: str, timezone_note: str, origin: dict, relation: dict,
                        *, reasoning_effort: str = "", name: str = "", owner_basis: dict | None = None,
-                       mine: bool = False, workspace: str = "", host_watch: dict | None = None) -> str:
-    """The pending read, the record build and the write — all under the schedule lock."""
+                       mine: bool = False, workspace: str = "", host_watch: dict | None = None,
+                       keep_awake: bool | None = None, until: str = "") -> str:
+    """Register the follow-up, then describe its saved definition and pending count."""
     from supervisor.queue import upsert_scheduled_task
 
     pending = _pending_for_task(task_id, drive_root)
@@ -846,6 +877,8 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         "enabled": True,
         "timezone": timezone,
         "trigger": trigger,
+        **({} if keep_awake is None else {"keep_awake": keep_awake}),
+        **({"until": until} if until else {}),
         "task": {
             "type": "task",
             "text": objective,
@@ -939,9 +972,9 @@ def _register_followup(ctx: ToolContext, task_id: str, drive_root: Any,
         f"FOLLOWUP_SCHEDULED: follow-up {stored.get('id')} registered as {timing}. "
         f"Next due: {due}. Future enqueue "
         "requires eligible relationship/controls and ordinary supervisor admission; "
-        f"pending follow-ups for this task: {len(pending) + 1}. The "
+        f"pending follow-ups for this task: {_pending_count(pending, stored)}. The "
         f"record is durable in state/scheduled_tasks.json and {lifecycle}; the owner can "
         f"disable or delete it from the Schedules surface. Relationship: {relation['kind']}; "
         f"hold: {stored.get('followup_hold') or 'none'}; wait: {stored.get('followup_wait') or 'none'}."
-        f"{_audit_note(stored)}{timezone_note}{_own_time_note(drive_root, stored)}"
+        f"{_audit_note(stored)}{timezone_note}{_hour_notes(drive_root, stored)}"
     )

@@ -227,7 +227,21 @@ test('after teardown or a restart the attempt never claims it stopped nobody', (
     for (const work_stop of ['invoked', '']) {
         assert.doesNotMatch(updateAttemptView({ ...refusal, blockers: ['service:mcp'], work_stop }).text, /stopped no running work/);
     }
-    assert.match(updateAttemptView({ ...refusal, blockers: [], work_stop: 'invoked' }).text, /may have been interrupted/);
+    assert.match(updateAttemptView({ ...refusal, reason: 'update_rescue_incomplete', blockers: [], work_stop: 'invoked' }).text,
+        /may have been interrupted/);
+});
+
+test('a refused stop is told once: its own sentence says what became of the work and whether to restart', () => {
+    const error = 'Nothing was applied. Work is held. Restart Ouroboros to continue; the blockers name what did not settle.';
+    const refused = { ...refusal, error, blockers: ['custody_service:4242 (service:web): did not end'],
+        work_stop: 'invoked', restart_required: true };
+    const view = updateAttemptView(refused);
+    assert.equal(view.text, error);
+    assert.deepEqual(view.details.find((row) => row.label === 'Blocked by'),
+        { label: 'Blocked by', value: 'custody_service:4242 (service:web): did not end' });
+    // Without that sentence the general words are all the person has.
+    assert.equal(updateAttemptView({ ...refused, error: '' }).text,
+        'Running work may have been interrupted. Ouroboros needs a restart before updates can continue.');
 });
 
 test('only the restarted server concludes success; reconnect, version and SHA are not evidence', () => {
@@ -464,7 +478,7 @@ test('restart messages are untouched: a needed restart is a stage without a clos
         pill().click();
         assert.deepEqual(opened, ['updates'], 'its words in full are Dashboard → Updates\', where the restart is offered');
         await show({ managed: true, available: false, update_progress: { ...refusal, outcome: 'failed', restart_required: true,
-            blockers: ['service:mcp'], work_stop: 'invoked', error: 'A service could not be stopped.' } });
+            reason: '', blockers: [], work_stop: 'invoked', error: 'pre-restart smoke failed' } });
         assert.deepEqual([pill().textContent, pill().dataset.tone, close().hidden], ['Failed', 'error', false]);
         assert.equal(pillGlyph(pill()), CAVEAT_GLYPH, 'a concluded failure is the warning, whatever it needs next');
         assert.match(pill().title, /^The update did not complete\./);

@@ -162,7 +162,7 @@ def _prepared_binding(tool_ctx, model: str, use_local: bool, role: str, waiter) 
     name, local, account = route_binding(model, use_local, role, overrides=overrides)
     if provider_for_model(name, use_local=local) == "claudexor":
         _, bound = task_model_binding({"model_role": role, "task_metadata": getattr(tool_ctx, "task_metadata", {})},
-                                     overrides=overrides)
+                                     overrides=overrides, send_route=(name, local))
         if bound is not None:
             account = bound.strip()
     return name, local, account
@@ -307,7 +307,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                      if isinstance(answered_on, list) else f" Its last accepted call {where} has no recorded binding")
                   + f": {_call_money(prior)}.")
     code, reset = str(failure.get("failure_code") or "an error"), str(failure.get("reset_at") or "")
-    meaning = {"provider_outcome_unknown": " That attempt's outcome and cost stay unknown.",
+    meaning = {"provider_outcome_unknown": " That attempt's outcome stays unknown; unreported cost remains unknown.",
                "transport_unavailable": " The complete request did not reach the provider; generation did not start."}.get(code, "")
     if recorded_stream_403(failure):
         frame = stream_403_display_kind(failure)
@@ -662,7 +662,7 @@ _REFUSAL_CAUSES = frozenset({"bad_request", "request_too_large", "quota_exhauste
 
 def terminal_display_cause(usage: dict, round_idx) -> str:
     """Presentation cause of the selected failure, not a send decision or an inferred outage."""
-    from ouroboros.loop_transport import (_unsent_call, display_outcome_unknown, received_terminal_failure,
+    from ouroboros.loop_transport import (_unsent_call, display_outcome_unknown, mixed_call, received_terminal_failure,
                                           reported_failure_cause, server_refusal_cause, stream_403_display_kind)
 
     failure = round_display_failure(usage, round_idx)
@@ -670,7 +670,7 @@ def terminal_display_cause(usage: dict, round_idx) -> str:
     if frame == "unattributed_403" or display_outcome_unknown(usage, failure):
         return frame if frame == "unattributed_403" else "provider_outcome_unknown"
     if _unsent_call(failure):
-        return "request_not_sent"
+        return "" if mixed_call(failure) else "request_not_sent"  # an earlier variant of the same call was sent
     if frame:
         return frame
     cause = reported_failure_cause(failure)

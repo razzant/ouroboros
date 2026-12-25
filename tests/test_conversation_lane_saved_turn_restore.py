@@ -862,7 +862,8 @@ def test_a_seed_carrying_a_room_or_lineage_is_never_attested_unscoped(carried):
     assert _seed_task(1, "work", None, None, None)["_project_scope_none"] is True
 
 
-def test_a_presence_seed_stays_unmarked():
+def test_a_places_own_seed_is_attested_unscoped_as_mains_is():
+    """A correspondent's turn returns from a stop too: its seed proves no Project, so no gate holds the returned row."""
     from ouroboros import presence_carrier
     from ouroboros.presence_admission import PresenceAdmission
     from ouroboros.presence_bindings import PresenceEndpoint
@@ -873,7 +874,7 @@ def test_a_presence_seed_stays_unmarked():
     admission = PresenceAdmission(binding_id="binding", transport_skill="skill", origin=endpoint, destination=endpoint)
     task = presence_carrier.presence_seed_task(admission=admission, event=event, skill_name="skill", event_payload={},
                                                staged_files=(), gate_wait=False)
-    assert "_project_scope_none" not in task
+    assert task["_project_scope_none"] is True
 
 
 def test_a_direct_turn_bound_frame_replaces_stale_absence_with_the_true_basis(monkeypatch):
@@ -948,7 +949,8 @@ def test_a_panic_holds_a_main_turn_for_an_explicit_resume(tmp_path, monkeypatch,
     monkeypatch.setattr("ouroboros.server_control._restart_stop_requested", True)
     if panic_flag:
         (tmp_path / "state" / "panic_stop.flag").write_text("panic", encoding="utf-8")
-    system.control._respawn_workers_after_failed_update()
+    assert system.control._respawn_workers_after_failed_update() is False
+    assert system.workers.repo_writer_gate_held() and not system.workers.WORKERS, "Panic opens no gate and starts no pool"
     system.workers.assign_tasks()
     assert not _launched(system)
     [held] = system.workers.PENDING

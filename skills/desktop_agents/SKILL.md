@@ -1,7 +1,7 @@
 ---
 name: desktop_agents
 description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
-version: 1.1.1
+version: 1.1.3
 type: extension
 entry: plugin.py
 plugin_api: "2.6"
@@ -18,10 +18,12 @@ tools:
     target: [program, session_id]
     text: message
     late_result: true
+    description: "Puts one signed letter from Ouroboros into a chat the person already has in their own Claude Code, Codex, Cursor or Antigravity on this computer. For any other session_id it sends nothing."
     touches:
       - {conversation: cursor_send_now_for, effect: write, match: exact}   # the running turn a letter interrupts
   - name: desktop_agent_connect
     effect: write
+    description: "Turns on, turns off or checks, on this computer, the Cursor hook or Antigravity sidecar that lets a letter reach the person's chats there."
 when_to_use: "When the person asks Ouroboros to talk to or check on one of their own desktop agent chats, or to answer a note such a chat sent with `ouroboros chat send --from-agent`."
 model_experience:
   what_model_sees: "Four tools: list chats, read a chat or a send, send a signed message (typed status, correlation_id, the reply when it came in time), and manage two optional connections."
@@ -108,7 +110,7 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   verified delivery). A Claude Code follow-up uses only the canonical profile of the exact letter
   it answers, not the last letter to that ID. If that profile is unproven or its chat no longer
   runs, nothing is sent to a different profile. Without a matching record of ours, a claimed
-  address is looked up like a first contact. A chain stops at `max_hops` (2 by default, at most 5).
+  address is looked up like a first contact. A bare acknowledgement needs no answer.
 - **First contact.** A chat that never got a letter can still write first with its own return
   address: `ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session
   "$SESSION_ID" --workspace "$PWD" -- "The checks passed."` (`--origin-program` is `claude_code`,

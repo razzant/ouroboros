@@ -1826,17 +1826,16 @@ def test_boot_does_not_spend_or_discard_an_assisted_resolution_on_unknown_git(tm
         resolver = {"id": "resolver", "chat_id": 1, "metadata": _authority_metadata(tx)}
         assert not workers.repo_writer_task_allowed(resolver)
         assert budget_resume._restart_or_update_refusal(
-            SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT, send_with_budget=lambda *_a, **_kw: None),
-            resolver, git_ops.DRIVE_ROOT, "resolver")["error"] == "update_in_progress"
+            SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT), resolver)["error"] == "update_in_progress"
         assert not update_merge.abort_orphaned_assisted_tx("resolver", resolver["metadata"])["acted"]
         assert update_merge.managed_assisted_tx_for("resolver", resolver["metadata"])[1]
         assert all(path.read_bytes() == content for path, content in before.items())
         # A marker from another installation can be out of scope; that does not release its old resolver.
         door = SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT, repo_writer_admission_closed=lambda: "",
                                repo_writer_task_allowed=lambda task: "managed_update" not in task.get("metadata", {}))
-        assert budget_resume._restart_or_update_refusal(door, resolver, git_ops.DRIVE_ROOT, "resolver")["error"] == (
+        assert budget_resume._restart_or_update_refusal(door, resolver)["error"] == (
             "selection_authority_unavailable")
-        assert budget_resume._restart_or_update_refusal(door, {"id": "ordinary"}, git_ops.DRIVE_ROOT, "ordinary") is None
+        assert budget_resume._restart_or_update_refusal(door, {"id": "ordinary"}) is None
 
 
 def test_rollback_on_clean_tree_creates_no_rescue(tmp_path, monkeypatch):

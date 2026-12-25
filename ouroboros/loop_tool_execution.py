@@ -597,6 +597,7 @@ def _execute_single_tool(
                       **{key: invocation[key] for key in ("invocation_id", "task_attempt") if key in invocation}}
     settlement = {"type": CALL_SETTLED, "tool": fn_name, "task_id": task_id, **invocation_fields(invocation),
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
+    from ouroboros.owner_citation import OWNER_EVIDENCE, evidence_refusal
     from ouroboros.tools.tool_discovery import with_gateway_schema
     try:
         args = load_tool_call_arguments(tc["function"].get("arguments"))
@@ -660,15 +661,17 @@ def _execute_single_tool(
         from ouroboros.delegate_output import staged_read_delivery_scope
 
         with staged_read_delivery_scope():
-            tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
+            host_refusal = host_refusal or evidence_refusal(getattr(tools, "_ctx", None), tc.get(OWNER_EVIDENCE))
+            tool_result = host_refusal if host_refusal is not None else tools.execute_result(
+                fn_name, args, **({"check_types": True} if invocation.get("_check_types") else {}))
         if host_refusal is None and (tc.get("via") or tool_result.status == "error"):
             tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"), args=args)
-        from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
+        from ouroboros.place_words import with_destination_facts  # another place's words, for the next model request
         from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
         tool_ctx = getattr(tools, "_ctx", None)
         ran_with = dispatched_descriptor(tool_ctx, fn_name)
         tool_result = tool_result if host_refusal else with_destination_facts(
-            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with)
+            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with, shown=str(tc.get(OWNER_EVIDENCE) or ""))
         result = tool_result.text
     except (UsageAccountingError, ModelWaitInterrupted):
         raise

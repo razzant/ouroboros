@@ -171,7 +171,8 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
         basis, error = ow.cited_owner_basis(ctx, "Publish it")
         assert not error and basis["source"] == "owner_press" and basis["basis"] == "cited"
         assert basis["cited"] == "Publish it" and basis["msg_id"] == row["msg_id"] and basis["reply_to"] == row["reply_to"]
-        for other in ("Publish", "Not now", "Sends it now", "1. Publish it"):
+        assert ow.cited_owner_basis(ctx, "1. Publish it") == (basis, "")  # the label as its bubble shows it, with its number
+        for other in ("Publish", "Not now", "Sends it now", "2. Publish it"):
             assert ow.cited_owner_basis(ctx, other)[0] is None
         assert not ow.owner_words_contain(SimpleNamespace(_owner_directives=[basis]), "Publish it")
 
@@ -489,3 +490,44 @@ def test_the_same_saved_tea_order_keeps_a_known_empty_entry_over_legacy_data():
     assert any("fields (JSON): {}; independently entered fields: not recorded" in line for line in unknown["host_lines"])
     assert not retained_reads_more(legacy, {**accepted, "card_id": "card_different"})
     assert not retained_reads_more(legacy, {**accepted, "submitted_values": {"tea": "зелёный"}})
+
+
+def test_memory_shows_my_humans_part_of_an_answer_and_keeps_the_card_behind_its_address(tmp_path):
+    """A stored answer row repeats the whole card in the host's frame. My memory shows what they pressed and typed, or
+    which files they sent instead of words, and an address names the length of their own words, never the card's."""
+    from ouroboros import memory_view as mv
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+    from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _ts, _view
+
+    _install(tmp_path)
+    files = [{"name": "plan.pdf", "upload": "u1", "mime": "application/pdf", "size": 10}]
+    question = "How should the archive hall be counted? " * 80
+    said = {"pressed": {"answered_index": 0}, "worded": {"answered_index": 0, "comment": COMMENT},
+            "free": {"comment": "Neither, ask Mira."}, "files": {"attachments": files}}
+    rows = {}
+    for minute, (name, part) in enumerate(said.items(), 41):
+        block = {**CARD, "quiz_id": name, "question": question, **part}
+        rows[name] = shared.msg(_ts(minute), recorded_answer_frame(block, asker="root4"), direction="system",
+                                type="quiz_answer", source="owner_quiz_answer", task_id="root4", quiz=block,
+                                client_message_id=f"quiz_answer:root4:{name}")
+        assert question.strip() in rows[name]["text"]  # the store keeps the card whole
+    shared.append(tmp_path / "logs" / "chat.jsonl", *rows.values())
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    drawn = {item["address"]: item for item in snapshot.room["lane1"]}
+    shown = {name: drawn[_addr(row)] for name, row in rows.items()}
+    assert {name: item["line"].removeprefix(item["head"] + " ") for name, item in shown.items()} == {
+        "pressed": "[answer pressed] chose (1) Publish it",
+        "worded": f'[answer worded] chose (1) Publish it — "{COMMENT}"',
+        "free": '[answer free] own answer: "Neither, ask Mira."',
+        "files": "[answer files] answered with files only, no words and no offered option: plan.pdf"}
+    assert "archive hall be counted" not in text and all(item["owner_side"] for item in shown.values())
+    sizes = {name: mv._row_pointer(item, "words").removeprefix(item["head"]) for name, item in shown.items()}
+    assert sizes["worded"] == f" (words, {len(COMMENT)} chars — read by address)"
+    assert sizes["free"] == " (words, 18 chars — read by address)"
+    assert sizes["pressed"] == sizes["files"] == " (words, 0 chars — read by address)"  # a label is not their words
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    address = _addr(rows["files"])
+    assert question.strip() in _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})

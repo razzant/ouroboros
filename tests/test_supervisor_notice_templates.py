@@ -16,7 +16,7 @@ def test_routing_receipt_never_offers_title_or_unknown_reason_as_translation_sou
     assert said["notice"]["template"] == "{title} · Not delivered ({reason})"
     assert said["notice"]["values"] == {"title": title, "reason": reason}
     text, said = routing_refusal_notice("steer_task", "unconfirmed", reason, title)
-    assert text == f"{title} · Not confirmed: the task may or may not have started"
+    assert text == f"{title} · Not confirmed: the message may not have arrived"
     assert said["notice"]["values"] == {"title": title}
 
 

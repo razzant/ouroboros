@@ -103,22 +103,13 @@ def _format_light_repo_write_note(before: Dict[str, Any], after: Dict[str, Any],
 
 
 def _git_ref_snapshot(repo_dir: pathlib.Path) -> Optional[Dict[str, str]]:
+    """This worktree's own HEAD: every other ref belongs to all the neighbours that share the repository."""
     try:
-        repo = work_domain.settle(repo_dir)
         head = work_domain.run(
             ["git", "rev-parse", "HEAD"],
-            cwd=str(repo), capture_output=True, text=True, timeout=5,
+            cwd=str(work_domain.settle(repo_dir)), capture_output=True, text=True, timeout=5,
         )
-        refs = work_domain.run(
-            ["git", "show-ref", "--head", "--dereference"],
-            cwd=str(repo), capture_output=True, text=True, timeout=5,
-        )
-        if head.returncode != 0 or refs.returncode not in (0, 1):
-            return None
-        digest = hashlib.sha256()
-        digest.update((head.stdout or "").encode("utf-8", errors="replace"))
-        digest.update((refs.stdout or "").encode("utf-8", errors="replace"))
-        return {"head": (head.stdout or "").strip(), "digest": digest.hexdigest()}
+        return {"head": (head.stdout or "").strip()} if head.returncode == 0 else None
     except Exception:
         return None
 
@@ -253,20 +244,16 @@ def _run_shell_post_checks(
             )
     if workspace_refs_before is not None:
         workspace_refs_after = _git_ref_snapshot(_registry().active_repo_dir_for(self._ctx))
-        if (
-            workspace_refs_after is not None
-            and workspace_refs_after.get("digest") != workspace_refs_before.get("digest")
-        ):
+        if workspace_refs_after is not None and workspace_refs_after["head"] != workspace_refs_before["head"]:
             text = (
                 f"{text}\n\n"
-                "⚠️ WORKSPACE_GIT_REF_CHANGED: run_command changed git HEAD or refs "
-                "inside the external workspace. External workspace runs must leave "
-                "changes as files/patch artifacts, not commits/tags/resets."
+                f"⚠️ WORKSPACE_GIT_REF_CHANGED: HEAD of this workspace moved from {workspace_refs_before['head']} to "
+                f"{workspace_refs_after['head']} while {tool_name} ran. This isolated copy's result is collected as a "
+                "patch against the commit the copy started from, and any other HEAD at that moment makes the patch invalid."
             )
             typed = _replace_tool_result(
                 _typed_base(),
                 text=text,
-                code="WORKSPACE_GIT_REF_CHANGED",
                 meta_updates={"workspace_git_refs_changed": True},
             )
     return typed if typed is not None else text

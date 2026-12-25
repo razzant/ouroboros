@@ -160,7 +160,7 @@ def test_registry_core_extraction_preserves_only_proven_facades():
         "(self, name: 'str', args: 'Dict[str, Any]') -> 'str'"
     )
     assert str(inspect.signature(registry.ToolRegistry.execute_result)) == (
-        "(self, name: 'str', args: 'Dict[str, Any]') -> 'ToolResult'"
+        "(self, name: 'str', args: 'Dict[str, Any]', *, check_types: 'bool' = False) -> 'ToolResult'"
     )
     assert not hasattr(registry_core, "get_tools")
     assert not hasattr(registry_core, "_HEAL_PROTECTED_PAYLOAD_FILENAMES")

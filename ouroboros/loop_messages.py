@@ -317,6 +317,8 @@ def append_addressed_task_message(messages, ctx, entry, task_id, event_queue, *,
     arrival = entry.get("place_arrival") if isinstance(entry.get("place_arrival"), dict) else {}
     note_contribution(ctx, messages[-1], "place_arrival" if provenance == "place_event" else "task_mail",
                       source=arrival.get("source_event_id") or entry.get("msg_id"), form="containing_row")
+    if isinstance(entry.get("review_feedback"), dict):  # the host's notice of a review: its record goes with its words
+        messages[-1].setdefault("review_feedback", []).append(dict(entry["review_feedback"]))
 
 
 def restore_acknowledged_task_mail(ctx, drive_root, messages, seen):
@@ -1430,7 +1432,7 @@ def _own_focus_fact(ctx: Any, now: float) -> Tuple[str, str]:
         return "unknown", "own focus unavailable"
     if focus["author_task_id"] != task_id:
         return "absent", ""
-    view = {key: focus[key] for key in ("text", "authored_at", "author_task_id", "source_ref")}
+    view = {key: focus[key] for key in ("text", "authored_at", "author_task_id", "source_ref") if key in focus}
     handle = focus.get("source_handle")
     if handle:
         view["retained_source"] = {"reader": "get_task_result", "task_id": task_id,

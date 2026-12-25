@@ -403,7 +403,7 @@ def test_missing_terminal_returns_to_existing_lifecycle_fault(file_recovery, ear
     from ouroboros.task_status import _terminal_failure_from_outcome
 
     assert stored["status"] == ("completed" if early_canonical else "failed")
-    assert outcome_phase(stored, pushed[-1]) == "error" and _terminal_failure_from_outcome(stored)
+    assert outcome_phase(stored, pushed[-1]) == "cancelled" and _terminal_failure_from_outcome(stored)
     assert stored["reason_code"] == "task_done_lifecycle_fault"
     if early_canonical:
         assert stored["result"] == "Previously authored answer"

@@ -313,11 +313,11 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         assert parent.get_attribute("data-finished") == "0"
         assert child.get_attribute("data-finished") == "1"
         assert phase_text(parent) == "Working"
-        assert phase_text(child) == "Failed"
+        assert phase_text(child) == "Stopped"
         assert_phase_accessibility(parent, "Task", "Working")
-        assert_phase_accessibility(child, "Subagent", "Failed")
+        assert_phase_accessibility(child, "Subagent", "Stopped")
         assert phase_node(parent).get_attribute("data-phase") == "working"
-        assert phase_node(child).get_attribute("data-phase") == "error"
+        assert phase_node(child).get_attribute("data-phase") == "cancelled"
         assert card_visual_state(parent) == parent_visual_before_child_failure
         assert "error" not in child.get_attribute("class").split()
 
@@ -362,9 +362,9 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         # its root and the helper is still read under it, with no new gesture.
         scope.locator(f'.chat-live-card[data-task-id="{continuing_root}"][data-task-map="fork"]').wait_for()
         assert child.is_visible()
-        assert phase_text(child) == "Failed"
+        assert phase_text(child) == "Stopped"
         assert_phase_accessibility(parent, "Task", "Done")
-        assert_phase_accessibility(child, "Subagent", "Failed")
+        assert_phase_accessibility(child, "Subagent", "Stopped")
         page.wait_for_function(
             "selector => document.querySelector(selector)?.textContent === 'Online'",
             arg=status_selector,
@@ -377,6 +377,8 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         assert phase_text(failed) == "Working"
         assert_phase_accessibility(failed, "Task", "Working")
         emit_task_done(page, chat_id, failed_root, "failed")
+        # Its record says the result was judged and not accepted (`objective: fail`), which alone reads Failed; the
+        # helper above never got a result and reads Stopped.
         wait_for_phase(page, scope_selector, failed_root, "Failed")
         assert failed.get_attribute("data-finished") == "1"
         assert phase_text(failed) == "Failed"

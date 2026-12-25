@@ -48,7 +48,7 @@ SELECTOR_CONFLICT = "persistent_selector_conflict"  # explicit arguments that ca
 def persistent_parameter() -> Dict[str, Any]:
     """The one ``persistent`` property ``delegate_start`` and ``schedule_subagent`` share."""
     return {"type": "string", "description": (
-        "Quote my human's exact words choosing Persistent for this task. One concrete Auto-effort agent-session model; "
+        "My human's exact words choosing Persistent for this task, or their row address. One concrete Auto-effort agent-session model; "
         "ask or agent, omit effort.")}
 
 
@@ -77,11 +77,9 @@ def cited_persistent(ctx: Any, words: Any) -> Tuple[Optional[Dict[str, str]], st
                       "its nanny cannot add one")
     from ouroboros.owner_words import cited_owner_basis
 
-    basis, _unfound = cited_owner_basis(ctx, words)
-    if basis is None:  # the repair names this argument, never owner_words
-        return None, ("these words were not found verbatim in any message of my human that reached this run (their "
-                      "confirmed account, not forwarded). Copy their exact words or the complete label they pressed. "
-                      "An ordinary start is a separate choice")
+    basis, unfound = cited_owner_basis(ctx, words)
+    if basis is None:
+        return None, unfound.replace("owner_words", "these words") + " An ordinary start is a separate choice"  # the argument is persistent
     return {key: str(basis[key]) for key in ("source", "msg_id") if basis.get(key)}, ""
 
 

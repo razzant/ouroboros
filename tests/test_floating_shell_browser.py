@@ -1759,28 +1759,99 @@ def test_toast_focus_timeout_and_disposal(shell_ui):
     }""")
 
 
+def _settled(page):
+    """Paint what was asked for, let a real frame report the sizes, and paint what those reports ask for."""
+    settle_frames(page)
+    # A fixed page clock makes animation frames of timers. Sizes are still reported in a real frame, to the app's observers
+    # before one made later.
+    page.wait_for_function("""() => new Promise(done => {
+        const seen = new ResizeObserver(() => { seen.disconnect(); done(true); });
+        seen.observe(document.body);
+    })""")
+    settle_frames(page)
+
+
 def test_status_fitting_skips_unchanged_paints_and_tracks_capsule_width(shell_ui):
     page = shell_ui["new_page"](viewport={"width": 390, "height": 844}, timezone_id="UTC")
     transport = Transport(page, activities=[activity("main-work", "thinking")], history={1: reading(14)})
     _fixed_wake(page, transport)
+    census = transport.body
+    probe = 0
+    transport.body = lambda **kwargs: {**census(**kwargs), "task_bindings": {"statusFitProbe": probe}}
+    page.add_init_script("""(() => {
+        // The test drives three forced reads. Leave animation frames and observers live, but not the room poll.
+        const interval = window.setInterval.bind(window);
+        window.setInterval = (fn, ms, ...args) => interval(
+            fn.name === 'pollShownRoomState' ? () => {} : fn, ms, ...args);
+        let bindings, applying = 0;
+        Object.defineProperty(window, '__ouroTaskBindings', {
+            get: () => bindings,
+            set(value) {
+                bindings = value;
+                applying = value.statusFitProbe || 0;
+                // Opening the socket retires pre-open reads. Observe the untagged census as the app applies it.
+                if (!applying && window.__ouroWs?.isConnected()) window.__statusFitOpenStateApplied = true;
+                queueMicrotask(() => { applying = 0; });
+            },
+        });
+        // Carry the response tag only into frames enqueued by its synchronous application.
+        const frame = window.requestAnimationFrame.bind(window);
+        window.__statusFitFrame = 0;
+        window.requestAnimationFrame = fn => {
+            const probe = applying;
+            if (!probe) return frame(fn);
+            return frame(time => {
+                window.__statusFitFrame = probe;
+                try { fn(time); } finally { window.__statusFitFrame = 0; }
+            });
+        };
+    })();""")
     page.goto(shell_ui["url"])
     page.wait_for_selector("#page-chat .rw-trigger:not(:disabled)")
-    # The first resize schedules a fit on the following frame. Let it finish before
-    # measuring the three unchanged paints, even when WebKit delays that frame.
     page.wait_for_function("document.querySelector('#page-chat .rw-trigger').title === 'Thinking'")
-    page.evaluate("() => document.fonts.ready.then(() => true)")
-    settle_frames(page)
-    page.evaluate("""() => {
-        const badge = document.querySelector('#page-chat .rw-trigger .status-badge');
-        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth').get;
-        window.__wordReads = 0;
-        Object.defineProperty(badge, 'scrollWidth', {get() { window.__wordReads++; return width.call(this); }});
+    # A start measures the word for its own reasons, however late they come: the dictionary, which the app reads again once
+    # connected (this read waits its turn behind that one), the fonts and the first size report. Only then count.
+    page.evaluate("""async () => {
+        const words = await import('/static/modules/i18n.js');
+        await words.pendingBootRead();
+        await words.refreshDictionary();
+        await document.fonts.ready;
     }""")
-    for _ in range(3):
-        transport.refresh()
+    page.locator('#chat-messages[data-history-hydrated="true"]').wait_for(state="visible")
+    page.wait_for_function("scope => window.__statusFitOpenStateApplied && window.__ouroWs.isConnected()"
+                           " && window.__ouroWs.servingProfileScope() === scope", arg=PREVIEW_SCOPE)
+    _settled(page)
+    page.evaluate("""() => {
+        const trigger = document.querySelector('#page-chat .rw-trigger');
+        const badge = trigger.querySelector('.status-badge');
+        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth').get;
+        const title = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'title');
+        window.__wordReads = 0;
+        window.__statusFitPaints = [];
+        Object.defineProperty(badge, 'scrollWidth', {get() { window.__wordReads++; return width.call(this); }});
+        // paintTrigger reconciles this tooltip after its fit decision, even when the word has not changed.
+        Object.defineProperty(trigger, 'title', {
+            get() {
+                const probe = window.__statusFitFrame;
+                if (probe) window.__statusFitPaints.push(probe);
+                return title.get.call(this);
+            },
+            set(value) { title.set.call(this, value); },
+        });
+    }""")
+    for probe in range(1, 4):
+        before = transport.state_reads
+        transport.send({"type": "projects_changed"})
+        page.wait_for_function("probe => window.__statusFitPaints.includes(probe)", arg=probe)
+        _settled(page)
+        assert transport.state_reads == before + 1, "each command must drive one isolated census read"
+        assert page.evaluate("window.__statusFitPaints") == list(range(1, probe + 1))
     unchanged = page.evaluate("window.__wordReads")
     assert unchanged == 0, "unchanged census paints must not measure and rewrite the status word"
     title = page.locator("#page-chat .app-page-title")
+    # Beside "Main Chat" the word has no room here. Bring it back first, so that the long title has a word to take away.
+    title.evaluate("el => { el.textContent = 'Main'; }")
+    page.wait_for_function("document.querySelector('#page-chat .rw-trigger').dataset.word !== 'off'")
     title.evaluate("el => { el.textContent = 'A long title that leaves room only for the mark and caret'; }")
     page.wait_for_function("document.querySelector('#page-chat .rw-trigger').dataset.word === 'off'")
     page.wait_for_timeout(250)

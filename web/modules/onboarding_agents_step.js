@@ -11,11 +11,10 @@ import { fmt } from './i18n.js';
 import { bindFamilyPrograms } from './model_program.js';
 import {
     ALLOW_EMPTY_REVIEW_POOL,
-    availableSubagentsEditorHost,
     createAvailableSubagentsEditor,
 } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { tierMapKey } from './model_role_values.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
@@ -31,47 +30,19 @@ const LOGIN_RELEASE_RETRY_MS = 600;
 // A preview the engine did not answer (the store's `engineUnanswered`) judged no model draft:
 // it stands for a draft edited while it was out, and only a status change or Retry asks again.
 
-// The three rungs, in the owner's own logic. `tone` is the one-word verdict the
-// eye lands on first; `title` is the action; `body` is the honest consequence.
-export const VALUE_LADDER = [
-    {
-        tone: 'Runs',
-        title: 'One Codex subscription',
-        body: 'Run models and agents without an API key. Codex is the recommended starting point.',
-    },
-    {
-        tone: 'Better',
-        title: 'Add API keys or other agents',
-        body: 'API keys and local models work on their own or alongside subscriptions. '
-            + 'Claude Code, Cursor, and Antigravity remain agent connections.',
-    },
-    {
-        tone: 'Best',
-        title: 'Add several accounts',
-        body: 'They rotate on their own. When one account’s window is spent, the '
-            + 'next compatible account can pick the work up. A pinned role waits for its account.',
-    },
-];
-
-export const LADDER_FOOTNOTE =
-    'Riding a plan is not free — it moves that work onto a subscription you already '
-    + 'pay for instead of adding per-call API charges. What moves is exactly what you '
-    + 'route: commit, plan, skill and result reviews all take their reviewers from the review pool '
-    + '(the rows marked Reviewer), so an all-subscription pool puts each review on the subscription; '
-    + 'Settings → Agents shows what one review by each API row actually cost (a wave costs the reviewers '
-    + 'it asks), and a session spends minutes of your window per review instead.';
-
 // ---------------------------------------------------------------------------
 // Pure helpers.
 // ---------------------------------------------------------------------------
 
-export function connectedHarnesses(snapshot) {
+export function connectedHarnesses(snapshot, { models = false } = {}) {
     // Which preset families the engine vouches a signed-in account for, in family order, from `accountRows` — the SSOT
     // projection — so this step and the accounts panel never disagree about "connected"; an OFF account is skipped, absent fail-open.
+    // `models`: of them, the families with an account of a kind a model source admits (a token or an API key runs agents only).
     const passed = new Set(
         accountRows(snapshot)
             .filter((row) => row?.enabled !== false
-                && String(row?.status?.verification || '') === 'passed')
+                && String(row?.status?.verification || '') === 'passed'
+                && (!models || kindServesModels(row.credential_kind)))
             .map((row) => String(row.harness || '')),
     );
     return AGENT_FAMILIES.map((f) => f.harness).filter((harness) => passed.has(harness));
@@ -107,12 +78,13 @@ export function subscriptionDeclaration({ connected = [], skipPresets = false } 
 
 /**
  * True when the engine's declared model sources (the catalog's `model_sources`) are known and none of
- * the connected accounts is one: these accounts run agents, and no model discovery can change that.
+ * the connected accounts can serve one: these accounts run agents, and no model discovery can change that.
+ * `models`: the connected families whose account a model can use (`connectedHarnesses`), all of them unless told.
  * An empty list is unknown, never "none".
  */
-export function agentsOnlyAccess(connected = [], sources = []) {
+export function agentsOnlyAccess(connected = [], sources = [], models = connected) {
     const serving = new Set((sources || []).map((source) => String(source?.credentialHarness || '')));
-    return connected.length > 0 && serving.size > 0 && !connected.some((harness) => serving.has(harness));
+    return connected.length > 0 && serving.size > 0 && !models.some((harness) => serving.has(harness));
 }
 
 const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete', stale: 'is out of date' };
@@ -121,9 +93,9 @@ const READ_WORDS = { not_read: 'is not available yet', partial: 'is incomplete',
  * What the Accounts step's access row and its API section badge say for the current reads: facts in, words out.
  * `continueBlocked` is the Continue button's own state, so the note never offers a step the button refuses.
  */
-export function accessRowState({ connected = [], sources = [], read = 'ok', checking = false, readErrors = '',
+export function accessRowState({ connected = [], models = connected, sources = [], read = 'ok', checking = false, readErrors = '',
     previewError = '', configured = false, continueBlocked = false } = {}) {
-    const agentsOnly = !configured && agentsOnlyAccess(connected, sources);
+    const agentsOnly = !configured && agentsOnlyAccess(connected, sources, models);
     const note = [checking ? 'Checking model sources…' : '',
         !checking && read !== 'ok' && connected.length
             ? `The model list ${READ_WORDS[read] || 'could not be read'}. ${readErrors} Your choices are kept.` : '',
@@ -140,15 +112,19 @@ export function accessRowState({ connected = [], sources = [], read = 'ok', chec
 }
 
 /** Why Accounts cannot continue while nothing connected can serve a model role, with the way forward. */
-export function mainSourceReason(connected = [], sources = [], { snapshot, catalogKnown = false } = {}) {
+export function mainSourceReason(connected = [], sources = [], { models = connected, snapshot, catalogKnown = false } = {}) {
     if (!connected.length) return 'Connect Codex, enter an API key, or choose a local model before continuing.';
-    if (!agentsOnlyAccess(connected, sources)) {
+    if (!agentsOnlyAccess(connected, sources, models)) {
         return 'Could not confirm that a connected account can run Ouroboros’s own model. '
             + 'Retry model discovery, add an API key, or choose a local model.';
     }
     const serving = sources.map((source) => String(source.label || source.id)).join(' or ');
+    // A connected family the engine does serve models for has no account of the kind a model needs.
+    const barred = familyLabels(connected.filter((harness) => sources.some((source) => source?.credentialHarness === harness)),
+        snapshot, { catalogKnown }).join(' or ');
     return `${joinLabels(familyLabels(connected, snapshot, { catalogKnown }))} can run agents; `
-        + `Ouroboros itself still needs a model. Connect ${serving}, add an API key, or choose a local model.`;
+        + `Ouroboros itself still needs a model. ${barred ? `No ${barred} account here is signed in through Claudexor, which a model needs. ` : ''}`
+        + `Connect ${serving}, add an API key, or choose a local model.`;
 }
 
 /** Open provider/local/model draft shared by preview and final completion. */
@@ -395,6 +371,7 @@ export function agentsOutcomeText(connected = [], {
     catalogKnown = false,
     skipPresets = false,
     snapshot,
+    models = connected,
 } = {}) {
     // What the owner is told BEFORE finishing: the preview proposes the rows before Start, and Start saves the
     // list as shown, an emptied one included (`keeps_posted`), so no addition is promised for later.
@@ -435,7 +412,7 @@ export function agentsOutcomeText(connected = [], {
             + 'not change reviewer routes.');
     }
     // What Main still needs is said once, beside Continue, and only while it is true (`mainSourceReason`).
-    if (connected.includes('codex')) clauses.push('Codex can also supply your model roles without an API key.');
+    if (models.includes('codex')) clauses.push('Codex can also supply your model roles without an API key.');
     clauses.push(SIGN_IN_SCOPE_NOTE);
     return clauses.join(' ');
 }
@@ -466,80 +443,10 @@ export function subagentPreviewStatusSignature(view, snapshot) {
 }
 
 // ---------------------------------------------------------------------------
-// The rotation diagram: ONE static SVG, no script, no animation.
-// ---------------------------------------------------------------------------
-
-// Ids are page-unique by prefix: a duplicate marker id silently repaints someone else's arrows.
-const ARROW_ID = 'ouro-agents-rotation-arrow';
-
-export function rotationDiagramSvg() {
-    // Top to bottom in one glance: the API/local source runs the main agent, the stack of agent accounts runs subagents (and
-    // eligible plans run reviews), and both feed the one Ouroboros in the middle. The cycle glyph beside the stack plus its
-    // caption say what rotation MEANS — "one window spent, the next takes over". Stacked rather than side-by-side because the
-    // figure lives in a ~360px column (a wide composition scaled its labels past reading); the space is authored at roughly the
-    // rendered width, so 12px CSS text lands at 12px on screen, and strokes are `currentColor`, the accent spent once on the point.
-    return `
-<svg class="agents-rotation-svg" viewBox="0 0 360 200" role="presentation" aria-hidden="true" focusable="false">
-  <defs>
-    <marker id="${ARROW_ID}" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="6" markerHeight="6" orient="auto">
-      <path class="agents-rotation-fill" d="M0 1 L7 4 L0 7 Z"></path>
-    </marker>
-  </defs>
-  <g class="agents-rotation-ink">
-    <rect x="2" y="0" width="356" height="38" rx="9"></rect>
-    <text x="16" y="17">API key or local model</text>
-    <text x="16" y="32" class="agents-rotation-sub">runs the main agent</text>
-
-    <path d="M180 40 V58" marker-end="url(#${ARROW_ID})"></path>
-
-    <rect x="2" y="62" width="356" height="40" rx="11" class="agents-rotation-core"></rect>
-    <text x="180" y="80" text-anchor="middle" class="agents-rotation-core-label">Ouroboros</text>
-    <text x="180" y="95" text-anchor="middle" class="agents-rotation-sub">one agent, one budget</text>
-
-    <path d="M180 122 V104" marker-end="url(#${ARROW_ID})"></path>
-
-    <rect x="2" y="124" width="356" height="76" rx="9" class="agents-rotation-group"></rect>
-    <text x="16" y="142">Agent plans</text>
-    <text x="16" y="157" class="agents-rotation-sub">run subagents · eligible plans run reviews</text>
-    <rect x="16" y="163" width="102" height="15" rx="5"></rect>
-    <text x="24" y="175" class="agents-rotation-sub">Account 1</text>
-    <rect x="16" y="181" width="102" height="15" rx="5"></rect>
-    <text x="24" y="193" class="agents-rotation-sub">Account 2</text>
-
-    <path d="M146 167 a13 13 0 1 1 -10 21" marker-end="url(#${ARROW_ID})"></path>
-
-    <text x="182" y="175" class="agents-rotation-sub">one window spent —</text>
-    <text x="182" y="191" class="agents-rotation-sub">the next takes over</text>
-  </g>
-</svg>`;
-}
-
-// ---------------------------------------------------------------------------
 // View.
 // ---------------------------------------------------------------------------
 
-// A short viewport drops the ARTWORK (web/onboarding.css), whose every fact is
-// in this text anyway; the ladder's own words stay at every size.
-export function ladderHtml() {
-    const rungs = VALUE_LADDER.map((rung) => `
-        <li class="agent-rung">
-            <span class="agent-rung-tone">${escapeHtml(rung.tone)}</span>
-            <span class="agent-rung-text">
-                <span class="agent-rung-title">${escapeHtml(rung.title)}</span>
-                <span class="agent-rung-body">${escapeHtml(rung.body)}</span>
-            </span>
-        </li>
-    `).join('');
-    return `
-        <div class="agent-ladder-layout">
-            <ol class="agent-ladder">${rungs}</ol>
-            <figure class="agents-rotation-figure">${rotationDiagramSvg()}</figure>
-        </div>
-        <div class="agent-ladder-note">${escapeHtml(LADDER_FOOTNOTE)}</div>
-    `;
-}
-
-export function familyRowHtml(family, { status, connected = false, connectable = true, program = '', missing = null, profile = '', choices = null, picked = '', newAccount = false }) {
+export function familyRowHtml(family, { status, connected = false, connectable = true, program = '', missing = null, profile = '', choices = null, picked = '', newAccount = false, models = false }) {
     // Equivalent rows (docs/DESIGN.md §6): only status text and action differ; a missing program is said and its press installs it first.
     // `choices` is the explicit pick of an existing saved account (§7): no profile is guessed onto the one press, a switched-off account,
     // or one Google refuses where it runs (`away`, said beside its name, #793), is listed as a disabled option — never used or
@@ -557,7 +464,7 @@ export function familyRowHtml(family, { status, connected = false, connectable =
             <span class="agent-family-identity">
                 <span class="agent-family-heading">
                 ${harnessIdentityMarkup(family.harness, { label: family.label, className: 'agent-family-name' })}
-                <span class="agent-family-purpose">${family.harness === 'codex' ? 'Models + agents · Recommended' : 'Agents'}</span>
+                <span class="agent-family-purpose">${family.harness === 'codex' ? 'Models + agents · Recommended' : models ? 'Models + agents' : 'Agents'}</span>
                 </span>
                 <span class="agent-family-status" data-tone="${escapeHtml(said.tone)}">${escapeHtml(said.text)}</span>
                 ${program}
@@ -577,6 +484,7 @@ export function familyListHtml(snapshot, {
     programMissing = () => null,
     others = '',  // the engine's other programs it lacks, each installed by its own press (model_program.js `others`)
     chosen = {},  // the account each family's row is standing on (§7), so a rebuild re-renders the same pick
+    modelFamilies = [],  // families whose accounts the engine declares a model source for (the catalog's sources)
 } = {}) {
     const connected = new Set(accountsKnown ? connectedHarnesses(snapshot) : []);
     return AGENT_FAMILIES.map((family) => {
@@ -613,19 +521,15 @@ export function familyListHtml(snapshot, {
         return familyRowHtml({ ...family, label: familyLabel(family.harness, snapshot, { catalogKnown }) }, { connectable: pressable,
             status: familyStatusText(snapshot, family.harness, { accountsKnown, accountsUnsupported }), connected: connectedFamily,
             program: programLine(family.harness, { install: Boolean(missing) && !row }),
-            missing: row ? missing : null, profile, choices, picked, newAccount,
+            missing: row ? missing : null, profile, choices, picked, newAccount, models: modelFamilies.includes(family.harness),
         });
     }).join('') + others;
 }
 
-export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
+export function agentsStepHtml() {
     // The static skeleton. Everything that moves (family rows, the service note, the outcome
     // sentence) is patched in place afterwards, so a status tick never rebuilds the login card.
     return `
-        ${compact ? '' : `<div class="panel-card agent-ladder-card">
-            <h3>What an agent plan changes</h3>
-            ${ladderHtml()}
-        </div>`}
         <div class="panel-card" id="agents-accounts">
             <h3>Subscriptions</h3>
             <div id="agents-status-note" class="agent-service-note" hidden></div>
@@ -634,14 +538,6 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
             <div id="agents-login-host"></div>
             <div id="agents-outcome" class="agent-outcome"></div>
         </div>
-        ${showRoster ? `<div class="panel-card" id="agents-available-subagents-card">
-            <h3>Available subagents</h3>
-            <div class="agent-ladder-note">
-                This generated draft is what Ouroboros will see. Describe when each numbered
-                subagent is useful, then adjust its route, model, effort, or account pin if needed.
-            </div>
-            ${availableSubagentsEditorHost('onboarding-available-subagents')}
-        </div>` : ''}
     `;
 }
 
@@ -655,7 +551,7 @@ export function agentsStepHtml({ compact = false, showRoster = true } = {}) {
  * @param {object}   [options.store]      the shared Claudexor status store
  * @param {Function} [options.fetchImpl]  transport for the login card
  * @param {Function} [options.isVisible]  is the Agents step on screen right now
- * @param {Function} [options.onChange]   called with the connected harness list
+ * @param {Function} [options.onChange]   called with the connected harness list and, of it, the families a model can use
  * @param {Function} [options.previewPayload] current open provider/local draft
  * @param {Function} [options.previewTransport] injectable preview request
  * @param {Function} [options.heldPreview] (request, answer) → the request to ask instead for roster and limits, or null
@@ -682,6 +578,7 @@ export function createAgentsStep({
     const getDoc = typeof doc === 'function' ? doc : () => doc;
     const state = {
         connected: [],
+        models: [],
         skipPresets: false,
         disposed: false,
         unsubscribe: null,
@@ -695,6 +592,7 @@ export function createAgentsStep({
         previewRetryAfter: null,
         previewFailure: null,
         previewStatusSignature: '',
+        modelFamilies: [],
     };
 
     function el(id) {
@@ -877,6 +775,7 @@ export function createAgentsStep({
                 programMissing: programs.missing,
                 others: programs.others(),
                 chosen: state.accountChoice,
+                modelFamilies: state.modelFamilies,
             });
             if (html !== state.listHtml) {
                 state.listHtml = html;
@@ -898,6 +797,7 @@ export function createAgentsStep({
                 catalogKnown: Boolean(store.catalogKnown),
                 skipPresets: state.skipPresets,
                 snapshot,
+                models: state.models,
             });
         }
         login?.render();
@@ -936,17 +836,17 @@ export function createAgentsStep({
     }
 
     function adopt(view) {
-        const next = view && view.reads && view.reads.accounts === 'ok'
-            ? connectedHarnesses(store.snapshot)
-            : [];
-        const changed = next.join(',') !== state.connected.join(',');
+        const read = view && view.reads && view.reads.accounts === 'ok';
+        const next = read ? connectedHarnesses(store.snapshot) : [];
+        const models = read ? connectedHarnesses(store.snapshot, { models: true }) : [];
+        const changed = [next, models].join('|') !== [state.connected, state.models].join('|');
         const statusSignature = subagentPreviewStatusSignature(view, store.snapshot);
         const statusChanged = statusSignature !== state.previewStatusSignature;
         state.previewStatusSignature = statusSignature;
-        state.connected = next;
+        Object.assign(state, { connected: next, models });
         programs.observe();
         paint();
-        if (changed) onChange([...state.connected]);
+        if (changed) onChange([...next], [...models]);
         onStatus({ catalogChanged: changed || statusChanged });
         if (changed || statusChanged) refreshSubagentsPreview({ force: statusChanged });
     }
@@ -1054,7 +954,13 @@ export function createAgentsStep({
         get accountsKnown() { return accountsKnown(); },
         get reads() { return store.reads; },
         refreshStatus() { return store.refresh(); },
-        adoptCatalog: subagents.adoptCatalog, adoptSources: subagents.adoptSources, refreshCatalogs: subagents.refreshCatalogs,
+        adoptCatalog: subagents.adoptCatalog, refreshCatalogs: subagents.refreshCatalogs,
+        // The declared sources also name which families serve model roles, for their rows.
+        adoptSources(data) {
+            state.modelFamilies = (data?.sourceDescriptors || data?.model_sources || []).map((source) => source.credentialHarness);
+            subagents.adoptSources(data);
+            paint();
+        },
         resetCatalogs() { subagents.resetCatalogs(); },
         get availableSubagents() { return subagents.setting; },
         get subagentsLoaded() { return subagents.loaded; },  // before the first read the list above is a placeholder, no zero

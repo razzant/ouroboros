@@ -249,8 +249,9 @@ def _families(root, works):
 def test_a_lap_goes_family_by_family_resumes_inside_one_and_wraps(tmp_path, monkeypatch):
     """Two works whose helpers' ids interleave, every drive kept by a settlement double, so that the population stands and
     the order alone is seen: a work's drives in one run, the cursor resuming inside it, then the next work, then the first
-    again. A task id alone, what an older body left, is that root's own place in the lap."""
-    from ouroboros import task_custody
+    again. A task id alone, what an older body left, is that root's own place in the lap. A pass out of time ends after
+    the attempt it is at, with its place recorded."""
+    from ouroboros import drive_pruning, task_custody
 
     root, attempted = tmp_path / "data", []
     prune = _families(root, {"lead": ["a", "c", "e", "g", "lead"], "lead-2": ["b", "d", "f"]})
@@ -267,6 +268,24 @@ def test_a_lap_goes_family_by_family_resumes_inside_one_and_wraps(tmp_path, monk
     assert turn("lead-2/b") == ("dfa", "lead/a")
     assert turn("lead/a") == ("ceg", "lead/g")
     assert turn("lead") == ("bdf", "lead-2/f"), "after the root's own drive comes the next work"
+    monkeypatch.setattr(drive_pruning, "DRIVE_PASS_SEC", -1.0)
+    assert turn("lead/e") == ("g", "lead/g"), "one attempt at least, or a slow selection would never let it move on"
+
+
+def test_a_pass_stopped_in_its_first_layout_records_the_place_it_reached(tmp_path, monkeypatch):
+    """A Restart stops the pass between two drives. The layout it was at has moved drives and its cursor; losing both
+    because the other layout was not begun sent the next process back to the start of a long family."""
+    from ouroboros import drive_pass, maintenance_jobs
+
+    root, stopping = tmp_path / "data", []
+    _families(root, {"lead": ["a", "c"]})
+    monkeypatch.setattr(headless, "prune_headless_task_drives", lambda *_a, **_k: (stopping.append(True), {
+        "cursor": "lead/helper", "pruned": [{"task_id": "helper"}], "skipped": [], "errors": [], "arrivals": []})[1])
+    monkeypatch.setattr(headless, "prune_task_drives", lambda *_a, **_k: pytest.fail("a layout begun after the stop"))
+
+    drive_pass.run_pass(root, stop=lambda: bool(stopping))
+
+    assert maintenance_jobs.job(root, "drive_settlement")["cursor"]["headless"] == "lead/helper"
 
 
 def test_a_pass_reads_a_family_once_for_all_its_drives(tmp_path, monkeypatch):

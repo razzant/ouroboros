@@ -146,14 +146,6 @@ def _diagnosis(header: str, remediation: str, body: str, max_output: int) -> str
     return prefix + _bounded(body, room)
 
 
-def _prepend_reading(message: str, lines: str, max_output: int) -> str:
-    """Keep the classifying first line and the assertion tail around the bound reading."""
-    header, sep, rest = message.partition("\n")
-    if not lines or len(header) + len(lines) + 1 > max_output:
-        return message
-    return _diagnosis(header, lines, rest if sep else "", max_output)
-
-
 _TIMEOUT_EXCERPT_HEADER = (
     "\nlast output before the kill (the hung test is usually the last one started):\n"
 )
@@ -231,7 +223,7 @@ def _crash_remediation(recorded: Optional[dict] = None) -> str:
         "Rerun the test it was running on its own and read that output before choosing a fix; name the host "
         "resource it cannot isolate (@pytest.mark.serial(\"<resource>\"): a fixed port, a daemon, a process-global "
         "its fixture cannot restore) only once it proves to share one, serial(\"exclusive\") only when it harms "
-        "or needs no live sibling; never a flake/retry."
+        "or needs no live sibling."
     )
 
 

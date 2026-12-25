@@ -189,9 +189,9 @@ function endingCauseWords(notice) {
 // The status sentence's tones (ui.css `.ui-status`) for the chips' outcome hues (status_mark.js).
 const ENDING_TONES = { ok: 'ok', failed: 'error' };
 
-// An ending with no authored answer (docs/DESIGN.md "Project completion mirror"): the work's name and true outcome,
-// its cause, the recorded details and the labelled preserved output, in the System voice; the Project is named once,
-// by the reference under the row. Display only: Copy, the row's keys and history keep its canonical text.
+// An ending with no authored answer (docs/DESIGN.md "Project completion mirror"): the work's name, its true outcome and
+// its cause on one line, the recorded details and the labelled preserved output, in the System voice; the Project is
+// named once, by the reference under the row. Display only: Copy, the row's keys and history keep its canonical text.
 function paintEnding(message, notice, title) {
     const doc = message.ownerDocument;
     const node = (tag, className, text) => {
@@ -206,9 +206,12 @@ function paintEnding(message, notice, title) {
     bindProjectChrome(outcome, () => taskPresentation(notice.phase).headline);
     outcome.dataset.tone = ENDING_TONES[outcomeTone(notice.phase)] || 'neutral';
     head.append(outcome);
-    const cause = notice.cause && node('p', 'project-ending-cause', notice.cause);
-    if (cause && notice.incident) bindProjectChrome(cause, () => endingCauseWords(notice));
-    const parts = [head, cause, recordedDetails(doc, notice.codes),
+    if (notice.cause) {
+        const cause = node('span', 'project-ending-cause', notice.cause);
+        if (notice.incident) bindProjectChrome(cause, () => endingCauseWords(notice));
+        head.append(doc.createTextNode(' · '), cause);
+    }
+    const parts = [head, recordedDetails(doc, notice.codes),
         notice.salvage && node('p', 'project-ending-salvage', notice.salvage)].filter(Boolean);
     message.classList.add('project-ending');
     // Line breaks between the parts keep the row's words readable where only its text is read (a Reply's snippet).

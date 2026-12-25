@@ -1062,10 +1062,18 @@ def live_presence_row(row: Any) -> bool:
             and not queue_kept(row))
 
 
+def _open_ordinary_runs(root: pathlib.Path, task_id: str) -> set[str]:
+    """The gone author's own runs that custody still holds open. Finishing normally also closes one; an unread author
+    verdict is not enough to speak for a review panel or a lookup-only recovered start."""
+    from ouroboros.delegate_custody_current import task_snapshot
+
+    return {run.run_id for run in task_snapshot(root, task_id)["runs"].values()
+            if not run.settled and not run.review_owned and run.resume_start_state is None}
+
+
 def _stop_bound_runs_after_copyback_failure(q: Any, task_id: str, intent: Optional[Dict[str, Any]]) -> None:
     """A claimed Stop can reach the gone author's own runs without deciding its result."""
     from ouroboros import cancel_intents as ci
-    from ouroboros.delegate_custody_current import task_snapshot
     from ouroboros.delegate_custody_reconcile import reconcile_task_runs
     from ouroboros.task_results import STATUS_CANCELLED
 
@@ -1077,10 +1085,7 @@ def _stop_bound_runs_after_copyback_failure(q: Any, task_id: str, intent: Option
                 or any(current.get(key) != intent.get(key) for key in ("request_id", "generation"))
                 or q.task_has_live_ownership(task_id)):
             return
-        # Finishing normally also closes an ordinary run. An unread author verdict is not enough
-        # to speak for a review panel or a lookup-only recovered start.
-        run_ids = {run.run_id for run in task_snapshot(root, task_id)["runs"].values()
-                   if not run.settled and not run.review_owned and run.resume_start_state is None}
+        run_ids = _open_ordinary_runs(root, task_id)
         if run_ids:
             reconcile_task_runs(root, task_id, deliberate_terminal=STATUS_CANCELLED, run_ids=run_ids)
     except Exception:
@@ -1198,6 +1203,12 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
         return None  # the producer is gone and its exact source has no current terminal
     if source_recovery == "absent_only":
         raise MissCopybackPending("retry handoff proves no physical attempt and source absence is unconfirmed")
+    if ended and prepared["terminal_source_present"] is False:
+        # The read found no terminal ending and the producer is gone: nothing to copy, and the drive keeps its own debt.
+        # An ordinary run the gone author left holds the Stop; a claimed pass refused here then tries to stop it.
+        if _open_ordinary_runs(root, task_id):
+            raise MissCopybackPending("an ordinary delegated run is still open")
+        return current
     if prepared["error"] or not terminal_task_files_ready(root, task, prepared["result"]):
         raise MissCopybackPending("terminal source or file receipt still unconfirmed")
     return prepared["result"]
@@ -1209,7 +1220,8 @@ def _settled_retry_files_ready(q, physical) -> bool:
     current, stamp = load_task_result(q.DRIVE_ROOT, physical, strict=True, signed=True)
     if not task_result_ended(current):
         return False
-    _copy_back_on_miss(q, physical, current, {}, stamp)  # returns only after proving readiness or raises
+    # Raises unless the files are ready, or none are owed and the gone author left no ordinary run open.
+    _copy_back_on_miss(q, physical, current, {}, stamp)
     return True
 
 
@@ -1250,6 +1262,7 @@ def _finalize_cancel_intent_on_miss(
     "no salvageable output" notice: that attempt is finalized from the answer.
     """
     from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND
+    from supervisor.queue_publication import saved_queue_blocks_absence
     from supervisor.queue_transitions import settled_status_of, single_stop_miss_queue_blocked
     from supervisor.task_lifecycle import (
         SETTLED_ALREADY,
@@ -1283,7 +1296,11 @@ def _finalize_cancel_intent_on_miss(
             settled = _settle_intent(q, task_id, outcome=SETTLED_NOT_FOUND,
                                      detail="no durable task result for this id", intent=intent)
             return CANCEL_NOT_FOUND if cascade or settled else CANCEL_FAILED
-        if live_presence_row(existing):
+        kept = (q.RUNNING.get(task_id) or {}).get("retained_for_boot")  # its author is dead, and the next start returns it
+        if live_presence_row(existing) and not kept:
+            if saved_queue_blocks_absence():  # this start still owes its restore: a turn that comes back may stand there
+                _release_intent_claim(q, task_id, error="queue custody unresolved after Stop miss", intent=intent)
+                return CANCEL_FAILED
             # A live Presence turn runs on its own thread outside every supervisor
             # map: nothing here can capture it, and a cancelled write would only
             # strand a turn that keeps spending. The row stays its runner's and

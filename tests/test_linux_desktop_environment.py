@@ -9,6 +9,7 @@ import sys
 import pytest
 
 from ouroboros import desktop_media as media
+from tests._fake_webview import _install_fake_webview
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX packaged entry')
@@ -205,14 +206,72 @@ def test_broken_snapshot_is_an_error_not_a_partially_clean_host_environment(gui_
         media.host_environment()
 
 
+@pytest.mark.parametrize('frozen', [False, True])
+def test_unloadable_host_gles_is_the_browser_fallback_before_gtk_starts(gui_environment, monkeypatch, caplog, frozen):
+    """The shipped libepoxy would abort() the launcher; the log keeps the loader's reason from either interpreter."""
+    import ctypes
+    import launcher
+
+    reason = 'libGLESv2.so.2: cannot open shared object file: No such file or directory'
+
+    def load(name):
+        try:
+            raise OSError(reason)
+        except OSError as exc:
+            if not frozen:
+                raise
+            # PyInstaller's own ctypes.CDLL answers any failure with this guess.
+            raise OSError(f'Failed to load dynlib/dll {name!r}. Most likely this dynlib/dll was not found '
+                          'when the application was frozen.') from exc
+
+    initialized = _install_fake_webview(monkeypatch, init_raises=None)
+    monkeypatch.setattr(ctypes, 'CDLL', load)
+    monkeypatch.setattr(launcher, 'IS_LINUX', True)
+    monkeypatch.setattr(launcher, '_headless', False)
+    monkeypatch.setenv('DISPLAY', ':qualification-fixture')
+    launcher._detect_headless()
+    assert launcher._headless is True and initialized == []
+    assert reason in caplog.text  # the loader's own reason survives PyInstaller's wrapper
+    assert 'continuing in browser mode' in caplog.text
+    assert 'was frozen' not in caplog.text
+
+
+@pytest.mark.parametrize(('packaged', 'display', 'backend'), [
+    (True, ':0', 'gtk'), (True, '', 'gtk'), (False, ':0', 'gtk'), (False, ':0', 'qt')])
+def test_host_gles_is_asked_only_for_the_packaged_window_and_before_its_backend(gui_environment, monkeypatch,
+                                                                              packaged, display, backend):
+    import ctypes
+    import launcher
+
+    asked = []
+
+    def load(name):
+        assert initialized == [], 'the GUI backend started before the check'
+        asked.append(name)
+
+    if not packaged:
+        monkeypatch.setattr(os, 'environ', dict(gui_environment[0]))
+        monkeypatch.setenv('PYWEBVIEW_GUI', backend)
+    initialized = _install_fake_webview(monkeypatch, init_raises=None, backend_module=f'webview.platforms.{backend}')
+    monkeypatch.setattr(ctypes, 'CDLL', load)
+    monkeypatch.setattr(launcher, 'IS_LINUX', True)
+    monkeypatch.setattr(launcher, '_display_ready', lambda _: (True, ''))
+    monkeypatch.setenv('DISPLAY', display)
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    assert launcher._webview_ready() == (
+        (True, '') if display else (False, 'no DISPLAY or WAYLAND_DISPLAY in the environment'))
+    assert asked == (['libGLESv2.so.2'] if packaged and display else [])
+    assert len(initialized) == bool(display)
+
+
 def test_gtk_blank_navigation_uses_same_detached_opener_after_backend_selection(gui_environment, monkeypatch):
+    import ctypes
     import launcher
     import types
     import webbrowser
 
-    from tests.test_launcher_headless_fallback import _install_fake_webview
-
     _install_fake_webview(monkeypatch, init_raises=None)
+    monkeypatch.setattr(ctypes, 'CDLL', lambda name: None)  # the host GLES library loads
     monkeypatch.setattr(launcher, 'IS_LINUX', True)
     monkeypatch.setenv('DISPLAY', ':qualification-fixture')
     monkeypatch.setattr(launcher, '_display_ready', lambda _: (True, ''))

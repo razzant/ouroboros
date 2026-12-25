@@ -155,7 +155,7 @@ def deliver_cascade_summary(
         summary_gap = "" if wrap_up else membership_gap
         delivery_id = f"cascade:{task_id}:{stop[1]}" if stop[1] else ""
         target = (root, root_task_row or root_result, task_id)
-        summary = dict(outcome=_cascade_root_outcome(root_status), salvaged_text=salvage_text,
+        summary = dict(outcome=_cascade_root_outcome(root_result), salvaged_text=salvage_text,
                        preserved_path=salvage_path, children=children, membership_gap=summary_gap,
                        settled_status=root_status, delivery_id=delivery_id, completed_result=completed_result)
         event = _td().build_unreviewed_salvage_event(*target, **summary)
@@ -245,17 +245,21 @@ def _cascade_descendant_rows(drive_root: pathlib.Path, task_id: str, *, strict: 
     }
 
 
-def _cascade_root_outcome(root_status: str) -> str:
-    """How the tree's ONE message describes its root — from the ROOT'S OWN status.
+def _cascade_root_outcome(root: Dict[str, Any]) -> str:
+    """How the tree's ONE message describes its root — from the ROOT'S OWN record.
 
-    A cascade over a root that had already ``failed`` (or was killed on a budget
-    hard stop) used to describe it as "stopped", which is the summary telling
-    the owner a different story than the task card. Only a root this cascade
-    actually cancelled is called stopped.
+    A cascade over a root that had already ended (cut off, or killed on a budget
+    hard stop) used to describe it as stopped by this cascade. Only a root this
+    cascade actually cancelled is; any other was settled before, as the word
+    its own card says (``outcome_phase``).
     """
-    status = str(root_status or "").strip().lower()
+    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
+
+    status = str(root.get("status") or "").strip().lower()
     if status == "completed":
         return "completed before the stop (result preserved)"
     if status and status != "cancelled":
-        return f"already settled as {status} before the stop (result preserved)"
+        phase = outcome_phase({**root, "root_phase_checkpoint": {}}, {})
+        word = status if phase == "working" else OUTCOME_PHASE_HEADLINE[phase].lower()
+        return f"already settled as {word} before the stop (result preserved)"
     return "stopped"

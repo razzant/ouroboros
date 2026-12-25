@@ -23,13 +23,14 @@ from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, R
 from ouroboros._usage_response import ModelResponse, preserve_round_finish
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
+from ouroboros.claudexor_model_source import SOURCE_ID, explain_unoffered, refuse_unkept_choice, replayable_continuation, unavailable_words
 from ouroboros.claudexor_model_recovery import (
     capture_flags, keep_model_outcome, lookup_credit_operation, model_operation_usage as _usage, observed_model_result,
     operation_dispatch_facts, processing_failure as _processing_failure, result_rejection)
 from ouroboros.credit_admission_evidence import FIELD as CREDIT_ADMISSIONS, from_dispatch
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.failure_classification import claudexor_no_model_work
-from ouroboros.kimi_code import ECHO_OWNER_KEY
+from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
 from ouroboros.gateways.claudexor import ClaudexorUnavailable, engine_at_least, _READ_TIMEOUT_SEC
 from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
 from ouroboros.llm_attempt import (
@@ -183,8 +184,10 @@ class ClaudexorModelError(RuntimeError):
             return CODEX_CONTENT_POLICY_DISPLAY
         if self.code == "model_capability_refused":
             return sanitize_tool_result_for_log(capability_refusal_text(self.problem) or str(self))
+        if self.code == "model_source_unavailable":  # the engine's words name its own settings, not where the owner acts
+            return sanitize_tool_result_for_log(unavailable_words(self.route.get("source"), str(self), getattr(self, "presend_guidance", "")))
         context = self.problem.get("context") or {}
-        fields = (("stage", "stage"), ("errorCode", "cause"))
+        fields = (("stage", "stage"), ("errorCode", "cause"), ("reason", "reason"))
         if self.code != "model_outcome_unknown":
             # The event field the code fills when it is this error's own type; otherwise named as reported.
             fields += (("vendorCode", "provider_error_type" if self.type else "vendor_code"), ("parameter", "parameter"))
@@ -436,13 +439,12 @@ def bind_turn_engine(slot: ModelTurnState | None, target: dict) -> None:
         slot.envelope, slot.engine, slot.identity = None, engine, ""
 
 
-def _requested_turn_state(slot: ModelTurnState | None, engine: str = "") -> tuple[bool, dict | None]:
-    """(opted in, value to send) for one request, honoring the serving engine's schema floor."""
-    if slot is None or not engine_at_least(
-        serving_engine_version(engine), config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION
-    ):
+def _requested_turn_state(slot: ModelTurnState | None, engine: str = "", source: str = "") -> tuple[bool, dict | None]:
+    """(opted in, value to send) for one request, honoring the serving engine's schema floor. Claude Code has no active
+    turn: another source's envelope is not sent there and leaves the slot with Claude Code's answer (``adopt_turn_state``)."""
+    if slot is None or not engine_at_least(serving_engine_version(engine), config.CLAUDEXOR_MODEL_TURN_STATE_MIN_VERSION):
         return False, None
-    return True, copy.deepcopy(slot.envelope)
+    return True, None if source == SOURCE_ID else copy.deepcopy(slot.envelope)
 
 
 def adopt_turn_state(slot: ModelTurnState | None, payload: dict, result: dict) -> None:
@@ -496,13 +498,13 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         if parameters.get(name) or (name == "response_format" and parameters.get(name) is not None):
             raise ClaudexorModelError({"code": "unsupported_parameter", "message": f"Claudexor model transport does not support {name}.",
                                        "context": {"parameter": name}}, model_role=parameters.get("model_role", ""))
-    # Only known host and foreign-provider metadata leave the send copy. Native
-    # Claudexor payloads and tool schemas are opaque here and are never walked.
-    # Every model source (today: Codex) shares a donor's cached prefix only up to an input-item boundary (33,024 vs 213,888).
+    refuse_unkept_choice(parameters, tools, target["source"])
+    # Only known host and foreign-provider metadata leave the send copy; native payloads and tool schemas go as given.
+    # For every source; measured on Codex: a donor's cached prefix is shared only up to an input-item end (33,024 vs 213,888).
     prepared = project_declared_system_prefix(target, scrub_native_custody(_MessageShapingMixin._normalize_system_message_placement(messages)))
     issued = ""  # the engine (identity) that issued this conversation's newest continuation on this connection
-    for message in prepared:
-        native = message.get("nativeContinuation")
+    for index, message in enumerate(prepared):
+        native = replayable_continuation(message, target["source"], index)  # Claude Code replays no other route's turn
         issuer = native["route"].pop(CONTINUATION_ENGINE_KEY, None) if isinstance(native, dict) and isinstance(
             native.get("route"), dict) else None  # the host's own record never reaches an engine
         if isinstance(issuer, list) and issuer and issuer[0] == str(target.get("connection") or ""):
@@ -563,7 +565,7 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         # A slot that has not dispatched yet (a new loop: a cold restore's) belongs to the engine that issued this
         # conversation, so ``bind_engine_identity`` refuses another engine behind the same name before any upload.
         slot.identity = issued
-    opted_in, turn_state = _requested_turn_state(slot, str(target.get("connection") or ""))
+    opted_in, turn_state = _requested_turn_state(slot, str(target.get("connection") or ""), target["source"])
     return {"source": target["source"], "model": target["resolved_model"], "account": account,
             "messages": prepared, "tools": _wire_ordered_tools(tools),
             # Absent is the legacy stateless shape; explicit null opts into an
@@ -872,12 +874,12 @@ class _ModelInvocation:
                            and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
                            and (result is None or result.get("outcome") == "failed"))
         error.dispatch_not_started = not_started and dispatch.get("startedAt") is None
+        account = self.payload.get("account") or {}
+        error.requested_profile = account["profileId"] if account.get("mode") == "pin" else ""  # frozen even before finish()
         if not unknown and not_started and result is not None:
-            account = self.payload["account"]
-            pin = account["profileId"] if account.get("mode") == "pin" else ""
-            if _proved_non_delivery(detail, result, self.payload, pin):
-                error.non_delivery_operation, error.non_delivery_pin = self.operation_id, pin
-        return self.bind_credit_error(error)
+            if _proved_non_delivery(detail, result, self.payload, error.requested_profile):
+                error.non_delivery_operation, error.non_delivery_pin = self.operation_id, error.requested_profile
+        return self.bind_credit_error(explain_unoffered(error, self.payload.get("source"), self.engine_binding().get("engine_ref")))
 
     def receive(self) -> dict:
         from ouroboros.model_concurrency import model_call_slot
@@ -1152,7 +1154,7 @@ class _ModelInvocation:
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
         message = copy.deepcopy(message)
-        message.pop(ECHO_OWNER_KEY, None)  # only Kimi's own reply carries the host's echo stamp (kimi_code), never a body
+        message.pop(ECHO_OWNER_KEY, None)  # an engine reply cannot supply the host's Chat echo stamp
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
     async def offload(self, function, *args):

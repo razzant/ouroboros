@@ -101,12 +101,16 @@ def test_the_previous_wake_says_what_it_cost_and_whose_answer_was_its_last(tmp_p
     assert previous.partition("; its line: ")[0].endswith(f" ago{said}"), previous
 
 
-@pytest.mark.parametrize("status,word", [("completed", "Done"), ("failed", "Failed"),
-                                        ("cancelled", "Stopped")])
+@pytest.mark.parametrize("status,word", [
+    ("completed", "Done"),
+    ("failed", "Stopped (cut off, nobody stopped it) at an unknown time; cause: The task was cut off before it could finish, "
+               "and no cause was recorded"),
+    ("cancelled", "Stopped (who stopped it is not recorded) at an unknown time; cause: not recorded")])
 def test_previous_wake_uses_card_outcome_words_and_never_guesses_completion_time(tmp_path, status, word):
     row = seed_wake(tmp_path, status=status, outcome_axes={}, terminal_time=None)
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=T0)
-    assert previous.startswith(f"{row['task_id']}, {word} at an unknown time{UNPRICED}; its line: no line;")
+    said = word if "unknown time" in word else f"{word} at an unknown time"
+    assert previous.startswith(f"{row['task_id']}, {said}{UNPRICED}; its line: no line;")
     assert previous.endswith(f"its note: «{row['result']}»")
 
 
@@ -1915,12 +1919,14 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
     the real mailbox, ends the wait on the provider's no-resend terminal: the row keeps the provider's cause, facts and
     flags, and its forced rail's record (``trace_refs``) the accepted control beside them, so the next wake names
     nothing and the work does not stand (one test, ``task_finalization.owner_ended``). The same outage with no
-    control is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
+    control, ended by the turn's deadline, is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
     without the control."""
     import time
 
     from ouroboros.consciousness_standing import ended_without_success
+    from ouroboros.outcome_ending import told_outcome
     from ouroboros.owner_continue import offer_view
+    from ouroboros.terminal_projection import _project_row
     from tests.test_owner_stop_provider_terminal import _stop_during_unknown_wait
 
     started = time.time()
@@ -1936,6 +1942,9 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
         key: value for key, value in forced.items() if key != "control_reason"}}}
     assert offer_view(stored, "t-death") == offer_view(without, "t-death")
     assert ended_without_success(stored) is (button is None) and ended_without_success(without)
+    # The room's saved row, which keeps no trace, tells the next word's reader the same (``return_facts``).
+    assert told_outcome(_project_row("t-death", stored, {}, {"chat_id": 1})) == told_outcome(stored) == (
+        "Stopped (by my human)" if button else "Stopped (cut off, nobody stopped it)")
     lines = _main_lines(wake.observe_wake(tmp_path, boundary=None, since=started - 60, now=time.time() + 60,
                                           reason="heartbeat"))
     if button:
@@ -2433,7 +2442,7 @@ def test_terminals_no_chat_row_announced_reach_the_next_wake_once(tmp_path):
     assert second.window["transitions_basis"] == "accepted_inventory"
     assert [(kind, offset) for kind, offset, _line in second.events] == [("task_terminal", None)] * 2
     lines = _lines(second)
-    assert lines[0].startswith("- child task kid1 of root1 Failed, completion time not recorded (last updated 8 min ago)")
+    assert lines[0].startswith("- child task kid1 of root1 Stopped (cut off, nobody stopped it), completion time not recorded (last updated 8 min ago)")
     assert lines[1].startswith("- task root1 Done, completion time not recorded (last updated 6 min ago)")
     assert "Recorded in task results with no chat row in this window" in second.full_text()
     assert not any("old" in line.split()[2] for line in lines)
@@ -2816,7 +2825,7 @@ def describe(monkeypatch):
 
     holder = {}
     monkeypatch.setattr(consciousness_view, "time", SimpleNamespace(time=lambda: wake._parse_iso("2027-01-15T12:00:00Z")))
-    monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda: dict(holder)))
+    monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda **_kw: dict(holder)))
     monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     return lambda snapshot, enabled=True: (holder.clear(), holder.update(snapshot), server._describe_bg_consciousness_state(enabled))[2]
 
@@ -2955,7 +2964,7 @@ def test_first_wake_uses_late_publication_when_old_readiness_debt_remains(tmp_pa
            terminal_time={"occurred_at": _iso(T0 - 86400), "source": "executor_terminal"})
     first = _wake(tmp_path, None, T0)
     assert len(first.events) == 1 and first.events[0][0] == "task_terminal"
-    assert "task late Failed" in first.events[0][2]
+    assert "task late Stopped (cut off, nobody stopped it)" in first.events[0][2]
     assert _wake(tmp_path, first.boundary, T0 + 600).events == ()
 
 

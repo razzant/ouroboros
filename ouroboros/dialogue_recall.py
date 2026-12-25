@@ -724,6 +724,7 @@ def search(memory: Any, query: WordQuery, *, room: Optional[int], voice: str = "
 
 def _line(root: pathlib.Path, hit: Mapping[str, Any], query: WordQuery, rooms: Any) -> str:
     from ouroboros.dialogue_provenance import dialogue_provenance
+    from ouroboros.peer_letter_reply import locator
 
     row = hit["row"]
     where = ", ".join(rooms.label({"chat_id": chat}) for chat in hit["rooms"]) or "no confirmed room"
@@ -738,7 +739,7 @@ def _line(root: pathlib.Path, hit: Mapping[str, Any], query: WordQuery, rooms: A
     head = f"{hit['address']} · {where} · {row.get('ts') or 'time not recorded'} · {who} · matched " + \
         ", ".join(hit["matched"])
     if hit["reply_to"]:
-        head += f" · replies to {hit['reply_to']}" + (" (not resolved)" if hit["reply_unresolved"] else "")
+        head += f" · replies to {locator({}, hit['reply_to'])}" + (" (not resolved)" if hit["reply_unresolved"] else "")
     for chat, page in hit["seals"]:
         head += f' · sealed by page {page} in room {chat}: memory_read(node_id="{page}")'
     head += f" · read: {hit['reader']}"

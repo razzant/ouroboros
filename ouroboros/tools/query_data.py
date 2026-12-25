@@ -21,8 +21,10 @@ that check.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 import io
+from itertools import accumulate
 import json
 import os
 from pathlib import Path
@@ -79,9 +81,38 @@ def _canonical(value):
 
 
 def selected_bytes(value) -> int:
-    """The smallest ``max_bytes`` that returns ``value`` as a selection: the output check counts
+    """The smallest ``max_bytes`` that returns ``value`` whole: the output check counts
     its canonical JSON, whatever ``format`` is (a producer that advertises a budget uses this)."""
     return len(_canonical(value))
+
+
+def _beginning(value, max_bytes):
+    """A selection over ``max_bytes`` as the beginning of its text (a string itself, else its JSON) and the facts that it
+    is not the whole. An object also names its keys with their sizes, which ``select`` needs: the largest first, in at
+    most half of the budget."""
+    text, room = value if isinstance(value, str) else _canonical(value).decode("utf-8"), max_bytes
+    cut = {"complete": False, "total_bytes": len(text.encode("utf-8", "surrogatepass"))}
+    if isinstance(value, dict):
+        sizes = sorted(((selected_bytes(item), key) for key, item in value.items()), reverse=True)
+        ends = accumulate(selected_bytes({key: size}) for size, key in sizes)
+        cut["keys"] = {key: size for (size, key), end in zip(sizes, ends) if end <= max_bytes // 2}
+        if left := len(sizes) - len(cut["keys"]):
+            cut["keys_left_out"] = left
+        room -= selected_bytes(cut["keys"])
+    text = text[:room]  # a character takes at least one byte
+    text = text[:bisect_right(range(len(text) + 1), room, key=lambda end: selected_bytes(text[:end])) - 1]
+    return text, {**cut, "shown_bytes": len(text.encode("utf-8", "surrogatepass"))}
+
+
+def _newest(rows, max_bytes):
+    """A log read over ``max_bytes`` as its newest whole rows that fit, what a tail asks for; a newest row too large by
+    itself gives the beginning of its text (``_beginning``)."""
+    ends = list(accumulate(selected_bytes(row) + 1 for row in reversed(rows)))  # a row and its separator, newest first
+    if not (kept := bisect_right(ends, max_bytes - 1)):
+        text, cut = _beginning(rows[-1], max_bytes)
+        return text, {**cut, "older_rows_left_out": len(rows) - 1}
+    return rows[-kept:], {"complete": False, "older_rows_left_out": len(rows) - kept, "shown_bytes": ends[kept - 1] + 1,
+                          "total_bytes": ends[-1] + 1}
 
 
 def _name(value):
@@ -809,18 +840,21 @@ def _query_data(ctx: ToolContext, *, op: str, db="current", query="", kind="", i
                 if not isinstance(value, str):
                     raise ValueError("format=text requires exactly one selected string")
                 raw = value.encode("utf-8")
-            if (need := max(len(raw), selected_bytes(value))) > max_bytes:
-                # Both the exact bytes and their canonical JSON must fit; format=text strings differ.
-                sizes = f"{len(raw)} bytes" + (f" ({len(_canonical(value))} as canonical JSON)" if need != len(raw) else "")
-                raise_to = (f"raise max_bytes to at least {need} (at most {sql.MAX_BYTES})" if need <= sql.MAX_BYTES
-                            else f"no max_bytes admits it (at most {sql.MAX_BYTES})")
+            source["plane"] = plane
+            result = dict(status="ok", data=value, source=source, reconstructed=reconstructed)
+            if (need := selected_bytes(value)) > max_bytes:
                 narrow = {"jsonl": "select, filter or tail", "sql": "select or the query",
                           "json": "select" + (" or fewer ids" if len(source.get("ids") or ()) > 1 else ""),
                           "blob": "select" if blob_kind == "json" else ""}[op]
-                raise ValueError(f"selected result is {sizes}, over max_bytes={max_bytes}; {raise_to}"
-                                 + (f", or narrow it with {narrow}" if narrow else ""))
-            source["plane"] = plane
-            result = dict(status="ok", data=value, source=source, reconstructed=reconstructed)
+                # Rows run from the oldest to the newest; a list selected inside one row does not.
+                rows = op == "jsonl" and isinstance(value, list) and (select or "[*]").startswith("[*]")
+                cut = _newest if rows else _beginning
+                result["data"], result["cut"] = cut(value, max_bytes)
+                result["cut"]["rest"] = "; ".join([
+                    f"raise max_bytes to at least {need} (at most {sql.MAX_BYTES})" if need <= sql.MAX_BYTES
+                    else f"no max_bytes admits it (at most {sql.MAX_BYTES})",
+                    *([f"narrow it with {narrow}"] if narrow else []),
+                    *([] if save_as else ["keep it whole in a file with save_as"])])
             if save_as:
                 receipt = store_task_artifact_bytes(ctx.drive_root, _name(ctx.task_id), _name(save_as), raw)
                 result["saved"] = dict(path=receipt["path"], sha256=receipt["sha256"], size=receipt["bytes"],
@@ -849,7 +883,8 @@ def get_tools():
         "separately (summing attempts.amount can miss imported string amounts in extra). "
         "One SQL budget spans lock, optional snapshot and query; deadlines name the phase. "
         "Supervised children bound functions outlasting interrupt, with separate startup/cleanup allowance. "
-        "save_as retains exact whole-record bytes in the calling task's artifact_store with path/sha256/size/source. "
+        "save_as retains exact whole-record bytes in the calling task's artifact_store with path/sha256/size/source, "
+        "also when the answer shows only their beginning. "
         "Projections use sorted UTF-8 JSON; store documents and multi-ID bundles are flagged reconstructed. "
         "format=text saves one selected string exactly. Complete tool output is retained before any delivery cut. "
         "kind=knowledge_history lists global knowledge writes (when, topic, mode, writer, focus, task, summary, sizes, "
@@ -882,9 +917,11 @@ def get_tools():
                 "op=sql only: rows returned before truncated=true. Another op accepts only the default 100, "
                 "as if omitted; op=jsonl bounds rows with tail.")},
             "max_bytes": {"type": "integer", "minimum": 256, "maximum": sql.MAX_BYTES, "default": 65536, "description": (
-                "Output budget after select/filter/tail (canonical JSON counts); op=sql stops fetching rows at it "
-                f"(truncated=true) before select. The fixed {sql.MAX_BYTES >> 20} MiB input budget, shared by ids, "
-                "is separate and precedes select; a selected queue_snapshot spends only its file there.")},
+                "Output budget after select/filter/tail (canonical JSON counts). A larger result returns the beginning "
+                "of its text in data (op=jsonl for one id: its newest whole rows) beside cut: complete=false, shown and "
+                "total bytes, how to get the rest and, for an object, its keys with their sizes. op=sql stops fetching "
+                f"rows at it (truncated=true) before select. The fixed {sql.MAX_BYTES >> 20} MiB input budget, shared by "
+                "ids, is separate and precedes select; a selected queue_snapshot spends only its file there.")},
             "snapshot": {"type": "boolean", "default": False, "description": "SQL: opt in to a checked disposable snapshot; default false for every db. Copy/check share the operation budget."},
             "timeout_sec": {"type": "number", "exclusiveMinimum": 0, "maximum": 10, "default": 1,
                             "description": "SQL operation seconds across acquisition/copy/check/query, not per phase. Executor startup/cleanup is separately bounded."},

@@ -90,10 +90,12 @@ from ouroboros.launcher_bootstrap import (
     sync_existing_repo_from_bundle, launch_settings, apply_launcher_bind,
 )
 from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
-from ouroboros.desktop_media import attach_media_permissions, display_ready as _display_ready, host_environment, route_gtk_browser
+from ouroboros.desktop_media import (attach_media_permissions, display_ready as _display_ready, host_environment,
+                                     prepare_linux_bundle, require_host_gles, route_gtk_browser)
 from ouroboros.desktop_renderer import RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
+from ouroboros.stay_awake import hold as hold_computer_awake
 from ouroboros.launcher_onboarding import (
     prepare_first_run_settings as _prepare_first_run_settings,
     present_first_run_onboarding as _present_first_run_onboarding,
@@ -296,7 +298,7 @@ _generation_binding = None  # (child handle, exact main binding), absent for an 
 
 def _recorded_server_identity(record: dict) -> str:
     """``"ours"``, ``"foreign"`` (gone, reused, another process) or ``"unknown"`` (unmeasurable, so no
-    signal and no retirement). A measured fingerprint decides alone; older records keep their path/group/command proof."""
+    signal and no retirement). A birth decides, else the data folder's lock; a record without any: path/group/command."""
     try:
         pid = int(record.get("pid") or 0)
     except (TypeError, ValueError):
@@ -305,10 +307,10 @@ def _recorded_server_identity(record: dict) -> str:
         return "foreign"
     if isinstance(record.get("fingerprint"), dict):
         from ouroboros.process_custody import process_fingerprint_matches
-
-        if process_fingerprint_matches(record, require_measured=True):
-            return "ours"
-        return "unknown" if process_fingerprint_matches(record) else "foreign"
+        from ouroboros.server_entrypoint import root_is_served_by
+        ours = process_fingerprint_matches(record, require_measured=True) or (  # a birth nobody can compare: the lock's word
+            process_fingerprint_matches(record) and root_is_served_by(_data_root(), pid))
+        return "ours" if ours else "foreign"
     expected_server = str((REPO_DIR / "server.py").resolve())
     expected_repo = str(REPO_DIR.resolve())
     if record.get("server_path") not in (None, "", expected_server) or record.get("repo_dir") not in (None, "", expected_repo):
@@ -748,7 +750,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
     """Start/monitor agent; restart on code 42 or bounded crashes. ``carried``: a handed Panic mark (#5015)."""
     global _external_host_result, _generation_port, _generation_binding, _start_output
     crash_times: list[float] = []
-    served = False  # a generation of this launcher proved healthy (#5185)
+    served = unresolved = False  # served: a generation of this launcher proved healthy (#5185)
     renderer = getattr(_background, "renderer", None)
     stopping = _shutdown_event.is_set  # a Quit or this launcher's own Panic owns the exit: no gate reads then
     while not _shutdown_event.is_set():
@@ -756,6 +758,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         first = carried is None  # a later or handed start checks Panic before its cleanup, on every retry too
         if not first and (standing := standing_panic(DATA_DIR, carried, log, stopping)):
             _panic_exit(standing == "panic")  # as after the last generation: this launcher's own Panic latched first
+        if not first and not unresolved and not stopping():  # a restart, not its retries: the server then asks for itself
+            hold_computer_awake()
         unresolved = _pre_generation_cleanup()
         if unresolved:
             # Starting now could put a second generation on the same data directory: a known
@@ -804,6 +808,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             _retire_agent(proc, "agent_exit", standing == "panic")
             log.info("Panic stop (exit code %d, input %s) — shutting down completely.", exit_code, standing)
             _panic_exit(standing == "panic")  # the server already exited: orphans, the pid lock, the whole process
+        if not stopping():  # its request ended with it: an idle computer must not fall asleep before the next one asks
+            hold_computer_awake()
         if proved and renderer is not None:
             renderer.endpoint_changed()
         if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE) and not _agent_restart_requested.is_set():
@@ -820,12 +826,7 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
                 log.warning("Could not acknowledge delegated restart transaction", exc_info=True)
         _retire_agent(proc, "agent_exit")
 
-        if _shutdown_event.is_set():
-            break
-
-        time.sleep(2)
-
-        if _shutdown_event.is_set():
+        if _shutdown_event.wait(2):
             break
 
         if _agent_restart_requested.is_set():
@@ -1039,9 +1040,8 @@ def _webview_ready() -> tuple[bool, str]:
         return False, "no DISPLAY or WAYLAND_DISPLAY in the environment"
     try:
         if IS_LINUX:
-            from ouroboros.desktop_media import prepare_linux_bundle
-
             prepare_linux_bundle(_bundle_dir())
+            require_host_gles()  # BEFORE initialize(): the shipped libepoxy ABORTS without it
         import webview  # noqa: F401  (can itself fail on bare source checkouts)
         from webview.guilib import initialize
 

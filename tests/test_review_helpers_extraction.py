@@ -32,13 +32,8 @@ REPO = pathlib.Path(__file__).parents[1]
 _LEAVES = (review_prompt_text, review_file_pack, review_checklist)
 
 _MOVED_OWNERS = {
-    "CRITICAL_FINDING_CALIBRATION": review_prompt_text,
     "REVIEW_PREAMBLE": review_prompt_text,
-    "REVIEW_THOROUGHNESS_BLOCK": review_prompt_text,
-    "REVIEW_SEVERITY_THRESHOLDS": review_prompt_text,
     "REPO_ANTI_PATTERN_LOCK_GUARD": review_prompt_text,
-    "REPO_ANTI_PATTERN_LOCK_GUARD_CORE": review_prompt_text,
-    "anti_pattern_lock_guard": review_prompt_text,
     "author_questions_block": review_prompt_text,
     "goal_with_author_questions": review_prompt_text,
     "BODY_CHECKLIST_SECTION": review_checklist,
@@ -78,14 +73,10 @@ _MOVED_OWNERS = {
     "_raw_bytes_binary": review_file_pack,
     "build_touched_file_pack": review_file_pack,
     "format_name_status_for_preflight": review_file_pack,
-    "iter_repo_pack_entries": review_file_pack,
     "list_changed_paths_from_git_status": review_file_pack,
     "list_git_tracked_paths": review_file_pack,
-    "parse_changed_paths_from_porcelain": review_file_pack,
     "parse_changed_paths_from_porcelain_z": review_file_pack,
     "parse_git_name_status": review_file_pack,
-    "paths_from_name_status": review_file_pack,
-    "paths_from_porcelain_line": review_file_pack,
     "pack_exclusion_note": review_file_pack,
     "span_only_release_carriers": review_file_pack,
 }

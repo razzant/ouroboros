@@ -27,6 +27,7 @@ from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.deployment_policy import managed_model_roles, served_wait
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
 from ouroboros.host_notice import project_notice_display
+from ouroboros.outcome_ending import recorded_notice
 from ouroboros.project_registry_recovery import recovery_notice
 from ouroboros.room_archive import registry_reservations
 from ouroboros.gateway._helpers import coerce_int
@@ -613,6 +614,10 @@ def _annotate_terminal_task_truth(
             final_row = not message.get("is_progress") and message.get("task_terminal_status")
             if same_attempt and (system_type in {"task_summary", "task_evidence"} or final_row or (is_latest and task_id not in summary_anchors)):
                 apply_current_ending(message, truth)
+            elif (same_attempt and system_type == "project_completion_summary"
+                    and task_id in terminal_status_by_task and "continuation_offer" in truth):
+                # Main's ending row offers what its card does; an answer's row only links the rows of a chain of Continues.
+                message["continuation_offer"] = truth["continuation_offer"]
             elif same_attempt and system_type == "subagent_terminal_notice" and "delegated_runs_unreconciled" in truth:
                 # Older terminal notices also state the current list, including an explicit [].
                 message["delegated_runs_unreconciled"] = truth["delegated_runs_unreconciled"]
@@ -819,7 +824,7 @@ def _collect_chat_rows(
                 rec["text"] = strip_markdown(rec["text"])
                 for key in ("terminal_time", "completion_notice", "outcome_axes"):
                     if isinstance(entry.get(key), dict):
-                        rec[key] = dict(entry[key])
+                        rec[key] = recorded_notice(entry) if key == "completion_notice" else dict(entry[key])
                 for key in ("project_id", "project_name", "task_name", "target_label", "status", "completion_answer",
                             "completion_reason", "delivery_id", "handoff_id", "wake_summary", "project_row_address"):
                     if key in entry:
@@ -901,7 +906,7 @@ def _collect_chat_rows(
             # Lineage, the origin label, the host's card placement (card_row / card_row_id), a late-review row's evidence (#1369),
             # a call's spoken provenance (its caption identity) and the row it is a later version of replay verbatim, or are absent.
             rec.update({field: entry[field] for field in (*SUBAGENT_MESSAGE_FIELDS, "initiator", "continue_requester", "place_origin", "convertible_to_project", "main_message_sent",
-                        "card_row", "card_row_id", "card_row_revision", "late_evidence", "narration", "spoken", "version_of") if field in entry})
+                        "card_row", "card_row_id", "card_row_revision", "about_work_task_id", "late_evidence", "narration", "spoken", "version_of") if field in entry})
             rec.update(notice_view(entry, chat_path.parent.parent, stop_notices=stop_receipts))
             combined.append(rec)
     except StoreMigrating:

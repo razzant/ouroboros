@@ -528,10 +528,11 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     unknown delivery of its answer merged as the ending row merges it (``terminal_projection._project_row``: a
     row-level warning and the saved-answer pointer, never the task's own axes), the phase ``outcome_phase`` computes
     from them and the row's revision."""
+    from ouroboros.delivery_facts import silence_facts
     from ouroboros.outcomes import _merge_objective_warning
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.project_dialogue import outcome_phase  # D15->D17 is lazy-only
-    from ouroboros.task_finalization import quiet_finish, resource_refusal_cause
+    from ouroboros.task_finalization import resource_refusal_cause
     from ouroboros.terminal_projection import provider_completion_fields, terminal_delivery_card_fields
     from ouroboros.terminal_time import terminal_time_fact
 
@@ -559,7 +560,7 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
             **({"terminal_time": ended} if ended["source"] != "unknown" else {}),
             **{key: {part: row[key][part]} for key, part in _CARD_PARTS.items()
                if isinstance(row.get(key), dict) and part in row[key]},
-            "_result_text_present": answered, "quiet_effective": quiet_finish(dict(row)), "outcome_axes": axes,
+            "_result_text_present": answered, **silence_facts(dict(row)), "outcome_axes": axes,
             **({"terminal_delivery": delivery} if delivery else {}),
             "outcome_phase": outcome_phase(dict(row), {}), "revision": str(row.get("updated_at") or "")}
 

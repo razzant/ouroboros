@@ -13,7 +13,7 @@ import pathlib
 import queue
 
 from itertools import groupby, takewhile
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from ouroboros import task_pacing
 from ouroboros.nanny_pacing import nanny_burn_fact, nanny_metered_since_delegate_activity
 from ouroboros._outcome_receipts import red_check_fact, result_changes
@@ -892,7 +892,6 @@ def _authoring_handover_step(ctx: Any, llm_trace: Dict[str, Any], content: Optio
 def _maybe_inject_finalization_nudges(
     tools: ToolRegistry, drive_root: Optional[pathlib.Path], task_id: str,
     llm_trace: Dict[str, Any], content: Optional[str], messages: List[Dict[str, Any]],
-    emit_progress: Callable[[str], None],
     *, restored: bool = False,
 ) -> bool:
     """One-shot pre-finalization injections that each re-loop (return True): the authoring
@@ -915,16 +914,14 @@ def _maybe_inject_finalization_nudges(
 
         receipt_rows = read_verification_receipts(drive_root, task_id)
 
-    def _inject(reminder: str, note: str, cause: str, *, progress: bool = True) -> bool:
+    def _inject(reminder: str, note: str, cause: str) -> bool:
         # The one nudge protocol every advisory injection below follows: land
-        # the model's pending text, append the reminder, record the note once
-        # (live progress AND the durable trail), name the hold's typed cause
-        # for the delivery owner's observation, re-loop.
+        # the model's pending text, append the reminder, keep the note in the
+        # durable trail (what the host told the mind is no news to a person),
+        # name the hold's typed cause for the delivery owner's observation, re-loop.
         if content and content.strip():
             messages.append({"role": "assistant", "content": content})
         _loop()._append_or_merge_user_message(messages, f"[SYSTEM REMINDER]\n{reminder}")
-        if progress:
-            emit_progress(note)
         llm_trace["reasoning_notes"].append(note)
         tools._ctx._completion_hold_cause = cause
         return True
@@ -938,21 +935,19 @@ def _maybe_inject_finalization_nudges(
     from ouroboros.tool_access import canonical_data_root
 
     root = canonical_data_root(tools._ctx)
-    show_progress = not getattr(tools._ctx, "_nanny_route_dispatched", False)
     if not getattr(tools._ctx, "_skill_finalization_injected", False):
         if finalization_msg := _loop()._skill_finalization_message(root, llm_trace):
             tools._ctx._skill_finalization_injected = True
-            return _inject(finalization_msg, finalization_msg, "skill_not_finalized", progress=show_progress)
+            return _inject(finalization_msg, finalization_msg, "skill_not_finalized")
     from ouroboros.skill_readiness import changed_skills_notice
 
     if changed := changed_skills_notice(root, llm_trace, tools._ctx):
-        return _inject(changed, "Skill status facts shown before final response.", "pre_delivery_notice", progress=show_progress)
+        return _inject(changed, "Skill status facts shown before final response.", "pre_delivery_notice")
     notice = _claim_pre_delivery_notice(tools, drive_root, task_id, llm_trace, receipt_rows)
     if notice:
-        # A nanny's notice stays out of the owner chat's progress (owner 2026-08-15: nanny chat spam removed).
         cause = getattr(tools._ctx, "_completion_hold_cause", "") or "pre_delivery_notice"
         return _inject(notice, "A check that did not pass was shown before final response." if cause == RED_CHECK_NOTICE
-                       else "Pre-delivery facts shown before final response.", cause, progress=show_progress)
+                       else "Pre-delivery facts shown before final response.", cause)
     # No "expected output but nothing attempted" re-loop (A3, removed for #1748): plain
     # prose can itself be the requested deliverable, and the transcript already shows
     # the model its own calls.

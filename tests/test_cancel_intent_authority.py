@@ -389,6 +389,7 @@ def test_http_stop_on_a_live_presence_turn_answers_404_and_leaves_no_intent(tmp_
     from supervisor import queue, workers
 
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", tmp_path / "state" / "queue_snapshot.json")  # no neighbour's queue
     monkeypatch.setattr(queue, "PENDING", [])
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(workers, "WORKERS", {}, raising=False)

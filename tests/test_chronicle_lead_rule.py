@@ -104,7 +104,8 @@ def test_note_page_and_part_keep_their_own_rule_through_old_writer_and_rebuild(t
     rows = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep the result."}])
     with calls.invocation_scope({"chronicle_lead_rule": 1}):
         note = write(ctx, kind="note", text="The result needs a page. Detail.")
-        page = write(ctx, kind="page", text="The result is retained. Detail.", covers={"from": addr(rows[0]), "to": addr(rows[0])})
+        page = write(ctx, kind="page", text="The result is retained. Detail.", covers={"from": addr(rows[0]), "to": addr(rows[0])},
+                     told=[addr(rows[0])])
         part = write(ctx, kind="part", text="The result has settled. Detail.", member_ids=[page["node_id"]],
                      expected_sequence=store.room_head("1"))
     old = write(ctx, kind="note", text="Old focus wrote this late. Detail.")
@@ -118,7 +119,7 @@ def test_note_page_and_part_keep_their_own_rule_through_old_writer_and_rebuild(t
     assert direct.ok and "lead_rule" not in direct.record.get("metadata", {})
     later = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(2), "text": "A later closed arc."}])
     old_page = write(ctx, kind='page', text='An old attempt sealed this arc. Detail.',
-                     covers={'from': addr(later[0]), 'to': addr(later[0])})
+                     covers={'from': addr(later[0]), 'to': addr(later[0])}, told=[addr(later[0])])
     assert old_page['ok'], old_page
     stored_old_page = store.get(old_page['node_id'])
     assert 'lead_rule' not in stored_old_page.get('metadata', {})
@@ -140,7 +141,8 @@ def test_a_signed_correction_stands_beside_every_lead_and_opening_and_is_priced_
     heads = {"page": "The rollout succeeded.", "kept": "The audit is complete.", "member": "The release shipped.",
              "part": "The release settled.", "note": "The migration is safe.", "opening": "The backup ran"}
     with calls.invocation_scope({"chronicle_lead_rule": lead.LEAD_RULE_VERSION}):
-        ids = {name: write(ctx, kind="page", text=heads[name] + detail, covers={"from": addr(row), "to": addr(row)})["node_id"]
+        ids = {name: write(ctx, kind="page", text=heads[name] + detail, covers={"from": addr(row), "to": addr(row)},
+                            told=[addr(row)])["node_id"]
                for name, row in (("page", rows[0]), ("kept", rows[1]), ("member", rows[2]))}
         ids["part"] = write(ctx, kind="part", text=heads["part"] + detail, member_ids=[ids["member"]],
                             expected_sequence=store.room_head("1"))["node_id"]
@@ -262,7 +264,7 @@ def _written(tmp_path, rule):
     rows = chat(tmp_path / "memory", [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Keep the result."}])
     with calls.invocation_scope({"chronicle_lead_rule": rule}):
         page = write(ctx, kind="page", text="The result is retained. Detail.",
-                     covers={"from": addr(rows[0]), "to": addr(rows[0])})
+                     covers={"from": addr(rows[0]), "to": addr(rows[0])}, told=[addr(rows[0])])
         part = write(ctx, kind="part", text="The result has settled. Detail.", member_ids=[page["node_id"]],
                      expected_sequence=store.room_head("1"))
         note = write(ctx, kind="note", text="The result needs a page. Detail.")
@@ -492,16 +494,17 @@ def test_every_mode_that_shows_an_integrating_focus_the_description_proves_it(tm
         assert rule == (lead.LEAD_RULE_VERSION if shown else None), mode
 
 
-def test_receipts_say_only_of_an_unmarked_page_part_or_note_that_it_was_written_without_the_mark(tmp_path):
+def test_receipts_say_only_of_an_unmarked_record_with_a_lead_that_it_was_written_without_the_mark(tmp_path):
     from ouroboros import memory_fold_receipt as receipts
 
     marked = {"kind": "page", "text": "Lead. Rest.", "metadata": {"lead_rule": 1}}
     assert receipts.unmarked_fact(marked) == [] and "lead sentence alone" in receipts._own_size(marked)
-    for kind in ("page", "part", "note"):
+    for kind in ("telling", "page", "part", "note", "account"):
         line, = receipts.unmarked_fact({"kind": kind, "text": "Lead. Rest.", "metadata": {}})
         assert line.startswith(_UNMARKED) and "call" not in line and "lead sentence alone" not in receipts._own_size(
             {"kind": kind, "text": "Lead. Rest."})
-    assert receipts.unmarked_fact({"kind": "account", "text": "An account.", "metadata": {}}) == []
+    for kind in ("correction", "decision", "selection"):  # no form of these is a first sentence
+        assert receipts.unmarked_fact({"kind": kind, "text": "A correction.", "metadata": {}}) == []
 
 
 def _mcp(tmp_path, monkeypatch, description):

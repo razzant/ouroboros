@@ -419,7 +419,9 @@ def _vcs_read(
                 output = _run_read_git(repo, cmd)
             elif action == "file":
                 # cat-file names the object literally: a missing path is an error, never a pathspec match.
-                output = _run_read_git(repo, ["cat-file", "blob", f"{_object(repo, ref or 'HEAD', 'commit')}:{literal}"], preserve_output=True)
+                # A folder's own tree gives a protected file another path: a task that protects paths names a commit.
+                kind = "commit" if _protected_content_reason(ctx, binding, "", action) else "tree"
+                output = _run_read_git(repo, ["cat-file", "blob", f"{_object(repo, ref or 'HEAD', kind)}:{literal}"], preserve_output=True)
             elif action == "blame":
                 output = _run_read_git(repo, ["blame", "--no-ext-diff", "--no-textconv", _object(repo, ref or "HEAD", "commit"), "--", literal])
             elif action == "refs":  # the filter's shape was judged with the other arguments above
@@ -455,7 +457,7 @@ def get_tools():
             "path": {"type": "string", "default": "",
                      "description": "Repository-relative path filter (a pathspec for status/diff, literal for history); required for file and blame."},
             "ref": {"type": "string", "default": "",
-                    "description": "Local revision (default HEAD), or a literal refs/ prefix for refs."},
+                    "description": "Local revision (default HEAD; file also takes a tree id), or a literal refs/ prefix for refs."},
             "base": {"type": "string", "default": "", "description": "First revision for merge_base, or diff base resolved once to a tree."},
             "head": {"type": "string", "default": "", "description": "Second revision for merge_base or diff; diff requires base and staged=false."},
             "staged": {"type": "boolean", "default": False, "description": "Diff the index (--staged); diff only."},

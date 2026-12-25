@@ -180,6 +180,209 @@ def test_distinct_sibling_stays_usable(allocation, git_calls, monkeypatch, basen
     assert git_calls
 
 
+@pytest.mark.parametrize("source", [{"with_workspace": True}, {"git_url": "https://example.invalid/seed.git"}],
+                         ids=["genesis", "clone"])
+@pytest.mark.parametrize("placement", ["equal", "ancestor", "existing-ancestor"])
+def test_automatic_allocation_does_not_recreate_a_registered_parent(allocation, git_calls, monkeypatch,
+                                                                   source, placement):
+    from ouroboros import project_admission, projects_registry as registry
+
+    parent, _, data, repo, _ = allocation
+    former = parent / "previous-room"
+    root = former if placement == "equal" else former / "new-projects"
+    former.mkdir()
+    registry.create_project(data, "old", working_dir=str(former.resolve()))
+    registry.begin_project_deletion(data, "old")
+    registry.complete_project_deletion(data, "old")
+    old = registry.get_reserved_project(data, "old", strict=True)
+    if placement != "existing-ancestor":
+        former.rmdir()
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+
+    reads, reserved_rooms = [], project_admission.reserved_rooms
+
+    def read_reserved(drive):
+        reads.append(drive)
+        return reserved_rooms(drive)
+
+    monkeypatch.setattr(project_admission, "reserved_rooms", read_reserved)
+    status, body = _post_project(data, repo, {"name": "Seed", **source})
+    if placement == "existing-ancestor":
+        assert status == 200, body
+        assert git_calls and Path(body["project"]["working_dir"]).parent == root.resolve()
+    else:
+        assert not former.exists() and not git_calls
+        assert (status, body.get("error_code")) == (400, "work_root_unavailable"), body
+        assert "Folder for new projects" in body["error"] and "registered" in body["error"]
+        assert registry.get_reserved_project(data, "seed", strict=True) is None
+    assert reads == [data]
+    assert registry.get_reserved_project(data, "old", strict=True) == old
+
+
+def test_a_recreated_clone_skips_a_missing_registered_destination(allocation, git_calls, monkeypatch):
+    from ouroboros import project_admission, projects_registry as registry
+    from ouroboros.gateway import projects as gateway
+
+    places, _, data, repo, _ = allocation
+    places = places.resolve()
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(places))
+    monkeypatch.setattr(gateway, "_broadcast_projects_changed", lambda *_: None)
+    old = "garden"
+    registry.create_project(data, old, name="Garden")
+    registry.begin_project_deletion(data, old)
+    registry.complete_project_deletion(data, old)
+    new_id = project_admission.named_project_view(data, "Garden")["project_id"]
+    # The clone's basename is the new ID, but an older room registered that address.
+    address = places / new_id
+    address.mkdir()
+    (address / "draft.txt").write_text("keep", encoding="utf-8")
+    registry.create_project(data, "other", working_dir=str(address), name="Orchard")
+    registry.begin_project_deletion(data, "other")
+    registry.complete_project_deletion(data, "other")
+    old_rows = {pid: registry.get_reserved_project(data, pid, strict=True) for pid in (old, "other")}
+    moved = address.rename(places.with_name("moved"))
+    occupied = places / f"{new_id}_1"
+    occupied.write_text("leave this entry", encoding="utf-8")
+
+    reads, read = [], project_admission.reserved_rooms
+
+    def reservations(root):
+        reads.append(root)
+        return read(root)
+
+    monkeypatch.setattr(project_admission, "reserved_rooms", reservations)
+    body = {"name": "Garden", "git_url": "https://example.invalid/garden.git"}
+    status, answer = _post_project(data, repo, body)
+    assert status == 200, answer
+    assert (answer["project"]["id"], answer["project"]["created"]) == (new_id, True)
+    clone = Path(registry.get_project(data, new_id)["working_dir"])
+    assert clone == places / f"{new_id}_2" and (clone / ".git").is_dir()
+    assert not address.exists() and (moved / "draft.txt").read_text(encoding="utf-8") == "keep"
+    assert occupied.read_text(encoding="utf-8") == "leave this entry"
+    assert {pid: registry.get_reserved_project(data, pid, strict=True) for pid in old_rows} == old_rows
+    status, replay = _post_project(data, repo, {"name": "Garden"})
+    assert (status, replay["project"]["id"], replay["project"]["created"]) == (200, new_id, False)
+    assert _post_project(data, repo, body)[0] == 409
+    assert [kind for kind, _ in git_calls] == ["clone"]
+    assert reads == [data]  # no re-read per suffix, or on a lookup/known-room refusal
+
+
+def test_mapped_registered_parent_uses_pinned_spelling(tmp_path, monkeypatch):
+    from ouroboros import project_admission, work_domain
+    from ouroboros.launch_roots import WorkRootUnavailable
+    from ouroboros.project_volume import registered_project_children
+
+    former = tmp_path / "Registered"
+    monkeypatch.setattr(project_admission, "reserved_rooms", lambda _: [{"working_dir": str(former)}])
+    checks = []
+
+    def pinned(path, *, pinned):
+        checks.append((path, pinned))
+        return path.stat()
+
+    monkeypatch.setattr(work_domain, "lstat", pinned)
+    assert not registered_project_children(tmp_path / "registered" / "projects", drive_root=tmp_path,
+                                           mapped=True)("seed")
+    assert not checks  # a case variant is not the registered spelling in the mapped namespace
+    with pytest.raises(WorkRootUnavailable, match="registered project folder"):
+        registered_project_children(former / "projects", drive_root=tmp_path, mapped=True)
+    former.mkdir()
+    assert not registered_project_children(former / "projects", drive_root=tmp_path, mapped=True)("seed")
+    assert checks == [(former, True)] * 2
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses the startup Data volume's real firmlink")
+@pytest.mark.parametrize("source", [{"with_workspace": True}, {"git_url": "https://example.invalid/garden.git"}],
+                         ids=["genesis", "clone"])
+@pytest.mark.parametrize("placement", ["child", "missing-ancestor", "sibling", "reverse", "reverse-mixed-case"])
+def test_automatic_allocation_reserves_firmlink_addresses(allocation, git_calls, monkeypatch, source, placement):
+    from ouroboros import project_admission, projects_registry as registry
+    from ouroboros.project_facts import project_folder_basename
+    from tests.test_v6590_projects_entry import _firmlink
+
+    parent, _, data, repo, _ = allocation
+    parent = parent.resolve()
+    alias = _firmlink(parent)
+    if placement == "reverse-mixed-case":
+        alias = Path("/system/volumes/data").joinpath(*parent.parts[1:])
+        if not alias.is_dir() or not alias.samefile(parent):
+            pytest.skip("the mixed-case Data prefix does not name the same directory")
+    if placement in {"reverse", "reverse-mixed-case"}:
+        parent, alias = alias, parent
+    name = "Garden"
+    old_id = "old-garden"
+    basename = (project_folder_basename(name) if "with_workspace" in source else
+                project_admission.named_project_view(data, name)["project_id"])
+    former = alias / basename
+    former.mkdir()
+    (former / "draft.txt").write_text("keep", encoding="utf-8")
+    registry.create_project(data, old_id, name=name, working_dir=str(former))
+    registry.update_project(data, old_id, name="Orchard")
+    old = registry.get_reserved_project(data, old_id, strict=True)
+    assert old["name"] == "Orchard" and old["working_dir"] == str(former)
+    moved = former.rename(data.parent.resolve() / "moved-garden")
+    root = {"missing-ancestor": parent / former.name / "new-projects",
+            "sibling": parent / "separate"}.get(placement, parent)
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(root))
+    reads, read = [], project_admission.reserved_rooms
+
+    def reserved_rows(drive):
+        reads.append(drive)
+        return read(drive)
+
+    monkeypatch.setattr(project_admission, "reserved_rooms", reserved_rows)
+    status, body = _post_project(data, repo, {"name": name, **source})
+    if placement == "missing-ancestor":
+        assert (status, body.get("error_code")) == (400, "work_root_unavailable"), body
+        assert "registered project folder" in body["error"] and not git_calls
+        assert not root.exists()
+    else:
+        assert status == 200, body
+        checkout = root / (basename if placement == "sibling" else f"{basename}_1")
+        assert (checkout / ".git").is_dir() and git_calls
+        assert checkout.samefile(body["project"]["working_dir"])
+    assert reads == [data] and not former.exists()
+    assert (moved / "draft.txt").read_text(encoding="utf-8") == "keep"
+    assert registry.get_reserved_project(data, old_id, strict=True) == old
+
+
+@pytest.mark.parametrize("same_directory", [True, False], ids=["equivalent", "different"])
+def test_registered_firmlink_probe_is_lazy_and_shared(tmp_path, monkeypatch, same_directory):
+    from ouroboros import project_admission, project_volume as volume
+
+    root, alias = tmp_path / "projects", tmp_path / "counterpart"
+    root.mkdir()
+    alias.mkdir()
+    info = root.stat() if same_directory else alias.stat()
+    calls = []
+
+    def observe(path):
+        calls.append(path)
+        return info if path == alias else path.stat()
+
+    unrelated = [{"working_dir": str(tmp_path / "elsewhere" / str(i) / "Garden")} for i in range(1000)]
+    rows = unrelated.copy()
+    reads = []
+
+    def reservations(drive):
+        reads.append(drive)
+        return rows
+
+    monkeypatch.setattr(project_admission, "reserved_rooms", reservations)
+    monkeypatch.setattr(volume, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(volume, "_allocation_directory_stat", observe)
+    monkeypatch.setattr(volume, "_allocation_volume_rules", lambda *_: (True, True))
+    monkeypatch.setattr(volume, "_darwin_data_counterpart", lambda *_: alias)
+    assert not volume.registered_project_children(root, drive_root=tmp_path, mapped=False)("garden")
+    assert calls == [root]
+    calls.clear()
+    rows.extend({"working_dir": str(alias / name)} for name in ("Garden", "Café"))
+    reserved = volume.registered_project_children(root, drive_root=tmp_path, mapped=False)
+    assert reserved("garden") == reserved("CAFE\N{COMBINING ACUTE ACCENT}") == same_directory
+    assert not reserved("garden_sibling")
+    assert calls == [root, alias] and reads == [tmp_path, tmp_path]
+
+
 @pytest.mark.parametrize("fold_case", [False, True])
 @pytest.mark.parametrize("fold_unicode", [False, True])
 def test_missing_suffixes_follow_measured_volume_rules(tmp_path, monkeypatch, fold_case, fold_unicode):

@@ -567,7 +567,7 @@ test('where a row\'s context runs on Fast, Ultrafast or Economy the composer lis
 
 test('a local role says the local model\'s window, never the window of a cloud id its slot still holds', async () => {
     const wide = { ...OPUS, context_window: 1000000 };
-    const local = { provider_id: 'local', id: 'qwen.gguf', value: 'qwen.gguf (local)', name: 'qwen.gguf', use_local: true, context_window: 64000 };
+    const local = { provider_id: 'local', id: 'qwen.gguf', value: 'qwen.gguf (local)', name: 'qwen.gguf', use_local: true, context_window: 96000 };
     const said = async (settings, items) => {
         const { editor, host } = await mainRole(settings);
         editor.adoptCatalog({ model_sources: [], items });
@@ -576,7 +576,7 @@ test('a local role says the local model\'s window, never the window of a cloud i
         editor.destroy();
         return text;
     };
-    assert.equal(await said({ USE_LOCAL_MAIN: true }, [wide, local]), 'Uses the local runtime. 64K window.');
+    assert.equal(await said({ USE_LOCAL_MAIN: true }, [wide, local]), 'Uses the local runtime. 96K window.');
     assert.equal(await said({ USE_LOCAL_MAIN: true }, [wide]), 'Uses the local runtime.', 'no local row: no window is claimed');
     assert.equal(await said({}, [wide, local]), '$4 in / $20 out per 1M tokens · 1M window', 'the same slot on its cloud route');
 });

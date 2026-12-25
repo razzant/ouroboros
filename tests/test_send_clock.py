@@ -433,12 +433,12 @@ def test_a_routing_act_recorded_during_the_turn_rides_the_next_real_request(main
     assert ctx.messages[-1]["content"] == sent["messages"][-1]["content"]
 
 
-def test_a_wakes_own_unconfirmed_promote_reports_its_admission_on_the_next_real_request(main_call, ticking):
-    """A turn nobody typed (a wake) promoted work and its wait ended unconfirmed; its promote
-    writes no annotation at all. The turn kept the exact ids, so the canonical admission,
-    once recorded, rides the next real request; another attempt's admission confirms nothing."""
+def test_a_wakes_own_queued_start_reports_its_landing_on_the_next_real_request(main_call, ticking):
+    """A turn nobody typed (a wake) started work and was answered at once: queued. Its start writes no
+    annotation at all; the turn kept the exact ids, so the canonical admission, once recorded, rides
+    the next real request in the row of its own acts."""
     from ouroboros import loop
-    from ouroboros.routing_wait import ROUTING_RECEIPTS_HEADER
+    from ouroboros.routing_wait import SENT_ACTS_HEADER
     from ouroboros.task_results import write_task_result
     from tests.test_subscription_main_wait import _without_context_facts
 
@@ -452,7 +452,7 @@ def test_a_wakes_own_unconfirmed_promote_reports_its_admission_on_the_next_real_
     assert answer and len(gateway.uploads) == 1
     texts = [json.dumps(message["content"], ensure_ascii=False)
              for message in _without_context_facts(gateway.uploads[0][0]["messages"], physical=True)]
-    assert ROUTING_RECEIPTS_HEADER in texts[-2] and "promote_chat_to_task → wake-root: scheduled" in texts[-2]
+    assert SENT_ACTS_HEADER in texts[-2] and "promote_chat_to_task → wake-root: scheduled" in texts[-2]
 
 
 def test_the_consumed_line_makes_each_request_extend_the_last_byte_for_byte(transport, ticking, unstreamed):  # noqa: F811

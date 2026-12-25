@@ -42,6 +42,7 @@ from ouroboros.mcp_headers import (  # noqa: F401 -- the origin guard's re-expor
 )
 from ouroboros.mcp_schema import (carrying_server_stderr, filter_schema_literals, heard_from_server,
                                   redact_metadata, server_stderr_note, tool_metadata)
+from ouroboros.tools.arg_feedback import json_type_refusal
 from ouroboros.tools.tool_result import ToolResult, _replace_tool_result
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.config import MCP_STDIO_STDERR_NOTE_BYTES, MCP_STDIO_STDERR_TAIL_BYTES, get_runtime_mode
@@ -1417,10 +1418,10 @@ class MCPManager:
             return True
 
     def _call_tool_result(
-        self, prefixed_name: str, arguments: Dict[str, Any], ctx: Any = None,
+        self, prefixed_name: str, arguments: Dict[str, Any], ctx: Any = None, check_types: bool = False,
     ) -> ToolResult:
-        """Invoke one MCP tool while retaining host-attested provider facts; the calling
-        task's ``ctx`` lets ``mcp_result_images`` keep and project returned protocol images."""
+        """Invoke one MCP tool while retaining host-attested provider facts. The calling task's ``ctx`` lets
+        ``mcp_result_images`` keep and project returned images; ``check_types``: by the very schema resolved here."""
         self.rebind(server_id=(parse_tool_name(prefixed_name) or {}).get("server_slug", ""),
                     event_queue=getattr(ctx, "event_queue", None))
         with self._lock:
@@ -1428,6 +1429,8 @@ class MCPManager:
             timeout = self._tool_timeout_sec
         if resolution.status != "callable":
             return resolution.refusal(prefixed_name)
+        if check_types and (refused := json_type_refusal(prefixed_name, tool.schema, arguments or {})):
+            return refused
         from ouroboros.owner_pause import OwnerPauseRefused, _TOOL_OPERATION, record_mcp_call_returned
         from ouroboros.llm_attempt import PhysicalDispatchInterrupted
         from ouroboros.store import StoreError
@@ -1441,10 +1444,10 @@ class MCPManager:
             ) and not mcp_catalog.call_answered(exc)
 
         def exited(value: Any, error: Optional[BaseException]) -> None:
-            # This invocation's local call is over, whatever its outcome. Only a final response
-            # or a proven no-send ends the remote duty too; nothing is ever resent.
+            # This invocation's local call is over, whatever its outcome. Only the server's answer, even one the
+            # client could not read, or a proven no-send ends the remote duty too; nothing is ever resent.
             record_mcp_call_returned(prefixed_name)
-            if (error is None and value is not None) or unsent(error):
+            if (error is None and value is not None) or mcp_catalog.call_answered(error) or unsent(error):
                 confirmed()
         restarted = ""  # a task session's one host note: this call ran on a new process (mcp_task_session)
         try:
@@ -1592,6 +1595,6 @@ def call_mcp_tool(name: str, arguments: Dict[str, Any]) -> str:
     return get_manager().call_tool(name, arguments or {})
 
 
-def _call_mcp_tool_result(name: str, arguments: Dict[str, Any], ctx: Any = None) -> ToolResult:
+def _call_mcp_tool_result(name: str, arguments: Dict[str, Any], ctx: Any = None, check_types: bool = False) -> ToolResult:
     """Internal typed ToolRegistry call helper; ``ctx`` is the calling task's context."""
-    return get_manager()._call_tool_result(name, arguments or {}, ctx)
+    return get_manager()._call_tool_result(name, arguments or {}, ctx, check_types)

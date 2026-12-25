@@ -21,6 +21,7 @@ import pytest
 
 from ouroboros.artifacts import copy_file_to_task_artifacts, task_artifact_dir_path
 from ouroboros.headless import finalize_task_artifacts, task_artifacts_dir, task_state_dir
+from ouroboros.outcomes import reviewable_effect_projection
 from ouroboros.subagent_worktrees import snapshot_commit
 from ouroboros.task_custody import _child_store_plan, _collision, _publish, task_custody_lock
 from ouroboros.task_results import write_task_result
@@ -465,6 +466,21 @@ def test_excluded_and_ignored_files_are_disclosed_not_checked(tmp_path, monkeypa
         assert "EXCLUDED from this patch by capture policy: .env" in out, out
         assert set(s.states("A")) == set(variant("06", "A")), "only captured paths are compared"
     assert s.disposition("A") == "integrated"
+
+
+@pytest.mark.parametrize("args", [{}, {"decision": "accept", "reason": "the check needed no change"}], ids=["apply", "accept"])
+def test_either_decision_on_a_child_that_wrote_nothing_is_recorded_the_same_way(shared, args):
+    s = shared
+    s.admit("A")
+    assert s.finish("A")["status"] == "ready_no_changes"
+    registry = ToolRegistry(repo_dir=s.system, drive_root=s.drive)
+    registry.set_context(s.ctx())
+    result = registry.execute_result("integrate_subagent_patch", {"task_id": "A", **args})
+    out = result.text
+    assert out.startswith("OK: child A has no changes to apply.") and "Decision recorded: integrated" in out, out
+    assert (s.disposition("A"), s.verdict("A")["outcome"]) == ("integrated", "no_changes")
+    call = {"tool": "integrate_subagent_patch", "status": result.status, "is_error": False, "tool_result_meta": dict(result.meta)}
+    assert reviewable_effect_projection({"tool_calls": [call]}) == []  # nothing changed: no new check is owed
 
 
 @pytest.mark.parametrize("case, expected", [
@@ -987,6 +1003,7 @@ def test_a_decision_names_each_failed_write_of_its_own_evidence(shared, monkeypa
     for fact in ("verdict_artifact_write_failed", "custody_row_write_failed"):
         assert (fact in out) == (fact in failed), out
     assert s.disposition("A") == ("irrelevant" if decision == "reject" else "integrated")
+    assert f"Decision recorded: {s.disposition('A')}; no separate tree_note is needed." in out, out
 
 
 def test_a_successors_acceptance_names_its_unwritten_verdict(tmp_path, monkeypatch):

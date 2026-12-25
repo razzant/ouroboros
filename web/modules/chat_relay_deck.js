@@ -7,11 +7,12 @@
 // control opens a card's note as written and all its quotations together inside a stable-viewport write. In Main the
 // open column is one group: a quiet head with the count, range and shared caret folds it, as
 // do Escape and any plain press outside it, and the whole gesture moves every row the reader sees from where it is
-// drawn to its new place.
+// drawn to its new place. Everything that moves here rides the one sheet curve (motion.js), the emerging cards of a
+// fanned stack included (owner question 5, B: no overshoot anywhere).
 import { fmt, tr } from './i18n.js';
 import { formatMsgTime } from './utils.js';
 import { fitText, fullText } from './text_fit.js';
-import { motionMs, reducedMotion } from './motion.js';
+import { play, reducedMotion, sheetTiming as timing } from './motion.js';
 import { projectReference } from './project_reference.js';
 import { fetchJson } from './api_client.js';
 import { RELAY_CARD_LINES } from './chat_reply_quote.js';
@@ -23,9 +24,6 @@ const EDGES = 2;        // at most two ledges behind the front card
 const MAIN_CHAT = 1;
 const LEDGE_INSET = 12; // one stack level: 12px narrower per side, 8px lower (style.css draws it; the fold animates it)
 const LEDGE_DROP = 8;
-// Everything that moves here rides the one sheet curve, the emerging cards of a fanned stack included (owner question
-// 5, B: no overshoot anywhere).
-const SHEET_CURVE = 'cubic-bezier(0.32, 0.72, 0, 1)';  // --ease-sheet's own value, should the stylesheet not answer
 export const ARROW = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"'
     + ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8h11"></path>'
     + '<path d="M9.5 4.5 13.5 8l-4 3.5"></path></svg>';
@@ -61,17 +59,16 @@ const thisWork = () => tr('chat.relay.this_work', 'this work');
 
 /**
  * One instance per room feed (chat_reply.js creates it beside the replies). `chatId` is the room (Main is 1): it decides
- * how the address reads and allows clean completed background root cards (`.chat-live-card[data-bg-foldable="1"]`) to
- * stack beside relay notes in the same chronological run. `present()` says whether the room shows, even if it keeps
- * its box while away. Direct gestures need presence; an admitted departure fold keeps its own write. `onDomWrite`
- * is the room's stable-viewport seam: every change
- * that moves heights runs inside it. `reading()` is the room's reading-position owner, `clearance()` the height of what
- * covers the feed's top, `band()` the part of the feed a reader sees (its bottom is the composer's top where the composer
- * is drawn over the feed), `place(row, { follow })` the room's one explicit placement of a row under its header (or its
- * return to the newest message), and `hasOlderHistory()` whether older history remains above the loaded page (`+`).
+ * how the address reads. `present()` says whether the room shows, even if it keeps its box while away. Direct gestures
+ * need presence; an admitted departure fold keeps its own write. `onDomWrite` is the room's stable-viewport seam: every
+ * change that moves heights runs inside it. `reading()` is the room's reading-position owner, `clearance()` the height of
+ * what covers the feed's top, `band()` the part of the feed a reader sees (its bottom is the composer's top where the
+ * composer is drawn over the feed), and `place(row, { follow })` the room's one explicit placement of a row under its
+ * header (or its return to the newest message). `beside()` is the message that stands open in Main and folds on the same
+ * press outside it and the same Escape (a work's earlier one, earlier_words.js): `{ row, fold(keep) }`, or null.
  */
 export function createRelayDecks({ feed, chatId = 0, present = () => true, onDomWrite = (write) => write(), formatTime = formatMsgTime,
-    reading = null, clearance = () => 72, band = null, place = null, hasOlderHistory = () => false,
+    reading = null, clearance = () => 72, band = null, place = null, beside = () => null,
     lookupProject = async (room, signal) => {
         const data = await fetchJson(`/api/projects?chat_id=${encodeURIComponent(room)}`, { signal });
         return data?.projects?.length === 1 ? data.projects[0] : null;
@@ -80,9 +77,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     const fresh = new Set();     // notes adopted since the last reconcile
     let scheduled = false, settled = false, destroyed = false;
     const inMain = Number(chatId) === MAIN_CHAT;
-    const isBgCard = (el) => Boolean(inMain && el?.classList?.contains?.('chat-live-card') && el?.dataset?.bgFoldable === '1');
-    const isMember = (el) => isNote(el) || isBgCard(el);
-    const actOf = (el) => (isNote(el) ? el.__relayNote.head.act : el.__bgDeckCard?.act || null);
+    const actOf = (el) => el.__relayNote.head.act;
     // Main's open column is one group with a head; a work's room keeps `Show less`.
     const grouped = inMain;
     const heads = new Set();      // the heads of Main's open groups, one per group, each inside its group's first card
@@ -110,95 +105,12 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         return false;
     }
 
-    function memberBusy(el) {
-        if (!el) return false;
+    function noteBusy(el) {
         if (el.dataset?.rowPress || el.dataset?.rowMenuOpen === '1') return true;
         const active = globalThis.document?.activeElement;
         if (active && el.contains?.(active) && active !== actOf(el)) return true;
-        if (selectionTouches(globalThis.document?.getSelection?.(), el)) return true;
-        if (isNote(el)) return el.dataset?.raw === '1' && !el.__relayFoldedRaw;
-        if (el.dataset?.expanded === '1') return true;
-        return Boolean(el.querySelector?.('[data-live-review-summary][aria-expanded="true"], details[open]'));
+        return selectionTouches(globalThis.document?.getSelection?.(), el) || (el.dataset?.raw === '1' && !el.__relayFoldedRaw);
     }
-
-    function dressCard(card) {
-        if (card.__bgDeckCard) return card.__bgDeckCard;
-        card.classList.add('chat-bg-deck-card');
-        card.prepend(layer('chat-relay-ledge', 2), layer('chat-relay-ledge', 1), layer('chat-relay-face'));
-        const act = control('chat-relay-act btn btn-default btn-sm', '');
-        act.hidden = true;
-        const slot = card.querySelector?.(':scope > .chat-live-foot > .chat-live-foot-end')
-            || card.querySelector?.(':scope > .chat-live-foot') || card;
-        slot.append(act);
-        const whenEl = card.querySelector?.('[data-live-when]');
-        const spanEl = whenEl ? node('span', 'chat-live-when chat-bg-deck-span', '') : null;
-        if (spanEl) {
-            spanEl.hidden = true;
-            whenEl.after(spanEl);
-        }
-        card.__bgDeckCard = { act, spanEl };
-        card.addEventListener('click', (event) => {
-            if (!present()) return;
-            const run = card.__relayRun || [card];
-            const open = card.dataset.deck === 'open';
-            if (event.target?.closest?.('.chat-relay-act')) {
-                event.stopPropagation();
-                setOpen(run, !open);
-                return;
-            }
-            // The drawn map owns its presses, including its curves and the gaps between its rows; its repaint may detach
-            // the click target.
-            if (run.length > 1 && !open
-                && !event.target?.closest?.('button, a, .chat-quote, .chat-live-doors, .chat-message-actions')
-                && !event.composedPath().some((el) => el.classList?.contains('task-map'))
-                && !String(globalThis.document?.getSelection?.() || '')) {
-                setOpen(run, true);
-            }
-        });
-        return card.__bgDeckCard;
-    }
-
-    function undressCard(card) {
-        if (!card?.__bgDeckCard) return false;
-        const had = Boolean(card.dataset.deck || card.dataset.deckTucked || card.dataset.deckEdges || card.dataset.deckFirst || card.dataset.deckJoin);
-        setData(card, 'deck', null);
-        setData(card, 'deckTucked', null);
-        setData(card, 'deckEdges', null);
-        setData(card, 'deckFirst', null);
-        setData(card, 'deckSpan', null);
-        // Out of Main's group too: no joined spacing before a card that now asks for attention, and the group's head
-        // stays with the members still in it (or leaves with the group).
-        setData(card, 'deckJoin', null);
-        card.__deckHead = null;
-        card.__bgDeckCard.act.hidden = true;
-        if (card.__bgDeckCard.spanEl) card.__bgDeckCard.spanEl.hidden = true;
-        card.querySelector?.(':scope > .chat-relay-words-inside')?.remove();
-        card.__relayPainted = '';
-        card.__relayRun = null;
-        card.__relayOpen = false;
-        return had;
-    }
-
-    const timing = () => {
-        let ease = '';
-        try {
-            ease = globalThis.window.getComputedStyle(globalThis.window.document.documentElement).getPropertyValue('--ease-sheet').trim();
-        } catch { ease = ''; }
-        return { open: motionMs('--motion-open'), close: motionMs('--motion-close'), ease: ease || SHEET_CURVE };
-    };
-    // Position and opacity only. Reduced motion keeps a short fade of what fades and lets nothing travel; no engine
-    // plays nothing.
-    const play = (el, frames, duration, { delay = 0, easing = '', fill = 'backwards' } = {}) => {
-        if (!el || typeof el.animate !== 'function' || !duration) return null;
-        let keyframes = frames;
-        if (reducedMotion()) {
-            keyframes = frames.filter((frame) => 'opacity' in frame).map(({ opacity, offset }) => (offset == null ? { opacity } : { opacity, offset }));
-            duration = motionMs('--motion-fade');
-            delay = 0;
-            if (keyframes.length < 2 || !duration) return null;
-        }
-        try { return el.animate(keyframes, { duration, delay, easing: easing || timing().ease, fill }); } catch { return null; }
-    };
 
     /* ---- a note: the relay bubble dressed as a card ------------------------------------------------------------- */
     function noteOf(row, quoted, hasPanel, bubble) {
@@ -212,12 +124,15 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         // A Main work writing where the reader is also in Main: the board's phrase, never `Main → Main`.
         const name = fromMain ? (inMain ? tr('chat.relay.another_main_work', 'Another Main work') : 'Main')
             : saved || tr('chat.relay.another_work', 'Another work');
+        // Who opened the turn the writer comes from: `you` is the host's word alone, a name somebody chose stands quoted.
+        const label = String(sender?.opener?.label || '').trim();
+        const opener = sender?.opener?.owner === true ? tr('places.account.you', 'you') : label && `“${label}”`;
         const time = formatTime(row?.ts) || null;
         return {
             quoted, chatId: Number(sender?.chat_id),
             words: String(row?.text ?? bubble.querySelector(':scope > .message')?.textContent ?? '').trim(),
             summary: String(relay.summary || '').trim(),
-            name, kind: fromMain ? 'main' : 'project', time: time?.short || '', when: time?.full || '',
+            name, opener, kind: fromMain ? 'main' : 'project', time: time?.short || '', when: time?.full || '',
             // The work the note was written for, as the host stamped it (new rows; an old row says `this work`).
             targetId: String(target?.task_id || ''), targetTitle: String(target?.title || '').trim(),
             room: `${fromMain ? MAIN_CHAT : Number(sender?.chat_id) || ''}|${saved}`,
@@ -265,8 +180,9 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         const act = control('chat-relay-act btn btn-default btn-sm', '');
         act.hidden = true;
         side.append(time, act);
-        head.append(from, extra, dest, side);
-        bubble.__relayNote.head = { from, extra, to, time, act };
+        const opener = note.opener ? node('span', 'chat-relay-opener', `· ${note.opener}`) : null;
+        head.append(from, ...(opener ? [opener] : []), extra, dest, side);
+        bubble.__relayNote.head = { from, opener, extra, to, time, act };
         // Only a host-resolved Project gets a reference. A missing/failed lookup stays an honest plain name.
         // Cache per room feed, and cancel pending reads when that feed is disposed.
         if (Number.isInteger(note.chatId) && note.chatId > 1) {
@@ -302,42 +218,26 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
 
     // `22:27–02:13` for a stack of today's notes; a shared day said once (`Oct 19, 22:27–23:13`), two days both
     // (`Oct 19, 22:27–Oct 20, 02:13`): the formatter's own compact clock, with its day before the comma.
-    const cardTimeInfo = (el) => {
-        const live = String(el.querySelector?.('[data-live-when]')?.textContent || '').trim();
-        if (live) return { short: live, full: String(el.querySelector?.('[data-live-when]')?.title || '') };
-        const ms = Number(el.dataset?.ts);
-        if (Number.isFinite(ms) && ms > 0) return formatTime(new Date(ms).toISOString()) || { short: '', full: '' };
-        return { short: '', full: '' };
-    };
-    const memberTime = (el) => (isNote(el) ? el.__relayNote.note.time : cardTimeInfo(el).short);
-    const memberWhen = (el) => (isNote(el) ? el.__relayNote.note.when : cardTimeInfo(el).full);
     function range(run) {
-        const a = memberTime(run[0]), b = memberTime(run[run.length - 1]);
+        const a = run[0].__relayNote.note.time, b = run[run.length - 1].__relayNote.note.time;
         if (!a || !b || a === b) return b || a || '';
         const split = (clock) => { const at = clock.lastIndexOf(', '); return at < 0 ? ['', clock] : [clock.slice(0, at + 2), clock.slice(at + 2)]; };
         const [dayA, clockA] = split(a), [dayB, clockB] = split(b);
         return dayA === dayB ? `${dayA}${clockA}–${clockB}` : `${a}–${b}`;
     }
 
-    const firstVisible = () => [...feed.children].find((el) => !transparent(el)) || null;
-
     // Everything that follows from a run and its state: who is in front, what is tucked, the ledges, the address, the
-    // controls. It is idempotent: a member whose place and state did not change keeps every node, so ordinary reconciles
+    // controls. It is idempotent: a note whose place and state did not change keeps every node, so ordinary reconciles
     // write nothing here.
-    function paint(run, open, topVisible = firstVisible(), claimed = null) {
+    function paint(run, open, claimed = null) {
         const n = run.length;
         const deck = n > 1;
         const closed = deck && !open;
-        const relayOnly = run.every(isNote);
-        // `N+`: a stack with work cards that touches the loaded history's older edge may have more above it.
-        const atTopEdge = deck && (closed || grouped) && !relayOnly && Boolean(hasOlderHistory?.()) && topVisible === run[0];
-        const quoted = closed ? run.slice(0, -1).filter((el) => isNote(el) && el.__relayNote.note.quoted).length : 0;
+        const quoted = closed ? run.slice(0, -1).filter((el) => el.__relayNote.note.quoted).length : 0;
         const span = closed ? range(run) : '';
-        const noteRun = run.filter(isNote);
-        const frontNote = isNote(run[n - 1]);
-        const extraRooms = closed && frontNote && noteRun.length > 1
-            ? new Set(noteRun.map((el) => el.__relayNote.note.room)).size - 1 : 0;
-        const works = closed && inMain && frontNote && noteRun.length > 1 ? worksOf(noteRun) : null;
+        const extraRooms = closed ? new Set(run.map((el) => el.__relayNote.note.room)).size - 1 : 0;
+        const openers = closed ? new Set(run.map((el) => el.__relayNote.note.opener)).size : 1;
+        const works = closed && inMain ? worksOf(run) : null;
         // The keyboard's place inside the deck: its control, a group's head or anything in a card that is about to tuck.
         const active = globalThis.document?.activeElement;
         const held = Boolean(active && active !== globalThis.document?.body
@@ -345,12 +245,10 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         let changed = false;
         run.forEach((el, i) => {
             const front = i === n - 1;
-            const noteMember = isNote(el);
-            if (!noteMember) dressCard(el);
             el.__relayRun = run;
-            if (deck) el.__relayOpen = open;  // a member split off on its own keeps its deck's intent for a later join
-            const key = [n, i, deck && open ? 1 : 0, grouped ? 1 : 0, noteMember ? el.dataset.raw : 'c', relayOnly ? 1 : 0,
-                atTopEdge ? 1 : 0, quoted, span, extraRooms, works ? `${works.works}/${works.shared}` : ''].join('|');
+            if (deck) el.__relayOpen = open;  // a note split off on its own keeps its deck's intent for a later join
+            const key = [n, i, deck && open ? 1 : 0, el.dataset.raw, quoted, span, extraRooms, openers,
+                works ? `${works.works}/${works.shared}` : ''].join('|');
             if (el.__relayPainted === key) return;
             el.__relayPainted = key;
             changed = true;
@@ -361,68 +259,47 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             setData(el, 'deckFirst', deck && open && i === 0 ? '1' : null);
             // Main's group joins its cards: a step closer, the inner corners eased (style.css).
             setData(el, 'deckJoin', grouped && deck && open ? (i === 0 ? 'first' : front ? 'last' : 'mid') : null);
+            const { note, head, more } = el.__relayNote;
+            // The closed stack's front card speaks for the whole stack: the other rooms that wrote, the works
+            // addressed, the time range.
             const stack = closed && front;
-            const act = actOf(el);
-            if (act) {
-                if (stack) {
-                    act.hidden = false;
-                    act.textContent = relayOnly ? fmt('{n} notes', { n })
-                        : atTopEdge ? fmt('{n}+ updates', { n }) : fmt('{n} updates', { n });
-                    act.setAttribute('aria-label', relayOnly ? fmt('Show {n} notes', { n })
-                        : atTopEdge ? fmt('Show at least {n} updates', { n }) : fmt('Show {n} updates', { n }));
-                    act.setAttribute('aria-expanded', 'false');
-                } else if (deck && open && i === 0 && !grouped) {
-                    act.hidden = false;
-                    act.textContent = tr('chat.relay.show_less', 'Show less');
-                    act.removeAttribute('aria-label');
-                    act.setAttribute('aria-expanded', 'true');
-                } else act.hidden = true;
+            head.extra.hidden = !(stack && extraRooms);
+            if (head.opener) head.opener.hidden = stack && openers > 1;  // never one note's opener as the stack's
+            if (stack && extraRooms) {
+                head.extra.textContent = extraRooms === 1 ? tr('chat.relay.more_rooms_one', 'and 1 more room')
+                    : fmt('and {n} more rooms', { n: extraRooms });
             }
-            if (noteMember) {
-                const { note, head, more } = el.__relayNote;
-                head.extra.hidden = !(stack && extraRooms);
-                if (stack && extraRooms) {
-                    head.extra.textContent = extraRooms === 1 ? tr('chat.relay.more_rooms_one', 'and 1 more room')
-                        : fmt('and {n} more rooms', { n: extraRooms });
-                }
-                head.to.textContent = receiver(note, stack ? works : null);
-                head.time.textContent = stack && span ? span : note.time;
-                const firstWhen = memberWhen(run[0]);
-                head.time.title = stack && span && firstWhen ? `${firstWhen} – ${note.when}` : note.when;
-                const raw = el.dataset.raw === '1';
-                more.textContent = raw ? tr('chat.relay.less', 'less') : tr('chat.relay.more', 'more');
-                more.setAttribute('aria-expanded', String(raw));
-                more.setAttribute('aria-label', raw ? fmt('Collapse note from {name}', { name: note.name })
-                    : fmt(note.quoted ? 'Read full note and quoted words from {name}' : 'Read full note from {name}', { name: note.name }));
-            } else {
-                const { spanEl } = el.__bgDeckCard || {};
-                const showSpan = Boolean(stack && span && spanEl);
-                if (spanEl) {
-                    spanEl.hidden = !showSpan;
-                    if (showSpan) {
-                        spanEl.textContent = span;
-                        const firstWhen = memberWhen(run[0]), lastWhen = memberWhen(el);
-                        spanEl.title = firstWhen && lastWhen && firstWhen !== lastWhen ? `${firstWhen} – ${lastWhen}` : (lastWhen || firstWhen);
-                    }
-                }
-                setData(el, 'deckSpan', showSpan ? '1' : null);
-            }
-            // His words in tucked cards: the blue mark on the closed front card (relay note or background work card).
-            const oldMark = el.querySelector?.(':scope > .chat-relay-words-inside');
+            head.to.textContent = receiver(note, stack ? works : null);
+            head.time.textContent = stack && span ? span : note.time;
+            const first = run[0].__relayNote.note;
+            head.time.title = stack && span && first.when ? `${first.when} – ${note.when}` : note.when;
+            if (stack) {
+                head.act.hidden = false;
+                head.act.textContent = fmt('{n} notes', { n });
+                head.act.setAttribute('aria-label', fmt('Show {n} notes', { n }));
+                head.act.setAttribute('aria-expanded', 'false');
+            } else if (deck && open && i === 0 && !grouped) {
+                head.act.hidden = false;
+                head.act.textContent = tr('chat.relay.show_less', 'Show less');
+                head.act.removeAttribute('aria-label');
+                head.act.setAttribute('aria-expanded', 'true');
+            } else head.act.hidden = true;
+            // His words in tucked cards: the blue mark after the excerpt, on the closed front card.
+            const oldMark = el.querySelector(':scope > .chat-relay-words-inside');
             if (stack && quoted) {
                 const label = quoted === 1 ? tr('chat.relay.earlier_words_one', 'Your words in 1 earlier note')
                     : fmt('Your words in {n} earlier notes', { n: quoted });
                 if (oldMark) oldMark.textContent = label;
-                else {
-                    const anchor = noteMember ? el.querySelector(':scope > .chat-relay-excerpt')
-                        : el.querySelector?.(':scope > .chat-live-summary-button');
-                    if (anchor) anchor.after(node('div', 'chat-relay-words-inside', label));
-                    else el.append(node('div', 'chat-relay-words-inside', label));
-                }
+                else el.querySelector(':scope > .chat-relay-excerpt').after(node('div', 'chat-relay-words-inside', label));
             } else oldMark?.remove();
+            const raw = el.dataset.raw === '1';
+            more.textContent = raw ? tr('chat.relay.less', 'less') : tr('chat.relay.more', 'more');
+            more.setAttribute('aria-expanded', String(raw));
+            more.setAttribute('aria-label', raw ? fmt('Collapse note from {name}', { name: note.name })
+                : fmt(note.quoted ? 'Read full note and quoted words from {name}' : 'Read full note from {name}', { name: note.name }));
         });
-        changed = syncHead(run, open, { relayOnly, atTopEdge }, claimed) || changed;
-        // A focus whose control or card left the view (an older member became the column's first card, a card tucked,
+        changed = syncHead(run, open, claimed) || changed;
+        // A focus whose control or card left the view (an older note became the column's first card, a card tucked,
         // the head went) follows the deck's one control, so the keyboard reader is not dropped on the page.
         const now = doc?.activeElement;
         if (held && (now === active || !now || now === doc.body)
@@ -441,7 +318,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     function takeFocus(control, card) {
         if (grouped && !present()) return;
         const shown = (el) => Boolean(el?.isConnected && !el.hidden && el.getClientRects?.().length);
-        const to = [control, isNote(card) ? card.__relayNote.more : null, card].find(shown);
+        const to = [control, card.__relayNote.more, card].find(shown);
         if (to && to === card && !(card.tabIndex >= 0)) card.tabIndex = -1;
         to?.focus({ preventScroll: true });
     }
@@ -469,7 +346,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     // `claimed`: the heads a reconcile already gave a group, so a run that split keeps one head and the other half gets
     // its own; heads no group claimed go at the reconcile's end. A lone paint (a press) removes its own group's head.
     // Groups that join keep the head the keyboard is on.
-    function syncHead(run, open, { relayOnly, atTopEdge }, claimed) {
+    function syncHead(run, open, claimed) {
         const n = run.length, owned = run.map((el) => el.__deckHead).filter((h) => h && !claimed?.has(h));
         let head = owned.find((h) => h === doc?.activeElement) || owned[0] || null;
         if (!(grouped && n > 1 && open)) {
@@ -485,8 +362,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         head.__deckRun = run;
         for (const el of run) el.__deckHead = head;
         if (head.parentElement !== run[0]) { run[0].prepend(head); changed = true; }
-        const count = relayOnly ? fmt('{n} notes', { n }) : atTopEdge ? fmt('{n}+ updates', { n }) : fmt('{n} updates', { n });
-        const span = range(run);
+        const count = fmt('{n} notes', { n }), span = range(run);
         const key = `${count}|${span}`;
         if (head.__key !== key) {
             head.__key = key;
@@ -494,7 +370,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             countLabel.textContent = count;
             separator.hidden = rangeLabel.hidden = !span;
             rangeLabel.textContent = span;
-            const first = memberWhen(run[0]), last = memberWhen(run[n - 1]);
+            const first = run[0].__relayNote.note.when, last = run[n - 1].__relayNote.note.when;
             head.title = first && last && first !== last ? `${first} – ${last}` : (last || first || '');
             head.setAttribute('aria-label', fmt('Collapse {group}', { group: span ? `${count}, ${span}` : count }));
             changed = true;
@@ -554,11 +430,11 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     // the reader did not ask of this group (a press elsewhere), which never moves the room to the stack.
     function setOpen(run, open, { instant = false, auto = false, keep = null, also = null } = {}) {
         if (run.length < 2) return;
-        if (!open) for (const el of run) if (isNote(el) && el.dataset.raw === '1') el.__relayFoldedRaw = true;
+        if (!open) for (const el of run) if (el.dataset.raw === '1') el.__relayFoldedRaw = true;
         if (grouped && !instant) {
             // The press that asked for this also folds the groups open elsewhere: one gesture, one write, one clock.
             const folds = also || (auto ? [] : takePressFolds(run));
-            for (const other of folds) for (const el of other) if (isNote(el) && el.dataset.raw === '1') el.__relayFoldedRaw = true;
+            for (const other of folds) for (const el of other) if (el.dataset.raw === '1') el.__relayFoldedRaw = true;
             glide(run, open, { auto, keep, also: folds });
             return;
         }
@@ -725,8 +601,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         const changes = [{ run, open }, ...also.map((other) => ({ run: other, open: false }))];
         const paintAll = (stop) => {
             if (stop) settle();
-            const top = firstVisible();
-            for (const change of changes) paint(change.run, change.open, top);
+            for (const change of changes) paint(change.run, change.open);
             return true;
         };
         // A retained room can have a box while away. Its viewport owner already kept the reader's place.
@@ -735,7 +610,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             for (const change of changes) for (const el of change.run) delete el.__relayPlaced;
             return;
         }
-        const fronts = new Map();  // each member to its group's front card
+        const fronts = new Map();  // each note to its group's front card
         for (const change of changes) for (const el of change.run) fronts.set(el, change.run[change.run.length - 1]);
         const following = Boolean(reading?.()?.stick);
         const view = feed.getBoundingClientRect();
@@ -927,17 +802,15 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     }
 
     /* ---- the feed ------------------------------------------------------------------------------------------------ */
-    // Runs of consecutive notes and clean completed background cards in feed order: hidden, chrome, ephemeral, and
-    // typing rows are transparent, any other row ends a run. The presence of the owner's words never splits a run.
+    // Runs of consecutive notes in feed order: hidden, chrome, ephemeral, and typing rows are transparent, any other row
+    // ends a run. The presence of the owner's words never splits a run.
     function runs() {
         const out = [];
         let run = [];
         const flush = () => { if (run.length) out.push(run); run = []; };
         for (const el of [...feed.children]) {
             if (transparent(el)) continue;
-            if (isMember(el)) {
-                run.push(el);
-            } else flush();
+            if (isNote(el)) run.push(el); else flush();
         }
         flush();
         return out;
@@ -954,25 +827,22 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         if (destroyed) return;
         const arrived = [...fresh].filter((bubble) => bubble.parentElement === feed);
         fresh.clear();
-        const stale = [...feed.children].filter((el) => el.__bgDeckCard && !isBgCard(el));
         const active = runs();
-        // A group whose members all left the feed still leaves its head to release.
-        if (!active.length && !stale.length && !heads.size) { settled = true; return; }
+        // A group whose notes all left the feed still leaves its head to release.
+        if (!active.length && !heads.size) { settled = true; return; }
         // One note landing at the newest end of a room already drawn is an arrival; a history page is not.
         const live = settled && arrived.length === 1 && atNewest(arrived[0]) ? arrived[0] : null;
         settled = true;
         onDomWrite(() => {
             let changed = false;
-            const topVisible = firstVisible();
             const claimed = new Set();
-            for (const el of stale) changed = undressCard(el) || changed;
             for (const run of active) {
-                // A deck stays open while any member was open, or while a visible member (singleton or exposed
-                // front card/note being actively read or interacted with) would be tucked; Show less keeps it shut.
+                // A deck stays open while any note was open, or while a visible one (on its own, or an exposed front)
+                // being actively read or interacted with would be tucked; Show less keeps it shut.
                 const open = run.length > 1 && run.some((el, i) => el.__relayOpen
                     || ((!el.dataset.deck || (el.dataset.deck === 'closed' && el.dataset.deckTucked !== '1' && i < run.length - 1))
-                        && memberBusy(el)));
-                changed = paint(run, open, topVisible, claimed) || changed;
+                        && noteBusy(el)));
+                changed = paint(run, open, claimed) || changed;
             }
             for (const head of [...heads]) {
                 if (claimed.has(head)) continue;
@@ -1048,9 +918,9 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         if (selectionTouches(doc?.getSelection?.(), el)) return true;
         const active = doc?.activeElement;
         if (active && el.contains(active) && active.matches?.(FIELD_SELECTOR)) return true;
-        if (isNote(el) && el.dataset.raw === '1' && !el.__relayFoldedRaw) return true;
-        if (el.dataset?.expanded === '1') return true;
-        return [...(el.querySelectorAll?.('details[open], [aria-expanded="true"]:not(.chat-relay-act):not(.chat-deck-head)') || [])].some(drawnNow);
+        if (el.dataset.raw === '1' && !el.__relayFoldedRaw) return true;
+        return [...(el.querySelectorAll?.('details[open], [aria-expanded="true"]:not(.chat-relay-act):not(.chat-deck-head):not(.chat-earlier-line)') || [])]
+            .some(drawnNow);
     }
     function onPressStart(event) {
         letGo();
@@ -1060,11 +930,13 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         if (layer?.el?.contains(event.target)) return;
         if (feed.contains(event.target)) hold();
         // A drawn map (its rows, its list, its way back) and a Team door only navigate: their presses fold no group.
-        const members = !heads.size
-            || event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`) ? []
-            : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
-                .flatMap((head) => head.__deckRun);
-        if (members.length || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, row: feedRow(event.target) };
+        const other = beside();
+        const folds = (heads.size || other)
+            && !event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`);
+        const members = !folds ? [] : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
+            .flatMap((head) => head.__deckRun);
+        const lone = folds && other && !other.row.contains(event.target) ? other.row : null;
+        if (members.length || lone || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, lone, row: feedRow(event.target) };
     }
     const moved = (event, start) => Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8;
     // A press that becomes a scroll or a drag lets go, as does one whose button went up where the page did not hear it
@@ -1084,7 +956,6 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
     function takePressFolds(run) {
         const pending = pressFolds;
         pressFolds = null;
-        clearTimeout(foldTimer);
         // The click may insert a dated row and split a group before the fold. Follow its members, not the reused head.
         const current = new Set(pending?.members.map((el) => el.parentElement === feed ? el.__deckHead : null));
         return [...current].filter((head) => head?.isConnected && head.__deckRun[0].dataset.deck === 'open'
@@ -1102,7 +973,7 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         clearTimeout(letGoTimer);
         if (upFrame) doc.defaultView?.cancelAnimationFrame?.(upFrame);
         upFrame = 0;
-        if (started?.members.length && event.button === 0 && event.detail !== 0 && !moved(event, started)) {
+        if ((started?.members.length || started?.lone) && event.button === 0 && event.detail !== 0 && !moved(event, started)) {
             // The row pressed (held under the press while it glided), else the one the click reached.
             const row = started.row?.isConnected ? started.row : feedRow(event.composedPath().find((el) => el.parentElement === feed));
             // Read as the click is dispatched: a navigation its target makes (the waiting pill's landing) claims a new one.
@@ -1112,12 +983,13 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             // full native dispatch and its default focus/action finish before the viewport write moves the target.
             clearTimeout(foldTimer);
             foldTimer = setTimeout(() => {
-                const runs = takePressFolds([]);
+                const runs = takePressFolds([]), other = beside();
+                const lone = other?.row === started.lone && !protects(other.row) ? other : null;
                 // A room the press took off the screen (another page, a room over it) folds at once where it lies: the
                 // place it keeps for the reader's return and the focus of what is shown now stay as they are. A room a
                 // menu, a dialog or a layer covers keeps the group for what the press opened.
                 // A hidden window is not a navigation away from its room.
-                if (!runs.length || doc?.hidden) return;
+                if (!(runs.length || lone) || doc?.hidden) return;
                 const left = !roomPresent();
                 if (!left && (roomInert() || popupShown() || selected())) return;
                 // The view belongs to what the click placed: the row its navigation landed (the focus), else the rows in
@@ -1126,29 +998,36 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
                 const focused = navigated ? feedRow(doc?.activeElement) : null;
                 const tucking = new Set(runs.flatMap((group) => group.slice(0, -1)));
                 const keep = left ? null : focused && !tucking.has(focused) && shows(focused.getBoundingClientRect(), readBand()) ? focused
-                    : navigated ? steadyRow(runs) : row && !tucking.has(row) ? row : keepFor(runs[0]);
-                setOpen(runs[0], false, { auto: true, keep, also: runs.slice(1) });
+                    : navigated ? steadyRow(runs) : row && !tucking.has(row) ? row : runs.length ? keepFor(runs[0]) : null;
+                lone?.fold(keep);
+                if (runs.length) setOpen(runs[0], false, { auto: true, keep, also: runs.slice(1) });
             }, 0);
         }
         if (caught) letGoTimer = setTimeout(letGo, 0);  // after the click and the fold it owes
     }
     const dropPress = () => { press = null; letGo(); };
-    // Escape folds the group that holds the focus, else the one opened last; a field keeps its own Escape, and a menu, a
-    // dialog or a layer above the room takes the key first (read as the key went down, before they close). What keeps a
-    // group open against a press keeps it against Escape (a full note or another drawn disclosure in it, a field in
-    // use, a selection). A group the reader left (out of sight, the keyboard elsewhere) folds where it lies, and the
-    // view stays.
+    // Escape folds the group that holds the focus, else the message open beside the groups, else the group opened last; a
+    // field keeps its own Escape, and a menu, a dialog or a layer above the room takes the key first (read as the key
+    // went down, before they close). What keeps a group open against a press keeps it against Escape (a full note or
+    // another drawn disclosure in it, a field in use, a selection). A group the reader left (out of sight, the keyboard
+    // elsewhere) folds where it lies, and the view stays.
     function onKeyStart(event) {
-        if (event.key === 'Escape' && heads.size
+        if (event.key === 'Escape' && (heads.size || beside())
             && (!roomShown() || popupShown() || capsuleShown() || shellLayers()?.size() || selected())) ownedKeys.add(event);
     }
     function onKey(event) {
-        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || ownedKeys.has(event) || !heads.size || !roomShown()) return;
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || ownedKeys.has(event) || !(heads.size || beside()) || !roomShown()) return;
         const at = doc?.activeElement;
         if (at?.matches?.(FIELD_SELECTOR)) return;
-        const groups = openGroups();
+        const groups = openGroups(), other = beside(), own = groups.find((group) => holds(group, at));
+        if (other && !own) {
+            if (protects(other.row)) return;
+            event.preventDefault();
+            other.fold();
+            return;
+        }
         if (!groups.length) return;
-        const head = groups.find((group) => holds(group, at)) || groups.reduce((a, b) => (b.__openedAt > a.__openedAt ? b : a));
+        const head = own || groups.reduce((a, b) => (b.__openedAt > a.__openedAt ? b : a));
         const run = head.__deckRun;
         if (run.some(protects)) return;
         event.preventDefault();
@@ -1165,13 +1044,11 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
         doc.addEventListener('keydown', onKey);
     }
 
-    // A row inserted, removed, or changing its background-foldable or history-edge state changes the runs.
+    // A row inserted, removed, hidden or shown changes the runs.
     const watcher = typeof MutationObserver === 'function' ? new MutationObserver((records) => {
-        if (records.some((m) => m.target === feed || m.target?.parentElement === feed
-            || m.target?.parentElement?.classList?.contains?.('chat-load-older'))) schedule();
+        if (records.some((m) => m.target === feed || m.target?.parentElement === feed)) schedule();
     }) : null;
-    watcher?.observe(feed, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ['data-bg-foldable', 'data-portal', 'hidden'] });
+    watcher?.observe(feed, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
 
     return {
         /** `row` is the history row or live frame. `quoted` counts owner words for the blue mark; `hasPanel` can
@@ -1185,14 +1062,13 @@ export function createRelayDecks({ feed, chatId = 0, present = () => true, onDom
             schedule();
         },
         schedule,
-        /** A jump to a tucked member (or any line inside it) opens its deck first, so the landing node shows; else null.
+        /** A jump to a tucked note (or anything inside it) opens its deck first, so the landing node shows; else null.
          * A gesture under way ends first, where it is drawn, so every jump lands on rows at rest. */
         surface(target) {
             if (motions.size || pictureLayers.size) onDomWrite(() => { settle(); return true; });
-            const member = target?.closest?.('[data-deck-tucked="1"]')
-                || (target?.dataset?.deckTucked === '1' ? target : null);
-            if (!member || !member.__relayRun) return null;
-            setOpen(member.__relayRun, true, { instant: true });
+            const run = target?.closest?.('[data-deck-tucked="1"]')?.__relayRun;
+            if (!run) return null;
+            setOpen(run, true, { instant: true });
             return target;
         },
         destroy() {

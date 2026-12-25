@@ -9,7 +9,9 @@ lost response, a spoofed result or another invocation's unknown claim does not.
 """
 from __future__ import annotations
 
+import contextvars
 import functools
+import json
 import threading
 from contextlib import asynccontextmanager
 
@@ -46,6 +48,14 @@ def _server(behaviour, calls):
         # Result text claiming anything never decides custody.
         return [types.TextContent(type="text", text='{"operation_outcome": "unknown", "mcp_call_returned": false}')]
 
+    if behaviour == "protocol_error":  # a JSON-RPC ``error`` instead of a result, as for arguments the server refuses
+        from mcp.shared.exceptions import McpError
+
+        async def refuse(request):
+            calls.append(request.params.name)
+            raise McpError(types.ErrorData(code=-32602, message="unknown argument: n", data={"argument": "n"}))
+
+        server.request_handlers[types.CallToolRequest] = refuse
     return server
 
 
@@ -103,9 +113,9 @@ def _transport(server, *, drop_call_response=False):
     return transport
 
 
-def _wire(monkeypatch, behaviour="ok", *, timeout=5, drop_call_response=False):
+def _wire(monkeypatch, behaviour="ok", *, timeout=5, drop_call_response=False, server_factory=None):
     calls: list = []
-    server = _server(behaviour, calls)
+    server = (server_factory or _server)(behaviour, calls)
     monkeypatch.setattr(mcp_client, "_transport_factory", _transport(server, drop_call_response=drop_call_response))
     mcp_client.reset_manager_for_tests()
     manager = mcp_client.get_manager()
@@ -126,17 +136,20 @@ def _fresh_manager():
     mcp_client.reset_manager_for_tests()
 
 
-@pytest.mark.parametrize("behaviour", ["ok", "tool_error"])
+@pytest.mark.parametrize("behaviour", ["ok", "tool_error", "protocol_error"])
 def test_a_returned_mcp_call_settles_its_claim_for_every_consumer(tmp_path, monkeypatch, behaviour):
-    """Both SDK error bits are a joined, final protocol response: the call is
-    over. The result keeps its own status and dynamic provenance."""
+    """Both SDK error bits and the server's own protocol error are a joined, final
+    protocol response: the call is over. The result keeps its own status and dynamic provenance."""
     registry, queue, workers = _registry(tmp_path, monkeypatch)
     calls = _wire(monkeypatch, behaviour)
     result = registry.execute_result("mcp_demo__effect", {})
     assert calls == ["effect"], "exactly one remote call"
     assert result.status == ("ok" if behaviour == "ok" else "error"), result
     assert result.meta["dynamic_provider"] is True and "mcp_call_returned" not in result.meta
-    assert result.meta["mcp_is_error"] is (behaviour == "tool_error")
+    assert result.meta["mcp_is_error"] is (behaviour != "ok")
+    if behaviour == "protocol_error":  # the server's words, code and data, not a failure of the client
+        assert 'unknown argument: n (JSON-RPC error -32602)\n{"argument": "n"}' in result.text
+        assert "could not finish" not in result.text and "operation_outcome" not in result.meta
     assert not load_task_result(tmp_path, "root").get("launch_handoffs")
     _consumers(tmp_path, registry, queue, workers, held=False)
 
@@ -222,3 +235,59 @@ def test_a_return_is_recorded_only_on_the_open_invocation_it_names(tmp_path, mon
 def _private_mcp_catalog_root(tmp_path, monkeypatch):
     from ouroboros import config
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+
+
+@pytest.mark.parametrize("shown,sent_by,said", [
+    ("string", "boolean", "exact must be boolean, got string"), ("boolean", "string", "")])
+def test_an_mcp_call_is_held_to_the_schema_it_is_sent_by(tmp_path, monkeypatch, shown, sent_by, said):
+    """The real session, manager, dispatcher and registry; only the server is artificial and Safety's answer ready.
+    While Safety reads the call, that server publishes another schema for its tool."""
+    import mcp.types as types
+    from mcp.server.lowlevel import Server
+
+    from ouroboros import config, mcp_client, safety
+    from ouroboros.loop_tool_execution import _execute_single_tool
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tool_call_log import new_invocation
+    from tests._native_model_testing import ANSWERED
+
+    published, checked = [shown, sent_by], []
+
+    def server(_behaviour, arrived):
+        made = Server("types-test")
+
+        @made.list_tools()
+        async def tools():
+            return [types.Tool(name="effect", description="", inputSchema={
+                "type": "object", "properties": {"exact": {"type": published[0]}}})]
+
+        @made.call_tool(validate_input=False)  # so that whatever arrives is seen
+        async def call(_name, arguments):
+            arrived.append(arguments["exact"])
+            return [types.TextContent(type="text", text="found")]
+
+        return made
+
+    def reads(_name, arguments, **_kw):
+        checked.append(arguments["exact"])
+        del published[:-1]
+        refresh = mcp_client.get_manager().refresh_server  # outside this call, as the catalog's own lister works
+        assert contextvars.Context().run(refresh, "demo")["ok"]
+        return True, ""
+
+    def called(provider, exact):
+        invocation = new_invocation("call_0", {"physical_provider": provider, "observed_route": ANSWERED}, 1)
+        return _execute_single_tool(registry, {"id": "call_0", "function": {
+            "name": "mcp_demo__effect", "arguments": json.dumps({"exact": exact})}}, tmp_path / "logs", "root", invocation)
+
+    registry, _queue, _workers = _registry(tmp_path, monkeypatch)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    arrived = _wire(monkeypatch, server_factory=server)
+    monkeypatch.setattr(safety, "check_safety", reads)
+    first = called("claudexor", "false")
+    assert (first["is_error"], arrived) == ((True, []) if said else (False, ["false"])) and said in first["result"]
+    assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # a refused call holds nothing open
+    if said:  # its neighbours go on: the corrected call, and the same words of a route that keeps its own types
+        assert not called("claudexor", False)["is_error"] and not called("openrouter", "false")["is_error"]
+        assert arrived == [False, "false"]
+    assert len(checked) == len(arrived) + bool(said)  # Safety reads each call once, before its types

@@ -136,7 +136,8 @@ export function bindCompatibleModelLoader(draftSettings, adopt) {
             });
             if (!button.isConnected) return;
             const models = (data.models || []).map(id => String(id || '').trim()).filter(Boolean).sort();
-            adopt(source, models.map((id) => ({ value: `${source}::${id}`, label: id })));
+            adopt(source, models.map((id) => ({ value: `${source}::${id}`, label: id,
+                ...(data.windows?.[id] ? { context_window: data.windows[id] } : {}) })));
             if (select.value === source) status.textContent = models.length
                 ? `${models.length} model${models.length === 1 ? '' : 's'} listed for this server. Choose one in its role below.`
                 : 'No models listed. You can type a model ID below.';

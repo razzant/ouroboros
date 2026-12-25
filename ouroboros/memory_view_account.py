@@ -15,16 +15,19 @@ cited one's are inside the version cited or reported as later changes. Reporting
 the account with its cited versions for omissions; a later correction may still name an old omission,
 and leaving out what a cited version says is my own choice. Mere correction or re-selection of an old
 account does not update its frozen edges. The host reports these facts, draft decisions, folds and
-gaps; it never rewrites meaning.
+gaps; it never rewrites meaning. On a window too tight for the whole view an account stands by its first
+sentence, with my human's quotes, these changes, what it tells in count and its address, and goes no lower
+(``memory_view_telling.keeps_lead``).
 
 Only facts of the records, never a reason to read them. Nothing here reads a file.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from ouroboros import memory_inventory
+from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_store import ChronicleStore, draft_signer, source_time_span
+from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.memory_view_legacy import indented
 
 
@@ -119,9 +122,25 @@ def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
     return lines
 
 
+def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """My human's whole quotes that stay beside a record from what it took out of view, never copied: its
+    ``metadata.told.kept`` (``memory_coverage.owner_words``) names each by record and place. An account's are on the
+    selection that shows it, for a telling over it too: that choice may be later than the telling's own list."""
+    if record.get("kind") == "account":
+        chosen = store.interpret([record], sources=False)[0]["selection"] or {}
+        record = (store.get(chosen["id"]) if chosen.get("shown") else None) or {}
+    told = (record.get("metadata") or {}).get("told") or {}
+    refs = [*told.get("kept", ()), *(quote["kept"] for ref in (record.get("over") or {}).get("tellings", ()) if ref.get("kind") == "account"
+                                     for quote in kept_quotes(store, store.get(ref["id"]) or {}))]
+    found = {chat_chain.address_text(quote["address"]): {**quote, "speaker": "human", "kept": [ident, n]}  # Light's may be an object
+             for ident, n in refs for quote in ((store.get(ident) or {}).get("quotes") or ())[n:n + 1]}  # none on a journal gap
+    own = {(chat_chain.address_text(quote["address"]), quote["text"]) for quote in record.get("quotes") or ()}
+    return [quote for address, quote in found.items() if address not in told.get("named", ()) and (address, quote["text"]) not in own]
+
+
 def quote_line(quote: Mapping[str, Any]) -> str:
-    """A verified quote under a page's, part's or account's words: who spoke, the row's address, the words."""
-    return f"- quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
+    """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where, the words."""
+    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}): {quote.get('text')}"
 
 
 def page_quotes(entry, gone=(), *, short=False):
@@ -136,17 +155,31 @@ def page_quote_lines(entry, gone=(), *, short=False):
     return [quote_line(quote) for _, quote in page_quotes(entry, gone, short=short)]
 
 
-def story_quote_rows(snapshot):
-    """Already-carried human words, individually addressable on the owner's stage of the floor."""
-    if "_story_quotes" not in snapshot.__dict__:
-        from ouroboros.memory_view_telling import kept_whole  # that module reads this one's source lines
+def said_at(quote):
+    """When the row a quote names was said, by the time its address carries: UTC where that names no offset, as every
+    period reads it, and "" where it cannot be read."""
+    try:
+        moment = parse_deadline_ts(chat_chain._normalized(quote.get("address"))["ts"])
+    except ValueError:
+        moment = None
+    return moment.isoformat() if moment else ""
 
-        story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
-        snapshot.__dict__["_story_quotes"] = {
-            f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True}
-            for entry in story if entry.get("kind") not in ("legacy", "account") and not kept_whole(entry)
-            and not entry.get("told_by")  # an account's quotes, and those of my telling across conversations, stay
-            for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"}
+
+def story_quote_rows(snapshot):
+    """Already-carried human words, individually addressable on the owner's stage of the floor, each at its own ``place``:
+    when its row was said (``said_at``, unknown first), its record's sequence, its index there; never the age of the record
+    that carries it. A rule that must outlast has its own places (a mark, a selected account, a telling across
+    conversations), and only the row's own time guarantees that among them his later word never goes before his earlier one."""
+    if "_story_quotes" not in snapshot.__dict__:
+        from ouroboros.memory_view_telling import keeps_lead  # that module reads this one's source lines
+
+        rows = {f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True,
+                                             "place": [said_at(q), entry.get("floor_order", (0, 0))[1], n]}
+                for entry in snapshot.story if entry.get("kind") != "legacy" and not entry.get("told_by")
+                for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"
+                # What an account or my telling across conversations quotes itself stays; what it only kept yields.
+                and (q.get("kept") or not keeps_lead(entry))}
+        snapshot.__dict__["_story_quotes"] = dict(sorted(rows.items(), key=lambda item: item[1]["place"]))
     return snapshot.__dict__["_story_quotes"]
 
 
@@ -164,15 +197,60 @@ def _told_fix_lines(entry: Mapping[str, Any]) -> List[str]:
     return lines
 
 
-def account_lines(entry: Mapping[str, Any]) -> List[str]:
-    """My words and kept quotes, a bounded composition pointer, then my changes of what it tells and of its sources."""
+def without_acceptances(entry: Mapping[str, Any]) -> Tuple[Dict[str, Any], int]:
+    """``(the entry without my later acceptances of drafts under it, how many those are)``."""
+    sources, accepted = [], set()
+    for src in entry.get("sources") or ():
+        nested, direct = src.get("nested_changes") or (), src.get("status") == "draft" and src.get("status_now") == "accepted"
+        accepted |= {change["event"]["id"] for change in nested if change["event"].get("accepted")}
+        accepted |= {src.get("acceptance_id") or src["id"]} if direct else set()
+        sources.append({**src, "nested_changes": [change for change in nested if not change["event"].get("accepted")],
+                        **({"status_now": "draft"} if direct else {})})
+    return {**entry, "sources": sources}, len(accepted)
+
+
+def change_lines(entry: Mapping[str, Any], *, short: bool = False) -> List[str]:
+    """What changed under an account or a telling since it froze the records it stands on, beside its words, which are
+    never rewritten: my changes of what an account tells, then of its sources (a telling's held records). ``short``,
+    beside its first sentence: an acceptance changes no word, so there all of them are one count with their reader. []
+    for any other entry and where nothing changed."""
+    if entry.get("kind") not in ("account", "telling"):
+        return []
+    entry, accepted = without_acceptances(entry) if short else (entry, 0)
+    return [*_told_fix_lines(entry), *_source_lines(entry, entry["kind"]), *([
+        f"- {accepted} later acceptance{'' if accepted == 1 else 's'} of drafts under it, its text unchanged; "
+        f"memory_read(node_id='{entry['id']}') names each"] if accepted else ())]
+
+
+def account_lines(entry: Mapping[str, Any], gone=()) -> List[str]:
+    """My words and quotes, a bounded composition pointer, then my changes of what it tells and of its sources."""
     count = len(entry.get("sources") or ())
-    return [indented(entry["text"]), *map(quote_line, entry.get("quotes") or ()),
+    return [indented(entry["text"]), *page_quote_lines(entry, gone),
             f"- written {entry.get('written') or 'date not recorded'} by me ({entry.get('signer')}) from {count} "
             f"source{'' if count == 1 else 's'}; their rows span the period above, not every event in it",
             f"- exact composition, source versions and selections: memory_read(node_id='{entry['id']}'); "
-            f"shown by selection {entry['selection']}",
-            *_told_fix_lines(entry), *_source_lines(entry)]
+            f"shown by selection {entry['selection']}", *change_lines(entry)]
+
+
+def told_lines(account_id: str, children: Mapping[str, List[Dict[str, Any]]]) -> List[str]:
+    """One count and period over the selected records, nested selections included; exact IDs stay in the reader.
+
+    ``children``: the told records by their teller, indexed once per render (``render_story``)."""
+    records, pending = [], [account_id]
+    while pending:
+        for item in children.get(pending.pop(), ()):
+            records.append(item)
+            pending.append(item["id"])
+    if not records:
+        return []
+    spans = [item.get("source_period") or {} for item in records]
+    span = source_time_span([s[key] for s in spans for key in ("start", "end") if s.get(key)],
+                            incomplete=any(not s or s.get("incomplete") for s in spans))
+    bases = {basis for item in records for basis in item.get("period_bases") or (item.get("period_basis"),)}
+    named = [words for basis, words in (("block", "block periods"), ("stated", "periods their sources state")) if basis in bases]
+    basis = f" (includes {' and '.join(named)})" if named else ""
+    return [f"- {len(records)} story records told through this account (including nested selections); "
+            f"{memory_inventory.period_text(span)}{basis}; exact records and selections in the composition reader"]
 
 
 def accounts_line(status: Mapping[str, Any]) -> str:
@@ -206,10 +284,12 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
         entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account across rooms",
                         "period": period_text(period), "source_period": period.span, "period_basis": period.source,
                         "period_bases": list(period.bases or (period.source,)),
-                        "first": period.first, "revision": record["revision"],
-                        "text": str(record.get("current_text") or ""), "status": "",
+                        "first": period.first, "floor_order": [period.last, record["sequence"]],
+                        "revision": record["revision"], "text": str(record.get("current_text") or ""), "status": "",
+                        **({"own_chars": len(str(record.get("text") or ""))} if record.get("corrections") else {}),
+                        **{key: rule for key, rule in (record.get("metadata") or {}).items() if key == "lead_rule"},
                         "signer": draft_signer(record.get("author")), "stamp": "", "fixes": [],
-                        "quotes": list(record.get("quotes") or ()),
+                        "quotes": [*(record.get("quotes") or ()), *kept_quotes(store, record)],
                         "written": _date(record.get("ts")), "sources": sources, "replaces": list(selection.get("replaces") or ()),
                         "selection": selection.get("id"), "selection_sequence": selection["sequence"],
                         "sequence": record["sequence"]})

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ouroboros.utils import utc_now_iso
-from ouroboros.store import StoreError
+from ouroboros.utils import one_line, utc_now_iso
+from ouroboros.store import StoreError, open_store
+
+log = logging.getLogger(__name__)
 
 DELIVERY_VERSION = 1
 _FIELDS = frozenset({
@@ -127,6 +131,43 @@ def _verified_task(data_dir: Path, skill: str, origin: dict[str, str]) -> tuple[
     return task_id, provenance, focus
 
 
+def _letter_owed(root: Path, skill: str, payload: dict[str, Any], chat: int) -> dict[str, Any]:
+    """What a message that did not arrive owes the work that sent it, as its row of ``obligations.SENT_NOTES``; ``{}``, and
+    a line in the log, when that work's own dispatch records hold no call of this skill. What cannot be read now raises,
+    and the report comes again. The letter names the conversation by its ids alone: a place may read it. ``line``: its name
+    for my human (``steering._refusal_line``), and the cause, quoted, so that no word of a provider is ever read as a code
+    of the Host's own table. ``quiet``, mail alone: a reaction, or a Panic that stands or held the last restore."""
+    from ouroboros.dialogue_provenance import RoomLabelResolver, _detail_words, reaction_fact
+    from ouroboros.extension_surface_names import extension_name_prefix
+    from ouroboros.installation_stop import held_input, installation_panic
+    from ouroboros.promotion_intent import sender_name
+    from ouroboros.tool_call_log import dispatch_times
+
+    sender, unknown = payload["origin"]["task_id"], payload["state"] == "uncertain"
+    if not (calls := list(islice(dispatch_times(root, sender, extension_name_prefix(skill)), 2))):
+        log.warning("%s: no call of it by %s is on record, so nobody hears that its message did not arrive", skill, sender)
+        return {}
+    now, quote = utc_now_iso(), json.JSONEncoder(ensure_ascii=False).encode
+    facts = {key: value for key, value in payload["message"].items() if key not in {"answered", "error"}}
+    error, words, details, name = (one_line(part) for part in (
+        payload["message"].get("error"), payload["text"], _detail_words(facts, "; "),
+        RoomLabelResolver(root).label({"chat_id": chat, "transport": payload}).partition(" [chat_id=")[0]))
+    thread = f', thread {payload["thread_id"]}' if payload["thread_id"] not in ("", "0") else ""  # "0" is none
+    address = one_line(f'{payload["provider"]} {payload["conversation_id"]}{thread}')
+    queued = f", queued {calls[0][:16].replace('T', ' ')} UTC," if len(calls) == 1 else ""
+    about = f"essage from {sender_name(root, sender)} to {address}{queued}"
+    why = f"{skill} reported {quote(error[:200]) if error else 'no cause'} at {now[:16].replace('T', ' ')} UTC"
+    said = (f' It said: {quote(payload["text"])}' if words else " It had no words.") + (
+        f" Its recorded facts: {quote(details)}" if details else "")
+    first = words if len(words) <= 60 else words[:60].rsplit(" ", 1)[0] + "…"
+    return {"teller": sender, "target": sender, "ts": now, "letter": (
+                f"The program cannot tell whether the m{about} arrived: {why}. Read that conversation before repeating it."
+                if unknown else f"M{about} was not delivered: {why}.") + said,
+            "quiet": bool(reaction_fact(facts) or installation_panic(root) or held_input(root)),
+            "line": {"chat": chat, "whom": name, "status": "unconfirmed" if unknown else "failed",
+                     "said": f': "{first}"' if words else "", "reason": quote(error[:200]) if error and not unknown else ""}}
+
+
 class PresenceDeliveryRecorder:
     """One Host context's disposable projection over canonical chat history.
 
@@ -171,10 +212,37 @@ class PresenceDeliveryRecorder:
         return index
 
     def record(self, skill: str, value: Any) -> dict[str, Any]:
+        """A message whose tool had answered before its bad end was known (``message.answered``, a literal ``true``) also owes
+        its sender a letter, saved with the receipt. While that waits, its event leaves last, after the lock: one that
+        fails raises, and the report comes again."""
         payload = validate_delivery(value)
+        origin, answered = payload["origin"], payload["message"].get("answered") is True
+        owes = answered and payload["state"] in {"failed", "uncertain"} and origin["kind"] == "tool" and origin.get("task_id")
+        token = _client_id(_key(skill, payload)[:3]) if owes else ""
+        recorded = self._record(skill, payload, token)
+        if token:
+            from ouroboros.obligations import SENT_NOTES
+            with open_store(self.data_dir, write=False) as txn:
+                debt = txn.get_row(SENT_NOTES, token)
+            if debt:
+                from supervisor.workers import get_event_q
+                get_event_q(create=False).put({"type": "message_undelivered", "token": token, "debt": debt})
+        return recorded
+
+    def _record(self, skill: str, payload: dict[str, Any], token: str) -> dict[str, Any]:
+        from ouroboros import obligations
+        from ouroboros.presence_bindings import conversation_key as presence_conversation_key
+        from ouroboros.presence_runner import presence_chat_id
+
         key = _key(skill, payload)
         digest = hashlib.sha256(_canonical(payload)).hexdigest()
         client_id = _client_id(key)
+        conversation_key = presence_conversation_key(*(payload[key] for key in (
+            "provider", "account_id", "conversation_id", "thread_id",
+        )))
+        chat_id = presence_chat_id(conversation_key)
+        # a receipt this process holds has its letter, or needs none
+        owed = _letter_owed(self.data_dir, skill, payload, chat_id) if token and key not in (self._index or {}) else {}
         with self._lock:
             if self._index is None:
                 self._index, self._checked = {}, set()
@@ -190,14 +258,9 @@ class PresenceDeliveryRecorder:
                 return {"ok": True, "recorded": True, "duplicate": True,
                         "history_coverage": "gapped" if self._history_gapped else "indexed"}
 
-            from ouroboros.presence_bindings import conversation_key as presence_conversation_key
-            from ouroboros.presence_runner import _stable_numeric_id
             from supervisor.message_bus import log_chat
 
             task_id, provenance, focus = _verified_task(self.data_dir, skill, payload["origin"])
-            conversation_key = presence_conversation_key(*(payload[key] for key in (
-                "provider", "account_id", "conversation_id", "thread_id",
-            )))
             delivery = {
                 "schema_version": DELIVERY_VERSION, "skill": skill,
                 **{key: payload[key] for key in ("delivery_id", "part_id", "state")},
@@ -214,11 +277,13 @@ class PresenceDeliveryRecorder:
             sends_as = (focus.get("identity") or {}).get("sends_as")
             if sends_as:
                 transport.update(sends_as=dict(sends_as), sends_as_owner=bool(focus.get("identity_owner")))
+            if owed:  # saved before the history row: a stop in between loses nothing, the next start hands it over
+                obligations.add(self.data_dir, obligations.SENT_NOTES, token, owed)
             try:
                 # log_chat owns the append/rotation lock; never acquire it here.
                 log_chat(
                     "out" if payload["state"] in {"delivered", "accepted"} else "system",
-                    _stable_numeric_id("presence-conversation", conversation_key), 0,
+                    chat_id, 0,
                     payload["text"], fmt=payload["format"], source=f"skill:{skill}",
                     client_message_id=client_id,
                     transport=transport, task_id=task_id, record_type="presence_delivery",

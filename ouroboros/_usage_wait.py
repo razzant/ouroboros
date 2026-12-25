@@ -46,55 +46,31 @@ def presend_wait_generation() -> int:
         return _PRESEND_WAIT_GENERATION
 
 
-def direct_accounting_wait_bound(owner):
-    """A running direct turn's local accounting allowance, not a lifetime for its transport."""
-    from ouroboros.config import get_task_idle_timeout_sec
-
-    return float(get_task_idle_timeout_sec()) if owner is not None and owner.task.get("_is_direct_chat") else None
-
-
 class _PresendWait:
-    """One caller's local admission episode. Nothing here repeats a provider or tool body."""
+    """One caller's local admission episode. Nothing here repeats a provider or tool body.
 
-    def __init__(self, check=True, *, before_task_start=False, controls=None, model_submission=False):
+    A turn's origin sets no window of its own: its Stop, Pause, deadline and execution ceiling end the wait."""
+
+    def __init__(self, check=True, *, before_task_start=False, controls=None):
         from ouroboros.model_wait import current_model_wait, dispatch_deadline_remaining_sec
 
         self.check = check
         self.before_task_start = before_task_start
         self.controls = controls  # a caller context whose bounds this wait's own control check reads
-        self.model_submission = model_submission
         self.owner = current_model_wait()
         self.owned = self.owner is not None or dispatch_deadline_remaining_sec() is not None
-        self.interactive_bound = None if before_task_start else direct_accounting_wait_bound(self.owner)
         self.started = time.monotonic()
         self.episode_id = uuid.uuid4().hex
         self.entered = False
 
-    def _require_interactive_time(self, elapsed, *, reentry=False):
-        if self.interactive_bound is not None and elapsed >= self.interactive_bound:
-            if reentry:
-                self._check_wait_controls(reentry=True)
-            from ouroboros.llm_attempt import PhysicalDispatchInterrupted, _PhysicalSendNotStarted
-
-            # Only the local submission loop still owns a marked attempt whose sender has not been handed off.
-            refusal = _PhysicalSendNotStarted if self.model_submission else PhysicalDispatchInterrupted
-            raise refusal("accounting_wait_expired")
-
-    def check_reentry(self):
-        # A probe that would now succeed must not skip the bound crossed during the outside sleep.
-        if self.entered and self.interactive_bound is not None:
-            self._require_interactive_time(time.monotonic() - self.started, reentry=True)
-
-    def _check_wait_controls(self, *, reentry=False):
+    def _check_wait_controls(self):
         from ouroboros.store import StoreBusy, admission_acquisition
 
         # Controls must be checked even while the storage they usually inspect is busy.
         # A positive local control wins; a transient probe gap retains this same wait.
         try:
             with admission_acquisition():
-                if reentry and caller_left():
-                    raise asyncio.CancelledError()
-                if self.check or (reentry and self.controls is None):
+                if self.check:
                     _check()
                 elif self.owner is not None:
                     from ouroboros.model_wait import dispatch_control_reason
@@ -117,9 +93,7 @@ class _PresendWait:
         if not contention or getattr(error, "rollback_confirmed", None) is False or _CLEANUP.get():
             raise error
         self._check_wait_controls()
-        elapsed = time.monotonic() - self.started
-        self._require_interactive_time(elapsed)
-        if not self.owned and elapsed >= USAGE_LOCK_TIMEOUT_SEC:
+        if not self.owned and time.monotonic() - self.started >= USAGE_LOCK_TIMEOUT_SEC:
             raise error
         if not self.entered:
             self.entered = True
@@ -132,31 +106,27 @@ class _PresendWait:
             _hold(self.owner, "ended", self.started, self.episode_id, **({} if ended_at is None else {"ended_at": ended_at}))
 
 
-def retry_presend(function, *, check=True, before_task_start=False, controls=None, model_submission=False,
-                  defer_wait_close=None):
+def retry_presend(function, *, check=True, before_task_start=False, controls=None, defer_wait_close=None):
     """Retry only a supplied unsent preparation/transaction AFTER it unwound its locks.
 
     The caller must keep invocation identity outside the callback and must stop using
     this helper once it has submitted an executor. In particular, never wrap send(),
     mark_dispatched's physical claim, or an arbitrary tool handler.
     ``before_task_start`` is a task's own unpaid preparation before its body runs (owner
-    2026-10-21, A: an unstarted message waits for storage and starts once): no direct-turn
-    idle window ends it; Stop, Panic, deadlines and the execution ceiling still do. A readable
-    accepted Pause ends preparation before the body, for its existing zero-dispatch park.
+    2026-10-21, A: an unstarted message waits for storage and starts once): Stop, Panic, deadlines
+    and the execution ceiling end it, as they end every owned wait here. A readable accepted Pause
+    ends preparation before the body, for its existing zero-dispatch park.
     ``controls``: the context whose bounds the waits' own control checks read (a nested start's caller); the
     function, its locks and this loop stay in the current one.
-    ``model_submission`` is only for handing a marked attempt to its executor; the wait's own expiry proves no handoff.
     ``defer_wait_close`` is the caller's effect-boundary ExitStack: capture elapsed wait here, but publish its paired
     end after the caller leaves that boundary. A synchronous diagnostic append cannot delay an admitted effect.
     """
     from ouroboros.store import admission_acquisition
     from ouroboros import queue_observation
 
-    episode = _PresendWait(check, before_task_start=before_task_start, controls=controls,
-                           model_submission=model_submission)
+    episode = _PresendWait(check, before_task_start=before_task_start, controls=controls)
     try:
         while True:
-            episode.check_reentry()
             try:
                 with admission_acquisition():
                     if check:
@@ -176,14 +146,13 @@ def retry_presend(function, *, check=True, before_task_start=False, controls=Non
             episode.close()
 
 
-async def retry_presend_async(function, *, check=True, model_submission=False):
+async def retry_presend_async(function, *, check=True):
     """A nonblocking local submission on THIS loop; only its outside wait yields."""
     from ouroboros.store import admission_acquisition
 
-    episode = _PresendWait(check, model_submission=model_submission)
+    episode = _PresendWait(check)
     try:
         while True:
-            episode.check_reentry()
             try:
                 with admission_acquisition():
                     if check:
@@ -260,6 +229,18 @@ def bounded_cleanup():
         yield
     finally:
         _CLEANUP.reset(token)
+
+
+def once_more(step):
+    """A paid answer's own bookkeeping, tried once more after any failure: the answer cannot be asked for again, and what
+    a caller falls back to cannot carry the bill. ``step`` keeps the values already computed, and the row decides what
+    the second try finds: a write that landed unseen returns as stored, a rolled-back one is written now, another
+    receipt that won still refuses. The second failure is the caller's."""
+    try:
+        return step()
+    except Exception as exc:
+        log.warning("The money store failed after a paid answer (%s); trying once more", type(exc).__name__)
+        return step()
 
 
 def transition_acquisition(state, check=None):
@@ -475,8 +456,7 @@ def model_send(reservation, send, *, settle_late=None):
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-send")
     abandoned = False
     try:
-        future = retry_presend(lambda: submit_model(reservation, executor.submit, owned if abandonable else send),
-                               model_submission=True)
+        future = retry_presend(lambda: submit_model(reservation, executor.submit, owned if abandonable else send))
         if not abandonable:
             return future.result()
         while True:
@@ -643,8 +623,7 @@ async def model_send_async(reservation, complete, *, retain_on_cancel, retain_on
 
     try:
         future = await retry_presend_async(
-            lambda: submit_model(reservation, lambda run, fn: run(asyncio.create_task, fn()), invoke),
-            model_submission=True)
+            lambda: submit_model(reservation, lambda run, fn: run(asyncio.create_task, fn()), invoke))
     except BaseException as exc:
         exc.model_sender_not_started = True
         raise

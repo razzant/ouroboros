@@ -537,7 +537,7 @@ def submitted_fields_line(target: Mapping) -> str:
     return f"[Host record: submitted fields (JSON): {json.dumps(values, ensure_ascii=False)}; independently entered fields: {recorded}]"
 
 
-def submission_evidence_lines(row: Mapping, *, opening: bool = False) -> list[str]:
+def submission_evidence_lines(row: Mapping, *, opening: bool = False, reply_sources: set | None = None) -> list[str]:
     """Files, submitted fields and the bound Reply beside the answer. A later quiz without a separate card view
     shows its retained question and choice here, under the card's address, without another source read."""
     from ouroboros.chat_uploads import retained_attachments_note
@@ -553,6 +553,10 @@ def submission_evidence_lines(row: Mapping, *, opening: bool = False) -> list[st
             lines += [f"Recorded card ({address}):", text]
     if quote := program_reply_text(target):
         lines.append(quote)
+    if reply_sources is not None:
+        from ouroboros.peer_letter_reply import continuation_source
+
+        lines.extend(continuation_source(target, reply_sources))
     return lines
 
 

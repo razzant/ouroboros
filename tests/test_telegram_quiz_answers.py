@@ -222,7 +222,7 @@ def test_settled_quiz_drops_only_required_wait_copy(tmp_path, monkeypatch, requi
     assert _LAST_CLIENT[-1].edits[0][3] == []
 
 
-@pytest.mark.parametrize("answer_text", ["Use mysql instead", "2", "The command is /panic"])
+@pytest.mark.parametrize("answer_text", ["Use mysql instead", "2", "The command is /panic", "/home/me/data", "/status page"])
 def test_reply_to_the_card_is_the_owners_own_answer(tmp_path, monkeypatch, answer_text):
     plugin = _load_plugin()
     api = _send_card(plugin, tmp_path, monkeypatch)

@@ -170,7 +170,7 @@ def test_a_terminal_names_every_failure_of_a_round_that_met_a_content_refusal():
     usage = {"llm_call_refs": [{"llm_call_id": "z", "round": 3, "model": "primary/model", "failure_code": "quota_exhausted"},
                                *rows], ROUND_REFUSALS_KEY: [{"llm_call_id": "b", "round": 4}, {"llm_call_id": "d", "round": 4}],
              "_last_llm_error_kind": "content_filter", "_last_llm_error": "x"}
-    flags = dict(is_context_overflow=False, waited_sec=300.0, interactive=True, is_deadline_exhausted=False)
+    flags = dict(is_context_overflow=False, waited_sec=300.0, is_deadline_exhausted=False)
     met = (" This round's failed asks: a request that never reached the provider on primary/model once; "
            f"{_FAILURE_KIND_WORDS['content_filter']} on spare/opus 2 times; a quota or billing refusal on spare/fable once.")
     outage = provider_terminal_fallback_text(usage, round_idx=4, is_transport_wait=True, wait_cause="transport_unavailable", **flags)

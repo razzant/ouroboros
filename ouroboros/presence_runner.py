@@ -721,7 +721,7 @@ def _previous_turn_source_view(drive_root: Path, pointer: dict[str, Any]) -> dic
 
 def _write_previous_turn(drive_root: Path, conversation_key: str, task_id: str, *, outcome: str, message: str,
                          sends: Sequence[str], work_ref: str, finished_at: str, delivery: str,
-                         finish_note: str = "", lent_at: str = "", continuing: bool = False,
+                         finish_note: str = "", lent_at: str = "", continuing: bool = False, returned: bool = False,
                          strict: bool = False, actions: Sequence[Mapping[str, Any]] = ()) -> None:
     """Best effort: the pointer is a projection, and a turn that already answered is not failed over it.
 
@@ -738,6 +738,7 @@ def _write_previous_turn(drive_root: Path, conversation_key: str, task_id: str, 
         "transport_sends": [text for text in sends if text], "work_ref": work_ref,
         **({"transport_actions": [dict(action) for action in actions]} if actions else {}),
         "finished_at": finished_at, "delivery": delivery, **({"continuing": True} if continuing else {}),
+        **({"returned": True} if returned else {}),
     }
     try:
         gate = _configured_gate(Path(drive_root))
@@ -763,16 +764,18 @@ def _write_previous_turn(drive_root: Path, conversation_key: str, task_id: str, 
 
 
 def record_continuing_turn(drive_root: Path, conversation_key: str, task_id: str, *, outcome: str, message: str,
-                           work_ref: str, lent_at: str) -> None:
-    """Record an open author without replacing a turn that ran since its first yield.
+                           work_ref: str, lent_at: str, returned: bool = False) -> None:
+    """Record an open author without replacing a turn that ran since its first yield (``returned``: a stop cut it
+    and it comes back, it yielded nothing itself).
 
     Raises when the projection cannot be written and read back: such an author keeps its
     conversation, since a successor would otherwise run without seeing it is still open.
     """
-    _write_previous_turn(drive_root, conversation_key, task_id, outcome=outcome, message=message, sends=[],
-                         actions=_turn_actions(_live_task_rows(drive_root, task_id, conversation_key), same_generation=True),
-                         work_ref=work_ref, finished_at=lent_at, delivery="unknown", continuing=True, strict=True,
-                         lent_at=_first_lent_at(load_task_result(drive_root, task_id) or {}) or lent_at)
+    rows = _live_task_rows(drive_root, task_id, conversation_key)
+    _write_previous_turn(drive_root, conversation_key, task_id, outcome=outcome, message=message,
+                         sends=_turn_sends(rows, same_generation=True)[0], actions=_turn_actions(rows, same_generation=True),
+                         work_ref=work_ref, finished_at=lent_at, delivery="unknown", continuing=True, returned=returned,
+                         strict=True, lent_at=_first_lent_at(load_task_result(drive_root, task_id) or {}) or lent_at)
 
 
 def _pointer_speech(stored: Mapping[str, Any], outcome: str, message: str) -> tuple[str, str]:
@@ -938,6 +941,8 @@ def _log_dialogue(
     }
     if direction == "in" and (identity := getattr(event, "identity", None)) is not None:
         row["transport"]["identity"] = identity
+    if direction == "in" and (facts := getattr(event, "facts", None)) is not None:
+        row["transport"]["facts"] = list(facts)  # as its connector declared them: a row may wait for its decision, or get none
     if direction == "in" and not task["metadata"].get("focus"):
         # The transport's exact contextual observations are this row's, read by its address (no copy).
         # They remain dated context of this event, never additional incoming speech or work.
@@ -968,6 +973,7 @@ def current_previous_turn(drive_root: Path, conversation_key: str, *,
     if not previous_turn:
         return None, []
     from ouroboros.presence_continuation import continuation_status
+    from ouroboros.promotion_intent import start_held
 
     # Authors that yielded this conversation while their result awaits review: refs whose
     # facts are read from their own canonical rows, never copied into the pointer.
@@ -982,7 +988,7 @@ def current_previous_turn(drive_root: Path, conversation_key: str, *,
     if previous_turn.get("work_ref"):   # the deferred child's fate is read from its canonical row, never stored
         work_ref = str(previous_turn["work_ref"])
         child = load_task_result(drive_root, work_ref) or {}
-        status = str(child.get("status") or "")
+        status = "unknown" if start_held(child) else str(child.get("status") or "")
         answered = presence_result_from_stored(child, work_ref).text if status == STATUS_COMPLETED else ""
         record = str(child.get("result") or "") if status == STATUS_COMPLETED and not answered else ""
         previous_turn = {**previous_turn, "work_status": status or "absent", "work_result": answered,
@@ -1340,6 +1346,10 @@ def run_presence_turn(
             retained_manifest=next((resolve_attachment_manifest(drive_root, task_id, r) for r in prior_rows
                                     if r.get("direction") == "in"), None),
         )
+        captured = _task_id(admission, event)  # a quota successor answers the message its first id captured
+        arrival = prior_rows if task_id == captured else _live_task_rows(Path(drive_root), captured, event.conversation_key)
+        if arrived := next((str(row.get("ts") or "") for row in arrival if row.get("direction") == "in"), ""):
+            task["metadata"]["presence"]["recorded_at"] = arrived  # when this message reached me, for my round clock
         if request_waits is not None:
             task["metadata"]["presence_request_waits"] = bool(request_waits)
         if live_turn is not None:
@@ -1410,6 +1420,7 @@ def run_presence_turn(
         from ouroboros.task_status import execution_owner_record
 
         from ouroboros.place_arrivals import heard_replay, intake_lock, retain_focus_source
+        from ouroboros.presence_carrier import _STORED_FIELDS
         start_bound = False
         try:
             with intake_lock(drive_root, event.conversation_key):
@@ -1418,8 +1429,9 @@ def run_presence_turn(
                     return heard
                 write_task_result(Path(drive_root), task_id, STATUS_RUNNING,
                                   execution_owner=execution_owner_record(drive_root, task, "presence"),
-                                  create_only=True, strict_existing_dict=True,
-                                  metadata=task["metadata"], chat_id=chat_id,
+                                  create_only=True, strict_existing_dict=True, started_at=utc_now_iso(),
+                                  # whole from its first row: a stop before the agent's own start still returns this turn
+                                  **{key: task[key] for key in _STORED_FIELDS if task.get(key) not in (None, "")},
                                   _is_direct_chat=True, source=task["source"], result="Task is running.")
                 start = _stored_turn(Path(drive_root), task_id, identity)
                 if str(start.get("status") or "") != STATUS_RUNNING or (

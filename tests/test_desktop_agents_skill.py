@@ -143,6 +143,9 @@ def test_manifest_declares_the_four_tools_and_its_permissions():
     manifest = parse_skill_manifest_text(text)
     assert manifest.name == "desktop_agents" and manifest.type == "extension"
     assert {"notify_owner", "project_notice"} <= set(manifest.permissions)
+    # Safety reads each effectful tool's sentence beside its call (``tool_effects.tool_says``): whom it reaches, and where.
+    says = {row["name"]: row.get("description", "") for row in manifest.raw_extra["tools"] if row["effect"] != "read"}
+    assert set(says) == {"desktop_agent_send", "desktop_agent_connect"} and all("on this computer" in said for said in says.values())
     for tool in ("desktop_agents_list", "desktop_agent_read", "desktop_agent_send", "desktop_agent_connect"):
         assert tool in text
     assert "--as-user" in text and "screen control" in text and "Windows" in text
@@ -179,6 +182,12 @@ def test_signature_names_ouroboros_and_a_full_return_address(skill, monkeypatch,
     assert first == "[Message from Ouroboros · room: Project Repo · ref: dag-0123456789ab · hop: 2]"
     assert "not typed directly by the user" in second and text.endswith("\n\nPlease check the build.")
     assert c.hop_of(text) == 2 and c.hop_of("plain words") == 0
+    for windows in (False, True):  # the header counts on; the recipe keeps to the two digits its door takes
+        monkeypatch.setattr(c, "windows", lambda windows=windows: windows)
+        for hop, printed in ((99, 99), (100, 99)):
+            long = c.signed_text("hi", room="Main", corr_id="dag-0123456789ab", hop=hop, program="codex",
+                                 session_id=ids[0], workspace="")
+            assert c.hop_of(long) == hop and f"--origin-hop {printed} " in long
     assert c.REF_RE.search(text).group(1) == "dag-0123456789ab"
 
 
@@ -2488,7 +2497,6 @@ def test_a_claude_session_id_in_two_profiles_is_read_from_neither(skill, home, t
     service.outbox.transition(second, state=st.FAILED, status=c.REPLY_AMBIGUOUS)
     running_in[:] = [alias]
     monkeypatch.setattr(cc, "config_roots", lambda: [alias, root, other])
-    monkeypatch.setattr(service, "_max_hops", lambda: 3)
     third = service.send(_Ctx(), "claude_code", SID, "another follow-up", wait_sec=0, reply_to_correlation_id=second)
     assert third["status"] == c.MISSED_NOW and third["reply_to"]["basis"] == "our_letter"
     assert len(_carried(ran)) == 3 and _carried(ran)[-1][1]["env"]["CLAUDE_CONFIG_DIR"] == str(alias)
@@ -6497,11 +6505,13 @@ def test_a_later_answer_without_a_host_reference_is_kept_for_its_room_with_only_
         assert "observed_reply" not in other["correlation"]
     assert svc_mod.Service(tmp_path / "state", notify=notify).watch_once() == 0 and len(notices) == 1
     assert len(sent) == 1
-    looped = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr, delivery="next_turn")
-    assert looped["status"] == c.QUEUED_NEXT_TURN  # hop 2 is within the default limit
-    refused = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=looped["correlation_id"],
-                           delivery="next_turn")
-    assert refused["status"] == c.LOOP_LIMIT_REACHED
+    # A conversation has no fixed length: each letter answers the one before it, and its hop is a fact both sides see.
+    (tmp_path / "state" / "settings.json").write_text(json.dumps({"max_hops": 1}), encoding="utf-8")  # an old file's key
+    for hop in (2, 3, 4):
+        follow = service.send(_Ctx(), "codex", SID, "x", wait_sec=0, reply_to_correlation_id=corr, delivery="next_turn")
+        corr = follow["correlation_id"]
+        assert follow["status"] == c.QUEUED_NEXT_TURN and f" · ref: {corr} · hop: {hop}]" in sent[-1]
+        assert service.watch_once() == 0 and service.outbox.get(corr)["hop"] == hop  # answered: the next may follow
 
 
 def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(skill, tmp_path, monkeypatch):

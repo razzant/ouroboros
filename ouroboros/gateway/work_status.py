@@ -249,6 +249,7 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
     ``raw`` carries the queue row's hold and pause records, the declared author of the tree's Pause
     (``pause_by``, ``control_actor.pause_author``), the members that Pause already parked and the task's
     own identity facts (see ``work_projection``), ``running`` when the queue runs it, its current worker ``owner_wait``,
+    ``connection_wait`` while its requests cannot reach its model (``consent_wait``: only the owner's word, in its card),
     ``sent_review`` while a review it sent from a warm park still runs, ``cancel_pending`` while a live inline
     turn's recorded Stop waits for its next stop check, the latest ``resume_attempt``, and ``tail_unknown`` while only
     what nobody can confirm holds an answered root's requested Pause; ``names`` are the census rows' work names, which
@@ -353,7 +354,9 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
         state["reasons"].append({"code": "peer_answer", "text": text})
         return state
     waits = _current_waits(row)
-    if waits:
+    # Its requests cannot reach the model (``loop_transport``): it redials by itself, and Wrap up or Hurry wakes it.
+    state["redials"] = raw.get("connection_wait") == "connection_wait" and not waits
+    if waits or state["redials"]:
         human = sorted(_owner_actions(row)[0])
         state["activity"] = "waiting"
         if human:
@@ -418,10 +421,10 @@ def controls_for(current: Optional[Mapping[str, Any]], current_row: Optional[Map
         phase = str(current_row.get("phase") or "")
         codes = {entry.get("code") for entry in current.get("reasons") or ()}
         # A live root, managed or a direct turn, and an answered root's upkeep: the hurry, stop and Pause doors
-        # take them all; the Pause ends that upkeep at once. A warm sleep keeps both: either control wakes it.
+        # take them all; the Pause ends that upkeep at once. A warm sleep and a redial keep both: either control wakes them.
         if not (presence or presence_turn) and (
                 (current["activity"] == "working" and current.get("transition") in {"none", "finalizing"})
-                or (current["activity"] == "waiting" and "sleeping" in codes)) and phase in _RUNNING_PHASES:
+                or (current["activity"] == "waiting" and ("sleeping" in codes or current.get("redials")))) and phase in _RUNNING_PHASES:
             controls += [{"action": "wrap_up", "target": target}, {"action": "hurry", "target": target}]
         # A Pause still settling keeps its Pause: the door coalesces a repeat, which retries an uncertain reply.
         if current.get("transition") in {"none", "finalizing", "pausing"} \
@@ -456,16 +459,15 @@ def _outcome(row: Mapping[str, Any]) -> str:
 
 
 def shown_outcome(row: Mapping[str, Any]) -> str:
-    """The settled word a work says beside ``Finalizing…``: its stored lifecycle, except where its card's status
-    fold reads otherwise (``outcome_phase``): a turn its author or owner stopped reads ``cancelled``, and a failed
-    record whose model answer was delivered before its finalization was cut reads ``completed``."""
+    """The settled word a work says beside ``Finalizing…``, in lifecycle terms but by its card's own fold
+    (``outcome_phase``): ``cancelled`` for work that was stopped or cut off, ``failed`` only for a result that was
+    checked and not accepted, else ``completed``, an answer delivered before its finalization was cut included."""
     status = _outcome(row)
     if status in {"completed", "failed"}:
         from ouroboros.project_dialogue import outcome_phase
 
         phase = outcome_phase({**row, "root_phase_checkpoint": {}}, {})
-        if phase == "cancelled" or (status == "failed" and phase in {"done", "warn"}):
-            return "cancelled" if phase == "cancelled" else "completed"
+        return {"cancelled": "cancelled", "error": "failed", "working": status}.get(phase, "completed")
     return status
 
 

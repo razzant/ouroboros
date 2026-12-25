@@ -185,21 +185,23 @@ def test_once_schedule_refused_by_the_consciousness_door_waits_on_the_row(tmp_pa
 
 
 def test_re_enabled_completed_once_never_refires(tmp_path):
-    """Round-3 exactly-once: a consumed one-shot (non-empty completed_at) must not
-    fire again even when the owner flips enabled back on from the UI — re-arming
-    goes through the gateway upsert with a fresh run_at, never a bare toggle."""
+    """Even an old stored one-shot with enabled=True and a completion receipt never fires again."""
+    from supervisor.queue_schedules import _write_scheduled_tasks
+
     queue, pending = _queue(tmp_path)
     fired = datetime.datetime(2020, 1, 1, tzinfo=UTC).isoformat()
-    queue.upsert_scheduled_task({
-        "id": "fu-rearmed", "name": "Follow-up", "enabled": True,  # UI re-enable
+    # Seed the legacy on-disk state; today's upsert normalizes a consumed row to disabled.
+    _write_scheduled_tasks({"tasks": [{
+        "id": "fu-rearmed", "name": "Follow-up", "enabled": True,
         "completed_at": fired, "last_task_id": "t-already-ran",
         "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"},  # long due
         "task": {"type": "task", "text": "must not run twice"},
-    })
+    }]}, tmp_path)
+    assert queue.list_scheduled_tasks(tmp_path)["tasks"][0]["enabled"] is True
     queue.check_scheduled_tasks()
     queue.check_scheduled_tasks()
     assert pending == []
-    record = queue.list_scheduled_tasks(tmp_path)["tasks"][0]
+    [record] = queue.list_scheduled_tasks(tmp_path)["tasks"]
     assert record["completed_at"] == fired  # receipt untouched
     assert record["last_task_id"] == "t-already-ran"
 
@@ -1870,11 +1872,11 @@ def test_schedules_door_edit_keeps_a_host_place_followups_carrier_through_storag
                 assert not promoted or retry == promoted
                 promoted.update(retry)
             assert promoted["metadata"].get(CARRIED_PLACE_CAPTURE_SHA) == saved["metadata"].get(CARRIED_PLACE_CAPTURE_SHA)
-            return "test rebind", {"status": "scheduled", "task_id": promoted["id"]}
+            return {"status": "queued"}
 
-        monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", rebind)
+        monkeypatch.setattr(control_routing, "send_act", rebind)
         out = control_routing._start_task(turn, "Follow up", title="Follow up", destination="place", mine=mine)
-        assert out.startswith("OK: task"), out
+        assert out.startswith("Queued to start: separate task"), out
         assert not {"schedule_id", "schedule_occurrence"} & promoted["metadata"].keys()
         assert presence_metadata_binding(promoted["metadata"]) == carrier["binding_id"]
         return promoted

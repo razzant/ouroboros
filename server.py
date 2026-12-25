@@ -29,6 +29,8 @@ from ouroboros.server_control import (PanicIngress, drain_display_projections, e
                                       _half_of_the_grace_left, finish_consciousness_tick, panic_termination_requested,
                                       SUPERVISOR_JOIN_SEC, dialogue_exit_facts, finish_supervisor_progress,
                                       restart_current_process as _restart_current_process_impl)  # noqa: F401 — restart lifecycle binding
+from ouroboros.card_store import is_card_press
+from ouroboros.owner_commands import DIALOGUE, read_command
 from ouroboros.owned_shutdown import (begin_owned_stop, finish_unconfirmed_stops, start_inherited_import,
                                        stop_begun, stop_owned_work)
 from ouroboros.server_auth import (
@@ -208,9 +210,9 @@ def _ready_consciousness() -> Any:
     return _consciousness if _supervisor_ready.is_set() else None
 
 
-def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:
+def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: bool = False) -> dict:
     clock = _ready_consciousness()
-    return describe_consciousness_state(clock.status_snapshot() if clock is not None else {}, requested_enabled,
+    return describe_consciousness_state(clock.status_snapshot(behind=behind) if clock is not None else {}, requested_enabled,
                                         supervisor_failed=bool(_supervisor_error))
 
 
@@ -328,15 +330,18 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
             )
             client_message_id = f"host-{uuid.uuid5(uuid.NAMESPACE_URL, identity).hex}"
 
-        # An agent's note (its accepted row's recorded author) is literal text: no command, Panic, stamp or binding.
-        lowered = "" if declared else text.strip().lower()
-        is_slash_command = lowered.startswith("/")
+        # Words that arrived as something else than a typed message are no command: an agent's note (its accepted row's
+        # recorded author), a card's label its author wrote, a late answer to a question. Panic typed as one here stops;
+        # a skill's answer names no phone, so it could only register one that is not there.
         is_external_transport = source != "web"
+        command = DIALOGUE if declared or is_card_press(client_message_id) else read_command(text)
+        panic = command.name == "/panic"
+        if (msg.get("accepted_source_row") or {}).get("late_answer") and (is_external_transport or not panic):
+            command, panic = DIALOGUE, False
         external_identity_present = (not is_external_transport) or (chat_id > 0 and user_id > 0)
         # Emergency Stop Invariant (#1307): the local door stops before any state read,
         # chat record, state update or reply; an external transport's Panic goes to its door
         # (``PanicIngress``: a positively bound pair, or a slot observed free) and never registers anyone.
-        panic = lowered.startswith("/panic")
         if panic and not is_external_transport:
             _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
             return offset  # Never drain another already-queued message after Panic.
@@ -378,7 +383,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
 
         if not declared:
             display_projections.record_owner_activity(
-                ctx, st, now_iso, bind_primary_owner, ordinary=not is_slash_command,
+                ctx, st, now_iso, bind_primary_owner, ordinary=not command.name,
                 sender=(sender_id, conversation_id) if is_external_transport else None,
                 owns_zone=not is_external_transport or bound_external_owner,
                 metadata=task_metadata, accepted=msg.get("accepted_source_row"), message=origin_message_ref)
@@ -386,7 +391,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         if not text and not image_base64 and not (task_metadata or {}).get("chat_attachment_uploads"):
             continue
 
-        if is_external_transport and is_slash_command:
+        if is_external_transport and command.name:
             if not external_identity_present:
                 reply(*command_line("⚠️ ", "failed", "command_ignored_no_identity", "Command ignored: this transport did not provide owner identity."))
                 continue
@@ -418,7 +423,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 reply(*command_line("⚠️ ", "failed", "command_ignored_other_chat", "Command ignored: this transport is not the bound owner chat."))
                 continue
 
-        if lowered.startswith("/restart"):
+        if command.name == "/restart":
             body, said = restart_notice(REPO_DIR, DATA_DIR)
             reply(body, "", said)
             ok, restart_msg = _perform_owner_restart(ctx, reply)
@@ -427,35 +432,26 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 continue
             preserve_unprocessed_updates(bridge, updates, cursor[0])  # best effort; this generation handles nothing more
             return offset  # Remaining accepted rows stay durable; no replay is promised.
-        elif lowered == "/review" or lowered.startswith("/review "):
+        elif command.name == "/review":
             # Target the requesting chat so the ack and results return to the
             # external transport owner, not the default web owner_chat_id.
             # `/review <row>` names the executor (the Web selector sends it);
             # a bare `/review` (Telegram) runs on the Main model.
-            parts = text.split(None, 1)
             ctx.queue_deep_self_review_task(reason="owner:/review", force=True, chat_id=chat_id, client_message_id=client_message_id,
-                                            reviewer=parts[1].strip() if len(parts) > 1 else "", origin={"work_kind": "owner"})
-        elif lowered.startswith("/evolve"):
-            parts = lowered.split()
-            action = parts[1] if len(parts) > 1 else "on"
-            turn_on = action not in ("off", "stop", "0")
-            objective = ""
-            if turn_on and len(parts) > 2:
-                objective = text.split(None, 2)[2].strip()
-            if turn_on:
+                                            reviewer=command.words, origin={"work_kind": "owner"})
+        elif command.name == "/evolve":
+            if command.action == "on":
                 from supervisor.events_runtime_controls import owner_evolution_start
 
-                refusal = owner_evolution_start(objective, source="owner_chat")
+                refusal = owner_evolution_start(command.words, source="owner_chat")
                 reply(*((refusal["text"], "failed", refusal) if refusal else
                         command_line("🧬 ", "completed", "evolution_campaign_on", "Evolution campaign: ON")))
             else:
                 reply(*_owner_evolution_stop(ctx, chat_id, said=True))
-        elif lowered.startswith("/bg"):
-            parts = lowered.split()
-            action = parts[1] if len(parts) > 1 else "status"
-            if action in ("start", "on", "1", "stop", "off", "0"):
+        elif command.name == "/bg":
+            if command.action != "status":
                 from ouroboros.consciousness import OWNER_STOP
-                on = action in ("start", "on", "1")  # the owner's door: the app, Telegram and a custom setup page send /bg
+                on = command.action == "on"  # the owner's door: the app, Telegram and a custom setup page send /bg
                 result = ctx.consciousness.start() if on else ctx.consciousness.stop(source=OWNER_STOP)
                 reply(f"🧠 {result}")
             else:
@@ -463,7 +459,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
                 described = _describe_bg_consciousness_state(bool(enabled) if known else None)
                 from ouroboros.consciousness_view import status_reply
                 reply(status_reply(described))  # the switch's position, its level while on, the state line (5A)
-        elif lowered.startswith("/status"):
+        elif command.name == "/status":
             from supervisor.state import status_text
 
             reply(status_text(ctx.WORKERS, ctx.PENDING, ctx.RUNNING))
@@ -718,12 +714,12 @@ def _run_supervisor(settings: dict, *, body_stop: threading.Event | None = None)
             or recovered_files["protected"] or recovered_files["errors"]), recovery_report=recovered_files))
 
         previous_fault = previous_fault_parts(held_saved_work_count(PENDING))  # the last generation's fault, if one
-        if restored_pending > 0 or interrupted_running or previous_fault:
+        parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
+        if parts or interrupted_running or previous_fault:
             st_boot = load_state()
             if st_boot.get("owner_chat_id"):
                 # The second clause states an INTENT, not an outcome: restore only fences an interrupted task with a
                 # durable cancel intent; cancellation custody writes its terminal a watchdog window later (task_lifecycle._INTENT_WATCHDOG_MIN_AGE_SEC).
-                parts = restored_queue_parts(restored_pending, PENDING, DATA_DIR)
                 if interrupted_running:
                     count = len(interrupted_running)
                     noun = "task that was" if count == 1 else "tasks that were"
@@ -978,7 +974,7 @@ def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
 
 def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
     """Bind the emergency owner directly; startup Restart retains normal routing."""
-    verb = str(command).strip().lower()
+    verb = read_command(command).name
     if verb not in {"/panic", "/restart"}:
         return None
     from supervisor.message_bus import try_get_bridge
@@ -1186,13 +1182,14 @@ async def lifespan(app):
     def _extensions() -> None:  # reload enabled+reviewed extensions across restarts
         try:
             from ouroboros.config import get_skills_repo_path, load_settings as _load_settings
+            from ouroboros.extension_import_staging import retire_extension_import_trees
             from ouroboros.extension_loader import reload_all as _reload_extensions, set_ws_broadcaster as _set_extension_ws_broadcaster
             _set_extension_ws_broadcaster(broadcast_ws_sync)
-            repo_path = get_skills_repo_path()
             if not live:
                 log.info("Skipping extension reload_all against real DATA_DIR during pytest")
             else:
-                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=repo_path or None)
+                _reload_extensions(lifespan_drive_root, _load_settings, repo_path=get_skills_repo_path() or None)
+                retire_extension_import_trees(lifespan_drive_root)  # before a worker loads any
         finally:
             _extensions_ready.set()  # loaded or not, the subscribers that exist are registered: the supervisor may start
 
@@ -1338,7 +1335,7 @@ app.app.state.app_start = APP_START  # type: ignore[attr-defined]
 app.app.state.supervisor_ready_event = _supervisor_ready  # type: ignore[attr-defined]
 app.app.state.supervisor_init_done_event = _supervisor_init_done  # type: ignore[attr-defined]
 app.app.state.get_supervisor_error = lambda: _supervisor_error  # type: ignore[attr-defined]
-app.app.state.describe_bg_consciousness_state = _describe_bg_consciousness_state  # type: ignore[attr-defined]
+app.app.state.describe_bg_consciousness_state = partial(_describe_bg_consciousness_state, behind=True)  # type: ignore[attr-defined]
 app.app.state.describe_consciousness = lambda: describe_consciousness(_ready_consciousness(), supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
 app.app.state.startup_owner_command = _startup_owner_command
 app.app.state.request_restart = _request_restart_exit  # type: ignore[attr-defined]
@@ -1415,7 +1412,7 @@ def _emergency_process_cleanup() -> dict:
     supervisor = _supervisor_thread  # includes final dialogue handoff after a timed-out join
     clock = sys.modules.get("ouroboros.consciousness")  # no cold import on teardown
     return {"worker_exits": worker_exits, "owned_stop": owned_stop, "display_pass_alive": not drain_display_projections(share),
-            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight()),
+            "telemetry_pass_alive": telemetry_in_flight(), "consciousness_pass_alive": bool(clock and clock.tick_in_flight(share)),
             "supervisor_alive": supervisor is not None and supervisor.is_alive(), **dialogue_exit_facts(DATA_DIR),
             "live_children": multiprocessing.active_children() + live_background_children(background)}
 

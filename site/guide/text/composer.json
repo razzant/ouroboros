@@ -1,0 +1,124 @@
+{
+  "id": "composer",
+  "name": ["Модель, Context и Effort", "Model, Context and Effort"],
+  "sub": [
+    "Выбор модели, объёма контекста и глубины размышления для одного чата.",
+    "Model, context size and reasoning effort settings for a single chat."
+  ],
+  "min": 3,
+  "what": [
+    "Переключатели над полем ввода — это настройки одного чата: модель, субагенты, объём истории и глубина размышления. Другие чаты и проекты от них не меняются.",
+    "The switches above the message field are settings for a single chat: model, subagents, amount of history and reasoning effort. Other chats and projects are not affected."
+  ],
+  "need": [
+    [
+      "Настроенная основная модель в `Settings` → `Models`.",
+      "At least one configured model in `Settings` → `Models`."
+    ]
+  ],
+  "when": [
+    [
+      "Для сложной задачи в одном проекте нужна более сильная модель или полный контекст.",
+      "One project needs a stronger model or full context for a hard task."
+    ],
+    [
+      "Для простых вопросов хочется ускорить ответы и снизить расход.",
+      "For quick questions you want faster replies and lower cost."
+    ]
+  ],
+  "table": {
+    "title": ["Переключатели над полем ввода", "Controls above the message field"],
+    "head": [
+      ["Переключатель", "Control"],
+      ["Значения", "Values"],
+      ["Что меняет", "What it changes"]
+    ],
+    "rows": [
+      [
+        ["`Model`", "`Model`"],
+        ["`Follow Main`, другие модели, `Ultrafast`", "`Follow Main`, other models, `Ultrafast`"],
+        ["Модель и скорость ответа для этого чата", "Which model and speed tier this chat uses"]
+      ],
+      [
+        ["`Subagents`", "`Subagents`"],
+        ["`Off`, `Auto`, `Swarm`", "`Off`, `Auto`, `Swarm`"],
+        [
+          "Поручает ли Ouroboros части работы субагентам",
+          "Whether Ouroboros hands parts of the work to subagents"
+        ]
+      ],
+      [
+        ["`Context`", "`Context`"],
+        ["`Nano`, `Low`, `Max`", "`Nano`, `Low`, `Max`"],
+        ["Сколько истории и памяти уходит в запрос", "How much history and memory goes per request"]
+      ],
+      [
+        ["`Effort`", "`Effort`"],
+        ["От `None` до `Ultra`, две границы", "`None` to `Ultra`, two edge bounds"],
+        ["Глубина размышления модели и субагентов", "Thinking depth for the main model and subagents"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Выберите модель для этого чата", "Choose a model for this chat"],
+      "p": [
+        "Нажмите `Model` над полем ввода, чтобы выбрать для чата другую модель. После смены модели кнопка `Send` называется `New task`, если не выбрано `Reply`.",
+        "Click `Model` above the message field to pick another model for this chat. After switching, `Send` reads `New task` for a message written without `Reply`."
+      ]
+    },
+    {
+      "t": ["Укажите объём истории в `Context`", "Set context size in `Context`"],
+      "p": [
+        "`Context` задаёт, сколько истории и памяти модель получает с каждым запросом. `Max` — всё, что помещается, `Low` — около 250 тысяч токенов (единиц текста), `Nano` — самый короткий вариант.",
+        "`Context` sets how much history and memory the model receives with each request. `Max` sends everything that fits, `Low` sends about 250K tokens (text units) and `Nano` is the shortest option."
+      ]
+    },
+    {
+      "t": ["Задайте глубину в `Effort`", "Adjust depth in `Effort`"],
+      "p": [
+        "Нажмите `Effort` и передвиньте ползунок от `None` до `Ultra`, чтобы задать глубину размышления основной модели. Две отдельные метки по краям задают границы усилий для субагентов.",
+        "Click `Effort` and drag the main handle between `None` and `Ultra` to set how long the main model thinks. The two edge brackets set the minimum and maximum effort for subagents."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Новые проекты при создании копируют `Model`, `Subagents`, `Context` и `Effort` из Main, кроме режима `Ultrafast`.",
+      "New projects copy `Model`, `Subagents`, `Context` and `Effort` from Main at creation, except `Ultrafast`."
+    ],
+    [
+      "`Ultrafast` — самый быстрый доступный режим ответа. Он может стоить дороже, поэтому в Main его нужно подтвердить, а при смене модели или аккаунта режим возвращается на `Default`.",
+      "`Ultrafast` requests the fastest speed the source offers and may cost more, so Main asks you to confirm it. Switching the model or account resets it to `Default`."
+    ],
+    [
+      "Ответ на карточку задачи через `Reply` остаётся внутри той же задачи, даже если над полем ввода выбрана другая модель.",
+      "Using `Reply` on a task card keeps the message in that task even when another model is chosen above the message field."
+    ],
+    [
+      "На значке `Context` в свёрнутом виде показан фактический объём последнего запроса, а не только выбранный вариант.",
+      "When closed, `Context` shows what actually fit into the last request rather than only your selected option."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Выбрано `Max`, но `Context` показывает меньше", "`Context` shows less than my `Max` choice"],
+      "a": [
+        "История оказалась больше окна модели (максимума текста за раз), поэтому объём снизился сам. Откройте `Context`, чтобы увидеть причину, или выберите модель с большим окном.",
+        "History exceeded the model’s window (the max text per request), so it stepped down. Open `Context` to read the reason, or pick a model with a larger window."
+      ]
+    },
+    {
+      "q": ["Быстрый режим `Ultrafast` сам вернулся к `Default`", "`Ultrafast` reset back to `Default`"],
+      "a": [
+        "Режим `Ultrafast` сбрасывается после смены модели или аккаунта. Сначала выберите нужную модель, затем снова включите `Ultrafast`.",
+        "`Ultrafast` resets whenever the model or account changes. Choose the model you want first, then turn on `Ultrafast` again."
+      ]
+    }
+  ],
+  "rel": ["models", "project", "swarm", "work"],
+  "keys": [
+    "капсулы, тулбар, раздумья, глубина мыслей, бюджет контекста, окно памяти, ускорение, лимит текста",
+    "pills, capsules, toolbar, thinking budget, memory window, fast mode, token cap, prompt size"
+  ]
+}

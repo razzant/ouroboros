@@ -446,11 +446,13 @@ def test_an_owner_endpoint_write_does_not_materialize_unauthored_slots_or_the_fa
 
 def _settings_client(monkeypatch):
     from ouroboros.gateway import onboarding as gw_onboarding
+    from ouroboros.gateway import safety_settings
     from ouroboros.gateway import settings as settings_mod
 
     app = _settings_app(monkeypatch)
     app.router.routes += [
         Route("/api/settings", endpoint=settings_mod.api_settings_get, methods=["GET"]),
+        Route("/api/owner/safety-model", endpoint=safety_settings.api_owner_safety_model, methods=["POST"]),
         Route("/api/onboarding/subagents/preview", endpoint=gw_onboarding.api_onboarding_subagents_preview,
               methods=["POST"]),
         Route("/api/onboarding/complete", endpoint=gw_onboarding.api_onboarding_complete, methods=["POST"])]
@@ -532,6 +534,62 @@ def test_an_authored_catalog_stays_the_owners_through_a_main_and_access_change(i
     saved = canonical_subagents(catalog)
     assert canonical_subagents(json.loads(install.read_text(encoding="utf-8"))[SUBAGENTS]) == saved
     assert canonical_subagents(_task_start().settings[SUBAGENTS]) == saved
+
+
+MOVED = {"OPENAI_API_KEY": "sk-openai-present-key", "ANTHROPIC_API_KEY": "", "OUROBOROS_MODEL": OPENAI[0]}
+
+
+@pytest.mark.parametrize("saved, elsewhere, lands", [
+    (False, MOVED, False), (False, {"TOTAL_BUDGET": "25"}, True), (False, {}, True), (True, MOVED, True),
+], ids=["automatic-moved", "automatic-beside-an-unrelated-save", "automatic-unchanged", "saved-stays"])
+def test_an_agents_edit_lands_only_on_the_roster_it_was_read_from(install, monkeypatch, saved, elsewhere, lands):
+    """A never-configured roster moves with Main and access while its key stays absent from the document. The edit that
+    unmarks the last reviewer waits for the owner's answer; confirmed after another window moved the roster, it would
+    author routes this install left. Its read token binds the roster in force: either door refuses the edit, and the
+    same edit of a fresh read saves. A saved roster does not move, so its edit still lands. Taking that save back
+    answers the token the next read shows."""
+    from ouroboros.configured_subagents import canonical_subagents
+
+    _write(install, {"ANTHROPIC_API_KEY": "sk-ant-present-key"})
+    client = _settings_client(monkeypatch)
+    if saved:
+        _write(install, {**_saved(install), SUBAGENTS: client.get("/api/settings").json()[SUBAGENTS]})
+    pin_safety_model()
+
+    def unmarked():
+        """One read's roster with nobody left to review, and that read's token: what the page sends."""
+        read = client.get("/api/settings").json()
+        roster = json.loads(read[SUBAGENTS])
+        for row in roster["items"]:
+            row.pop("review_eligible", None)
+        return roster, {"if_unchanged": {SUBAGENTS: read["_meta"]["tokens"][SUBAGENTS]}}
+
+    def owner_door(roster, rest):
+        return client.post("/api/owner/safety-model", json={"settings": {SUBAGENTS: roster}, **rest})
+
+    roster, bound = unmarked()
+    asked = owner_door(roster, bound)
+    assert asked.status_code == 400 and asked.json()["code"] == "empty_review_pool", asked.text
+    if elsewhere:
+        assert client.post("/api/settings", json=elsewhere).status_code == 200
+    before, confirmed = install.read_bytes(), {"allow_empty_review_pool": True}
+    if not lands:
+        for refused in (owner_door(roster, {**bound, **confirmed}),
+                        client.post("/api/settings", json={SUBAGENTS: roster, **bound, **confirmed})):
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["code"] == "settings_changed_elsewhere" and refused.json()["saved"] is False
+            assert install.read_bytes() == before and SUBAGENTS not in _saved(install)
+        assert _pool_targets(None) == [OPENAI[0]], "the roster the other window left is the one in force"
+        roster, bound = unmarked()
+    landed = owner_door(roster, {**bound, **confirmed})
+    assert landed.status_code == 200, landed.text
+    authored = _items(_saved(install))
+    assert canonical_subagents({"enabled": True, "items": authored}) == canonical_subagents(roster)
+    assert {row["route"]["target_id"].partition("::")[0] for row in authored} == {"anthropic" if lands else "openai"}
+    undone = client.post("/api/settings", json={
+        "unset": [SUBAGENTS], "if_unchanged": {SUBAGENTS: landed.json()["changes"][SUBAGENTS]["token"]}})
+    assert undone.status_code == 200 and SUBAGENTS not in _saved(install), undone.text
+    assert undone.json()["changes"][SUBAGENTS]["token"] == unmarked()[1]["if_unchanged"][SUBAGENTS]
 
 
 def test_an_operator_catalog_stays_the_environments_through_a_settings_save(install, monkeypatch):

@@ -160,14 +160,16 @@ def test_exception_after_spawn_keeps_live_process_then_releases_after_join(
 
 @pytest.mark.parametrize('receipt_token', ['exact-token', 'other-token'])
 def test_control_event_receipt_survives_unwind_and_reconciles_exact_identity(tmp_path, monkeypatch, receipt_token):
+    """The move of this very work: its outcome is not seen in time, so the returned call still holds it."""
+    from ouroboros.project_dialogue import append_chat_annotation
     from ouroboros.tools.control_events import _emit_and_wait_for_routing
-    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_results import load_task_result
     from ouroboros.model_sleep import cold_blockers
 
     registry, queue, workers = _registry(tmp_path, monkeypatch)
     registry._ctx.event_queue = None
-    event = {'type': 'promote_chat_to_task', 'task_id': 'promoted', 'routing_token': 'exact-token',
-             'client_message_id': 'message', 'objective': 'child work'}
+    event = {'type': 'ensure_project_scope', 'task_id': 'root', 'routing_token': 'exact-token', 'project_id': 'room',
+             'client_message_id': 'agent-steer:exact-token'}
     def body(ctx, **_kw):
         mode, receipt = _emit_and_wait_for_routing(ctx, event)
         assert mode == 'deferred' and receipt['status'] == 'unconfirmed'
@@ -177,9 +179,42 @@ def test_control_event_receipt_survives_unwind_and_reconciles_exact_identity(tmp
     claim = next(iter(load_task_result(tmp_path, 'root').get('launch_handoffs', {}).values()))
     assert claim['state'] == 'returned' and claim['control_receipts'][0]['routing_token'] == 'exact-token'
     assert cold_blockers(registry._ctx)
-    write_task_result(tmp_path, 'promoted', 'scheduled',
-                      promotion_admission={'status': 'scheduled', 'routing_token': receipt_token})
+    assert append_chat_annotation(tmp_path, 'agent-steer:exact-token', action='ensure_project_scope', target='room',
+                                  status='delivered', routing_token=receipt_token)
     _assert_consumers(tmp_path, registry, queue, workers, receipt_token != 'exact-token')
+
+
+@pytest.mark.parametrize('token, status, settled', [
+    ('exact-token', 'scheduled', True), ('exact-token', 'not_started', True), ('exact-token', 'rejected', True),
+    ('other-token', 'scheduled', False), ('exact-token', 'emitted', False)])
+def test_a_dead_calls_start_is_settled_only_by_its_own_admission(tmp_path, token, status, settled):
+    """Its owner died before the call returned, so nothing else says whether the start it may have sent took effect."""
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tool_custody import claim_still_owns_effect
+
+    write_task_result(tmp_path, 'promoted', {'scheduled': 'scheduled', 'emitted': 'requested'}.get(status, 'failed'),
+                      promotion_admission={'status': status, 'routing_token': token})
+    receipt = {'type': 'promote_chat_to_task', 'task_id': 'promoted', 'routing_token': 'exact-token', 'client_message_id': ''}
+    assert claim_still_owns_effect(tmp_path, {'state': 'owner_dead', 'control_receipts': [receipt]}) is not settled
+
+
+def test_a_returned_call_whose_start_is_only_queued_holds_no_consumer(tmp_path, monkeypatch):
+    """The start answers for itself from its saved intent: the call that sent it blocks neither a sleep, a Pause nor a
+    Continue while the supervisor has not reached it."""
+    from ouroboros.tools.control_events import send_act
+    from ouroboros.task_results import load_task_result
+    from ouroboros.model_sleep import cold_blockers
+
+    registry, queue, workers = _registry(tmp_path, monkeypatch)
+    registry._ctx.event_queue = None
+    event = {'type': 'promote_chat_to_task', 'task_id': 'promoted', 'routing_token': 'exact-token',
+             'client_message_id': 'message', 'objective': 'child work'}
+    registry.override_handler('knowledge_read', lambda ctx, **_kw: send_act(ctx, event)['status'])
+    assert registry.execute_result('knowledge_read', {'topic': 'x'}).text == 'queued'
+    assert not load_task_result(tmp_path, 'root').get('launch_handoffs')
+    assert load_task_result(tmp_path, 'promoted')['promotion_admission']['status'] == 'emitted'
+    assert not cold_blockers(registry._ctx)
+    _assert_consumers(tmp_path, registry, queue, workers, False)
 
 
 def test_logical_timeout_does_not_close_a_physically_running_handler(tmp_path, monkeypatch):
@@ -422,13 +457,16 @@ def test_effective_retry_read_keeps_predecessor_unknown_effect_history(tmp_path,
     assert "original-op" in result and "external effects remain unknown" in result, result
 
 
-@pytest.mark.parametrize('status, owns', [('read', False), ('delivered', False), ('unconfirmed', True), (None, True)])
-def test_a_read_steer_receipt_discharges_its_message_handoff(tmp_path, status, owns):
-    """A relayed message acknowledged as read settles its handoff; nothing is resent."""
+@pytest.mark.parametrize('state, status, owns', [
+    ('claimed', 'read', False), ('claimed', 'delivered', False), ('claimed', 'unconfirmed', True), ('claimed', None, True),
+    ('returned', 'unconfirmed', False), ('returned', None, False)])
+def test_a_notes_handoff_is_held_only_by_the_call_still_sending_it(tmp_path, state, status, owns):
+    """A relayed message acknowledged as read settles its handoff; nothing is resent. A call that already answered holds
+    nothing: the note was saved before it was sent, and that row answers for it."""
     from ouroboros.project_dialogue import append_chat_annotation
     from ouroboros.tool_custody import claim_still_owns_effect
 
-    claim = {'state': 'returned', 'control_receipts': [
+    claim = {'state': state, 'control_receipts': [
         {'type': 'steer_task', 'task_id': '', 'client_message_id': 'quiz_answer:root:1', 'routing_token': 'relay-1'}]}
     if status is not None:
         append_chat_annotation(tmp_path, 'quiz_answer:root:1', action='steer_task', target='child',

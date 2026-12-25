@@ -409,7 +409,7 @@ def test_choices_survive_reload_and_reload_itself_never_notifies(subscription_ui
                             'target_label': 'Alpha', 'reason_code': 'worker_crash_signal'}})
     notes = recorded(page)
     assert len(notes) == 1
-    assert notes[0]['options']['body'] == 'Alpha · Failed: The worker process running the task crashed'
+    assert notes[0]['options']['body'] == 'Alpha · Stopped: The worker process running the task crashed'
     capture(page, 'notifications-after-reload')
 
 

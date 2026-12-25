@@ -357,6 +357,23 @@ def parse_claudexor_model(model: str) -> tuple[str, str]:
     return source.strip(), native_model.strip()
 
 
+def subscription_binding_mismatch(actual: RouteParts, owner: RouteParts) -> str:
+    """Which subscription boundary separates two parsed routes; the native model may differ."""
+    source, _, native = actual.model.partition("=")
+    if not actual.valid or actual.kind != "claudexor" or not source.strip() or not native.strip():
+        return "account_pin_binding_unconfirmed"
+    if owner.kind != "claudexor":
+        if actual.connection:
+            return "account_pinned_on_another_engine"
+        return "account_pinned_on_another_source" if source.strip() == "claude" else ""
+    owner_source, _, owner_native = owner.model.partition("=")
+    if not owner.valid or not owner_source.strip() or not owner_native.strip():
+        return "account_pin_binding_unconfirmed"
+    if actual.connection != owner.connection:
+        return "account_pinned_on_another_engine"
+    return "account_pinned_on_another_source" if source.strip() != owner_source.strip() else ""
+
+
 def claudexor_engine(model: str, *, use_local: bool | None = None) -> str:
     """The named remote engine a Claudexor route runs on ("" for the owned engine or another kind)."""
     route = parse_model_route(model, use_local=use_local)
@@ -599,13 +616,14 @@ def _search_route_models(settings: dict) -> list[str]:
     sends its choice on, whatever their local readiness: every leg of the saved model (its named
     connection kept); where the Source's recommendations are the choice instead (blank or unapplied
     Model, or a saved one no transport serves, which a call naming its own model meets), every
-    recommended leg. Auto's other-model fallback behind a saved model is no part of that choice."""
+    recommended leg. Auto's other-model fallback behind a saved model is no part of that choice, and a
+    skill Source sends on none of these routes."""
     from ouroboros.search_routes import resolve_web_search_route
 
     route = resolve_web_search_route(settings=settings)
     if route.get("error"):
         route = resolve_web_search_route(settings=settings, model="")
-    legs = [leg for leg in route["legs"] + route["unavailable"] if leg["source"] != "ddgs"]
+    legs = [leg for leg in route["legs"] + route["unavailable"] if leg["source"] != "ddgs" and "extension_source" not in route]
     chosen = [leg for leg in legs if leg["model_source"] == "selection"] or legs
     return [f"{connection_id(leg['source'], leg.get('connection', ''))}::{leg['model']}" for leg in chosen]
 

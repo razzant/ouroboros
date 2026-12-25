@@ -167,17 +167,109 @@ def test_grant_without_a_new_attempt_is_not_a_phantom_repeat(tmp_path):
         ("continued", "continuation_outcome_unknown", 1)]
 
 
+def test_a_refused_redial_does_not_lend_its_grant_to_an_unsent_spare(tmp_path):
+    loss = {"round_id": "e:round:1", "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost"}
+    refusal = {"round_id": "e:round:1", "model": "m", "failure_code": "bad_request", "attempt_custody_state": "settled"}
+    refs = [loss, refusal]
+    usage = {"execution_id": "e", "llm_call_refs": refs, "_last_llm_failure": refusal}
+    ctx = SimpleNamespace(task_id="t", active_model="m", active_use_local=True, _accumulated_usage=usage)
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", continuation_granted=True,
+                                             outcome_custody=loss, wait_iterations=1)
+    kwargs = dict(msg_present=False, drive_logs=tmp_path, task_id="t", model="m", round_idx=1,
+                  emit_progress=lambda *_a, **_kw: None)
+
+    assert transport.reconcile_transport_wait(episode, ctx, error_kind="bad_request", before_walk=True, **kwargs) is None
+    assert not episode.continuation_granted and not episode.ended_detail
+    refs.append({"round_id": "e:round:1", "model": "spare", "failure_code": "transport_unavailable",
+                 "attempt_custody_state": "released"})
+    usage["_last_llm_failure"] = refs[-1]
+    assert transport.reconcile_transport_wait(episode, ctx, error_kind="transport_unavailable", walk_start=2, **kwargs) is episode
+    assert episode.outcome_custody == loss and not episode.ended_detail
+    assert not _read_network_wait_events(tmp_path)
+
+
+def test_long_wait_logs_one_slice_but_shows_the_whole_time_to_retry(tmp_path, monkeypatch):
+    from ouroboros.failure_classification import format_wait_duration
+
+    loss = {"round_id": "e:round:1", "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost"}
+    ctx = SimpleNamespace(task_id="t", active_model="m", active_use_local=True, task_metadata={},
+                          _accumulated_usage={"execution_id": "e", "llm_call_refs": [loss]})
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
+    monkeypatch.setattr(transport, "NETWORK_WAIT_NOTE_INTERVAL_SEC", 15)
+    sleeps, notes = [], []
+    monkeypatch.setattr(transport, "interruptible_wait_sleep", lambda seconds, _wake: sleeps.append(seconds) or True)
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0, note_due=True)
+    assert transport.transport_wait_step(episode, tools=SimpleNamespace(_ctx=ctx), error_kind="provider_outcome_unknown",
+        drive_root=None, drive_logs=tmp_path, task_id="t", model="m", emit_progress=lambda text, **_kw: notes.append(text),
+        incoming_messages=None, owner_msg_seen=None, round_idx=1)
+    row, = _read_network_wait_events(tmp_path)
+    assert row["phase"] == "waiting" and [row["next_sleep_sec"]] == sleeps == [15.0]
+    assert f"Next retry in {format_wait_duration(120)}." in notes[0] and episode.redial_at == 1120.0
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["released", "mixed"])
+def test_a_wait_note_says_when_the_latest_request_never_left(tmp_path, monkeypatch, mixed):
+    """A repeat that never left after a loss stays visible beside the count, without a price. One whose earlier wire
+    variant did leave gets no such words."""
+    loss = {"round_id": "e:round:1", "failure_code": "provider_outcome_unknown", "physical_attempt_id": "lost"}
+    latest = {"round_id": "e:round:1", "failure_code": "transport_unavailable", "attempt_custody_state": "released",
+              "recovery_call_has_unreleased_attempt": mixed}
+    ctx = SimpleNamespace(task_id="t", active_model="m", active_use_local=True, task_metadata={},
+                          _accumulated_usage={"execution_id": "e", "llm_call_refs": [loss, latest]})
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: 1000.0, time=time.time))
+    monkeypatch.setattr(transport, "interruptible_wait_sleep", lambda _seconds, _wake: True)
+    notes = []
+    episode = transport.TransportWaitEpisode(wait_cause="provider_outcome_unknown", redial_at=1120.0, note_due=True)
+    assert transport.transport_wait_step(episode, tools=SimpleNamespace(_ctx=ctx), error_kind="transport_unavailable",
+        drive_root=None, drive_logs=tmp_path, task_id="t", model="m", emit_progress=lambda text, **_kw: notes.append(text),
+        incoming_messages=None, owner_msg_seen=None, round_idx=1)
+    assert notes == ["1 lost answer; unreported cost remains unknown. Next retry in 2.0 min."
+                     + ("" if mixed else " The latest request did not reach the provider.")]
+
+
+@pytest.mark.parametrize("ending", ["current", "stale", "refused-authority"])
+def test_an_ending_without_a_pause_names_the_lost_answer_beside_exact_bytes(tmp_path, monkeypatch, ending):
+    """Money, or an authority that refuses, ends a round that lost an answer and cannot park. The count and its unknown
+    cost join the host notice once; the retained answer and the authority's own record keep their bytes."""
+    from ouroboros import usage_accounting as ua
+    from ouroboros.tools import services
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    loss = {"round_id": "e:round:2", "round": 2, "llm_call_id": "one", "failure_code": "provider_outcome_unknown",
+            "physical_attempt_id": "lost", "attempt_custody_state": "unresolved"}
+    _, registry, limit, trace = _forced_test_context(tmp_path, usage={"execution_id": "e", "llm_call_refs": [loss]})
+    leaving = loop_mod._LoopExitContext(tools=registry, drive_root=tmp_path, task_id="parent1", event_queue=None,
+                                        drive_logs=tmp_path / "logs", accumulated_usage=limit.accumulated_usage, llm_trace=trace)
+    if ending == "refused-authority":
+        refusal = ua.BillingAuthorityUnavailable("fixture", kind="refused", cause="root_lineage_missing")
+        text, usage, _ = loop_mod._handle_authority_unavailable(refusal, leaving, limit_ctx=limit)
+        assert text == usage["host_notice_row"]["record"]
+    else:
+        loop_mod._replace_delivery_candidate(registry, limit, trace, "Exact retained answer.", control="replace")
+        monkeypatch.setattr(ua, "usage_breakdown", lambda *_a, **_kw: {"physical_calls": 1, "integrity_degraded": False})
+        if ending == "stale":  # a service this ending stops lost its output after the answer
+            monkeypatch.setattr(services, "stop_task_services", lambda _ctx: [{
+                "service_id": "preview", "name": "preview", "lifecycle": "stopped", "artifact_output_failed": True,
+                "artifact_outputs": "report.html is missing"}])
+        text, usage, _ = loop_mod._handle_budget_exceeded(ua.BudgetExceeded("fixture"), leaving, limit_ctx=limit)
+        assert text == "Exact retained answer."
+    notice = usage["terminal_host_notice"]
+    assert notice.count("1 lost answer; unreported cost remains unknown.") == 1 and "lost answer" not in text
+    assert ("STALE-EVIDENCE NOTICE" in notice) is (ending == "stale")
+    assert usage["_pending_transport_outcome"]["physical_attempt_id"] == "lost"
+
+
 @pytest.mark.parametrize("presence", [{}, {"current_task_type": "presence"},
                                      {"task_metadata": {"presence": {"binding": "b"}}}])
 def test_unknown_policy_admits_direct_turns_but_not_a_readable_operation(tmp_path, presence):
-    """Direct turns, including Presence, share bounded recovery; accepted operations only rejoin."""
+    """Direct turns, including Presence, recover as any work does; accepted operations only rejoin."""
     notes = []
     direct = SimpleNamespace(task_id="t", is_direct_chat=True, _accumulated_usage={}, **presence)
     episode = transport.reconcile_transport_wait(None, direct, msg_present=False,
         error_kind="provider_outcome_unknown", drive_logs=tmp_path, task_id="t", model="m",
         emit_progress=lambda text, **_kw: notes.append(text))
-    assert episode is not None and episode.interactive and episode.wait_cause == "provider_outcome_unknown"
-    assert episode.wait_bound_sec is not None and notes and "Stop cancels" not in notes[0]
+    assert episode is not None and episode.wait_cause == "provider_outcome_unknown"
+    assert notes and notes[0].endswith("Stop cancels.")
     readable = {"_pending_transport_outcome": {"physical_attempt_id": "a", "same_operation_recoverable": True}}
     direct._accumulated_usage = readable
     assert transport.reconcile_transport_wait(None, direct, msg_present=False,
@@ -419,7 +511,6 @@ def test_unknown_policy_admits_configured_session_model_to_managed_continuation(
         error_kind="provider_outcome_unknown", drive_logs=tmp_path, task_id="t", model="m",
         emit_progress=lambda *a, **kw: None)
     assert episode is not None and episode.wait_cause == "provider_outcome_unknown"
-    assert not episode.interactive
 
 
 def _selected_recovery(monkeypatch, tmp_path, model, remote_target, respond, *, use_local, notes=None):

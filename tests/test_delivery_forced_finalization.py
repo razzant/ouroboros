@@ -312,8 +312,7 @@ def test_presence_handoff_does_not_replace_ordinary_forced_finalization(tmp_path
     loop, registry, limit_ctx, _trace = _forced_test_context(tmp_path)
     registry._ctx.task_metadata["presence"] = {"binding_id": "presence-binding"}
     registry._ctx._swarm_handoff_attempt = {
-        "task_id": "presence-work", "routing_token": "route-token", "status": "scheduled",
-        "reason": "", "response": "OK: task presence-work accepted and durably scheduled",
+        "task_id": "presence-work", "routing_token": "route-token", "status": "queued", "reason": "",
     }
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_args, **_kwargs: (
         {"role": "assistant", "content": "Current verified Presence work."}, 0.0))
@@ -855,20 +854,21 @@ def test_forced_retained_candidate_notice_preserves_unchanged_revision(
     assert returned_trace["delivery_candidate"]["content_sha256"] == candidate.content_sha256
 
 
-def test_forced_accepting_exit_carries_the_confirmed_reply_target(tmp_path, monkeypatch):
+def test_forced_accepting_exit_carries_the_reply_target(tmp_path, monkeypatch):
     """A deadline/budget wrap-up that accepted finish_task(about_work=…) keeps the addressee in
     usage exactly as the ordinary exit does (loop_delivery's _completion_selected transfer), and the
-    terminal send event then addresses that confirmed work — never a fresher id. The confirmed-at-
-    call-time branch never enters unconfirmed_routing_acts, so this is the forced rail's own carry."""
+    terminal send event then addresses that work — never a fresher id. The work it names is one this
+    turn itself started or told, landed or not."""
     loop, registry, ctx, trace = _forced_test_context(tmp_path)
     tool_ctx = registry._ctx
-    # An owner turn that confirmed starting this work (is_direct_chat + owner ingress).
+    # An owner turn that started this work (is_direct_chat + owner ingress).
     tool_ctx.is_direct_chat = True
     tool_ctx.task_metadata = {**tool_ctx.task_metadata, "origin_suppressed": True}
-    tool_ctx._confirmed_reply_works = {"work-confirmed"}
+    tool_ctx.unconfirmed_routing_acts = [
+        {"action": "promote_chat_to_task", "target": "work-started", "about_work": "work-started"}]
 
     answer = "Wrap-up: the first probe is green; the second one is still unread."
-    request = {"action": "finish", "answer": answer, "about_work": "work-confirmed"}
+    request = {"action": "finish", "answer": answer, "about_work": "work-started"}
     monkeypatch.setattr(loop, "call_llm_with_retry",
                         lambda *_a, **_k: ({"role": "assistant", "content": json.dumps(request)}, 0.0))
 
@@ -877,8 +877,8 @@ def test_forced_accepting_exit_carries_the_confirmed_reply_target(tmp_path, monk
 
     assert text == answer
     assert returned_trace["forced_completion_request"]["status"] == "selected"
-    assert usage.get("about_work_task_id") == "work-confirmed"
-    # The terminal projection addresses the confirmed work (the ordinary rail's same consumer).
+    assert usage.get("about_work_task_id") == "work-started"
+    # The terminal projection addresses that work (the ordinary rail's same consumer).
     from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL, prepare_terminal_send_event
 
     event = prepare_terminal_send_event(
@@ -886,7 +886,7 @@ def test_forced_accepting_exit_carries_the_confirmed_reply_target(tmp_path, monk
         {**usage, "terminal_origin": TERMINAL_ORIGIN_MODEL_FINAL},
         {"type": "send_message", "chat_id": 1, "task_id": "parent1", "text": text},
         presence=False, custody_audit={})
-    assert event["progress_meta"]["about_work_task_id"] == "work-confirmed"
+    assert event["progress_meta"]["about_work_task_id"] == "work-started"
 
 
 def test_forced_finalization_stops_services_before_model_and_binds_evidence(
@@ -1160,8 +1160,33 @@ def test_wrapup_is_forced_while_real_ledger_admission_still_fits(tmp_path, monke
     assert accounting.usage_projection(tmp_path, root_task_id="parent1")["accounted_usd"] == 98.5
 
 
-def test_forced_owner_arrival_gets_one_complete_refresh(tmp_path, monkeypatch):
+class _AdmissionLock:
+    """Not recursive, as the agent's own: a second take by its holder fails here instead of hanging."""
+
+    held = False
+
+    def acquire(self):
+        assert not self.held, "the admission lock was taken again by its holder"
+        self.held = True
+
+    def release(self):
+        self.held = False
+
+    __enter__ = acquire
+
+    def __exit__(self, *_exc):
+        self.release()
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
+def test_forced_owner_arrival_gets_one_complete_refresh(tmp_path, monkeypatch, sealed):
+    """Words that land during the forced call make its draft stale and buy one refresh. When an earlier author stop
+    left the root sealed, the real release runs before that refresh: it takes the admission lock itself, withdraws
+    the recorded stop and drops the token."""
     import hashlib
+
+    from ouroboros.delivery_seal import seal_author_stop
+    from ouroboros.loop_completion_schema import record_stopped_completion
 
     incoming = queue.Queue()
     loop, registry, ctx, trace = _forced_test_context(tmp_path, incoming=incoming)
@@ -1182,10 +1207,28 @@ def test_forced_owner_arrival_gets_one_complete_refresh(tmp_path, monkeypatch):
         "binding_hash": "old-binding",
         "aggregate_signal": "PASS",
     }]
-    calls = []
+    calls, at_call, released, lock = [], [], [], _AdmissionLock()
+
+    def end_fence(*, outcome, **facts):
+        if outcome == "author_stop":
+            return {"ok": True, "status": "sealed"}
+        released.append((outcome, facts, lock.held, "task_completion" in trace))
+        return {"ok": True, "status": "released"}
+
+    if sealed:  # the retained answer was a stop whose seal closed the root before its delivery was held
+        registry._ctx.owner_message_admission_lock = lock
+        registry._ctx.owner_message_admission_agent = SimpleNamespace(
+            _owner_message_generation=0, _accepting_owner_messages=True)
+        registry._ctx.begin_acceptance_fence = lambda **_kw: {
+            "ok": True, "status": "active", "token": "root-seal", "owner_message_generation": 3}
+        registry._ctx.end_acceptance_fence = end_fence
+        record_stopped_completion(trace, {"rationale": "The rest needs the owner's decision."}, old)
+        assert seal_author_stop(registry._ctx, "parent1", trace) is True
 
     def forced_model(_llm, messages, *_args, **_kwargs):
         calls.append(str(messages))
+        at_call.append((getattr(registry._ctx, "_task_acceptance_sealed_fence_token", None),
+                        "task_completion" in trace, len(released)))
         if len(calls) == 1:
             incoming.put("also include the newly requested criterion")
             return {"role": "assistant", "content": "Stale forced draft."}, 0.0
@@ -1209,6 +1252,12 @@ def test_forced_owner_arrival_gets_one_complete_refresh(tmp_path, monkeypatch):
     ).hexdigest()
     assert len(registry._ctx._owner_directives) == 1
     assert returned_trace["delivery_candidate"]["acceptance_binding"]["authoritative"] is False
+    # (token, stop recorded, releases so far) at each call: still sealed for the first, released before the refresh.
+    assert at_call == ([("root-seal", True, 0), (None, False, 1)] if sealed else [(None, False, 0)] * 2)
+    # One request, for the retained token, inside the lock, after the stop was withdrawn.
+    release = ("revision", {"token": "root-seal", "expected_generation": 3}, True, False)
+    assert released == ([release] if sealed else [])
+    assert "task_completion" not in returned_trace
 
 
 def test_forced_owner_refresh_keeps_words_without_resending_rejected_tools(tmp_path, monkeypatch):
@@ -1480,7 +1529,7 @@ def test_forced_door_compares_a_retained_selector_against_the_final_child_sample
 
     monkeypatch.setattr(task_tree_ledger, "child_result_disposition_row", ledger)
     monkeypatch.setattr(loop, "_current_delivery_candidate", current)
-    monkeypatch.setattr("ouroboros.tools.control_runtime._confirmed_handoff", lambda _ctx, work: work == "linked-work")
+    monkeypatch.setattr("ouroboros.tools.control_runtime._handed_to", lambda _ctx, work: work == "linked-work")
     dispatched = []
     monkeypatch.setattr("ouroboros.tools.control_runtime.commit_forced_work_replies",
                         lambda *_args: dispatched.append(True))

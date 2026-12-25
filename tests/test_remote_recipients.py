@@ -718,6 +718,37 @@ def test_a_composition_changed_between_the_preview_and_the_save_is_shown_again_n
     assert again.json()["recipients"]["fingerprint"] != shown["fingerprint"]
 
 
+@pytest.mark.parametrize("scope", ["safety", "work_safety"])
+def test_a_choice_of_a_checker_names_the_words_from_elsewhere_and_refuses_an_answer_to_other_words(composer, monkeypatch, scope):
+    """The two ways Safety reaches a server engine: following Main there, and one waiting work's switch. The preview says
+    a check can be shown words from another conversation; a yes given to a text without that sentence saves nothing."""
+    root, client = composer
+
+    def ask(shown=None):
+        answer = shown and {"fingerprint": shown["fingerprint"], **({"checker": "send"} if "checker" in shown else {})}
+        if scope == "safety":
+            reply = _main(client, answer=answer)
+            return reply.status_code, reply.json().get("recipients")
+        try:
+            with recipients.owner_answer(recipients.normalize_answer(answer)):
+                recipients.judge_work_switch("safety", THERE, False, root=root, task_id="waiting-task")
+        except recipients.RecipientsUnconfirmed as asked:
+            return 409, asked.view
+        return 200, None
+
+    with monkeypatch.context() as earlier:
+        earlier.setitem(recipients.SCOPES, scope, recipients.SCOPES[scope].removesuffix(recipients._SHOWN_WORDS))
+        _status, short = ask()
+    before = _disk()
+    status, view = ask(short)
+    assert status == 409 and _disk() == before and view["fingerprint"] != short["fingerprint"]
+    [send] = [send for found in view["recipients"] for send in found["sends"] if send["scope"] == scope]
+    for named in ("the messages that led to it", "from another conversation", "a private one included",
+                  "with what you wrote in that chat after it and how it was changed"):
+        assert named in send["carries"], named
+    assert ask(view)[0] == 200
+
+
 def test_a_role_returning_to_follow_main_is_judged_as_the_write_lands(composer):
     _root, _client = composer
     _write(_settings(THERE, grants=[_grant(scope) for scope in ("main", *FOLLOWERS)]))
@@ -1212,7 +1243,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     assert loop_transport.consent_unconfirmed(usage) and not loop_transport.engine_unanswered(usage)
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
     now = time.monotonic()
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, last_note_monotonic=now - 10_000.0,
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=now - 180, note_due=True,
                                                   redials=4)
     episode.note_unsent(usage)
     assert loop_transport.transport_wait_step(
@@ -1224,7 +1255,7 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     words = dict(is_context_overflow=False, is_transport_wait=True, waited_sec=120.0, is_deadline_exhausted=False)
     assert loop_transport.provider_terminal_fallback_text(usage, **words).startswith(
         "⚠️ Sending to this work's server engine was not confirmed where the work runs now, or could not be checked: "
-        "the last request was not sent ($0 for it), and the task ended after 2.0 min of waiting without completing.")
+        "the last request was not sent ($0 for it), and the work ended after 2.0 min of waiting without completing.")
     assert loop_transport.provider_terminal_fallback_text(
         usage, control_reason=REASON_OWNER_STOPPED_DIRECT_TURN, wait_cause="transport_unavailable", **words
     ).startswith("⚠️ The owner requested Stop while sending to its server engine was not confirmed or could not be checked.")
@@ -1272,7 +1303,7 @@ def test_the_consent_wait_is_said_where_it_begins_and_claims_no_known_absence(
             episode, ctx, msg_present=False, error_kind="transport_unavailable", **say) is episode
     assert episode.consent_unconfirmed and notes[1:] == [loop_transport.CONSENT_WAIT_WORDS]
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda _sec, _wake: False)
-    episode.last_note_monotonic = time.monotonic() - 10_000.0  # its next note is due, whatever the host's uptime
+    episode.note_due = True  # its next note is due
     assert loop_transport.transport_wait_step(
         episode, tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, _accumulated_usage=usage, task_attempt=1)),
         error_kind="transport_unavailable", drive_root=None, drive_logs=tmp_path, task_id="t-cw", model=THERE,

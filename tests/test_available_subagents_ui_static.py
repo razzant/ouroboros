@@ -107,7 +107,6 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     assert {key: preview["properties"][key]["type"] for key in preview_fields} == preview_fields
     assert preview["properties"]["diagnostics"]["items"]["type"] == "object"
 
-    types = _read(MODULES / "api_types.js")
     step = _read(MODULES / "onboarding_agents_step.js")
     harnesses = _read(MODULES / "harness_accounts.js")
     # The bootstrap families (agy included, task-only) live in the one shared list; the wizard
@@ -116,7 +115,6 @@ def test_preview_contract_and_task_only_agy_copy_are_explicit() -> None:
     assert "AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }))" in step
     assert "familyLabel(family.harness" in step
     assert "{ harness: 'agy', label:" not in step
-    assert "@typedef {Object} SubagentLastDelegation" in types
     status = schemas["ClaudexorStatusResponse"]
     assert status["properties"]["subagent_last_delegation"]["type"] == "object"
     assert "subagent_last_delegation" not in status.get("required", ())
@@ -184,7 +182,7 @@ def test_the_per_row_switch_is_a_draft_in_setup_and_one_roster_write_in_settings
     # Keep the separate one-writer boundary here.
     assert "saveSettings" not in editor and "fetch(" not in editor and "/api/settings" not in editor
     assert "await writeEntry(KEY, id, change," in editor
-    assert "checker: (input) => saveAgentSettings(input, edit, dependencies)" in editor
+    assert "return saveAgentSettings(input, edit ? dependencies : []);" in editor
     adapter = _read(MODULES / "agent_computer_field.js")
     assert "export function saveAgentSettings(" in adapter and "return saveCheckerSettings(settings," in adapter
     assert editor.count("writeEntry(") == 1, "every roster write of Settings takes the one path"

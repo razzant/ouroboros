@@ -2,7 +2,7 @@
 // Optional questions let work continue under an assumption; required questions
 // wait. Both become records after settlement; confirmed routing becomes an ack.
 import { createQuizSubmission } from './quiz_submission.js';
-import { MAX_DECISION_COMMENT, MAX_QUIZ_OPTIONS } from './api_types.js';
+import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { renderRoutingAnnotation, routingOptionLabel } from './routing_receipt.js';
 import { paintAttachmentOutcome } from './chat_attachments.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
@@ -18,7 +18,7 @@ import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { feedScale, readBand } from './project_read_state.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { afterMotion } from './motion.js';
-import { isRoutingAck, routingAckBubble } from './chat_history_replay.js';
+import { isRoutingAck, routedAt, routingAckBubble } from './chat_history_replay.js';
 import { reconcilePortalNotes } from './work_portal.js';
 import { apiClient } from './api_client.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
@@ -1008,8 +1008,7 @@ export function createChatDecision({
             if (closeButton && record) { closeButton.remove(); changed = true; }
             else if (closeButton) closeButton.disabled = !answerable || Boolean(String(comment?.value || '').trim());
             if (comment) comment.disabled = !answerable;
-            if (send && comment) send.disabled = !answerable || !String(comment.value || '').trim()
-                || String(comment.value || '').length > MAX_DECISION_COMMENT;
+            if (send && comment) send.disabled = !answerable || !String(comment.value || '').trim();
             const reason = current.closed_reason || card.dataset.closedReason || '';
             if (state === 'closed' && reason) {
                 let line = card.querySelector('.chat-quiz-closed-reason');
@@ -1230,7 +1229,7 @@ export function createChatDecision({
         // A full withheld copy keeps the same geometry. setCardState disables the form until a current read
         // re-enables it, or gives its box to a recorded answer.
         else if (complete && (ANSWERABLE_QUIZ_STATES.includes(quiz.state) || (mirror?.needsValidation && quiz.state === 'unknown')))
-            commentField = appendQuestionReplyControls(card, quiz, { showToast, onDomWrite,
+            commentField = appendQuestionReplyControls(card, quiz, { onDomWrite,
                 submit: text => submitAnswer(card, quiz, null, text),
                 close: reason => submitAnswer(card, quiz, null, reason, setCardState, 'close') });
 
@@ -1347,8 +1346,9 @@ export function createChatDecision({
             checking.delete(card);
             const status = res ? res.status : 0;
             if (status === 503 && body?.error === 'dispatch_unconfirmed' && body.state === 'unconfirmed') {
-                // The saved steer may already have reached its reader. A live receipt can beat this response.
-                if (current()) renderRoutingDecision(bubble, { status: 'unconfirmed', action: 'steer_task' });
+                // The saved choice is queued, or may already have reached its reader. A live receipt can beat this response.
+                if (current()) renderRoutingDecision(bubble, { action: 'route_decision',
+                    status: body.reason === 'confirmation_timeout' ? 'dispatch_pending' : 'unconfirmed' });
                 return;
             }
             if (status === 409 && body && body.state) {
@@ -1426,10 +1426,10 @@ export function createChatDecision({
         return card;
     }
 
-    function renderRoutingDecision(bubble, annotation, reopened = false) {
+    function renderRoutingDecision(bubble, annotation, reopened = false, readOrder = Infinity) {
         // ONE entry point for a user bubble's routing surface: the picker card for an actionable refusal, else the
         // plain ack line; a file the host could not attach keeps its own never-folded note beside either.
-        if (!bubble) return false;
+        if (!bubble || readOrder < routedAt.get(bubble)) return false;
         return onDomWrite(() => {
             const cmid = String(bubble.dataset.clientMessageId || '');
             const status = String((annotation && annotation.status) || '');
@@ -1472,10 +1472,11 @@ export function createChatDecision({
      * (`own` alone).
      */
     function applyRoutingAck(feed, frame, { own }) {
-        if (!isRoutingAck(frame)) return false;
-        const bubble = routingAckBubble(feed, frame, chatId, own);
+        const bubble = isRoutingAck(frame) && routingAckBubble(feed, frame, chatId, own);
+        if (!bubble) return false;
+        routedAt.set(bubble, nextRevisionOrder());
         const changed = renderRoutingDecision(bubble, frame, frame.action === 'route_decision');  // a reopen (#5691)
-        if (bubble && isMain) reconcilePortalNotes(feed, bubble);
+        if (isMain) reconcilePortalNotes(feed, bubble);
         return changed;
     }
 

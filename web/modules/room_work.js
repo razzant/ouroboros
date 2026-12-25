@@ -18,7 +18,7 @@
  *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
 import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
-import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
+import { bindContentButton, confirmAndSendRestart, observedCauseOf } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
 import { compareTimelineOrder } from './chat_timeline_order.js';
@@ -81,7 +81,7 @@ export function cardRowView(view = {}, { settled = false, closing = '' } = {}) {
     const outcome = OUTCOME_TONES[view.phase] ? String(view.phase) : '';
     return { word: String(view.text || ''), secondary: String(view.secondary || ''),
         tone: OUTCOME_TONES[outcome] || (settled ? 'ended' : 'unknown'), mark: outcome ? 'none' : 'ring', owner: false,
-        outcome, focus: settled ? String(closing || '') : '' };
+        outcome, focus: String(closing || '') };
 }
 
 /** The card a work's row goes to: its current episode's, else another of its episodes' root cards that is shown
@@ -449,7 +449,8 @@ export function createRoomWork({
         if (asPanel && !items.some((item) => item.kind !== 'question')) {
             const latest = latestRepresentedRoot([...records.values()]);
             if (latest) items.push({ id: latest.groupId, kind: 'task', work: null, record: latest, latest: true,
-                view: cardRowView(desiredLiveCardPhase(latest, replayTerminalPhase(latest)), { settled: latest.finished, closing: closingLine(latest) }),
+                view: cardRowView(desiredLiveCardPhase(latest, replayTerminalPhase(latest)), { settled: latest.finished,
+                    closing: latest.finished ? closingLine(latest) : observedCauseOf(latest) }),
                 confirmed: false, cmid: '', startedAt: 0, episode: latest.groupId, attempt: null, activity: '' });
         }
         return items.map(decorate);
@@ -1242,10 +1243,10 @@ export function createRoomWork({
         close({ restoreFocus: false });
         // The task that asked (a Continue or a helper), never the work's first root.
         const shown = await revealQuestion?.(row.question.taskId || row.id, row.question.quizId, { focus: 'question' });
-        // Its Back returns to the passage, or to the present the reader followed; it never reads a let-go page
-        // again (DESIGN "Room work status"): only a work's own Back revisits one.
+        // Its Back returns to the passage (a card that left the feed stands again), or to the present the reader followed;
+        // it never reads a let-go page again (DESIGN "Room work status"): only a work's own Back has a page to revisit.
         if (shown && !destroyed && intent === navigationIntent && !page.hidden && page.isConnected) {
-            showBack(place.anchor, place.present ? { present: true } : null);
+            showBack(place.anchor, place.present ? { present: true } : { anchor: place.anchor });
         }
     }
 

@@ -742,7 +742,7 @@ def _acknowledge_inline_terminal(ctx: ToolContext, projected: Dict[str, Any]) ->
 
         root, reader = custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or "")
         entry = run(root, str(payload.get("run_id") or ""))
-        if entry is None or not entry.output_complete or not entry.output_source:
+        if entry is None or not entry.output_complete or not entry.output_source or output_consumed_by_reader(entry, reader):
             return
         if reader != entry.task_id and retry_result_status(ctx, root, entry.run_id)[0] != custody.OWNED:
             return

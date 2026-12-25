@@ -111,10 +111,17 @@ def _previous_turn_line(previous: Mapping[str, Any]) -> str:
                 f"; its record: {json.dumps(record, ensure_ascii=False)}." if record else ".")
         elif status in {"failed", "cancelled", "rejected_duplicate"}:
             work = f" Its deferred work (task {ref}) ended {status}."
+        elif status == "unknown":  # ``promotion_intent.start_held``
+            work = f" Whether its deferred work (task {ref}) started is unknown; nothing starts it again by itself."
         elif status == "absent":
             work = f" Its deferred work (task {ref}) has no task row."
         else:
             work = f" Work continues as task {ref} (status {status})."
+    if previous.get("continuing") and previous.get("returned"):  # a restart cut it and brought it back
+        return (f"Previous turn in this conversation (task {previous.get('task_id')}, stopped {finished}) was cut by the "
+                f"application's restart before its end; its confirmed acts here so far: {' / '.join(said) or 'none'} "
+                f"(a send no receipt confirmed may still have landed).{work} "
+                "It is back as the same turn, is still the responsible author and may reply; do not redo its work.")
     if previous.get("continuing"):
         return (f"Previous turn in this conversation (task {previous.get('task_id')}, yielded {finished}) left the "
                 f"conversation while its result awaits review, outcome so far {previous.get('outcome')}: {body}.{work} "
@@ -151,6 +158,7 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
     ``manage_schedules`` read and its withdrawal also apply. An unreadable table is said, never empty.
     """
     from ouroboros.dialogue_provenance import presence_relation_metadata
+    from ouroboros.schedule_contract import NO_END
     from supervisor.followup_policy import observed_store
     from supervisor.queue_schedules import load_schedule_store, presence_promise_store, schedule_tool_projection
     from supervisor.schedule_view import schedule_lifecycle_status
@@ -183,7 +191,8 @@ def _own_promises_section(drive_root: Path, value: Mapping[str, Any], binding: s
             when = f"watch {json.dumps(facts, ensure_ascii=False)}"
         else:
             when = (f"once at {trigger.get('run_at')}" if trigger.get("type") == "once"
-                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'})")
+                    else f"cron {trigger.get('expr')} ({row.get('timezone') or 'local time'}), "
+                         + ("no end" if row.get("until") == NO_END else f"until {row.get('until')}"))
         waiting = row.get("waiting") or {}
         state = f"waiting: {waiting.get('reason')} since {waiting.get('since')}" if waiting.get("reason") else row["status"]
         lines.append(f"- {row['id']} [{state}; {when}" + (f"; next {row['next_run_at']}" if row.get("next_run_at") else "")
@@ -253,7 +262,7 @@ def _started_work_section(drive_root: Path, value: Mapping[str, Any], task_id: s
         "result row leads). Being listed says nothing about whether its result reached anyone. Where your "
         "tools include them, get_task_result(task_id, presence_scope=\"own_binding\") reads one exactly, "
         "tell_task gives it new facts as this task's own message, and presence_cancel_work requests its "
-        "cancellation. Work of other places and the owner's other tasks are not addressable from here.\n\n"
+        "cancellation. Other running work takes your notes too, but is not cancelled from here.\n\n"
         + "\n".join(lines)
     )
 
@@ -473,21 +482,6 @@ def build_presence_context_section(drive_root: Path, value: Any, task_id: str = 
         parts.append("## Previous turn (host-authored facts)\n\n" + _previous_turn_line(previous))
     if continuing := _continuing_section(value):
         parts.append(continuing)
-    attempt = value.get("previous_attempt")
-    if isinstance(attempt, Mapping):
-        delivered = attempt.get("delivered")
-        if not isinstance(delivered, list):
-            detail = "whether it already sent anything is unknown (no delivery receipts are readable for that attempt)"
-        else:
-            uncertain = int(attempt.get("uncertain_count") or 0)
-            detail = f"it had already delivered {'at least ' if uncertain else ''}{attempt.get('delivered_count')} message(s)" + (
-                ": " + " / ".join(json.dumps(str(text), ensure_ascii=False) for text in delivered) if delivered else "") + (
-                f"; {uncertain} more part(s) may have landed (the provider never confirmed them)" if uncertain else "")
-        parts.append(
-            "## Previous attempt of this same event (host-authored facts)\n\n"
-            f"The host lost an earlier attempt of this event before it finished; {detail}. "
-            "Do not resend what was already delivered."
-        )
     try:
         own_work = _own_work_section(root, value, task_id)
     except Exception:

@@ -1015,15 +1015,9 @@ def promote_child_task_refs(
             from ouroboros.headless import _copy_child_artifacts_to_parent
             from ouroboros.workspace_capture_result import rebuild_artifact_bundle
 
-            def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
-                path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
-                return str((path if path.is_absolute() else child_root / path).resolve(strict=False))
-
-            pending = {source(row["path"]) for row in
-                       (child_result.get("child_ref_promotion") or {}).get("pending_refs", [])
-                       if isinstance(row, dict) and row.get("kind") == "task_artifact" and row.get("path")}
+            # A retry takes the rows whose copy failed, a lost file's too: it may stand there again.
             selected = [row for row in artifacts if isinstance(row, dict) and (
-                not retry_only or initially_deferred or bool(row.get("path")) and source(row["path"]) in pending)]
+                not retry_only or initially_deferred or row.get("copy_status") == "failed")]
             if selected:
                 copied = _copy_child_artifacts_to_parent(parent_root, task_id, child_root, selected, promotion=state)
                 iterator = iter(copied)
@@ -1177,10 +1171,13 @@ def _publish_new_call_manifest(path, payload, *, trailing_newline):
     from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, publish_exclusive, rename_exclusive
     from ouroboros.task_custody import fence_publication
     from ouroboros.temp_sweep import atomic_temp_path
+    from ouroboros.utils import assert_test_data_path, machine_json
 
+    assert_test_data_path(path)
     staged = atomic_temp_path(path)
     try:
-        atomic_write_json(staged, payload, trailing_newline=trailing_newline)
+        # Written once: a name nobody else has needs no replacement of its own, only the publication below.
+        staged.write_bytes((machine_json(payload) + ("\n" if trailing_newline else "")).encode("utf-8"))
         _chmod_private(staged)
         fence_publication()
         try:

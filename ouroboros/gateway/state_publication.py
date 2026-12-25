@@ -45,6 +45,7 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
              (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
 ``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
+``consciousness_allowance`` the 24 h window the serving clock shows now: this look, not a new body, refreshes a due one.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
@@ -59,7 +60,7 @@ as the last production read them: the in-memory value ``/api/health`` serves wit
 
 Display only: no mutation authority is derived from a publication (every door re-reads its own);
 its generation and age ride the response headers. A parked deadline bounds reuse on the ordinary state poll;
-other clock-only wording (consciousness due, rolling allowance) refreshes at the next revision move.
+other clock-only wording (consciousness due) refreshes at the next revision move.
 """
 from __future__ import annotations
 
@@ -152,6 +153,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
     list whole."""
     from supervisor import queue
     from supervisor.queue_publication import queue_revision
+    from supervisor.task_model_wait import connection_wait
 
     pending = [str(task.get("id") or "") for task in list(queue.PENDING) if isinstance(task, dict)]
     running = []
@@ -162,7 +164,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
         if folder_waits is not None and wait:
             folder_waits[str(task_id), attempt] = wait
         live = [(meta.get("active_llm_call") or {}).get("model_activity"), *(meta.get(key) for key in (
-            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait]
+            "context_attempt", "lead", "_lead_request_id", "processing_last")), wait, connection_wait(meta)]
         running.append((str(task_id), attempt, json.dumps(live, sort_keys=True, default=str),
                         str(meta.get("turn_phase") or "")))
     reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
@@ -359,13 +361,15 @@ def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
 
 def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
           builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None,
-          folder_waits: Optional[dict] = None, model_catalog: Optional[tuple] = None) -> Tuple[Any, ...]:
+          folder_waits: Optional[dict] = None, model_catalog: Optional[tuple] = None,
+          spend: Optional[dict] = None) -> Tuple[Any, ...]:
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` and
-    ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
+    ``authors`` and ``spend`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``,
+    ``observed_allowance``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.extension_routing import model_routing_catalog
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
-    from supervisor.consciousness_carriers import observed_stop_here
+    from supervisor.consciousness_carriers import observed_allowance, observed_stop_here
 
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
     return (
@@ -375,6 +379,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
+        ("consciousness_allowance", observed_allowance(drive_root) if spend is None else spend),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
@@ -441,6 +446,7 @@ class Publisher:
         checkout identities, Presence authors, live folder waits and the extension model catalog."""
         from ouroboros.conversation_lease import live_presence_roots
         from ouroboros.extension_routing import model_routing_catalog
+        from supervisor.consciousness_carriers import observed_allowance
 
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
@@ -448,9 +454,9 @@ class Publisher:
         direct, checkout = _direct_turns_source(), checkout_identities(builtin_dir)
         authors = live_presence_roots(self.drive_root)
         model_catalog = model_routing_catalog()
-        folder_waits: dict = {}
+        folder_waits, spend = {}, observed_allowance(self.drive_root)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
-                      authors=authors, folder_waits=folder_waits, model_catalog=model_catalog),
+                      authors=authors, folder_waits=folder_waits, model_catalog=model_catalog, spend=spend),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
         probed = ("stores", None) not in key and ("usage", None) not in key
         if (held is not None and probed and held.census_reusable and held.key == key
@@ -464,6 +470,8 @@ class Publisher:
         produced = produce(direct, checkout, authors, folder_waits, model_catalog)
         bindings = produced.pop("task_bindings") or {}
         roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
+        # A read of the spend that landed since the probe may stand in this body: then the key is not its own.
+        verified = verified and observed_allowance(self.drive_root) == spend
         with self._lock:
             self._generation += 1
             self.productions += 1

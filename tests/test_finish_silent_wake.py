@@ -175,6 +175,20 @@ def test_clean_silent_wake_publishes_nothing_and_keeps_its_record(wake, answer, 
     assert metrics and "cost_accounting_status" in metrics[0], "cost stays on the record"
 
 
+@pytest.mark.parametrize("told", [True, False])
+def test_a_silent_run_stores_that_it_answered_someone_in_another_place(wake, told):
+    """That fact is the label's alone (docs/DESIGN.md "Consciousness"): the run stays silent for every notice and Main."""
+    from ouroboros import dialogue_store
+
+    dialogue_store.append(wake.root, "chat", {
+        "task_id": TASK_ID if told else "another-run", "type": "presence_delivery", "direction": "out", "chat_id": -7,
+        "source": "skill:mail", "text": "On it.", "ts": "2026-10-21T10:00:30Z", "transport": {"delivery": {"state": "accepted"}}})
+    text, usage, trace, bus = wake.run([finish(silent=True)])
+    pending, stored = emit(wake, text, usage, trace, bus=bus)
+    assert sends(pending) == [] and quiet_finish(stored) and "owner_message_sent" not in stored
+    assert stored.get("spoke_elsewhere", False) is told
+
+
 def test_internal_work_and_earlier_sends_remain(wake):
     wake.registry.override_handler("chat_history", lambda _ctx, **kw: "read result")
     note = call("send_user_message", {"text": "Found the regression source."})
@@ -1335,7 +1349,7 @@ def _hidden_relay(wake, monkeypatch, human_room):
         emitted.append(event)
         _handle_steer_task(event, sup)
     teller.event_queue = SimpleNamespace(put_nowait=dispatch)
-    assert "Message written" in _tell_task(teller, TASK_ID, "Please confirm the handoff to me.")
+    assert "Queued for" in _tell_task(teller, TASK_ID, "Please confirm the handoff to me.")
     wake.ctx.current_chat_id, wake.ctx.is_direct_chat = human_room, False
     return emitted[0]["relay_id"], metadata, task
 

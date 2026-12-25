@@ -232,6 +232,33 @@ def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
             usage[flag] = True
 
 
+def spoke_elsewhere(root: Any, task_id: Any) -> bool:
+    """Whether a run that ends silent here told someone something in another place: a confirmed send or a released reply
+    of its own (``consciousness_view.first_reply_at``), one indexed read at its finish. Unread, it claims nothing."""
+    from ouroboros.consciousness_view import first_reply_at
+
+    try:
+        return first_reply_at(root, str(task_id or "")) is not None
+    except Exception:
+        log.debug("replies of %s elsewhere unread", task_id, exc_info=True)
+        return False
+
+
+def silence_facts(row: Dict[str, Any]) -> Dict[str, bool]:
+    """A settled row's silence as its card, its notices and Main read it (``quiet_finish``) and, beside it, the fact its
+    label alone needs: the work answered someone elsewhere, so the label never says that nobody was told."""
+    from ouroboros.task_finalization import quiet_finish
+
+    return {"quiet_effective": quiet_finish(row),
+            **({"spoke_elsewhere": True} if row.get("spoke_elsewhere") is True else {})}
+
+
+def told_nobody(row: Dict[str, Any]) -> bool:
+    """Whether a settled row's label may say that no one was told (``silence_facts``); page twin: ``toldNobody``."""
+    facts = silence_facts(row)
+    return facts["quiet_effective"] and "spoke_elsewhere" not in facts
+
+
 def own_summary(staged_by: Any, prior: Dict[str, Any]) -> Dict[str, Any]:
     """A terminal's proof that its accepted gist's sentence was staged by the attempt it ends: ``True`` beside the
     run's own host-stamped owner (``prior``, its RUNNING row). A sentence carried from another attempt, or one

@@ -122,12 +122,14 @@ class WorkPrimaryRoute(ChatModelRoute):
     # Only an undecided rules projection carries an empty model; then use_local has no route to qualify.
     cited: NotRequired[CitedModelWords]
     copied: NotRequired[Literal[True]]  # ``room`` only: the model the room started with, never chosen there by its owner
+    own: NotRequired[Literal[True]]  # ``mind`` only: the work's own model by Ouroboros's decision, no passing switch
 
 
 class WorkPendingRoute(ChatModelRoute):
     """The next route's scope, when known separately from the acting route's."""
 
     basis: NotRequired[str]
+    own: NotRequired[Literal[True]]
 
 
 # Departures by fallback, mind switch or owner wait-card switch carry `since` and `cause`, with

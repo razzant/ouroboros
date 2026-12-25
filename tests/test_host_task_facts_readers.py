@@ -120,7 +120,7 @@ def test_a_later_terminal_row_wins_the_status_while_the_preliminary_row_stays_as
         "terminal_root_projection", True, "canonical_task_result_after_finalization")
     assert "final=true; authority=canonical_task_result_after_finalization; stamp from terminal_root_projection" in (
         _stamp_line(late, 1))
-    assert _lane_two(tmp_path)["t-fail"].startswith(f"[{facts['ts']}; host; task t-fail] Failed. Root task t-fail.")
+    assert _lane_two(tmp_path)["t-fail"].startswith(f"[{facts['ts']}; host; task t-fail] Stopped. Root task t-fail.")
     history = Memory(drive_root=tmp_path).chat_history(count=10)
     assert render_row_text(facts) in history and PRELIMINARY in history  # the earlier row, unchanged
 
@@ -261,7 +261,7 @@ def test_memory_read_shows_each_page_stamp_with_the_finality_and_authority_it_re
     assert "t-ok" not in header and "t-fail" not in header
     assert node.index("text:\nBoth shipped.") < node.index("stamp t-ok:")
     assert f"stamp t-ok: status=completed; outcome=Done; phase=done; {PRELIMINARY}; from host_task_facts" in node
-    assert "stamp t-fail: status=failed; outcome=Failed; phase=error; verdict: " in node
+    assert "stamp t-fail: status=failed; outcome=Stopped; phase=cancelled; verdict: The task could not get a usable" in node
     assert f"; {final}; from terminal_root_projection" in node
     old = _memory_read(ctx, node_id=pages["Old."])
     assert "host stamp: 1 task — completed 1 (final=unknown);" in old.split("\n", 1)[0]

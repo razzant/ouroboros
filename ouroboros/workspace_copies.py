@@ -171,8 +171,8 @@ def _layout(folds: set, root: set) -> str:
 
 
 def _generation(data_dir: Any, folder: Path) -> Any:
-    """The copy records' cheap identity, taken before they are read: the records folder's ``stat`` (a record or its
-    lock file written, replaced or removed, the folder's mode changed), ``"absent"`` before the first copy, or ``None``
+    """The copy records' cheap identity, taken before they are read: the records folder's ``stat`` (a record written,
+    replaced or removed, the folder's mode changed; a record's lock lies elsewhere), ``"absent"`` before the first copy, or ``None``
     while that is unknown: a legacy registry awaits its import (``private_copy_read``) or a ``stat`` failed."""
     from ouroboros.subagent_worktrees import _legacy_registry_path
 

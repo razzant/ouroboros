@@ -154,9 +154,14 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     dispatch_event(early, sup)
     assert sent == [(project_chat, "Before the park", tid)]
     assert not execution.initial.done() and not execution.result.done() and tid in workers.RUNNING
+    assert presence_carrier.settle_ended_turn(tid, answered=True) is False  # an answer on its way is not overtaken
 
     [(park, *_)] = bus.drain(1)
     assert park["type"] == "budget_pause" and park["task_id"] == tid and "worker_id" not in park
+    row = workers.RUNNING[tid]
+    died = {"kind": "confirmed_dead_worker", "worker_id": carrier.wid, "worker": carrier, "task_id": tid, "meta": row,
+            "task": dict(row["task"]), "attempt": int(row["task"].get("_attempt") or 1), "exitcode": -9,
+            "drive_root": str(workers.DRIVE_ROOT)}  # what a health look before the park captured
 
     def unavailable_card(*args, **kwargs):
         observed.append(kwargs.get("reason_code"))
@@ -184,6 +189,18 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     [(neighbor, *_)] = bus.drain(1)
     assert neighbor["task_id"] == "neighbor"
     assert released == [] and tid in registry.live()
+    # The carrier had died right after it sent that park: its end gives the Host's place back before the slot is free.
+    from supervisor import task_reaper
+    from supervisor.worker_health import recover_confirmed_dead_worker
+
+    respawned = []
+    monkeypatch.setattr(task_reaper, "_respawn_after_reap",
+                        lambda *_a, **kw: respawned.append((kw["expected_worker"], carrier.busy_task_id, list(released))))
+    monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None)
+    carrier.proc, carrier.reaping = SimpleNamespace(pid=4242, is_alive=lambda: False, exitcode=-9), True
+    recover_confirmed_dead_worker(died)
+    assert respawned == [(carrier, None, [1])] and released == [1] and tid not in registry.live()
+    assert [task["id"] for task in workers.PENDING if task["id"] == tid] == [tid], "the parked turn waits as it did"
     assert seed["id"] == tid
     assert any(row["id"] == tid for row in load_queue_document(root, fresh=True)["pending"])
     if card_unavailable:
@@ -420,12 +437,14 @@ def test_custody_is_read_before_any_start_or_loss_and_unknown_is_never_confirmed
     seed, built = _seed_and_built(root)
     tid, identity = built["id"], built["metadata"]["presence_event_identity"]
     monkeypatch.setattr("ouroboros.review_operation.controller_state", lambda _controller: "dead")
-    # A turn never moved keeps its own rules even in the boot window: no custody, its dead controller ends it.
-    unmoved = tid + "-unmoved"
-    _boot_window_row(root, unmoved, {**built, "id": unmoved}, move=False)
-    _saved_queue(root, running=[{"id": unmoved, "task": {**seed, "id": unmoved}}])
+    # A live call's work is never saved: no custody even in the boot window, its dead controller ends it.
+    called = tid + "-call"
+    transport = {"kind": "live_conversation", "call_id": "call-1"}
+    _boot_window_row(root, called, {**built, "id": called, "metadata": {**built["metadata"], "execution_transport": transport}},
+                     move=False)
+    _saved_queue(root, running=[{"id": called, "task": {**seed, "id": called}}])
     monkeypatch.setattr(queue_snapshot, "saved_queue_unowned", lambda: True)
-    assert queue_custody(root, unmoved) == "" and attempt_ended(load_task_result(root, unmoved), root) is True
+    assert queue_custody(root, called) == "" and attempt_ended(load_task_result(root, called), root) is True
     _boot_window_row(root, tid, built)
     _saved_queue(root, running=[{"id": tid, "task": dict(seed)}])
     stored = load_task_result(root, tid)
@@ -756,51 +775,23 @@ def _through_a_project_slot(root, task, frames, put=None):
 
 
 @pytest.mark.parametrize("seed_carried", [False, True], ids=["saved", "seed"])
-@pytest.mark.parametrize("case", ["transient", "persistent_until_stop", "grace_withdrawn"])
-def test_moved_carry_waits_for_its_binding_without_replay_or_terminal(root, monkeypatch, seed_carried, case):
-    from ouroboros import presence_carrier, projects_registry
-    from ouroboros.cancel_intents import request_cancel
+def test_returned_work_is_carried_whatever_its_project_binding_answers(root, monkeypatch, seed_carried):
+    """The return's authority is the door that returned it, never the move: a binding store that does not answer
+    neither holds the carrier nor sends the turn back to its original input."""
+    from ouroboros import projects_registry
     from ouroboros.store import StoreBusy
     from ouroboros.task_results import load_task_result, write_task_result
-    from supervisor import task_reaper, workers
 
     seed, built = _seed_and_built(root)
     tid = built["id"]
     write_task_result(root, tid, "running", metadata=built["metadata"], chat_id=built["chat_id"],
                       source="presence", task_contract=built["task_contract"], result="Task is running.")
-    _move(root, tid, PROJECT)
     task = {**(seed if seed_carried else built), "drive_root": str(root), "_attempt": 2,
-            "_working_recovery": {"cause": "owner_restart"}}
-    frames, reads, entered = [], [], []
-    binding = projects_registry.project_binding_for_task
-    stop = case == "persistent_until_stop"
-    grace, notices = {}, []
-    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=notices.append))
+            "_working_recovery": {"cause": "restart"}}
+    frames, entered = [], []
 
-    def read(drive, task_id, **kwargs):
-        assert task_id == tid and kwargs["strict"]
-        reads.append(task_id)
-        if len(reads) == 1 or stop or (case == "grace_withdrawn" and len(reads) <= 3):
-            raise StoreBusy("placement temporarily unavailable", reason="contention")
-        return binding(drive, task_id, **kwargs)
-
-    def sleep(_seconds):
-        assert entered == [] and frames == []
-        assert load_task_result(root, tid)["status"] == "running"
-        if stop:
-            assert len(reads) == 2
-            request_cancel(root, tid, reason="owner stop", requested_by="owner", source="owner")
-            return
-        assert case == "grace_withdrawn"
-        if len(reads) == 2:
-            control = task_reaper.request_finalization_grace(
-                root, tid, "absolute_ceiling", chat_id=task["chat_id"], stamp=2000, quiet=True)
-            assert control
-            grace.update(finalization_requested_at=2000.0, finalization_control_msg_id=control,
-                         finalization_reason="absolute_ceiling")
-        else:
-            assert len(reads) == 3
-            assert task_reaper.withdraw_finalization_grace(root, tid, grace, chat_id=task["chat_id"])
+    def busy(*_args, **_kwargs):
+        raise StoreBusy("placement temporarily unavailable", reason="contention")
 
     class Author:
         def handle_task(self, resumed):
@@ -808,17 +799,13 @@ def test_moved_carry_waits_for_its_binding_without_replay_or_terminal(root, monk
             entered.append(resumed["id"])
             return []
 
-    monkeypatch.setattr(projects_registry, "project_binding_for_task", read)
-    monkeypatch.setattr(presence_carrier, "time", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(projects_registry, "project_binding_for_task", busy)
     monkeypatch.setattr("ouroboros.agent.make_agent", lambda **_kw: Author())
     _through_a_project_slot(root, task, frames)
-    assert entered == ([] if stop else [tid])
-    assert not grace and frames == []
-    assert reads == [tid] * (4 if case == "grace_withdrawn" else 2)
-    assert load_task_result(root, tid)["status"] == "running"
+    assert entered == [tid] and frames == [] and load_task_result(root, tid)["status"] == "running"
 
 
-@pytest.mark.parametrize("refusal", ["crash_retry", "unmoved", "no_row", "unreadable_row"])
+@pytest.mark.parametrize("refusal", ["crash_retry", "crash_retry_unmoved", "no_row", "unreadable_row"])
 def test_a_saved_turn_the_carrier_refuses_claims_no_start_phase(root, monkeypatch, refusal):
     """#2862, the refused half of the pair below: the same worker body and observer as an admitted turn. The carrier's
     own gate comes before any agent, so no context or model frame exists, and no ``started`` of the worker's stands in."""
@@ -829,9 +816,9 @@ def test_a_saved_turn_the_carrier_refuses_claims_no_start_phase(root, monkeypatc
     monkeypatch.setattr("ouroboros.agent.make_agent", lambda **_k: pytest.fail("a refused turn builds no agent"))
     _seed, built = _seed_and_built(root)
     if refusal != "no_row":
-        _boot_window_row(root, built["id"], built, move=refusal != "unmoved")
+        _boot_window_row(root, built["id"], built, move=refusal != "crash_retry_unmoved")
     task = {**built, "drive_root": str(root), "_attempt": 2, "_phase_generation": "gen-new",
-            "_working_recovery": {"cause": "worker_crash" if refusal == "crash_retry" else "owner_restart"}}
+            "_working_recovery": {"cause": "worker_crash" if refusal.startswith("crash_retry") else "restart"}}
     frames = []
     if refusal == "unreadable_row":
         def unreadable(*_args, **_kwargs):
@@ -1165,11 +1152,21 @@ def test_recovery_turns_a_moved_turns_returned_seed_into_its_own_record_before_a
     returned = {**seed, "task_contract": {"objective": "a lane's default contract"}, "_attempt": 2,
                 "_working_recovery": recovery, "_presence_run": {"skill_name": "telegram-bot"}}
     assert _saved_record(returned) is False
-    unmoved = {**seed, "id": tid + "-unmoved", "task_contract": {"objective": "default"}, "_attempt": 2}
+    transport = {"kind": "live_conversation", "call_id": "call-1"}
+    called = {**seed, "id": tid + "-call", "task_contract": {"objective": "default"}, "_attempt": 2,
+              "metadata": {**seed["metadata"], "execution_transport": transport}}
     other = {"id": "ordinary", "type": "task", "metadata": {}, "task_contract": {"objective": "ordinary"}}
-    untouched = [json.loads(json.dumps(row)) for row in (unmoved, other)]
-    adopt_saved_records([returned, unmoved, other, "not-a-row"], root)
-    assert [unmoved, other] == untouched, "only a moved text turn's row is adopted"
+    untouched = [json.loads(json.dumps(row)) for row in (called, other)]
+    adopt_saved_records([returned, called, other, "not-a-row"], root)
+    assert [called, other] == untouched, "only a text turn's row is adopted"
+    # Its Project's work takes its project slot; a turn never moved comes back to the conversation lane it ran on.
+    from supervisor.conversation_lane import resumes_on_lane
+    stays = tid + "-stays"
+    write_task_result(root, stays, "running", metadata=built["metadata"], chat_id=built["chat_id"],
+                      task_contract=built["task_contract"], result="Task is running.")
+    home = {**seed, "id": stays, "_attempt": 2, "_working_recovery": {**recovery, "source_task_id": stays}}
+    adopt_saved_records([home], root)
+    assert resumes_on_lane(home) and not resumes_on_lane(returned)
     assert _saved_record(returned) and returned["task_contract"] == built["task_contract"]
     assert recorded_producer_ceiling(returned) == CEILING and returned["metadata"]["focus"] == {"place_id": "place-1"}
     assert returned["workspace_root"] == folder and returned["metadata"]["resource_intent"] == {"kind": "explicit_resource"}

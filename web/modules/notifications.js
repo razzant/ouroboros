@@ -159,12 +159,14 @@ function trimBody(value) {
 
 /* A finished root's body on both wire shapes: the work's name (`target_label`) and outcome word,
    else the word alone, then the cause its record holds: a row's `reason_detail`, else the card's
-   sentence over the same facts (`taskReasonDetail`; a live `task_done` carries facts, not prose).
+   sentence over the same facts (`taskReasonDetail`; a live `task_done` carries facts, not prose),
+   without what asks nothing of its reader, as in Main.
    Never the row's host sentence: its task id is for Ouroboros, and the row keeps it (DESIGN §9). */
 function conclusionBody(frame) {
     const word = taskPresentation(text(frame.outcome_phase) || taskTerminalPhase(frame)).headline;
     const name = text(frame.target_label).trim();
-    const reason = text(frame.reason_detail).trim() || taskReasonDetail(frame);
+    const reason = text(frame.reason_detail).trim()
+        || taskReasonDetail(frame, [], { includeDetails: false, leftoverFiles: false });
     return trimBody(`${name ? `${name} · ${word}` : word}${reason ? `: ${reason}` : ''}`);
 }
 

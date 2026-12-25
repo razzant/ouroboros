@@ -89,8 +89,8 @@ def model_start(tmp_path, monkeypatch):
     ctx._owner_directives = [{"source": "initial_user", "content": "Please use the other one, then keep the report complete."}]
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     events = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (events.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: events.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     from ouroboros.tools.tool_result import _install_tool_result_sidecar, _restore_tool_result_sidecar
     token = _install_tool_result_sidecar(ctx, object())

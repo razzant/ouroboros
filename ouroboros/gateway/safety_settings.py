@@ -235,9 +235,15 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
             record_settings_change(request, receipt)
             boundary.at("environment projection")
             from ouroboros.config import load_settings
-            apply_settings_to_env(load_settings())
+            current = load_settings()
+            apply_settings_to_env(current)
         _owner_audit(request, action, audit)
-        return JSONResponse({"ok": True, **(response or {}), **settings_receipt(receipt)})
+        answer = {"ok": True, **(response or {}), **settings_receipt(receipt)}
+        if action == "safety_model":  # the roster is saved here too: its pool is warned of as by the generic save
+            from ouroboros.subagent_runtime import review_pool_save_warning
+            if warning := review_pool_save_warning(current):
+                answer["warnings"] = [warning]
+        return JSONResponse(answer)
     except Exception as exc:
         if boundary.committed:
             return post_commit_failure_response(exc, boundary)

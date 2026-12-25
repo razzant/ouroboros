@@ -205,18 +205,22 @@ test('a finished root\'s body is its work\'s name and outcome word on both wire 
     const log = (extra) => classifyLiveFrame({ type: 'task_done', chat_id: 1, ...extra }, { kind: 'log', ...asRoot });
     assert.equal(chat({ outcome_phase: 'error', target_label: 'Publish the release notes' }).body,
         'Publish the release notes · Failed');
-    assert.equal(log({ status: 'failed', target_label: 'Publish the release notes' }).body,
+    assert.equal(log({ status: 'completed', outcome_axes: { review: { status: 'fail' } }, target_label: 'Publish the release notes' }).body,
         'Publish the release notes · Failed', 'the log-first shape names the same work and outcome');
     assert.equal(log({ status: 'cancelled', target_label: 'Publish the release notes' }).body,
         'Publish the release notes · Stopped');
     // Without a name only the word and its cause: no invented "Task", no task id, never the host sentence.
     assert.equal(chat({ outcome_phase: 'warn' }).body, 'Done with warnings');
-    // A detail-only fact (nothing examined the result) keeps the word Done and still says its cause (9 Nov 2026).
-    const unexamined = { status: 'completed', outcome_axes: { objective: { status: 'pass', warning: 'receipt_absent',
-        warnings: ['receipt_absent'] } } };
-    const cause = taskReasonDetail({ type: 'task_done', chat_id: 1, ...unexamined });
-    const body = log(unexamined).body;
-    assert.ok(cause && body.startsWith('Done: ') && `Done: ${cause}`.startsWith(body.replace(/…$/, '')), body);
+    // What keeps the word Done and asks nothing of its reader (a result nothing examined, files a work left) stays on
+    // the work's card, as in Main; a scan that failed is still said.
+    const ending = (uncommitted_remainder) => ({ status: 'completed', outcome_axes: {
+        execution: { status: 'ok', mutation_attribution: { uncommitted_remainder } },
+        objective: { status: 'pass', warning: 'receipt_absent', warnings: ['receipt_absent'] } } });
+    const left = ending({ state: 'known', count: 2 });
+    assert.match(taskReasonDetail({ type: 'task_done', chat_id: 1, ...left }), /2 uncommitted files remain/);
+    assert.equal(log(left).body, 'Done');
+    assert.equal(log(ending({ state: 'unknown' })).body,
+        'Done: Uncommitted files in the saved candidate could not be checked.');
     assert.ok(!chat({ outcome_phase: 'error' }).body.includes('Root task'));
     // Both shapes stay one event.
     assert.equal(chat({ outcome_phase: 'done' }).key, log({ status: 'completed' }).key);
@@ -233,15 +237,16 @@ test('a finished root\'s body adds the cause its record holds on either wire sha
     assert.equal(chat({ reason_detail: cause }).body, `Failed: ${cause}`, 'without a name: the word and its cause');
     for (const absent of [{}, { reason_detail: '' }, { reason_detail: '   ' }, { reason_detail: null }]) {
         assert.equal(chat({ target_label: 'Alpha', ...absent }).body, 'Alpha · Failed', 'no cause: as before');
-        assert.equal(log({ target_label: 'Alpha', ...absent }).body, 'Alpha · Failed', 'no fact of a cause: none');
+        assert.equal(log({ target_label: 'Alpha', ...absent }).body,
+            'Alpha · Stopped: The task was cut off before it could finish, and no cause was recorded.', 'no fact of a cause: it says so');
     }
     assert.equal(log({ status: 'completed', target_label: 'Alpha' }).body, 'Alpha · Done', 'a clean ending has none');
     // The live event carries the facts, not the sentence: the body says the card's own cause over them.
     const crashed = { target_label: 'Alpha', reason_code: 'worker_crash_signal' };
-    assert.equal(log(crashed).body, 'Alpha · Failed: The worker process running the task crashed');
-    assert.equal(log(crashed).body, `Alpha · Failed: ${taskReasonDetail(event(crashed))}`);
+    assert.equal(log(crashed).body, 'Alpha · Stopped: The worker process running the task crashed');
+    assert.equal(log(crashed).body, `Alpha · Stopped: ${taskReasonDetail(event(crashed))}`);
     // A sentence the record holds speaks first, on either shape.
-    assert.equal(log({ ...crashed, reason_detail: cause }).body, `Alpha · Failed: ${cause}`);
+    assert.equal(log({ ...crashed, reason_detail: cause }).body, `Alpha · Stopped: ${cause}`);
     // The one trim, after the cause joined: a long cause ends in an ellipsis at the body's length.
     const long = chat({ target_label: 'Alpha', reason_detail: `${'x'.repeat(200)} tail` }).body;
     assert.equal(long.length, 140);

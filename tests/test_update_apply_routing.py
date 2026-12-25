@@ -155,6 +155,7 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
     monkeypatch.setattr(
         control, "_quiesce_repo_writers", lambda _reason: ["active:direct_chat"]
     )
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: pytest.fail("nothing was stopped"))
     monkeypatch.setattr(
         git_ops,
         "rollback_to_version",
@@ -1162,8 +1163,8 @@ def test_failed_direct_turn_drain_does_not_kill_pool(monkeypatch):
     (True, ["worker:7"], None, True, "Work is held"),
     (True, ["saved_work_handoff:RuntimeError: previous update return handoff is still unresolved"], None, True,
      "Work is held"),
-    # The one path that returns work after a teardown (the history reader): its outcome decides.
-    (False, ["room history reader stop unconfirmed"], True, False, "released its hold"),
+    # A return of work after a teardown: its outcome decides.
+    (False, ["custody_service:4242 (service:web): still running"], True, False, "back in the queue or wait for Resume"),
     (False, ["room history reader stop unconfirmed"], False, True, "workers did not start again"),
 ])
 def test_a_fence_refusal_reports_what_it_left_behind(held, blockers, returned, restart, says):

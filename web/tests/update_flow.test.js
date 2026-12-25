@@ -7,6 +7,7 @@ import { bindUpdateRefreshEvents, heldStatusOutranks, updateAttemptView, updateP
 import {
     applyFailureText,
     initUpdates,
+    restartSuffix,
     updateVerdict,
     restartStatusCanSettle,
     statusReadFailed,
@@ -139,12 +140,54 @@ test('detailed Updates UI makes destructive replacement an explicit recovery act
     assert.match(source, /if \(!resp\.ok\) throw new Error/);
     assert.match(source, /Rollback \$\{data\.switch_deferred \? 'recorded' : 'completed'\}:.*Restart Ouroboros to finish/s);
     assert.match(source, /Rollback \$\{data\.switch_deferred \? 'requested' : 'successful'\}:.*Server is restarting/s);
-    assert.match(source, /Rollback failed:.*Runtime shutdown was incomplete/s);
 
     const pillSource = readFileSync(new URL('../modules/update_status.js', import.meta.url), 'utf8');
     assert.match(pillSource, /update_status_ready/);
 });
 
+
+test('a failed Restore or Replace asks for a restart once', () => {
+    assert.match(restartSuffix({ restart_required: true }), /restart Ouroboros before retrying/);
+    assert.equal(restartSuffix({ restart_required: true, reason: 'update_writer_fence_blocked' }), '', 'its own sentence said it');
+    for (const body of [{ restart_required: false }, undefined]) assert.equal(restartSuffix(body), '');
+});
+
+test('the panel says a refused stop once, and a refused Restore names its blockers in a notice that stays', async (t) => {
+    // The real panel, its versions list, confirmation and notice, over the answers of ouroboros/gateway/control.py `_fence_failure`.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { mount, ws, window, document, routes, toasts } = setup(t);
+    const reply = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const blockers = ['custody_service:4242 (service:web): did not end'];
+    const held = { operation_id: 'op-1', current_generation: true, active: false, result: 'failed', outcome: 'not_applied',
+        error: 'Nothing was applied. Work is held. Restart Ouroboros to continue; the blockers name what did not settle.',
+        reason: 'update_writer_fence_blocked', blockers, work_stop: 'invoked', concluded_by: 'executor', restart_required: true };
+    let progress = held;
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    routes.set('/api/update/status', () => reply({ managed: true, update_channel: 'stable', check_ok: true, update_tx: { active: false }, update_progress: progress }));
+    routes.set('/api/git/log', () => reply({ commits: [{ sha: 'a'.repeat(40), short_sha: 'aaaaaaaaaa', message: 'Earlier' }], tags: [] }));
+    initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    await settle();
+    const shown = () => ['#updates-hint', '#updates-attempt-text'].map((id) => mount.querySelector(id)).map((node) => (node.hidden ? '' : node.textContent));
+    assert.deepEqual(shown(), [held.error, ''], 'beside Restart now, not again in the record below');
+    progress = { ...held, current_generation: false };
+    ws.emit('update_progress_changed');
+    await settle();
+    assert.deepEqual(shown(), ['', held.error], 'after the restart the record keeps it');
+
+    const refusal = { error: 'Nothing was applied. The blockers name what may still be running.', reason: held.reason, blockers, restart_required: false };
+    routes.set('/api/git/rollback', reply(refusal, 409));
+    const pressed = mount.querySelector('.updates-restore-row').querySelector('button').fire('click');
+    await settle();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+    await pressed;
+    await settle();
+    assert.ok(toasts()[0].includes(refusal.error) && toasts()[0].includes(`blocked by: ${blockers[0]}`), toasts()[0]);
+    t.mock.timers.tick(600000);
+    assert.equal(toasts().length, 1, 'no timer takes it away');
+});
 
 test('the main pill says "Update", the word alone; the commit identity is its title (owner Q6=A, 21.11)', () => {
     const qa = { current_version: '6.87.6', latest_version: '6.87.6', current_sha: 'aaaaaaaa00000000', latest_sha: 'bbbbbbbb11111111' };

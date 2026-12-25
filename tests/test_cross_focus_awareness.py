@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
 import types
@@ -22,9 +21,22 @@ def _queue_snapshot(root, rows):
     })
 
 
+def _older_focus(root, task_id, text, body):
+    """A focus as an earlier version stored it: the reader it cites and that reader's answer kept beside it."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.focus import normalize_focus
+
+    ref = store_actor_source_bytes(root, task_id, category="context_checkpoints", source_id="focus_source_journal_read",
+                                   data=body.encode("utf-8"), extension="md")
+    return normalize_focus(text, {"reader": "journal_read", "project_id": "alpha"}, task_id=task_id,
+                           authored_at="2026-12-20T10:00:00+00:00",
+                           source_handle={key: ref[key] for key in ("kind", "root", "path", "size", "sha256")})
+
+
 def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
+    from ouroboros.focus import compact_focus
+    from ouroboros.peer_roster import independent_roots, render_roster_note
     from ouroboros.tools.project_journal import _update_focus
-    from ouroboros.utils import append_jsonl
 
     write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
     events = []
@@ -34,84 +46,111 @@ def test_root_focus_persists_and_terminal_race_refuses(tmp_path, monkeypatch):
         event_queue=types.SimpleNamespace(put_nowait=events.append),
     )
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "seam exact evidence"})
-    # A source the named reader cannot answer is not a source: refused, nothing stored.
-    refused = _update_focus(ctx, "Investigating the migration seam",
-                            {"reader": "journal_read", "project_id": "alpha", "snapshot": "abc"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in refused and "JOURNAL_READ_SNAPSHOT_CHANGED" in refused
-    assert "focus" not in read_result(tmp_path, "root")
-    assert events == []
-    result = _update_focus(ctx, "Investigating the migration seam", {"reader": "journal_read", "project_id": "alpha"})
-    assert result.startswith("OK: focus[root]")
-    stored = read_result(tmp_path, "root")
-    assert stored["focus"]["text"] == "Investigating the migration seam"
-    assert events[0]["type"] == "task_focus_updated"
-    # The reader's exact answer is RETAINED beside the focus: the pointer keeps
-    # identifying its evidence after the author is dormant and the journal grows.
-    from tests._source_store_helpers import corrupt_retained_source, read_retained_source_bytes
+    assert _update_focus(ctx, "Investigating the migration seam").startswith("OK: focus[root]")
+    stored = read_result(tmp_path, "root")["focus"]
+    assert stored == {"text": "Investigating the migration seam", "author_task_id": "root", "authored_at": stored["authored_at"]}
+    assert compact_focus(stored) == stored and events == [{"type": "task_focus_updated", "task_id": "root", "focus": stored}]
+    _queue_snapshot(tmp_path, [{"id": "root", "task": {"id": "root", "focus": stored}}])
+    [line] = [line for line in render_roster_note(independent_roots(tmp_path)).splitlines() if "model-authored focus" in line]
+    assert line.endswith(f'"Investigating the migration seam" · authored_at={stored["authored_at"]}')
 
-    handle = stored["focus"]["source_handle"]
-    assert set(handle) == {"kind", "root", "path", "size", "sha256"} and handle["root"] == "artifact_store"
-    retained = read_retained_source_bytes(tmp_path, "root", handle)
-    assert hashlib.sha256(retained).hexdigest() == handle["sha256"] and len(retained) == handle["size"]
-    assert b"seam exact evidence" in retained
+    write_task_result(tmp_path, "root", STATUS_COMPLETED, result="done")
+    assert "FOCUS_TASK_NOT_LIVE" in _update_focus(ctx, "Too late")
+
+
+@pytest.mark.parametrize("source_ref", [{"reader": "journal_read", "project_id": "alpha"}, {"path": "../../secret"}, "journal_read"])
+def test_an_older_calls_source_is_accepted_and_neither_read_nor_kept(tmp_path, monkeypatch, source_ref):
+    """A work that started before the update still holds the old schema: its line is published all the same. The new
+    schema asks for the text alone, and a reader this contract withholds is not read through the old argument."""
+    from ouroboros.tools.project_journal import get_tools
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from ouroboros.utils import append_jsonl
+
+    parameters = next(entry.schema for entry in get_tools() if entry.name == "update_focus")["parameters"]
+    assert parameters["required"] == ["text"] and set(parameters["properties"]) == {"text", "work_name"}
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "withheld"})
+    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry.set_context(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", project_id="alpha",
+                                     task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)},
+                                     task_contract={"disabled_tools": ["journal_read"]}))
+    answer = registry.execute_result("update_focus", {"text": "Going on", "source_ref": source_ref})
+    assert answer.status == "ok" and answer.text.startswith("OK: focus[root]"), answer
+    assert set(read_result(tmp_path, "root")["focus"]) == {"text", "authored_at", "author_task_id"}
+    assert not list((tmp_path / "task_results" / "artifacts").glob("**/focus_source_*"))
+    assert registry.execute_result("update_focus", {"text": "Going on", "sources": source_ref}).code == "TOOL_ARG_ERROR"
+
+
+def test_a_source_an_older_focus_kept_still_renders_and_opens(tmp_path, monkeypatch):
     from ouroboros.focus import compact_focus, focus_fingerprint
-    assert compact_focus(stored["focus"]) == stored["focus"]
-    assert handle["sha256"] in focus_fingerprint(stored["focus"])
-    for forged_path in ("../secret", "source_handles/context_checkpoints/../../x.md",
-                        "task_results/artifacts/other/source_handles/context_checkpoints/a.md"):
-        assert compact_focus({**stored["focus"], "source_handle": {**handle, "path": forged_path}}) is None
-    from ouroboros.peer_roster import render_roster_note
-    _queue_snapshot(tmp_path, [{"id": "root", "task": {"id": "root", "focus": stored["focus"]}}])
-    from ouroboros.peer_roster import independent_roots
-    note = render_roster_note(independent_roots(tmp_path))
-    assert f'retained_source=get_task_result(task_id="root", include_focus_source=True, focus_source_sha256="{handle["sha256"]}")' in note
-    # A PEER on another (forked) drive reads the retained bytes through the one
-    # cross-task reader, against the canonical root; the reader verifies the hash.
+    from ouroboros.peer_roster import independent_roots, render_roster_note
     from ouroboros.tools.control_task_results import _get_task_result
-    peer = types.SimpleNamespace(task_id="peer", drive_root=tmp_path / "fork", task_metadata={"budget_drive_root": str(tmp_path)})
-    view = json.loads(_get_task_result(peer, "root", include_focus_source=True))["focus_source"]
+    from ouroboros.tools.project_journal import _update_focus
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests._source_store_helpers import corrupt_retained_source
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    body = "seam exact evidence, as the reader answered it"
+    focus = _older_focus(tmp_path, "root", "Investigating the migration seam", body)
+    handle = focus["source_handle"]
+    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha", focus=focus)
+    assert compact_focus(read_result(tmp_path, "root")["focus"]) == focus and handle["sha256"] in focus_fingerprint(focus)
+    for damaged in ({"sha256": handle["sha256"]}, {"size": handle["size"]}, "gone"):  # names no source: the line stays
+        assert compact_focus({**focus, "source_handle": damaged}) == {k: v for k, v in focus.items() if k != "source_handle"}
+    _queue_snapshot(tmp_path, [{"id": "root", "task": {"id": "root", "focus": focus}}])
+    note = render_roster_note(independent_roots(tmp_path))
+    assert ' · source_ref={"project_id": "alpha", "reader": "journal_read"} · ' in note
+    assert f'retained_source=get_task_result(task_id="root", include_focus_source=True, focus_source_sha256="{handle["sha256"]}")' in note
+    # A PEER on another (forked) drive follows that recipe through the tool itself: the two arguments left the schema,
+    # not the reader, which takes the canonical root and verifies the hash.
+    fork = tmp_path / "fork"
+    fork.mkdir()
+    peer = ToolContext(repo_dir=fork, drive_root=fork, task_id="peer", task_metadata={"budget_drive_root": str(tmp_path)})
+    registry = ToolRegistry(repo_dir=fork, drive_root=fork)
+    registry.set_context(peer)
+    shown = registry.get_schema_by_name("get_task_result")["function"]["parameters"]["properties"]
+    assert not {"include_focus_source", "focus_source_sha256"} & set(shown)
+
+    def read(**chosen):
+        return json.loads(registry.execute_result("get_task_result", {
+            "task_id": "root", "include_focus_source": True, **chosen}).text)["focus_source"]
+
+    view = read()
     assert view["reason"] == "source_range_required" and view["complete_sha256"] == handle["sha256"]
-    assert view["complete_chars"] == len(retained.decode("utf-8")) and "status" not in view
-    assert view["source_ref"] == {"reader": "journal_read", "project_id": "alpha"}
-    ranged = json.loads(_get_task_result(peer, "root", include_focus_source=True, source_start_char=0, source_end_char=20))["focus_source"]
-    assert ranged["text"] == retained.decode("utf-8")[:20]
-    # A restricted actor (child / Presence) holds no cross-focus view: the retained
-    # source is part of that view, so the reader refuses it typed.
+    assert view["complete_chars"] == len(body) and "status" not in view and view["source_ref"] == focus["source_ref"]
+    assert read(source_start_char=0, source_end_char=20)["text"] == body[:20]
+    # A restricted actor (child / Presence) holds no cross-focus view: the retained source is part of that view, and no
+    # other projection of the record hands it over either.
     child = types.SimpleNamespace(task_id="child", drive_root=tmp_path, task_metadata={"budget_drive_root": str(tmp_path), "delegation_role": "subagent"})
     forbidden = _get_task_result(child, "root", include_focus_source=True)
     assert "TOOL_FORBIDDEN" in forbidden and handle["sha256"] not in forbidden
-    # ...and no other projection of the record hands it over either.
     authority_view = _get_task_result(child, "root", include_authority=True)
     assert "focus" not in json.loads(authority_view)["authority"] and handle["sha256"] not in authority_view
     assert "focus" in json.loads(_get_task_result(peer, "root", include_authority=True))["authority"]
-    # A LATER focus of the same author must not substitute its evidence for the row a
-    # peer read: the digest the roster quoted selects the immutable historical file.
-    append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "later evidence"})
-    later = _update_focus(ctx, "Second focus, new page", {"reader": "journal_read", "project_id": "alpha"})
-    assert later.startswith("OK: focus[root]")
-    current = json.loads(_get_task_result(peer, "root", include_focus_source=True, source_start_char=0, source_end_char=20))["focus_source"]
-    assert current["complete_sha256"] != handle["sha256"] and "later evidence" in read_retained_source_bytes(
-        tmp_path, "root", read_result(tmp_path, "root")["focus"]["source_handle"]).decode("utf-8")
-    historical = json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"], source_start_char=0, source_end_char=20))["focus_source"]
-    assert historical["complete_sha256"] == handle["sha256"] and historical["historical"] is True and historical["text"] == retained.decode("utf-8")[:20]
-    assert json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256="0" * 64))["focus_source"]["reason"] == "source_unavailable"
-    # A retry that supersedes the author's EFFECTIVE result does not redirect the
-    # retained source: the roster names the physical author.
+    # The author's next line keeps no source; the digest the roster quoted still opens the older one.
+    author = types.SimpleNamespace(task_id="root", drive_root=tmp_path, project_id="alpha", is_direct_chat=False, event_queue=None,
+                                   task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)})
+    assert _update_focus(author, "Second focus").startswith("OK: focus[root]")
+    assert read()["reason"] == "source_unavailable"
+    historical = read(focus_source_sha256=handle["sha256"], source_start_char=0, source_end_char=20)
+    assert historical["complete_sha256"] == handle["sha256"] and historical["historical"] is True and historical["text"] == body[:20]
+    assert read(focus_source_sha256="0" * 64)["reason"] == "source_unavailable"
+    # A retry that supersedes the author's EFFECTIVE result does not redirect the retained source: the roster names the
+    # physical author. A path outside the store or changed bytes are refused by the reader that verifies them.
     write_task_result(tmp_path, "root", STATUS_RUNNING, superseded_by="root-retry")
     write_task_result(tmp_path, "root-retry", STATUS_RUNNING, result="Task is running.")
-    via_retry = json.loads(_get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"]))["focus_source"]
-    assert via_retry["complete_sha256"] == handle["sha256"]
+    assert read(focus_source_sha256=handle["sha256"])["complete_sha256"] == handle["sha256"]
+    for forged in ("../secret", "source_handles/context_checkpoints/../../x.md",
+                   "task_results/artifacts/other/source_handles/context_checkpoints/a.md"):
+        write_task_result(tmp_path, "root", STATUS_RUNNING, focus={**focus, "source_handle": {**handle, "path": forged}})
+        assert read()["reason"] == "source_ref_invalid"
     corrupt_retained_source(tmp_path, "root", handle, b"tampered")
-    tampered = _get_task_result(peer, "root", include_focus_source=True, focus_source_sha256=handle["sha256"])
-    assert json.loads(tampered)["focus_source"]["reason"] == "source_identity_mismatch"
-
-    write_task_result(tmp_path, "root", STATUS_COMPLETED, result="done")
-    refused = _update_focus(ctx, "Too late", {"reader": "journal_read"})
-    assert "FOCUS_TASK_NOT_LIVE" in refused
+    write_task_result(tmp_path, "root", STATUS_RUNNING, focus=focus)
+    assert read()["reason"] == "source_identity_mismatch"
 
 
-def test_focus_source_and_restricted_authority_are_fail_closed(tmp_path, monkeypatch):
+def test_restricted_authority_is_fail_closed(tmp_path, monkeypatch):
     from ouroboros.tools.project_journal import _journal_read, _journal_write, _update_focus
     from ouroboros.utils import append_jsonl
 
@@ -127,9 +166,7 @@ def test_focus_source_and_restricted_authority_are_fail_closed(tmp_path, monkeyp
         task_id="child", drive_root=tmp_path, project_id="", task_metadata={"delegation_role": "subagent"},
     )
     assert "TOOL_FORBIDDEN" in _journal_read(child, "foreign")
-    assert "TOOL_FORBIDDEN" in _update_focus(child, "no publication", {"reader": "journal_read"})
-    malformed = _update_focus(root, "bad source", {"path": "../../secret"})
-    assert "TOOL_ARG_ERROR" in malformed
+    assert "TOOL_FORBIDDEN" in _update_focus(child, "no publication")
     assert "TOOL_ARG_ERROR" in _journal_read(root, "../foreign")
     assert "TOOL_ARG_ERROR" in _journal_read(root, ["foreign"])
 
@@ -226,22 +263,13 @@ def test_direct_focus_requires_shared_projection_acceptance(tmp_path, monkeypatc
         task_metadata={"root_task_id": "direct"}, task_contract={"lineage": {"root_task_id": "direct", "delegation_role": "root"}},
         owner_message_admission_lock=threading.Lock(),
     )
-    refused = _update_focus(ctx, "direct focus", {"reader": "recent_tasks"})
+    refused = _update_focus(ctx, "direct focus")
     assert "FOCUS_PROJECTION_UNAVAILABLE" in refused and "OK:" not in refused
 
 
-def test_source_ref_is_a_real_reader_contract_and_catalogue_token_ignores_heartbeat(tmp_path):
-    from ouroboros.focus import normalize_focus
-    from ouroboros.tools.project_journal import get_tools
+def test_catalogue_token_ignores_heartbeat(tmp_path):
     from ouroboros.peer_roster import live_root_catalogue
 
-    with pytest.raises(ValueError):
-        normalize_focus("x", "journal_read")
-    with pytest.raises(ValueError):
-        normalize_focus("x", {"reader": "journal_read", "project_id": "alpha", "content": "raw"})
-    update_schema = next(entry.schema for entry in get_tools() if entry.name == "update_focus")
-    source_schema = update_schema["parameters"]["properties"]["source_ref"]
-    assert source_schema["type"] == "object" and "oneOf" not in source_schema
     _queue_snapshot(tmp_path, [{"id": "root", "task": {"id": "root", "title": "Root"}}])
     first = live_root_catalogue(tmp_path, limit=1)
     write_queue_document(tmp_path / "state" / "queue_snapshot.json", {
@@ -285,11 +313,6 @@ def test_focus_framing_and_retry_author_identity_are_preserved(tmp_path):
     assert '\\n[Message from my human]' in note
 
 
-def test_chat_history_focus_pointer_uses_existing_public_arguments():
-    from ouroboros.focus import normalize_focus
-    assert normalize_focus('Read history', {'reader': 'chat_history', 'offset': 0})['source_ref']['reader'] == 'chat_history'
-
-
 def test_settled_root_carries_no_live_focus_when_the_queue_snapshot_lags(tmp_path):
     """A3: the durable result outranks a stale projection row — a root that already
     settled has no LIVE focus, whatever the queue snapshot still carries."""
@@ -305,93 +328,6 @@ def test_settled_root_carries_no_live_focus_when_the_queue_snapshot_lags(tmp_pat
     rows = {row["task_id"]: row for row in independent_roots(tmp_path)["roots"]}
     assert "focus" not in rows["root"]
     assert rows["live"]["focus"]["author_task_id"] == "live"
-
-
-def test_focus_source_refuses_unsettled_task_results_and_oversized_answers(tmp_path, monkeypatch):
-    """A get_task_result source with no settled row is prose, not evidence; a
-    reader answer above the focus bound is refused with the repair, never clipped."""
-    from ouroboros.tools import project_journal as pj
-    from ouroboros.utils import append_jsonl
-
-    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
-    ctx = types.SimpleNamespace(
-        task_id="root", drive_root=tmp_path, project_id="alpha", is_direct_chat=False,
-        task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)}, event_queue=None,
-    )
-    refused = pj._update_focus(ctx, "Pointing at a ghost", {"reader": "get_task_result", "task_id": "missing1"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in refused and "not yet settled" in refused
-    write_task_result(tmp_path, "live1", STATUS_RUNNING, result="Task is running.")
-    assert "FOCUS_SOURCE_UNRESOLVED" in pj._update_focus(ctx, "Pointing at a live task", {"reader": "get_task_result", "task_id": "live1"})
-    write_task_result(tmp_path, "done1", STATUS_COMPLETED, result="settled answer")
-    ok = pj._update_focus(ctx, "Pointing at a settled result", {"reader": "get_task_result", "task_id": "done1"})
-    assert ok.startswith("OK: focus[root]")
-    append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "x" * (pj._FOCUS_SOURCE_MAX_BYTES + 10)})
-    too_big = pj._update_focus(ctx, "Whole journal", {"reader": "journal_read", "project_id": "alpha"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in too_big and "narrower page" in too_big
-
-
-def test_focus_pinned_to_a_journal_page_retains_that_page_after_the_journal_grew(tmp_path, monkeypatch):
-    """The snapshot in a source_ref names the page its author read, whatever was appended since. A journal that
-    cannot be read is no source, and the focus already published stays."""
-    from ouroboros.tools.project_journal import _journal_read, _update_focus
-    from ouroboros.utils import append_jsonl
-    from tests._source_store_helpers import read_retained_source_bytes
-
-    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    journal = tmp_path / "projects" / "alpha" / "journal.jsonl"
-    for number in range(32):  # two rows more than the page a focus reads
-        append_jsonl(journal, {"kind": "note", "text": f"milestone {number}"})
-    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
-    ctx = types.SimpleNamespace(
-        task_id="root", drive_root=tmp_path, project_id="alpha", is_direct_chat=False, event_queue=None,
-        task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)},
-    )
-    snapshot = _journal_read(ctx).split("snapshot=", 1)[1].split()[0]
-    oldest = _journal_read(ctx, offset=30, snapshot=snapshot).splitlines()
-    assert [line.split()[-1] for line in oldest if "milestone" in line] == ["0", "1"]
-    append_jsonl(journal, {"kind": "note", "text": "a newer milestone"})
-    source_ref = {"reader": "journal_read", "project_id": "alpha", "offset": 30, "snapshot": snapshot}
-    assert _update_focus(ctx, "Back at the first decision", source_ref).startswith("OK: focus[root]")
-    focus = read_result(tmp_path, "root")["focus"]
-    retained = read_retained_source_bytes(tmp_path, "root", focus["source_handle"]).decode("utf-8").splitlines()
-    assert focus["source_ref"] == source_ref and retained[3].startswith("JOURNAL_APPENDED: ")
-    assert retained[:3] + retained[4:] == oldest
-
-    journal.unlink()
-    journal.mkdir()
-    refused = _update_focus(ctx, "Reading a broken journal", {"reader": "journal_read", "project_id": "alpha"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in refused and "TOOL_ERROR (journal_read)" in refused
-    assert read_result(tmp_path, "root")["focus"] == focus
-
-
-def test_focus_source_honours_the_task_contract_disabled_tools(tmp_path, monkeypatch):
-    """update_focus reads a source through the SAME admission a direct call of that
-    reader would get: a contract that withholds journal_read cannot retain it."""
-    from ouroboros.tools.project_journal import _update_focus
-    from ouroboros.utils import append_jsonl
-
-    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "withheld"})
-    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
-    ctx = types.SimpleNamespace(
-        task_id="root", drive_root=tmp_path, project_id="alpha", is_direct_chat=False, event_queue=None,
-        task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)},
-        task_contract={"disabled_tools": ["journal_read"]},
-    )
-    refused = _update_focus(ctx, "Reading what I may not", {"reader": "journal_read", "project_id": "alpha"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in refused and "withheld" in refused
-    assert not list((tmp_path / "task_results" / "artifacts").glob("**/focus_source_*")) 
-    assert "focus" not in read_result(tmp_path, "root")
-
-
-def test_schema_default_offset_zero_follows_the_omitted_path():
-    from ouroboros.focus import normalize_focus
-    for ref in ({"reader": "workpad_read", "project_id": "alpha", "offset": 0, "snapshot": ""},
-                {"reader": "get_task_result", "task_id": "task123", "offset": 0}):
-        assert "offset" not in normalize_focus("x", ref)["source_ref"]
-    with pytest.raises(ValueError):
-        normalize_focus("x", {"reader": "workpad_read", "project_id": "alpha", "offset": 3})
 
 
 def test_replayed_older_queue_focus_never_replaces_a_newer_durable_focus(tmp_path):
@@ -423,10 +359,8 @@ def test_published_focus_survives_a_lost_event_and_stays_dated_through_an_owner_
     from ouroboros.owner_wait import set_owner_wait
     from ouroboros.peer_roster import independent_roots, maybe_append_roster_note, render_roster_note
     from ouroboros.tools.project_journal import _update_focus
-    from ouroboros.utils import append_jsonl
 
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    append_jsonl(tmp_path / "projects" / "alpha" / "journal.jsonl", {"kind": "note", "text": "migration seam"})
     write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha", started_at="2026-09-26T10:00:00+00:00")
 
     def lost(_event):
@@ -437,8 +371,7 @@ def test_published_focus_survives_a_lost_event_and_stays_dated_through_an_owner_
         task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)},
         event_queue=types.SimpleNamespace(put_nowait=lost),
     )
-    stored_but_unannounced = _update_focus(ctx, "Waiting on the owner's migration choice",
-                                           {"reader": "journal_read", "project_id": "alpha"})
+    stored_but_unannounced = _update_focus(ctx, "Waiting on the owner's migration choice")
     assert "FOCUS_PROJECTION_UNAVAILABLE" in stored_but_unannounced and "focus was stored" in stored_but_unannounced
     # The queue row never learned the focus (the event was lost) -- the roster reads the durable record.
     _queue_snapshot(tmp_path, [{"id": "root", "attempt": 1, "started_at": 1790416800.0,

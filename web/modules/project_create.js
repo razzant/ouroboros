@@ -280,10 +280,14 @@ export function openProjectRowMenu(project, {
     // The row's name as last read (`follow`): another window may rename the same id while the menu is open, so its head
     // and the dialogs its items open name it as it is now; what they act on stays `project.id`.
     let named = String(project.name || '');
+    let nameIsFallback = project.name_is_fallback === true;
     const nameOf = () => named || project.id;
     const reread = () => {
         const now = follow?.();
-        if (typeof now?.name === 'string') named = now.name;
+        if (typeof now?.name === 'string') {
+            named = now.name;
+            nameIsFallback = now.name_is_fallback === true;
+        }
         return now;
     };
     menu.innerHTML = `
@@ -315,13 +319,13 @@ export function openProjectRowMenu(project, {
                 confirmLabel: 'Rename',
             });
             const newName = res?.confirmed ? String(res.value || '').trim() : '';
-            if (newName.length > maxNameLength) {
+            if ([...newName].length > maxNameLength) {
                 await openConfirmDialog({
                     title: 'Rename project',
                     body: `Project names are limited to ${maxNameLength} characters.`,
                     alert: true,
                 });
-            } else if (newName && newName !== named) {
+            } else if (newName && (newName !== named || nameIsFallback)) {
                 try { await apiClient.projectUpdate(project.id, newName); onChanged?.(); }
                 catch (e) {
                     await openConfirmDialog({

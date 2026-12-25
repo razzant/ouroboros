@@ -237,7 +237,7 @@ def test_automatic_completion_is_reviewed_once_through_the_real_seam_before_deli
     # The one extra round is that outcome reaching its author, named by its record, exactly once.
     first, second = (json.dumps(messages, ensure_ascii=False) for messages in f.model_inputs)
     assert HANDED_BACK.format(run["record_id"]) in second and second.count("[Result review]") == 1
-    assert "[Result review]" not in first and f.progress.count(SHOWN) == 1
+    assert "[Result review]" not in first and SHOWN not in f.progress
     record = _terminal_record(trace)
     assert record["outcome_axes"]["review"]["source"] == "result_review"
     assert record["outcome_axes"]["objective"]["status"] == "pass"
@@ -293,6 +293,6 @@ def test_only_a_presence_turn_known_before_review_is_never_held(full_loop, monke
     assert result == ANSWER and len(f.review_sends) == 1 and not f.waits
     inputs = json.dumps(f.model_inputs, ensure_ascii=False)
     if origin == "promoted_root":
-        assert f.model_step == 2 and inputs.count("[Result review]") == 1 and SHOWN in f.progress
+        assert f.model_step == 2 and inputs.count("[Result review]") == 1 and SHOWN not in f.progress
     else:
         assert f.model_step == 1 and "[Result review]" not in inputs and SHOWN not in f.progress

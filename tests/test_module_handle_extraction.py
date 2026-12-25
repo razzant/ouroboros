@@ -57,7 +57,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_parent_delegation_budget", "get_max_subagent_depth",
     })),
     "supervisor/schedule_occurrence.py": ("supervisor/queue.py", "_queue", frozenset({
-        "DRIVE_ROOT", "RETURNS_NAMED",
+        "ADMISSION_RESERVATIONS", "DRIVE_ROOT", "RETURNS_NAMED",
     })),
     "supervisor/queue_schedules.py": ("supervisor/queue.py", "_queue", frozenset({
         "DRIVE_ROOT", "PENDING", "RUNNING", "SCHEDULED_TASKS_FILE", "_queue_lock",
@@ -142,6 +142,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "repo_writer_task_allowed",
         # A moved work's new folder is checked while screening, before the launch claim.
         "REPO_DIR",
+        # ``startable``: whether a queued work could start beside what runs now (``supervisor/unfinished_work.py``).
+        "RUNNING",
     })),
     "supervisor/worker_health.py": ("supervisor/workers.py", "_pool", frozenset({
         # Runtime707: health hands off recovery; the reaper owns the respawn.
@@ -178,7 +180,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_acquire_git_lock", "_format_commit_result", "_managed_commit_gate_failure",
         "_managed_post_commit_tests_gate", "_post_commit_result", "_publish_post_commit_test_fact",
         "_record_commit_attempt", "_release_git_lock", "_verify_reviewed_commit_binding",
-        "note_override_landing", "record_bound_commit_success", "run_cmd",
+        "cyber_review_authority", "note_override_landing", "record_bound_commit_success", "run_cmd",
     })),
     "ouroboros/tools/git_plumbing.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_BINARY_EXTENSIONS", "_authorized_managed_update_resolver", "_record_commit_attempt", "_unstage_candidate",
@@ -318,11 +320,6 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/post_task_synthesis.py": ("ouroboros/agent_task_pipeline.py", "_atp", frozenset({
         "_is_root_post_task", "load_task_result", "_publish_root_post_task_checkpoint",
     })),
-    # The root admission seal moved out of the deleted loop_acceptance leaf with the fold;
-    # its release ends the fence through the handle.
-    "ouroboros/delivery_seal.py": ("ouroboros/loop.py", "_loop", frozenset({
-        "_end_task_acceptance_fence",
-    })),
     # The P6 wrap-up rail (upstream d4fd933c/8bbdac50) prices the forced prompt
     # here, so the budget leaf now reads the forced-finalization prompt tail,
     # its preparer and the server-web predicate through the handle too.
@@ -350,11 +347,11 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "ouroboros/loop_delivery.py": ("ouroboros/loop.py", "_loop", frozenset({
         'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
-        '_append_or_merge_user_message', '_arm_delivery_control', '_begin_task_acceptance_fence',
+        '_append_or_merge_user_message', '_arm_delivery_control',
         '_child_disposition_state', '_claim_pre_delivery_notice', '_compute_subagent_handoff',
         '_delivery_evidence_state', '_disclose_service_finalization',
         '_drain_incoming_messages', '_emit_checkpoint_event',  # a held completion's diagnostic row
-        '_end_task_acceptance_fence', '_enforce_plan_gate', '_extract_plain_text_from_content',
+        '_enforce_plan_gate', '_extract_plain_text_from_content',
         '_finalize_forced_services', '_finalize_task_services', '_plan_gate_disclosure',
         '_forced_fallback_result', '_forced_orphan_note', '_handle_text_response',
         '_latch_final_answer_marker', '_load_direct_child_results',
@@ -362,8 +359,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_no_tool_final_answer', '_project_child_result_dispositions',
         '_resolve_delivery_control',
         # The fold: the result review is its own tool, so the leaf reads no acceptance
-        # decision, binding or review mode; the seal's owner follow-up names its new home.
-        '_owner_generation_changed', '_release_for_owner_followup',
+        # decision, binding or review mode; the root seal is asked at its own module.
     })),
     "ouroboros/loop_forced_finalization.py": ("ouroboros/loop.py", "_loop", frozenset({
         'DeliveryCandidate', '_LoopExitContext', '_append_or_merge_user_message',
@@ -376,7 +372,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_forced_orphan_note', '_forced_unaccepted_binding', '_handle_model_wait_control', '_live_delivery_candidate',
         '_load_direct_child_results', '_last_assistant_text', '_prepare_forced_prompt', '_project_child_result_dispositions',
         '_provider_terminal_fallback_text', 'provider_no_call_source',
-        '_publish_delivery_candidate', '_record_forced_finalization', '_release_for_owner_followup',
+        '_publish_delivery_candidate', '_record_forced_finalization',
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
         '_server_web_allowed_by_task',
         'call_llm_with_retry', 'final_request',
@@ -588,6 +584,39 @@ def test_no_leaf_reads_a_parent_owned_name_directly(subtests) -> None:
                 and node.id in parent_defs and node.id not in own
             }
             assert direct == set(), f"{leaf} reads {sorted(direct)} directly instead of through the handle"
+
+
+def test_the_root_admission_seal_is_a_boundary_not_a_leaf() -> None:
+    """``delivery_seal`` has no row above because it has no handle: it decides from the task's own context, so it
+    imports none of the modules that ask it, not even at call time. The rails ask it at its own module; the names
+    ``loop`` still exports are not a second route to it, neither through a handle nor through an import."""
+    from ouroboros.test_selection import direct_imports
+
+    seal = "ouroboros/delivery_seal.py"
+    askers: dict[str, set[str]] = {}
+    for path in (REPO / "ouroboros").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if "delivery_seal" in text:  # only the few files that name it are parsed
+            imported = direct_imports(text, f"ouroboros/{path.name}")
+            if "ouroboros.delivery_seal" in imported:
+                askers[f"ouroboros.{path.stem}"] = imported
+    assert {"ouroboros.loop", "ouroboros.loop_delivery", "ouroboros.loop_forced_finalization"} <= askers.keys()
+
+    def asked_back(source: str) -> set[str]:
+        return direct_imports(source, seal) & askers.keys()
+
+    assert asked_back((REPO / seal).read_text(encoding="utf-8")) == set()
+    for late in ("import ouroboros.loop", "from ouroboros import loop", "from ouroboros.loop import log",
+                 "from . import loop", "from .loop import log"):
+        assert asked_back(f"def handle():\n    {late}\n") == {"ouroboros.loop"}, late
+
+    owned = {node.name for node in _tree(seal).body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+    through_loop = {f"ouroboros.loop.{name}" for name in owned}
+    assert through_loop & direct_imports(
+        "def ask():\n    from .loop import _owner_generation_changed\n", "ouroboros/loop_delivery.py")
+    assert {asker: sorted(names) for asker, imported in askers.items() if (names := imported & through_loop)} == {}
+    detours = {leaf: sorted(owned & declared) for leaf, (_parent, _handle, declared) in LEAVES.items() if owned & declared}
+    assert detours == {}
 
 
 def test_queue_snapshot_path_has_a_single_authority():

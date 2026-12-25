@@ -484,6 +484,9 @@ WS_NOTICE_TEMPLATES = {
     "ws_store_busy": "Your message was not saved: the dialogue store is busy. Please send it again.",
     "ws_quote_unavailable": "The quoted message is unavailable. Retry or clear the quote.",
     "ws_quote_not_authored": "This message has no text you can quote. Clear the quote or select another passage.",
+    "peer_letter_reply_invalid": "Choose a whole letter part in this chat to reply to it.",
+    "peer_letter_reply_command": "Commands cannot reply to a letter part. Clear the quote to send the command.",
+    "peer_letter_reply_unavailable": "The letter part is unavailable in this chat. Retry or clear the reply.",
     "ws_send_conflict": "This send already belongs to a different message. Send these words as a new message.",
     "ws_room_word_lapsed": "Your message was not saved: Ouroboros could not confirm this room just now. This tab keeps it.",
     "ws_profile_mismatch": ("This page was opened under a different data profile; the message was not saved. "
@@ -536,6 +539,7 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
         await run_sync_to_completion(accept)
     except Exception as exc:
         from ouroboros.chat_references import ReplyExcerptNotAuthored, ReplyExcerptUnavailable
+        from ouroboros.peer_letter_reply import PeerLetterReplyInvalid, PeerLetterReplyUnavailable
         from ouroboros.store import StoreBusy
         from supervisor.message_ingress import ClientMessageIdConflict, ModelChoiceChanged
 
@@ -547,6 +551,10 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
             kind = "ws_quote_unavailable"
         elif isinstance(exc, ReplyExcerptNotAuthored):
             kind = "ws_quote_not_authored"
+        elif isinstance(exc, PeerLetterReplyInvalid):
+            kind = code = "peer_letter_reply_invalid"
+        elif isinstance(exc, PeerLetterReplyUnavailable):
+            kind = code = "peer_letter_reply_unavailable"
         elif isinstance(exc, ClientMessageIdConflict):
             kind = "ws_send_conflict"
         elif isinstance(exc, ModelChoiceChanged):
@@ -639,9 +647,23 @@ async def ws_endpoint(websocket: WebSocket) -> None:
             if msg_type in ("chat", "command"):
                 from ouroboros.gateway.contracts import ChatInbound, CommandInbound
                 from ouroboros.gateway.schema import validate_ingress
+                from ouroboros.peer_letter_reply import is_selection as selects_letter_part
+                from ouroboros.owner_commands import read_command
 
+                peer_reply = selects_letter_part(msg.get("reply_to"))
+                command = read_command(msg.get("content" if msg_type == "chat" else "cmd", "")).name
+                if peer_reply and command == "/panic":
+                    # The independent emergency path consumes no Reply and must never wait for its admissibility.
+                    msg = {k: v for k, v in msg.items() if k not in ("reply_to", "reply_excerpt")}
+                    peer_reply = False
                 schema_errors = validate_ingress(
                     msg, ChatInbound if msg_type == "chat" else CommandInbound)
+                if peer_reply and (schema_errors or msg_type == "command" or command):
+                    room = msg.get("chat_id")
+                    kind = "peer_letter_reply_command" if msg_type == "command" or command else "peer_letter_reply_invalid"
+                    await websocket.send_text(_initialization_notice(str(msg.get("client_message_id") or ""),
+                        room if type(room) is int and room > 0 else 1, kind=kind, reason_code=kind))
+                    continue
                 if schema_errors:
                     await websocket.send_text(json.dumps({
                         "type": "log",
@@ -666,7 +688,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     from supervisor.message_bus import try_get_bridge
 
                     bridge = try_get_bridge()
-                    if str(payload).strip().lower().startswith("/panic"):
+                    if command == "/panic":
                         from ouroboros.gateway._helpers import request_drive_root
                         from ouroboros.panic_source import source_evidence
                         from ouroboros.server_control import panic_input_confirmed, request_panic
@@ -721,7 +743,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                             chat_id=thread_id,
                             project_id=str(msg.get("project_id", "") or ""),
                         )
-                        if str(payload).strip().lower() == "/restart":
+                        if command == "/restart":
                             from ouroboros.server_control import dispatch_accepted_restart
 
                             send_kwargs["dispatch"] = functools.partial(
@@ -737,7 +759,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                                 "level": "warning", "message": f"command refused: {exc}"}}))
                             continue
                         send_kwargs = {"broadcast": False, **({"task_metadata": {"ui_control": control}} if control else {})}
-                    if msg_type == "command" and (bridge is None or str(payload).strip().lower() == "/restart"):
+                    if msg_type == "command" and (bridge is None or command == "/restart"):
                         callback = getattr(websocket.app.state, "startup_owner_command", None)
                         action = callback(payload, send_kwargs=send_kwargs) if callable(callback) else None
                         if action is not None:

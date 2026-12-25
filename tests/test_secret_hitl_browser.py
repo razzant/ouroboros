@@ -4,7 +4,8 @@ The page is the real interface (static ``web/``) in Chromium and WebKit. Its que
 as the frame the real ``LocalChatBridge.send_quiz`` broadcasts for a ``showSecretHitl`` request;
 its reads and saves reach the real ``POST /api/decisions/secret`` handler over a real task store and
 a real Settings file (Playwright forwards the page's requests to the in-process app); its lifecycle
-frames are the ones the bridge broadcasts; a reload reads the real chat-history endpoint. The full
+frames are the ones the bridge broadcasts; a reload reads the real chat-history endpoint, and a press
+that checks its question first reads the real task detail. The full
 ``server.py`` process is not booted here. The canary matches no token pattern; each flow proves it
 reached ``settings.json`` and nothing a page, a reply, storage or the data root keeps. Screenshots
 go to ``OUROBOROS_UI_EVIDENCE_DIR``.
@@ -51,6 +52,7 @@ def backend(tmp_path, monkeypatch):
     from ouroboros.gateway import secret_decision as sd
     from ouroboros.gateway import task_decision as td
     from ouroboros.gateway.history import make_chat_history_endpoint
+    from ouroboros.gateway.tasks import api_task_get
     from ouroboros.skill_loader import save_enabled
 
     data = tmp_path / "data"
@@ -74,7 +76,8 @@ def backend(tmp_path, monkeypatch):
         ({"id": task_id}, "") if live["task"] else (None, "task_not_live")))
     monkeypatch.setattr(q, "_task_drive_for_task", lambda task, task_id: data, raising=False)
     app = Starlette(routes=[Route("/api/decisions/secret", endpoint=sd.api_secret_decision, methods=["POST"]),
-                            Route("/api/chat/history", endpoint=make_chat_history_endpoint(data))])
+                            Route("/api/chat/history", endpoint=make_chat_history_endpoint(data)),
+                            Route("/api/tasks/{task_id}", endpoint=api_task_get)])
     app.state.drive_root = data
 
     def ask():
@@ -121,6 +124,13 @@ def _open(page, backend):
         body = {**response.json(), "profile_scope": PREVIEW_SCOPE} if response.status_code == 200 else response.json()
         route.fulfill(status=response.status_code, content_type="application/json", body=json.dumps(body))
 
+    def task_route(route):
+        # History asked for before the socket opened: the press reads its question again and sends nothing without it.
+        url = route.request.url
+        response = backend.client.get(url[url.index("/api/tasks/"):])
+        seen.append(response.text)
+        route.fulfill(status=response.status_code, content_type="application/json", body=response.text)
+
     def socket_route(ws):
         sockets.append(ws)
         # A scoped page admits a socket's frames only after its profile proof, as the serving core sends it first.
@@ -130,6 +140,7 @@ def _open(page, backend):
     page.route("**/api/state", lambda route: route.fulfill(content_type="application/json", body=json.dumps(
         {"supervisor_ready": True, "active_chat_activities": [], "projects": [], "sha": "secret-hitl"})))
     page.route("**/api/chat/history*", history_route)
+    page.route("**/api/tasks/*", task_route)
     page.route("**/api/decisions/secret", secret_route)
     page.route_web_socket("**/ws", socket_route)
     return sockets, seen, held, forward, console
@@ -139,6 +150,8 @@ def _load(ui, page, backend):
     wired = _open(page, backend)
     page.goto(ui["url"])
     page.wait_for_selector("#chat-input")
+    page.wait_for_function("scope => window.__ouroWs?.isConnected() && window.__ouroWs.servingProfileScope() === scope",
+                           arg=PREVIEW_SCOPE)
     sockets = wired[0]
     push = lambda frame: sockets[-1].send(json.dumps(frame))  # noqa: E731 - the live socket of this load
     return (push, *wired[1:])
@@ -413,6 +426,8 @@ def test_close_is_not_cancel_reload_reopens_empty_and_cancel_is_recorded(engine_
     card.locator(".chat-secret-actions").wait_for(state="detached")
     assert "FAKEPLUG_TOKEN" not in _settings(backend)
     assert owner_quiz.quiz_states(backend.data, TASK)[quiz_id]["secret_outcome"]["event"] == "secret_cancelled"
+    # Of everything the page sent, one decision was recorded, and it saved nothing.
+    assert [json.loads(text)["saved"] for text in seen if '"saved":' in text] == [False]
     capture(page, "secret-card-cancelled")
     _no_canary(page, backend, seen, console, CANARY)
 

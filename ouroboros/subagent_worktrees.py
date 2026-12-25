@@ -17,7 +17,8 @@ metadata (``worktree add`` marks a new worktree "initializing" against ``prune``
 The legacy whole-file registry ``state/subagent_worktrees.json`` is imported at startup.
 
 Snapshot blobs live in the source's object database; once a pin goes they are
-ordinary unreachable objects that the repository's own ``git gc`` removes.
+ordinary unreachable objects that the repository's own ``git gc`` removes by its
+term (the app's own checkout has none: ``body_git_store``).
 """
 
 from __future__ import annotations
@@ -307,7 +308,8 @@ def _record_lock(path: Any, data_dir: Optional[Any] = None, *, op: str, task_id:
     never needed to create a different copy. The holder names itself, ``pid=``
     first, so a dead holder is evicted at once and a live one never is; a
     timeout is typed with the holder's facts. Not reentrant."""
-    lock_path = _record_file(path, data_dir).with_suffix(".lock")
+    # Not beside the records: a lock comes and goes at every look, and only a record may move their generation (``workspace_copies``).
+    lock_path = _records_dir(data_dir) / "locks" / _record_file(path, data_dir).with_suffix(".lock").name
     metadata = f"pid={os.getpid()} task={task_id or '-'} op={op} since={utc_now_iso()} target={path}"
     started = time.monotonic()
     fd = acquire_exclusive_file_lock(

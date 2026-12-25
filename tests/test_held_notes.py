@@ -1395,7 +1395,7 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
                if isinstance(part, held_notes.HeldNoteSection))
     cut = memory_floor.addressed_text(facts(shaped)["floor"]["steps"])
     line = context_view_facts.memory_facts(shaped, "low")
-    assert f"; shown only by address: {cut}; held note heads: {held:,} tokens stand whole; marks in view 0" in line
+    assert f"; reduced forms: {cut}; held note heads: {held:,} tokens stand whole; marks in view 0" in line
     # Where the window took nothing from memory, or without held heads, the line is what it was.
     assert "held note heads:" not in context_view_facts.memory_facts(roomy, "low")  # the fact, not the measure's part
     with monkeypatch.context() as patch:
@@ -1404,7 +1404,7 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
     plain = _plan(world, 60_000, core=unheld)
     assert facts(plain)["floor"]["steps"] and not _held(plain)
     assert context_view_facts.memory_facts(plain, "low").endswith(
-        f"; shown only by address: {memory_floor.addressed_text(facts(plain)['floor']['steps'])}; marks in view 0")
+        f"; reduced forms: {memory_floor.addressed_text(facts(plain)['floor']['steps'])}; marks in view 0")
 
     # A work already running in Max with the whole Map: where my telling no longer fits beside it the Map goes to its
     # parts, and that drop shortens nothing; memory then folds and the index outlines before the window takes a head.

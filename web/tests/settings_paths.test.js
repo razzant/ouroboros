@@ -40,6 +40,13 @@ test('an empty Settings page band passes over its scroller; a named level retain
         'both hosts start the page below the band, before content scrolls beneath it, its first card on the list\'s first row: a page of Settings\' own and the body of one both lists show');
     assert.match(css, /\.settings-page \{[^}]*padding: var\(--space-2\) var\(--page-header-padding-x\) 56px/,
         'a named band and one-column pages keep their ordinary inset');
+    // A part pinned on a level (Agents' choice bar) counts its inset from below the level's top padding, so each rule that
+    // sets that padding says the same in --settings-pad-top, the ordinary one included.
+    const said = (body, name) => body.match(new RegExp(`(?:^|[\\s;])${name}: ([^;]+);`))?.[1];
+    const padded = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)].filter(([, selector, body]) => /\.settings-page(?![\w-])/.test(selector) && said(body, 'padding-top'));
+    assert.ok(padded.length, 'the rules that pad a level are found');
+    assert.deepEqual(padded.map(([, , body]) => said(body, '--settings-pad-top')), padded.map(([, , body]) => said(body, 'padding-top')));
+    assert.match(css, /\.settings-page \{\s*--settings-pad-top: var\(--space-2\);/);
     assert.doesNotMatch(css, /#page-settings > \.app-page-header\[data-lead\] \{ grid-template-columns/,
         'a band without actions keeps no end column through the section places\' one rule (page_header.test.js)');
 });

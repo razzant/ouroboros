@@ -951,18 +951,42 @@ def _optional_field_drops(payload, evidence, refused, value_implicated, *, carri
     return named
 
 
+# Z.ai's only documented refusal naming a field (https://docs.z.ai/api-reference/api-code, 2026-12-22): code 1214,
+# "Parameter `${field}` is invalid. ..." and no ``param``. 1210 names none and 1213 reports one missing.
+_MESSAGE_ECHO_PATH = r"(?:messages(?:\[([0-9]+)\]|\.([0-9]+))\.)?reasoning_content"
+_ZAI_REFUSED_ECHO = re.compile(r"\s*parameter\s+[`'\"]?(?:body\.)?" + _MESSAGE_ECHO_PATH + r"[`'\"]?\s+is\s+invalid\b")
+
+
 def _named_message_reasoning_content(
     payload: Mapping[str, Any], evidence: WireRejection, low: str, *, provider: str = "",
 ) -> str:
-    """Strict compatible refusal naming assistant ``reasoning_content``; ignores foreign fields & value errors."""
-    if (provider != "openai-compatible" or evidence.status not in {400, 422}
+    """Strict compatible refusal naming assistant ``reasoning_content``; ignores foreign fields & value errors.
+    Direct Z.ai must name it as a field: typed, unknown or in its documented 1214, never by a mention."""
+    if (provider not in {"openai-compatible", "zai"} or evidence.status not in {400, 422}
             or not _field_is_present(payload, MESSAGE_REASONING_CONTENT_FIELD)):
         return ""
     unknown, tp = UNKNOWN_FIELD.search(low), evidence.typed_param
-    valid_tp = bool(tp and re.fullmatch(r"(?:messages(?:\[\d+\]|\.\d+)\.)?reasoning_content", tp))
+    typed_path = re.fullmatch(_MESSAGE_ECHO_PATH, tp.removeprefix("body.") if provider == "zai" else tp) if tp else None
+    valid_tp = typed_path is not None
     if (unknown and unknown.group(1) != "reasoning_content") or (tp and not valid_tp):
         return ""
-    named = valid_tp or (unknown is not None and unknown.group(1) == "reasoning_content") or "reasoning_content" in _error_tokens(low)
+    if provider == "zai":
+        named_path = _ZAI_REFUSED_ECHO.match(low)
+        stated = diagnostic_field_path(low.strip().removeprefix("error: ")).removeprefix("body.")
+        stated_path = re.fullmatch(_MESSAGE_ECHO_PATH, stated)
+        if stated.startswith(("messages.", "messages[")) and not stated_path:
+            return ""  # An explicit location that is not this field cannot support an unindexed param.
+        for path in filter(None, (named_path, typed_path, stated_path)):
+            index = path.group(1) or path.group(2)
+            if index is not None:
+                holders = message_reasoning_content_holders(payload)
+                if not any(str(i) == (index.lstrip("0") or "0") and any(row is item for item in holders)
+                           for i, row in enumerate(payload["messages"])):
+                    return ""
+        if named_path and "1214" in {evidence.code, *evidence.current_codes}:
+            return MESSAGE_REASONING_CONTENT_FIELD
+    named = (valid_tp or (unknown is not None and unknown.group(1) == "reasoning_content")
+             or (provider != "zai" and "reasoning_content" in _error_tokens(low)))
     if not named or (not unknown and not any(m in low for m in _HINT_REFUSAL_MARKERS)):
         return ""
     extra = "extra_forbidden" in low or "extra inputs" in low
@@ -1136,7 +1160,10 @@ def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None, re
             and not _named_cache_hint(phys_cur, evidence, evidence.message,
                                       exact=registered.target.get("effort_is_contracted") is True)[0]
         )
-        compound_blind = state.speculative_cache_drop
+        # Z.ai refuses the echoes of one history (its answer names no route rule), so the transcript adopts the omission
+        # (``note_replay_omission``) and the route learns nothing.
+        unlearned = state.speculative_cache_drop or (
+            profile.provider == "zai" and MESSAGE_REASONING_CONTENT_FIELD in (pending.action.get("fields") or ()))
         applied = WireAppliedAction.reactive(pending, task_local=registered.candidate.task_local)
         applications = (*existing, applied)
         if len(applications) > _MAX_COMPOSED_ACTIONS:
@@ -1161,11 +1188,11 @@ def _plan_retry(evidence: WireRejection, error: Any, *, envelope: Any = None, re
             source_payload=registered.source_payload,
             target=registered.target,
         )
-        if speculative_cache or compound_blind or bare_retry:
+        if speculative_cache or unlearned or bare_retry:
             _WIRE_CALL_STATE.set(replace(
                 _WIRE_CALL_STATE.get(),
                 speculative_cache_drop=state.speculative_cache_drop or speculative_cache,
-                suppress_commit=state.suppress_commit or compound_blind,
+                suppress_commit=state.suppress_commit or unlearned,
                 bare_effort_retry=state.bare_effort_retry or bare_retry,
             ))
         if template_effort(phys_cur) and (

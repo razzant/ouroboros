@@ -192,17 +192,17 @@ PROGRESS_SITES = {
     "ouroboros/density_probe.py": (5, "raw probe outcome lines"),
     "ouroboros/failure_classification.py": (1, "the fallback announcer's typed attempt line"),
     "ouroboros/live_context_view.py": (1, "the work-room shortfall evidence line"),
-    "ouroboros/loop_delivery.py": (4, "delivery/review outcome lines, frozen str"),
+    "ouroboros/loop_budget.py": (1, "the host's lost-answer count and cost notice on a no-call ending"),
+    "ouroboros/loop_delivery.py": (1, "an owner follow-up reopened the sealed task, frozen str"),
     "ouroboros/loop_forced_finalization.py": (1, "the plan-review gate line, frozen str"),
     "ouroboros/loop_messages.py": (2, "the model's own round narration and reasoning display (narration=True)"),
     "ouroboros/loop_model_call.py": (6, "fallback and unsent route notes, frozen str with route names and refusal reasons"),
-    "ouroboros/loop_nudges.py": (1, "the nudge note"),
     "ouroboros/loop_output_exhaustion.py": (1, "the output-exhaustion notice"),
     "ouroboros/loop_round_limits.py": (4, "context-view-kept notes, frozen str"),
-    "ouroboros/loop_transport.py": (13, "connection/redial/wait notes, frozen str with dynamic times"),
+    "ouroboros/loop_transport.py": (14, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts"),
     "ouroboros/peer_letters.py": (2, "a warning without the Safety audit and a refusal when the place holds delivery"),
     "ouroboros/place_projection.py": (1, "thread card's delivery and custody facts; line for text-only readers"),
-    "ouroboros/preflight_runner.py": (1, "preflight admission wait for the task that asked, with caller-specific observations"),
+    "ouroboros/preflight_runner.py": (2, "preflight admission wait for the task that asked, with caller-specific observations; the repeats of red tests, why the gate takes longer, frozen str"),
     "ouroboros/review_custody.py": (1, "seat execution phase projected onto the review's work card"),
     "ouroboros/review_seat_outcome.py": (1, "the seat produced bytes; the verdict is not inferred"),
     "ouroboros/transcript_prefix.py": (1, "per-task history retirement counts, stable card row identity"),
@@ -212,7 +212,7 @@ PROGRESS_SITES = {
     "ouroboros/tools/plan_ask.py": (1, "plan ask progress line"),
     "ouroboros/tools/review_admission.py": (1, "review admission probe lines"),
     "ouroboros/tools/review_collection.py": (1, "review collection progress line"),
-    "ouroboros/tools/search.py": (4, "web search progress lines"),
+    "ouroboros/tools/search.py": (2, "the OpenAI stream's own search-started line and _search_progress, which carries every attempt, fallback and outcome line"),
     "ouroboros/tools/services.py": (1, "service advice progress line"),
     "ouroboros/tools/shell_outputs.py": (1, "output baseline warning line"),
     "ouroboros/tools/skill_publish.py": (2, "skill publish progress lines"),
@@ -226,7 +226,7 @@ WRAPPER_SENDERS = {
     ("ouroboros/server_restart.py", "reply"): (1, "said", 2),
     ("supervisor/events_runtime_controls.py", "_notify"): (7, "said", 1),
     ("ouroboros/llm_substitution.py", "_enqueue_owner_route_notice"): (2, "notice_fields", None),
-    ("ouroboros/gateway/ws.py", "_initialization_notice"): (4, "said", None),
+    ("ouroboros/gateway/ws.py", "_initialization_notice"): (5, "said", None),  # includes a malformed letter Reply
     ("supervisor/events_subagent_admission.py", "_send_subagent_rejection"): (1, "said", None),
     ("supervisor/task_reaper.py", "request_finalization_grace"): (2, "toast", None),
 }
@@ -1241,7 +1241,7 @@ HOST_ROW_CLASSES = {
     "host_progress": ("card_row", 2),  # a task's own host progress: merge receipts + the body's delegated-run feed (delegate_feed.publisher)
     "initialization_notice": ("not_started", 1),
     "low_start_notice": ("runtime_state", 1),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B)
-    "managed_update_notice": ("runtime_state", 3),  # boot stash, repo-writer hold, and the Resume-after-restart admission notice (budget_resume, getattr-resolved)
+    "managed_update_notice": ("runtime_state", 2),  # boot stash and repo-writer hold; a refused Resume answers its own door
     "model_capability_notice": ("runtime_state", 1),
     "owner_pause_notice": ("card_row", 1),
     "project_completion_summary": ("main_lifecycle", 1),

@@ -316,7 +316,7 @@ def call_ending(reason, status, detail="", notice=None, *, opened=True, refusal=
             said = _refusal_ending("call_not_connected", words, refusal, "The call did not start:") or said
         elif reason == "finished" and not opened:
             words, said = phrase("call_ended", CALL_ENDED_UNSTARTED)
-        elif status in ("ok", "cancelled") or not detail:
+        elif status == "ok" or not detail or (status == "cancelled" and refusal is None):  # no phrase for a person
             words, said = phrase("call_ended", CALL_ENDED)
         else:
             words, said = phrase("call_ended_detail", "Call ended: {detail}. Its transcript is in this room.",

@@ -54,7 +54,7 @@ from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation
 from ouroboros.task_custody import canonical_owner_root
 # Keep the repeat key and reader available here to the round and finalization callers.
 from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched, answer_on_chain,
-                                        TIMEOUT_REPEAT_KEY, _capture_on_chain, attempt_custody_event_fields, changed_repeat_handover,
+                                        TIMEOUT_REPEAT_KEY, _capture_on_chain, _unsent_call, attempt_custody_event_fields, changed_repeat_handover,
                                         claim_timeout_repeat, exact_repeat_admission, exact_repeat_grant,
                                         http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
                                         outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
@@ -414,6 +414,8 @@ class _LlmErrorContext:
     transient_budget: int = 0
     owner_input_check: Optional[Callable[[], List[str]]] = None  # unread owner input ids: a granted repeat yields to them
     requested_profile: Optional[str] = None
+    model_role: str = ""
+    round_entry: bool = False  # a configured fallback trial keeps its own bounded retry wall
     use_local: Optional[bool] = None  # the asked route's locality, for its failure row
     configured_api_child: bool = False  # its parent chose this exact API actor (``TIMEOUT_REPEAT_KEY``)
     prior_attempt_id: Optional[str] = None  # the attempt last captured before this call began (``_own_capture``)
@@ -742,8 +744,9 @@ def _record_llm_call_error(
         classification.retry_same_request or timed_out or ctx.plain_request_follows)
     if classification.kind == "provider_outcome_unknown":
         ctx.accumulated_usage["_pending_transport_outcome"] = {
-            **public_custody, "model": ctx.model, "operation_id": str(getattr(error, "operation_id", "") or ""),
-            "model_role": str(getattr(error, "model_role", "") or ""),
+            **public_custody, "round_id": ctx.round_id, "model": ctx.model,
+            "operation_id": str(getattr(error, "operation_id", "") or ""),
+            "model_role": str(getattr(error, "model_role", "") or ctx.model_role),
             "route": dict(getattr(error, "route", {}) or {}), "outcome": "unknown",
             "request_ref": ctx.request_ref.get("manifest_ref") if ctx.request_ref else None,
             **{flag: True for flag in ("processing_refusal_conflict", "retain_partial_reply", "same_operation_recoverable", "new_generation_forbidden")
@@ -779,7 +782,8 @@ def _record_llm_call_error(
         "provider_message": provider_message, "use_local": ctx.use_local, "provider": err_provider,  # where it went
         **({"connection": err_connection} if err_connection else {}),
         **({"response_provider": err_resp_provider} if err_resp_provider else {}),
-        "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get("requested_profile", ctx.requested_profile),
+        "requested_profile": ((getattr(error, "usage", {}) or {}).get("claudexor") or {}).get(
+            "requested_profile", getattr(error, "requested_profile", ctx.requested_profile)),
         "observed_route": dict(getattr(error, "route", {}) or {}),
         **public_custody, **display_fields, **({"operation_id": str(error.operation_id)} if getattr(error, "operation_id", "") else {}),
         **(ctx.context_fit_event_fields or {}), "ledger_attempt_ids": list(getattr(error, "ledger_attempt_ids", None) or []),
@@ -797,12 +801,18 @@ def _record_llm_call_error(
         "not_dispatched_provider": (getattr(getattr(error, "physical_attempt_capture", None), "provider", "")
                                     if isinstance(error, ClaudexorModelNotDispatched) else ""),
         **{key: error_event[key] for key in ("ts", "llm_call_id", "round", "round_id", "model", "requested_profile", "observed_route", "status_code", "ledger_attempt_ids")},
-        "provider_code": public_code, "use_local": ctx.use_local, "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
+        "provider_code": public_code, "use_local": ctx.use_local, "model_role": ctx.model_role,
+        "failure_code": classification.kind, "reset_at": classification.reset_at, **display_fields, **{key: value for key, value in custody_fields.items()
             if key in ("physical_attempt_id", "attempt_custody_state", "attempt_end_known", "generation_id", "explicit_timeout", "model_output_received")}}
+    if classification.kind == "provider_outcome_unknown" and custody_fields.get("stream_incomplete") and not tier_conflict:
+        failure["stream_incomplete"] = True  # no answer came, even where a usage frame settled the price
     if err_provider in PROVIDER_KINDS and custody_fields.get("physical_attempt_id"):
         failure["connection_revision"] = refused_dispatch_account(error, ctx.model, ctx.use_local)
         if (conflict := connection_refusal_conflict(error, classification.status_code)) is not None:
             failure["connection_refusal_unproven"] = conflict
+    if classification.kind == "provider_outcome_unknown":
+        ctx.accumulated_usage["_pending_transport_outcome"].update(
+            {key: failure.get(key) for key in ("use_local", "requested_profile", "connection_revision")})
     if private_batch and getattr(error, "interrupted_tool_batch", False):
         failure["interrupted_tool_batch"] = True
     capture = _own_capture(_capture_on_chain(error), ctx.prior_attempt_id)
@@ -815,6 +825,8 @@ def _record_llm_call_error(
         guidance = getattr(error, "presend_guidance", None)
         if guidance or (getattr(error, "route_withheld", False) and (guidance := getattr(error, "route_caution", None))):
             failure["presend_guidance"] = guidance
+        if getattr(error, "engine_accepted", False):
+            failure["engine_accepted"] = True  # unsent to the model, yet the engine took it: never "not sent"
     if isinstance(error, ProviderStreamError) and error.explicit_timeout:
         failure["reported_stream_timeout"] = True  # an error frame is not a known attempt end
     if not private_batch and classification.kind == "bad_request" and classification.status_code in (None, 0, 400, 422):
@@ -873,16 +885,21 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None, *, continuati
     failure = accumulated_usage.get("_last_llm_failure") or {}
     if TIMEOUT_REPEAT_KEY in accumulated_usage or error_kind == "provider_outcome_unknown":
         return True  # the spent repeat or current unknown belongs to its no-resend rail
+    from ouroboros.failure_classification import decide_inline_retry_backoff, retry_after_remaining
+    from ouroboros.loop_transport import can_wait_out_refusal
+    from ouroboros.transport_custody import round_lost_answers
+
+    can_wait = can_wait_out_refusal(getattr(current_model_wait(), "tool_context", None))
+    if (can_wait and ctx.round_entry and accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY)
+            and retry_after_remaining(failure) and round_lost_answers(accumulated_usage, ctx.round_idx)):
+        failure["retry_after_handoff"] = True  # the episode owes its own pacing even if the vendor delay elapses before it reads the row
+        return True
     if continuation is not None and not (error_kind == "transport_unavailable" and not_delivered):
         return True  # a fresh continuation adds no repeat over a dispatched, missing or mixed receipt
     if error_kind == "transport_unavailable" and (isinstance(accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)
             or (continuation is None and (accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY)
                 or (failure.get("provider_code") != "transport_not_delivered" and not daemon_not_delivered(failure))))):
         return True
-    from ouroboros.failure_classification import decide_inline_retry_backoff
-    from ouroboros.loop_transport import inline_presence
-    tool_ctx = getattr(current_model_wait(), "tool_context", None)
-    can_wait = not bool(getattr(tool_ctx, "exact_model_route", False) or inline_presence(tool_ctx))
     timed_out = bool(ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received"))
     backoff, attempt_budget = decide_inline_retry_backoff(
         attempt=ctx.attempt, round_id=ctx.round_id, max_retries=ctx.max_retries,
@@ -1175,7 +1192,11 @@ def _handle_main_llm_call_exception(
     ctx.accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, None)
     propagate_model_control(error)  # Task control never enters provider fallback/retry.
     repeat = TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
-    stopped = _record_llm_call_error(error, ctx) or _stop_after_llm_error(ctx, _capture_on_chain(error), continuation=continuation,
+    recorded_stop = _record_llm_call_error(error, ctx)
+    failure = ctx.accumulated_usage.get("_last_llm_failure") or {}
+    if _unsent_call(failure) and attempts.has_unreleased_attempt(error, quota.seen if quota else set()):
+        failure["recovery_call_has_unreleased_attempt"] = True  # an earlier variant of this very call was sent (``mixed_call``)
+    stopped = recorded_stop or _stop_after_llm_error(ctx, _capture_on_chain(error), continuation=continuation,
         not_delivered=bool(continuation and quota is not None and continuation.matches(error)
                            and attempts.all_not_delivered(error, quota.seen, ctx.prior_attempt_id)))
     if repeat:
@@ -1280,7 +1301,7 @@ def call_llm_with_retry(
     physical_fit_predicate: Optional[Callable[[Any], Any]] = None,  # every send; candidate_predicate is first-attempt-only
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
-    tools_optional: Callable = bool, continuation_retry=None,
+    tools_optional: Callable = bool, continuation_retry=None, round_entry: bool = False, acting_account: Optional[Callable] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model with bounded retries and deadline-aware transport.
 
@@ -1326,6 +1347,9 @@ def call_llm_with_retry(
                 deadline_ts, accumulated_usage, drive_logs, task_id=task_id, model=model, round_idx=round_idx,
                 round_id=round_id, reserve_sec=transport_reserve_sec)):
             return None, None
+        settle_account = continuation_retry.attempt_account if continuation_retry is not None else acting_account
+        if settle_account is not None:  # before the attempt exists: a control raised here keeps its letter staged
+            account = settle_account(model, use_local, model_role, account)
         llm_call_id = new_call_id("llm")
         call_identity = (task_id, activity_attempt, llm_call_id, execution_id, round_id, attempt + 1)
         prior = getattr(last_physical_attempt_capture(), "attempt_id", None)  # never this call's context
@@ -1338,8 +1362,6 @@ def call_llm_with_retry(
         try:
             timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
                   phase="started", kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
-            if continuation_retry is not None and attempt > first_attempt:
-                account = continuation_retry.repeat_account(model, use_local, model_role, account)
             withheld = attempt > first_attempt and revalidate_acting(getattr(owner, "tool_context", None), messages, send_messages)
             if send_messages is None or TIMEOUT_REPEAT_KEY not in accumulated_usage or (letter_send and attempt == 1):
                 withheld, send_messages = False, initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(
@@ -1487,6 +1509,7 @@ def call_llm_with_retry(
                     accumulated_usage[RETRY_WALL_EXHAUSTED_KEY] = True
                 return None, cost
             attempts.close(None, accumulated_usage)  # a refusal outlived by its own retry still has one row and fact
+            accumulated_usage["_last_llm_call_meta"]["usable_reply"] = True  # this call's own row, filed by ``record_main_response``
             for stale in ("_quota_round", "execution_status", "result_status", "reason_code", RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY,
                           RESTORED_UNKNOWN_ROUND_KEY, LEGACY_RESUME_SEND_KEY, TIMEOUT_REPEAT_KEY, "_pending_transport_outcome"):
                 accumulated_usage.pop(stale, None)  # a USABLE response closes the round's repeat records and Resume claim
@@ -1549,6 +1572,7 @@ def call_llm_with_retry(
                     owner_input_check=owner_input_check,
                     configured_api_child=configured_api_child,
                     requested_profile=host_route.get("credential_profile_id", send_options["model_account_override"]),
+                    model_role=host_route.get("role", model_role), round_entry=round_entry,
                     prior_attempt_id=prior, refused_send=attempts.close(e, accumulated_usage),
                     plain_request_follows=bool(letter and not local_consideration and getattr(e, "role_order_unrepaired", False)),
                 ),

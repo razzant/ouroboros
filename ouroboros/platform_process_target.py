@@ -33,6 +33,31 @@ def proc_start_ticks(pid: int) -> int:
         return 0
 
 
+def _ps_start(pid: int, env: dict | None = None) -> str:
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
+    except Exception:
+        return ""
+    return (out.stdout or "").strip() if out.returncode == 0 else ""
+
+
+def process_start_date(pid: int) -> str:
+    """``ps``'s own date of a start, asked in the C locale without ``TZ``: one text whoever asks."""
+    return _ps_start(pid, {**{key: value for key, value in os.environ.items() if key != "TZ"}, "LC_ALL": "C"})
+
+
+def process_start_time_legacy(pid: int) -> str:
+    """The start as an older release records it here: ``ps``'s date in this process's own language and zone (bare ticks
+    without ``ps``, Windows FILETIME). Written for a rollback, read only against a row an older release wrote."""
+    from ouroboros import platform_layer as platform
+
+    if pid <= 0:
+        return ""
+    if platform.IS_WINDOWS:
+        return platform.process_start_time(pid)
+    return _ps_start(pid) or str(proc_start_ticks(pid) or "")
+
+
 def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:
     """Read one already range-checked Windows PID; the query handle lasts only for the sample.
 
@@ -59,25 +84,24 @@ def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:
 
 def capture_process_stop_target(pid: int) -> dict:
     """Pin an already authorized process for a later wait-free stop request. The caller proves custody before
-    AND after capture; a PID is not authority. Handles own their lifetime; Darwin's exit watch rejects a departed
-    target. No attached-daemon Job is created: ordinary client close must preserve it."""
+    AND after capture; a PID is not authority. Handles own their lifetime; Darwin has none that signals, so the
+    ``birth`` read here stands for one and the request reads it once more. No attached-daemon Job is created:
+    ordinary client close must preserve it."""
     from ouroboros import platform_layer as platform
 
     if pid <= 0 or pid == os.getpid():
         raise ValueError("invalid stop target")
+    handle, birth = None, platform.start_token(pid) if platform.IS_MACOS else ""
     if platform.IS_WINDOWS:
         import _winapi
         handle = subprocess.Handle(_winapi.OpenProcess(0x1001, False, pid))
     elif platform.IS_MACOS:
-        import select
-        handle = select.kqueue()
-        handle.control([select.kevent(pid, filter=select.KQ_FILTER_PROC,
-                                     flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                                     fflags=select.KQ_NOTE_EXIT | select.KQ_NOTE_EXEC)], 0, 0)
+        if not birth:
+            raise ProcessLookupError("the target has no readable start")
     else:
         import io
         handle = io.FileIO(os.pidfd_open(pid), mode="rb", closefd=True)
-    return {"pid": pid, "handle": handle, "pgid": platform.process_group_id(pid)}
+    return {"pid": pid, "handle": handle, "pgid": platform.process_group_id(pid), "birth": birth}
 
 
 def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:

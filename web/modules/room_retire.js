@@ -12,8 +12,8 @@
  * for its return, the rows the host showed before writing them and their receipts (chat.js `keeps`), no state
  * snapshot reaches it (chat.js), its reads have stopped and no late read is drawn (chat.js), while its DOM, draft,
  * staged files, disclosures and place stay. Main, the room returned to most, also keeps undrawn what it would draw
- * (`keeps`, as in a hidden window): back, it draws that at once, before any read, then reads once quietly, as a
- * catch-up only for what it could not keep or still owed (chat.js `back`). A Project room another place replaces
+ * (`keeps`, as in a hidden window): back, it draws that at once and reads only what it could not keep, what failed or
+ * what it still owed (chat.js `back`). A Project room another place replaces
  * (`retire`, `putAway`) also closes the
  * reader or file dialog it opened and pauses what it plays, as when such rooms were destroyed; a room merely suspended
  * (`suspend`: Main behind another page or a Project) keeps both, its caller closing what would cover the next place. A
@@ -238,23 +238,83 @@ const cutWindow = ({ reason_code: refused, window } = {}) => Boolean(refused)
 const degradedWindow = (data = {}) => cutWindow(data)
     || Boolean(data.window?.truncated_by?.some?.(cause => String(cause).endsWith('_source_unavailable')));
 
-/** The transport owns the occurrence of a gap; the card owns what that means for its count. */
-export function roomToolGaps(ws, cards, note, write) {
-    let order;
-    const mark = () => {
+// Keep individual ids up to this bound. One more is enough to owe the shared read even if every retained card arrives:
+// forgetting the oldest id instead could hide the only work still missing when a long outage ends.
+const UNSEEN_WORK_MAX = 200;
+
+/** The transport owns the occurrence of a gap; the card owns what that means for its count (`note`) and whether it still
+ * waits for proof (`owes`). Running work in the census (`active`: id → its row) and no card here waits for it too: its
+ * frames may have been missed, and only the journal counts them. The census counts a call once its result is delivered,
+ * so work still in its first call says 0, also while a budget pause waits for that result. A row of late work alone does
+ * not establish that its stored answer is on the newest page, so it asks for nothing; the fresh final of work seen
+ * running before can still be there, among its own transcript rows. `read` comes from an open that sends no covering
+ * read of its own (createRoomHistoryReturn). It asks for the episode's one quiet read, again for each later card or
+ * census with something to prove, until `claim` takes it. `ran` keeps the id of all such work until then: with no socket
+ * to say so, the next census can drop its row or list only late work, and a card drawn for it answers for itself unless
+ * its page was cut and left it a minimum (`waits`). A census before the page's first open is kept as well, for the one
+ * that names a failed setup; any other lets it go. */
+export function roomToolGaps(ws, cards, note, write, owes, active) {
+    const ran = new Set();
+    let order, proof = null;
+    const drop = () => { proof = null; ran.clear(); };
+    // Listed work waits while it has no card here, or one whose count is still a minimum: a cut page asked for after the
+    // gap draws that card without its journal and marks it by its own order (`covered`), which is not this gap's.
+    const waits = (id) => { const card = cards.get(id); return !card || owes(card, card.toolsGap); };
+    const look = () => {
+        for (const [id, work] of active()) {
+            if (ran.size > UNSEEN_WORK_MAX) break;
+            if (waits(id) && !work.late_work
+                && (work.tool_calls > 0 || ['working', 'budget_pausing'].includes(work.phase))) ran.add(id);
+        }
+    };
+    const unseen = () => ran.size > UNSEEN_WORK_MAX || [...ran].some(waits);
+    const owing = () => Boolean(proof) && ([...cards.values()].some(card => owes(card, order)) || unseen());
+    const mark = (read = null) => {
         order = nextRevisionOrder();
+        if (read) { proof = read; look(); } else drop();
         write(() => {
             let changed = false;
             for (const card of cards.values()) changed = note(card, order) || changed;
             return changed;
         });
     };
-    return { mark, recovering: () => Boolean(order),
-        open(deliveryGap) { if (deliveryGap && !ws.replayingGap) mark(); },
-        // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it.
-        created(card, terminal, readOrder) { if (order && !terminal && (readOrder ?? 0) <= order) note(card, order); },
-        // The admitted newest page closes this delivery episode for future cards, not their journal proofs.
-        covered(readOrder) { if (readOrder > order) order = undefined; },
+    return { mark, recovering: () => Boolean(order), owing,
+        // Taken as the read is sent, not when another is asked for: a ↓ the reader dropped proved nothing. An opening read
+        // sent after the gap (`sent`) spends it even with nothing to prove yet, as a cold room's first read does.
+        claim(sent = false) {
+            const due = owing();
+            if (due || sent) drop();
+            return due;
+        },
+        // An open that reads for itself (no `read`) takes the place of an attempt not yet spent, and one that missed
+        // nothing has nothing to prove.
+        open(deliveryGap, read) { if (deliveryGap && !ws.replayingGap) mark(read); else drop(); },
+        // Existing cards keep their own debt. A cold card drawn from post-gap bytes does not inherit it; whether the read
+        // that drew it (`drawnBy`) brought its journal is known once that page is drawn (`covered`). One that older bytes
+        // draw already ended keeps its exact count; whether it owes (a wait left open) is weighed once it is whole.
+        created(card, terminal, readOrder) {
+            if (readOrder > (order ?? 0)) { if (!terminal) card.drawnBy = readOrder; }
+            else if (order) { if (!terminal) note(card, order); proof?.(); }
+        },
+        listed() {
+            if (!proof && ws.previouslyConnected?.() !== false) return;
+            look();
+            if (proof && unseen()) proof();
+        },
+        // The admitted newest page (`newest`) closes this delivery episode for future cards, not their journal proofs; no
+        // other page does. One that left rows out closes nothing, and a card any page drew without its task's journal
+        // (`rows`) counts a minimum until a later read or its end proves more. That debt is the card's own, not this
+        // episode's: by itself it asks for no read, only once a census has listed its work as running (`waits`).
+        covered(data, rows = [], newest = true) {
+            if (!degradedWindow(data)) {
+                if (newest && data.readOrder > order) { order = undefined; drop(); }
+                return;
+            }
+            const told = new Set(rows.filter(row => row.tool_evidence?.coverage).map(row => row.task_id));
+            for (const card of cards.values()) {
+                if (card.drawnBy === data.readOrder && !told.has(card.groupId)) note(card, data.readOrder);
+            }
+        },
     };
 }
 
@@ -377,6 +437,8 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
             if (!degraded) confirmSends(data, rows);
             return !cut && !(degraded && after !== null);
         },
+        // An unread opening lands once, on what its receipt can vouch for: when its read ends with a recovery still out,
+        // it waits here for that recovery to end, answered or not (chat.js `readReceipt`). Other receipts do not wait.
         settled,
         owe,  // require newer bytes without treating a not-yet-started recovery as an attempt
         track,  // a quiet return or initial opening shares its read without creating a gap
@@ -401,14 +463,13 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
     };
 }
 
-/** History at a connection or look boundary. A return tracks one canonical read even when it owes no recovery. */
-export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, profile, visit, inFlight, read, whenIdle }) {
+/** History at a connection or look boundary: what a room asks for then, one canonical read at most. */
+export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, toolGaps, profile, visit, succeeded, inFlight, read, whenIdle }) {
     let heardOpen = false, seenSocket = connected(), closed = false, deferredOpen = null;
     // An absence before the first socket cannot be settled by HTTP alone. Keep the obligation on the first
     // open, separate from ordinary catch-up debt so restoring scroll cannot start a duplicate newest read.
     let missedBeforeOpen = false;
     const unopened = () => !seenSocket && ws.previouslyConnected?.() === false;
-    const missBeforeOpen = () => { if (catchUp.newestRequest) missedBeforeOpen = true; };
     const canRead = () => !closed && connected() && !isHidden();
     // A transport reconnect owns the pager's recovery gate. A same-connection check can share a newer whole read.
     const check = (reason, current) => read({ fromReconnect: reason === 'reconnect', whole: true, reason, current });
@@ -424,14 +485,44 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
         else catchUp.track(pending);
         return pending;
     };
+    // The quiet read is owed like a reconnect's from the moment it is sent: one that fails, leaves rows out or is
+    // abandoned waits for ↓ Retry or the next return, never for a second read by itself.
+    const claim = () => {
+        const due = toolGaps.claim();
+        if (due) catchUp.owe(undefined, true);
+        return due;
+    };
+    // A newest page already on its way may bring the proof first.
+    const prove = (wanted) => toolGaps.owing() && Promise.resolve(inFlight() || whenIdle())
+        .then(() => wanted() && claim() && check('reconnect', wanted));
+    // An opening read that failed before the open is asked again at it, after the gap: that is the episode's quiet read,
+    // owed like one, and its failure waits for Retry too. Compared around this one call, so a ↓ sent and dropped meanwhile
+    // is never taken for it.
+    const hydrate = () => {
+        const asked = catchUp.newestRequest, read = profile.awaitInitialHydration();
+        if (catchUp.newestRequest > asked && toolGaps.claim(true)) catchUp.owe(asked, true);
+        return read;
+    };
+    // One look for a batch of cards or census rows, once the read under way ends and cards have their roles (portals too).
+    let looking = false;
+    const cover = async () => {
+        if (looking) return;
+        looking = true;
+        const here = visit();
+        await catchUp.settled(here);
+        looking = false;
+        if (here() && canRead() && toolGaps.owing()) start(prove, here);
+    };
     return {
         unopened, canRead,
         left(kept) {
             catchUp.cancel(undefined, false, kept);
-            if (unopened()) missBeforeOpen();
+            if (unopened() && catchUp.newestRequest) missedBeforeOpen = true;
         },
         disconnected() {
-            if (unopened()) { missBeforeOpen(); return false; }
+            // A first connection that failed is no absence: the room stayed, and its opening over HTTP goes on as it was.
+            // What no socket brought meanwhile is weighed at the first open, which names that failure (`failedSetup`).
+            if (unopened()) return false;
             closed = true;
             catchUp.cancel(undefined, true);
             return true;
@@ -449,23 +540,39 @@ export function createRoomHistoryReturn({ ws, connected, isHidden, catchUp, prof
             void profile.refreshPreferences();
             const flight = start(wanted => {
                 if (deferredOpen === flight) deferredOpen = null;
-                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && profile.awaitInitialHydration());
+                // The proof belongs to this flight: a jump waiting for the opening waits for it too.
+                if (!recover) return profile.waitForHydrationWindow().then(() => wanted() && hydrate())
+                    .then(() => prove(wanted));
                 if (reason === 'resume' && catchUp.newestAfter(before)) return inFlight() || whenIdle();
                 return check(reason, wanted);
             }, current, recover || replaying ? reason : '', true);
             deferredOpen = recover ? flight : null;
-            return { first, reconnect, reopened, deliveryGap, flight, current };
+            // Mark missed calls before the first live frame, even in a room mounted after the failed attempt. If the
+            // opening read is yet to start, it can supply the proof itself. Only an earlier read may need a quiet follow-up.
+            // Text saved between that earlier read and this open waits for the next arrivals read. Main may defer it
+            // without focus or when another client has advanced the shared cursor (app.js acknowledgeMainAfterPaint):
+            // `early` leaves it to the first return at the latest (chat.js `asked`).
+            toolGaps.open(deliveryGap || event?.failedSetup === true, recover || !before ? null : cover);
+            return { first, reconnect, reopened, flight, current, early: before > 0 && !recover };
         },
+        // Whether a whole newest page answers this return: one begun for it (or owed to the first open), or a recovery's,
+        // owed until it lands. A page asked for before it may be older than what was asked since, and a hide drops the
+        // quiet read that waits behind it.
         back() {
-            if (!catchUp.newestRequest) return;  // the first snapshot itself will be new enough
+            if (!catchUp.newestRequest) return true;  // the first snapshot itself will be new enough
             // A return during connection setup leaves its debt for the first open. One already deferred from
             // replay or before focus has not asked for bytes yet and can cover the updated boundary itself.
-            if (unopened()) { missedBeforeOpen = true; return; }
-            if (deferredOpen && catchUp.reading === deferredOpen) return catchUp.owe();
-            if (!canRead()) return;
-            const gap = catchUp.owed, reason = catchUp.reconnectOwed ? 'reconnect' : 'resume';
-            // Older physical work may finish painting, but only its successor can pay for this return.
-            start(current => check(reason, current), visit(), gap ? reason : '');
+            if (unopened()) { missedBeforeOpen = true; return true; }
+            if (deferredOpen && catchUp.reading === deferredOpen) { catchUp.owe(); return true; }
+            if (!canRead()) return false;
+            const gap = catchUp.owed, proof = claim();  // a quiet read not yet sent goes as this one, and stays quiet
+            // Kept frames are the present, as in a room that stayed on screen, while the socket is heard: only what was
+            // missed or failed is read. A newest page still on its way answers for itself unless it fails.
+            const kept = !gap && !proof && ws.heardLately?.() !== false, out = inFlight(), page = kept && out;
+            if (kept && !page && succeeded()) return false;
+            const reason = catchUp.reconnectOwed ? 'reconnect' : 'resume', read = current => check(reason, current);
+            start(page ? current => page.then(() => succeeded() || current() && read(current)) : read, visit(), gap ? reason : '');
+            return !out || catchUp.owed;
         },
     };
 }
@@ -527,7 +634,7 @@ function compactMedia(frame) {
  * durableChatMediaUrl) can lose those bytes under pressure and still draw the same media. The host's echo of
  * the room's own sent row, or its refusal, is settled at once (`receipt`: `outcome`, chat_send_receipts.js).
  * A Project away (`pending.admits`) keeps only rows yet to be written and their save receipts through this same routing. */
-export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuestion, row = () => {}, routingSend = () => false,
+export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuestion, learnQuestion = () => {}, row = () => {}, routingSend = () => false,
     stored = () => '', foreign = () => false, outcome = () => false, census }) {
     let owed = false, afterCensus = null;
     const takeOwed = () => { const was = owed; owed = false; return was; };
@@ -558,7 +665,8 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
             const id = String(msg?.card?.card_id || '');
             return !pendingOnly && Boolean(id) && (seen.cards?.has(id) || [...feed.querySelectorAll('[data-card-id]')].some(n => n.dataset.cardId === id));
         }
-        case 'quiz_state': return !pendingOnly && (seen.questions?.has(question(msg)) || showsQuestion(msg) || (owed = true, false));
+        // Of a question no card shows yet its state is learned at once, as on screen: a page on its way may bring it as it was.
+        case 'quiz_state': return !pendingOnly && (seen.questions?.has(question(msg)) || showsQuestion(msg) || (learnQuestion(feed, msg), owed = true, false));
         case 'log': return Boolean(msg?.data) && !isChatProgressCompanion(msg.data) && log(msg, seen);
         case 'message_annotation': {
             if (pendingOnly || !isRoutingAck(msg)) return false;
@@ -604,7 +712,7 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
 
 /** A window's look-aways (chat.js), from its own events (`watch`, heard while the room is not away: `left`). A hide,
  * show, blur or focus ends a look (`look`, chat_decision). A hide, or a blur out of the page (not into a frame of it),
- * starts a look-away; the show or the focus that ends it reads once (`back`, told whether the kept frames gave an open):
+ * starts a look-away; the show or the focus that ends it is one return (`back`, told whether the kept frames gave an open):
  * a focus after a show, or a hide after a blur, adds none. The room's own steps follow a hide (`hidden`) and make a show
  * (`shown`, which ends with `show`); a read the hidden window holds back waits for that show or for the room's leaving
  * (`whenShown`, `wake`). */
@@ -735,6 +843,7 @@ export function roomSocket(ws) {
         isConnected: () => !paused && ws.isConnected?.() !== false,
         serverAnswersWhileDown: () => !paused && ws.serverAnswersWhileDown?.() === true,
         previouslyConnected: () => ws.previouslyConnected?.() === true,  // the page's history, never paused
+        heardLately: () => ws.heardLately?.() !== false,
         // The page's profile proofs, never paused: without them the per-room gates in chat.js
         // (history paint, live frames, reads, the saved text preview) read false through the room's own socket view
         // (#3294; the preview's gate went dark when only the page socket learned it, #4149).

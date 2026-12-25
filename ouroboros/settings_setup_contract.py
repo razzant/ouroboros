@@ -318,6 +318,10 @@ TIERS_READ_FIELD = "role_tiers_if_unchanged"
 # that first state is still to come; afterwards the state's flag alone decides and the fact is history.
 CONSCIOUSNESS_CHOICE_FIELD = "consciousness"
 ONBOARDING_CONSCIOUSNESS_KEY = "OUROBOROS_ONBOARDING_CONSCIOUSNESS"
+# What the page Start was pressed on said of itself (``client_surface.normalize_client_surface``: the language and time
+# zone among it), as JSON: it reaches the first meeting as a message's own surface reaches a turn.
+SURFACE_FIELD = "client_surface"
+ONBOARDING_SURFACE_KEY = "OUROBOROS_ONBOARDING_SURFACE"
 _ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{16,128}")
 
 _SUBSCRIPTION_FIELDS = _rows(("id", "payloadKey", "label", "note"), (
@@ -495,13 +499,16 @@ def parse_completion_attempt(data: Any) -> Tuple[str, str]:
 
 def completion_facts(data: dict, attempt_id: str, *, first_state_pending: bool) -> dict:
     """The onboarding completion facts one completion writes in its single settings write: when, which client attempt,
-    and the setup's Consciousness switch. The switch counts only when ``first_state_pending`` (decided before this
-    write): then it is the first state's pending choice, ``true`` writing "on" and ``false`` clearing an earlier
-    attempt's "on". Where a state exists the field changes nothing, so setup never lifts an owner or Panic stop."""
+    the setup's Consciousness switch and the page Start was pressed on. The last two count only when
+    ``first_state_pending`` (decided before this write): then the switch is the first state's pending choice, ``true``
+    writing "on" and ``false`` clearing an earlier attempt's "on". Where a state exists neither changes anything, so
+    setup never lifts an owner or Panic stop."""
+    from ouroboros.client_surface import normalize_client_surface
     from ouroboros.utils import utc_now_iso
 
-    choice = data.get(CONSCIOUSNESS_CHOICE_FIELD)
+    choice, surface = data.get(CONSCIOUSNESS_CHOICE_FIELD), normalize_client_surface(data.get(SURFACE_FIELD))
     return {ONBOARDING_COMPLETED_KEY: utc_now_iso(), ONBOARDING_ATTEMPT_KEY: attempt_id,
+            **({ONBOARDING_SURFACE_KEY: json.dumps(surface, ensure_ascii=False) if surface else ""} if first_state_pending else {}),
             **({ONBOARDING_CONSCIOUSNESS_KEY: "on" if choice else ""}
                if first_state_pending and isinstance(choice, bool) else {})}
 

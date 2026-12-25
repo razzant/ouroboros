@@ -8,7 +8,7 @@ when no issue confirmed its red, retires per-leg issue rows and files returning 
 revert or schedule; GitHub uses only the job's GITHUB_TOKEN. `base` runs on the stdlib-only window interpreter;
 Git, Ruff and tests run as subprocesses.
 
-`scripts/run_tests.py --selected --keep-going --evidence-dir DIR` writes selection.json and both passes' results.json
+`scripts/run_tests.py --selected --keep-going --evidence-dir DIR` writes selection.json and each pass's results.json
 and events.jsonl (tests/ci_evidence.py). Steps add base, growth, classification (retry/, size/), attribution (probes/)
 and routing JSON (recheck/, recheck-size/). post_merge_window.py owns the shared range and attempt hand-over.
 """
@@ -51,7 +51,7 @@ LINT_ARGS = ("check", "--select", "F", "--output-format", "json", "--exit-zero")
 SIZE_DECLARATIONS = (r"^[[:space:]]*@pytest\.mark\.size_ratchet([^[:alnum:]_]|$)",
                      r"^[[:space:]]*pytestmark[[:space:]]*[:=].*pytest\.mark\.size_ratchet([^[:alnum:]_]|$)")
 ZERO_SHA = "0" * 40
-# Retry, probe and re-check sessions keep the per-test bound of both selected passes
+# Retry, probe and re-check sessions keep the per-test bound of the selected passes
 # (ouroboros/preflight_runner.py SERIAL_PASS_FLAGS). On Linux SIGALRM fails only the hung test;
 # on Windows the thread method ends the session, whose journal still names the test that was
 # running. Either way a hang ends as a named failure instead of the job's timeout, and a module
@@ -296,7 +296,7 @@ def _exact_xfails(session: dict) -> set[str]:
     if session["selected"] is not None:
         eligible.intersection_update(session["selected"])
     parents = Counter((r["nodeid"], r["phase"]) for r in session["rows"] if not r.get("is_subtest"))
-    return {node for node in eligible if all(parents[node, phase] == 1 for phase in COUNT_PHASES)
+    return {node for node in eligible if all(parents[node, phase] == 1 for phase in ("setup", "call", "teardown"))
             and not any(_inside(node, parent) for parent in session["collection"] + session["collection_skips"])}
 
 
@@ -717,143 +717,6 @@ def _selected_pass(outcome, inventory, session, red) -> tuple[int, str]:
     return calls, ""
 
 
-# --- what a selected pass reported -----------------------------------------------------------
-
-COUNT_PHASES = ("setup", "call", "teardown")
-_NORMAL_EXITS = (0, 1, 5)  # pytest's own: all passed, some failed, and the nothing-collected of an empty lane
-
-
-def inventory_journal(path: Path) -> dict | None:
-    """What a pass's private inventory journal (inventory-<lane>.jsonl, which the inventory plugin of
-    ouroboros/preflight_inventory.py appends to, one JSON object per line) holds, as numbers: the session it names and its
-    collector failures and skips. It outlives a public journal that could not open and an export that was lost. A torn
-    tail costs only its own line (`complete` is then false). None: no journal."""
-    try:
-        lines = Path(path).read_bytes().split(b"\n")
-    except OSError:
-        return None
-    rows, torn = [], False
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeError):
-            torn = True
-            continue
-        if isinstance(row, dict) and isinstance(row.get("event"), str):
-            rows.append(row)
-        else:
-            torn = True
-    sessions = [row.get("session") for row in rows if row["event"] == "evidence_session"]
-    outcomes = [row.get("outcome") for row in rows if row["event"] == "collector"]
-    code = rows[-1].get("exitcode") if rows else None
-    ended = bool(rows) and rows[-1]["event"] == "finish" and type(code) is int and code in _NORMAL_EXITS
-    return {"session": sessions[0] if len(sessions) == 1 and isinstance(sessions[0], str) and sessions[0] else None,
-            "failed": outcomes.count("failed"), "skipped": outcomes.count("skipped"),
-            "complete": ended and not torn and set(outcomes) <= {"failed", "skipped"}}
-
-
-def pass_counts(evidence: Path, label: str, selection: dict, *, identity: dict, system: str, whole: bool = False) -> dict:
-    """What one selected pass reported, as numbers and source labels only (never an id, a path or a text).
-
-    Reports: failed setup, call and teardown reports counted per report (two raw tests that share a public id are two),
-    failed subtests and reported worker crashes; `unfinished_starts` counts starts never seen to end and is no failure.
-    They come from the final export when it names this run and system, else from the public journal. Collectors: from
-    that export, else from the pass's private inventory journal, which outlives a public journal that could not open and
-    a lost export. One source per kind, never a sum over mirrors. Only an export is `complete`, and only for a pass that
-    validated (`whole`), ended with pytest's own 0 or 1 (5 for an empty lane) and left no unfinished start: an interrupted
-    or abnormally released pass keeps its positives and asserts no zero. None is unknown, never a zero; `any_red` is True
-    on a known positive, False only when both kinds are complete, else None. A source binds to this run, attempt and
-    system through the export's own identity or through `selection`, the record run_tests.py wrote with them beside the
-    inventory; one that names another session or cannot be bound is unknown."""
-    unknown = {"reports": {"source": "none", "complete": False, "failed": None, "failed_subtests": None, "crashed": None,
-                           "unfinished_starts": None},
-               "collectors": {"source": "none", "complete": False, "failed": None, "skipped": None}, "any_red": None}
-    try:
-        evidence = Path(evidence)
-        known = bool(identity) and all(isinstance(value, str) and value for value in identity.values())
-        selection = selection if isinstance(selection, dict) else {}
-        recorded = (selection.get("inventory") or {}).get(label)
-        claimed = recorded.get("session") if isinstance(recorded, dict) else None
-        journal = inventory_journal(evidence / f"inventory-{label}.jsonl")
-        heard = journal["session"] if journal else None
-        sid = heard or claimed
-        if not (isinstance(sid, str) and sid) or (heard and claimed and heard != claimed):
-            return unknown
-        session = read_session(evidence / label, session_id=sid)
-        try:
-            with (evidence / label / "events.jsonl").open("rb") as stream:
-                header = json.loads(stream.readline(128))
-        except (OSError, ValueError):
-            header = None
-        tied = bool(session["evidence"]) and header == {"event": "session", "session": sid}
-        written_here = known and selection.get("github") == identity and selection.get("system") == system
-        exported = bool(known and session["final"] and session["github"] == identity and session["system"] == system)
-        rows = session["rows"]
-        failed = [row for row in rows if row["outcome"] == "failed"]
-        by_phase = Counter(row["phase"] for row in failed if not row.get("is_subtest"))
-        normal = session["exit"] in (0, 1) or (session["exit"] == 5 and not rows)
-        if exported or (tied and written_here and not session["final"]):
-            unfinished = session["unfinished_starts"] if tied else None
-            reports = {"source": "export" if exported else "journal",
-                       "complete": bool(exported and whole and normal and unfinished == 0),
-                       "failed": {phase: by_phase[phase] for phase in COUNT_PHASES},
-                       "failed_subtests": sum(1 for row in failed if row.get("is_subtest")),
-                       "crashed": sum(1 for row in rows if row["phase"] == "crash"),
-                       "unfinished_starts": unfinished}
-        else:
-            reports = unknown["reports"]
-        if exported:
-            collectors = {"source": "export", "complete": bool(whole and normal),
-                          "failed": len(session["collection"]), "skipped": len(session["collection_skips"])}
-        elif written_here and journal and journal["session"] == sid:
-            collectors = {"source": "inventory", "complete": journal["complete"],
-                          "failed": journal["failed"], "skipped": journal["skipped"]}
-        else:
-            collectors = unknown["collectors"]
-        positive = ((sum(reports["failed"].values()) + reports["failed_subtests"] + reports["crashed"])
-                    if reports["failed"] is not None else 0) + (collectors["failed"] or 0)
-        return {"reports": reports, "collectors": collectors,
-                "any_red": True if positive else False if reports["complete"] and collectors["complete"] else None}
-    except Exception:  # noqa: BLE001 -- unknown, never a zero: no text of the failure reaches the evidence
-        return unknown
-
-
-def valid_pass_counts(seen) -> bool:
-    """Whether `seen` is exactly what `pass_counts` writes: per kind a source label, a complete flag and counts that are
-    all None (source "none": unknown) or whole numbers; a complete report count has no unfinished start and only an
-    export is complete there; `any_red` is True on a known positive, False only for a complete zero of both kinds, else
-    None."""
-    if not (isinstance(seen, dict) and set(seen) == {"reports", "collectors", "any_red"}):
-        return False
-    reports, collectors = seen["reports"], seen["collectors"]
-    if not (isinstance(reports, dict) and set(reports) == {"source", "complete", "failed", "failed_subtests", "crashed", "unfinished_starts"}
-            and isinstance(collectors, dict) and set(collectors) == {"source", "complete", "failed", "skipped"}):
-        return False
-    count = lambda value: type(value) is int and value >= 0
-    failed = reports["failed"]
-    if reports["source"] == "none":
-        reports_ok = (reports["complete"] is False and failed is None
-                      and all(reports[key] is None for key in ("failed_subtests", "crashed", "unfinished_starts")))
-    else:
-        reports_ok = (reports["source"] in ("export", "journal") and type(reports["complete"]) is bool
-                      and (reports["source"] == "export" or reports["complete"] is False)
-                      and (not reports["complete"] or reports["unfinished_starts"] == 0)
-                      and isinstance(failed, dict) and set(failed) == set(COUNT_PHASES) and all(count(value) for value in failed.values())
-                      and count(reports["failed_subtests"]) and count(reports["crashed"])
-                      and (reports["unfinished_starts"] is None or count(reports["unfinished_starts"])))
-    if collectors["source"] == "none":
-        collectors_ok = collectors["complete"] is False and collectors["failed"] is None and collectors["skipped"] is None
-    else:
-        collectors_ok = (collectors["source"] in ("export", "inventory") and type(collectors["complete"]) is bool
-                         and count(collectors["failed"]) and count(collectors["skipped"]))
-    if not (reports_ok and collectors_ok):
-        return False
-    positive = ((sum(failed.values()) + reports["failed_subtests"] + reports["crashed"]) if failed is not None else 0) + (collectors["failed"] or 0)
-    return seen["any_red"] is (True if positive else False if reports["complete"] and collectors["complete"] else None)
-
-
 def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, size=None,
              read_source=working_source, checkpoint=lambda record: None) -> dict:
     """FAILED and FLAKY of the selected run after exactly one more execution of each red.
@@ -880,7 +743,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
     found = {}  # id -> (pass, why)
     original_phases, confirmed_phases, shared = {}, {}, set()
     calls = record["selection"]["calls"] = {}  # a zero here is a confirmed empty pass
-    for label in ("parallel", "serial"):
+    for label in dict.fromkeys((*outcomes_by_lane, "parallel", "serial")):  # each pass the run named (`preflight_inventory.parts`), and these two
         outcome = outcomes_by_lane.get(label)
         inventory = inventories[label] if isinstance(inventories.get(label), dict) else {}
         session = read_session(evidence / label, session_id=inventory.get("session"))
@@ -921,7 +784,7 @@ def classify(evidence: Path, *, run=run_pytest, node=run_node_lane, lint=None, s
                                                  all(value == "success" for value in outcomes_by_lane.values())):
         record["problems"].append("the battery outcome disagrees with its passes (read the inventory/floor diagnostics)")
     if not record["problems"] and not any(calls.values()):
-        record["problems"].append("both selected passes collected zero tests")
+        record["problems"].append("the selected passes collected zero tests")
     record["selection_executed"] = not record["problems"] and not record["not_run"]
     findings = lint() if lint is not None else {}
     record["lint_checked"] = lint is not None and findings is not None
@@ -1164,7 +1027,7 @@ def command_attribute(args) -> int:
 def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: str = "", attempt: str = "",
                       recheck_unselected: bool = False) -> dict[str, str]:
     """Return passed/xfailed for settled exact IDs, kept for reported or (by default) untouched live IDs; recheck the rest.
-    XFAIL needs both CLI passes' terminal, inventory-bound public coverage to rule out a second test with that ID."""
+    XFAIL needs every CLI pass's terminal, inventory-bound public coverage to rule out a second test with that ID."""
     selection = _read_json((evidence := Path(evidence)) / "selection.json")
     outcome_by_pass = selection.get("outcomes") if isinstance(selection, dict) else None
     wanted, passed, xfailed, spoiled, reported, seen_in_passes = set(ids), set(), set(), set(), set(), Counter()
@@ -1191,7 +1054,7 @@ def same_run_verdicts(evidence: Path, ids, *, head: str, system: str, run_id: st
         spoiled.update(bad - expected, _shared(session), (node for node in wanted if node.split("::", 1)[0] in broken))
         reported |= names
     settled = {node: "passed" if node in passed else "xfailed" for node in sorted(wanted & (passed ^ xfailed) - spoiled)
-               if node not in xfailed or ({"parallel", "serial"} <= covered.keys() and seen_in_passes[node] == 1
+               if node not in xfailed or ({"parallel", "serial", *outcome_by_pass} <= covered.keys() and seen_in_passes[node] == 1
                    and not any(_inside(node, scope) for skips in covered.values() for scope in skips))}
     ran = {node.split("::", 1)[0] for node in reported}
     kept = [node for node in sorted(wanted - settled.keys()) if node in reported or (

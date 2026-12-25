@@ -939,7 +939,7 @@ class ModelCatalogItem(TypedDict, total=False):  # the local row: `id` names it;
     label: str
     source_id: str
     credential_profile_id: str
-    account_fingerprint: str
+    account_fingerprint: Optional[str]
     context_window: Any
     max_context_window: Any
     max_output_tokens: Any
@@ -976,11 +976,13 @@ class ModelCatalogResponse(TypedDict, total=False):
     """Subscription declarations (``view=sources``), raw models (``source_id``), a native agent inventory
     (``harness_id``) or one API/local connection (``provider_id``). A whole read keeps completed results and
     named errors at its 20-second deadline. ``account_catalogs`` retain per-account evidence;
-    ``partial`` marks an incomplete view; ``store_id`` names the store from the engine handshake."""
+    ``partial`` marks an incomplete view; ``model_sources_complete`` separately attests the source list;
+    ``store_id`` names the store from the engine handshake."""
 
     items: Required[List[ModelCatalogItem]]
     errors: Required[List[Dict[str, Any]]]  # {provider_id, error, stage?, duration_ms?, source_id?, code?, ...}
     model_sources: Required[List[Dict[str, Any]]]
+    model_sources_complete: bool
     api_sources: List[ModelCatalogApiSource]
     account_catalogs: List[Dict[str, Any]]
     session_catalog: Dict[str, Any]  # Native harness row; distinct from subscription model transports.
@@ -1026,9 +1028,11 @@ class OpenAICompatibleModelsRequest(TypedDict):
 
 
 class OpenAICompatibleModelsResponse(TypedDict):
-    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order."""
+    """``POST /api/openai-compatible/models``: upstream ``data[].id`` in upstream order, and the context window of each
+    whose item states one."""
 
     models: List[str]
+    windows: NotRequired[Dict[str, int]]
     error: NotRequired[str]
 
 

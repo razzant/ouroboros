@@ -27,7 +27,7 @@ _OPEN_AUDIT = {"trigger": "loop_exit", "audit_status": "ok", "unreconciled": ["r
 
 @pytest.mark.parametrize(("reason", "execution", "headline", "healed"), [
     ("completed", {"status": "ok", "reason_code": ""}, "Done with warnings", "Done"),
-    ("provider_unavailable", {"status": "infra_failed", "reason_code": "provider_unavailable"}, "Failed", "Failed"),
+    ("provider_unavailable", {"status": "infra_failed", "reason_code": "provider_unavailable"}, "Stopped", "Stopped"),
     ("round_limit", {"status": "best_effort", "reason_code": "round_limit"}, "Done with warnings", "Done with warnings"),
 ], ids=["ordinary", "provider-failure", "truncation-rail"])
 def test_an_open_custody_debt_stores_beside_the_cause_it_never_replaces(tmp_path, reason, execution, headline, healed):

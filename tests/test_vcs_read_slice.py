@@ -225,6 +225,31 @@ def test_explicit_repository_status_diff_and_omission_parity(world):
         assert "outer" not in selected
 
 
+@pytest.mark.parametrize(("change", "row"), [("edited", " M a.txt"), ("deleted", " D a.txt"), ("staged", "M  a.txt"),
+                                             ("both", "MM a.txt")])
+def test_status_keeps_both_columns_of_its_first_row(world, change, row):
+    """The first column says staged and may be a space: trimmed off the answer, an edited file read as staged."""
+    registry, _ctx, _system, project = world
+    for name in ("a.txt", "b.txt"):
+        (project / name).write_text("one\n", encoding="utf-8")
+    git(project, "add", "a.txt", "b.txt")
+    git(project, "commit", "-qm", "two files")
+    (project / "b.txt").write_text("two\n", encoding="utf-8")
+    (project / "a.txt").write_text("two\n", encoding="utf-8")
+    if change in ("staged", "both"):
+        git(project, "add", "a.txt")
+    if change == "both":
+        (project / "a.txt").write_text("three\n", encoding="utf-8")
+    if change == "deleted":
+        (project / "a.txt").unlink()
+    shown = registry.execute("vcs_read", {"action": "status"})
+    assert shown.split("\n\n")[0].split("\n") == [row, " M b.txt"], shown
+    limited = registry.execute("vcs_read", {"action": "status", "max_chars": len(row)})
+    assert limited.startswith(f"{row}\n⚠️ OUTPUT_TRUNCATED"), limited
+    git(project, "checkout", "-q", "HEAD", "--", ".")
+    assert registry.execute("vcs_read", {"action": "status"}).startswith("VCS target:")  # a clean tree has no row
+
+
 def test_historical_protected_file_blocks_file_blame_show_and_diff(world):
     _registry, ctx, _system, project = world
     secret = project / "private" / "secret.txt"

@@ -585,7 +585,7 @@ def test_set_next_wakeup_clamps_persists_and_speaks_honestly(tmp_path, monkeypat
     state.init(tmp_path)
     state.save_state({})  # an initialized install: only explicit init creates state (#1307)
     assert control._set_next_wakeup is control_runtime._set_next_wakeup
-    ctx = SimpleNamespace(task_id="w1")
+    ctx = SimpleNamespace(task_id="w1", pending_events=[])
     with mock.patch.dict(os.environ, {"OUROBOROS_BG_WAKEUP_MIN": "120", "OUROBOROS_BG_WAKEUP_MAX": "600"}):
         low = control._set_next_wakeup(ctx, 30)
         assert low.startswith("OK: consciousness is off") and "120 s (2 min)" in low
@@ -596,21 +596,22 @@ def test_set_next_wakeup_clamps_persists_and_speaks_honestly(tmp_path, monkeypat
         assert state.load_state()["consciousness_next_interval_sec"] == 600
         state.update_state(lambda st: st.__setitem__("bg_consciousness_enabled", True))
         spoken = control._set_next_wakeup(ctx, 300)
-        assert spoken.startswith("OK: the wake-up interval is now 300 s (5 min);") and "pending keeps its time" in spoken
+        assert spoken.startswith("OK: the wake-up interval is now 300 s (5 min), from each wake-up's end to the next.")
+        assert ctx.pending_events == [], "nothing is appointed: the clock is told nothing"
         for invalid in ("soon", float("inf"), 10 ** 15):  # the last ends on no calendar's day
             assert "TOOL_ARG_ERROR" in control._set_next_wakeup(ctx, invalid)
         assert state.load_state()["consciousness_next_interval_sec"] == 300
         with mock.patch.dict(os.environ, {"OUROBOROS_BG_WAKEUP_MAX": ""}):  # they gave no longest wait
             week = control._set_next_wakeup(ctx, 604800)
-        assert week.startswith("OK: the wake-up interval is now 604800 s (7 d 0 h);")
+        assert week.startswith("OK: the wake-up interval is now 604800 s (7 d 0 h), from")
         assert state.load_state()["consciousness_next_interval_sec"] == 604800
 
 
-def test_set_next_wakeup_names_a_time_with_its_offset_and_the_pending_wake_keeps_its_own(tmp_path, monkeypatch):
+def test_set_next_wakeup_names_a_time_with_its_offset_and_asks_a_pending_sleep_only_nearer(tmp_path, monkeypatch):
     """``at``: an explicit UTC offset and the future, at least one argument, and a refusal stores nothing (``seconds``
-    beside it included). Off stores it; ``seconds`` leaves it standing; with a wake pending a time at or before it is
-    refused, naming it and schedule_followup; the receipt names the stored time, MIN, MAX, the pending appointment
-    and its moved attempt, or a running wake's end."""
+    beside it included). Off stores it; ``seconds`` leaves it standing; with a sleep under way a sooner choice is
+    handed to the clock, a later one is not, nor one beside a wait a skip chose or a running wake; the receipt names
+    the stored time, MIN, MAX, the pending appointment and its moved attempt, or a running wake's end."""
     from datetime import datetime, timezone
 
     from ouroboros.consciousness_clock import WAKE_TARGET_STATE_KEY
@@ -623,7 +624,7 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_the_pending_wake_keeps
     state.save_state({})
     now = 1_900_000_000.0
     monkeypatch.setattr(time, "time", lambda: now)
-    ctx = SimpleNamespace(task_id="m1")
+    ctx = SimpleNamespace(task_id="m1", pending_events=[])
 
     def iso(ts):
         return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -654,23 +655,35 @@ def test_set_next_wakeup_names_a_time_with_its_offset_and_the_pending_wake_keeps
         state.update_state(lambda st: st.update({
             "bg_consciousness_enabled": True, "consciousness_appointment_at": pending,
             "consciousness_next_wake_at": pending + 300, "consciousness_own_wake": {"task_id": "w0", "finished": True}}))
-        for early in (pending, pending - 600):
-            refusal = control._set_next_wakeup(ctx, seconds=600, at=iso(early))
-            assert (f"already appointed for {iso(pending)}, which keeps its time (a skip or refused admission "
-                    f"moved its next attempt to {iso(pending + 300)}); nothing was stored.") in refusal
-            assert "schedule_followup(run_at=…)" in refusal and stored() == (1800, record)
+        moved = control._set_next_wakeup(ctx, at=iso(pending - 600))
+        assert (f"The wake-up appointed for {iso(pending)} is tried again at {iso(pending + 300)}: a skip or refused "
+                "admission set that time, and a choice does not move it.") in moved
+        state.update_state(lambda st: st.__setitem__("consciousness_next_wake_at", pending))
         later = control._set_next_wakeup(ctx, at=iso(pending + 60))
-        assert (f"The wake-up appointed for {iso(pending)} keeps its time and does not consume it (a skip or refused "
-                f"admission moved its next attempt to {iso(pending + 300)}).") in later
-        assert stored()[1]["standing_appointment"] == pending
+        assert f"This does not move the wake-up appointed for {iso(pending)}: a choice only brings one nearer." in later
+        assert stored()[1]["standing_appointment"] == pending and ctx.pending_events == []
+        # A named time further ahead keeps its wake: the sooner one comes before it, not in its place (review, 23 Dec).
+        ahead = stored()[1]
+        kept = control._set_next_wakeup(ctx, at=iso(pending - 600))
+        assert kept.startswith(f"OK. The wake-up appointed for {iso(pending)} is asked to come at {iso(pending - 600)} instead")
+        assert f"The named time {ahead['at']} still stands" in kept and stored() == (1800, ahead)
+        assert ctx.pending_events.pop()["after"] == 0.0 and state.load_state()["consciousness_appointment_at"] == pending
+        state.update_state(lambda st: st.pop(WAKE_TARGET_STATE_KEY))
+        sooner = control._set_next_wakeup(ctx, seconds=900, at=iso(pending - 600))
+        assert (f"The wake-up appointed for {iso(pending)} is asked to come at {iso(pending - 600)} instead: no sooner than MIN "
+                "(300 s) after the last wake-up, boot or skip; a wait for the spent allowance keeps its time.") in sooner
+        assert [(event["type"], event["at"]) for event in ctx.pending_events] == [("consciousness_wake_sooner", pending - 600)]
+        assert stored()[0] == 900 and stored()[1]["at"] == iso(pending - 600)
+        ctx.pending_events.clear()
 
         state.update_state(lambda st: st.update({  # a wake running: its own call, or a Main turn beside it
             "consciousness_appointment_at": now - 30, "consciousness_own_wake": {"task_id": "w1", "finished": False}}))
         running = control._set_next_wakeup(ctx, at=iso(now + 600))
-        assert " A wake-up is running; what follows applies from its end. From a wake-up's end the next one is " \
+        assert " A wake-up is running: this applies from its end. From a wake-up's end the next one is " \
                "appointed at the earlier of the interval and this time while it is still ahead" in running
-        assert "one a wake-up outlives adds none" in running and "comes" not in running  # no promised arrival
+        assert "one a wake-up outlives adds none" in running and "asked to come" not in running  # no promised arrival
         assert stored()[1] == {"at": iso(now + 600), "stored_at": iso(now), "standing_appointment": now - 30}
+        assert ctx.pending_events == []
         # The rhythm beside a named time: it still stands while ahead; once passed it adds no wake-up.
         assert "still stands: from a wake-up's end the next one is appointed" in control._set_next_wakeup(ctx, 1800)
         monkeypatch.setattr(time, "time", lambda: now + 601)
@@ -924,24 +937,21 @@ def test_wake_affordances_describe_the_real_alarm_and_the_status_audience():
 
     schemas = {entry.name: entry.schema for entry in get_tools()}
     wake = schemas["set_next_wakeup"]["description"]
-    for phrase in ("after a wake-up ends", "OUROBOROS_BG_WAKEUP_MIN and, if set, MAX",
-                   "already pending keeps its time", "with consciousness off it is stored",
+    # #1603 (owner 12 Oct): no event pulls the alarm earlier; the mind's own sooner choice does (owner 23 Dec).
+    for phrase in ("seconds from a wake-up's end", "OUROBOROS_BG_WAKEUP_MIN and, if set, MAX",
+                   "a pending one comes nearer (seconds from now), never later", "with consciousness off it is stored",
                    "failed wake-up doubles the interval (up to 4 h)", "retries after MIN",
-                   "exhausted allowance waits for its reset or a changed daily limit",
-                   "sooner than MIN after the last wake-up, boot or skip",
-                   "Events never bring a wake-up forward"):
+                   "spent allowance waits for its reset or a changed daily limit",
+                   "sooner than MIN after the last wake-up, boot or skip", "Events move none"):
         assert phrase in wake
-    # #1603 (owner 12 Oct): only the scheduled time; no event pulls the alarm earlier
-    assert "brings the next wake-up forward" not in wake and "pending event" not in wake
     assert len(wake) < 600, "an operational paragraph, not the alarm's whole algorithm"
     # A wake reads this tool in the list of those not loaded, cut after its first words: the freedom stands in them.
     assert wake.startswith("Choose the next consciousness wake-up, minutes or weeks away:")
     # The named time: the earlier of it and the interval; the ISO rule lives in its own parameter.
     assert "and/or at, a named time; the earlier wins" in wake
     parameters = schemas["set_next_wakeup"]["parameters"]
-    assert parameters["required"] == [] and set(parameters["properties"]) == {"seconds", "at"}
+    assert parameters["required"] == [] and set(parameters["properties"]) == {"seconds", "at", "keep_awake"}
     assert "ISO 8601 with an explicit UTC offset or Z" in parameters["properties"]["at"]["description"]
-    assert "a wake-up already appointed (that one keeps its time)" in parameters["properties"]["at"]["description"]
     assert "answered to you only" in schemas["toggle_consciousness"]["description"]
     assert "a start does not lift a stop the owner or Panic placed" in schemas["toggle_consciousness"]["description"]
 

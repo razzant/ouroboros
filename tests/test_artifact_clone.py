@@ -688,3 +688,20 @@ def test_a_large_copy_holds_one_bounded_chunk_never_the_whole_file(tmp_path, clo
         tracemalloc.stop()
     assert peak < 8 << 20, f"peak {peak} bytes for a 48 MiB file"
     assert _measured(tmp_path / "out" / "large.bin") == _measured(source)
+
+
+def test_a_helpers_memory_copy_asks_for_a_clone_of_every_file(tmp_path, monkeypatch):
+    """A helper's drive begins with a copy of the installation's memory, tens of MB on a grown one: where the disk shares
+    blocks the copy takes none of its own, and it stays the copy of that moment."""
+    from ouroboros import headless
+
+    parent, asked, clone = tmp_path / "parent", [], artifact_storage.clone_file
+    files = {"identity.md": "me", "knowledge/patterns.md": "register", "knowledge/people/one.md": "a person"}
+    for rel, text in files.items():
+        (parent / "memory" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (parent / "memory" / rel).write_text(text, encoding="utf-8")
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda source, destination: asked.append(pathlib.Path(source).name) or clone(source, destination))
+    child = headless.prepare_task_drive(parent, "helper", "forked")
+    assert sorted(asked) == ["identity.md", "one.md", "patterns.md"]
+    (parent / "memory" / "knowledge" / "patterns.md").write_text("rewritten in place", encoding="utf-8")
+    assert {rel: (child / "memory" / rel).read_text(encoding="utf-8") for rel in files} == files

@@ -643,14 +643,19 @@ def _assignments_refusal(
     if not (isinstance(sent, dict) and set(sent) == set(_assignment_keys(body))
             and all(isinstance(value, str) for value in sent.values())):
         return unsaved_error(f"{ASSIGNMENTS_FIELD} must be the object the setup preview answered; nothing was saved.", 400)
-    from ouroboros.gateway.owner_settings import _owner_settings_document, check_setting_tokens
+    from ouroboros.gateway.owner_settings import check_setting_tokens
 
+    settings = None
     try:
-        check_setting_tokens(dict(document) if document is not None else _owner_settings_document(strict=True),
-                             dict(sent))
+        if document is None:
+            settings, document = _setup_read()
+        check_setting_tokens(dict(document), dict(sent))
     except SettingsDocumentUnreadable as exc:
         return unsaved_error(str(exc), 409, code="settings_unreadable")
     except SettingsChangedElsewhere:
+        # A tier change can also move the automatic roster. Only a page reload refreshes both reads.
+        if settings is not None and (refusal := _tiers_refusal(body, settings, document)) is not None:
+            return refusal
         return unsaved_error(ASSIGNMENTS_CHANGED, 409, code=ASSIGNMENTS_CODE)
     return None
 

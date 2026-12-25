@@ -866,18 +866,17 @@ def _wake_source_read(ctx: Any, done: Optional[tuple]) -> None:
 
 
 def _wake_text_delivered(ctx: Any, text: str) -> None:
-    """A complete text naming a wake: a spilled envelope's source waits to be read, the wake itself is shown."""
+    """A complete text naming a wake: a spilled envelope's source waits to be read, the wake itself is shown, and an
+    ended run's answer that came whole inside it is read, as in the ordinary result of a wait."""
+    from ouroboros.delegate_output import acknowledge_staged_output_delivery
     from ouroboros.working_checkpoint import defer_content_ack
 
-    try:
-        payload = json.loads(text)
-    except (TypeError, ValueError):
-        payload = None
-    delivery = payload.get("wake_delivery") if isinstance(payload, dict) else None
+    delivery = _payload(text, "")[0].get("wake_delivery")
     if isinstance(delivery, dict) and delivery.get("complete") is False:
         if isinstance(delivery.get("source"), dict) and delivery["source"].get("sha256"):
             _await_wake_source(ctx, delivery["source"], {}, {})
         return
+    acknowledge_staged_output_delivery(ctx, {}, {"result": text})
     stage_pending_wake_exposure(ctx, text)
     defer_content_ack(ctx, lambda: acknowledge_pending_wake(ctx, text))
 

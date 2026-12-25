@@ -176,6 +176,16 @@ def bound_dispatch_candidate(ctx: ToolContext, name: str) -> tuple[Optional[Dict
     return resolution
 
 
+def bound_search_adapter(ctx: ToolContext, name: str) -> bool:
+    """Only this invocation's pinned, pre-resolved search adapter uses the built-in selection's admission."""
+    from ouroboros.skill_token import pinned_tool_settings
+
+    slot = _CALL_RESOLUTION.get()
+    bound = slot.get("bound") if slot is not None else None
+    return bool(bound and bound[0] is ctx and bound[1] == name and pinned_tool_settings(name) is not None
+                and (bound[2][0] or {}).get("internal_search_adapter"))
+
+
 def dispatched_descriptor(ctx: Any, name: str) -> Optional[Dict[str, Any]]:
     """The extension descriptor this call was dispatched with, read after it ran; None outside a call's scope or
     for another context or name. Its bound declaration, not a later publication, describes the act."""
@@ -188,6 +198,7 @@ def _dispatch_mcp_tool_result(
     ctx: Any,
     name: str,
     args: Dict[str, Any],
+    check_types: bool = False,
 ) -> ToolResult:
     """Run one MCP tool while preserving provider-owned result facts."""
     from ouroboros.safety import check_safety as _mcp_check_safety
@@ -208,7 +219,8 @@ def _dispatch_mcp_tool_result(
         from ouroboros.mcp_client import _call_mcp_tool_result as _mcp_call
 
         admit_tool_dispatch(ctx)
-        result = _mcp_call(name, args or {}, ctx)  # the calling task owns returned images
+        result = _mcp_call(name, args or {}, ctx,  # the calling task owns returned images
+                           **({"check_types": True} if check_types else {}))
     except (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError):
         raise
     except Exception as exc:
@@ -443,8 +455,9 @@ def _dispatch_extension_tool_result(
     disclosure gate, calling-convention resolution) is never stamped."""
     digest = _generation_digest_for(ext_tool)
     content_hash = str(ext_tool.get("content_hash") or "")
-    if handoff is not None:  # 2.8 host calls use the bound descriptor, never the provenance fallback.
+    if handoff is not None:  # Host calls use the bound descriptor, not a later catalog observation.
         handoff["extension_generation"] = str(ext_tool.get("extension_generation") or "")
+        handoff["extension_timeout_sec"] = max(1, int(ext_tool.get("timeout_sec") or 60))
     from ouroboros.extension_late_result import with_call_ref
     from ouroboros.place_guard import owner_dm_call
     from ouroboros.skill_token import in_watch_dispatch
@@ -572,10 +585,20 @@ def _dispatch_extension_tool_untagged(
     from ouroboros.extension_late_result import bind_call_ref
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted
-    from ouroboros.skill_token import check_watch_dispatch, in_watch_dispatch
+    from ouroboros.skill_token import (WatchSettingsChanged, check_pinned_call, check_watch_dispatch,
+                                       in_watch_dispatch, pinned_tool_settings)
     from ouroboros.usage_accounting import UsageAccountingError
     controls = (PhysicalDispatchInterrupted, OwnerPauseRefused, ModelWaitInterrupted, UsageAccountingError,
                 WatchDispatchRefused)
+    check_pinned_call(skill_name)  # Safety may have taken a while; neither branch has disclosed, admitted or started it
+    pinned = pinned_tool_settings(name)
+
+    def settings_failed(dispatched: bool) -> ToolResult:
+        result = _extension_result("error", "EXTENSION_ERROR",
+                                   "The search source's settings changed during its call.", dispatched=dispatched)
+        result = _replace_tool_result(result, meta_updates={"settings_changed": True,
+                                      **({"operation_outcome": "unknown"} if dispatched else {})})
+        return _keep_override(_refused_failure(ctx, handoff, result))
 
     if ext_tool.get("out_of_process"):
         try:
@@ -593,6 +616,10 @@ def _dispatch_extension_tool_untagged(
             admit_tool_dispatch(ctx)
             bind_call_ref(ctx, name, ext_tool, call_args)
             result_str = dispatch_extension_tool_subprocess(ext_tool, ctx, call_args)
+        except WatchSettingsChanged as exc:
+            if pinned is None:
+                raise
+            return settings_failed(extension_child_was_spawned(exc))
         except controls:
             raise
         except Exception as exc:
@@ -647,12 +674,18 @@ def _dispatch_extension_tool_untagged(
 
         result = run_tool_handler(ctx, watched_handler if in_watch_dispatch() else handler,
                                   *((ctx,) if _wants else ()), **call_args)
+    except WatchSettingsChanged:
+        if pinned is None:
+            raise
+        return settings_failed(True)
     except controls:
         raise
     except Exception as exc:
         from ouroboros.store import StoreError
         if isinstance(exc, StoreError) and handoff is not None and handoff.get("not_started") is True:
             raise  # registry snapshots the shared positive no-entry fact
+        if pinned is not None and pinned.changed.is_set():
+            return settings_failed(True)
         text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
         return _keep_override(_refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR", text, dispatched=True)))
 
@@ -674,7 +707,9 @@ def _dispatch_extension_tool_untagged(
         def failed(exc: BaseException) -> None:
             if receipt.done():
                 return
-            if isinstance(exc, controls):
+            if pinned is not None and (isinstance(exc, WatchSettingsChanged) or pinned.changed.is_set()):
+                receipt.set_result(settings_failed(True))
+            elif isinstance(exc, controls):
                 close_stop_binding(ctx, handoff)
                 receipt.set_exception(exc)
             else:
@@ -745,12 +780,16 @@ def _dispatch_extension_tool_untagged(
             saved = receipt.result()
             if isinstance(saved, ToolResult):
                 return saved
+            if pinned is not None and pinned.changed.is_set():
+                return settings_failed(True)
             return _extension_completion(saved, _ext_safety_msg, handoff=handoff, ctx=ctx, joined=not alive)
         if alive:
             return timed_out()
         return _keep_override(_refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR",
             f"⚠️ TOOL_ERROR ({name}): extension async runner ended without a result", dispatched=True)))
 
+    if pinned is not None and pinned.changed.is_set():
+        return settings_failed(True)
     return _extension_completion(answer_text(result), _ext_safety_msg, handoff=handoff, ctx=ctx)
 
 

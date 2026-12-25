@@ -816,7 +816,8 @@ def speech_basis(root: Any, place_id: str, *, kind: str) -> str:
         place = records.places.get(str(place_id or ""))
         if place is None or place_permissions(root, place, records.peer(place.place_id))["messages"] is not True:
             return ""
-        facts = [place.state, authored_notes(records, place), get_safety_mode(kind),
+        rules = [{key: value for key, value in note.items() if key != "note_id"} for note in authored_notes(records, place)]
+        facts = [place.state, rules, get_safety_mode(kind),  # a note's id is no rule
                  str(cfg.runtime_setting(OWNER_RULES_KEY, "") or ""), organization_rules()]
     except Exception:  # noqa: BLE001 - an unreadable fact is unknown: nothing approved under it leaves
         return ""

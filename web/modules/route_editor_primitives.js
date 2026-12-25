@@ -41,6 +41,18 @@ export function processingIntentLabel(value, inherited = '', { helper = false } 
     return helper ? `The work's tier, else ${global}` : global;
 }
 
+// Claudexor's Claude Code source submits no processing preference, and its explicitly empty list says so (#859).
+const NO_TIER_SOURCES = new Set(['claude']);
+/** The tiers a model source's descriptor says its engine can send, for every picker: `[]` where it says none past
+ *  Standard, null where it says nothing (no list, or another source's empty one). */
+export function sourceCeiling(entry) {
+    const list = entry?.processingPreferences;
+    if (!Array.isArray(list)) return null;
+    if (!list.length) return NO_TIER_SOURCES.has(entry.id) ? [] : null;
+    const said = list.filter((tier) => typeof tier === 'string');
+    return said.length ? said : null;
+}
+
 /** `choices`: the tiers to offer as `{ value, label }` (a role's own route decides them, processing_choice.js `tierChoices`). */
 export function processingSelectHtml(attrs, selected, { global = false, helper = false, inheritedLabel = '',
     choices = PROCESSING_CHOICES.map((value) => ({ value, label: processingLabel(value) })) } = {}) {
@@ -51,10 +63,15 @@ export function processingSelectHtml(attrs, selected, { global = false, helper =
     ] }], selected || '');
 }
 
-/** Intent controls never change model/effort or claim the route served this mode. */
-export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false } = {}) {
+/** Intent controls never change model/effort or claim the route served this mode. `source`: the descriptor of the
+ *  row's model source; one that says it sends no tier offers Standard alone, and a stored tier stays, said so. */
+export function processingDetailsHtml(attrs, selected, inherited = '', { helper = false, source = null } = {}) {
+    const choices = sourceCeiling(source)?.length !== 0 ? undefined
+        : PROCESSING_CHOICES.filter((tier) => tier === 'standard' || tier === selected).map((tier) => (tier === 'standard'
+            ? { value: tier, label: processingLabel(tier) }
+            : { value: tier, label: `${processingLabel(tier)} · ${tr('processing.option.unlisted', 'not listed')}`, disabled: true }));
     return `<details class="model-role-details ui-disclosure" data-processing-details><summary><span>Processing · <span data-processing-summary>${escapeHtml(processingIntentLabel(selected, inherited, { helper }))}</span></span></summary>
-        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper })}</label>
+        <label class="ui-field">Processing ${processingSelectHtml(attrs, selected, { helper, choices })}</label>
         <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.${helper
             ? ' Without one of its own, a new subagent takes the tier of the work that starts it; a review seat takes the route default.' : ''}</div></details>`;
 }
@@ -95,6 +112,13 @@ export function parseModelSource(value) {
 
 /** A subscription's source, on this computer's engine or a named one (parseModelSource): no key pays for its calls. */
 export const isSubscriptionSource = (source) => /^(?:subscription|remote):/.test(source);
+
+/** A UI-only binding for a selected subscription source before its Model is entered. */
+export function subscriptionDraftBinding(source) {
+    if (!isSubscriptionSource(source)) return null;
+    const [lane, id, remoteSource] = source.split(':');
+    return { model: lane === 'remote' ? `claudexor@${id}::${remoteSource}=` : `claudexor::${id}=`, use_local: false };
+}
 
 /**
  * A catalog entry's exact identity: the `provider_id` and opaque `id` the catalog states (the wire shape of
@@ -403,22 +427,29 @@ export function routeSupportsAccount(route, fields = routeModelFields(route)) {
 /** The value of the unselectable line that says a remote roster is not known (never a pin). */
 export const REMOTE_ROSTER_UNKNOWN = '__remote_roster_unknown__';
 
+export const engineModelSources = (engine) => engine?.state === 'connected' && Array.isArray(engine.sources) ? engine.sources : null;
+const remoteAccountRows = (entry, harness) => entry?.state === 'connected' && entry.accounts_state === 'ok'
+    ? (entry.accounts || []).filter((account) => !harness || account.harness_id === harness) : null;
+
 /**
  * A remote engine's own accounts as pin options for one harness (``/api/engine-connections/<name>/catalog``):
  * automatic rotation first, then that engine's rows with their disabled / not-verified facts, the saved pin kept and
  * named when the roster lacks it, and, while the roster is unread or the engine not connected, one disabled line
- * that says so. This computer's accounts are never offered for another host's engine.
+ * that says so. This computer's accounts are never offered for another host's engine. `modelSource`: the pins of a
+ * model: only the named credential harness can offer them; an engine that names no credential kind rules none out.
  */
-export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, { labelled = true } = {}) {
+export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, { labelled = true, modelSource = false } = {}) {
     const entry = (remoteEngines || []).find((item) => item?.name === engine);
     const where = entry?.label || engine;
     const prefix = labelled ? '' : 'Account: ';
     const options = [{ value: '', label: `${prefix}automatic on ${where}` }];
-    const roster = entry?.accounts_state === 'ok' ? (entry.accounts || []) : null;
+    const unbound = modelSource && !harness;
+    const roster = unbound ? null : remoteAccountRows(entry, harness);
     for (const account of roster || []) {
-        if (harness && account.harness_id !== harness) continue;
+        const refused = modelSource && !kindServesModels(account.credential_kind);
+        if (refused && account.profile_id !== savedPin) continue;
         // Google's refusal of the account where that engine runs (#793) is its one fact; the pin choice stays the owner's.
-        const facts = [account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
+        const facts = refused ? [PIN_REFUSED] : [account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
             : account.verification && account.verification !== 'passed' ? 'not verified' : ''].filter(Boolean);
         const name = account.label && account.label !== account.profile_id ? `${account.label} · ${account.profile_id}` : account.profile_id;
         options.push({ value: account.profile_id, label: `${prefix}${name}${facts.length ? ` (${facts.join(', ')})` : ''}` });
@@ -426,13 +457,18 @@ export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, {
     if (savedPin && !options.some((option) => option.value === savedPin)) {
         options.push({ value: savedPin, label: `${prefix}${savedPin} · ${roster ? `not on ${where}` : 'not checked'}` });
     }
-    if (!roster) {
+    if (!roster && !unbound) {
         options.push({ value: REMOTE_ROSTER_UNKNOWN, disabled: true, label: entry?.accounts_state === 'unread'
             ? `Accounts on ${where} could not be read (${entry.accounts_code || 'engine'})`
             : `Accounts on ${where}: check it in Settings › Claudexor engines` });
     }
     return options;
 }
+
+/** That engine's own accounts of one harness as the pin rules read them (`profileEntry`); none while they are unread. */
+export const remoteProfiles = (remoteEngines, engine, harness) => (!harness ? [] : remoteAccountRows((remoteEngines || [])
+    .find((item) => item?.name === engine), harness) || [])
+    .map((account) => ({ id: account.profile_id, enabled: account.enabled, name: account.label, credentialKind: account.credential_kind }));
 
 /**
  * Source ids are opaque; only the model-sources envelope names their credential owner.
@@ -901,8 +937,12 @@ export function sourceIdentityParts(route, {
     // The local lane names neither a provider nor a server, whatever the saved head.
     if (fields.local) return [{ kind: 'static', text: 'Local' }, { kind: 'static', text: 'model' }];
     // The computer's saved name is the owner's own, so `On <computer>` is one authored part.
-    if (fields.remote) return [{ kind: 'authored', text: `On ${where(fields.engine)}` }, { kind: 'authored', text: fields.source },
-        { kind: 'static', text: 'model' }];
+    if (fields.remote) {
+        const source = engineModelSources((remoteEngines || []).find((entry) => entry?.name === fields.engine))
+            ?.find((entry) => entry?.id === fields.source);
+        return [{ kind: 'authored', text: `On ${where(fields.engine)}` }, { kind: 'authored', text: source?.label || fields.source },
+            { kind: 'static', text: 'model' }];
+    }
     return fields.subscription
         // The source's name is the one visual answer (harness_presentation.sourcePresentation): the record's label
         // when one is held, else its own known name — the id's spelling alone never picks a brand.
@@ -976,6 +1016,10 @@ function undiscoveredLabel(value, known) {
  * @param {boolean} [args.includeSubscriptions] false where a subscription model cannot be delivered
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
  */
+/** A complete list proves omissions; older answers without a completeness fact must list something first. */
+export const leavesOut = (sources, id, complete) => Array.isArray(sources) && (complete ?? sources.length > 0)
+    && !sources.some((entry) => entry?.id === id);
+
 // A source list not read whole, as far as its read went; a read still out, or not started, is "not read yet".
 const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: 'Model sources could not be read',
     partial: 'Some model sources could not be read', stale: 'Model sources are last known' };
@@ -983,7 +1027,7 @@ const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: '
 export function routeChoiceGroups({
     harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
     catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
-    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '', remoteEngines = [],
+    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '', sourcesComplete, remoteEngines = [],
 } = {}) {
     const sessionValues = (harnesses || [])
         .filter((harness) => harness && harness.id)
@@ -1010,7 +1054,13 @@ export function routeChoiceGroups({
     }));
     if (savedChoice.startsWith('subscription:')
         && !modelValues.some((option) => option.value === savedChoice)) {
-        modelValues.push({ value: savedChoice, label: `${sourceName(savedChoice.slice(13))} (model) · not checked` });
+        // Why the saved source is not offered, only as far as it was read: the engine's answered list leaves it out
+        // (Claude Code's switch off, an older engine), or the engine names it and no account here can serve it (setup
+        // offers what an account can). Else nobody has asked. The saved choice stays every way.
+        const id = savedChoice.slice(13);
+        const why = sourcesKnown && leavesOut(sourceDescriptors, id, sourcesComplete) ? 'not offered by this engine'
+            : sourcesKnown && accountsKnown && sourceDescriptors.some((entry) => entry?.id === id) ? 'no usable account' : 'not checked';
+        modelValues.push({ value: savedChoice, label: `${sourceName(id)} (model) · ${why}` });
     }
     // One entry per enabled connection that holds its key. A saved choice that
     // cannot send stays selectable and says why, so a save cannot silently
@@ -1070,8 +1120,9 @@ function remoteChoiceGroup(remoteEngines, savedChoice) {
         // The computer's saved name and the source's own word, as a connected computer's choice reads (and the local
         // saved fallback above): one computer is never named two ways on one page.
         const [, engine, source] = savedChoice.split(':');
-        const where = (remoteEngines || []).find((entry) => entry?.name === engine)?.label || engine;
-        options.push({ value: savedChoice, label: `On ${where} · ${harnessPresentation(source).label} (model) · not checked` });
+        const entry = (remoteEngines || []).find((item) => item?.name === engine);
+        const why = entry?.state === 'connected' && leavesOut(entry.sources, source) ? 'not offered there' : 'not checked';
+        options.push({ value: savedChoice, label: `On ${entry?.label || engine} · ${harnessPresentation(source).label} (model) · ${why}` });
     }
     return options.length ? { label: 'Remote engines', options } : null;
 }
@@ -1092,16 +1143,28 @@ export function indexProfilesByHarness(payload) {
             id: row.profile_id,
             enabled: row.enabled,
             name: accountName(row),
+            credentialKind: row.credential_kind,  // a model source serves only a Claudexor sign-in (profileOptionsFor)
         });
     }
     return byHarness;
 }
 
 export function profileEntry(entry) {
-    if (typeof entry === 'string') return { id: entry, enabled: true, name: entry };
+    if (typeof entry === 'string') return { id: entry, enabled: true, name: entry, credentialKind: '' };
     const id = String(entry?.id || '');
-    return { id, enabled: entry?.enabled !== false, name: String(entry?.name || '') || id };
+    return { id, enabled: entry?.enabled !== false, name: String(entry?.name || '') || id, credentialKind: String(entry?.credentialKind || '') };
 }
+
+// The one credential kind Claudexor admits for any model source (its model-account admission): an account signed in
+// through Claudexor into its own folder. Another kind (an API key) stays a session's account, never a model's.
+export const MODEL_SOURCE_CREDENTIAL_KIND = 'config_dir_login';
+/** Whether an account of this kind can serve a model source; a kind the engine did not name rules nothing out. */
+export const kindServesModels = (kind) => !kind || kind === MODEL_SOURCE_CREDENTIAL_KIND;
+const servesModels = (profile) => kindServesModels(profile.credentialKind);
+const PIN_REFUSED = 'not signed in through Claudexor: a model cannot use it';
+/** The saved pin whose account no model source can serve, or null. */
+export const refusedModelPin = (profiles, savedPin) => (profiles || []).map(profileEntry)
+    .find((profile) => profile.id && profile.id === savedPin && !servesModels(profile)) || null;
 
 /** Native model discovery is per account; an unread account is not an empty catalog. */
 export function accountScopedModelCatalog(harness, pin = '') {
@@ -1311,11 +1374,14 @@ export function sessionModelOptions(harness, currentModel, { catalogKnown = true
 }
 
 /** `labelled`: the select sits under a visible Account label, so options name the account alone. */
-export function profileOptionsFor(profiles, savedPin, { accountsKnown = true, labelled = false } = {}) {
+export function profileOptionsFor(profiles, savedPin, { accountsKnown = true, labelled = false, modelSource = false } = {}) {
     const prefix = labelled ? '' : 'Account: ';
+    const entries = (profiles || []).map(profileEntry).filter((profile) => profile.id);
+    // A model source offers no new pin to an account it cannot serve; a saved one stays, saying why it cannot.
+    const refused = modelSource ? refusedModelPin(entries, savedPin) : null;
     const options = [
         { value: '', label: labelled ? 'Automatic rotation' : 'Account: automatic rotation' },
-        ...(profiles || []).map(profileEntry).filter((profile) => profile.id).map((profile) => ({
+        ...entries.filter((profile) => !modelSource || servesModels(profile)).map((profile) => ({
             // The VALUE stays the id — it is what the setting stores and what
             // pins the route. Only the label speaks the owner's name for the
             // account, with the stored id appended when they differ.
@@ -1327,7 +1393,8 @@ export function profileOptionsFor(profiles, savedPin, { accountsKnown = true, la
     if (savedPin && !options.some((option) => option.value === savedPin)) {
         options.push({
             value: savedPin,
-            label: `${prefix}${undiscoveredLabel(savedPin, accountsKnown)}`,
+            label: refused ? `${prefix}${refused.name} (${PIN_REFUSED})`
+                : `${prefix}${undiscoveredLabel(savedPin, accountsKnown)}`,
         });
     }
     return options;

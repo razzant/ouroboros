@@ -1197,7 +1197,7 @@ def test_another_route_never_reads_an_aimlapi_meta_claim():
 
 
 def test_the_context_estimate_drops_the_reasoning_text_this_route_never_sends():
-    """Requests and replies on this route drop ``reasoning_content``, as on Z.ai and Cloud.ru
+    """Requests and replies on this route drop ``reasoning_content``, as on Cloud.ru and for unstamped Z.ai turns
     (``llm_openai_compatible``), so the context estimate does not count it either."""
     from ouroboros.reasoning_artifacts import project_wire_reasoning
 

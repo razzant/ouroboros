@@ -50,9 +50,10 @@ class _Settled(Exception):
     """The meeting was settled or claimed with another id meanwhile: nothing to write."""
 
 
-def owed(pressed_at: str) -> Dict[str, str]:
-    """What a first state minted after setup is born with: the meeting its press of Start opens."""
-    return {"state": "owed", "pressed_at": str(pressed_at)}
+def owed(pressed_at: str, surface: Any = None) -> Dict[str, Any]:
+    """What a first state minted after setup is born with: the meeting its press of Start opens, and the page it was
+    pressed on (``settings_setup_contract.ONBOARDING_SURFACE_KEY``), when that page said."""
+    return {"state": "owed", "pressed_at": str(pressed_at), **({"client_surface": surface} if surface else {})}
 
 
 def objective(pressed_at: str) -> str:
@@ -109,12 +110,13 @@ def _admit(drive_root: Any, meeting: Dict[str, Any]) -> Tuple[str, Dict[str, Any
         return "none", {}
     except StateUnavailable as exc:
         return "deferred", {"reason": f"state not written: {exc.reason}"}
-    pressed_at = str(meeting.get("pressed_at") or "")
+    pressed_at, surface = str(meeting.get("pressed_at") or ""), meeting.get("client_surface")
     admitted = enqueue_with_admission_receipt({
         "id": task_id, "type": "task", "chat_id": chat_id, "root_task_id": task_id, "delegation_role": "root",
         "text": objective(pressed_at),
         "metadata": {"ui_control": {"name": CONTROL, **({"pressed_at": pressed_at} if pressed_at else {})},
-                     "objective_author": {"kind": "ui_control", "control": CONTROL}},
+                     "objective_author": {"kind": "ui_control", "control": CONTROL},
+                     **({"client_surface": surface} if isinstance(surface, dict) else {})},  # as a message's turn carries it
         "_require_worker_pool": True, "_require_unique_task_id": True,
     }, durable=True)  # its queue row is saved before its receipt and before ``admitted``
     answer = admitted if isinstance(admitted, dict) else {"_admission_blocked": "refused"}

@@ -1124,13 +1124,19 @@ def retry_refused_image_round(ctx: Any, failed: Any) -> Optional[Tuple[Any, Any]
     from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
     from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
 
+    from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.model_slots import task_model_binding
     from ouroboros.model_wait import current_model_wait
 
-    digests, waiter = refusal.pop("digests"), current_model_wait()  # the round's own role and account binding:
-    role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(  # as sent
-        ctx.tools._ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None) or getattr(
-        ctx.tools._ctx, "context_fit_plan", None), overrides=waiter.overrides if waiter else None)
+    digests, waiter = refusal.pop("digests"), current_model_wait()
+    slot = ctx.tools._ctx
+    try:
+        role, pin = task_model_binding({"model_role": getattr(ctx, "model_role", ""),
+            "task_metadata": getattr(slot, "task_metadata", {})},
+            context_fit_plan=getattr(ctx, "context_fit_plan", None) or getattr(slot, "context_fit_plan", None),
+            overrides=waiter.overrides if waiter else None, send_route=(ctx.active_model, ctx.active_use_local))
+    except ConnectionUnavailable:
+        return None  # not the account used by this round; let its original refusal stand
     route, facts = image_route_key(ctx.active_model, role, pin), {**refusal, "via": "main", "model": str(ctx.active_model or "")}
     keys = (*_ROUND_ERROR_KEYS, RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY)
     first = {key: usage[key] for key in keys if key in usage}  # the first error, before the retry overwrites it

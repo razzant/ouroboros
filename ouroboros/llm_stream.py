@@ -162,29 +162,23 @@ def _index(value: Any) -> int:
 
 
 def _adjacent(last: Any, item: dict) -> bool:
-    """Continuation of the last record: ``type`` and ``id`` absent on either side or equal.
-
-    Unsigned text records must stay id-less-mergeable (the #856 fix itself); a signed
-    record is closed by its signature (``_closed_by_signature``). Opaque
-    ``reasoning.encrypted`` data stays discrete only by the provider's ``id``: it
-    usually carries one, and two id-less encrypted records in a row would fuse
-    (recorded without an id, never yet two in a row).
-    """
+    """Compatible neighbors: each of ``type`` and ``id`` is absent on either side or equal."""
     return isinstance(last, dict) and all(
         last.get(key) is None or item.get(key) is None or last.get(key) == item.get(key)
         for key in ("type", "id"))
 
 
-def _closed_by_signature(last: dict, item: dict) -> bool:
-    """A signature is the last fact of the record it signs: content after it opens the next one.
+def _starts_reasoning_record(last: dict, item: dict) -> bool:
+    """Content after a signature, or a second whole encrypted payload, opens a record.
 
-    OpenRouter streams the thinking blocks of one Anthropic answer id-less, each ending
-    in a signature-only delta (a signature arrives whole, in one delta), and their
-    ``index`` is a block ordinal there while Gemini repeats 0, so ``index`` cannot be
-    the boundary; a delta that adds nothing still joins the signed record. A record
-    fused from two blocks is refused on replay; OpenRouter's own SDK fuses them too
-    (keeping the first signature), so it is no reference for this boundary.
+    OpenRouter's id-less Anthropic text fragments join until a whole signature (#856).
+    Fusing signed blocks breaks replay. Gemini can repeat ``index`` or send the same
+    opaque ``data`` twice, once without an id and once bound to a tool call (#5972).
+    Empty and metadata-only tails still join a compatible record.
     """
+    if last.get("type") == "reasoning.encrypted" and all(
+            isinstance(row.get("data"), str) and row["data"] for row in (last, item)):
+        return True
     return (isinstance(last.get("signature"), str) and bool(last["signature"])
             and any(item.get(field) for field in ("text", "summary", "data", "signature")))
 
@@ -246,10 +240,9 @@ def _delta(target: dict, update: dict, note: Callable[[str], None], *,
 
 def _merge_list_item(key: str, current: list, item: Any, note: Callable[[str], None], *,
                      chat_path: tuple | None = None) -> None:
-    """List identity is a property of the wire field: ``reasoning_details`` records are
-    reassembled by type transition and closed by their signature (the ``index`` they
-    carry is no record key on every route); every other list keys on ``index``, and an
-    index-less tool-call fragment continues the last call."""
+    """``reasoning_details`` follows arrival order, adjacent identity and payload
+    boundaries; ``index`` is not a universal key there. Other lists key on
+    ``index``, and an index-less tool-call fragment continues the last call."""
     if not isinstance(item, dict):
         current.append(copy.deepcopy(item))
         return
@@ -257,7 +250,7 @@ def _merge_list_item(key: str, current: list, item: Any, note: Callable[[str], N
     if key == "reasoning_details":
         if "type" not in item:
             note(f"{key}: item without type")
-        if current and _adjacent(current[-1], item) and not _closed_by_signature(current[-1], item):
+        if current and _adjacent(current[-1], item) and not _starts_reasoning_record(current[-1], item):
             match = current[-1]
     else:
         index = item.get("index")

@@ -5,13 +5,14 @@ import test from 'node:test';
 
 import {
     RESTART_LABEL,
+    createRestartController,
     restartClaudexor,
     restartConfirmCopy,
     restartFactSentence,
     restartOffered,
     restartOutcomeNote,
 } from '../modules/claudexor_restart.js';
-import { RESTART_ENDPOINT, STATUS_ENDPOINT, WAKE_ENDPOINT, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
+import { RESTART_ENDPOINT, STATUS_ENDPOINT, STATUS_READ_LIFETIME_MS, WAKE_ENDPOINT, createClaudexorStatusStore } from '../modules/claudexor_status_store.js';
 import {
     destroyHarnessAccounts,
     initHarnessAccounts,
@@ -38,6 +39,41 @@ function preview({ total = 3, ouroboros = 2, other = 1, status = 'known', token 
         model_calls: { status: 'known', active: 1, queued: 0 }, warnings: [], token, ...rest };
 }
 
+const modelCalls = (active, queued, status = 'known') => ({ status, active, queued });
+const CUT = 'Restarting stops active and queued model requests.';
+
+test('Restart preview covers headers and body, releases the button, and needs a new press', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const phase of ['headers', 'body']) {
+        const calls = [], tokens = [];
+        let late, confirmations = 0;
+        const controller = createRestartController({ store: { restart(token) {
+            tokens.push(token);
+            return { data: { restart: { stop: 'stopped', serving: true } } };
+        } } });
+        const deps = {
+            fetchImpl: async (url, { signal, method = 'GET' }) => {
+                calls.push({ url, method, signal });
+                if (calls.length !== 1) return fakeResponse(200, preview({ token: 'fresh' }));
+                const pending = new Promise(resolve => { late = resolve; });
+                return phase === 'headers' ? pending : { ok: true, json: () => pending };
+            },
+            dialogImpl: async () => { confirmations += 1; return true; },
+        };
+        const first = controller.run(deps);
+        await controller.run(deps);  // duplicate press while awaiting the preview
+        t.mock.timers.tick(STATUS_READ_LIFETIME_MS);
+        await first;
+        assert.match(controller.note.text, /timed out\. Nothing was stopped\./);
+        assert.equal(calls[0].signal.aborted, true);
+        late(phase === 'headers' ? fakeResponse(200, preview()) : preview());
+        await Promise.resolve();
+        assert.deepEqual([calls.length, confirmations, tokens.length], [1, 0, 0]);
+        await controller.run(deps);
+        assert.deepEqual(calls.map(({ url, method }) => [url, method]), [[RESTART_ENDPOINT, 'GET'], [RESTART_ENDPOINT, 'GET']]);
+        assert.deepEqual([confirmations, tokens, controller.note.text], [1, ['fresh'], 'Claudexor restarted.']);
+    }
+});
 const PIN_WARNING = { code: 'engine_pin_below_serving', pin_version: '4.9.0', serving_version: '5.0.1',
     message: 'This Ouroboros version pins Claudexor 4.9.0, older than the serving 5.0.1. Engine data only moves forward: '
         + 'after the restart 4.9.0 may refuse the data 5.0.1 wrote, and then Claudexor does not start.' };
@@ -68,7 +104,7 @@ test('the dialog adds the pin warning only when the server sent one, and keeps t
     const plain = restartConfirmCopy(preview());
     assert.equal(plain.title, 'Restart Claudexor?');
     assert.equal(plain.confirmLabel, 'Restart Claudexor');
-    assert.equal(plain.body, 'Restarting Claudexor ends 3 runs: 2 of Ouroboros, 1 of other programs.');
+    assert.equal(plain.body, `Restarting Claudexor ends 3 runs: 2 of Ouroboros, 1 of other programs. ${CUT}`);
     assert.equal(plain.danger, true, 'ending runs is the destructive tone');
     assert.doesNotMatch(plain.body, /pins|5\.0\.1|task-1/, 'versions and run ids are details, not the sentence');
 
@@ -85,11 +121,49 @@ test('the dialog adds the pin warning only when the server sent one, and keeps t
     assert.match(named[0].value, /^codex · site · running since .+ · subagent · task task-1 · own-0$/);
     assert.match(named[2].value, /^codex · site · running since .+ · other-0$/, 'another program has no task of ours');
 
-    const idle = restartConfirmCopy(preview({ total: 0, ouroboros: 0, other: 0 }));
+    const idle = restartConfirmCopy(preview({ total: 0, ouroboros: 0, other: 0, model_calls: modelCalls(0, 0) }));
     assert.equal(idle.danger, false, 'nothing ends: an ordinary confirmation');
     const many = restartConfirmCopy(preview({ total: 20, ouroboros: 20, other: 0 }));
     assert.equal(many.details.rows.at(-1).value, '8 runs not listed here');
     assert.equal(restartConfirmCopy(preview({ status: 'unknown', total: null, ouroboros: null, other: null })).danger, true);
+});
+
+test('the dialog warns about model requests even when the serving engine is idle at preview', async () => {
+    const UNKNOWN = 'Restarting stops active and queued model requests. The total is unknown.';
+    const noRuns = (rest) => restartConfirmCopy(preview({ total: 0, ouroboros: 0, other: 0, ...rest }));
+    const row = (copy) => copy.details.rows.find((entry) => entry.label === 'Model calls in flight')?.value;
+
+    const idle = preview({ total: 0, ouroboros: 0, other: 0, model_calls: modelCalls(0, 0) });
+    const { store, posts } = restartStore([fakeResponse(200, { status: STATUS_UP,
+        restart: { stop: 'stopped', serving: true, runs: idle.runs } })]);
+    let reads = 0, dialogs = 0;
+    try {
+        const note = await restartClaudexor({ store,
+            fetchImpl: async () => { reads += 1; return fakeResponse(200, idle); },
+            dialogImpl: async copy => {
+                dialogs += 1;
+                assert.match(copy.body, /model requests active or queued at restart will end/i);
+                assert.deepEqual([copy.danger, row(copy)], [false, undefined]);
+                return true;
+            } });
+        assert.deepEqual([reads, dialogs, posts()], [1, 1, [{ token: idle.token }]]);
+        assert.equal(note.tone, 'ok');
+    } finally { store.dispose(); }
+    // The queue can be unread while the active count is known, and the reverse: unread is never zero.
+    for (const [model_calls, sentence, value] of [
+        [modelCalls(2, 0), CUT, '2 active, 0 queued; they end too'],
+        [modelCalls(0, 3), CUT, '0 active, 3 queued; they end too'],
+        [modelCalls(0, null), UNKNOWN, '0 active, unknown queued; they end too'],
+        [modelCalls(null, 0, 'unknown'), UNKNOWN, undefined],
+    ]) {
+        const copy = noRuns({ model_calls });
+        assert.equal(copy.body, `Claudexor has no runs right now, so restarting it ends none. ${sentence}`);
+        assert.deepEqual([copy.danger, row(copy)], [true, value]);
+    }
+    // An engine never started has nothing to cut off, though nothing counted it.
+    const unstarted = noRuns({ engine: { state: 'not_started' }, model_calls: modelCalls(null, null, 'unknown') });
+    assert.equal(unstarted.body, 'Claudexor has not been started yet, so no runs end. This starts it.');
+    assert.deepEqual([unstarted.danger, row(unstarted)], [false, undefined]);
 });
 
 test('the outcome note keeps the stop and the next start apart', () => {
@@ -133,9 +207,10 @@ test('a stale preview is refused and asked again with the fresh facts; nothing i
             dialogImpl: async (copy) => { asked.push(copy.body); return true; }, onBusy: (value) => busy.push(value) });
         assert.deepEqual(posts(), [{ token: 'token-a' }, { token: 'token-b' }], 'each POST echoes the preview on screen');
         assert.deepEqual(asked, [
-            'Restarting Claudexor ends 3 runs: 2 of Ouroboros, 1 of other programs.',
-            'This changed while the question was open. Restarting Claudexor ends 4 runs: 2 of Ouroboros, 2 of other programs.',
+            `Restarting Claudexor ends 3 runs: 2 of Ouroboros, 1 of other programs. ${CUT}`,
+            `This changed while the question was open. Restarting Claudexor ends 4 runs: 2 of Ouroboros, 2 of other programs. ${CUT}`,
         ]);
+        assert.equal(store.restarts, 1, 'the refused preview restarted nothing');
         assert.deepEqual(note, { tone: 'ok', text: 'Claudexor restarted. 4 runs ended.' });
         assert.deepEqual(busy, [true, false, true, false]);
         assert.equal(store.snapshot.daemon.engine_version, '5.0.1', 'the store committed the status the answer carried');
@@ -184,17 +259,108 @@ test('a typed refusal says nothing was restarted; a lost answer does not claim t
             { tone: 'error', text: 'Claudexor was not restarted: owner_restart: The owning generation is restarting.' });
         assert.deepEqual(await restartClaudexor({ store: lost.store, ...deps }),
             { tone: 'error', text: 'The restart did not answer: HTTP 502. Claudexor may have stopped; its status is above.' });
+        assert.deepEqual([typed.store.restarts, lost.store.restarts], [0, 1], 'a lost answer may hide a restart that ran');
     } finally {
         typed.store.dispose();
         lost.store.dispose();
     }
 });
 
-const statusWithCA = extra_ca => ({ ...STATUS_UP, daemon: { ...STATUS_UP.daemon, extra_ca } });
+// The start facts of the child the status names: its certificates and whether the Claude Code model source was given.
+const statusWithCA = extra_ca => ({ ...STATUS_UP, daemon: { ...STATUS_UP.daemon, extra_ca, claude_model_source: { given: true } } });
 const REFUSED_CA = { refused: 'file_unreadable', given: [], kept: [] };
 const GIVEN_CA = { given: ['NODE_EXTRA_CA_CERTS'], kept: [] };
 const certificateFact = (line) => (line.facts || []).find(([label]) => label === 'Extra certificates')?.[1];
 const STATUS_LOST = { error: 'ClaudexorUnavailable: Claudexor status failed' };
+
+for (const [name, response] of [
+    ['HTTP 502', () => fakeResponse(502, { error: 'gateway disconnected' })],
+    ['untyped HTTP 503', () => fakeResponse(503, { error: 'gateway disconnected' })],
+    ['connection loss', () => { throw new Error('socket closed'); }],
+]) {
+    test(`a lost restart reply (${name}) retires startup evidence and reads once without reposting`, async () => {
+        const calls = [], seen = [];
+        let joined, release;
+        const store = createClaudexorStatusStore({ doc: null, fetchImpl: async (url, init = {}) => {
+            calls.push([init.method || 'GET', url]);
+            if (url === RESTART_ENDPOINT) return response();
+            if (calls.length === 1) return fakeResponse(200, statusWithCA(GIVEN_CA));
+            return new Promise(resolve => { release = resolve; });
+        } });
+        store.subscribe(() => {
+            seen.push([store.error, store.snapshot?.daemon?.extra_ca, store.snapshot?.daemon?.claude_model_source]);
+            if (store.restarts && store.error) joined = store.refresh();
+        });
+        try {
+            await store.refresh();
+            assert.deepEqual(seen.at(-1).slice(1), [GIVEN_CA, { given: true }]);
+            const note = await restartClaudexor({ store, fetchImpl: async () => fakeResponse(200, preview()), dialogImpl: async () => true });
+            assert.match(note.text, /^The restart did not answer:/);
+            assert.ok(seen.at(-1)[0]);
+            assert.deepEqual(seen.at(-1).slice(1), [null, null]);
+            assert.equal(store.refresh(), joined);
+            release(fakeResponse(200, statusWithCA(REFUSED_CA)));
+            await joined;
+            assert.deepEqual(seen.at(-1), ['', REFUSED_CA, { given: true }]);
+            assert.match(note.text, /may have stopped/, 'the later status did not supply the restart receipt');
+            assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT], ['GET', STATUS_ENDPOINT]]);
+        } finally { store.dispose(); }
+    });
+}
+
+for (const phase of ['headers', 'body']) {
+    test(`a restart stalled at ${phase} times out and joins one recovery GET`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const calls = [], busy = [];
+        let signal, finishHeaders, finishBody, finishRead, joined, note;
+        const receipt = { stop: 'stopped', serving: true };
+        const store = createClaudexorStatusStore({ doc: null, readLifetimeMs: 80, fetchImpl: async (url, init = {}) => {
+            calls.push([init.method || 'GET', url]);
+            if (url === RESTART_ENDPOINT) {
+                signal = init.signal;
+                return new Promise(resolve => { finishHeaders = resolve; });
+            }
+            if (calls.length === 1) return fakeResponse(200, statusWithCA(GIVEN_CA));
+            return new Promise(resolve => { finishRead = resolve; });
+        } });
+        store.subscribe(() => {
+            if (store.restarts && store.error) joined = store.refresh();
+        });
+        const flush = () => new Promise(setImmediate);
+        try {
+            await store.refresh();
+            const finished = restartClaudexor({ store, fetchImpl: async () => fakeResponse(200, preview()),
+                dialogImpl: async () => true, onBusy: value => busy.push(value) }).then(result => { note = result; });
+            await flush();
+            t.mock.timers.tick(40);
+            if (phase === 'body') {
+                finishHeaders({ ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; }) });
+                await flush();
+                assert.equal(typeof finishBody, 'function', 'the body started after part of the POST budget was spent');
+            }
+            assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT]]);
+            assert.deepEqual(busy, [true]);
+            t.mock.timers.tick(40);
+            await flush();
+            assert.match(note?.text || '', /timed out.*may have stopped/);
+            assert.equal(signal.aborted, true, 'the client signals abort even though the fixture ignores it');
+            await finished;
+            assert.deepEqual(busy, [true, false]);
+            assert.equal(store.restarts, 1);
+            assert.deepEqual([store.snapshot.daemon.extra_ca, store.snapshot.daemon.claude_model_source], [null, null]);
+            assert.ok(joined);
+            assert.equal(store.refresh(), joined);
+            finishRead(fakeResponse(200, statusWithCA(REFUSED_CA)));
+            await joined;
+            const late = { status: statusWithCA(GIVEN_CA), restart: receipt };
+            if (phase === 'body') finishBody(late);
+            else finishHeaders(fakeResponse(200, late));
+            await flush();
+            assert.deepEqual(store.snapshot.daemon.extra_ca, REFUSED_CA, 'late POST cannot overwrite recovery');
+            assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT], ['GET', STATUS_ENDPOINT]]);
+        } finally { store.dispose(); }
+    });
+}
 
 for (const [name, oldCA, newCA, oldWords, newWords] of [
     ['refusal', REFUSED_CA, GIVEN_CA, /Could not read the PEM file/, /Given as NODE_EXTRA_CA_CERTS/],
@@ -239,6 +405,7 @@ for (const [name, oldCA, newCA, oldWords, newWords] of [
             await passive;
             checkGap();
             assert.equal(store.snapshot.daemon.extra_ca, null);
+            assert.equal(store.snapshot.daemon.claude_model_source, null, 'the former child\'s Claude Code start fact goes too');
             const refresh = store.refresh(); // a second view joins the recovery GET
             nextFull(fakeResponse(200, statusWithCA(newCA)));
             await refresh;
@@ -303,6 +470,7 @@ test('a refused restart, unconfirmed stop or ordinary wake refusal does not disc
         }
         assert.deepEqual(calls, [['GET', STATUS_ENDPOINT], ['POST', RESTART_ENDPOINT],
             ['POST', RESTART_ENDPOINT], ['POST', WAKE_ENDPOINT]]);
+        assert.equal(store.restarts, 1, 'only the unconfirmed stop may have replaced the engine');
     } finally { store.dispose(); }
 });
 
@@ -361,7 +529,7 @@ test('a press previews, asks in the in-app dialog and restarts only on confirm',
 
         await click(); // the owner cancels
         assert.equal(asked.length, 1);
-        assert.match(asked[0].body, /^Restarting Claudexor ends 3 runs: 2 of Ouroboros, 1 of other programs\. This Ouroboros version pins Claudexor 4\.9\.0/);
+        assert.match(asked[0].body, /^Restarting Claudexor ends 3 runs: 2 of Ouroboros, 1 of other programs\. Restarting stops active and queued model requests\. This Ouroboros version pins Claudexor 4\.9\.0/);
         assert.deepEqual(posts(), [], 'a cancelled question restarts nothing');
         assert.equal(note.hidden, true);
 

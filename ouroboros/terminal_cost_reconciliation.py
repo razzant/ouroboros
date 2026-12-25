@@ -29,6 +29,7 @@ _UNRESOLVED_LOCK = threading.Lock()
 # current entries only.
 _LAST_UNRESOLVED: dict[tuple[str, str], dict] = {}
 ATTEMPTS, COST_PROJECTIONS = "attempt", "cost_projection"
+_NO_ANSWER = "receipt_or_terminal_custody_unavailable"
 VIDEO_PRICE_RECOVERY_SET = "video_price_recovery"
 _ID_FIELDS = {ATTEMPTS: "attempt_ids", COST_PROJECTIONS: "task_ids"}
 _CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,63}")
@@ -162,7 +163,9 @@ def _publish_unresolved(root, observations, *, subject=ATTEMPTS, faults=None, ke
     keeps its previous reason, so a skipped or partial pass proves no recovery. The
     observed map is replaced every pass and holds only current ids. A reason
     absent from the previous map logs one representative traceback from
-    ``faults``; an unchanged pass logs nothing at any level. Publication is
+    ``faults``, which it empties: a kept exception holds its pass's own frame, that
+    frame holds ``faults``, and every body the pass has read would wait in memory for
+    a full collection. An unchanged pass logs nothing at any level. Publication is
     separate: an incomplete pass never publishes, and a failed write retries
     on the next pass with one warning per failure kind, so neither an
     unwritable log nor a stable error repeats a stack. Outstanding custody
@@ -186,6 +189,8 @@ def _publish_unresolved(root, observations, *, subject=ATTEMPTS, faults=None, ke
         count = sum(1 for value in current.values() if value == reason)
         log.warning("Terminal maintenance %s: %d unresolved with %s (e.g. %s)", subject, count, reason, example,
                     exc_info=exc)
+    if faults:
+        faults.clear()
     if not complete:
         return
     ids = tuple(sorted(current))
@@ -410,7 +415,7 @@ def _refresh_costs(root: pathlib.Path, reads) -> None:
         if (resting and all(state["observed"].get(tid) == reason for tid, reason in failures.items())
                 and not any(tid in state["observed"] and tid not in failures for tid in ids.values())
                 and state["fault"] is None and state["published"] is not None):
-            return
+            return faults.clear()  # as ``_publish_unresolved`` does
         kept = pending | state.get("absent_owners", set()) if resting else pending
     _publish_unresolved(root, failures, subject=COST_PROJECTIONS, faults=faults, keep=kept)
     if not resting and not ids and rest.readable and not rest.marks:
@@ -427,7 +432,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
     from ouroboros import usage_accounting as usage
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.claudexor_model_recovery import (
-        REVIEW_RECOVERY_SET, ModelOperationGone, keep_model_outcome, owned_lookup_generation,
+        REVIEW_RECOVERY_SET, ModelOperationGone, keep_model_outcome, nothing_to_recover, owned_lookup_generation,
         recover_model_attempt as recover_review_model_attempt,
     )
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -474,6 +479,8 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
     # proves an outcome: a recovered receipt, a release, a terminal settlement or
     # terminal remote custody. Skipped, live or lost-race outcomes prove nothing.
     unproven = {str(row["attempt_id"]) for row in rows}
+    with _UNRESOLVED_LOCK:
+        observed = _subject_state(root, ATTEMPTS)["observed"]
     probes_complete = True
     gateway, gateway_unavailable = None, False
     read_generation = False
@@ -536,9 +543,12 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
             task_id = str(row.get("task_id") or "")
             raw_review = bool(row.get("review_slot_id"))
             video_price_debt = row["attempt_id"] in video_selected
+            remote, abandoned = row.get("provider") == "claudexor", is_abandoned_settlement(row)
+            if (remote and not raw_review and not video_price_debt and row.get("state") != "reserved"
+                    and observed.get(str(row["attempt_id"])) == _NO_ANSWER and nothing_to_recover(root, row)):
+                continue  # its reason stands (``unproven``): its owner's whole result is not read to say it again
             if not (raw_review or video_price_debt or _candidate(row)) or not eligible_task(task_id):
                 continue
-            remote, abandoned = row.get("provider") == "claudexor", is_abandoned_settlement(row)
             probe_key = str(root), row["attempt_id"]
             with _PROBE_LOCK:
                 if probe_key in _PROBING:
@@ -565,7 +575,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                     recovered = reader(root, row, gateway_factory=lambda request=None: probe_gateway(row, request),
                                        **({"credit_only": True} if raw_review else {}))
                     if recovered is None:
-                        _unresolved(observations, row, "receipt_or_terminal_custody_unavailable")
+                        _unresolved(observations, row, _NO_ANSWER)
                         continue
                 if task_has_live_ownership(task_id, ownership=reads):
                     continue
@@ -604,7 +614,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                     if (row := _keep_credit_evidence(root, row, reported)) is None:
                         continue
                 if disposition == "pending":
-                    _unresolved(observations, row, "receipt_or_terminal_custody_unavailable")
+                    _unresolved(observations, row, _NO_ANSWER)
                     continue
                 if disposition == "settled":
                     try:

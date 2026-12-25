@@ -191,6 +191,9 @@ test('one status-word family: the card phase matches the host over the shared fi
         undescribed = [], exact_clause = false } of fixture.cases) {
         const resolved = taskDoneIsTerminal(record) ? taskTerminalPhase(record) : 'working';
         assert.deepEqual(taskPresentation(resolved), { phase, headline }, name);
+        // Stopped always says why, unless a person stopped it: a cut-off never loses its cause with the red.
+        const personsStop = ['cancelled', 'cancel_requested'].includes(record.status) || record.reason_code === 'owner_requested_finalization';
+        assert.ok(phase !== 'cancelled' || personsStop || (clause && taskReasonDetail(record)), `${name}: a bare Stopped`);
         if (clause !== undefined) {
             // The host composes the same sentence for its durable prose rows and terminates it there; the card line adds
             // no punctuation of its own. The card has details, so an undescribed code reads neutrally here (owner 2A).
@@ -419,8 +422,10 @@ test('a legacy failed stamp read back as its own execution reason names no curre
             objective: { source: 'none', status: 'not_evaluated', warning: stamp, warnings: [stamp] },
         },
     };
-    assert.equal(taskTerminalPhase(replayed), 'error');
-    assert.equal(taskReasonDetail(replayed), '');
+    assert.equal(taskTerminalPhase(replayed), 'cancelled');
+    assert.equal(taskReasonDetail(replayed), TASK_CAUSE_PHRASES.cause_unrecorded);
+    assert.equal(taskReasonDetail({ status: 'failed', error: 'socket closed' }), TASK_CAUSE_PHRASES.cause_unrecorded,
+        'a raw error text is no cause, here as on the host (project_dialogue._completion_verdict)');
     assert.equal(taskReasonDetail({ ...replayed, delegated_runs_unreconciled: ['run-1'] }),
         'Some delegated work was never reconciled.', 'a current debt still speaks');
     // synthetic-debt-unknown: an older finished row carrying no list keeps its warning headline.
@@ -880,7 +885,7 @@ test('a failed child leads with its typed provider incident without replacing it
         system_type: 'subagent_terminal_notice', subagent_event: 'failed', status: 'failed',
         reason_code: 'provider_unavailable', result: 'Partial findings.', completion_notice: { provider_incident: incident } };
     const view = summarizeChatLiveEvent(evt);
-    assert.equal(view.phase, 'error');
+    assert.equal(view.phase, 'cancelled', 'a helper its provider cut off reads Stopped, its cause on its line');
     assert.ok(view.activityPreview.startsWith(incident));
     assert.match(view.fullBody, /Partial findings\./);
     assert.ok(view.fullBody.includes(incident));
@@ -904,7 +909,7 @@ test('the child shows this attempt’s required-book refusal and keeps a receipt
         reason_code: 'context_capacity', result: 'Partial findings.', error: 'raw diagnostic',
         completion_notice: { provider_incident: incident } };
     const view = summarizeChatLiveEvent(evt);
-    assert.equal(view.phase, 'error');
+    assert.equal(view.phase, 'cancelled');
     assert.equal(view.childFailure?.text, incident);
     assert.deepEqual(view.childFailure.source, { kind: 'incident', value: incident });
     assert.match(view.fullBody, /Partial findings\./);
@@ -919,6 +924,15 @@ test('the child shows this attempt’s required-book refusal and keeps a receipt
     const noError = summarizeChatLiveEvent({ ...evt, reason_code: '', completion_notice: undefined, error: '' });
     assert.equal(noError.childFailure, null);
     assert.equal(noError.activityPreview, 'Partial findings.');
+    assert.ok(noError.fullBody.includes(taskReasonPhrase('cause_unrecorded')), 'its details say that no cause was recorded');
+    // With no words of its own left the frame offers what is known of the cause, but last: its card may hold the attempt's
+    // report or error, and says this only without them (chat_card_row_placement.test.js); never a bare Stopped.
+    for (const [reason_code, phrase] of [['', 'cause_unrecorded'], ['future_failure', 'reason_undescribed']]) {
+        const wordless = summarizeChatLiveEvent({ ...evt, reason_code, completion_notice: undefined, error: '', result: '' });
+        assert.deepEqual([wordless.phase, wordless.body, wordless.childFailure.priority, wordless.childFailure.text, wordless.activityPreview],
+            ['cancelled', taskReasonPhrase(phrase), 0, taskReasonPhrase(phrase), '']);
+    }
+    assert.ok(!untyped.fullBody.includes(taskReasonPhrase('cause_unrecorded')), 'its error is the cause it has');
     const unknown = summarizeChatLiveEvent({ ...evt, reason_code: 'future_failure', completion_notice: undefined });
     assert.equal(unknown.childFailure?.text, 'raw diagnostic');
     assert.deepEqual(unknown.childFailure.source, { kind: 'literal', value: 'raw diagnostic' });

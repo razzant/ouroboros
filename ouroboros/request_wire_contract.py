@@ -50,7 +50,7 @@ OPTIONAL_REQUEST_FIELDS = OPTIONAL_SAMPLING_FIELDS + (
 NESTED_REASONING_FIELD = "extra_body.reasoning"
 NESTED_THINKING_FIELD = "extra_body.thinking"
 NESTED_TEMPLATE_FIELD = "extra_body.chat_template_kwargs"  # a local server's template switch for ``none``
-MESSAGE_REASONING_CONTENT_FIELD = "messages.reasoning_content"  # echoed assistant thinking on generic Chat
+MESSAGE_REASONING_CONTENT_FIELD = "messages.reasoning_content"  # echoed assistant thinking on generic Chat and Z.ai
 ANTHROPIC_REASONING_FIELDS = ("thinking", "output_config")
 CACHE_HINT_FIELDS = ("cache_control.ttl", "tools.cache_control", "cache_control")  # narrowest first: cache_hint_holders
 DROP_FIELDS = frozenset((
@@ -698,7 +698,7 @@ def validate_wire_action_for_profile(
         return normalized if profile.reasoning_carrier else {}
     fields = set(normalized["fields"])
     if MESSAGE_REASONING_CONTENT_FIELD in fields and not (
-        profile.provider == "openai-compatible" and profile.api_surface == "chat.completions" and not profile.requires_reasoning_echo
+        profile.provider in {"openai-compatible", "zai"} and profile.api_surface == "chat.completions" and not profile.requires_reasoning_echo
     ):
         return {}
     carrier = profile.reasoning_carrier

@@ -218,17 +218,20 @@ def test_testclient_lifespan_reload_all_uses_app_state_drive_root(tmp_path, monk
         request,
     )
     monkeypatch.setattr("ouroboros.config.get_skills_repo_path", lambda: str(repo_root))
-    calls: list[tuple[pathlib.Path, str | None]] = []
+    calls: list[tuple] = []
     monkeypatch.setattr(
         extension_loader,
         "reload_all",
         lambda root, _reader, *, repo_path=None: calls.append((pathlib.Path(root), repo_path)) or {},
     )
+    monkeypatch.setattr("ouroboros.extension_import_staging.retire_extension_import_trees",
+                        lambda root: calls.append(("older copies", root, srv._extensions_ready.is_set())))
 
     with TestClient(srv.app) as client:
         _boot_step_ended(client, "extensions")
 
-    assert calls == [(drive_root, str(repo_root))]
+    # The older staged copies leave once, after the server's own load and before a worker may start.
+    assert calls == [(drive_root, str(repo_root)), ("older copies", drive_root, False)]
 
 
 def test_testclient_settings_hot_reload_uses_app_state_drive_root(tmp_path, monkeypatch, request):

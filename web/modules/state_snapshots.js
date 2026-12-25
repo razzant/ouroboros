@@ -16,7 +16,7 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  * resolves to a request when the caller may read now. A periodic tick that
  * lands while a read is in flight is never queued: it resolves to null once
  * that read settles, so a caller that only needs some fresh read to have
- * landed (the boot prefetch before the socket opens) may await it. A forced
+ * landed may await it. A forced
  * caller shares ONE follow-up starting when the in-flight read settles — the
  * first forced caller receives that request, the others resolve to null once
  * the follow-up has applied or failed. Only listeners of the actual socket open can also join

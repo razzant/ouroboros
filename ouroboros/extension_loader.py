@@ -50,14 +50,10 @@ from ouroboros.extension_child_catalog import (
     _validate_child_ws_descriptor,  # noqa: F401
 )
 from ouroboros.extension_import_staging import (
-    _IMPORT_SWEEP_GRACE_SEC,  # noqa: F401
     _module_key,
     _plugin_entry_path,
-    _purge_extension_bytecode,  # noqa: F401
     _stage_extension_import_tree,
-    _sweep_stale_extension_imports,
     extension_import_identity,
-    release_extension_import_tree,
 )
 from ouroboros.extension_liveness import (
     _apply_deps_block,  # noqa: F401
@@ -108,7 +104,7 @@ from ouroboros.extension_registry_state import (
     realtime_load_refusal,
     skill_use_lease,
     _settings_sections,  # noqa: F401 — facade re-export (extraction contract)
-    _tools,
+    _tools,  # noqa: F401 — facade re-export (extraction contract)
     _ui_tabs,  # noqa: F401 — facade re-export (extraction contract)
     _unloading,
     _ws_handlers,  # noqa: F401 — facade re-export (extraction contract)
@@ -356,8 +352,6 @@ def reconcile_extension(
         # letting the liveness read re-resolve it would hash the same payload a
         # second time inside one request without making anything fresher.
         subject = selected_skill or next((item for item in peers if item.name == safe_name), None)
-        if _activation_revision is not None and subject is not None:
-            _sweep_stale_extension_imports(drive_root, skill_name, current=subject)
 
         def read_state(*, fresh: bool = False) -> Dict[str, Any]:
             return runtime_state_for_skill_name(
@@ -670,9 +664,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
 
     drive_root = pathlib.Path(drive_root)
     state_dir = skill_state_dir(drive_root, skill.name)
-    child_in_process_load = _force_in_process and os.environ.get("OUROBOROS_EXTENSION_PROCESS_CHILD") == "1"
-    if not child_in_process_load:
-        _sweep_stale_extension_imports(drive_root, skill.name, current=skill)
     try:
         from ouroboros.skill_dependencies import auto_install_specs_for_skill
 
@@ -733,7 +724,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             unload_extension(skill.name)
             log.error("extension %s failed to catalog out-of-process", skill.name, exc_info=discloses_failure(skill.name))
             return f"skill {skill.name!r} out-of-process catalog failure: {failure_words(skill.name, exc)}"
-    staged_import_root: Optional[pathlib.Path] = None
     module_key = _module_key(skill.name)
     api: Optional[PluginAPIImpl] = None
     try:
@@ -774,7 +764,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
                 subscribe_events=list(getattr(skill.manifest, "subscribe_events", []) or []),
                 companion_processes=list(getattr(skill.manifest, "companion_processes", []) or []),
                 skill_dir=skill.skill_dir,
-                runtime_skill_dir=(staged_import_root / "skill") if staged_import_root is not None else None,
+                runtime_skill_dir=staged_import_root / "skill",
                 dependency_site_dirs_enabled=bool(auto_specs),
                 plugin_api_generation=negotiation.generation,
                 loaded_skill=skill,
@@ -789,14 +779,14 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             api._publish_registrations(
                 content_hash=current_hash,
                 skill_dir=str(skill.skill_dir.resolve()),
-                import_root=str(staged_import_root) if staged_import_root is not None else None, repo_path=repo_path,
+                import_root=str(staged_import_root), repo_path=repo_path,
             )
             with _lock:
                 _extension_modules[skill.name] = module
                 bundle = _extensions.get(skill.name)
-                for tool_name in list(bundle.tools if bundle else []):
-                    if tool_name in _tools:
-                        _tools[tool_name]["skills_repo_path"] = str(skill.skill_dir.parent)
+                for kind, live, _label in SURFACE_KINDS:
+                    for tool_name in getattr(bundle, kind, ()) if kind in {"tools", "search_adapters"} else ():
+                        live[tool_name]["skills_repo_path"] = str(skill.skill_dir.parent)
     except ExtensionRegistrationError as exc:
         # A refused validation published nothing (abort discards the staged
         # snapshot); a post-swap attach failure DID publish — either way
@@ -812,10 +802,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
         unload_extension(skill.name)
         log.error("extension %s failed to load", skill.name, exc_info=discloses_failure(skill.name))
         return f"skill {skill.name!r} load failure: {failure_words(skill.name, exc)}"
-    finally:
-        if skill.name not in _extensions:
-            if staged_import_root is not None:
-                release_extension_import_tree(staged_import_root)
     return None
 
 
@@ -873,7 +859,6 @@ def _unload_extension_locked(skill_name: str) -> None:
         with _lock:
             bundle = _extensions.pop(skill_name, None)
             _extension_modules.pop(skill_name, None)
-            import_root = pathlib.Path(bundle.import_root) if bundle and bundle.import_root else None
             callbacks = list(bundle.unload_callbacks) if bundle else []
             companion_names = list(bundle.companion_names) if bundle else []
             supervised_futures = list(bundle.supervised_futures) if bundle else []
@@ -898,8 +883,6 @@ def _unload_extension_locked(skill_name: str) -> None:
         for mod_name in list(sys.modules):
             if mod_name == prefix or mod_name.startswith(prefix + "."):
                 sys.modules.pop(mod_name, None)
-        if import_root is not None:
-            release_extension_import_tree(import_root)
     finally:
         with _lock:
             _unloading.discard(skill_name)
@@ -933,10 +916,7 @@ def reload_all(
     results: Dict[str, Any] = {}
     with _lock:
         loaded_names = set(_extensions.keys())
-    # Also reclaim removed payloads after a process restart (empty registry).
-    state_skills = pathlib.Path(drive_root) / "state" / "skills"
-    cached_names = {p.name for p in state_skills.iterdir() if (p / "__extension_imports").is_dir()} if state_skills.is_dir() else set()
-    for gone in (loaded_names | cached_names) - targets.keys():
+    for gone in loaded_names - targets.keys():
         try:
             if activation_blocks_setup(drive_root, gone):
                 targets[gone] = None
@@ -944,7 +924,6 @@ def reload_all(
                 results[gone] = refusal
             else:
                 unload_extension(gone)
-                _sweep_stale_extension_imports(drive_root, gone)
         except Exception as exc:
             log.error("Extension reload cleanup failed for %s; continuing", gone, exc_info=discloses_failure(gone))
             results[gone] = failure_words(gone, exc)

@@ -397,6 +397,101 @@ test('Permissions and checks: three questions and what it is trusted with, doors
     assert.deepEqual(kept.server.writes('/api/settings'), [{ [CAP]: '5' }, { [CAP]: '4' }]);
 });
 
+async function openHeldSecondCheck(t, { initial = {} } = {}) {
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { mountSecondCheckPage } = await import('../modules/settings_safety.js');
+    const { createModelCatalogStore } = await import('../modules/model_catalog_store.js');
+    const { env } = world(t);
+    const host = new Stub(); env.document.body.append(host);
+    const catalog = createModelCatalogStore();
+    const ceiling = deferred();
+    const server = fakeServer(env.routes, initial);
+    const calls = [];
+    env.routes.set('/api/model-catalog?view=sources', () => {
+        calls.push('/api/model-catalog?view=sources');
+        return ceiling.promise;
+    });
+    const editor = mountSecondCheckPage(host, { ctx: { readSettings: async () => {
+        const doc = server.document();
+        doc._meta.setup_contract = { scopedModelCatalogs: true };
+        return doc;
+    } }, catalog });
+    t.after(() => editor.unmount());
+    await settle();
+    const find = (selector) => host.querySelector(`[data-${selector}]`);
+    return { editor, catalog, server, ceiling, calls, writes: () => server.writes('/api/owner/safety-model').map(({ settings }) => settings),
+        source: find('recheck-source'), model: find('recheck-model'), account: find('recheck-account'),
+        tier: find('recheck-processing'), save: find('editor-save'), off: find('recheck-off') };
+}
+
+function secondCheckSettings(model, account, tier) {
+    return { OUROBOROS_MODEL_SAFETY_RECHECK: model, OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT: account,
+        OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING: tier };
+}
+
+test('Second check uses fresh subscription source evidence at selection and at Save', async (t) => {
+    const { source, model, tier, save, ceiling, calls, writes } = await openHeldSecondCheck(t);
+    source.value = 'subscription:claude';
+    await source.fire('change', { target: source });
+    assert.ok(tier.querySelector('option[value="fast"]'), 'unknown evidence does not exclude Fast');
+    model.value = 'fixture';
+    await model.fire('input', { target: model });
+    assert.deepEqual(calls, ['/api/model-catalog?view=sources']);
+    tier.value = 'fast';
+    const attempt = save.fire('click');
+    assert.deepEqual(writes(), [], 'Save waits for the already requested ceiling');
+    ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: [{ id: 'claude', processingPreferences: [] }] }));
+    await attempt;
+    assert.deepEqual(writes(), [], 'even a stale field value cannot save an unsupported tier');
+    assert.equal(model.value, 'fixture');
+    assert.equal(tier.querySelector('option[value="fast"]').hasAttribute('disabled'), true, 'the incompatible draft remains visible');
+    tier.value = 'standard';
+    await tier.fire('change', { target: tier });
+    assert.deepEqual(tier.querySelectorAll('option').map((item) => item.getAttribute('value')), ['', 'standard']);
+    await save.fire('click');
+    assert.deepEqual(writes(), [secondCheckSettings('claudexor::claude=fixture', '', 'standard')]);
+});
+
+for (const change of ['none', 'account', 'clear', 'edit and revert', 'read', 'off', 'unmount']) {
+    test(`Second check binds a pending Save to its press: ${change}`, async (t) => {
+        const route = 'claudexor::codex=fixture';
+        const { account, tier, save, off, ceiling, calls, writes, editor, catalog, server } = await openHeldSecondCheck(t, {
+            initial: secondCheckSettings(route, 'first', 'fast'),
+        });
+        const attempt = save.fire('click');
+        assert.deepEqual(writes(), [], 'no POST before the requested source evidence arrives');
+        const editAccount = async (value) => { account.value = value; await account.fire('input', { target: account }); };
+        if (change === 'account') await editAccount('second');
+        if (change === 'clear') await editAccount('');
+        if (change === 'edit and revert') { await editAccount('second'); await editAccount('first'); }
+        if (change === 'read') {
+            server.values.OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT = 'second';
+            globalThis.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'permissions/second-check' } }));
+            await settle();
+            assert.equal(account.value, 'second', 'the clean editor adopted a different saved account');
+        }
+        if (change === 'off') await off.fire('click');
+        if (change === 'unmount') editor.unmount();
+        const known = change !== 'clear';
+        const sources = [{ id: 'codex', ...(known ? { processingPreferences: ['fast'] } : {}) }];
+        ceiling.resolve(response({ items: [], model_sources_complete: true, model_sources: sources }));
+        await attempt;
+        assert.deepEqual(catalog.index().tiers({ model: route, use_local: false })?.ceiling ?? null, known ? ['fast'] : null);
+        if (change === 'off') assert.deepEqual(writes(), [secondCheckSettings('', '', '')]);
+        else if (change === 'none') assert.deepEqual(writes(), [secondCheckSettings(route, 'first', 'fast')]);
+        else {
+            assert.deepEqual(writes(), [], 'a different draft or a closed page cannot turn the old press into a write');
+            if (change !== 'unmount') {
+                assert.equal(tier.value, 'fast');
+                await save.fire('click');
+                const expected = { account: 'second', clear: '', 'edit and revert': 'first', read: 'second' }[change];
+                assert.deepEqual(writes(), [secondCheckSettings(route, expected, 'fast')]);
+            }
+        }
+        assert.deepEqual(calls, ['/api/model-catalog?view=sources'], 'every allowed press uses the same source read');
+    });
+}
+
 test('Second check says its state in one phrase and opens the dedicated permissions/second-check page', async (t) => {
     const page = await open(t, 'permissions', { values: { OUROBOROS_SUBAGENTS: { enabled: true, items: [] } } });
     const door = page.row('permissions:second-check');

@@ -529,6 +529,9 @@ test('a provider page\'s lead promises turns only to accounts that take them, by
     assert.equal(providerLead([row('agy', 'home'), abroad, signedOut, off]), '4 accounts, 1 in rotation now.');
     assert.equal(providerLead([abroad, signedOut, off]), '3 accounts, none in rotation now.');
     assert.equal(providerLead([]), 'No account yet.');
+    const claudeLead = providerLead(['a', 'b', 'c', 'd'].map(id => row('claude', id)), true, true);
+    assert.match(claudeLead, /Agent accounts/i);
+    assert.match(claudeLead, /4 of 4 in rotation/i);
     assert.equal(providerLead([row('codex', 'work')], false), '', 'accounts not read say nothing');
 });
 

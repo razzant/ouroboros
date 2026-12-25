@@ -265,3 +265,76 @@ def test_the_seat_line_follows_the_cache_stable_prefix_on_every_packet_seat(monk
     blocks = delivery["slot_messages"]["a"][-1]["content"]
     assert isinstance(blocks, list) and blocks[0]["text"] == packet[:boundary] and blocks[-1]["text"].endswith("`a`\n")
     assert delivery["request_policy"]["output_contract"] == plan_packet.PLAN_REPLY_CONTRACT
+
+
+def _planned_work(root, *, answered=(), revisions=3, task="work", prose="one page"):
+    """A recorded work: ``revisions`` texts of its plan and a council seat's answer about each of ``answered``."""
+    from ouroboros import plan_record as pr
+    from tests.test_plan_record import seed_result
+
+    seed_result(root, task, {"task_id": task, "status": "running"})
+    bar = [{"id": "c1", "claim": "the page opens", "support": "open it"}]
+    texts = [dict(goal="ship", plan=prose, done_when=bar, affected_paths=["a.py"]),
+             dict(goal="ship", plan=f"{prose}\nand a cache", done_when=bar, affected_paths=["a.py", "b.py"]),
+             dict(goal="ship it all", plan=f"{prose}\nand a cache", done_when=[{**bar[0], "surface": "phone"}],
+                  affected_paths=["a.py", "b.py"])]
+    latest = None
+    for n, fields in enumerate(texts[:revisions], start=1):
+        record, latest, _created = pr.append_revision(root, task, pr.compose_revision(latest, **fields), body=False)
+        if n in answered:
+            pr.append_ask(root, task, {"ask_id": pr.next_ask_id(record), "ts": "t", "revision": n, "message": "look", "participants": [
+                {"seat_id": "s1", "model": "m/a", "owner_marked": True, "status": "answered", "dispatched": True,
+                 "reply": {"prose": "fine", "objections": [], "withdrawn": []}}]})
+
+
+def _plan_of(root, task="work", **metadata):
+    from types import SimpleNamespace
+
+    from ouroboros.tools.plan_delivery import plan_of_work_section
+
+    return plan_of_work_section(SimpleNamespace(task_id=task, drive_root=root, task_metadata=metadata))
+
+
+@pytest.mark.parametrize("answered, revisions, said, later", [
+    ((1,), 1, "The council answered about this text.", ()),
+    ((), 1, "No council seat has answered about it.", ()),
+    ((1,), 3, "last answered about revision 1. Its author has written 2 more since", ("path added: b.py", "+and a cache", "ship it all")),
+    ((1, 2), 3, "last answered about revision 2. Its author has written 1 more since", ("surface: phone", "ship it all")),
+])
+def test_a_critic_of_the_change_reads_the_plan_the_council_last_answered_about(tmp_path, answered, revisions, said, later):
+    """What the council read last stays whole beside what the author wrote afterwards, and nobody claims an answer it
+    did not get."""
+    _planned_work(tmp_path, answered=answered, revisions=revisions)
+    text = _plan_of(tmp_path)
+    assert said in text and "### Goal\n\nship\n" in text and "neither the owner's words nor law for the change" in text
+    assert all(words in text for words in later)
+    assert (f"Changes since revision {max(answered, default=0)}:" in text) is bool(later)
+
+
+def test_a_part_of_a_planned_work_names_whose_plan_it_is_and_a_gap_is_said_without_failing_the_review(tmp_path, monkeypatch):
+    from ouroboros import plan_record as pr
+
+    _planned_work(tmp_path, answered=(1,), revisions=1)
+    named = "It is the plan of work {}, which this one belongs to; the change may be one part of it."
+    assert named.format("work") in _plan_of(tmp_path, "helper", root_task_id="work")
+    _planned_work(tmp_path, answered=(1,), revisions=1, task="branch")  # a helper's own parent planned too
+    assert named.format("branch") in _plan_of(tmp_path, "leaf", root_task_id="work", parent_task_id="branch")
+    assert _plan_of(tmp_path, "other") == ""  # a work without a plan adds nothing
+    ancestry = "supervisor.continuation_admission.continuation_ancestry"
+    monkeypatch.setattr(ancestry, lambda _root, task, gaps=None, **_k: (task, "work"))
+    assert "It is the plan of work work, an earlier one that this work continues" in _plan_of(tmp_path, "next")
+    monkeypatch.setattr(ancestry, lambda _root, task, gaps=None, **_k: gaps.append(task) or (task,))
+    assert "No plan was found; a work before next could not be read." in _plan_of(tmp_path, "next")
+    monkeypatch.setattr(pr, "load_plan_record", lambda *_a: (_ for _ in ()).throw(OSError("disk")))
+    assert "The plan record of work work could not be read: OSError: disk" in _plan_of(tmp_path)
+
+
+def test_a_revision_whose_text_is_lost_says_so_beside_the_latest_text(tmp_path, monkeypatch):
+    from ouroboros.tools import plan_delivery
+
+    _planned_work(tmp_path, answered=(1,))
+    monkeypatch.setattr(plan_delivery, "delivered_revision", lambda _root, _task, row: {
+        **row, **({"plan": "", "plan_unavailable": "plan-1.json"} if row["n"] == 1 else {})})
+    text = _plan_of(tmp_path)
+    assert "(its text could not be read back: plan-1.json)" in text and "no longer inline" in text and "```diff" not in text
+    assert "affected path added: b.py" in text and "The latest text, whole:" in text and "one page\nand a cache" in text

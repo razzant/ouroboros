@@ -391,7 +391,7 @@ def test_real_mailbox_wait_exit_carries_the_control_cause_without_another_call(t
 def test_deadline_text_does_not_hide_an_existing_unknown_attempt():
     usage = {"_last_llm_error_kind": "provider_outcome_unknown"}
     text = loop_transport.provider_terminal_fallback_text(usage, is_context_overflow=False,
-        is_transport_wait=False, waited_sec=0.0, interactive=False, is_deadline_exhausted=True)
+        is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=True)
     assert "owner deadline" in text and "no terminal provider outcome" in text
     assert "no retry or paid fallback was sent" in text
 
@@ -400,7 +400,7 @@ def test_provider_terminal_text_claims_only_recorded_recovery_facts():
     ordinary = loop_transport.provider_terminal_fallback_text(
         {"_last_llm_error_kind": "provider_transient", "_last_llm_error": "HTTP 503"},
         is_context_overflow=False, is_transport_wait=False, waited_sec=0.0,
-        interactive=False, is_deadline_exhausted=False,
+        is_deadline_exhausted=False,
     )
     assert "provider returned no usable response" in ordinary
     assert "same-model reroute" not in ordinary
@@ -408,7 +408,7 @@ def test_provider_terminal_text_claims_only_recorded_recovery_facts():
     unknown = loop_transport.provider_terminal_fallback_text(
         {"_last_llm_error_kind": "provider_outcome_unknown"},
         is_context_overflow=False, is_transport_wait=False, waited_sec=0.0,
-        interactive=False, is_deadline_exhausted=False,
+        is_deadline_exhausted=False,
     )
     assert unknown.count("dispatched request has no terminal provider outcome") == 1
     assert "same-model reroute" not in unknown
@@ -594,7 +594,7 @@ def test_a_waited_out_delivery_failure_names_its_typed_code(code):
     text = provider_terminal_fallback_text(
         {"_last_llm_error_kind": "transport_unavailable", "_last_llm_provider_code": code},
         is_context_overflow=False, is_transport_wait=True, waited_sec=300.0, is_deadline_exhausted=False)
-    assert text.startswith("⚠️ The request did not reach the provider; the task waited and redialed for 5.0 min")
+    assert text.startswith("⚠️ The request did not reach the provider; the work waited and redialed for 5.0 min")
     assert text.endswith(f" Last reported code: {code}.")
     assert "Could not establish" not in text and "provider outage" not in text
 

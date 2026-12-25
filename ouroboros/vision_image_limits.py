@@ -1,8 +1,7 @@
 """Known image limits of the selected wire route, applied before image identity.
 
-This is not a model-name capability table. Only the direct, fixed Anthropic API
-endpoint below has a verified bound here. Compatible gateways, relays and native
-subscription routes keep unknown limits unknown.
+Limits here come from two verified wire contracts: the direct Anthropic API
+and Claudexor's Claude Code adapter. Other routes retain unknown limits.
 
 Source (checked 2026-10-09, updated 2026-12-18 for >20-image requests):
 https://platform.claude.com/docs/en/build-with-claude/vision
@@ -22,18 +21,73 @@ candidate whose known limits cannot carry the image is passed over with that rea
 one block's preparation failure stays that block's caption failure or note. No tiling
 is added; a provider may still resize internally. ``own_lane_without_media`` names our own
 lanes that cannot carry a video, audio or PDF original: a limit of our adapters, not a model's.
+
+Claudexor's Claude Code model source (#859) carries an image exactly or refuses the whole request
+before dispatch (its ``unsupported_input``): base64 PNG/JPEG/GIF/WebP sent inline, 5 MiB each, at
+most 20 in a conversation counted over every message, tool results included; ``detail`` omitted or
+``auto``. Its adapter states these, not a model. The host fits each image to them (a link or an
+unconvertible format becomes a note), keeps an explicit ``auto``, drops a ``detail`` of null wherever it
+stands, says beside the image that another ``detail`` was not sent (it has no equivalent there) and leaves
+only the newest 20 images, so no image refuses a Main step there. An older one becomes the same exact
+source-bound placeholder an evicted image has (``context_images.image_placeholder``: its own caption and
+saved-file address, no file read), or a plain note when it names neither. The send copy only: the history
+and the images' identities stay as they were.
 """
 from __future__ import annotations
 
 import base64
 from typing import Any
 
+from ouroboros.context_images import image_placeholder
 from ouroboros.image_preparation import prepare_image_bytes
 
 
 _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD = 20
 _DIRECT_ANTHROPIC_MAX_SIDE = 8000
 _DIRECT_ANTHROPIC_MANY_IMAGES_MAX_SIDE = 2000
+_CLAUDE_SOURCE_MAX_BYTES = 5 * 1024 * 1024
+_CLAUDE_SOURCE_MAX_IMAGES = 20
+_CLAUDE_SOURCE_FORMATS = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+_CLAUDE_SOURCE_OLDER = ("[older image omitted from this request: Claude Code through Claudexor takes at most "
+                        f"{_CLAUDE_SOURCE_MAX_IMAGES} images in a conversation, so only the newest go.]")
+
+
+def _older_image_placeholder(block: dict) -> dict:
+    """What stands for an image past the newest 20: its caption and saved-file address when it has either (the
+    placeholder an evicted image gets, in its address-only form: this wire has no reader to promise), else the plain reason."""
+    if str(block.get("_caption") or "").strip() or str(block.get("_source_path") or "").strip():
+        return image_placeholder(block, reader_available=False)
+    return {"type": "text", "text": _CLAUDE_SOURCE_OLDER}
+
+
+def _claude_source(target: dict) -> bool:
+    return target.get("provider") == "claudexor" and target.get("source") == "claude"
+
+
+def _fit_claude_source(source: dict, original_url: str) -> tuple[dict, str]:
+    """The pixels Claude Code's adapter takes: inline, a listed format, within 5 MiB, ``detail`` only ``auto``."""
+    if not original_url.startswith("data:") or ";base64," not in original_url:
+        raise ValueError("IMAGE_ROUTE_URL_UNSUPPORTED: Claude Code through Claudexor takes only images sent inline, "
+                         "and this one is a link. Original retained.")
+    raw = base64.b64decode(original_url.split(";base64,", 1)[1], validate=True)
+    prepared = prepare_image_bytes(raw, max_bytes=_CLAUDE_SOURCE_MAX_BYTES, reason="the Claude Code image limit")
+    if prepared.mime not in _CLAUDE_SOURCE_FORMATS:
+        raise ValueError(f"IMAGE_ROUTE_FORMAT_UNSUPPORTED: Claude Code through Claudexor takes JPEG, PNG, GIF or WebP; "
+                         f"{prepared.mime} could not be converted locally. {prepared.note} Original retained.")
+    url = f"data:{prepared.mime};base64,{base64.b64encode(prepared.data).decode('ascii')}"
+    nested = source["image_url"] if isinstance(source.get("image_url"), dict) else {}
+    hint = nested["detail"] if nested.get("detail") is not None else source.get("detail")  # as its adapter reads it
+    # A null is no hint and is never sent, beside the image (its adapter refuses it) or inside ``image_url``: that block is rebuilt without it.
+    plain = hint in (None, "auto") and None not in (nested.get("detail", ""), source.get("detail", ""))
+    if url == original_url and plain and source.get("type") == "image_url":
+        return source, prepared.note
+    changed = {key: value for key, value in source.items() if key not in {"source", "detail", "image_url", "type"}}
+    changed.update(type="image_url", image_url={"url": url, **({"detail": hint} if hint == "auto" else {})})
+    if url != original_url:
+        changed["_original_image_url"] = original_url
+    unsent = "" if hint in (None, "auto") else (
+        f'The requested image detail "{hint}" was not sent: Claude Code through Claudexor takes only auto.')
+    return changed, " ".join(part for part in (prepared.note, unsent) if part)
 
 
 def prepare_image_block_for_route(block: dict, model: str, *, many_images: bool = False) -> tuple[dict, str]:
@@ -45,10 +99,13 @@ def prepare_image_block_for_route(block: dict, model: str, *, many_images: bool 
     original_url = block.get("_original_image_url") or _image_url_from_block(block)
     source = block
     if block.get("_original_image_url"):
-        source = {**block, "type": "image_url", "image_url": {"url": original_url}}
+        nested = block["image_url"] if isinstance(block.get("image_url"), dict) else {}
+        source = {**block, "type": "image_url", "image_url": {**nested, "url": original_url}}
         source.pop("source", None)
         source.pop("_original_image_url", None)
     target = LLMClient()._resolve_remote_target(model)
+    if _claude_source(target):
+        return _fit_claude_source(source, original_url)
     if (target.get("provider"), target.get("base_url")) != ("anthropic", "https://api.anthropic.com/v1"):
         return source, ""
     if not original_url.startswith("data:") or ";base64," not in original_url:
@@ -73,51 +130,50 @@ def prepare_image_block_for_route(block: dict, model: str, *, many_images: bool 
 def prepare_route_images(
     messages: list[dict], model: str, *, many_images_override: bool | None = None,
 ) -> list[dict]:
+    from ouroboros.llm import LLMClient
     from ouroboros.vision_routing import _is_image
 
-    if many_images_override is None:
-        total_images = sum(
-            1 for message in messages if isinstance(message.get("content"), list)
-            for block in message["content"] if _is_image(block)
-        )
-        many_images = total_images > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
-    else:
-        many_images = bool(many_images_override)
-    result = []
-    changed = False
-    for message in messages:
-        content = message.get("content")
-        if not isinstance(content, list):
-            result.append(message)
+    images = [(row, at) for row, message in enumerate(messages) if isinstance(message.get("content"), list)
+              for at, block in enumerate(message["content"]) if _is_image(block)]
+    many_images = (len(images) > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
+                   if many_images_override is None else bool(many_images_override))
+    # Fill Claude Code's allowance newest first. A rejected image costs no slot;
+    # the send copy still follows the original message and block order.
+    remaining = _CLAUDE_SOURCE_MAX_IMAGES if len(images) > _CLAUDE_SOURCE_MAX_IMAGES and _claude_source(
+        LLMClient()._resolve_remote_target(model)) else None
+    replacements = {}
+    for row, at in reversed(images) if remaining is not None else images:
+        block = messages[row]["content"][at]
+        if remaining == 0:
+            replacements[row, at] = (_older_image_placeholder(block),)
             continue
-        parts = []
-        for block in content:
-            if not _is_image(block):
-                parts.append(block)
-                continue
-            try:
-                prepared, note = (
-                    prepare_image_block_for_route(block, model, many_images=True)
-                    if many_images else prepare_image_block_for_route(block, model)
-                )
-            except (OSError, ValueError) as exc:
-                prepared, note = {"type": "text", "text": f"[image pixels unavailable: {exc}]"}, ""
-                if block.get("_source_path"):
-                    prepared["text"] += f" Original: {block['_source_path']}"
-            changed |= prepared is not block
-            if note:
-                changed = True
-                parts.append({"type": "text", "text": note})
-            parts.append(prepared)
-        result.append({**message, "content": parts})
-    return result if changed else messages
+        try:
+            prepared, note = (prepare_image_block_for_route(block, model, many_images=True) if many_images
+                              else prepare_image_block_for_route(block, model))
+        except (OSError, ValueError) as exc:
+            prepared, note = {"type": "text", "text": f"[image pixels unavailable: {exc}]"}, ""
+            if block.get("_source_path"):
+                prepared["text"] += f" Original: {block['_source_path']}"
+        if remaining is not None and _is_image(prepared):
+            remaining -= 1
+        if note or prepared is not block:
+            replacements[row, at] = ({"type": "text", "text": note}, prepared) if note else (prepared,)
+    if not replacements:
+        return messages
+    return [{**message, "content": [part for at, block in enumerate(message["content"])
+                                   for part in replacements.get((row, at), (block,))]}
+            if isinstance(message.get("content"), list) else message for row, message in enumerate(messages)]
 
 
 def prepare_query_images(images: Any, model: str) -> list[dict]:
+    from ouroboros.llm import LLMClient
     from ouroboros.vision_routing import _image_url_from_block
 
     img_list = list(images)
     many_images = len(img_list) > _DIRECT_ANTHROPIC_MANY_IMAGES_THRESHOLD
+    if len(img_list) > _CLAUDE_SOURCE_MAX_IMAGES and _claude_source(LLMClient()._resolve_remote_target(model)):
+        raise ValueError(f"IMAGE_ROUTE_TOO_MANY: Claude Code through Claudexor takes at most "
+                         f"{_CLAUDE_SOURCE_MAX_IMAGES} images in a request; this one has {len(img_list)}.")
     result = []
     for image in img_list:
         if image.get("url"):

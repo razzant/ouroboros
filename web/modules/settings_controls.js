@@ -4,7 +4,7 @@ import { saveCheckerSettings, saveSafetyLevel, saveSafetyRules } from './conscio
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
-import { rowById } from './settings_rows.js';
+import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
 import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
 import { apiRouteParts } from './harness_presentation.js';
@@ -223,6 +223,7 @@ async function readSettingsDocument(epoch, order, signal) {
     acceptedReadOrder = order;
     announce(data);
     ROW_STATES.forEach((state) => {
+        if (state.readbackUnknown && confirmsRowRead(data, state.row)) state.readbackUnknown = false;
         if (state.row.codec === 'modelKeys') {
             if (state.outcome?.needsRead) state.outcome.needsRead = false;
             if (!state.busy) confirmModelWrite(state.row.id, data);
@@ -243,6 +244,7 @@ const ensureRead = () => (firstRead ||= readSettings().catch(() => null).finally
 export const settingsSnapshot = () => lastSettings;
 /** The last accepted full read, without the row writer's later projections. */
 export const settingsReadSnapshot = () => lastSettingsRead;
+export const settingReadbackUnknown = (id) => Boolean(ROW_STATES.get(id)?.readbackUnknown);
 /** Keep a failed confirmation read actionable even when a previous document still supplies the visible settings. */
 export const settingsReadMessage = (needsRead = false, pendingWrite = false) => {
     if (readFailed && (!lastSettings || needsRead || pendingWrite)) return 'Could not be read';
@@ -440,7 +442,7 @@ const hostCodec = (get, set) => ({
 
 /** How a row's value is read and sent when it is not "one key equals one value". */
 export const CODECS = {
-    bool: { read: (settings, row) => (settings ? truthy(settings[row.keys[0]]) : undefined), body: (value, row) => ({ [row.keys[0]]: Boolean(value) }) },
+    bool: { read: (settings, row) => (settings ? truthy(settings[row.keys[0]]) : undefined), body: (value, row) => ({ [row.keys[0]]: truthy(value) }) },
     autostart: hostCodec(() => apiClient.desktopAutostart(), (on) => apiClient.setDesktopAutostart(on)),
     background: hostCodec(() => apiClient.desktopBackground(), (on) => apiClient.setDesktopBackground(on)),
 };
@@ -584,6 +586,19 @@ export const CONFIRMS = {
             body: 'A skill gets the keys and permissions it asks for after a review of exactly that version.',
             confirmLabel: 'Turn on' });
     },
+    claudeSourceOn(row, next, current, ask = openConfirmDialog) {
+        if (!truthy(next) || truthy(current)) return true;
+        // One paragraph per condition: the dialog's body keeps its line breaks.
+        return ask({ title: 'Offer Claude Code as a model source?', body: [
+            'For your own use on this computer, only if Anthropic\'s terms allow it for your account: Ouroboros has '
+                + 'no confirmation that they do.',
+            'Main shares your plan limits with Claude Code agents and reviews. Claude Code may retry and use more '
+                + 'quota. ' + CLAUDE_USAGE_NOTICE,
+            'Every client of this Claudexor with its token can use it, through a tunnel too.',
+            'Chats and roles without a model of their own use it when the Main model does (Safety follows Light). '
+                + 'It applies when Ouroboros next starts Claudexor.',
+        ].join('\n\n'), confirmLabel: 'Turn on' });
+    },
     removeEntry(row, next, current, ask = openConfirmDialog) {
         return ask({ title: `Remove ${row?.name || 'this entry'}?`, body: 'It is removed at once. There is no Undo.', confirmLabel: 'Remove', danger: true });
     },
@@ -594,14 +609,30 @@ export const CONFIRMS = {
     },
 };
 
-async function patchSettings(row, value, outcome, { before = null, sent = null, only = null } = {}) {
+const confirmsRowRead = (data, row) => data && !data._meta?.unreadable && row.keys.every((key) => Object.hasOwn(data, key));
+
+async function reconcileLaunchChoice(row) {
+    const before = lastSettingsRead;
+    await readSettings({ join: true, acceptedOnly: true }).catch(() => null);
+    // A later full read may have overtaken ours; neither a stale GET nor a receipt projection proves the current layer.
+    rowState(row).readbackUnknown = before === lastSettingsRead || !confirmsRowRead(lastSettingsRead, row);
+}
+
+async function patchSettings(row, value, outcome, { before = null, sent = null, only = null, unset = [] } = {}) {
     settingsEpoch += 1;
     if (row.readBack) return;  // the editor rereads; don't publish a draft as a Settings document
     if (!lastSettings || !row.keys.length || CODECS[row.codec]?.host || row.control?.kind === 'secret' || outcome.withheld === 'secret') return;
+    const receipt = typeof outcome.token === 'string' ? { [row.keys[0]]: outcome.token } : outcome.token || {};
+    const fromEnvironment = lastSettings._meta?.from_environment;
+    if (row.launchOrigin && ((outcome.state === 'unchanged' && !sameValue(currentValue(row), value))
+        || row.keys.some((key) => unset.includes(key) || (!receipt[key] && fromEnvironment?.includes(key))))) {
+        // Unset can uncover a launch choice. A pin can return no receipt, even if this tab still shows the old value.
+        return reconcileLaunchChoice(row);
+    }
+    if (outcome.state === 'unchanged') return;
     if (lastSettingsRead === lastSettings) {
         lastSettings = { ...lastSettings, _meta: { ...lastSettings._meta, tokens: { ...lastSettings._meta?.tokens } } };
     }
-    const receipt = typeof outcome.token === 'string' ? { [row.keys[0]]: outcome.token } : outcome.token || {};
     const tokens = lastSettings._meta?.tokens || {};
     const body = sent || bodyOf(row, value, only);
     const values = outcome.new === undefined ? row.keys.map((key) => body[key]) : row.keys.length === 1 ? [outcome.new] : outcome.new;
@@ -615,7 +646,13 @@ async function patchSettings(row, value, outcome, { before = null, sent = null, 
         }
         lastSettings[key] = values[i];
         if (lastSettings._meta?.tokens && receipt[key]) tokens[key] = receipt[key];
+        if (row.launchOrigin && receipt[key] && fromEnvironment?.includes(key)) {
+            lastSettings._meta.from_environment = lastSettings._meta.from_environment.filter((name) => name !== key);
+        }
     });
+    if (row.launchOrigin && !unordered && row.keys.every((key, i) => !unset.includes(key) && receipt[key] && values?.[i] !== undefined)) {
+        rowState(row).readbackUnknown = false;
+    }
     announce(lastSettings);
     if (unordered && !row.replyFirst) {
         try { await readSettings(); } catch { return false; }
@@ -720,6 +757,8 @@ async function writeOnce(state, job) {
         // A reconnect or neighbour may have answered while this row was busy. Use that accepted full read,
         // not the overtaken GET's result, a receipt projection, or a snapshot that predates recovery.
         const fresh = before !== lastSettingsRead ? lastSettingsRead : null;
+        // An unresolved launch switch owes a fresh Settings read. Its old value cannot tell the owner what Restart does.
+        if (row.launchOrigin && state.reread) state.readbackUnknown = !confirmsRowRead(fresh, row);
         if (state.reread && fresh && showsWrite(fresh, state.sent)) {
             Object.assign(state, { reread: false, sent: null });
             outcome = row.codec === 'modelKeys' ? { ...seenWrite(job, fresh), observedRead: fresh }
@@ -745,14 +784,15 @@ async function drain(state, first) {
         try { outcome = job.local || await writeOnce(state, job); }
         catch (error) { outcome = refusal(row, errorWords(error).text); }  // e.g. a codec refused before the request
         const saved = landed(outcome);
-        if (saved && !outcome.observed) {
+        if ((saved && !outcome.observed) || (row.launchOrigin && outcome.state === 'unchanged')) {
             if (row.writeProjection) {
                 settingsEpoch += 1; // a GET still out when this commit was acknowledged cannot replace its receipt
                 const { projected, ...display } = row.writeProjection(lastSettings, outcome.changes,
                     beforeRead !== lastSettingsRead ? lastSettingsRead : null);
                 if (projected) announce(lastSettings = projected);
                 outcome = { ...outcome, ...display };
-            } else if (await patchSettings(row, job.value, outcome, { before: state.before, only: job.options.only }) === false) {
+            } else if (await patchSettings(row, job.value, outcome,
+                { before: state.before, only: job.options.only, unset: job.options.unset }) === false) {
                 outcome = { ...outcome, message: outcome.message || 'The current value could not be read again.' };
             }
         }
@@ -798,9 +838,14 @@ export async function commitSetting(row, value, { confirmed = false, ifUnchanged
     ask = openConfirmDialog, coalesce = true } = {}) {
     if (!lastSettings) await ensureRead();  // effects, tokens and a contract field's bounds
     const question = CONFIRMS[row.confirm];
-    if (question && !confirmed && !(await question(row, value, currentValue(row), ask))) {
-        repaintRow(row.id);
-        return unchanged(row);
+    if (question && !confirmed) {
+        const answer = question(row, value, currentValue(row), ask);
+        // A switch flips itself when pressed: while a question is open it shows the value still in force.
+        if (answer !== true) repaintRow(row.id);
+        if (!(await answer)) {
+            repaintRow(row.id);
+            return unchanged(row);
+        }
     }
     const submit = () => enqueue(row, { value, options: { ifUnchanged, unset, only, undo, ask } });
     return coalesce ? submit() : fifo(row.id, submit);
@@ -869,11 +914,12 @@ export function writeInterval({ subject, name, sec, tokens }, api = apiClient) {
     return write;
 }
 
+// A list value as a write reads it: an array or an `items` list, each entry known by its id, slug or name.
 function entryList(document) {
     let parsed = document;
     if (typeof parsed === 'string') { try { parsed = JSON.parse(parsed || 'null'); } catch { return null; } }
     const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : null;
-    return list ? { list, wrap: (next) => (Array.isArray(parsed) ? next : { ...parsed, items: next }) } : null;
+    return list ? { list, id: entryId, wrap: (next) => (Array.isArray(parsed) ? next : { ...parsed, items: next }) } : null;
 }
 const entryId = (entry) => String(entry?.id || entry?.subagent_id || entry?.slug || entry?.name || '');
 
@@ -881,28 +927,46 @@ const entryId = (entry) => String(entry?.id || entry?.subagent_id || entry?.slug
  * Change one entry of a list setting (`MCP_SERVERS`, `OUROBOROS_SUBAGENTS`, ...): a fresh read, the one entry
  * changed (`change`: fields to merge, a function of the entry and observed token, or null to remove it), then that key posted with the
  * read's token as `if_unchanged`. A list that changed meanwhile is refused and never retried here. The
- * `empty_review_pool` refusal asks the owner and repeats the same body with the flag. `shown` is the list on screen
- * for a list never saved, written whole; `checker` is the editor's adapter for a roster change that must go through
- * the Safety checker's transaction: given the body, it answers the server's answer, or null to leave it to the
- * generic save. `companions(fresh)` adds settings to that same transaction, guarded by the same read.
+ * `empty_review_pool` refusal asks the owner and repeats the same body with the flag.
+ * `edit(document, fresh)` changes what no single entry holds (the list's own switch, several entries at once; with `id`
+ * null no entry is looked up) before anything is sent, so one value is sent, cached and announced. It answers the very
+ * list it was given when that holds the change already: with no entry and no other setting to change, nothing is posted
+ * then (`no_changes`).
+ * `list(value)` is the key's own reading (`{ list, id, wrap }`: entries as stored, an entry's id as matched, the value
+ * around them), null for a value no write goes into; by default an array or an `items` list.
+ * `shown` is the list on screen, or a function that answers it as it stands when the write runs. It is written whole,
+ * and only where the read says the key holds no list yet: an empty value under its own token. A read cut short or
+ * malformed says no such thing and is refused, since the screen's list could undo another window's.
+ * `checker` is the editor's adapter for a roster change that must go through the Safety checker's transaction: given the
+ * body, it answers the server's answer, or null to leave it to the generic save. That endpoint takes a list without a
+ * token, so with `checker` or `edit` none goes without one.
+ * `companions(fresh)` adds settings to that same transaction, guarded by the same read.
+ * A write that lands, or finds the list as it would leave it (its own read, or the server's answer), also answers that
+ * list (`list`).
  */
-export function writeEntry(key, id, change, { confirmed = false, ask = openConfirmDialog, name = '', shown = null, checker = null, companions = null } = {}) {
+export function writeEntry(key, id, change, { confirmed = false, ask = openConfirmDialog, name = '', shown = null, checker = null, companions = null, edit = null, list = entryList } = {}) {
     const row = { id: key, keys: [key], name };
     const run = async () => {
-        if (change === null && !confirmed && !(await CONFIRMS.removeEntry(row, null, null, ask))) return unchanged(row);
+        if (change === null && id !== null && !confirmed && !(await CONFIRMS.removeEntry(row, null, null, ask))) return unchanged(row);
         let fresh;
         try { fresh = await readSettings(); } catch (error) { return refusal(row, errorWords(error).text, 'settings_unread'); }
-        const stored = entryList(fresh[key]) || entryList(shown);
-        if (!stored) return refusal(row, 'This list could not be read.', 'settings_unread');
-        const index = stored.list.findIndex((entry) => entryId(entry) === String(id));
-        const before = index < 0 ? null : stored.list[index];
-        if (!before && typeof change !== 'function') return { ...unchanged(row), state: 'changed_elsewhere' };
-        const token = fresh._meta?.tokens?.[key];
-        const after = typeof change === 'function' ? await change(before, token) : change === null ? null : { ...before, ...change };
-        const next = after === null || after === undefined ? stored.list.filter((_, i) => i !== index)
-            : index < 0 ? [...stored.list, after] : stored.list.map((entry, i) => (i === index ? after : entry));
-        const values = { ...companions?.(fresh), [key]: stored.wrap(next) };
+        const read = list(fresh?.[key]), token = fresh?._meta?.tokens?.[key];
+        const unsaved = !read && ['', null].includes(fresh?.[key]) && Boolean(token);
+        const stored = read || (unsaved ? list(typeof shown === 'function' ? shown() : shown) : null);
+        if (!stored || ((edit || checker) && !token)) return refusal(row, 'This list could not be read.', 'settings_unread');
+        let next = stored.list;
+        if (id !== null) {
+            const index = stored.list.findIndex((entry) => stored.id(entry) === String(id));
+            const before = index < 0 ? null : stored.list[index];
+            if (!before && typeof change !== 'function') return { ...unchanged(row), state: 'changed_elsewhere' };
+            const after = typeof change === 'function' ? await change(before, token) : change === null ? null : { ...before, ...change };
+            next = after === null || after === undefined ? stored.list.filter((_, i) => i !== index)
+                : index < 0 ? [...stored.list, after] : stored.list.map((entry, i) => (i === index ? after : entry));
+        }
+        const whole = stored.wrap(next), written = edit ? edit(whole, fresh) : whole;
+        const values = { ...companions?.(fresh), [key]: written };
         const keys = [key, ...Object.keys(values).filter((other) => other !== key)];
+        if (id === null && read && written === whole && keys.length === 1) return { ...unchanged(row), code: 'no_changes', list: whole };
         const ifUnchanged = Object.fromEntries(keys.flatMap((name) => {
             const observed = fresh._meta?.tokens?.[name];
             return observed ? [[name, observed]] : [];
@@ -921,13 +985,13 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
             if (!(await CONFIRMS.emptyReviewPool(row, outcome, null, ask))) return unchanged(row);
             outcome = await post({ ...body, allow_empty_review_pool: true });  // the same roster, never a newer one
         }
-        if (outcome.state === 'saved' || outcome.state === 'saved_then_failed') {
-            if (keys.length === 1) await patchSettings(row, null, { ...outcome, new: undefined }, { sent: { [key]: stored.wrap(next) } });
-            else settingsEpoch += 1;  // the page rereads both keys; do not publish a partial or guessed document
-            globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:settings-updated',
-                { detail: { reason: 'entry saved', source: 'settings-row', row: key, keys } }));
-        }
-        return outcome;
+        if (outcome.code === 'no_changes') return { ...outcome, list: written };  // the server already held what was sent
+        if (!landed(outcome)) return outcome;
+        if (keys.length === 1) await patchSettings(row, null, { ...outcome, new: undefined }, { sent: { [key]: written } });
+        else settingsEpoch += 1;  // the page rereads both keys; do not publish a partial or guessed document
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:settings-updated',
+            { detail: { reason: 'entry saved', source: 'settings-row', row: key, keys } }));
+        return { ...outcome, list: written };
     };
     return fifo(key, run);
 }
@@ -946,10 +1010,13 @@ export function outcomeLine(row, outcome) {
         : 'Changed on another device. This is the current value.', 'warn');
     if (outcome.state === 'saved_then_failed') return say(`Saved. ${outcome.message}`, 'warn', { details: outcome.details || '' });
     if (!isTyped(row) && outcome.effect === 'now' && !outcome.message) return null;
-    const known = outcome.old !== undefined;
+    const known = outcome.old !== undefined || Boolean(outcome.unset?.length);
     const parts = ['Saved'];
     // A confirmed save can still owe an engine start even when no former value or Undo is available.
-    if ((known || outcome.withheld || ['next_task_engine', 'restart'].includes(outcome.effect)) && EFFECT_WORDS[outcome.effect]) parts.push(EFFECT_WORDS[outcome.effect]);
+    // A row whose key only one consumer reads names it in its own words (`effectWords`: the engine's next start); an
+    // empty word says that moment is no longer owed (claude_model_source.js: the running engine has the choice).
+    const later = row.effectWords?.[outcome.effect] ?? EFFECT_WORDS[outcome.effect];
+    if ((known || outcome.withheld || ['next_task_engine', 'restart'].includes(outcome.effect)) && later) parts.push(later);
     const undo = known && !outcome.withheld && Boolean(outcome.token) && GUARDED_WRITERS.has(row.writer || 'generic');
     const tone = outcome.message || outcome.effect === 'restart' ? 'warn' : 'ok';
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.
@@ -1085,7 +1152,9 @@ export function settingsRow(row, ctx = {}) {
     const id = rowDomId(row);
     const name = escapeHtmlAttr(row.name);
     const meta = `<span id="${id}-meta" data-setting-meta>${escapeHtmlAttr(row.meta || '')}</span>`;
-    const more = row.more ? `<details class="ui-disclosure settings-row-more"><summary>More</summary><p class="settings-row-copy">${escapeHtmlAttr(row.more)}</p></details>` : '';
+    // A long More is written in paragraphs (a blank line between them), one <p> each.
+    const more = row.more ? `<details class="ui-disclosure settings-row-more"><summary>More</summary>${String(row.more).split('\n\n')
+        .map((part) => `<p class="settings-row-copy">${escapeHtmlAttr(part)}</p>`).join('')}</details>` : '';
     // A wide control (a strip, a list, a longer field, a number that names "No limit", a row's own buttons) goes under
     // the words sooner than a door, a switch, a key's state or a short number (settings.css `[data-wide]`).
     const kind = control.as || control.kind || 'custom';
@@ -1136,7 +1205,8 @@ function paintRow(node, row, ctx) {
     const running = state.outcome?.running ?? CODECS[row.codec]?.running?.(lastSettings, row)
         ?? lastSettings?._meta?.restart_state?.running?.[row.keys[0]];
     const waits = running !== undefined && stored !== undefined && !sameValue(running, stored);
-    const unread = (row.keys.length && row.writer !== 'host' ? settingsReadMessage() : '')  // host rows read separately
+    const unread = (state.readbackUnknown ? 'Could not read the current value' : '')
+        || (row.keys.length && row.writer !== 'host' ? settingsReadMessage() : '')  // host rows read separately
         || (row.writer === 'safetyMode' && stored === undefined && !row.pendingCoverage ? row.meta : '');
     if (row.hiddenWhen) node.hidden = Boolean(HIDDEN_WHEN[row.hiddenWhen]?.(lastSettings));
     if (isTyped(row)) {
@@ -1219,7 +1289,7 @@ function paintRow(node, row, ctx) {
     const note = showsUnlimitedBudget(control, stored) ? 'No limit set' : noted || row.meta || '';
     const meta = unread || (waits ? `Running: ${valueWords(row, running)} · after restart: ${valueWords(row, stored)}` : note);
     setRowMeta(node.querySelector('[data-setting-meta]'), meta);
-    paintResult(node.querySelector('[data-setting-result]'), outcomeLine(row, state.outcome));
+    paintResult(node.querySelector('[data-setting-result]'), state.readbackUnknown ? null : outcomeLine(row, state.outcome));
     if (state.outcome) state.seen = true;
     const settled = !state.outcome || ['saved', 'saved_then_failed', 'unchanged', 'changed_elsewhere'].includes(state.outcome.state);
     if (control.kind !== 'custom' || (!state.busy && state.typed === null && settled)) ctx.onPaint?.(lastSettings, row, node);
@@ -1327,7 +1397,7 @@ export function bindSettingRows(container, ctx = {}) {
             const { old, unset, token, undo } = state.outcome || {};
             const only = typeof token === 'string' ? row.keys : Object.keys(token || {});
             state.typed = null;
-            if (old !== undefined && token) void commitSetting(row, old, { confirmed: true, ifUnchanged: token,
+            if ((old !== undefined || unset?.length) && token) void commitSetting(row, old, { confirmed: true, ifUnchanged: token,
                 unset: unset?.filter((key) => only.includes(key)), only, undo, ask: ctx.ask });
         } else if (hit('[data-setting-no-limit]')) {
             state.typed = null;

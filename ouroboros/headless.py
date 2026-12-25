@@ -720,10 +720,11 @@ def _copy_child_artifacts_to_parent(
     *, promotion: Dict[str, Any] | None = None, capture_targets=None,
 ) -> List[Dict[str, Any]]:
     """Copy back at child-store relpaths. Editable files keep their prior version; returned and historical capture
-    addresses are not replaced. A failure keeps the row and a pending reference to the child's file."""
+    addresses are not replaced. A failure keeps the row and its fact (``history_retention.record_failed_copy``)."""
     from ouroboros import artifacts as files
     from ouroboros.confined_files import lexical_relative, physical_path
     from ouroboros.delegate_folder_results import free_beside, returned_file_home
+    from ouroboros.history_retention import record_failed_copy
     from ouroboros.outcome_receipt_store import is_verification_receipts_path
     from ouroboros.payload_release_state import copyback_collision_path, read_release_state, released_publication_row
     from ouroboros.task_custody import _collision
@@ -799,19 +800,18 @@ def _copy_child_artifacts_to_parent(
                     rebased.append(saved)
                     continue
                 raise OSError("historical_capture_address_conflict")
+            if dest == src and item.get("sha256") and not os.path.lexists(dest):  # carried once, and gone from here since
+                own = task_artifacts_dir(child_drive.resolve(), task_id, create=False) / rel  # through no link
+                if own.is_file() and own.resolve() == own:
+                    src, expected = own, item  # the child's copy, if it holds these very bytes
             if expected is None and dest != src and dest.is_file() and not dest.is_symlink():
                 files._archive_previous_artifact_version(pathlib.Path(parent_drive_root), task_id, dest, src)
             measured = files.copy_artifact_file(src, dest, expected=expected, exclusive=dest != canonical_candidate)
         except OSError as exc:
             item.update(copy_status="failed", copy_error=f"{type(exc).__name__}: {exc}")
             if promotion is not None:
-                pending = {"path": str(source), "kind": "task_artifact", "reason": item["copy_error"]}
-                if expected is not None and isinstance(exc, files.ArtifactIdentityError):
-                    pending.update(failure_kind="immutable_identity_mismatch", source_path=str(source),
-                                   destination_path=str(dest), canonical_path=str(canonical_candidate),
-                                   sha256=item.get("sha256"), size=item.get("size"),
-                                   failed_path=str(exc.source_path), failed_stamp=list(exc.source_stamp))
-                promotion["pending_refs"].append(pending)
+                record_failed_copy(promotion, item, exc, source=source, dest=dest, canonical=canonical_candidate,
+                                   mismatch=expected is not None and isinstance(exc, files.ArtifactIdentityError))
             rebased.append(item)
             continue
         item.pop("copy_status", None)
@@ -841,11 +841,11 @@ def task_requires_workspace_capture(task: Dict[str, Any]) -> bool:
     """Capture applicability shared by completion, preparation and status readers.
 
     The actual execution owner wins over historical direct/Presence origin.
-    Source verification, cancellation and split-result adoption precede this test.
+    Source verification, cancellation and split-result adoption precede this test. Never admitted: nothing to capture.
     """
     from ouroboros.task_carrier import conversation_origin
 
-    return (_workspace_root_from_task(task) is not None
+    return (task.get("admission_outcome") != "never_admitted" and _workspace_root_from_task(task) is not None
             and not task_is_readonly_subagent(task) and not conversation_origin(task))
 
 
@@ -1524,8 +1524,8 @@ def _published_ledger_summary(task_id: str, rows: List[Dict[str, Any]],
 
 
 def _copy_stable_memory(parent: pathlib.Path, child: pathlib.Path, *, project_id: str = "") -> None:
-    parent_memory = parent / "memory"
-    child_memory = child / "memory"
+    from ouroboros.artifact_storage import clone_or_copy2  # tens of MB for each helper, shared where the disk can
+    parent_memory, child_memory = parent / "memory", child / "memory"
     project = bool(str(project_id or "").strip())
     # A project child inherits none of the global knowledge topics or index.
     paths = ["identity.md", "WORLD.md", "registry.md"]
@@ -1534,11 +1534,11 @@ def _copy_stable_memory(parent: pathlib.Path, child: pathlib.Path, *, project_id
         if src.is_file():
             dst = child_memory / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+            clone_or_copy2(src, dst)
     src_knowledge = parent_memory / "knowledge"
     dst_knowledge = child_memory / "knowledge"
     if not project and src_knowledge.is_dir():
-        shutil.copytree(src_knowledge, dst_knowledge, dirs_exist_ok=True)
+        shutil.copytree(src_knowledge, dst_knowledge, dirs_exist_ok=True, copy_function=clone_or_copy2)
 
 
 def _artifact_state(row):

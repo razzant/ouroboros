@@ -226,10 +226,16 @@ within one instance, aligned with the TB/GAIA templates; NOT independent
 attempts with selection), and `OUROBOROS_SAFETY_MODE=light` (the LLM safety
 pass adds cost/latency inside an isolated jail while the deterministic guards
 do the protecting; the LLM check stays for integration tools).
-Every committed and derived fixed-model profile carries exactly one canonical
-`api_model` row in `OUROBOROS_SUBAGENTS`, on the solve model. Thus decomposition
+Fixed-model profiles carry one canonical `api_model` actor in `OUROBOROS_SUBAGENTS`
+plus separately marked review seats on the same solve model. Thus decomposition
 cannot inherit a default Light scout, second provider family, or agent-session
-substrate even after the product's install defaults evolve.
+substrate even after the product's install defaults evolve. The launcher preserves
+packet delivery where the profile declares it; for a new series drop
+`"delivery": "packet"` there, so the reviewer opens files itself as in an
+ordinary install (a different review axis from the packet runs).
+The E1v2 manifest's `available_subagents` describes the current request. A
+`RESUME` row reuses a patch without rerunning its reviewer: the timeline marks
+`original_review_pool` as `unknown`. Check the original run before attributing it.
 `claude_code_edit` and `switch_model` stay in the default `--disable-tools` list:
 benches measure the single-model Ouroboros harness. The retired edit name keeps
 withholding its delegated coding successor through the task-contract compatibility
@@ -416,6 +422,15 @@ dirty seed through with `seed_gate.ok: true`. Both drivers also assert the mount
 real `.git` **directory** — a `git worktree add --detach` seed has a pointer *file*, which
 `cp -a` copies verbatim and which leaves the container with no git identity at all (no
 stamp, no lineage, no self-edit accounting).
+
+`run_pro.py` captures the settings profile once after seed admission. Each fresh task
+renders from that profile with its own remaining budget. An unreadable profile, an empty
+`--solve-model` or an invalid reviewer roster exits 78 before task discovery. The child
+manifest identifies a bad roster as `settings_template/invalid_subagents`; the drivers
+record a configuration refusal (`invalid_settings`) for exit 78. `auto_run.py` leaves
+the refused index eligible for resume after correction; `orchestrate_probe.py` stops
+scheduling and leaves prior aggregate files intact. Both recognize this exit before
+reading task results, while still recovering results already written before a teardown timeout.
 
 ## 4. Container And Environment Pitfalls
 

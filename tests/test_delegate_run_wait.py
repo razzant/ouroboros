@@ -127,6 +127,35 @@ def test_a_wait_on_a_quiet_run_sleeps_and_its_result_is_owed_to_the_next_request
     assert not deliver_owed(limit), "owed once: nothing more to deliver"
 
 
+def test_an_answer_that_came_whole_with_its_wake_is_read_without_a_second_call(tmp_path, monkeypatch):
+    """A sleeping wait's result reaches the next request outside the tool loop, where an ordinary result earns its read
+    receipt: a finished helper's answer stood whole before the mind and still counted as never read, so it was fetched
+    again. What was delivered shortened stays unread."""
+    from ouroboros import delegate_collection, delegate_custody as custody, delegate_custody_current as current
+    from ouroboros import delegate_supervision as ds
+    from ouroboros.native_task_wait import deliver_owed
+    from tests.test_delegate_body_collection import started, terminal
+
+    entry = started(tmp_path)
+    ctx, limit = _nanny(tmp_path, entry.task_id)
+    assert _armed(ds.run_wait(ctx, entry.run_id))["reason"] == "sleep_armed"
+    delegate_collection.collect_terminal(tmp_path, entry.run_id, detail=terminal())
+    ctx._model_sleep, ctx._owner_wait_requested = None, ""  # the park took it; another process delivers its result
+    custody._CUSTODY.clear()
+    monkeypatch.setattr(custody, "replay", lambda *_a, **_k: pytest.fail("one named run needs no replay of them all"))
+
+    def read():
+        return current.run(tmp_path, entry.run_id).output_consumed
+
+    text, meta = ds.owed_wake(ctx, ctx._pending_task_wait)
+    row = {"result_meta": {"tool_result_meta": meta}}
+    ds.deliver_wake(ctx, row, {"result": text[:200], "result_partial": True}, text[:200])
+    assert not read(), "a shortened wake is no reading of the answer"
+    assert deliver_owed(limit)
+    wake = _body(_notices(limit)[0])
+    assert wake["status"] == "terminal" and wake["output_delivery"]["complete"] and read()
+
+
 def test_what_is_already_there_answers_at_once_and_nothing_parks(tmp_path, reads):
     """A wait whose run already ended, or which already asks, answers through its own result: one published wake, no
     sleep armed, nothing owed. Its acknowledgement follows the tool result's whole delivery (``deliver_wake``)."""

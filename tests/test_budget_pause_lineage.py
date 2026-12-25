@@ -293,6 +293,7 @@ def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its
     from ouroboros.usage_accounting import AttemptRequest, UsageScope, mark_dispatched, reserve_attempt, usage_scope
     from supervisor.events_budget import install_exact_budget_pause
     from supervisor.owner_pause_control import request_owner_pause
+    from tests._memory_view_context import start_view_facts
 
     queue, _state, workers = _live_tree(tmp_path, monkeypatch)
     _fast_hold(monkeypatch, budget_pause)
@@ -322,6 +323,10 @@ def test_a_selected_member_of_a_terminal_root_consumes_the_closed_fence_from_its
     assert [task["id"] for task in sent] == [CHILD]
     handoff = sent[0]["_budget_pause_resume"]
     assert budget_pause.budget_pause_row(tmp_path, CHILD)["grant"]["owner_pause_fence_id"] == fence["fence_id"]
+    assert start_view_facts(monkeypatch, tmp_path, dict(sent[0])).get("peak_bytes", 0) > 0  # its start's read, no send
+    ungranted = {key: value for key, value in sent[0].items() if key != "_budget_pause_resume"}
+    assert "OwnerPauseRefused" in start_view_facts(monkeypatch, tmp_path, ungranted)["captured_here"]
+    assert not budget_pause.budget_pause_row(tmp_path, CHILD)["grant"].get("consumed_at")
 
     _consume(monkeypatch, ctx, limit_ctx, handoff)
     after = owner_pause.read_fence(tmp_path, ROOT)

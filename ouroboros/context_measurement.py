@@ -67,10 +67,11 @@ class MinimumViewUnfit(ValueError):
                  reserve_tokens: int, window_tokens: int, ratio: float, work_room_tokens: int = 0,
                  required_book_tokens: int = 0, ordinary_view_fits: bool = False, memory_measured: bool = True,
                  parts: Iterable[Tuple[str, int]] = (), book_bound: Optional[Tuple[int, Optional[WindowLimit], int]] = None,
-                 mode: str = "", level: Optional[FloorLevel] = None, schemas=(), host_sections=()):
+                 mode: str = "", level: Optional[FloorLevel] = None, schemas=(), host_sections=(), countable: bool = False):
         self.memory_measured, self.parts = memory_measured, tuple(parts)
         self.mode, self.level = mode, level
         self.schemas, self.host_sections = tuple(schemas), tuple(host_sections)
+        self.countable = countable  # this very input fits beside my human's messages by count (``memory_forms.last_forms``)
         self.book_bound = book_bound  # input available, its binding limit and charged reserve, only for a cold book refusal
         self.raw_input_tokens = fixed_tokens + memory_tokens
         self.measurement_density = ratio
@@ -572,13 +573,13 @@ def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="
     from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY, HOST_ONLY_MESSAGE_KEYS, STABLE_PREFIX_BLOCKS_KEY
     from ouroboros.reasoning_artifacts import project_wire_reasoning
 
-    # ECHO_OWNER_KEY: Kimi's host-only echo stamp, which no wire carries (kimi_code.project_reasoning_echo).
+    # Price the echoed text before hiding its host-only producer stamp.
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY, ECHO_OWNER_KEY}
 
     def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden},
-                                          provider=provider, api_surface=api_surface) for m in rows]
+        projected = (project_wire_reasoning(m, provider=provider, api_surface=api_surface) for m in rows)
+        cleaned = [{k: v for k, v in m.items() if k not in hidden} for m in projected]
         return [{**message, "content": [
             {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
             if isinstance(block, dict) else block for block in message["content"]]}
@@ -611,8 +612,8 @@ def estimate_context_prompt_tokens(
     A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
     own predicate) is sent a declared leading system message as one system message and a notice opening the task,
     that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
-    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
-    included, is priced as it is sent, without the notice."""
+    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given included,
+    is priced on its canonical rows, without the short host rows OpenAI's family and Gemini get around them."""
     def serialized(projected_messages: Any, projected_tools: Any) -> str:
         text = _compact_json({"messages": _bounded_prompt_rows(projected_messages), "tools": projected_tools})
         counted("request_serializations", key=hash(text))

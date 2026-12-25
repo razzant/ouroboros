@@ -858,7 +858,7 @@ directories only. If the executor reports Git missing, a plain folder without Gi
 Preflight reads project manifests in this same domain. Commands and services keep the mapped
 working directory; if the selected folder is missing or has become a link, launch refuses it.
 
-A path belongs to the work by its spelling inside a mapping, whatever a link there resolves to now.
+A path belongs to the work from its first mapped prefix, even inside a service link's target.
 Every effect on it runs in the work container under the executor's custody (`work_domain`): file
 writes, renames and removals, and every Git command the tools run over a work tree, including private
 copies, capture, apply, `restore`, `revert` and network Git, so the repository's hooks, filters,

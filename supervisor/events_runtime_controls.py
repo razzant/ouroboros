@@ -466,6 +466,11 @@ def _handle_toggle_consciousness(evt: Dict[str, Any], ctx: Any) -> None:
         ctx.send_with_budget(int(st["owner_chat_id"]), f"🧠 {result}", role="system", system_type="consciousness_notice")
 
 
+def _handle_consciousness_wake_sooner(evt: Dict[str, Any], ctx: Any) -> None:
+    """The mind chose a next wake sooner than its sleep under way: the clock brings that one nearer, or keeps it."""
+    ctx.consciousness.bring_nearer(evt["at"], evt["after"])
+
+
 def _handle_owner_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
     """The quiz, relay and card acknowledgements publish their live state; any other row is a record of owner
     text reaching a task, appended to ``logs/events.jsonl``. One owner message may lawfully reach several tasks,

@@ -173,6 +173,17 @@ class CompletionLineFields(TypedDict, total=False):
     named_by_summary: bool
 
 
+class ProjectEndingFields(TypedDict, total=False):
+    """Main's copy of an ended Project work, live and in history (DESIGN "Project completion mirror"). Other endings
+    carry ``completion_notice`` and ``continuation_offer`` too."""
+
+    completion_answer: str  # the root's model-authored final answer, mirrored whole
+    project_row_address: str  # that answer's row in its Project, by delivery identity (an older copy's, derived on read)
+    completion_reason: str  # one recorded nonclean-outcome fact beside the answer
+    completion_notice: Dict[str, Any]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
+    continuation_offer: Dict[str, Any]  # the root's ContinuationOffer when its row was sent; a history read restates it
+
+
 # `ts` is the publication time.
 class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     """Facts frozen on one published ending. Its publication time and observed end time are separate."""
@@ -193,6 +204,7 @@ class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    spoke_elsewhere: bool  # beside a quiet ending: it answered someone in another place
     schedule_report_only: bool
     convertible_to_project: bool
     main_message_sent: bool
@@ -264,7 +276,7 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, CallEngineField, total=False):
+class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, ProjectEndingFields, CallEngineField, total=False):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -313,7 +325,6 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     chat_annotation: Dict[str, Any]  # the routing outcome shown on an owner message
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
-    project_row_address: str  # a Main completion copy's answer row in its Project, as live (an older copy's, derived on read)
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
     # retained card input, not bubble text.
     opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]
@@ -350,7 +361,6 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     peer_letter_card: PeerLetterCardFact  # a letter's card, a progress row of its own (never the task's carrier)
     review_projection: Dict[str, Any]
     review_overrides: Dict[str, Any]
-    completion_notice: Dict[str, Any]
     suggested_name: str
     own_time_title: bool
     schedule_name: str
@@ -359,6 +369,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    spoke_elsewhere: bool  # beside a quiet ending: it answered someone in another place
     convertible_to_project: bool
     main_message_sent: bool
     model_waits: Dict[str, Any]  # system_type task_model_wait: wait_id -> the wait's latest revision
@@ -399,7 +410,6 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     cancel_origin: Dict[str, Any]
     finalization_recovery: Dict[str, Any]  # an adopted answer's custody: answer, cause, delivery_id, attempt
     terminal_origin: str
-    continuation_offer: Dict[str, Any]  # ContinuationOffer of an interrupted or author-stopped root
 
 
 class ChatHistoryCoverage(TypedDict):

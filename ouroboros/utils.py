@@ -14,6 +14,7 @@ import pathlib
 import re as _re
 import threading
 import time
+import unicodedata
 import uuid
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -438,21 +439,41 @@ def atomic_write_json(path: pathlib.Path, payload: Any, *, trailing_newline: boo
     write_text_atomic(pathlib.Path(path), content, fsync=fsync)
 
 
-def read_json_dict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
-    """Return a JSON object from ``path`` or ``None`` when absent/invalid.
+class JsonDamaged(OSError, ValueError):
+    """An existing file was read and holds no JSON object: cut, edited by hand, or emptied by a power loss. Both kinds
+    of error, so a caller's handler for a store it cannot use and its handler for a wrong document each meet it."""
 
-    ``None`` covers absent, unreadable, invalid and non-object alike; callers
-    wanting a fresh store collapse it to ``{}`` themselves.
-    """
-    path = pathlib.Path(path)
-    if not path.is_file():
+
+def read_json_strict(path: pathlib.Path, *, anew: bool = False) -> Optional[Dict[str, Any]]:
+    """The JSON object in ``path``, read afresh; None only where there is proven to be no file: a link whose volume is
+    away is one that was not read. A read that fails raises its own ``OSError``: the file may be whole, and the next try
+    may read it. A file that holds no object raises ``JsonDamaged``; for a record that then starts ``anew`` it is none."""
+    try:  # only Windows refuses a reader during a replace; elsewhere a refusal is an answer, and waiting changes nothing
+        data = json.loads(read_text_across_replace(path) if os.name == "nt" else pathlib.Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"a JSON {type(data).__name__}, not an object")
+        return data
+    except FileNotFoundError:
+        from ouroboros.installation_stop import confirm_absent
+
+        confirm_absent(path)
         return None
+    except ValueError as exc:  # neither UTF-8 nor JSON nor an object
+        damaged = JsonDamaged(f"{path} is damaged: {exc}")
+        if not anew:
+            raise damaged from exc
+        log.warning("%s; it starts anew", damaged)
+        return None
+
+
+def read_json_dict(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """``read_json_strict`` for a reader that only shows: ``None`` covers absent and unreadable alike, so nothing
+    is decided by it and nothing written from it."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return read_json_strict(path)
+    except OSError:
         log.warning("Failed to parse JSON file %s", path, exc_info=True)
         return None
-    return data if isinstance(data, dict) else None
 
 
 # path -> (file identity, object, parse error, its bytes while racy): one entry per path in use
@@ -545,7 +566,7 @@ def update_json_locked(
     *,
     timeout_sec: float = 4.0,
     stale_sec: float = 90.0,
-    strict_existing_dict: bool = False,
+    strict_existing_dict: bool = True,
     reject_existing_empty_dict: bool = False,
     after_write: Any = None,
     publication: Any = None,
@@ -561,26 +582,18 @@ def update_json_locked(
 
     Raises ``TimeoutError`` on lock timeout — proceeding unlocked would
     silently reintroduce the exact lost-update class this helper removes.
-    When ``strict_existing_dict`` is true, an existing malformed/non-object
-    JSON file raises ``ValueError`` instead of being mistaken for a new file.
-    ``reject_existing_empty_dict`` additionally distinguishes an absent store
-    from an existing empty object for schema-bearing callers: only absence may
-    initialize a new schema.
+    Nor is anything written after a read that failed: only an absent store is new, else
+    ``read_json_strict``'s error comes before the mutator and the bytes stay.
+    ``strict_existing_dict=False``: a record whose next entry is worth more than a damaged past
+    starts anew when it is damaged, never when it was merely not read.
+    ``reject_existing_empty_dict``: only absence may initialize a new schema, an empty object not.
     """
     path = pathlib.Path(path)
     with json_update_lock(path, timeout_sec=timeout_sec, stale_sec=stale_sec):
-        existed = path.exists()
-        current = read_json_dict(path)
-        if current is None:
-            if strict_existing_dict and path.exists():
-                raise ValueError(
-                    "update_json_locked: existing JSON is malformed or is not an object"
-                )
-            current = {}
+        current = read_json_strict(path, anew=not strict_existing_dict)
+        existed, current = current is not None, current or {}
         if reject_existing_empty_dict and existed and not current:
-            raise ValueError(
-                "update_json_locked: existing empty JSON object has no schema"
-            )
+            raise ValueError("update_json_locked: existing empty JSON object has no schema")
         updated = mutator(current)
         if updated is None:
             return current
@@ -1051,20 +1064,6 @@ def jsonl_chain_handles(
         else:
             yield [pair for pair in (opened(index, stack) for index in range(first, stop)) if pair]
 
-def iter_jsonl_chain_objects(
-    path: pathlib.Path,
-    dict_only: bool = True,
-) -> Iterator[Any]:
-    """``iter_jsonl_objects`` across the rotated archive chain + live file.
-
-    Full-history readers that must not lose early rows to rotation use this
-    instead of a single-file read; bounded/tail readers keep their own
-    windows.
-    """
-    with jsonl_chain_handles(pathlib.Path(path)) as handles:
-        for segment, handle in handles:
-            yield from iter_jsonl_objects(segment, dict_only=dict_only, _handle=handle)
-
 
 # ---------------------------------------------------------------------------
 # Path safety
@@ -1101,6 +1100,12 @@ def truncate_for_log(s: str, max_chars: int = 4000) -> str:
 def short(s: Any, n: int = 120) -> str:
     t = str(s or "")
     return t[:n] + "..." if len(t) > n else t
+
+
+def one_line(text: Any) -> str:
+    """Somebody else's words as one line of data: control and format characters, line breaks and bidirectional overrides
+    among them, become spaces, and a run of spaces one."""
+    return " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(text or "")).split())
 
 
 def strip_markdown(text: str) -> str:

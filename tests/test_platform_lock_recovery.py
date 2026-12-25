@@ -1,13 +1,17 @@
 """Owner death, age and kernel ownership are separate lock observations."""
 
 import os
+import stat
 import subprocess
 import sys
 import time
+from functools import partial
+from unittest.mock import Mock
 
 import pytest
 
 from ouroboros import platform_layer as platform
+from tests._platform_locks import refuse_creates, refuse_evictions
 
 
 @pytest.mark.parametrize("age", [0, 120], ids=["fresh", "old"])
@@ -63,6 +67,7 @@ def test_fresh_lock_of_reaped_process_is_recovered_within_caller_budget(tmp_path
 
 @pytest.mark.parametrize(("windows", "creation"), [
     pytest.param(True, FileExistsError, id='windows-FileExistsError'),
+    pytest.param(True, PermissionError, id='windows-PermissionError'),
     pytest.param(False, PermissionError, id='posix-PermissionError'),
 ])
 def test_a_name_that_refuses_its_probe_mid_release_is_contention_only_on_windows(
@@ -86,3 +91,109 @@ def test_a_name_that_refuses_its_probe_mid_release_is_contention_only_on_windows
     outcome = {}
     assert platform.acquire_exclusive_file_lock(lock, timeout_sec=0.1, outcome=outcome) is None
     assert outcome == {"reason": "contention" if windows else "permission", "errno": 13}
+
+
+@pytest.mark.parametrize(("windows", "timeout", "refusals", "left", "asked", "reason", "code"), [
+    pytest.param(True, 0, 1, None, ["create"] * 2, "acquired", None, id="windows-deleted"),
+    pytest.param(True, 0, 1, b"pid=1 ts=0\n", ["create"] * 2, "contention", None, id="windows-next-holder"),
+    pytest.param(True, 0, 1, b"", ["create"] * 2, "contention", None, id="windows-next-holder-unstamped"),
+    pytest.param(True, 0, 1, b"pid=424242\n", ["create"] * 2, "acquired", None, id="windows-dead-owner"),
+    pytest.param(True, 0, 99, None, ["create"] * 5, "permission", 13, id="windows-denied"),
+    pytest.param(True, 0, 99, b"pid=1 ts=0\n", ["create"] * 5, "permission", 13, id="windows-denied-readable"),
+    pytest.param(True, 3, 1, None, ["create", "sleep", "create"], "acquired", None, id="windows-keeps-its-poll"),
+    pytest.param(True, 1.5, 99, None, ["create"], "permission", 13, id="windows-deadline-passes-in-the-probe"),
+    pytest.param(False, 0, 99, None, ["create"], "unknown", 2, id="posix-denied"),
+    pytest.param(False, 0, 99, b"pid=1 ts=0\n", ["create"], "permission", 13, id="posix-denied-readable"),
+])
+def test_only_a_new_create_tells_a_finished_deletion_from_a_denied_folder(
+        tmp_path, monkeypatch, windows, timeout, refusals, left, asked, reason, code):
+    """Windows refuses a create alike while the last holder's name is being deleted and in a folder that denies
+    creation (#5385). When the probe then finds the name gone or readable, a call that does not wait repeats the
+    create at once, and a refusal that lasts is reported as the create's own. A call that waits keeps its poll and its
+    deadline; on POSIX one create decides."""
+    lock, outcome = tmp_path / "queue.lock", {}
+    seen = refuse_creates(monkeypatch, lock, refusals, left, windows=windows)
+    fd = platform.acquire_exclusive_file_lock(lock, timeout_sec=timeout, owner_aware_stale=True, outcome=outcome)
+    assert (outcome, seen) == ({"reason": reason, "errno": code}, asked)
+    assert (fd is not None) == (reason == "acquired")
+    platform.release_exclusive_file_lock(lock, fd)
+
+
+@pytest.mark.parametrize(("step", "error", "winerror", "reason"), [
+    ("os.read", PermissionError(13, "Permission denied"), None, "permission"),
+    ("os.read", PermissionError(13, "Permission denied"), 32, "permission"),
+    ("pid_is_alive", PermissionError(13, "Permission denied"), 5, "permission"),
+    ("pid_is_alive", FileNotFoundError(2, "No such file or directory"), 2, "unknown"),
+    ("file_lock_exclusive_nb", OSError(5, "Input/output error"), None, "kernel_refused"),
+])
+def test_a_failure_after_the_probe_opened_is_reported_as_itself(tmp_path, monkeypatch, step, error, winerror, reason):
+    """A failure inside the open probe is its own answer, whatever its type and even with a failed deletion's WinError:
+    here in reading the file, in judging its dead owner or in taking its kernel lock. The refused create is not repeated
+    over it, and the file stays."""
+    error.winerror = winerror
+    lock, outcome = tmp_path / "queue.lock", {}
+    seen = refuse_creates(monkeypatch, lock, 99, b"pid=424242\n")
+    monkeypatch.setattr(platform, "kernel_file_locks_enforced", lambda path: True)
+    monkeypatch.setattr(f"{platform.__name__}.{step}", Mock(side_effect=error))
+    assert platform.acquire_exclusive_file_lock(lock, timeout_sec=0, owner_aware_stale=True, outcome=outcome) is None
+    assert (outcome, seen) == ({"reason": reason, "errno": error.errno}, ["create"])
+    assert lock.read_bytes() == b"pid=424242\n"
+
+
+@pytest.mark.parametrize(("windows", "timeout", "refusals", "asked", "reason", "code"), [
+    pytest.param(True, 1.5, [], ["create"] * 2, "acquired", None, id="windows-evicted-past-the-deadline"),
+    pytest.param(True, 1.5, [(2, 2)], ["create"], "contention", 2, id="windows-deleted-first-past-the-deadline"),
+    pytest.param(True, 3, [(2, 2)], ["create", "sleep", "create"], "acquired", None, id="windows-deleted-first-polls"),
+    pytest.param(True, 0, [(2, 2)], ["create"], "contention", 2, id="windows-deleted-first"),
+    pytest.param(False, 0, [(2, None)], ["create"], "contention", 2, id="posix-deleted-first",
+                 marks=pytest.mark.skipif(platform.IS_WINDOWS, reason="Windows keeps a file while its probe is open")),
+    pytest.param(True, 0, [(13, 32)], ["create"], "contention", 13, id="windows-open-elsewhere"),
+    pytest.param(True, 0, [(13, 5)], ["create"] * 3, "acquired", None, id="windows-deletion-under-way"),
+    pytest.param(True, 0, [(13, 5)] * 4, ["create"] * 6, "acquired", None, id="windows-evicted-at-the-last-repeat"),
+    pytest.param(True, 0, [(13, 5)] * 99, ["create"] * 5, "permission", 13, id="windows-denied"),
+    pytest.param(True, 0, [(13, None)], ["create"], "permission", 13, id="windows-refused-without-a-winerror"),
+    pytest.param(False, 0, [(13, None)], ["create"], "permission", 13, id="posix-denied"),
+    pytest.param(False, 0, [(5, None)], ["create"], "unknown", 5, id="posix-failed"),
+])
+def test_an_eviction_lost_to_another_reclaimer_is_contention_and_a_denied_one_is_not(
+        tmp_path, monkeypatch, windows, timeout, refusals, asked, reason, code):
+    """Two waiters may judge one dead owner at once (#5385). Only the one whose deletion succeeds creates its own file
+    at once, past its deadline too. The other finds the file open elsewhere (WinError 32) or already gone, which is
+    contention: it polls inside its deadline, and a call that does not wait asks again next time. WinError 5 covers
+    both a deletion under way and a file nobody may delete, so a call that does not wait repeats four times, then
+    reports the denial. Any other refusal, one without a WinError too, is its own answer at once."""
+    lock, outcome = tmp_path / "queue.lock", {}
+    lock.write_bytes(b"pid=424242\n")
+    seen = refuse_creates(monkeypatch, lock, 0, windows=windows)
+    refuse_evictions(monkeypatch, lock, refusals)
+    take = partial(platform.acquire_exclusive_file_lock, lock, timeout_sec=timeout, owner_aware_stale=True,
+                   outcome=outcome)
+    fd = take()
+    assert (outcome, seen) == ({"reason": reason, "errno": code}, asked)
+    if reason == "contention":
+        fd = take()
+    assert (fd is not None) == (reason in ("contention", "acquired"))
+    platform.release_exclusive_file_lock(lock, fd)
+
+
+@pytest.mark.skipif(not platform.IS_WINDOWS, reason="Windows itself refuses these deletions")
+def test_windows_refuses_to_evict_a_stale_lock_open_elsewhere_or_read_only(tmp_path, monkeypatch):
+    """The real refusals behind the cases above: a second descriptor, as another waiter's probe holds one, is
+    contention until it closes; a file nobody may delete is a denial."""
+    lock, outcome = tmp_path / "queue.lock", {}
+    lock.write_bytes(b"pid=424242\n")
+    monkeypatch.setattr(platform, "pid_is_alive", lambda pid: False)
+    take = partial(platform.acquire_exclusive_file_lock, lock, timeout_sec=0, owner_aware_stale=True, outcome=outcome)
+    probe = os.open(str(lock), os.O_RDONLY)
+    try:
+        assert take() is None and outcome == {"reason": "contention", "errno": 13}
+    finally:
+        os.close(probe)
+    lock.chmod(stat.S_IREAD)
+    try:
+        assert take() is None and outcome == {"reason": "permission", "errno": 13}
+    finally:
+        lock.chmod(stat.S_IREAD | stat.S_IWRITE)
+    fd = take(timeout_sec=2)
+    assert fd is not None
+    platform.release_exclusive_file_lock(lock, fd)

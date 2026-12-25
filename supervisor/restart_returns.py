@@ -61,17 +61,53 @@ def read_selected_return_result(read, root, task_id):
         return _retry_return_read(None, task_id, read, root, task_id, strict=True)
 
 
-def retain_selected_binding(read, /, *args) -> bool:
-    """Keep a named row for boot on a read gap; this is custody, never proof of a move."""
-    from ouroboros.store import acquisition_budget
+def update_list_taken() -> bool:
+    """Under Q: this process took its update's list, and nothing handed the work back yet."""
+    from supervisor import restart_retention
 
-    with acquisition_budget(0):  # Teardown holds Q: boot owns the retry, not the stop door.
-        try:
-            return bool(read(*args))
-        except Exception as exc:
-            if not return_read_gap(exc):
-                raise
-            return True
+    return bool(restart_retention._update_returns)
+
+
+def note_update_carrier(meta: dict, slot: Any) -> None:
+    """Under Q: a turn that still awaited its carrier when this update took its list runs in this process: an update
+    that fails hands the turn back only once that process is proved dead."""
+    from supervisor import restart_retention
+
+    for captured in (restart_retention._update_returns.get("rows") or {}).values():
+        if captured["meta"] is meta and captured["proc"] is None:
+            captured["proc"] = slot.proc
+
+
+def its_places_alone(task: dict, root: Any) -> bool:
+    """A correspondent's turn, proved not moved to a Project: nobody in its place could press Resume. A binding that
+    cannot be read now proves nothing, for the caller ends or keeps nothing of what this says."""
+    from ouroboros.presence_carrier import moved_text_turn
+    from ouroboros.task_carrier import execution_kind
+
+    return execution_kind(task) == "presence" and not moved_text_turn(
+        root, str(task.get("id") or task.get("task_id") or ""), task.get("metadata"), unreadable=True)
+
+
+def ends_with_its_place(task: dict, root: Any, named: set) -> bool:
+    """Whether boot leaves a queued correspondent's turn out of the queue: no returning door named it (Quit, a crash,
+    Panic). Its place's recovery then ends it as an unnamed RUNNING one; a hold may have written its row ``scheduled``,
+    which every reader takes for the queue's custody, so that word goes here. An exact pause with its source, a row
+    this server already runs, or one that cannot be read or written, stays."""
+    from ouroboros.task_results import STATUS_INTERRUPTED, STATUS_SCHEDULED, load_task_result, write_task_result
+    from supervisor import queue
+    from supervisor.restart_retention import exact_pause_row
+
+    task_id = str(task.get("id") or "")
+    if task_id in named or task_id in queue.RUNNING or exact_pause_row(task) or not its_places_alone(task, root):
+        return False
+    try:
+        if (load_task_result(pathlib.Path(root), task_id, strict=True) or {}).get("status") == STATUS_SCHEDULED:
+            write_task_result(pathlib.Path(root), task_id, STATUS_INTERRUPTED,
+                              result="The application stopped before this conversation's returned turn could continue.")
+    except Exception:
+        log.warning("Returned turn %s stays queued: its end could not be written", task_id, exc_info=True)
+        return False
+    return True
 
 
 def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:

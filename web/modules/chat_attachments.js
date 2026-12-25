@@ -1,4 +1,5 @@
 import { ownerMessageBubble } from './chat_history_replay.js';
+import { ownerCommand } from './owner_commands.js';
 import { isPanicFrame } from './panic.js';
 // Owner attachments inside the owner's own chat bubble (docs/DESIGN.md "Chat
 // attachments"): one message, attachments above the caption, whole images
@@ -35,15 +36,14 @@ export function attachmentTail(names) {
 
 /**
  * The words a composer frame carries: the owner's text, then the generated tail
- * naming the files for the model. Only the host's exact `/restart` stays exact, as
- * the host matches it (ws.py, server_control): it is still the Restart command,
- * its files ride the same accepted row. Any other words — `/restart …` too — are a
- * message and get the tail.
+ * naming the files for the model. A host command the tail would turn into a message
+ * (`/restart`, `/evolve off`) stays exact: it is still that command, its files ride
+ * the same accepted row. Any other words, `/restart …` too, get the tail, and so
+ * does an Evolution objective.
  */
 export function composerText(text, names) {
-    const words = String(text ?? '');
-    if (words.trim().toLowerCase() === '/restart') return words;
-    return words + (words ? '\n\n' : '') + attachmentTail(names);
+    const words = String(text ?? ''), named = words + (words ? '\n\n' : '') + attachmentTail(names);
+    return ownerCommand(words) && !ownerCommand(named) ? words : named;
 }
 
 /**
@@ -491,8 +491,8 @@ export function resayUnconfirmedSends(feed, retained) {
  * history read after a reload does not show the message saved (`reconcile`) — every
  * such bubble says so and offers "Send again": the SAME frame and id, which the host
  * rejoins if it saved the message after all (never a second message) or accepts now,
- * and "Discard", which forgets only this tab's copy; a selected reply's bubble also offers "Send as new", which
- * returns its words and quote to an empty composer (`compose`) and sends nothing. A saved row marked
+ * and "Discard", which forgets only this tab's copy; a bubble quoting selected words or a letter's part also offers
+ * "Send as new", which returns its words and quote to an empty composer (`compose`) and sends nothing. A saved row marked
  * `ingress_pending` is the running host's, between its append and its dispatch
  * (or echoed before a deferred dispatch): the frame waits for the next fact. A saved row
  * with neither dispatch fact came from a host process that has since ended (a restart came
@@ -644,19 +644,19 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
         return button;
     }
 
-    // Prepares the composer with the owner's own words (a selected reply with its quote) and sends nothing: the saved row
-    // stays as it is, and the owner reads, edits and sends (or does not) from the composer. Short visible words so the
-    // sentence and its actions share one row on a phone; the name stays whole.
+    // Prepares the composer with the owner's own words, and the quote of selected words or of a letter's part, and sends
+    // nothing: the saved row stays as it is, and the owner reads, edits and sends (or does not) from the composer. Short
+    // visible words so the sentence and its actions share one row on a phone; the name stays whole.
     function sendAsNew(bubble, reply, id = '') {
         const words = () => bubble.querySelector('.message')?.textContent || '';
         // Words the composer took are the owner's next message: what the copy still owed its sender goes with them.
         return action('send_as_new', () => {
-            if (compose(words(), reply?.excerpt ? reply : null) === true && id) onGivenUp(id);
+            if (compose(words(), reply?.excerpt || reply?.letter_part ? reply : null) === true && id) onGivenUp(id);
         });
     }
 
-    // The doubt on its bubble, or a pending saved note after a disconnect, gains the two actions; a selected reply, which
-    // left the composer when it was sent, a third that brings its words and quote back.
+    // The doubt on its bubble, or a pending saved note after a disconnect, gains the two actions; a quote of selected
+    // words or of a letter's part, which left the composer when it was sent, a third that brings words and quote back.
     function mark(id, bubble) {
         const entry = frames.get(id);
         if (entry?.deliveryUnknown) return doubtDelivery(bubble, entry.reply?.reply_to, id);
@@ -671,8 +671,8 @@ export function createUnconfirmedSends({ send, root, onDomWrite, showToast, comp
             bubble.insertBefore(note, bubble.querySelector('.msg-time'));
         }
         const { frame, reply } = frames.get(id);
-        // A selected reply can also go back to the composer as words with its quote.
-        const again = frame.reply_excerpt ? reply?.reply_to || { address: frame.reply_to, excerpt: frame.reply_excerpt } : null;
+        const again = frame.reply_to?.letter_part ? reply?.reply_to
+            : frame.reply_excerpt ? reply?.reply_to || { address: frame.reply_to, excerpt: frame.reply_excerpt } : null;
         note.append(action('retry', () => retry(id, note)),
             ...(compose && again ? [sendAsNew(bubble, again, id)] : []),
             action('discard', () => { forget(id); onGivenUp(id); onDomWrite(() => (clearActions(note, bubble), true)); }));

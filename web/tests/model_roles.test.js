@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import '../modules/settings_models.js';
-import { MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTargetOf, modelContextNote,
-    modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
+import { CLAUDE_MAIN_NOTE, MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTargetOf,
+    modelContextNote, modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { configuredApiProviders, routeChoiceGroups } from '../modules/route_editor_primitives.js';
 import { markChosenTiers, modelRoleRows as roleRows, resolveModelRoleAssignments, retainedTierOf, roleBody, setupTiers,
     tierMapKey } from '../modules/model_role_values.js';
@@ -1015,6 +1015,11 @@ test('context note uses the server projection, never catalogue arithmetic', () =
         'Window 1.1M tokens (set in Settings) · 984k usable for input');
     assert.match(modelContextNote({ context_window: 272000, max_context_window: 872000 }), /not known/);
     assert.match(modelContextNote(null), /not known/);
+    // A read that answered and named no window (Claude Code's source publishes none) points at this field; a read
+    // still under way or failed says only that the limit is not known.
+    assert.equal(modelContextNote({ window: { tokens: 0 } }),
+        'Context limit not known for this route. Enter it here and this role sizes its requests by it.');
+    assert.equal(modelContextNote(null), 'Context limit not known for this route.');
 });
 
 test('a window a refusal set says how its number was known, and claims no basis the projection does not name', () => {
@@ -1275,7 +1280,11 @@ async function rolePage(t, slot, settings, { answer = { value: true }, fetched =
     const host = new Stub(); host.id = 'roles'; env.document.body.append(host);
     const seen = { questions: [], endpoints: [], changes: 0 };
     const editor = createModelRolesEditor({ hostId: 'roles', doc: env.document, only: { slot, index: 0 }, store: { snapshot: {}, accountsKnown: true },
-        catalogFetch: async () => { if (fetched.value instanceof Error) throw fetched.value; return fetched.value; }, onChange: () => { seen.changes += 1; },
+        catalogFetch: async (url) => {
+            const value = typeof fetched.value === 'function' ? fetched.value(url) : fetched.value;
+            if (value instanceof Error) throw value;
+            return value;
+        }, onChange: () => { seen.changes += 1; },
         tierStore: { detail, readDetail: async (route) => { seen.endpoints.push(route.model); return readDetail(route); }, subscribe: () => () => {} },
         askUltrafast: async (facts) => { seen.questions.push(facts); return typeof answer.value === 'function' ? answer.value() : answer.value; } });
     t.after(() => editor.destroy());
@@ -1291,6 +1300,34 @@ async function rolePage(t, slot, settings, { answer = { value: true }, fetched =
         account: (id) => set('[data-model-role-account]', id), tier: (value) => set('[data-model-role-processing]', value) };
 }
 const MAIN_ON_CODEX = { OUROBOROS_MODEL: 'claudexor::codex=gpt-6-astra', OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } };
+
+test('the confirmed Claude transport still constrains Main after typing a model whose inventory failed', async (t) => {
+    const read = { items: [], errors: [], model_sources_complete: true,
+        model_sources: [{ id: 'claude', label: 'Claude Code', processingPreferences: [] }] };
+    const urls = [];
+    const page = await rolePage(t, 'main', { OUROBOROS_MODEL: 'openai::fixture' }, { fetched: { value: (url) => {
+        urls.push(url);
+        return url.endsWith('view=sources') ? read : new Error('account inventory unavailable');
+    } } });
+    await page.editor.refreshCatalogs();
+    await page.put('[data-model-role-source]', 'subscription:claude');
+    assert.equal(page.editor.entry().value, '');
+    assert.deepEqual(page.options().map(([value]) => value), ['', 'standard']);
+    const model = page.host.querySelector('[data-model-role-model]');
+    model.disabled = true;  // do not open the native popover in the text-only Settings fixture
+    model.value = 'fixture';
+    await model.fire('input', { target: model });
+    model.disabled = false;
+    await page.settle();
+    assert.ok(urls.includes('/api/model-catalog?source_id=claude'));
+    assert.equal(page.editor.entry().value, 'claudexor::claude=fixture');
+    assert.deepEqual(page.options().map(([value]) => value), ['', 'standard']);
+    await page.tier('fast');
+    assert.equal(page.editor.entry().processing, '', 'an attempted unsupported tier leaves the draft alone');
+    await page.tier('standard');
+    assert.equal(page.editor.entry().processing, 'standard');
+    assert.deepEqual(page.seen.endpoints, [], 'no endpoint is needed for a source-only draft');
+});
 
 test('the role page hides redundant Standard processing without hiding a reset or an inherited override', async (t) => {
     const settings = { OUROBOROS_MODEL: 'zai::example' };
@@ -1709,7 +1746,25 @@ test('a late local list redraws a role held on the local runtime that is not tic
     assert.equal(page.status(), 'Uses the local runtime.');
     local.done({ items: [{ use_local: true, value: 'fixture.gguf', max_context_window: 32768 }], read_state: 'ok' });
     await page.settle();
-    assert.equal(page.status(), 'Uses the local runtime. 33K window.');
+    assert.equal(page.status(), 'Too small for Ouroboros: its context window is 33K, it needs about 45K to start and 80K to work. Uses the local runtime.');
+});
+
+// A newcomer hears it before Start (owner 22.12.2026): under Main alone, only of a window somebody stated, and nothing is
+// forbidden. An unsaved server holds the host's own reading of it, not what its list says of this very model.
+test('Main with a stated window under what Ouroboros needs says so in the warning tone; enough, unknown or another role does not', async (t) => {
+    const model = 'openai-compatible::qwen3-32b';
+    const row = (window) => ({ items: [{ id: 'qwen3-32b', value: model, provider_id: 'openai-compatible', ...(window && { context_window: window }) }],
+        model_sources: [], read_state: 'ok' });
+    for (const [slot, window, warned] of [['main', 32768, 'Too small for Ouroboros: its context window is 33K, it needs about 45K to start and 80K to work. '],
+        ['main', 64000, 'Its context window is 64K. Ouroboros works best from about 80K. '], ['main', 80000, ''], ['main', 0, ''], ['light', 32768, '']]) {
+        const page = await readsPage(t, { [slot === 'main' ? 'OUROBOROS_MODEL' : 'OUROBOROS_MODEL_LIGHT']: model, OPENAI_COMPATIBLE_BASE_URL: 'http://127.0.0.1:1/v1' },
+            { only: false, slots: [slot], responseHold: () => 'This connection is not saved yet.', answer: () => row(window) });
+        const status = page.host.querySelector('[data-model-role-status]');
+        assert.equal(status.dataset.tone, warned ? 'warn' : undefined, `${slot} ${window}`);
+        if (warned) assert.ok(page.status().startsWith(warned), page.status());  // the reason of the colour first, the price after it
+        else assert.ok(!page.status().includes('Ouroboros'), page.status());
+        page.close();
+    }
 });
 
 test('a local fallback shows no subscription account but keeps its saved choice', async (t) => {
@@ -2156,4 +2211,96 @@ test('local follower subpage does not duplicate window text when both inherited 
     });
     const unequalStatus = unequal.host.querySelectorAll('[data-model-role-status]')[1].textContent;
     assert.match(unequalStatus, /33K window/, `unequal inherited window must stay visible, got: ${unequalStatus}`);
+});
+
+// Why a saved subscription choice cannot answer is said under its row: a narrow screen cuts the select's own words.
+const NO_CLAUDE = [{ id: 'codex', label: 'ChatGPT', credentialHarness: 'codex' }];
+
+test('a saved Claude Code the engine does not offer says so and where to look', async (t) => {
+    const page = await readsPage(t, { OUROBOROS_MODEL: 'claudexor::claude=claude-opus-5-6[1m]' }, {
+        answer: (url) => (url.includes('source_id=claude')
+            ? { items: [], model_sources: NO_CLAUDE, errors: [{ provider_id: 'claudexor', source_id: 'claude',
+                code: 'model_source_unavailable', error: 'This engine does not provide the selected model transport.' }] }
+            : { items: [], model_sources: NO_CLAUDE, read_state: 'ok' }) });
+    assert.equal(page.status(), 'This engine does not offer Claude Code. '
+        + 'See Settings › Accounts and keys › Claude Code. Your selection is kept.');
+    assert.equal(page.host.querySelector('[data-model-role-status]').dataset.tone, 'warn');
+});
+
+// Settings › Models › Main on this computer's Claude Code: before Save the page says that its requests go through Claude
+// Code and share the plan's limits, with that page's own conditions (settings_rows.js) folded in place.
+test('Main on Claude Code says whose limits it spends, its conditions folded in place, and only there', async (t) => {
+    const { rowById } = await import('../modules/settings_rows.js');
+    const { meta, more } = rowById('OUROBOROS_CLAUDE_MODEL_SOURCE');
+    assert.match(CLAUDE_MAIN_NOTE, /\bClaude Code\b.*\bshare\b.*\blimits\b/);
+    assert.doesNotMatch(CLAUDE_MAIN_NOTE, /\b(?:offers?|available|ready|connected)\b/i, 'no claim about the engine now');
+    const claude = 'claudexor::claude=claude-opus-5-6[1m]';
+    const offered = { items: [], model_sources: [...NO_CLAUDE, { id: 'claude', label: 'Claude', credentialHarness: 'claude' }], read_state: 'ok' };
+    const refused = (url) => (url.includes('source_id=claude')
+        ? { items: [], model_sources: NO_CLAUDE, errors: [{ source_id: 'claude', code: 'model_source_unavailable', error: 'not provided' }] }
+        : { items: [], model_sources: NO_CLAUDE, read_state: 'ok' });
+    const mainPage = (settings, answer = () => offered) => readsPage(t, settings, { mainNote: true, answer });
+    const note = (page) => page.host.querySelector('[data-model-claude-note]');
+    // The fixture keeps text as written in the markup, entities included.
+    const words = (node) => node.textContent.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+
+    // Reading the conditions is in place: a later read keeps the open fold and the typed model, and saves nothing.
+    const draft = await mainPage({ OUROBOROS_MODEL: claude });
+    const fold = note(draft).querySelector('details');
+    assert.ok(!fold.open, 'folded until asked');
+    assert.match(words(note(draft).querySelector('span')), /With Usage credits on, .*cost extra\. Check Settings › Usage on claude\.ai/);
+    fold.open = true;
+    const field = draft.host.querySelector('[data-model-role-model]');
+    field.disabled = true;  // no layout in this stub: a disabled field never opens the chooser's popup, the editor still reads it
+    field.value = 'claude-typed';
+    await field.fire('input', { target: field });
+    const changes = draft.changes();
+    await draft.editor.refreshCatalogs();
+    await draft.settle();
+    assert.equal(note(draft).querySelector('details'), fold);
+    assert.deepEqual([fold.open, field.value, draft.changes()], [true, 'claude-typed', changes]);
+
+    // Chosen on the page from another subscription, and left again for a key.
+    const picking = await mainPage({ OUROBOROS_MODEL: 'claudexor::codex=gpt-test' });
+    const choose = async (value) => {
+        const source = picking.host.querySelector('[data-model-role-source]');
+        source.value = value;
+        await source.fire('change', { target: source });
+        await picking.settle();
+        return note(picking).hidden;
+    };
+    assert.deepEqual([note(picking).hidden, await choose('subscription:claude'), await choose('api:anthropic')], [true, false, true]);
+
+    // The saved choice's route, so it stands while the list is not read or the engine refuses the source.
+    for (const answer of [() => new Error('engine offline'), refused]) {
+        const page = await mainPage({ OUROBOROS_MODEL: claude }, answer);
+        assert.match(page.status(), /could not be read|does not offer Claude Code/);
+        assert.equal(note(page).hidden, false);
+        const said = words(note(page));
+        assert.ok(said.startsWith(CLAUDE_MAIN_NOTE), said);
+        assert.match(said, /Accounts and keys › Claude Code/, 'where its conditions live');
+        for (const part of [meta, ...more.split('\n\n')]) assert.ok(said.includes(part), part);
+    }
+
+    // A key's Claude, another subscription, Claude Code on another computer and the local runtime say nothing of it.
+    for (const [route, extra] of [['anthropic::claude-opus-5-6', { ANTHROPIC_API_KEY: 'k' }], ['claudexor::codex=gpt-test', {}],
+        ['claudexor@vps::claude=claude-opus-5-6', {}], [claude, { USE_LOCAL_MAIN: true }]]) {
+        const page = await mainPage({ OUROBOROS_MODEL: route, ...extra });
+        assert.deepEqual([note(page).hidden, note(page).textContent], [true, ''], route);
+    }
+    // Another role's page draws no such line, nor does a host without Settings' Main note (setup's list, the wait card).
+    const light = await readsPage(t, { OUROBOROS_MODEL: 'openai::m', OUROBOROS_MODEL_LIGHT: claude },
+        { slot: 'light', mainNote: true, answer: () => offered });
+    const setup = await readsPage(t, { OUROBOROS_MODEL: claude }, { only: false, slots: ['main'], answer: () => offered });
+    assert.deepEqual([note(light), note(setup)], [null, null]);
+});
+
+test('a saved account that no model source can use says so', async (t) => {
+    const account = { profile: { harness_id: 'codex', profile_id: 'work-key', display_name: 'Work key',
+        credential_kind: 'api_key', enabled: true } };
+    const page = await readsPage(t, { OUROBOROS_MODEL: 'claudexor::codex=gpt-test', OUROBOROS_MODEL_ACCOUNTS: { main: 'work-key' } }, {
+        store: { snapshot: { profiles: { profiles: [account] } }, accountsKnown: true },
+        answer: () => ({ items: [], model_sources: NO_CLAUDE, read_state: 'ok' }) });
+    assert.equal(page.status(), 'Work key is not signed in through Claudexor, so a model cannot use it. Choose another account.');
+    assert.equal(page.host.querySelector('[data-model-role-status]').dataset.tone, 'warn');
 });

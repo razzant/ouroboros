@@ -61,7 +61,8 @@ def presence(root, monkeypatch, consumer):
     monkeypatch.setattr(loop, "_run_cross_model_fallback_chain", _no_chain)
     monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline",
                         lambda *a, **k: not k.get("wake_check", lambda: False)())
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60 if consumer.recover else 0)
+    # No recovery: the owner's deadline leaves the wait no window for another request.
+    monkeypatch.setattr(loop_transport, "dispatch_window", lambda _deadline: None if consumer.recover else 0.0)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
                         lambda *_a, **_kw: {"kind": "upstream_http", "status_code": 200})
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)

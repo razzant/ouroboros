@@ -2,9 +2,10 @@
 
 A window's source and date, reserve, disagreement and retired history are shared by facts rows, Settings and size
 failures (``window_projection``); a size failure names its round's own refused request (``remember_size_refusal``).
-An integrating start's facts row also names the gate's shortest telling by kind (``start_facts``), its draw kept on
-the captured core. The view's largest parts by producer kind and its largest single part are the facts row's, the size
-terminal's and the native room fact's one set of named sizes (``largest_parts``), said by ``largest_parts_text``."""
+An integrating start's facts row also names the gate's shortest telling by kind and its heaviest rooms (``start_facts``),
+from one draw kept on the captured core (``gate_ledger``), which an inspection's table of rooms reads too. The view's
+largest parts by producer kind and its largest single part are the facts row's, the size terminal's and the native room
+fact's one set of named sizes (``largest_parts``), said by ``largest_parts_text``."""
 from __future__ import annotations
 
 import pathlib
@@ -235,7 +236,7 @@ def memory_facts(plan, mode, messages=(), *, reference=None):
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
     # Price the clean-start waiting vocabulary, not a census of the owner's open work.
     waiting = snapshot.waiting if reference is None else measure_waiting((), {}, drafts=())
-    line += (resident_fact(core, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
+    line += (resident_fact(core, snapshot, receipt) + (f"; reduced forms: {shown}" if shown else "")
              + held_heads_fact(core, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
              + waiting_text(waiting))
     return _unseen(line, messages)
@@ -303,12 +304,8 @@ def _resident_text(snapshot, level):
     elif spec.marks != "none":
         sizes.append("my marks none")
     if spec.story:
-        told: Dict[str, List[Dict[str, Any]]] = {}
-        for entry in snapshot.story:
-            if entry.get("told_by"):
-                told.setdefault(entry["told_by"], []).append(entry)
-        accounts = [entry for entry in snapshot.story if entry.get("kind") == "account" and not entry.get("told_by")]
-        chars = sum(mv.json_chars("\n".join(mv._page_lines(entry) + mv._told_lines(entry["id"], told))) for entry in accounts)
+        told, _retold, accounts, *_rest = mv.standing_story(snapshot)
+        chars = sum(mv.json_chars("\n".join(mv.account_run(entry, mv.story_record_form(entry, (), gone.get("F5l", ())), told))) for entry in accounts)
         sizes.append(f"my selected accounts {floor.tokens_of(chars):,} ({len(accounts)})" if accounts else "my selected accounts none")
     room = snapshot.room if spec.room_page or spec.room_lanes or spec.origin_words else None
     if room:
@@ -458,7 +455,7 @@ def low_start_episode(root, plan, mode, task_id, send):
         return {**opened, key: {"since": utc_now_iso(), "task": task_id, "levels": levels or _work_room_levels(plan),
                                 "room": place}}
     if line or held:
-        update_json_locked(pathlib.Path(root) / "state" / LOW_START_EPISODE, periods)
+        update_json_locked(pathlib.Path(root) / "state" / LOW_START_EPISODE, periods, strict_existing_dict=False)
 
 
 def size_refusal_cause(usage):
@@ -638,7 +635,7 @@ def request_window_fact(usage, *, overflow=False, round_idx=None, earlier_only=F
                 route = f" Route: {skip['route']}." if skip["route"] != size.get("model") else ""
                 lines.append(f"{label} was not sent: {_refused_request_text(size)}{route}")
             else:
-                lines.append(f"Alternative {skip['route']} was not sent: {skip['words']}")
+                lines.append(f"Alternative {skip['route']} {skip.get('ended') or 'was not sent: ' + skip['words']}")
     elif slot is not None and unsent:  # an older checkpoint carried only the last sizing observation
         lines.append("The last alternative was not sent: " + _refused_request_text(slot))
     elif slot is not None and not own:
@@ -797,19 +794,21 @@ def window_fact(plan, reserve, *, record=None):
     return window_projection(record if record is not None else row_window(plan, reserve), under_way=True)["text"]
 
 
-# --- the gate's shortest telling by kind ---------------------------------------------------------
+# --- the gate's shortest telling by kind and by room ---------------------------------------------
 
-_STORY = {"account": "accounts", "teller": "accounts", "told_records": "accounts", "story_status": "story headings",
+_STORY = {"account": "accounts", "story_status": "story headings",
           "account_status": "story headings", "framing": "story headings", "unavailable": "story headings"}
 _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lines", "task_facts": "task fact lines",
          "project_words": "my human's words in this room", "origin": "my human's words that started this work",
          "note": "my notes", "notes": "my notes", "room_record": "this room's records", "told_records": "this room's records",
          "room_rows": "this room's rows by count", "conversation_gist": "far works' gists"}
 _PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks"}
+_RECORDS = {"story_record", "story_quotes", "account", "legacy", "room_record", "note", "conversation_note"}
+ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "
+               "memory_read(room_id='…', members=true) lists a room's records and its untold rows as exact runs")
 
 
-def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int,
-                  chars: Optional[Tuple[Dict[str, int], Dict[str, int]]] = None) -> List[List[Any]]:
+def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int, chars: Optional[Tuple[Any, ...]] = None) -> List[List[Any]]:
     """The gate's shortest telling (``memory_floor.telling_level``) by kind, its ``telling`` tokens split per block by
     cumulative characters (``kind_chars``, or ``chars`` already read from it): the story block's ``tokens_of`` over its
     kinds, the room block's over its kinds, and what the gate's figure adds beyond them (its floor note) named as such.
@@ -818,7 +817,7 @@ def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int,
         chars = kind_chars(snapshot)
     if chars is None or not snapshot.active or not telling:
         return []
-    story, room = chars
+    story, room, _rooms = chars
     story_tokens, room_tokens = floor.tokens_of(sum(story.values())), floor.tokens_of(sum(room.values()))
     total: Dict[str, int] = {}
     for kinds, tokens in ((story, story_tokens), (room, room_tokens),
@@ -828,10 +827,11 @@ def telling_parts(snapshot: mv.MemoryViewSnapshot, telling: int,
     return [[kind, tokens] for kind, tokens in sorted(total.items(), key=lambda item: (-item[1], item[0])) if tokens]
 
 
-def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tuple[Dict[str, int], Dict[str, int]]]:
-    """``(story, room)``: each block's JSON characters at the telling level by kind, read from the renderer's own exact
-    parts (one draw of that level); each part is named once, a joining blank line goes with the part it follows, and
-    each block's kinds sum to that block's characters. None where the parts do not cover the drawn text."""
+def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tuple[Dict[str, int], Dict[str, int], List[Any]]]:
+    """``(story, room, rooms)``: each block's JSON characters at the telling level by kind, read from the renderer's own
+    exact parts (one draw of that level); each part is named once, a joining blank line goes with the part it follows, and
+    each block's kinds sum to that block's characters. ``rooms`` is the same ledger by the room each part stands for
+    (``_part_room``), as ``_room_rows`` tells it. None where the parts do not cover the drawn text."""
     from ouroboros.context_timing import counted
     from ouroboros.memory_form_facts import memory_composition
 
@@ -841,17 +841,74 @@ def kind_chars(snapshot: mv.MemoryViewSnapshot, key: Any = None) -> Optional[Tup
         blocks = memory_composition(snapshot, level)["blocks"]
     except ValueError:  # the parts do not cover the renderer's text: no itemized measure, never a guessed one
         return None
-    story: Dict[str, int] = {}
-    for row in blocks["story"]["parts"]:
-        kind = _story_kind(row)
-        story[kind] = story.get(kind, 0) + row["json_chars"]
-    room: Dict[str, int] = {}
-    pieces, last = blocks["room"]["pieces"], "this room's headings and facts"
-    for row in blocks["room"]["parts"]:
-        if row["kind"] != "separator":
-            last = _room_kind(row, pieces[row["piece"]])
-        room[last] = room.get(last, 0) + row["json_chars"]
-    return story, room
+    ledger, records = ({}, {}), {}  # each block's characters by kind and room; each room's heaviest standing record
+    gaps = {entry["id"] for entry in (*snapshot.story, *(snapshot.room or {}).get("legacy", ())) if entry.get("gap")}
+    for kinds, block, last in zip(ledger, (blocks["story"], blocks["room"]), ("", "this room's headings and facts")):
+        for row in block["parts"]:
+            home, sources = None, row.get("sources") or ()
+            if row["kind"] != "separator":
+                piece = block["pieces"][row["piece"]]
+                last = _story_kind(row) if block is blocks["story"] else _room_kind(row, piece)
+                home = _part_room(row, piece, snapshot)
+            if (row["kind"] in _RECORDS and len(sources) == 1 and sources[0]["id"] not in gaps
+                    and row["json_chars"] > records.get(home, (0,))[0]):
+                records[home] = row["json_chars"], sources[0]
+            homes = kinds.setdefault(last, {})
+            homes[home] = homes.get(home, 0) + row["json_chars"]
+    story, room = ({kind: sum(homes.values()) for kind, homes in kinds.items()} for kinds in ledger)
+    return story, room, _room_rows(snapshot, ledger, records)
+
+
+def _part_room(row: Mapping[str, Any], piece: Any, snapshot: mv.MemoryViewSnapshot) -> Optional[str]:
+    """The one room a drawn part stands for: this room for the parts of its page, else the room its sources name, or the
+    only room of the conversation it lies in. None where several rooms or none own it."""
+    if piece[0] in _PIECES or not row["sources"]:
+        return None
+    if piece[0] == "room":
+        return str(snapshot.room["room_id"])
+    named = {str(room["room_id"]) for source in row["sources"] for room in source.get("rooms") or (source,)
+             if room.get("room_id") is not None}
+    named = named or {str(room["room_id"]) for group in snapshot.conversations if [group["key"]] == piece[2:3] for room in group["rooms"]}
+    return named.pop() if len(named) == 1 else None
+
+
+def _room_rows(snapshot: mv.MemoryViewSnapshot, ledger: Any, records: Mapping[Any, Any]) -> List[Dict[str, Any]]:
+    """The ledger by room, the heaviest first and last what no one room owns, in tokens split as the kinds are: the rooms
+    of a kind sum to that kind, all rows to the two blocks (``ROOMS_BASIS``). A room names its heaviest standing record
+    with its reader."""
+    names = {str(entry["room_id"]): entry["label"] for entry in snapshot.story
+             if entry["kind"] != "account" and entry.get("scope") != "across"}
+    names |= {str(room["room_id"]): room["label"] for room in (*([snapshot.room] if snapshot.room else ()), *(
+        room for group in snapshot.conversations for room in group["rooms"]))}
+    held: Dict[Any, Dict[str, int]] = {}  # from the ledger alone: a room nothing stands for is no row
+    for kinds in ledger:
+        sizes = {kind: sum(homes.values()) for kind, homes in kinds.items()}
+        for kind, tokens in _split(sizes, floor.tokens_of(sum(sizes.values()))):
+            for home, share in _split(kinds[kind], tokens):
+                held.setdefault(home, {})[kind] = held.get(home, {}).get(kind, 0) + share
+    rows = []
+    for home, kinds in held.items():
+        name, own = names.get(home, "room"), f"[chat_id={home}]"
+        row = {"room_id": home, "label": "not one room's" if home is None else name if own in name or home == mv.LEGACY_ROOM_ID
+               else f"{name} {own}",
+               "estimated_tokens": sum(kinds.values()), "kinds": {kind: tokens for kind, tokens in kinds.items() if tokens}}
+        if home in records:
+            chars, source = records[home]
+            row["heaviest_record"] = {"id": source["id"], "estimated_tokens": floor.tokens_of(chars),
+                                      "read": source.get("read") or source.get("navigation")}
+        rows.append(row)
+    return sorted(rows, key=lambda row: (row["room_id"] is None, -row["estimated_tokens"], str(row["room_id"])))
+
+
+def heaviest_rooms(rows: Iterable[Mapping[str, Any]]) -> str:
+    """The three heaviest rooms of ``_room_rows`` in words, the first with the way into its heaviest record."""
+    said: List[str] = []
+    for row in [row for row in rows if row["room_id"] is not None][:3]:
+        his, record = sum(n for kind, n in row["kinds"].items() if kind.startswith("my human's words")), row.get("heaviest_record")
+        facts = ([f"my human's words {his:,}"] if his else []) + ([
+            f"heaviest record {record['estimated_tokens']:,}: memory_read(node_id='{record['id']}')"] if record and not said else [])
+        said.append(f"{row['label']} {row['estimated_tokens']:,}" + (f" ({'; '.join(facts)})" if facts else ""))
+    return ", ".join(said)
 
 
 def _story_kind(row: Mapping[str, Any]) -> str:
@@ -876,6 +933,8 @@ def _room_kind(row: Mapping[str, Any], key: Any) -> str:
                     "my human's words in this room" if any(s.get("owner_side") for s in sources) else
                     "reactions in this room" if sources and all(s.get("kind") == "place_fact" for s in sources)
                     else "words here not recorded as mine or my human's")
+        if row["kind"] == "project_words" and not any(s.get("address") for s in sources):  # a gap's notice, no row of theirs
+            return "this room's headings and facts"
         if row["kind"] == "task_fact":  # a work's line whole: its telling stands here, no reply of it in this room
             return "works with a gist but no reply here" if row["form"] == "whole" and any(
                 s.get("gist_source") for s in sources) else "task fact lines"
@@ -898,22 +957,31 @@ def _split(chars: Mapping[str, int], tokens: int) -> List[Tuple[str, int]]:
 
 # --- once per start ------------------------------------------------------------------------------
 
+def gate_ledger(core: Any, snapshot: mv.MemoryViewSnapshot) -> Optional[Tuple[Any, ...]]:
+    """``kind_chars`` of a captured core's view, one draw a core: it depends on the captured view alone and is kept beside
+    the core's fields, so a plan rebound over that core and an inspection reuse it and another core never sees it. None
+    where memory is not active or the draw failed, which is remembered for this core, not retried at every reader."""
+    held = vars(core).setdefault("_start_facts", {}) if hasattr(core, "__dict__") else {}
+    if "chars" not in held:
+        held["chars"] = None
+        try:
+            held["chars"] = kind_chars(snapshot, id(snapshot)) if snapshot.active else None
+        except Exception:  # one segment of its readers: its failure drops it alone
+            pass
+    return held["chars"]
+
+
 def start_facts(plan: Any, snapshot: mv.MemoryViewSnapshot, receipt: Mapping[str, Any]) -> str:
-    """The composition of the gate's shortest telling by kind where this projection's Max room fact priced a telling,
-    else "". The telling level's characters by kind (one draw) depend on the captured view alone and are kept on the
-    plan's captured core, so a plan rebound over that core reuses them and another core never sees them; the telling's
-    tokens are read from this projection's fact every time. A failure drops the composition, never the facts row."""
-    core = plan.core
-    held = vars(core).setdefault("_start_facts", {}) if hasattr(core, "__dict__") else {}  # beside the core's fields
+    """The composition of the gate's shortest telling by kind, then its heaviest rooms, where this projection's Max room
+    fact priced a telling, else "". The telling's tokens are read from this projection's fact every time. A failure drops
+    the composition, never the facts row."""
     fact = receipt.get("max_room") if isinstance(receipt.get("max_room"), Mapping) else {}
     try:
-        if not fact.get("telling") or not snapshot.active:
+        if not fact.get("telling") or not (chars := gate_ledger(plan.core, snapshot)):
             return ""
-        if "chars" not in held:
-            held["chars"] = None  # a draw that fails is remembered for this core, not retried at every facts row
-            held["chars"] = kind_chars(snapshot, id(snapshot))
-        return ", ".join(f"{kind} {int(tokens):,}" for kind, tokens in
-                         telling_parts(snapshot, int(fact["telling"]), held["chars"])) if held["chars"] else ""
+        kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in telling_parts(snapshot, int(fact["telling"]), chars))
+        rooms = heaviest_rooms(chars[2])
+        return kinds + (f"; by room: {rooms}; every room: compact_context(inspect=true)" if rooms else "")
     except Exception:  # the composition is a segment of the facts row: its failure drops it alone
         return ""
 

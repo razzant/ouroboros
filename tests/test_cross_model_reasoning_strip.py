@@ -528,8 +528,8 @@ def test_openai_compatible_preserves_string_reasoning_content_including_empty_an
         if keep:
             assert msg["reasoning_content"] == raw_val
 
-    # Other direct lanes keep dropping reasoning_content on receive.
-    for other_provider in ("cloudru", "zai", "openai"):
+    # Other direct lanes keep dropping reasoning_content on receive (direct Z.ai keeps it: test_zai_provider).
+    for other_provider in ("cloudru", "openai"):
         resp_dict = {
             "id": "chatcmpl-c2",
             "choices": [{"message": {"role": "assistant", "content": "ok", "reasoning_content": "thought"}}],

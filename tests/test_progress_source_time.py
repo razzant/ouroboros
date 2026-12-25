@@ -200,13 +200,18 @@ def test_a_finished_tool_or_review_lease_closes_into_its_frame_s_own_date():
     assert meta["last_progress_at"] == 3_500.0 and "active_operation_leases" not in meta
 
 
-def test_a_pooled_task_s_usage_and_progress_carry_the_producer_clock_and_attempt(monkeypatch):
-    from supervisor.log_addressing import task_event_queue
+def _task_endpoint(monkeypatch, bus, task):
+    from supervisor import log_addressing
 
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+    return log_addressing.task_event_queue(bus, task)
+
+
+def test_a_pooled_task_s_usage_and_progress_carry_the_producer_clock_and_attempt(monkeypatch):
     monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: _iso(3_000.0))
     captured = []
-    endpoint = task_event_queue(SimpleNamespace(put=captured.append, put_nowait=captured.append),
-                                {"id": "t1", "chat_id": 7, "_attempt": 4})
+    endpoint = _task_endpoint(monkeypatch, SimpleNamespace(put=captured.append, put_nowait=captured.append),
+                              {"id": "t1", "chat_id": 7, "_attempt": 4})
     endpoint.put_nowait({"type": "llm_usage", "task_id": "t1", "usage": {}})
     assert (captured[-1]["ts"], captured[-1]["task_attempt"]) == (_iso(3_000.0), 4)
     endpoint.put_nowait({"type": "llm_usage", "task_id": "t1", "ts": 0, "task_attempt": 9, "usage": {}})
@@ -249,12 +254,10 @@ def test_a_heartbeat_of_another_attempt_is_not_this_attempt_s_life():
 
 
 def test_the_worker_s_beat_names_the_attempt_of_its_task_at_put(monkeypatch):
-    from supervisor.log_addressing import task_event_queue
-
     monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: _iso(3_000.0))
     captured = []
-    endpoint = task_event_queue(SimpleNamespace(put=captured.append, put_nowait=captured.append),
-                               {"id": "t1", "chat_id": 7, "_attempt": 3})
+    endpoint = _task_endpoint(monkeypatch, SimpleNamespace(put=captured.append, put_nowait=captured.append),
+                              {"id": "t1", "chat_id": 7, "_attempt": 3})
     endpoint.put_nowait({"type": "task_heartbeat", "task_id": "t1", "phase": "running", "ts": _iso(1_500.0)})
     endpoint.put_nowait({"type": "cognitive_operation", "task_id": "t1", "operation_id": "op", "phase": "finished",
                          "kind": "tool", "task_attempt": 3})
@@ -321,6 +324,125 @@ def test_one_clock_tick_reaches_the_bus_the_live_frame_and_restart(micros, tmp_p
         assert note_progress({"ts": (iso + dt.timedelta(microseconds=1)).isoformat()}, fresh) is None
         assert note_progress({"ts": stamp}, fresh, now=epoch) is None
         assert note_progress({"ts": stamp}, fresh, clock=lambda: epoch) is None
+
+
+def _first_beat(nanos, tmp_path, monkeypatch, *, bound_after=0):
+    """A pooled attempt on one coarse clock: its dispatch and the agent's own first beat read the same tick, and the
+    row is bound ``bound_after`` ns later. The agent's ISO clock reads that tick too, cut to whole microseconds."""
+    from ouroboros import agent as agent_module
+    from ouroboros import deadline_utils
+    from supervisor import conversation_lane, event_observation, queue, worker_assignment, workers
+
+    epoch = 1_797_600_000
+    clock = SimpleNamespace(ns=epoch * 10**9 + nanos)
+
+    def seconds():
+        return float(clock.ns) / 1e9
+
+    def iso():
+        whole = dt.datetime.fromtimestamp(epoch, dt.timezone.utc)
+        return (whole + dt.timedelta(microseconds=clock.ns // 1000 - epoch * 10**6)).isoformat()
+
+    monkeypatch.setattr(time, "time_ns", lambda: clock.ns)
+    monkeypatch.setattr(time, "time", seconds)
+    monkeypatch.setattr(deadline_utils, "_SYSTEM_TIME", seconds)  # still the system clock, with its two readings
+    monkeypatch.setattr(agent_module, "utc_now_iso", iso)
+    # The plain size Windows and Linux beats carry; macOS sizes are read by their own monotonic time.
+    monkeypatch.setattr(conversation_lane, "beat_rss", lambda generation: {"rss_bytes": 42, "rss_measure": "current"})
+    monkeypatch.setattr(queue, "PENDING", [])
+    monkeypatch.setattr(workers, "PENDING", [])
+    monkeypatch.setattr(workers, "RUNNING", {})
+    costs, frames = [], []
+    monkeypatch.setattr(events_worker_reports.LIVE_ROOT_COSTS, "fields",
+                        lambda root, task_id, task, event: costs.append(task_id) or {})
+
+    task = {"id": "t1", "type": "task", "root_task_id": "t1", "_attempt": 2, "_execution_dispatched_at": time.time()}
+    bus, slot = event_observation.ObservedEventQueue(), SimpleNamespace(wid=1)
+    agent = object.__new__(agent_module.OuroborosAgent)
+    agent._current_task_id, agent._current_task_metadata = "t1", {}
+    agent._event_queue = _task_endpoint(monkeypatch, bus, task)
+    agent._emit_task_heartbeat("t1", "start")
+    clock.ns += bound_after
+    worker_assignment._bind_running(SimpleNamespace(persist_queue_snapshot=lambda **_: None), task, slot)
+    ctx = SimpleNamespace(RUNNING=workers.RUNNING, WORKERS={1: slot}, EVENT_Q=bus, DRIVE_ROOT=tmp_path,
+                          bridge=SimpleNamespace(push_log=frames.append))
+
+    def serve():
+        for event, *_ in bus.drain_telemetry(8):
+            events_worker_reports._handle_task_heartbeat(event, ctx)
+
+    return SimpleNamespace(clock=clock, iso=iso, agent=agent, bus=bus, slot=slot, ctx=ctx, meta=workers.RUNNING["t1"],
+                           costs=costs, frames=frames, serve=serve)
+
+
+@pytest.mark.parametrize(("nanos", "shown", "iso_is_earlier"), [
+    (19_000, 19, False), (23_000, 23, True), (9_900, 10, True), (22_999, 23, True),
+], ids=["iso-ahead", "whole-microsecond", "fraction", "just-below-a-microsecond"])
+def test_a_beat_of_the_start_s_own_tick_is_served_and_counts_for_restart(
+        nanos, shown, iso_is_earlier, tmp_path, monkeypatch):
+    from ouroboros import server_restart
+
+    run = _first_beat(nanos, tmp_path, monkeypatch)
+    started = run.meta["started_at"]
+    assert (dt.datetime.fromisoformat(run.iso()).timestamp() < started) is iso_is_earlier
+    run.meta["last_heartbeat_at"] = started - 5_000  # the bind's own fresh mark would answer Restart for the beat
+    live = [server_restart._live_running_task_ids(run.ctx)]  # queued
+    taken = run.bus.drain_telemetry(8)
+    live.append(server_restart._live_running_task_ids(run.ctx))  # taken by the consumer, not served yet
+    for event, *_ in taken:
+        events_worker_reports._handle_task_heartbeat(event, run.ctx)
+    assert run.bus.drain_telemetry(8) == run.bus.pending_heartbeats() == []
+    live.append(server_restart._live_running_task_ids(run.ctx))  # only the mark the beat left
+    shown_at = f"2026-12-18T13:20:00.{shown:06d}+00:00"
+    assert (live, [(frame["phase"], frame["ts"]) for frame in run.frames]) == ([["t1"]] * 3, [("start", shown_at)])
+    assert run.costs == ["t1"] and run.meta["last_progress_at"] == started
+
+
+@pytest.mark.parametrize("stray", ["older-attempt", "nearest-number-below-the-start", "iso-of-the-tick-without-attempt",
+                                   "future", "clock-behind-the-start-without-attempt"])
+def test_the_start_s_tick_admits_no_other_beat(stray, tmp_path, monkeypatch):
+    from ouroboros import server_restart
+
+    run = _first_beat(23_000, tmp_path, monkeypatch)
+    [(own, *_)] = run.bus.drain_telemetry(8)
+    assert run.bus.drain_telemetry(8) == []  # the attempt's own beat is out of the way, unserved
+    started = run.meta["started_at"]
+    if stray == "clock-behind-the-start-without-attempt":
+        run.clock.ns -= 10 * 10**9
+    changed = {"older-attempt": {"task_attempt": 1},
+               "nearest-number-below-the-start": {"ts": math.nextafter(started, 0)},
+               "iso-of-the-tick-without-attempt": {"ts": run.iso(), "task_attempt": None},
+               "future": {"ts": math.nextafter(started, math.inf)},
+               "clock-behind-the-start-without-attempt": {"ts": time.time(), "task_attempt": None}}[stray]
+    run.meta["last_heartbeat_at"] = started - 5_000
+    before = dict(run.meta)
+    run.bus.put_nowait({**own, "ts": started, **changed})
+    assert server_restart._live_running_task_ids(run.ctx) == []
+    run.serve()
+    assert run.frames == run.costs == [] and run.meta == before and not hasattr(run.slot, "rss")
+
+
+@pytest.mark.parametrize(("nanos", "bound_after"), [(19_000, 0), (23_000, 0), (23_000, 2 * 10**9)],
+                         ids=["bound-on-the-tick-iso-ahead", "bound-on-the-tick", "bound-later"])
+def test_the_row_s_phase_and_a_plain_size_wait_for_a_beat_newer_than_the_bind(
+        nanos, bound_after, tmp_path, monkeypatch):
+    """The bind marks the row alive itself. A first beat no later than that mark is shown live with its own phase and
+    send time, and leaves the row's phase and, off macOS, the worker's size to the next beat; no beat dates progress."""
+    run = _first_beat(nanos, tmp_path, monkeypatch, bound_after=bound_after)
+    bound = time.time()
+
+    def row():
+        return ([frame["phase"] for frame in run.frames], run.meta["last_heartbeat_at"],
+                run.meta.get("heartbeat_phase"), getattr(run.slot, "rss", {}).get("rss_bytes"),
+                run.meta["last_progress_at"])
+
+    run.serve()
+    assert row() == (["start"], bound, None, None, bound)
+    assert run.frames[0]["ts"] == f"2026-12-18T13:20:00.{nanos // 1000:06d}+00:00"  # the tick it was sent on
+    run.clock.ns += 30 * 10**9
+    run.agent._emit_task_heartbeat("t1", "running")
+    run.serve()
+    assert row() == (["start", "running"], time.time(), "running", 42, bound)
 
 
 def test_restart_counts_a_worker_whose_fresh_beat_is_still_queued_and_no_one_else():

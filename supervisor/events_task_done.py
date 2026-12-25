@@ -25,7 +25,8 @@ from ouroboros.project_completion_facts import recorded_task_name
 from ouroboros.project_naming import summary_name_word
 from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
 from ouroboros.task_carrier import admitted_opening
-from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
+from ouroboros.delivery_facts import silence_facts
+from ouroboros.task_finalization import schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -102,13 +103,14 @@ def _finished_with_warnings(
 def _completed_lifecycle_display(
     task_done_event: Dict[str, Any], result: Dict[str, Any] | None = None,
 ) -> str | None:
-    """The verb for a `completed` lifecycle whose OUTCOME is not clean.
+    """The verb for a `completed` or `failed` lifecycle whose OUTCOME says another word.
 
     #1087: the card and Telegram fold the axes into one phase; the chat line
     must speak the same word. A completed lifecycle can still end `error` (a
-    failed review, objective or artifacts), and `_finished_with_warnings`
-    deliberately answers False for that phase — so answering only "warnings"
-    let such a child read "✅ … completed". Returns None for a clean outcome.
+    failed review or objective), and a failed one mostly was cut off, which
+    reads Stopped, or had delivered its answer before the cut, which reads
+    Done; `_finished_with_warnings` deliberately answers False for all three.
+    Returns None where the lifecycle's own word stands.
     Lifecycle-keyed fields (`subagent_event`, progress_meta `status`) are never
     touched: only what the human line SAYS follows the phase.
     """
@@ -122,7 +124,7 @@ def _completed_lifecycle_display(
         return "stopped"
     if _finished_with_warnings(task_done_event, record):
         return "finished with warnings"
-    return None
+    return "completed" if (record.get("status") or task_done_event.get("status")) == STATUS_FAILED else None
 
 
 def _terminal_cost_lineage(task_id: str, task: dict, result: dict, evt: dict) -> dict:
@@ -662,7 +664,7 @@ def _finish_task_done_dispatch(
                 STATUS_INTERRUPTED: (STATUS_INTERRUPTED, STATUS_INTERRUPTED),
             }.get(status)
             subagent_event, verb = status_display or (status or "done", status or "finished")
-            if status == STATUS_COMPLETED:
+            if status in {STATUS_COMPLETED, STATUS_FAILED}:
                 # The verb only: `subagent_event` and progress_meta `status` stay the
                 # lifecycle values every card and Telegram consumer keys on.
                 verb = _completed_lifecycle_display(task_done_event, effective_result) or verb
@@ -768,7 +770,11 @@ def _finish_task_done_dispatch(
                 foreground_notice = notice
 
     from ouroboros.obligations import drive_finished
-    drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
+
+    try:  # a receipt, not the ending: one the held store refuses stays owed to the next start, never the worker's slot
+        drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
+    except Exception:
+        log.warning("The drive receipt of %s stays for the next start", task_id, exc_info=True)
     from ouroboros.model_wait import record_execution_close
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.terminal_time import terminal_time_fact
@@ -1063,7 +1069,7 @@ def _resolve_lifecycle_fault(
         **{key: stored[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if stored.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(stored)),
-        "quiet_effective": quiet_finish(stored),
+        **silence_facts(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
     }
@@ -1339,7 +1345,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any, *, progress_writer=None) ->
         **{key: known_result[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
            if known_result.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(known_result)),
-        "quiet_effective": quiet_finish(known_result),
+        **silence_facts(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable
         # result carries it, and a reaper-delivered terminal reads the result.

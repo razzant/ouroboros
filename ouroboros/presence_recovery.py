@@ -6,9 +6,10 @@ view and the orphan reconciler share) and records an ended attempt's observation
 existing room biography. A task-local receipt suppresses ordinary repeated writes;
 the stable summary id identifies an append/receipt crash gap without a history scan.
 
-A moved turn's saved work is the queue's (``queue_custody``): its exact pause, its queue
-row, or a queue continuation of it. Every reader asks that one rule before a start, a
-loss stamp or an end, and a custody no read confirms stays ``unknown``, never confirmed.
+A text turn's saved work is the queue's (``queue_custody``): an exact pause, its queue row,
+a queue continuation of it, or its row a stop keeps for the next boot. Every reader asks that
+one rule before a start, a loss stamp or an end, and a custody no read confirms stays
+``unknown``, never confirmed.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 WORK_OUTPUT_VERSION = 1  # Canonical output_ref, producer task_id and independent child_work_ref.
-CUSTODY_TERMINAL, CUSTODY_QUEUED, CUSTODY_UNKNOWN = "terminal", "queued", "unknown"
+CUSTODY_TERMINAL, CUSTODY_QUEUED, CUSTODY_UNKNOWN, CUSTODY_CARRIER = "terminal", "queued", "unknown", "carrier"
 CUSTODY_HOLDS = frozenset({CUSTODY_QUEUED, CUSTODY_UNKNOWN})
 CALL_START_FAILED = "call_start_failed"
 CALL_START_FAILED_DETAIL = "The call could not start."
@@ -51,12 +52,20 @@ def _queue_uses_saved(q, drive_root):
     return Path(q.DRIVE_ROOT).resolve() != Path(drive_root).resolve() or saved_queue_unowned()
 
 
-def _running_row(meta):
-    return ("lane" if meta.get("lane") == "conversation" else "running") if isinstance(meta, dict) else ""
+def running_row(meta: Any) -> str:
+    """``lane``: a turn its own carrier runs, under its own liveness rules. Every other RUNNING row is the queue's:
+    a project-lane continuation, a turn a restart or a Resume returned, or one a stop keeps for the next boot."""
+    from ouroboros.presence_carrier import _authorized_continuation
+
+    if not isinstance(meta, dict):
+        return ""
+    returned = meta.get("retained_for_boot") or _authorized_continuation(meta.get("task") or {})
+    return "lane" if meta.get("lane") == "conversation" and not returned else "running"
 
 
-def copy_queue_custody_inputs(drive_root: Path, *, queue_deadline: float = 0.0):
-    """Freeze just the whereabouts of IDs; the history worker still reads durable custody."""
+def copy_queue_custody_inputs(drive_root: Path, *, wait: bool):
+    """Freeze just the whereabouts of IDs; the history worker still reads durable custody. None where nobody could
+    look (a worker; a Q held by another when the caller does not ``wait``): unknown, which ends no attempt."""
     from ouroboros.utils import in_worker_process
     from supervisor import queue as q
     from supervisor.queue_snapshot import saved_queue_decision
@@ -65,15 +74,13 @@ def copy_queue_custody_inputs(drive_root: Path, *, queue_deadline: float = 0.0):
         return None
     if Path(q.DRIVE_ROOT).resolve() != drive_root.resolve() or saved_queue_decision() is True:
         return "saved"
-    if not q._queue_lock.acquire(**q.queue_read_options(queue_deadline)):
-        if saved_queue_decision() is True:  # restore may have claimed the saved queue between the checks
-            return "saved"
-        raise q.QueueReadTimeout("live queue custody unavailable for the history reader")
+    if not q._queue_lock.acquire(blocking=wait):
+        return None
     try:
         decision = saved_queue_decision()
-        if decision is True:
+        if decision is True:  # restore claimed the saved queue meanwhile
             return "saved"
-        rows = {tid: _running_row(meta) for tid, meta in q.RUNNING.items()}
+        rows = {tid: running_row(meta) for tid, meta in q.RUNNING.items()}
         rows.update((str(row.get("id") or ""), "pending") for row in q.PENDING)
         return {"live": rows, "saved_path": str(q.QUEUE_SNAPSHOT_PATH) if decision is None else ""}
     finally:
@@ -95,7 +102,7 @@ def copied_queue_row(drive_root: Path, task_id: str, root: str, snapshot):
 
 def _queue_row(drive_root: Path, task_id: str) -> str | None:
     """Where the queue of ``drive_root`` holds this id, read only in the server process: ``pending``,
-    ``running`` (a project-lane continuation), ``lane`` (a carried turn's own conversation row) or "".
+    ``running`` or ``lane`` (``running_row``) or "".
     ``listed`` before this process restored the saved queue (the boot window between the Host and the
     restore): the saved document names it and nothing has ruled on it yet. None when unreadable here."""
     try:
@@ -113,7 +120,7 @@ def _queue_row(drive_root: Path, task_id: str) -> str | None:
         try:
             if any(str(row.get("id") or "") == task_id for row in q.PENDING):
                 return "pending"
-            return _running_row(q.RUNNING.get(task_id))
+            return running_row(q.RUNNING.get(task_id))
         finally:
             q._queue_lock.release()
     except Exception:
@@ -125,32 +132,25 @@ def queue_custody(drive_root: Path | None, task_id: str, stored: Mapping[str, An
     """The queue's custody of one Presence id, read before any start, loss stamp or end.
 
     ``terminal``: a canonical terminal, which outranks every pause fact. ``queued``: saved work the
-    queue keeps (``queue_kept``), or its PENDING row or project-lane continuation in this server's live
-    queue. ``unknown``: an unreadable row, an unreadable queue (a worker, a lock timeout, a failed read), or
-    the saved queue document naming the id before this server restored it; never presented as confirmed.
-    ``""``: only after a read that does not hold the id, or a turn's own carried conversation row, so its own
-    liveness rules apply. Only a moved text turn's work is ever saved (``presence_carrier.moved_text_turn``;
-    an unreadable binding may be one): any other turn reads ``""`` here, as before. Never raises.
+    queue keeps (``queue_kept``), or its PENDING row, continuation, returned attempt or row kept for boot in this
+    server's live queue. ``unknown``: an unreadable row, an unreadable queue (a worker, a lock timeout, a failed
+    read), or the saved queue document naming the id before this server restored it; never presented as confirmed.
+    ``carrier``: a turn's own carried conversation row, so its own liveness rules apply. ``""``: only after a
+    read that does not hold the id. A live call's work is never saved: it reads ``""`` here. Never raises.
     """
     if drive_root is None or not task_id:
         return ""
-    from ouroboros.presence_carrier import moved_text_turn
+    from ouroboros.presence_carrier import text_turn
 
     try:
         from ouroboros.task_results import load_task_result
 
         row = dict(stored) if stored is not None else (load_task_result(drive_root, task_id, strict=True) or {})
     except Exception:
-        try:  # an unreadable row: only a Project binding (a possible move) leaves its custody unknown
-            from ouroboros.projects_registry import project_binding_for_task
-
-            binding = project_binding_for_task(Path(drive_root), task_id, strict=True) or {}
-        except Exception:
-            return CUSTODY_UNKNOWN
-        return CUSTODY_UNKNOWN if binding.get("project_id") and not binding.get("origin_bound") else ""
+        return CUSTODY_UNKNOWN  # an unreadable row may be saved work the queue keeps
     if str(row.get("status") or "") in {"completed", "failed", "cancelled"}:
         return CUSTODY_TERMINAL
-    if not moved_text_turn(drive_root, task_id, row.get("metadata"), unreadable=True):
+    if not text_turn(row.get("metadata")):
         return ""
     if queue_kept(row):
         return CUSTODY_QUEUED
@@ -160,7 +160,7 @@ def queue_custody(drive_root: Path | None, task_id: str, stored: Mapping[str, An
         where = None
     if where is None or where == "listed":
         return CUSTODY_UNKNOWN
-    return CUSTODY_QUEUED if where in {"pending", "running"} else ""
+    return CUSTODY_QUEUED if where in {"pending", "running"} else CUSTODY_CARRIER if where == "lane" else ""
 
 
 def custody_refusal(stored: Mapping[str, Any], task_id: str, custody: str) -> Any:
@@ -349,7 +349,8 @@ def attempt_ended(stored: Mapping[str, Any], drive_root: Path | None = None,
     execution owner's, or a legacy parked author's). A missing local registry entry, or a
     missing, live or unobservable witness, is no end: the attempt stays pending. Nor is a
     controller's end or an end marker while the queue keeps (or may keep) the same id
-    (``queue_custody``): a moved turn's saved work goes on there.
+    (``queue_custody``): its saved work goes on there. A controller's end alone is none either while its
+    own row still stands in RUNNING: the stop or the reaper that takes the row decides what became of it.
     """
     from ouroboros.presence_runner import presence_turn_is_live
     from ouroboros.review_operation import controller_state
@@ -361,10 +362,13 @@ def attempt_ended(stored: Mapping[str, Any], drive_root: Path | None = None,
     if str(stored.get("status") or "") in {"completed", "failed", "cancelled"}:
         return True
     override = {"queue_row": queue_row} if queue_row is not None else {}
-    if task_id and queue_custody(drive_root, task_id, stored, **override) in CUSTODY_HOLDS:
+    custody = queue_custody(drive_root, task_id, stored, **override) if task_id else ""
+    if custody in CUSTODY_HOLDS:
         return False
     if stored.get("presence_recovery_recorded"):
         return True
+    if custody == CUSTODY_CARRIER:
+        return False
     owner = stored.get("execution_owner") if isinstance(stored.get("execution_owner"), Mapping) else {}
     parked = stored.get("presence_continuation") if isinstance(stored.get("presence_continuation"), Mapping) else {}
     identity = owner.get("controller") or parked.get("author_controller")
@@ -382,6 +386,7 @@ def retained_work_view(stored: Mapping[str, Any], reference: str,
     metadata = stored.get("metadata") if isinstance(stored.get("metadata"), Mapping) else {}
     presence = metadata.get("presence") if isinstance(metadata.get("presence"), Mapping) else {}
     from ouroboros.presence_continuation import work_view
+    from ouroboros.promotion_intent import start_held
 
     status = str(stored.get("status") or "")
     from ouroboros.presence_runner import _terminal_refusal, presence_result_from_stored
@@ -396,7 +401,7 @@ def retained_work_view(stored: Mapping[str, Any], reference: str,
                      "work_ref": reference, "task_id": result.task_id, "output_ref": result.output_ref,
                      "child_work_ref": result.work_ref,
                      "delivery_reporting_version": result.delivery_reporting_version}
-    if not attempt_ended(stored, drive_root):
+    if not start_held(stored) and not attempt_ended(stored, drive_root):  # a held start has no producer left to wait for
         if continued is None:
             return 202, {"ok": True, "status": "pending", "work_ref": reference, "task_id": reference,
                          "delivery_reporting_version": presence.get("delivery_reporting_version", 0)}

@@ -396,7 +396,7 @@ def test_effects_at_the_reader_boundary_keep_running_actor_facts(clock, isolated
 
     initial = {"OPENROUTER_API_KEY": "fixture", "OUROBOROS_MODEL": "openai/old", "OUROBOROS_MODEL_SAFETY": "openai/checker",
                "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 20, "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
-               "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2, "OUROBOROS_BG_WAKEUP_MIN": 900, "OUROBOROS_BG_WAKEUP_MAX": 14400,
+               "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2, "OUROBOROS_BG_WAKEUP_MIN": 900, "OUROBOROS_BG_WAKEUP_MAX": 10800,
                "LOCAL_MODEL_CONTEXT_LENGTH": 16384, "OUROBOROS_HOST_SERVICE_PORT": 8767}
     isolated_settings.write_text(json.dumps(initial), encoding="utf-8")
     for key in config.SETTINGS_DEFAULTS:
@@ -420,7 +420,7 @@ def test_effects_at_the_reader_boundary_keep_running_actor_facts(clock, isolated
         assert all(setting_effect(key) == "next_wake" for key in patch)
         with task_settings_scope(snapshot):
             assert all(runtime_setting(key) == snapshot.environ[key] for key in patch)
-        assert alarm.next_wake_at == due  # bounds never silently move an existing appointment
+        assert alarm.next_wake_at == due  # an appointment inside the new bounds stays where it was
         if case == "scheduled_wake":
             assert alarm.tick(now=due - 1) == "not_due"
             assert alarm.tick(now=due + 1) == "launched"
@@ -777,6 +777,8 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     from ouroboros import config
     from ouroboros.gateway import settings
     from ouroboros.remote_session_policy import SILENT_PERIODS_KEY
+    from ouroboros.routing_policy import SETTINGS_KEY as ROUTING_KEY
+    from ouroboros.search_sources import APPROVAL_KEY as SEARCH_APPROVAL_KEY
     from ouroboros.settings_setup_contract import SECRET_SETTING_KEYS
     from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY, OWNER_CAP_KEY, setting_effect
 
@@ -784,8 +786,9 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     added, secret = "OUROBOROS_TEST_SETTING", "NEW_SERVICE_API_KEY"
     monkeypatch.setitem(config.SETTINGS_DEFAULTS, added, 7)
     # A document an earlier release wrote still holds the queue's removed wait bound: a retired key is not served.
-    isolated_settings.write_text(json.dumps({secret: "private-test-key", "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC": 180}),
-                                 encoding="utf-8")
+    confirmed = {"plugin:finder": "a" * 64}
+    isolated_settings.write_text(json.dumps({secret: "private-test-key", "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC": 180,
+                                             SEARCH_APPROVAL_KEY: confirmed}), encoding="utf-8")
     app = _settings_app(monkeypatch, isolated_settings)
     app.routes.append(Route("/api/settings", settings.api_settings_get, methods=["GET"]))
     response = TestClient(app).get("/api/settings")
@@ -793,9 +796,15 @@ def test_metadata_covers_added_settings_but_never_tokens_a_new_secret(isolated_s
     shown = response.json()
     meta = shown.pop("_meta")
     # The silent periods' raw subject bindings are not shown; their effective seconds are (`engine_silent_periods`),
-    # and the key keeps its token and effect for its own writer.
+    # and the key keeps its token and effect for its own writer. The model-routing profile is a private approval
+    # record withheld from the body: the generic metadata still covers its key (a secret gets no token), while its
+    # own writer, POST /api/model-routing, checks a separate revision. The confirmed web search recipients are
+    # withheld the same way; the offered skill Sources are a read-only listing, not a setting with metadata.
     assert SILENT_PERIODS_KEY not in shown and isinstance(meta["engine_silent_periods"], dict)
-    listed = {**shown, SILENT_PERIODS_KEY: None}
+    assert ROUTING_KEY not in shown
+    assert SEARCH_APPROVAL_KEY not in shown and confirmed["plugin:finder"] not in response.text
+    assert isinstance(shown.pop("websearch_sources"), list)
+    listed = {**shown, SILENT_PERIODS_KEY: None, ROUTING_KEY: None, SEARCH_APPROVAL_KEY: None}
     assert set(config.SETTINGS_DEFAULTS) <= listed.keys()
     # And the local-only Fallback choice, which a Models Save may write before the document holds it.
     assert meta["effects"] == {key: setting_effect(key) for key in (*listed, LOCAL_FALLBACK_ONLY_KEY)}
@@ -894,9 +903,9 @@ def test_settings_ui_save_flow_pins():
         assert retired not in shell, retired
     assert "cmd: '/restart'" in (root / "chat_activity.js").read_text(encoding="utf-8")
 
-    # Reviewers are catalog rows marked Reviewer; their editor carries the standing hint.
-    subagents_js = " ".join((root / "subagents_settings.js").read_text(encoding="utf-8").split())
-    assert "a task that is already running keeps the reviewers it started with" in subagents_js
+    # Reviewers are catalog rows marked Reviewer; the list that draws them carries the standing hint.
+    agents_js = " ".join((root / "agents_list_view.js").read_text(encoding="utf-8").split())
+    assert "a task that is already running keeps the reviewers it started with" in agents_js
 
     # A Costs limit is a setting row: a write in flight is its control, disabled and busy; no "Saving…" is drawn.
     costs_js = (root / "costs.js").read_text(encoding="utf-8")

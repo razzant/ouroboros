@@ -72,7 +72,8 @@ D20 = "Presence"
 # `module_map` lookup (a seat with tools) and for the addresses the host names where
 # the body is read or changed (`body_candidate.read_contact`, the diff pulse's
 # ownership rows); `scripts/check_domains.py` requires a row per domain and existing
-# files. `--write` leaves it untouched. A path with no row gets no address.
+# files. `--write` leaves it untouched. A row that names one module replaces its domain's row; a folder's
+# row never does. A path with no row gets no address.
 D01 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md", "docs/VIDEO_GENERATION.md"]
 D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
@@ -163,9 +164,11 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/schedule_continuation.py" = "D01"
 "ouroboros/api_continuation.py" = "D01"
 "ouroboros/chat_references.py" = "D11"
+"ouroboros/peer_letter_reply.py" = "D11"  # an exact local Reply to one part of a sender-side letter card
 "ouroboros/gateway/reference_contracts.py" = "D19"
 "ouroboros/owner_held_state.py" = "D01"
 "ouroboros/owner_relay.py" = "D01"
+"ouroboros/note_signature.py" = "D01"  # who writes a note, for both note tools and the owner's card
 "ouroboros/question_answers.py" = "D11"
 "ouroboros/room_reader.py" = "D11"
 "ouroboros/work_reply.py" = "D11"
@@ -218,6 +221,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_context_report.py" = "D18"
 "ouroboros/launcher_appearance.py" = "D18"
 "ouroboros/launcher_readiness.py" = "D18"
+"ouroboros/loopback_http.py" = "D18"  # this computer's own addresses and the opener that asks no proxy for them
 "ouroboros/launcher_window_chrome.py" = "D18"
 "ouroboros/launcher_page_zoom.py" = "D18"
 "ouroboros/launcher_context_menu.py" = "D18"
@@ -226,6 +230,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/desktop_media.py" = "D18"
 "ouroboros/desktop_renderer.py" = "D18"  # a Linux window whose page renderer ended
 "ouroboros/desktop_autostart.py" = "D18"
+"ouroboros/stay_awake.py" = "D18"
 "ouroboros/windows_autostart.py" = "D18"
 "ouroboros/win_hosting.py" = "D18"  # Windows hosting readiness, the hosting switch and the setup receipt
 "ouroboros/win_hosting_setup.py" = "D18"  # Windows hosting Setup/Undo: plan, elevated launch, result custody, keys
@@ -275,6 +280,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/claudexor_credits.py" = "D07"
 "ouroboros/claudexor_daemon.py" = "D07"
 "ouroboros/claudexor_ca.py" = "D07"  # the owner's extra CA file a new engine gets at our own start
+"ouroboros/claudexor_model_source.py" = "D07"  # the owner's Claude Code model source a new engine gets at our own start
 "ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
 "ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
 "ouroboros/remote_stops.py" = "D07"  # Emergency Stop's owed remote stops, unknown starts and the re-adoption gate
@@ -325,6 +331,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/confined_files.py" = "D18"
 "ouroboros/model_slots.py" = "D12"
 "ouroboros/search_routes.py" = "D12"
+"ouroboros/search_sources.py" = "D12"  # a reviewed skill as the explicit Source of built-in web_search
 "ouroboros/review_model_routes.py" = "D12"
 "ouroboros/runtime_limits.py" = "D12"
 "ouroboros/settings_defaults.py" = "D12"
@@ -634,6 +641,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/git_observation.py" = "D18"
 "ouroboros/headless.py" = "D17"
 "ouroboros/headless_status.py" = "D17"
+"ouroboros/drive_pass.py" = "D17"
 "ouroboros/drive_pruning.py" = "D17"
 "ouroboros/drive_use.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
@@ -785,6 +793,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/start_lease.py" = "D01"  # what a chosen cold sleep that ends in time keeps of its answered start
 "ouroboros/continuation_tools.py" = "D01"
 "ouroboros/owner_words.py" = "D17"  # my human's words for a work: one set, by value, verbatim and dated
+"ouroboros/owner_citation.py" = "D17"  # one word of theirs opened by its address: cited, filed in a place, shown to Safety
 "ouroboros/packaged_cli.py" = "D18"
 "ouroboros/packaged_cli_install.py" = "D18"
 "ouroboros/git_selection.py" = "D18"  # which Git the launcher and packaged CLI hand to their processes
@@ -806,7 +815,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/preflight_inventory.py" = "D06"  # a gate run's expected/executed test ids; compact durable records
 "ouroboros/preflight_case_facts.py" = "D06"  # side-effect-free facts about a pytest case, shared with CI
 "ouroboros/preflight_diagnosis.py" = "D06"  # formatting of hermetic gate blockers
-"ouroboros/preflight_reading.py" = "D06"  # serving-generation reader of local pre-commit evidence
+"ouroboros/preflight_lanes.py" = "D06"  # one gate run's sessions; its red tests asked again, then without the change
+"ouroboros/preflight_whose.py" = "D06"  # whose a red test is: this change's, or red before it
 "ouroboros/preflight_qualification.py" = "D06"  # exact-commit adoption evidence; publication stays full-only
 "ouroboros/preflight_receipts.py" = "D06"  # unsigned full/selected gate receipts and reviewer execution evidence
 "ouroboros/preflight_runner.py" = "D06"
@@ -855,6 +865,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/process_scope.py" = "D09"
 "ouroboros/project_admission.py" = "D17"
 "ouroboros/project_dialogue.py" = "D17"
+"ouroboros/outcome_ending.py" = "D17"
 "ouroboros/unanswered_owner_mail.py" = "D17"  # the receipt and view fact of owner words a turn left unfinished (#5099)
 "ouroboros/tool_error_words.py" = "D17"
 "ouroboros/room_membership.py" = "D17"
@@ -961,6 +972,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/server_auth.py" = "D11"
 "ouroboros/browser_boundary.py" = "D11"
 "ouroboros/server_control.py" = "D09"
+"ouroboros/owner_commands.py" = "D09"  # which host command an owner's message is; every door asks it
 "ouroboros/server_entrypoint.py" = "D11"
 "ouroboros/server_runtime.py" = "D11"
 "ouroboros/asgi_beat.py" = "D11"
@@ -1377,12 +1389,13 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "supervisor/continuation_admission.py" = "D08"
 "supervisor/tree_census.py" = "D08"  # one tree's writer census, its inputs read once per change of its rows
 "supervisor/sleep_wake.py" = "D08"
-"supervisor/direct_roots.py" = "D08"  # the main loop's off-lock fragment, written beside the snapshot
+"supervisor/direct_roots.py" = "D08"  # adopt orphaned direct turns and fold the retired roster at boot
 "supervisor/dispatch_choice.py" = "D08"  # the assignment pass: one gate predicate in cost order, stopping at free capacity
 "supervisor/pool_admission.py" = "D08"  # new project processes admitted by the machine's memory; the acting count
 "supervisor/consciousness_carriers.py" = "D08"
 "supervisor/queue_timeouts.py" = "D08"
 "supervisor/silence_attention.py" = "D08"
+"supervisor/unfinished_work.py" = "D08"
 "supervisor/task_model_wait.py" = "D08"
 "supervisor/queue_schedules.py" = "D08"
 "supervisor/schedule_lifecycle.py" = "D08"
@@ -1457,6 +1470,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 # Places, tool effects and the conversation lease (presence vision, 21.10).
 "ouroboros/conversation_lease.py" = "D20"
 "ouroboros/place_guard.py" = "D13"
+"ouroboros/place_words.py" = "D13"  # when my human's words for a place reach the author of a letter there
 "ouroboros/places.py" = "D20"
 "ouroboros/peer_letters.py" = "D20"
 "ouroboros/peer_link_store.py" = "D20"
@@ -1759,6 +1773,7 @@ lazy_only = [
   "D10->D14",
   "D10->D15",
   "D12->D01",
+  "D12->D04",
   "D12->D05",
   "D12->D06",
   "D12->D10",
@@ -1798,6 +1813,7 @@ lazy_only = [
   "D16->D07",
   "D16->D08",
   "D16->D09",
+  "D16->D10",
   "D16->D11",
   "D16->D14",
   "D16->D15",

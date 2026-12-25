@@ -268,8 +268,8 @@ def test_catalog_is_semi_stable_while_dated_history_stays_dynamic(tmp_path, monk
 
 def test_catalog_hides_an_owner_disabled_row_and_selection_refuses_it_typed(monkeypatch):
     """Owner-disabled is a THIRD axis, distinct from the list-level switch and
-    from live availability: the row stays saved and complete, the model never
-    sees it, and an explicit selection of it refuses with its own code rather
+    from live availability: the row stays saved and complete, it is never on
+    offer, and an explicit selection of it refuses with its own code rather
     than `unknown_subagent_id` or a substitute actor."""
     from ouroboros.subagent_runtime import (
         SubagentSelectionError,
@@ -339,21 +339,35 @@ def test_a_captured_snapshot_stays_valid_after_its_row_is_switched_off():
 def test_schedule_subagent_reaches_the_model_with_the_typed_disabled_refusal(
     monkeypatch, tmp_path,
 ):
-    """The delegation consumer, end to end: the model sees only the enabled row
-    in its catalog, and selecting the switched-off one comes back as a typed
-    refusal it can act on — never a substituted actor."""
+    """The delegation consumer, end to end: the model is offered only the enabled row,
+    reads the switched-off one apart from it, guidance whole, and selecting that one comes
+    back as a typed refusal it can act on, never a substituted actor. A list that only left
+    it out was read as "there is no such helper in Settings" (20 December 2026)."""
     from ouroboros.tools import control
     from ouroboros.tools.registry import ToolContext, ToolRegistry
-    from ouroboros.subagent_runtime import model_visible_subagent_catalog
+    from ouroboros.subagent_runtime import (
+        model_visible_subagent_catalog, subagent_catalog_section, subagent_supervision_fact_line, subagents_availability,
+    )
 
+    guidance = "Switched off until the cache review ends. Use for scouting."
     settings = _settings(
         _row("builder", kind="api_model", target="openai/gpt-5.6-sol",
              recommendation="Use for implementation."),
-        {**_row("paused", kind="api_model", target="openai/gpt-5.6-luna",
-                recommendation="Use for scouting."), "enabled": False},
+        {**_row("paused", kind="agent_session", target="cursor=scout-model",
+                recommendation=guidance), "enabled": False},
     )
     monkeypatch.setattr(control, "load_settings", lambda: settings)
-    assert "paused" not in json.dumps(model_visible_subagent_catalog(settings))
+    catalog = model_visible_subagent_catalog(settings)
+    [offered], [off] = catalog["rows"], catalog["switched_off_in_settings"]
+    assert "cursor=scout-model" not in json.dumps(offered)
+    assert (off["route_class"], off["recommended_use"]) == ("Agent session", guidance)
+    assert "cursor=scout-model" in json.dumps(off)
+    section = subagent_catalog_section(catalog)
+    assert json.loads(str(section).split("\n\n", 1)[1]) == catalog
+    offers, _, kept = section.operative_view.partition("Switched off in Settings, cannot be started until switched on there:\n")
+    assert "Use for implementation." in offers and guidance not in offers and guidance in kept
+    assert subagent_supervision_fact_line(catalog=catalog) == "", "a helper that cannot start bills no supervisor"
+    assert subagents_availability(settings) == "available"
 
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     registry.set_context(ToolContext(repo_dir=tmp_path, drive_root=tmp_path))

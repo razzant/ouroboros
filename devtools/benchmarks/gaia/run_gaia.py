@@ -26,6 +26,7 @@ from devtools.benchmarks.common.manifests import (
 )
 from devtools.benchmarks.common.model_slots import (
     configured_subagents_snapshot,
+    declared_review_delivery,
     single_model_subagents_setting,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, run_root
@@ -49,8 +50,8 @@ _GAIA_PINNED_MODEL_KEYS = {
     "OUROBOROS_MODEL_CONSCIOUSNESS",
     "OUROBOROS_MODEL_FALLBACKS",
 }
-# The task-review panel rides the roster (OUROBOROS_SUBAGENTS): three packet seats
-# on the solve model by default, or the explicit ``--review-models`` panel.
+# The task-review panel rides the roster (OUROBOROS_SUBAGENTS): three seats on the
+# solve model by default, or the explicit ``--review-models`` panel.
 _GAIA_DEFAULT_REVIEW_SEATS = 3
 _PROVIDER_ENV_KEYS = {
     "OPENROUTER_API_KEY",
@@ -143,12 +144,14 @@ def _sanitized_host_env(*models: str, websearch_backend: str = "", legacy_from_s
     return keep
 
 
-def _gaia_subagents_setting(solve_model: str, review_models: str = "") -> str:
-    """The run roster: the one solve-model actor plus the task-review pool —
-    three packet seats on the solve model, or one per ``--review-models`` entry."""
+def _gaia_subagents_setting(solve_model: str, review_models: str = "", declared: str = "") -> str:
+    """The run roster: the one solve-model actor plus the task-review pool — three
+    seats on the solve model, or one per ``--review-models`` entry, packet where the
+    settings file's own roster (``declared``) is."""
     panel = [m.strip() for m in str(review_models or "").split(",") if m.strip()]
     return single_model_subagents_setting(
         solve_model, review_slots=_GAIA_DEFAULT_REVIEW_SEATS, review_models=panel,
+        review_delivery=declared_review_delivery(declared),
     )
 
 
@@ -158,9 +161,9 @@ def _render_run_settings(
     runtime_mode: str = "light", websearch_backend: str = "auto", or_provider: str = "",
     total_budget: float = 0.0, task_ceiling_sec: float = 0.0, host_service_port: int = 0,
     max_workers: int = 1, main_web_search: str = "off", main_web_search_engine: str = "auto",
-    main_web_search_max_total_results: int = 10,
+    main_web_search_max_total_results: int = 10, template: dict | None = None,
 ) -> pathlib.Path:
-    settings = json.loads(base_settings_path.read_text(encoding="utf-8"))
+    settings = dict(template) if template is not None else json.loads(base_settings_path.read_text(encoding="utf-8"))
     settings.pop("OUROBOROS_MODEL_HEAVY", None)
     settings.pop("USE_LOCAL_HEAVY", None)
     for key in ACTIVE_MODEL_SLOT_KEYS:
@@ -169,8 +172,9 @@ def _render_run_settings(
         settings[key] = solve_model
     # One exact API actor preserves fixed-model methodology even when the product's
     # install defaults would otherwise add a Light scout or a session-backed row;
-    # the task-review pool rides the same roster as packet seats.
-    settings["OUROBOROS_SUBAGENTS"] = _gaia_subagents_setting(solve_model, review_models)
+    # the task-review pool rides the same roster.
+    settings["OUROBOROS_SUBAGENTS"] = _gaia_subagents_setting(
+        solve_model, review_models, settings.get("OUROBOROS_SUBAGENTS"))
     # A fixed MAIN reasoner may route vision to a SEPARATE model (e.g. sonnet main +
     # gpt-4o vision, the HAL methodology) without breaking the fixed-model claim.
     if vision_model:
@@ -558,6 +562,14 @@ def main(argv: list[str] | None = None) -> int:
     # refusal -- no rendered settings.json carrying live provider keys, no bound ports, no subprocess.
     manifest = _admit_run(out, args, planned)
     with finalize_run_manifest(manifest_path, manifest) as final:
+        template = json.loads(base_settings_path.read_text(encoding="utf-8"))
+        try:
+            declared_review_delivery(template.get("OUROBOROS_SUBAGENTS"))
+        except ValueError:
+            final.update({"outcome": "refused", "exit_code": 1,
+                          "refusal": {"stage": "settings_template", "reason": "invalid_subagents", "exit_code": 1}})
+            print("[run_gaia] invalid OUROBOROS_SUBAGENTS in the settings template", file=sys.stderr)
+            return 1
         if args.main_web_search == "openrouter":
             route_refusal = ""
             if "::" in str(args.solve_model):
@@ -582,6 +594,7 @@ def main(argv: list[str] | None = None) -> int:
         host_service_port = _free_port()
         settings_path = _render_run_settings(
             base_settings_path, args.solve_model, out,
+            template=template,
             vision_model=args.vision_model, review_models=args.review_models, review_mode=args.review_mode,
             runtime_mode=args.runtime_mode, websearch_backend=args.websearch_backend,
             or_provider=args.or_provider, total_budget=args.total_budget, host_service_port=host_service_port,

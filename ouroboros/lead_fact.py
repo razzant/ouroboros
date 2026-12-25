@@ -27,9 +27,10 @@ def cited_fields(carrier: Any) -> dict:
 
 
 def copied_fields(carrier: Any) -> dict:
-    """The model a room started with, which its owner did not choose there: said on the fact as on its carrier."""
-    return {"copied": True} if (isinstance(carrier, Mapping) and carrier.get("source") == "room"
-                                and carrier.get("copied") is True) else {}
+    """What a primary's source alone does not say, on the fact as on its carrier: a room's model its owner did not choose
+    there (``copied``), or the primary I chose myself in Cyber Pro (``own``), which my passing switch is not."""
+    source = carrier.get("source") if isinstance(carrier, Mapping) else None
+    return {"own": True} if source == "mind" else {"copied": True} if source == "room" and carrier.get("copied") is True else {}
 
 
 def primary_basis(ctx: Any) -> str:
@@ -94,7 +95,7 @@ def lead_fact(ctx: Any, *, model: str | None = None, use_local: bool | None = No
         fact["primary"] = {"model": home[0], "use_local": home[1], "basis": basis}
     if basis in route_choice.CITED_LEAD_SOURCES and (departed or fact["basis"] == basis):
         (fact["primary"] if departed else fact).update(cited_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
-    if basis == "room" and (departed or fact["basis"] == basis):
+    if basis in ("room", "mind") and (departed or fact["basis"] == basis):
         (fact["primary"] if departed else fact).update(copied_fields((getattr(ctx, "task_metadata", None) or {}).get("lead")))
     if source in {"fallback", "switch_model", "wait_card"} and departed:
         identity = [model, local, fact["basis"], role, list(acting)]
@@ -252,7 +253,7 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
         # retry it: an active override is not in this projection, so don't assert that account policy.
         if action in {"set", "keep", "follow"} and carrier:
             pending_basis = carrier["source"]
-            acting_on_lead = (basis in route_choice.LEAD_SOURCES and basis != "mind"
+            acting_on_lead = (basis in route_choice.LEAD_SOURCES and (basis != "mind" or result.get("own") is True)
                               and result.get("cause") != "wait_card")
             binding_changed = basis != "main" if pending_basis == "main" else not acting_on_lead
         moved = binding_changed or (model, local) != (result["model"], result["use_local"])
@@ -260,7 +261,7 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
             result.pop("cited", None)
             # A fallback may be the primary's own model on another account: only an accepted reply ends it.
             if basis != "fallback" and not moved:
-                result.pop("primary", None)
+                result = {key: value for key, value in result.items() if key not in ("primary", "own")}
                 result.update(basis=carrier["source"], **citation)
             else:
                 result["primary"] = {"model": model, "use_local": local, "basis": carrier["source"], **citation}
@@ -272,7 +273,7 @@ def project_lead(fact: Any = None, task: Mapping | None = None, *, queued: bool 
     if model and (binding_changed or (model, local) != (result["model"], result["use_local"])):
         result["pending"] = {"model": model, "use_local": local}
         if pending_basis:
-            result["pending"]["basis"] = pending_basis
+            result["pending"].update(basis=pending_basis, **({"own": True} if pending_basis == "mind" else {}))
     return result
 
 
@@ -335,7 +336,7 @@ def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str
     basis = str(primary.get("basis") or "").strip().lower()
     if basis in MODEL_ROLE_SETTINGS and basis != "fallback":
         return basis
-    if basis in route_choice.LEAD_SOURCES and basis != "mind":
+    if basis in route_choice.LEAD_SOURCES and (basis != "mind" or primary.get("own") is True):
         # A wait-card Switch to the same route emits basis="owner" without an explicit work-owned lead;
         # keep the task's actual binding role unless an explicit non-Main lead carrier exists.
         if basis == "owner" and isinstance(task, Mapping) and not route_choice.task_lead(task.get("metadata")):
@@ -390,7 +391,7 @@ def lead_processing_fields(fact: Any = None, task: Mapping | None = None, *, que
 def chooser_words(basis: str, carrier: Any = None) -> str:
     words = {"room": "set by my human for this chat", "owner": "set by my human for this work",
             "owner_press": "selected by my human's press", "owner_words": "set by my human's words", "place": "set for this place",
-            "circle": "inherited from this circle", "mind": "chosen by me", "rules": "chosen by my human's routing rules",
+            "circle": "inherited from this circle", "mind": "chosen by me in Cyber Pro" if copied_fields(carrier) else "chosen by me", "rules": "chosen by my human's routing rules",
             "fallback": "fallback from Settings"}.get(basis, "")
     if basis == "room" and copied_fields(carrier):
         words = "the initial model of this room; my human did not choose it here"

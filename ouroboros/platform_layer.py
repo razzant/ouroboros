@@ -17,12 +17,13 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros.git_selection import keep_reached_git
-from ouroboros.platform_darwin_abi import local_boot_witness  # noqa: F401 — platform facade
+from ouroboros.platform_darwin_abi import local_boot_witness, start_token  # noqa: F401 — platform facade
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
     linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
+    process_start_date, process_start_time_legacy,
 )
 
 log = logging.getLogger(__name__)
@@ -293,8 +294,8 @@ def acquire_exclusive_file_lock(
     writable_stale_probe: bool = False,
     outcome: Optional[dict] = None,
 ) -> Optional[int]:
-    """Acquire a descriptor-owned lock. Only contention retries. An absent outcome is unknown.
-    Owner-aware recovery protects live writers. Name-tier refusal is caller policy (ARCHITECTURE §1)."""
+    """Acquire a descriptor-owned lock. Denials and stale-lock errors poll like contention; kernel and other refusals
+    are final. An absent outcome is unknown. Owner-aware recovery protects live writers. Name tier: ARCHITECTURE §1."""
     def report(reason, error=None):
         if outcome is not None:
             outcome.update(reason=reason, errno=getattr(error, "errno", None))
@@ -303,11 +304,11 @@ def acquire_exclusive_file_lock(
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     enforced = kernel_file_locks_enforced(lock_path)
     if not enforced and _KERNEL_LOCK_TIER.get(os.path.realpath(str(lock_path.parent)), (False, None))[1] in refuse_name_tier_errnos:
-        report("name_tier_refused")
         log.warning("Name-tier lock refused by caller policy at %s: no lock taken", lock_path)
-        return None
+        return report("name_tier_refused")
     mark_owner = owner_aware_stale and enforced and not IS_WINDOWS
     deadline = time.monotonic() + timeout_sec
+    repeats = 4 if IS_WINDOWS and timeout_sec <= 0 else 0  # of an ambiguous refusal; a call that waits polls anyway
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
@@ -353,7 +354,7 @@ def acquire_exclusive_file_lock(
         except (FileExistsError, PermissionError) as creation_error:
             permission_refused = isinstance(creation_error, PermissionError)
             report("permission" if permission_refused else "contention", creation_error if permission_refused else None)
-            refused = probe = None
+            probe = evicting = winerror = None
             try:
                 if mark_owner or (enforced and writable_stale_probe):
                     with contextlib.suppress(PermissionError, IsADirectoryError):
@@ -377,29 +378,32 @@ def acquire_exclusive_file_lock(
                     if stale and enforced:
                         try:
                             file_lock_exclusive_nb(probe)
-                        except OSError as exc:  # a live kernel hold, or a refusal:
-                            stale = False  # either way, never evict without the hold
-                            refused = None if exc.errno in _LOCK_HELD_ERRNOS else exc
+                        except OSError as exc:  # never evict without the hold
+                            if exc.errno not in _LOCK_HELD_ERRNOS:
+                                log.warning("Kernel lock refused on stale %s (%s): no lock taken", lock_path, exc)
+                                return report("kernel_refused", exc)
+                            stale = False  # another live kernel hold
                     if stale:
                         if IS_WINDOWS:  # Windows cannot delete this open file; unlock before close.
                             probe_hold.close()
-                        if _lock_identity(lock_path) == judged:
+                        if evicting := (_lock_identity(lock_path) == judged):
                             lock_path.unlink()
                             continue  # only our own eviction outlives the deadline
             except Exception as exc:
                 # Windows refuses opens while the name is delete-pending or a DELETE handle
                 # is not shared by CPython's open. That, like a vanished name, is contention.
-                name_gone = not permission_refused and isinstance(exc, FileNotFoundError)
-                deleting = IS_WINDOWS and isinstance(exc, PermissionError)
-                if probe is None and (name_gone or deleting):
+                name_gone = isinstance(exc, FileNotFoundError) and (evicting or probe is None)  # not inside the probe
+                deleting = probe is None and IS_WINDOWS and isinstance(exc, PermissionError)
+                winerror = getattr(exc, "winerror", None) if evicting else None  # the deletion's; 32: open elsewhere
+                permission_refused = permission_refused and name_gone and not evicting  # else the failure answers
+                if deleting or winerror == 32 or (name_gone and not permission_refused):
                     report("contention", exc)
-                else:
+                elif not (IS_WINDOWS and permission_refused):  # there the create's own refusal stands
                     report("permission" if isinstance(exc, PermissionError) else "unknown", exc)
                     log.debug("Failed to inspect/remove stale lock %s", lock_path, exc_info=True)
-            if refused is not None:
-                report("kernel_refused", refused)
-                log.warning("Kernel lock refused on stale %s (%s): no lock taken", lock_path, refused)
-                return None
+            if (permission_refused or winerror == 5) and repeats:  # a deletion or a denial: only a new create tells
+                repeats -= 1
+                continue
         except Exception as exc:
             log.warning("Failed to acquire lock at %s", lock_path, exc_info=True)
             return report("unknown", exc)
@@ -748,10 +752,12 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
             handle = proc["handle"] if pinned else getattr(proc, "_handle", None)
             _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
         elif pinned:
-            if IS_MACOS:
-                proc["handle"].close()
-                raise RuntimeError("attached Darwin watch is not a signalable identity")
-            signal.pidfd_send_signal(proc["handle"].fileno(), signal.SIGKILL)
+            if IS_MACOS:  # no handle signals here: the captured birth, read again at the signal, stands for one
+                if not proc["birth"] or start_token(pid) != proc["birth"]:
+                    raise ProcessLookupError("the captured process no longer holds this PID")
+                os.kill(pid, signal.SIGKILL)
+            else:
+                signal.pidfd_send_signal(proc["handle"].fileno(), signal.SIGKILL)
         else:
             if (proc.poll() if hasattr(proc, "poll") else proc.exitcode) is not None:
                 raise ProcessLookupError("owned child already exited")
@@ -860,37 +866,17 @@ def _proc_boot_id() -> str:
 
 
 def process_start_time(pid: int) -> str:
-    """Birth token: Linux boot-qualified ticks, ps wall clock on macOS/BSD or fallback, Windows FILETIME. Mint order,
-    cross-boot limits and downgrade-compatible ledger fields: ARCHITECTURE §1 "Platform substrate"."""
+    """Birth token: Linux boot-qualified ticks, the macOS kernel's own start, Windows FILETIME; ``ps``'s date only where
+    none of them answers. What each can prove, and the downgrade field: ARCHITECTURE §1 "Platform substrate"."""
     if pid <= 0:
         return ""
     if IS_WINDOWS:
         return _windows_process_start_time(pid)
-    if not (ticks := _proc_start_ticks(pid)):
-        return process_start_time_legacy(pid)  # no /proc here (macOS, BSD): ps is the only source
+    if not (ticks := _proc_start_ticks(pid)):  # no /proc here (macOS, BSD)
+        return start_token(pid) or process_start_date(pid)
     if boot := _proc_boot_id():
         return f"{ticks}.{boot}"
-    return legacy if (legacy := process_start_time_legacy(pid)) and legacy != str(ticks) else f"{ticks}."  # ps failed too
-
-
-def process_start_time_legacy(pid: int) -> str:
-    """Legacy ps wall-clock token (bare ticks as last resort); Windows FILETIME.
-
-    Used for downgrade-safe ledger writes and _legacy_start_matches comparison."""
-    if pid <= 0:
-        return ""
-    if IS_WINDOWS:
-        return _windows_process_start_time(pid)
-    try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=5)
-        text = (out.stdout or "").strip()
-        if out.returncode == 0 and text:
-            return text
-    except Exception:
-        pass
-    ticks = _proc_start_ticks(pid)
-    return str(ticks) if ticks else ""
+    return process_start_date(pid) or f"{ticks}."  # ps failed too
 
 
 def process_command(pid: int) -> str:
@@ -1356,7 +1342,7 @@ if IS_WINDOWS:
         _JOB_OBJECT_LIMIT_BREAKAWAY_OK, _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, _JOBOBJECTINFOCLASS_EXTENDED,
         _JOBOBJECTINFOCLASS_PROCESS_ID_LIST, _JOBOBJECT_BASIC_PROCESS_ID_LIST, _PROCESS_SET_QUOTA, _PROCESS_TERMINATE,
         _PROCESS_SUSPEND_RESUME, _CREATE_SUSPENDED, _JOBOBJECT_BASIC_LIMIT_INFORMATION, _IO_COUNTERS,
-        _ExtendedLimitInfo, _ntdll, restrict_to_owner, _advapi32, _iphlpapi, _ws2_32,
+        _ExtendedLimitInfo, _ntdll, restrict_to_owner, _advapi32, _iphlpapi, _ws2_32, hold_idle_sleep, on_mains,
     )
 
 

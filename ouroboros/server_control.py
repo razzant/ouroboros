@@ -12,6 +12,7 @@ import threading
 import time
 from typing import Any
 
+from ouroboros.owner_commands import read_command
 from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.process_logging import RecordHandoff
 
@@ -257,7 +258,7 @@ def dispatch_accepted_restart(bridge, text: str, *, callback=None, **message) ->
     import threading
 
     callback = callback or getattr(bridge, "startup_owner_command", None)
-    if text.strip().lower() != "/restart" or not callable(callback):
+    if read_command(text).name != "/restart" or not callable(callback):
         bridge.enqueue_local_message(text, **message)
         return
     from supervisor.message_bus import send_with_budget
@@ -335,7 +336,7 @@ class PanicIngress:
         """``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
         bound to this door's own folder; a press for another one takes that folder to it (``stop(folder)``), so its
         input, its stop and its controls keep one (#5015)."""
-        if self._stop is None or not str(text).strip().lower().startswith("/panic"):
+        if self._stop is None or read_command(text).name != "/panic":
             return False
         root = self._data_dir if data_dir is None else pathlib.Path(data_dir)
         stop = self._stop if root == self._data_dir else lambda: self._stop(root)

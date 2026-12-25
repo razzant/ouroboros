@@ -20,16 +20,18 @@ from ouroboros.context import build_incoming_user_content
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
+from ouroboros.loop_budget import lost_in_round, no_call_answer
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.reply_source import addressed_target, append_reply_source
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
-from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
+from ouroboros.loop_transport import TransportWaitEpisode, end_episode_budget, finalize_now_transport_terminal as _finalize_now_transport_terminal
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 from ouroboros.owner_mailbox import stamp_owner_delivery as _stamp_owner_delivery
 from ouroboros.safety_evidence import mailbox_mail_kind
 from ouroboros.store import acquisition_budget
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import SIZE_PASS_ROWS_ATTR, departure, rewrite_view, sanction_rewrite, size_pass_host_rows
+from ouroboros.transport_custody import restored_loss_words, round_lost_answers
 from ouroboros.usage_accounting import invalidate_task_cache_splits
 from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, _narrow_round_deadline, _owner_stop_control_is_current, _owner_stop_window_elapsed, handle_finalize_now_entry  # noqa: F401 -- _owner_stop_control_is_current stays a facade surface
 
@@ -224,7 +226,7 @@ def _drain_incoming_messages(
     defer_content_ack: bool = False,
     place_live_runs: bool = False,
 ) -> Dict[str, Any]:
-    """Injects dialogue; returns typed controls.
+    """Injects dialogue; returns typed keys: controls to act on and facts of this delivery.
 
     ``defer_content_ack``: transcript content (including closure reasons) is ACKed once
     a saved state holds it (``working_checkpoint``: the next ``ready`` save, a
@@ -237,7 +239,7 @@ def _drain_incoming_messages(
     """
     controls: Dict[str, Any] = {}
     arrivals: List[int] = []  # positions of my human's rows this drain delivered (typed, never merged)
-    from ouroboros.answer_facts import mark_press_arrival
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, accepted_answer_stamp, card_input, mark_press_arrival, submission_evidence_lines
     from ouroboros.loop_messages import owner_input_revision
     from ouroboros.owner_held_state import input_standings, read_restored_rows, settle_carried_files, stamp_input
 
@@ -274,22 +276,29 @@ def _drain_incoming_messages(
         try:
             _append_direct_input(messages, owner_ctx, drive_root, task_id, incoming_messages.get_nowait())
             arrivals.append(len(messages) - 1)
+            controls["asks_this_work"] = True
         except queue.Empty:
             break
 
     if drive_root is not None and task_id:
         from ouroboros.owner_mailbox import (
-            KIND_CARD_INPUT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_PAUSE, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER,
-            KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, PROVENANCE_AGENT_NOTE, acknowledge_transcript_entry,
-            deliver_quiz_answer, drain_owner_entries,
+            KIND_CARD_INPUT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL, KIND_OWNER_PAUSE, KIND_OWNER_TEXT,
+            KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, PROVENANCE_AGENT_NOTE, acknowledge_transcript_entry,
+            asks_this_work, deliver_quiz_answer, drain_owner_entries,
         )
         from ouroboros.loop_messages import append_addressed_task_message
 
         if owner_ctx:
             owner_ctx._loop_mailbox_seen_ids = _owner_msg_seen
         attempt = getattr(owner_ctx, "task_attempt", None) or (1 if owner_ctx is not None else None)
-        for entry in drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt):
+        status = {}
+        entries = drain_owner_entries(drive_root, task_id, _owner_msg_seen, attempt, _read_status=status)
+        if place_live_runs and status.get("read_failed"):
+            controls["mailbox_read_failed"] = True
+        for entry in entries:
             kind = entry.get("kind") or KIND_OWNER_TEXT
+            if asks_this_work(entry):
+                controls["asks_this_work"] = True  # the typed ask that ends a retry's own pause (``interrupted_retry_after``)
             if kind == "relay_entry":
                 from ouroboros.owner_relay import inject_relay
                 if entry.get("host_carried") and getattr(owner_ctx, "_task_acceptance_sealed_fence_token", None):
@@ -307,21 +316,17 @@ def _drain_incoming_messages(
                 handle_finalize_now_entry(entry, owner_ctx, drive_root, task_id, controls)
                 continue
             if kind == KIND_OWNER_PAUSE:
-                # ACK receipt of this wake signal, not settlement of the Pause.
-                # The launch boundary still reads the durable root fence.
+                # ACK the wake only. The launch boundary still reads the durable Pause fence.
                 acknowledge_transcript_entry(drive_root, task_id, entry, wake_id="owner_pause_wake")
                 continue
             if kind == KIND_HURRY:
-                # HQ1 no-chat contract (§19.7.2 item 6): a typed hurry control routes structurally — never via
-                # _record_owner_directive, _owner_marked_content or owner_message_injected. Arming the latch gives
-                # the running work one typed row of the owner's act (``HURRY_WORDS``), never a directive.
+                # HQ1 (§19.7.2 item 6): one typed act, never recorded or injected as a directive.
                 from ouroboros.owner_hurry import HURRY_WORDS, apply_latch
 
                 if apply_latch(owner_ctx, entry, event_queue=event_queue):
                     _loop()._append_or_merge_user_message(messages, HURRY_WORDS, slot=owner_ctx, kind=OWNER_WORDS_KIND)
                 controls["hurry"] = str(entry.get("msg_id") or "hurry")
                 continue
-            from ouroboros.owner_mailbox import KIND_OWNER_MODEL
             if kind == KIND_OWNER_MODEL:
                 from ouroboros.owner_model import apply_current
 
@@ -361,8 +366,8 @@ def _drain_incoming_messages(
                                               place_owner_words=arrival.get("confirmed_words") or arrival.get("owner_words"))
                 if provenance == "place_event" and (arrival.get("confirmed_words") or arrival.get("owner_words")):
                     arrivals.append(len(messages) - 1)  # my human's words, from their confirmed account
-                if provenance == "system" and isinstance(entry.get("review_feedback"), dict) and messages:
-                    messages[-1].setdefault("review_feedback", []).append(dict(entry["review_feedback"]))
+                if (entry.get("work_attention") or {}).get("kind") == "act_refused":
+                    controls["agent_note"] = True  # what I sent did not land: my final waits one round for it
                 ack_content(entry)
                 continue
             if kind in (KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED):
@@ -376,8 +381,6 @@ def _drain_incoming_messages(
                                                                            kind=SECRET_OUTCOME_ROW_KIND))
                     ack_content(entry)
                     continue
-            from ouroboros.answer_facts import (OWNER_CARD_INPUT, accepted_answer_stamp, card_input,
-                                                submission_evidence_lines)
             from ouroboros.owner_words import OWNER_PRESS
             living = card_input(entry, getattr(owner_ctx, "budget_drive_root", None) or drive_root)
             if kind in (KIND_QUIZ_CLOSED, KIND_CARD_INPUT):
@@ -905,21 +908,11 @@ def _handle_forced_finalization(ctx: _RoundLimitContext, reason: str) -> Tuple[s
 
 
 def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """"Stop now" on an in-process direct-chat turn: ZERO further model calls.
+    """Stop now for an in-process turn ends with its candidate or typed host fallback, without a paid Wrap up.
 
-    A pooled task's immediate stop kills its worker; the direct turn has no
-    process of its own, so custody writes this control and the turn ends at
-    its next round boundary with whatever delivery candidate it already
-    holds, else the typed fallback — never a paid final turn (that is the
-    graceful "Wrap up" contract, ``_handle_owner_stop_finalization``).
-
-    The contract reaches past the loop: the killed pooled worker never runs
-    its post-task synthesis, so the stopped direct turn must not either. The
-    existing ``_skip_post_task_synthesis`` marker (the authority-refusal
-    terminal's seam, honoured by ``post_task_checkpoint.is_root_post_task``)
-    is recorded on the tool context here; ``emit_task_results`` copies it
-    onto the task record before the root predicate runs, so no fallback
-    draft, consolidation or promotion bills after the owner's stop."""
+    Unlike a killed pooled worker it can still reach post-work: ``emit_task_results`` copies the skip marker
+    to the task before ``post_task_checkpoint.is_root_post_task`` decides, preventing any post-Stop model call.
+    """
     live_trace = getattr(ctx, "llm_trace", None)
     llm_trace = live_trace if isinstance(live_trace, dict) else {}
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
@@ -932,15 +925,16 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
     # The accepted frame names the host (``owner_stop.host_stop_source``); an open Stop still wins at the terminal.
     if host := host_stop_origin(getattr(tool_ctx, "_host_stop_source", "")):
         ctx.accumulated_usage["cancel_origin"] = host
+    notice = restored_loss_words(ctx.accumulated_usage, ctx.round_idx)
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         return _loop()._forced_fallback_result(
             ctx, llm_trace, candidate.full_text, REASON_OWNER_REQUESTED_FINALIZATION,
-            retained_source="owner_stop_retained_candidate",
+            retained_source="owner_stop_retained_candidate", provider_notice=notice,
         )
     return _loop()._forced_fallback_result(
         ctx, llm_trace,
-        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.",
+        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.{notice}",
         REASON_OWNER_REQUESTED_FINALIZATION, source="owner_stopped_direct_turn",
     )
 
@@ -972,7 +966,7 @@ def _handle_owner_stop_finalization(
 
 def _handle_provider_unavailable(
     ctx: _RoundLimitContext, *, error_kind: str = "provider_unavailable",
-    wait_cause: str = "", waited_sec: float = 0.0, interactive: bool = False,
+    wait_cause: str = "", waited_sec: float = 0.0,
     control_reason: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Provider-death rail wrapper: every arm carries terminal provenance, decided by
@@ -988,7 +982,7 @@ def _handle_provider_unavailable(
         ctx.accumulated_usage["cancel_origin"] = host  # the host's teardown ended the wait; its notice says so
     result = _loop()._provider_unavailable_result(
         ctx, error_kind=error_kind, wait_cause=wait_cause, waited_sec=waited_sec,
-        interactive=interactive, control_reason=control_reason,
+        control_reason=control_reason,
     )
     if host:
         result[1].setdefault("cancel_origin", host)
@@ -1118,18 +1112,28 @@ def _handle_model_wait_control(
             save_before_effects(ctx, "post_batch")
         enter_owner_pause(ctx)
         return None
-    if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling", "accounting_wait_expired"}:
+
+    def end_wait(detail: str) -> None:  # once, by whichever control or authority park ends this worker's round
+        if transport_episode is not None:
+            end_episode_budget(transport_episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail=detail)
+
+    if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling"}:
         if pause_control_kind(error) == "authority":
             # An unreadable owner-Pause fence or launch lock is neither a Stop nor money. Save the
             # same work on the technical rail if it can be captured; otherwise keep this typed cause.
             from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
 
-            request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
+            try:
+                request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
+            finally:  # that save carries the round's wait (``loop._wait_to_park``, or the round top); this worker's own ends
+                end_wait(reason)
         raise error
     owner = current_model_wait()
     root = ctx.status_drive_root or ctx.drive_root
     intent = active_intent(root, ctx.task_id) if root is not None else None
     hard_stop = isinstance(intent, dict) and stop_policy(intent) == STOP_POLICY_IMMEDIATE
+    if hard_stop or reason != "finalize_requested":  # a Pause never comes here: every ending control closes the open wait
+        end_wait(reason)
     from supervisor.owner_stop import runner_reads_stop  # a carried Presence author ends on its own Stop rail (#2012)
     if hard_stop and owner is not None and owner.worker_slot_held and not runner_reads_stop(owner):
         final = ModelWaitInterrupted("cancelled", role=error.model_role, cause=error)
@@ -1148,14 +1152,16 @@ def _handle_model_wait_control(
         ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
     control_text = str(controls.get("finalize_now") or "")
     first_line = control_text.splitlines()[0].strip() if control_text else ""
+    revoked = reason == "finalize_requested" and not control_text and not hard_stop
+    if revoked and not unknown:
+        return None  # a revoked control cannot stop a still-unstarted call, nor the round's open wait
+    end_wait("finalize_now")
     if hard_stop or first_line == REASON_OWNER_STOPPED_DIRECT_TURN:
         return _handle_direct_turn_hard_stop(ctx)
     if reason == "cancelled":
         raise error
-    if reason == "finalize_requested" and not control_text:
-        # A revoked control cannot stop a still-unstarted call. A provider
-        # already interrupted in flight keeps the ordinary unknown no-resend rail.
-        return _handle_provider_unavailable(ctx, error_kind="provider_outcome_unknown") if unknown else None
+    if revoked:  # a provider already interrupted in flight keeps the ordinary unknown no-resend rail
+        return _handle_provider_unavailable(ctx, error_kind="provider_outcome_unknown")
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES
 
@@ -1163,39 +1169,26 @@ def _handle_model_wait_control(
     sent = getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES
     if (reason == "finalize_requested" and first_line == REASON_OWNER_REQUESTED_FINALIZATION and not sent
             and (previous is None or isinstance(previous, PhysicalDispatchInterrupted))):
-        # A fresh Wrap up can arrive after this round's mailbox drain but before
-        # the model call. Rejoin its existing bounded finalizer; no provider wait
-        # was interrupted, and the real drain above consumed this control. So does
-        # a refusal at an admission before any request bytes (a tool the Wrap up
-        # kept from starting, an unsent call, an attempt reserved and released
-        # unsent), unless it carries a sent capture (``preserve_prior_dispatch``).
-        # Older transport episodes and unresolved wire attempts keep their no-call rails.
-        no_call_source, _ = _loop().provider_no_call_source(ctx.accumulated_usage, False)
-        if (no_call_source == "provider_outcome_unknown_no_resend"
-                and not isinstance(ctx.accumulated_usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict)):
-            # Only OPEN custody may deny the owner's graceful stop its one bounded
-            # turn. A SETTLED earlier attempt leaves the mutable error-kind
-            # projection behind; the latch is the round's unresolved-attempt record.
-            no_call_source = ""
-        if transport_episode is not None or not no_call_source:
+        # Wrap up after the drain can still use its bounded finalizer if admission never sent. An open wait has its
+        # own terminal. Otherwise a stale error-kind alone does not fence the summary, but a physical loss does,
+        # even before the fallback walk returns an episode and after the next route clears the last error projection.
+        usage = ctx.accumulated_usage
+        no_call_source, _ = _loop().provider_no_call_source(usage, False)
+        unresolved = (round_lost_answers(usage, ctx.round_idx) or usage.get("_pending_transport_outcome")
+                      or isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict))
+        if transport_episode is not None or (not unresolved and no_call_source in ("", "provider_outcome_unknown_no_resend")):
             return _maybe_early_finalize(ctx, ctx.tools, controls, transport_episode=transport_episode)
     reason_code = (REASON_OWNER_REQUESTED_FINALIZATION
                    if first_line == REASON_OWNER_REQUESTED_FINALIZATION else
-                   "accounting_wait_expired" if reason == "accounting_wait_expired" else
                    "deadline_local" if reason == "deadline" else "finalization_grace")
     trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
     _loop()._finalize_forced_services(ctx, trace)
-    ctx.accumulated_usage.update(execution_status=("infra_failed" if reason == "accounting_wait_expired" else "failed"),
-                                 reason_code=reason_code)
+    ctx.accumulated_usage.update(execution_status="failed", reason_code=reason_code)
     fallback = _loop()._last_assistant_text(ctx.messages) or (
-        "⚠️ Accounting access did not recover within this turn’s wait window; no further model call was made."
-        if reason == "accounting_wait_expired" else
         "⚠️ The model wait ended on the task's stop or deadline; no further model call was made."
     )
-    result = _loop()._forced_fallback_result(
-        ctx, trace, fallback, reason_code, source="model_wait_control",
-        retained_source="model_wait_retained_candidate",
-    )
+    result = no_call_answer(ctx, trace, fallback, reason_code, source="model_wait_control",
+                            retained_source="model_wait_retained_candidate")
     result[2].setdefault("forced_finalization", {}).update(
         control_reason=reason, operation_id=str(getattr(error, "operation_id", "") or ""),
         physical_attempt_state=str(getattr(capture, "state", "") or ""),
@@ -1224,15 +1217,14 @@ def local_deadline_remaining(tool_ctx: Any, limit_ctx: Any = None) -> Optional[f
 def _maybe_deadline_local_finalize(
     ctx: _RoundLimitContext, tools: ToolRegistry
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
-    """Loop-local graceful finalization on a REAL task deadline or explicit execution budget.
+    """Loop-local graceful finalization on an explicit task deadline or execution budget.
 
-    Headless runs (benchmarks, harbor) often get no supervisor finalize_now:
-    the process is killed at the bound, discarding any best-effort artifact.
-    With less than the finalization-grace window left on an explicit calendar
-    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939), self-finalize
-    one tool-less best answer — independent of the supervisor — so a bound
-    NEVER returns emptiness. Never fires without one (no synthesized deadline;
-    leaderboard timeouts stay legal); confirmed waits extend only the execution budget."""
+    When a round boundary enters the finalization reserve on an explicit calendar
+    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939) — and neither an
+    elapsed bound nor a lost answer bars a fresh send — ask for a final answer
+    without executing ordinary host tools. If a bound interrupts an in-flight model
+    call, this loop skips its host tools and makes no further answer request. Never fires
+    without an explicit bound; confirmed waits extend only the execution budget."""
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):
         return None
@@ -1241,6 +1233,8 @@ def _maybe_deadline_local_finalize(
     if remaining <= 0.0 and ends_before_revision(tools._ctx, _loop()._live_delivery_candidate(ctx), "deadline_local"):
         from ouroboros.model_wait import ModelWaitInterrupted
         return _handle_model_wait_control(ctx, ModelWaitInterrupted("deadline"))
+    if lost_in_round(ctx):
+        return None  # a round that lost an answer buys no summary; its next request meets the deadline's own admission
     prompt = (f"[DEADLINE] The task's remaining time is ~{max(0.0, remaining)/60:.1f} min "
               f"and the run will stop at it. {_best_effort_tail(urgent=True)}")
     fallback = "⚠️ Task reached its deadline; local finalization produced no answer."
@@ -1257,8 +1251,9 @@ def _maybe_early_finalize(
         # The owner's "Stop now" on a direct turn costs no call, so it is
         # honest whatever the transport is doing — never reported to the owner
         # as a provider-outage terminal.
-        control_text = str(controls["finalize_now"])
-        if control_text.strip() and control_text.splitlines()[0].strip() == REASON_OWNER_STOPPED_DIRECT_TURN:
+        control = (str(controls["finalize_now"]).splitlines() or [""])[0].strip()
+        if control == REASON_OWNER_STOPPED_DIRECT_TURN:
+            end_episode_budget(transport_episode, limit_ctx.drive_logs, limit_ctx.task_id, limit_ctx.active_model, detail="finalize_now")
             return _handle_direct_turn_hard_stop(limit_ctx)
         if transport_episode is not None:
             # Every other finalize_now flavor during an active outage takes the
@@ -1266,10 +1261,12 @@ def _maybe_early_finalize(
             # bookkeeping was done by the drain, terminalization is prompt.
             return _finalize_now_transport_terminal(
                 transport_episode, drive_logs=limit_ctx.drive_logs,
-                task_id=limit_ctx.task_id, model=limit_ctx.active_model,
-                control_reason=control_text.splitlines()[0].strip(),
+                task_id=limit_ctx.task_id, model=limit_ctx.active_model, control_reason=control,
                 handle_provider_unavailable=functools.partial(_handle_provider_unavailable, limit_ctx),
             )
+        if lost_in_round(limit_ctx):
+            # Its wait can be closed already (a granted repeat's route moved before this drain): still no paid recap.
+            return _handle_provider_unavailable(limit_ctx, error_kind="provider_outcome_unknown", control_reason=control)
         if controls.get("finalize_deadline_ts") is not None:
             _narrow_round_deadline(limit_ctx, controls["finalize_deadline_ts"])
         return _loop()._handle_forced_finalization(limit_ctx, str(controls["finalize_now"]))
@@ -1280,7 +1277,8 @@ def _maybe_early_finalize(
     waiter = getattr(tools._ctx, "model_wait_context", None)
     reason = waiter.control_reason() if waiter is not None else None
     retained = getattr(limit_ctx, "resume_candidate", False)
-    if reason in {"absolute_ceiling", "execution_deadline"} or (retained and reason in {"cancelled", "deadline"}):
+    if (reason in {"absolute_ceiling", "execution_deadline"} or (retained and reason in {"cancelled", "deadline"})
+            or (transport_episode is not None and reason == "cancelled")):
         return _handle_model_wait_control(limit_ctx, ModelWaitInterrupted(reason),
                                           transport_episode=transport_episode)
     # The owner's Pause (a Stop above still wins): the root's durable fence, not
@@ -1292,7 +1290,7 @@ def _maybe_early_finalize(
     if retained:
         # A selected answer does not need a paid wrap-up. An actual elapsed bound still ends it.
         if (remaining := local_deadline_remaining(tools._ctx, limit_ctx)) is not None and remaining <= 0.0:
-            return _handle_model_wait_control(limit_ctx, ModelWaitInterrupted("deadline"))
+            return _handle_model_wait_control(limit_ctx, ModelWaitInterrupted("deadline"), transport_episode=transport_episode)
         return None
     # An active episode owns the deadline sliver: its last free redial +
     # no-resend terminal replace the paid deadline_local finalize call.
@@ -1420,7 +1418,7 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
 
 
 def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, slack: int = 0, telling_floor: bool = False,
-                         tellings_only: bool = False, measured: bool = False) -> bool:
+                         tellings_only: bool = False, measured: bool = False, last_forms: bool = False) -> bool:
     """Narrow memory beside the actual transcript without inventing a smaller route window.
 
     Memory and ordinary host forms pay the slack. Whole-or-outline sections pay only excess.
@@ -1447,7 +1445,8 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
             refused_tokens=(int(saving) if saving or (saving == 0 and slack)
                             else max(1, int(measurement.capacity_deficit_tokens or 0))),
             **({"slack_tokens": int(room)} if room else {}),
-            unsent_start=unread, **{name: True for name, asked in (("telling_floor", telling_floor), ("tellings_only", tellings_only)) if asked},
+            unsent_start=unread, **{name: True for name, asked in (
+                ("telling_floor", telling_floor), ("tellings_only", tellings_only), ("last_forms", last_forms)) if asked},
         )
     def carried(view):  # what a request holds of memory: its system text and the program data row beside the transcript
         return view.system_content_json, getattr(view, "room_data", "")

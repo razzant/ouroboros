@@ -356,6 +356,27 @@ def test_a_run_opened_by_a_reply_sees_the_row_it_answers_whole_once_its_words_ar
     assert row[OWNER_REPLY_CITATION_KEY] is True and len(ctx._owner_directives) == 1  # context, never their words
 
 
+def test_a_letter_question_opens_with_its_peer_words_once_and_separate_from_the_owners(tmp_path):
+    from ouroboros.chat_references import ingress_reply, reply_target
+    from tests._dialogue import confirm_first_use
+    from tests._peer_letter_reply import _row, _selection
+
+    ctx = _door(tmp_path)
+    confirm_first_use(ctx.drive_root)
+    card = _row(ctx.drive_root, to="Velm", state="needs_input", question={"question_id": "q", "text": NOTE})
+    reference = ctx.task_metadata["reply_reference"] = ingress_reply(
+        ctx.drive_root, _selection(card, "question"), web_chat_id=1)
+    messages = _opening(ctx)
+    append_opening_reply(messages, ctx)
+    [source] = _citations(messages)
+    assert source["content"] == f"[Reply source from Velm (peer; MultiBrain question; {_addr(card)}); local Reply to Ouroboros]\n> {NOTE}"
+    assert source[OWNER_REPLY_CITATION_KEY] is True
+    assert [row["content"] for row in ctx._owner_directives] == [ANSWER]
+    append_reply_source(messages, ctx, reply_target(ctx.drive_root, reference), ctx.drive_root, owner=True)
+    kept, link = _citations(messages)  # a later Reply to that part names the quoted source still in view
+    assert kept is source and link[REPLY_SOURCE_SHA_KEY] == source[HOST_TEXT_SHA_KEY] and NOTE not in link["content"]
+
+
 @pytest.mark.parametrize("text", ["A short row.", "Thursday:\n  19:00 East Gallery\n  21:00 café closes"])
 def test_a_short_row_a_reply_preview_shows_or_reflows_rides_as_written_too(tmp_path, text):
     """A Reply's one-line preview is no reading of the row it answers, however short: the row rides as written."""

@@ -250,7 +250,7 @@ def apply_switch_model_route_options(
     if str(owner_words or "").strip():
         basis, err = cited_owner_basis(ctx, owner_words, call_speech=True)
         if err or not basis:
-            return None, "⚠️ owner_words_unverified: cite your human's exact words to record an owner_words route preference."
+            return None, f"⚠️ owner_words_unverified: {err}"
         verified_owner = True
         verified_basis = dict(basis) if isinstance(basis, Mapping) else None
 

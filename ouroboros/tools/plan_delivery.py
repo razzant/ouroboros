@@ -1,4 +1,5 @@
-"""What one participant is told about the council (``plan_ask.participant_content``).
+"""What one participant is told about the council (``plan_ask.participant_content``), and what the critics of a change
+are told about the plan of its work (``plan_of_work_section``).
 
 Selection over the plan record: the asks since the one this seat last answered in, and the
 peer replies to EARLIER asks that settled after that delivery was built — a late settlement
@@ -145,3 +146,81 @@ def delivered_revision(state_root: Any, task_id: str, revision: Mapping[str, Any
     except (OSError, ValueError, KeyError, TypeError):
         out["plan_unavailable"] = str(revision["text_ref"].get("path") or "")
     return out
+
+
+_WORK_PLAN = ("## The plan of the work that asks for this review\n\n"
+              "Its author's account: neither the owner's words nor law for the change.\n\n")
+_UNREAD_PLAN = "The plan record of work {} could not be read: {}"
+_UNREAD_LINE = "No plan was found; a work before {} could not be read."
+_OF_ITS_WORK = "It is the plan of work {}, which this one belongs to; the change may be one part of it.\n\n"
+_OF_EARLIER_WORK = "It is the plan of work {}, an earlier one that this work continues: it may be about something else or already done.\n\n"
+
+
+def plan_of_work_section(ctx: Any) -> str:
+    """The plan of the work that asks for a review, for the critics of its change: the revision a council seat last
+    answered about, whole, and what its author wrote afterwards. It is the plan of the reviewing task, else of the
+    nearest work it belongs to (its parent, its root, then the works that root continues), named. Empty for a work
+    without a plan; what could not be read is said and never fails the review. The host compares nothing with the diff."""
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
+    owner, gaps = task_id, []
+    try:
+        for owner, whose in _line_of_work(ctx, root, gaps) if task_id and root else ():
+            record = plan_record.load_plan_record(root, owner)
+            if plan_record.latest_revision(record) is not None:
+                return _work_plan(record, lambda row, of=owner: delivered_revision(root, of, row), whose.format(owner))
+    except Exception as exc:  # optional context: its reader's failure is a fact for the critic, not for the wave
+        return _WORK_PLAN + _UNREAD_PLAN.format(owner, f"{type(exc).__name__}: {exc}")
+    return _WORK_PLAN + _UNREAD_LINE.format(gaps[0]) if gaps else ""
+
+
+def _line_of_work(ctx: Any, root: Any, gaps: List[str]) -> Any:
+    from ouroboros.tools.commit_gate import resolve_root_task_id
+    from supervisor.continuation_admission import continuation_ancestry
+
+    task, tree, metadata = str(ctx.task_id), resolve_root_task_id(ctx), getattr(ctx, "task_metadata", None)
+    parent = str((metadata if isinstance(metadata, dict) else {}).get("parent_task_id") or "")
+    yield task, ""
+    yield from ((name, _OF_ITS_WORK) for name in dict.fromkeys((parent, tree)) if name and name != task)
+    yield from ((name, _OF_EARLIER_WORK) for name in continuation_ancestry(root, tree, gaps)[1:])
+
+
+def _work_plan(record: Mapping[str, Any], whole: Any, whose: str = "") -> str:
+    from ouroboros.tools.plan_packet import render_delta, render_revision
+
+    head = f"{_WORK_PLAN}{whose}"
+    latest = plan_record.latest_revision(record)
+    answered = {ask.get("revision") for ask in record["asks"] if any(p.get("status") == "answered" for p in ask["participants"])}
+    seen = next((row for row in reversed(record["revisions"]) if row["n"] in answered), None)
+    if seen is None:
+        return f"{head}No council seat has answered about it.\n\n{render_revision(whole(latest))}"
+    seen, latest = whole(seen), whole(latest)
+    if seen["n"] == latest["n"]:
+        return f"{head}The council answered about this text.\n\n{render_revision(seen)}"
+    head += (f"The council last answered about revision {seen['n']}. Its author has written {latest['n'] - seen['n']} more "
+             "since; no seat has answered about them.\n\n")
+    delta, tail = plan_record.revision_delta(seen, latest), ""
+    if lost := seen.get("plan_unavailable"):  # its prose cannot be compared: the latest text stands whole beside the rest
+        delta["plan_previous_unavailable"], tail = lost, f"\nThe latest text, whole:\n\n{render_revision(latest)}"
+    elif seen.get("goal") != latest.get("goal"):
+        tail = f"\nThe goal now reads:\n\n{latest.get('goal') or '(none stated)'}\n"
+    return f"{head}{render_revision(seen)}\n{render_delta(delta, reader='')}{tail}"
+
+
+def without_plan(text: str, plan: str) -> str:
+    """``text`` of a packet that cannot hold the plan beside the change: its place says so (no tool reads it there)."""
+    return text.replace(plan, f"{_WORK_PLAN}Left out: its {len(plan):,} characters do not fit this packet. Judge by the goal above.") if plan else text
+
+
+def plan_of_work_material() -> List[str]:
+    """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the section's own words over
+    fixed placeholders, in each of its forms. The plan is data."""
+    def row(n: int, *bars: tuple) -> Dict[str, Any]:
+        return {"n": n, "goal": f"⟨goal {n}⟩", "plan": f"⟨plan {n}⟩", "affected_paths": [f"⟨path {n}⟩"], "body": n == 2,
+                "done_when": [{"id": i, **{key: f"⟨{key} {n}⟩" for key in ("claim", "support", "surface")}} for i in bars]}
+    rows = [row(1, "kept", "gone"), row(2, "kept", "new")]
+    asks = [[{"revision": n, "participants": [{"status": "answered"}]}] for n in (2, 1)]
+    forms = [_work_plan({"revisions": rows, "asks": ask}, dict, whose.format("⟨work⟩"))
+             for ask, whose in zip(([], *asks), (_OF_ITS_WORK, _OF_EARLIER_WORK, ""))]
+    return [*forms, _work_plan({"revisions": rows, "asks": asks[1]}, lambda r: {**r, "plan": "", "plan_unavailable": "⟨path⟩"}),
+            _WORK_PLAN + _UNREAD_PLAN.format("⟨work⟩", "⟨why⟩"), _WORK_PLAN + _UNREAD_LINE.format("⟨work⟩"), without_plan("⟨plan⟩", "⟨plan⟩")]

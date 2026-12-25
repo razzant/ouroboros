@@ -51,7 +51,6 @@ UNSUPPORTED = "unsupported"  # this transport cannot run on this platform; nothi
 TRANSPORT_UNVERIFIED = "transport_unverified"  # its guard is not yet verified (``reason_code`` names it); nothing sent
 REPLY_AMBIGUOUS = "reply_ambiguous"  # the answer could not be tied to our letter; nothing was forwarded
 SENT_UNCONFIRMED = "sent_unconfirmed"  # the letter may have arrived, with no receipt: watched, never resent
-LOOP_LIMIT_REACHED = "loop_limit_reached"
 FAILED = "failed"
 WAITING_STATES = frozenset({DELIVERED_WAITING, QUEUED_NEXT_TURN})
 STOPPED = "the task was stopped before sending; nothing was sent"  # the detail of a ``failed`` that proves no effect
@@ -72,8 +71,7 @@ MAX_MESSAGE_CHARS = 16000
 MAX_TURN_CHARS = 4000
 MAX_REPLY_CHARS = 32000  # an answer kept for desktop_agent_read; a room note carries at most NOTE_MAX_CHARS of it
 NOTE_MAX_CHARS = 8000  # the agent-note door's text limit (owner_mailbox.TASK_MESSAGE_MAX_CHARS)
-DEFAULT_MAX_HOPS = 2
-HARD_MAX_HOPS = 5
+NOTE_MAX_HOP = 99  # that door takes one or two digits (gateway/agent_note.py); the header and the record count on
 
 REF_RE = re.compile(r"\[Message from Ouroboros · room: .{0,200}? · ref: (dag-[0-9a-f]{12}) · hop: (\d+)\]")
 HOP_RE = re.compile(r"·\s*hop:\s*(\d+)\]")
@@ -193,13 +191,14 @@ def signed_text(message: str, *, room: str, corr_id: str, hop: int, program: str
 
     command = installed_command() or ["ouroboros"]
     label = f"{DISPLAY.get(program, program)} ({short_id(session_id)})"
+    origin_hop = min(hop, NOTE_MAX_HOP)
     if windows():
-        how = _windows_recipe(command[0], label, program, session_id, corr_id, hop, workspace, installation)
+        how = _windows_recipe(command[0], label, program, session_id, corr_id, origin_hop, workspace, installation)
     else:
         where = (f" --installation {_quote(installation)}" if installation else "") + (
             f" --workspace {_quote(workspace)}" if workspace else "")
         how = (f"run: {shlex.join(command)} chat send --from-agent {_quote(label)}{where} --origin-program {program} "
-               f"--origin-session {_quote(session_id)} --correlation-id {corr_id} --origin-hop {hop} "
+               f"--origin-session {_quote(session_id)} --correlation-id {corr_id} --origin-hop {origin_hop} "
                '-- "<message>"')
     return (f"{header(room, corr_id, hop)}\n"
             "(Sent by Ouroboros, not typed directly by the user. Reply normally in this chat; to start a new "

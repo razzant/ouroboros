@@ -38,12 +38,16 @@ EXPLICIT_EMPTY_CHOICES = {"MINIMAX_REGION": MINIMAX_DEFAULT_REGION, "ZAI_PLAN": 
 
 def mark_scalar_inverses(changes: dict, before: Mapping, written: dict, *, present: bool, environ: Mapping) -> None:
     """Distinguish persisted history from what a client's Undo should write."""
+    from ouroboros.config import FLAG_SETTING_KEYS
     from ouroboros.settings_scales import OPTIONAL_BOUND_LEGACY
 
     legacy = (EXPLICIT_EMPTY_CHOICES.keys() | EXPLICIT_BLANK_KEYS) - explicit_blank_choices(before)
     for key in legacy & changes.keys():
         if before.get(key) == "":  # an old blank has the same launch semantics as omission
             changes[key]["undo_unset"] = True
+    for key in changes.keys() & FLAG_SETTING_KEYS:
+        if key in before and before[key] is None:
+            changes[key]["undo_unset"] = True  # inherited; do not pin the former launch value
     if not present and (bounds := OPTIONAL_BOUND_LEGACY.keys() & changes.keys()):
         after_unset = in_force({key: value for key, value in written.items() if key not in bounds}, environ=environ)
         for key in bounds:

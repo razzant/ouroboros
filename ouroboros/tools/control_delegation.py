@@ -884,17 +884,15 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     lineage = contract.get("lineage") or {}
     if str(meta.get("delegation_role") or lineage.get("delegation_role") or "") == "subagent":
         return "⚠️ TOOL_ERROR (move_to_project): subagents inherit the parent's project scope."
-    from ouroboros.project_facts import explicit_project_id_ok, project_id_from_display_name
-    from ouroboros.project_naming import clean_model_title
+    from ouroboros.project_facts import explicit_project_id_ok
     from ouroboros.project_dialogue import AGENT_RECEIPT_ID_PREFIX
     from ouroboros.tools.control import _attach_origin_from_metadata, _emit_and_wait_for_routing
 
-    name = clean_model_title(project_name) or str(project_name or "").strip()
+    name = str(project_name or "").strip()  # whole: placement decides what a room can store of it
     pid = str(project_id or "").strip()
     if pid and not explicit_project_id_ok(pid):
         return "⚠️ TOOL_ARG_ERROR (move_to_project): project_id must be filesystem-clean."
-    pid = pid or project_id_from_display_name(name)
-    if not name and not str(project_id or "").strip():
+    if not name and not pid:
         return "⚠️ TOOL_ARG_ERROR (move_to_project): provide project_name or project_id."
     tid = str(getattr(ctx, "task_id", "") or "")
     if not tid:
@@ -903,7 +901,8 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
     from ouroboros.tool_access import canonical_data_root
 
     try:
-        basis = placement_basis(canonical_data_root(ctx), tid, pid)
+        basis = placement_basis(canonical_data_root(ctx), tid, pid, name=name)
+        pid = pid or basis["project_id"]
     except Exception as exc:
         return f"⚠️ SCOPE_REJECTED: placement could not be prepared ({type(exc).__name__}: {exc})."
     token = uuid.uuid4().hex
@@ -911,17 +910,17 @@ def _move_to_project(ctx: ToolContext, project_name: str = "", project_id: str =
         "type": "ensure_project_scope", "task_id": tid, "project_id": pid,
         "project_name": name, "routing_token": token, "_project_admission": basis,
         "client_message_id": f"{AGENT_RECEIPT_ID_PREFIX}{token}", "ts": utc_now_iso(),
+        **({} if str(project_id or "").strip() else {"project_by_name": True}),
     }
     _attach_origin_from_metadata(ctx, evt)
-    mode, receipt = _emit_and_wait_for_routing(ctx, evt)
+    _mode, receipt = _emit_and_wait_for_routing(ctx, evt)
     status = str(receipt.get("status") or "unconfirmed")
     if status == "delivered":
         actual = str(receipt.get("target") or pid)
         return (f"OK: this work ({tid}) lives in project '{actual}'. "
                 "Its routing, journal and knowledge now use that room; folder and writer lease "
                 "change at its next execution boundary. Knowledge is not automatically reloaded.")
-    reason = str(receipt.get("reason") or "confirmation_pending")
     if status in {"rejected", "needs_manual_target"}:
-        return f"⚠️ SCOPE_REJECTED ({reason}): {receipt.get('detail') or 'placement did not complete'}."
-    return (f"SCOPE_UNCONFIRMED: placement of this work in '{pid}' is pending ({mode}, {reason}). "
-            "Its durable binding remains the authority; move_to_project can reconcile it.")
+        return (f"⚠️ SCOPE_REJECTED ({receipt.get('reason') or 'no reason recorded'}): "
+                f"{receipt.get('detail') or 'placement did not complete'}.")
+    return f"Move of this work to project '{pid}' requested; until it lands this work stays in its present room."

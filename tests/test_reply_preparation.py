@@ -346,6 +346,13 @@ def test_a_park_request_and_a_slot_held_on_mail_are_waits_not_work(world):
     assert _chats(world) == [4]
     announced = events.get_nowait()
     assert announced["type"] == "typing_start" and announced["task_id"] == "root-s"
+    # A work redialing its unreachable model all night prepares nothing either (``loop_transport``).
+    model_sleep.declare_in_slot_wait(ctx, "model:", time.time() + 60, kind="connection_wait")
+    _handle_cognitive_operation(events.get_nowait(), running)
+    assert _chats(world) == []
+    model_sleep.end_in_slot_wait(ctx, "model:")
+    _handle_cognitive_operation(events.get_nowait(), running)
+    assert _chats(world) == [4]
     assert call_segments(["await_messages", "read_file"]) == [[0], [1]], (
         "a wait tool never shares its round with working tools")
 

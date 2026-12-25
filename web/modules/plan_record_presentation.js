@@ -159,6 +159,11 @@ function planDoneWhenLines(revision) {
     return ['done_when:', ...rows.map((row) => `  ${text(row.id)}: ${text(row.claim)}${text(row.support) ? ` — shown by: ${text(row.support)}` : ''}`)];
 }
 
+// A reply whose object broke together with its list of objections (``plan_record.parse_reply``): its words are read,
+// the list is not, so no count of it is a fact.
+export const planListUnread = (reply) => (Array.isArray(reply?.ignored) ? reply.ignored : [])
+    .some((item) => item?.key === 'objections' && item?.index === 'all');
+
 // A model named by the reply is different from the target or an old label in the record.
 export function planParticipantModels(participant) {
     const named = ['answered', 'unparseable'].includes(participant.status)
@@ -232,7 +237,8 @@ export function planRecordGroup(owner, record, detail) {
                             .map((o) => text(o && typeof o === 'object' ? (o.text || o.claim || o.id) : o)).filter(Boolean);
                         return `${who}: answered${prose ? `: ${prose}` : ''}${points.length ? ` — advice, never holds: ${points.join('; ')}` : ''}`;
                     }
-                    return `${who}: answered — ${n} objection${n === 1 ? '' : 's'}${w ? `, ${w} withdrawn` : ''}${prose ? `: ${prose}` : ''}`;
+                    const said = planListUnread(reply) ? 'objections not projected' : `${n} objection${n === 1 ? '' : 's'}`;
+                    return `${who}: answered — ${said}${w ? `, ${w} withdrawn` : ''}${prose ? `: ${prose}` : ''}`;
                 }
                 if (p.status === 'not_dispatched') return `${who}: not sent — ${text(p.not_dispatched_reason) || 'not sendable'}`;
                 if (p.status === 'pending') return `${who}: awaiting`;

@@ -304,7 +304,7 @@ def test_floor_fact_records_index_runs_against_its_element_order():
     snapshot = syn.snapshot(room_facts=syn.room("1", lane1=replies))
     hole = mf.level_with(snapshot, mv.FULL_VIEW, ["F2:" + replies[1]["address"]])  # authored selection may have a hole
     facts = mf.view_facts(snapshot, hole, window_tokens=200_000, mode="max", allowances={})
-    assert facts["floor"]["runs"] == {"F2": [[1, 1]]} and facts["floor"]["forms_version"] == mf.FORMS_VERSION == 3
+    assert facts["floor"]["runs"] == {"F2": [[1, 1]]} and facts["floor"]["forms_version"] == mf.FORMS_VERSION == 5
     assert "addressed" not in facts["floor"] and mf.kept_level(snapshot, facts) == hole
     unversioned = {key: value for key, value in facts["floor"].items() if key != "forms_version"}
     assert mf.kept_level(snapshot, {"floor": unversioned}) == mv.FULL_VIEW
@@ -349,7 +349,7 @@ def test_story_cuts_old_pages_before_fresh_retellings_without_changing_display(t
     for n in range(3):
         row = chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(n), "text": f"Words {n}"}])[0]
         ids.append(write(ctx, kind="page", text=f"Page {n}. " + "p" * 8_000,
-                         covers={"from": addr(row), "to": addr(row)})["node_id"])
+                         covers={"from": addr(row), "to": addr(row)}, told=[addr(row)])["node_id"])
     part = write(ctx, kind="part", text="Fresh retelling. " + "r" * 8_000, member_ids=ids[1:],
                  expected_sequence=store.room_head("1"))["node_id"]
     snapshot = mv.capture_memory_view(tmp_path, {"id": "next0001", "chat_id": 1}, mv.ROLE_DEFAULTS["integrator"])
@@ -467,6 +467,62 @@ def test_a_carried_run_of_lead_tellings_never_spans_two_stages():
                                 story_floor=mf.carried_story_floor(carried))
     assert held <= mf.inherited_pairs(child) and ("F5l", "page-unfolded") not in mf.inherited_pairs(child)
     assert withdrawn["text"] in mv.render_story(child, mf.inherited_level(child))
+
+
+@pytest.mark.parametrize("written", [(0, 1), (1, 0)], ids=["main-first", "main-last"])
+@pytest.mark.parametrize("replied", ["after", "before"])
+def test_the_word_my_human_said_later_stays_when_one_of_two_quotes_must_go(tmp_path, replied, written):
+    """He asked to send a draft and then took it back, in two rooms. Main's page also holds a reply of mine, after both or
+    before both, so its first or its last row stands on the wrong side of the other page's: neither says how old the word
+    it quotes is. When one quote must go it is the earlier word, whichever page carries it and whichever I wrote first."""
+    from tests.test_memory_sealing import addr, chat, ctx_for, ts, write
+    from ouroboros.chronicle_store import ChronicleStore
+
+    ChronicleStore(tmp_path).ensure_activated()
+    words = ["Send the draft to the project when it is ready. " * 4, "I changed my mind: keep the draft private for now. " * 4]
+    said = [(1, "in", words[0]), (555, "in", words[1]), (1, "out", "Read.")] if replied == "after" else [
+        (1, "out", "The draft is here."), (555, "in", words[0]), (1, "in", words[1])]
+    rows = chat(tmp_path, [{"chat_id": room, "direction": way, "ts": ts(n + 1), "text": text} for n, (room, way, text) in enumerate(said)])
+    pages = [(1, 0, 2, 0 if replied == "after" else 2), (555, 1, 1, 1)]  # room, first and last row covered, the row quoted
+    ids = {}
+    for room, first, last, quoted in (pages[n] for n in written):
+        made = write(ctx_for(tmp_path, "writer01", current_chat_id=room), kind="page", text="A word on the draft. " + "The terms are his. " * 20,
+                     covers={"from": addr(rows[first]), "to": addr(rows[last])},
+                     quotes=[{"address": addr(rows[quoted]), "text": said[quoted][2].strip(), "speaker": "human"}])
+        assert made["ok"], made
+        ids[words.index(said[quoted][2])] = made["node_id"]
+    task = {"id": "next0001", "chat_id": 1}
+    snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+    by_age = [f"quote:{ids[0]}:0", f"quote:{ids[1]}:0"]
+    assert [ident for step, ident in mf._elements(snapshot).listed if ident.startswith("quote:")] == by_age
+    least = mf.fit_memory_view(snapshot, frame(0))
+    assert set(by_age) <= set(dict(least.addressed)["F7"])
+    level = mf.fit_memory_view(snapshot, frame(tokens(snapshot, least) + mf.view_tokens(max(words, key=len)) + 60))
+    text = mv.render_story(snapshot, level)
+    assert [word.strip() in text for word in words] == [False, True]
+    placed = [entry["id"] for entry in snapshot.story]  # my pages stay where I published them
+    assert placed == sorted(placed, key=lambda ident: next(entry["floor_order"][1] for entry in snapshot.story if entry["id"] == ident))
+
+
+def test_my_humans_quotes_are_read_by_the_time_in_their_address_in_the_view_and_in_a_childs_floor():
+    """The time is the row's own, in UTC where it names no offset, as every period reads it; one that cannot be read goes
+    first, and one time leaves the record's sequence and the quote's index to decide. A child finds again exactly the
+    quotes its parent held by address, by the same places."""
+    import dataclasses
+    import json
+
+    story = syn.placed_pages(6, 2_000)
+    stamps = ["2026-09-05T10:00:00+00:00", "2026-09-05T08:00:00", "2026-09-05T12:30:00+05:00", "", "no time", "2026-09-05T08:00:00Z"]
+    for page, stamp in zip(story, stamps):
+        page["quotes"] = [{"speaker": "human", "address": f"row:1@{stamp}#{n:012x}", "text": f"WORD {page['id']} #{n}"} for n in range(2)]
+    parent = syn.snapshot(story=story)
+    listed = [ident for step, ident in mf._elements(parent).listed if step == "F7"]
+    assert listed == [f"quote:{story[at]['id']}:{n}" for at in (3, 4, 2, 1, 5, 0) for n in range(2)]
+    for count in range(1, len(listed) + 1):  # every run a walk can take: the oldest first
+        dropped = {("F7", ident) for ident in listed[:count]}
+        carried = json.loads(json.dumps(mf.story_floor_of(syn.held_plan(parent, mf._elements(parent).level(dropped)), "max")))
+        child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=mf.carried_story_floor(carried))
+        assert len(carried["F7"]) == 1 and mf.inherited_pairs(child) == dropped, count
 
 
 def test_a_childs_inherited_story_leaves_out_exactly_the_owner_quotes_its_parent_held_by_address():

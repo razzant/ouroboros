@@ -13,6 +13,7 @@ from __future__ import annotations
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests._owner_continue_helpers import NONCE, _interrupted, _running_predecessor
 from tests._store_shared import delete_result, seed_result
 
@@ -28,7 +29,7 @@ def _owner_mail(tmp_path, task_id="pred-1"):
     write_owner_message(tmp_path, "peer says hi", task_id, msg_id="peer-1", kind=KIND_TASK_MESSAGE)
 
 
-# ``accounting_wait_expired``: a running direct turn whose accounting wait outlived its idle window.
+# ``accounting_wait_expired``: an earlier version's direct turn whose accounting wait outlived its idle window.
 @pytest.mark.parametrize("reason_code", ["", "accounting_wait_expired"], ids=["restart", "accounting_expiry"])
 def test_continue_admits_a_new_root_with_exact_owner_sources_and_replays_it_forever(tmp_path, monkeypatch, reason_code):
     from ouroboros.task_results import load_task_result, write_task_result
@@ -2018,8 +2019,8 @@ def test_cold_opening_keeps_its_identity_through_a_routed_start(tmp_path, monkey
     ctx.current_chat_id, ctx.task_id = 7, successor["id"]
     _initialize_owner_directives(ctx, [{"role": "user", "content": successor["text"]}])
     events = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (events.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: events.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     control_routing._start_task(ctx, "Read the building notes", title="Read notes")
     [event] = events
@@ -2339,7 +2340,11 @@ def test_continue_and_owner_corpus_preserve_host_typed_closure_and_ignore_bad_ma
 
 
 @pytest.mark.parametrize("settled", [False, True], ids=["live_mailbox", "settled_unread_mailbox"])
-def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, monkeypatch, settled):
+@pytest.mark.parametrize("part_words", [
+    None, "", "Beginning.\n" + "x" * 4700 + "\nThe exact middle.\n" + "y" * 4500 + "\nEnd.",
+], ids=["ordinary", "given-empty", "given-long"])
+def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, monkeypatch, healthy_main, settled,
+                                                                     part_words):
     """A normal work that really received a direct Reply and crashed before reading it keeps that return address
     on Continue (whether the mailbox is still live or already settled into ``unread_mailbox``), and answers once
     under the existing idempotent relay path."""
@@ -2359,6 +2364,18 @@ def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, 
     _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     owner_row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-11-24T10:00:00Z",
                  "text": "Switch to the smaller cohort.", "client_message_id": "reply-crash-1", "attachments": []}
+    if part_words is not None:
+        from ouroboros.chat_references import ingress_reply, stored_reply
+        from ouroboros.reply_source import captured_selection
+        from tests._peer_letter_reply import _row, _selection
+
+        fact = {"answer": ""} if not part_words else {"answer": None, "answer_chars": len(part_words)}
+        monkeypatch.setattr("ouroboros.place_projection.letter_words", lambda *_a: part_words)
+        card = _row(tmp_path, state="done", reply="given", to="Sample Peer", **fact)
+        accepted = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1)
+        owner_row["reply_to"] = stored_reply(accepted)
+        # This capture lives in the delivery, not in the accepted chat row or its digest.
+        peer_source = captured_selection(tmp_path, owner_row, accepted)
     dialogue_store.append(tmp_path, "chat", owner_row)
     address = format_address(row_address(owner_row))
     rid = f"work-reply:{row_address(owner_row)['row_sha256']}"
@@ -2367,7 +2384,8 @@ def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, 
     _running_predecessor(tmp_path, "pred-1", chat_id=7)
     write_task_result(tmp_path, "pred-1", "running", open_relays={})  # persisted before the Reply arrived
     entry, fresh = write_relay(tmp_path, "pred-1", relay_id=rid, note="",
-                               quotes=[owner_quote(tmp_path, owner_row, address=address)],
+                               quotes=[owner_quote(tmp_path, owner_row if part_words is None else
+                                                   {**owner_row, "_owner_reply_target": peer_source}, address=address)],
                                chat_id=1, teller_task_id="", canonical_root=tmp_path, work_reply=True)
     assert fresh and entry["work_reply"] is True
     # Predecessor crashes before draining the mailbox.
@@ -2375,6 +2393,8 @@ def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, 
     if settled:
         assert settle_task_mailbox(tmp_path, "pred-1", tmp_path)
 
+    if part_words is not None:
+        monkeypatch.setattr("ouroboros.peer_letter_reply.resolve_row", lambda *_a, **_kw: (None, {}))
     admitted = admit_continuation("pred-1", action_nonce=NONCE)
     assert admitted["ok"] is True, admitted
     successor_id = admitted["successor_task_id"]
@@ -2385,6 +2405,25 @@ def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, 
     carried = owner_sources_meta["open_relays"][rid]
     assert carried["work_reply"] is True and carried["source"]["chat_id"] == 1 and carried["source"]["address"] == address
     assert address in owner_sources_meta["held_owner_messages"]
+    if part_words is not None:
+        from ouroboros.delegated_owner_projection import CONTINUE_SPANS
+        from ouroboros.peer_letter_reply import captured, source_header
+
+        text = succ["text"]
+        [reply] = [r["reply_to"] for r in succ["metadata"]["owner_corpus"] if r.get("reply_to")]
+        assert captured(reply)["words"] == part_words
+        heading = source_header(peer_source)
+        assert text.count(heading) == 1 and "Sample Peer (peer; MultiBrain final reply" in heading
+        assert "Letter status text must not be quoted." not in text and "source unavailable" not in heading
+        if part_words:
+            from ouroboros.peer_letters import quoted_letter
+
+            assert text.count(quoted_letter(part_words)) == 1 and text.count("The exact middle.") == 1
+        else:
+            assert "empty reply" in heading
+        spans = succ["metadata"][CONTINUE_SPANS]["spans"]
+        assert owner_row["text"] in [text[start:end] for start, end, _event in spans]
+        assert all(not start <= text.index(heading) < end for start, end, _event in spans)
 
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     ctx = registry._ctx
@@ -2412,6 +2451,254 @@ def test_unread_committed_work_reply_keeps_return_address_on_continue(tmp_path, 
     assert ctx.event_queue.qsize() == 1 and not ctx._open_relays
     owed = {item["delivery_id"]: item for item in terminal_delivery.pending_deliveries(tmp_path)}
     assert owed[did]["text"] == "Switched to the smaller cohort."
+
+
+@pytest.mark.parametrize("captured_in", ["accepted_reference", "terminal_corpus", "another_part"])
+def test_continue_keeps_the_letter_words_a_first_turn_reply_captured(tmp_path, monkeypatch, healthy_main, captured_in):
+    """A first turn that replies to a part of a peer letter is interrupted after its sender ended, and the card's
+    history cannot be read at Continue. The words accepted with that Reply come back from the predecessor's
+    ``reply_reference`` or its captured owner corpus, for that very part only, and never as the owner's words."""
+    from types import SimpleNamespace
+
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import row_address
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.delegated_owner_projection import CONTINUE_SPANS
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.peer_letter_reply import captured, source_header
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.review_evidence_sections import _accept_owner_directives
+    from supervisor.continuation_admission import admit_continuation
+    from tests._peer_letter_reply import _row, _selection
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    answer = "The cohort answer words."
+    card = _row(tmp_path, state="done", reply="given", answer=answer, to="Sample Peer")
+    letter = card["peer_letter_card"]["text"]
+    accepted = ingress_reply(tmp_path, _selection(card, "letter"), web_chat_id=1)
+    other_part = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1)
+    owner_row = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-12-21T10:12:00Z",
+                 "text": "Use the smaller cohort.", "client_message_id": "reply-first-1", "attachments": [],
+                 "reply_to": stored_reply(accepted)}
+    dialogue_store.append(tmp_path, "chat", owner_row)
+    ref = {**build_owner_message_ref(chat_id=1, client_message_id="reply-first-1", ts=owner_row["ts"],
+                                     text=owner_row["text"]), "row_sha256": row_address(owner_row)["row_sha256"]}
+    turn = {"origin_message_ref": ref, "origin_message_text": owner_row["text"],
+            "reply_reference": other_part if captured_in == "another_part" else accepted}
+    evidence = {}
+    if captured_in != "accepted_reference":  # the corpus the running turn had captured before it was interrupted
+        ctx = SimpleNamespace(task_id="pred-1", drive_root=tmp_path, task_metadata=turn, _owner_directives=[])
+        _initialize_owner_directives(ctx, [{"role": "user", "content": owner_row["text"]}])
+        evidence = {"review_evidence": {"task_inputs": {
+            "owner_requirements_and_decisions": _accept_owner_directives(ctx, tmp_path, "pred-1")}}}
+    if captured_in == "terminal_corpus":  # the corpus alone holds the capture
+        turn = {key: value for key, value in turn.items() if key != "reply_reference"}
+    _interrupted(tmp_path, chat_id=1, metadata=turn, origin_message_ref=ref, origin_message_text=owner_row["text"],
+                 **evidence)
+    monkeypatch.setattr("ouroboros.peer_letter_reply.resolve_row", lambda *_a, **_kw: (None, {}))
+
+    admitted = admit_continuation("pred-1", action_nonce=NONCE)
+    assert admitted["ok"] is True, admitted
+    [succ] = [row for row in workers.PENDING if row["id"] == admitted["successor_task_id"]]
+    [opening] = succ["metadata"]["owner_corpus"]
+    assert opening["content"] == owner_row["text"]
+    reply, text = opening["reply_to"], succ["text"]
+    heading = source_header(reply)
+    assert text.count(heading) == 1 and answer not in text
+    spans = succ["metadata"][CONTINUE_SPANS]["spans"]
+    assert owner_row["text"] in [text[start:end] for start, end, _event in spans]
+    assert all(not start <= text.index(heading) < end for start, end, _event in spans)
+    if captured_in == "another_part":  # another part's capture names another address
+        assert captured(reply) is None and "source unavailable" in heading and "Exact literal" not in text
+    else:
+        from ouroboros.peer_letters import quoted_letter
+
+        assert captured(reply)["words"] == letter and text.count(quoted_letter(letter)) == 1
+        assert (reply["source_available"], reply["text"], reply["author"]) == (True, letter, "Ouroboros")
+        assert "source unavailable" not in heading
+
+
+def _web_opened_turn(tmp_path, monkeypatch, sent):
+    """The metadata a web message leaves in the record of the first turn it opens, as that door and the dequeue write
+    it: the sender's own selection (``reply_to``), the reference its acceptance captured, the saved row's identity."""
+    from supervisor import message_bus
+    from tests._web_chat import _web_bridge
+
+    bridge, _echoes = _web_bridge(tmp_path, monkeypatch)
+    bridge.handle_web_message("Use the smaller cohort.", client_message_id="reply-first-1", task_metadata=sent)
+    packet = bridge._inbox.get_nowait()
+    ref = message_bus.record_inbound_message(bridge, packet, chat_id=1, user_id=1, client_message_id="reply-first-1",
+                                             text=packet["text"], ts="")
+    return {**packet["task_metadata"], "origin_message_ref": ref, "origin_message_text": packet["text"],
+            "origin_message_snapshot": packet["_origin_snapshot"]}
+
+
+def _interrupted_turn(tmp_path, turn, *, twin=None):
+    """That turn as its interruption left it; ``twin``: the metadata whose opening its captured owner corpus holds."""
+    from types import SimpleNamespace
+
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.review_evidence_sections import _accept_owner_directives
+
+    evidence = {}
+    if twin:
+        ctx = SimpleNamespace(task_id="pred-1", drive_root=tmp_path, task_metadata=twin, _owner_directives=[])
+        _initialize_owner_directives(ctx, [{"role": "user", "content": twin["origin_message_text"]}])
+        evidence = {"review_evidence": {"task_inputs": {
+            "owner_requirements_and_decisions": _accept_owner_directives(ctx, tmp_path, "pred-1")}}}
+    _interrupted(tmp_path, chat_id=1, metadata=turn, origin_message_ref=turn["origin_message_ref"],
+                 origin_message_text=turn["origin_message_text"], **evidence)
+
+
+def _continue_unread(monkeypatch):
+    """Continue while the saved owner row cannot be read. Nothing may read the letter's card in its place."""
+    from supervisor.continuation_admission import admit_continuation
+
+    with monkeypatch.context() as unread:
+        unread.setattr("ouroboros.project_dialogue.resolve_owner_message_source", lambda *_a, **_kw: None)
+        unread.setattr("ouroboros.peer_letter_reply.resolve_row",
+                       lambda *_a, **_kw: pytest.fail("Continue read the letter's card instead"))
+        return admit_continuation("pred-1", action_nonce=NONCE)
+
+
+@pytest.mark.parametrize("record", ["own_selection", "given_empty_reply", "matching_twin", "twin_of_the_selected_part",
+                                    "twin_beside_the_accepted_words", "twin_without_words"])
+def test_continue_keeps_a_proven_letter_part_when_the_owner_row_cannot_be_read(
+        tmp_path, monkeypatch, healthy_main, record):
+    """An interrupted first turn answered a part of a peer letter, and at Continue its saved owner row cannot be read.
+    The sender's own retained selection proves the words accepted with that Reply, a given empty reply included; else
+    the opening's corpus twin must name that very part. A part whose words nobody kept stays named, as unavailable."""
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.delegated_owner_projection import CONTINUE_SPANS
+    from ouroboros.peer_letter_reply import captured, same_selection, source_header
+    from tests._peer_letter_reply import _row, _selection
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    part, answer = ("answer", "") if record == "given_empty_reply" else ("letter", "The cohort answer words.")
+    card = _row(tmp_path, state="done", reply="given", answer=answer, to="Sample Peer")
+    chosen = _selection(card, part)
+    turn = _web_opened_turn(tmp_path, monkeypatch, chosen)
+    accepted, twin = turn["reply_reference"], dict(turn)
+    kept = captured(accepted)
+    assert kept and same_selection(accepted, turn["reply_to"]), "the door leaves both in the record"
+    if record == "matching_twin":  # the start record proves nothing: no selection, and its reference kept no words
+        del turn["reply_to"]
+        turn["reply_reference"] = stored_reply(accepted)
+    elif record == "twin_of_the_selected_part":
+        turn["reply_reference"] = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1)
+    elif record == "twin_beside_the_accepted_words":  # the twin names the part, the accepted reference has its words
+        del turn["reply_to"]
+        twin["reply_reference"] = stored_reply(accepted)
+    elif record == "twin_without_words":
+        turn["reply_reference"] = twin["reply_reference"] = stored_reply(accepted)
+        kept = None
+    with monkeypatch.context() as unread:  # the running turn could not read the letter's card for its corpus either
+        unread.setattr("ouroboros.peer_letter_reply.resolve_row", lambda *_a, **_kw: (None, {}))
+        _interrupted_turn(tmp_path, turn, twin=twin if "twin" in record else None)
+
+    admitted = _continue_unread(monkeypatch)
+    assert admitted["ok"] is True, admitted
+    [succ] = [row for row in workers.PENDING if row["id"] == admitted["successor_task_id"]]
+    [opening] = succ["metadata"]["owner_corpus"]
+    assert opening["content"] == "Use the smaller cohort."
+    reply, text = opening["reply_to"], succ["text"]
+    assert same_selection(reply, chosen["reply_to"]) and captured(reply) == kept
+    if kept and kept["words"]:
+        from ouroboros.peer_letters import quoted_letter
+
+        assert text.count(quoted_letter(kept["words"])) == 1
+    assert reply["source_available"] is bool(kept)
+    heading = source_header(reply)
+    assert text.count(heading) == 1 and ("source unavailable" in heading) is (kept is None)
+    assert ("; empty reply" in heading) is (part == "answer")
+    assert part == "answer" or answer not in text, "another part's words never stand in"
+    spans = succ["metadata"][CONTINUE_SPANS]["spans"]
+    assert opening["content"] in [text[start:end] for start, end, _event in spans]
+    assert all(not start <= text.index(heading) < end for start, end, _event in spans)
+
+
+@pytest.mark.parametrize("record", ["unnamed", "another_part", "another_part_and_its_twin",
+                                    "unnamed_with_another_twin", "another_card", "words_not_kept"])
+def test_continue_names_an_unproven_letter_part_instead_of_dropping_it(tmp_path, monkeypatch, healthy_main, record):
+    """What the record keeps does not prove which letter part the interrupted turn's opening answered, and the saved
+    owner row that names it cannot be read. Continue refuses with that owner-source gap before any write, so the same
+    press admits the work, with the right words, once the row can be read again."""
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.peer_letter_reply import captured
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import admit_continuation
+    from tests._peer_letter_reply import _row, _selection
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    facts = {"state": "done", "reply": "given", "answer": "The cohort answer words.", "to": "Sample Peer"}
+    card = _row(tmp_path, **facts)
+    turn = _web_opened_turn(tmp_path, monkeypatch, _selection(card, "letter"))
+    another = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1)
+    if record.startswith("unnamed"):
+        del turn["reply_to"]
+    elif record.startswith("another_part"):
+        turn["reply_reference"] = another
+    elif record == "another_card":
+        later = _row(tmp_path, roles={"ts": "2026-12-21T10:11:13.001000+00:00"}, text="A later letter.", **facts)
+        turn["reply_to"] = _selection(later, "letter")["reply_to"]
+    else:
+        turn["reply_reference"] = stored_reply(turn["reply_reference"])
+    _interrupted_turn(tmp_path, turn, twin={**turn, "reply_reference": another} if "twin" in record else None)
+
+    refused = _continue_unread(monkeypatch)
+    assert refused == {"ok": False, "error": "owner_source_missing", "gaps": ["original_owner_reply_unverified"]}
+    assert workers.PENDING == [] and not load_task_result(tmp_path, "pred-1").get("continued_by")
+
+    admitted = admit_continuation("pred-1", action_nonce=NONCE)
+    assert admitted["ok"] is True, admitted
+    [succ] = [row for row in workers.PENDING if row["id"] == admitted["successor_task_id"]]
+    [opening] = succ["metadata"]["owner_corpus"]
+    assert captured(opening["reply_to"])["words"] == card["peer_letter_card"]["text"]
+
+
+@pytest.mark.parametrize("replied", [False, True], ids=["no_reply", "ordinary_reply"])
+def test_an_unreadable_owner_row_refuses_no_ordinary_message(tmp_path, monkeypatch, healthy_main, replied):
+    """That refusal belongs to letter parts alone: an opening without a Reply, or with one to an ordinary message,
+    is admitted as before."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+
+    _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    said = {"chat_id": 1, "direction": "out", "ts": "2026-12-21T10:11:12Z", "text": "Two cohorts are ready."}
+    dialogue_store.append(tmp_path, "chat", said)
+    address = format_address(row_address(said))
+    turn = _web_opened_turn(tmp_path, monkeypatch, {"reply_to": address} if replied else {})
+    assert (turn.get("reply_reference") or {}).get("address", "") == (address if replied else "")
+    _interrupted_turn(tmp_path, turn)
+
+    admitted = _continue_unread(monkeypatch)
+    assert admitted["ok"] is True, admitted
+    [succ] = [row for row in workers.PENDING if row["id"] == admitted["successor_task_id"]]
+    assert [row["content"] for row in succ["metadata"]["owner_corpus"]] == ["Use the smaller cohort."]
+
+
+def test_a_busy_store_is_asked_once_and_does_not_cost_the_proven_letter_part(tmp_path, monkeypatch, healthy_main):
+    """A store too busy to give the owner row counts as an unreadable row, never as an opening without its Reply, and
+    the retained proof costs no second read of it."""
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.peer_letter_reply import captured
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_results import load_task_result
+    from tests._peer_letter_reply import _row, _selection
+
+    asked = []
+
+    def busy(_root, ref):
+        asked.append(ref)
+        raise StoreBusy("simulated: the dialogue store is busy", reason="contention")
+
+    _install_queue(tmp_path, monkeypatch)
+    turn = _web_opened_turn(tmp_path, monkeypatch, _selection(_row(tmp_path), "letter"))
+    _interrupted_turn(tmp_path, turn)
+    monkeypatch.setattr("ouroboros.project_dialogue.resolve_owner_message_source", busy)
+    sources = owner_sources(tmp_path, load_task_result(tmp_path, "pred-1"), "pred-1")
+    assert sources["gaps"] == [] and asked == [turn["origin_message_ref"]]
+    assert captured(sources["original"]["reply_to"]) == captured(turn["reply_reference"])
 
 
 @pytest.mark.parametrize("settled", [False, True], ids=["live_mailbox", "settled_unread_mailbox"])

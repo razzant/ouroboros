@@ -9,7 +9,7 @@ import {
     seatOwed, seatStateView,
 } from './review_record_card.js';
 import { statusMarkHtml } from './status_mark.js';
-import { planParticipantModels } from './plan_record_presentation.js';
+import { planListUnread, planParticipantModels } from './plan_record_presentation.js';
 import { fluentIcon } from './page_icons.js';
 import { fmt, tx } from './i18n.js';
 import { hostWords, noticeLine } from './host_notice_text.js';
@@ -243,7 +243,7 @@ function participantState(participant, objections, live) {
     if (status === 'pending') return { word: tx('awaiting'), tone: live ? 'working' : 'neutral' };
     if (status === 'not_dispatched') return { word: tx('not sent'), tone: 'warn' };
     if (status !== 'answered') return { word: tx('unavailable'), tone: 'warn' };
-    if (objections === null) return { word: tx('answered · objections not projected'), tone: 'neutral' };
+    if (objections === null || planListUnread(participant.reply)) return { word: tx('answered · objections not projected'), tone: 'neutral' };
     const mine = objections.filter(objection => objection.seat === text(participant.seat_id));
     const holding = mine.filter(objection => objection.holds).length;
     const withdrawn = Array.isArray(participant.reply?.withdrawn) ? participant.reply.withdrawn.length : 0;

@@ -66,7 +66,7 @@ def test_server_navigation_and_chat_static_contracts():
     ui = _read("web/modules/settings_ui.js")
     costs = _read("web/modules/costs.js")
 
-    assert "def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:" in server_source
+    assert "def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: bool = False) -> dict:" in server_source
     assert '"evolution_state": evolution_state,' in state_source
     assert 'request.query_params.get("force")' in control_source
     # The page-shown payload on forward navigation and Back is exercised in test_extensions_routes_browser.py.

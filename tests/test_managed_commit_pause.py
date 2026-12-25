@@ -21,6 +21,7 @@ from tests._store_shared import read_result
 
 # The author's explicit continuation over the returned outcome (the public envelope).
 DECISION = {"disposition": "accepted", "rationale": "I read the returned outcome and accept the current bytes."}
+ASKED = {"extra_tests": (), "full_tests": True, "test_reason": "both sides rewrote the loop"}
 
 
 @pytest.fixture
@@ -34,6 +35,7 @@ def managed_commit(tmp_path, monkeypatch):
                       task_id="resolver", task_metadata=assisted._authority_metadata(tx))
     ctx.current_task_type = "task"
     ctx.task_lifecycle_bound = True
+    ctx._commit_test_request = dict(ASKED)
     effects, records = [], []
     native = git.run_cmd
     mode = {"pause": "commit", "red": ""}
@@ -55,7 +57,7 @@ def managed_commit(tmp_path, monkeypatch):
     def tests(*_a, **_kw):
         effects.append("tests")
         if mode["pause"] == "tests":
-            owner_pause.install_fence(drive, "resolver", request_id="after-tests")
+            owner_pause.install_fence(drive, "resolver", request_id=f"after-tests-{len(effects)}")  # each press its own
         return "red tests" if mode["red"] == "tests" else None
 
     def smoke():
@@ -114,13 +116,28 @@ def test_managed_pause_retains_commit_and_resumes_unfinished_gates(managed_commi
                           task_id="resolver", task_metadata=f.ctx.task_metadata)
     resumed.current_task_type = "task"
     resumed.task_lifecycle_bound = True
+    resumed._commit_test_request = {"extra_tests": (), "full_tests": False, "test_reason": ""}  # the new call names nothing
     result = git._repo_commit_push(resumed, "reviewed managed resolution")
     assert result.startswith("OK: committed"), result
+    assert resumed._commit_test_request == ASKED  # what the commit's author asked of its tests outlives the Pause
     assert f.effects.count("commit") == f.effects.count("review") == 1
     assert f.effects[-2:] == ["tests", "smoke"]
     assert update_merge.read_update_tx()["phase"] == "pending_boot_smoke"
     assert update_merge.read_update_tx()["pre_restart_smoke"] == "passed"
     assert assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip() == commit
+
+
+def test_a_widening_first_asked_after_one_pause_outlives_the_next(managed_commit):
+    f = managed_commit
+    f.ctx._commit_test_request = None
+    assert "OWNER_PAUSE" in git._repo_commit_push(f.ctx, "reviewed managed resolution")
+    f.mode["pause"] = "tests"
+    for asked in (dict(ASKED), None):  # the second Resume names nothing
+        owner_pause.release_fence(f.drive, "resolver", reason="owner_resume")
+        f.ctx._commit_test_request = asked
+        assert "OWNER_PAUSE" in git._repo_commit_push(f.ctx, "reviewed managed resolution")
+        assert f.ctx._commit_test_request == ASKED
+    assert f.effects.count("commit") == 1 and "smoke" not in f.effects
 
 
 @pytest.mark.parametrize("phase", ["tests", "smoke"])

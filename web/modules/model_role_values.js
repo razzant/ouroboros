@@ -1,7 +1,7 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
 import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, apiConnections, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
-import { CODECS, SettingsComparisonError, commitSetting, landed, modelWritePending, searchChoiceFits, truthy } from './settings_controls.js';
+import { CODECS, WRITERS, SettingsComparisonError, commitSetting, landed, modelWritePending, searchChoiceFits, truthy } from './settings_controls.js';
 import { CONNECTION_CONDITION, revisionIn } from './model_catalog_store.js';
 import { tierWord } from './processing_choice.js';
 
@@ -43,6 +43,13 @@ export const inheritTargetOf = (slot) => String(slot?.inherits || (slot?.slot ==
 
 // Empty single-model roles that follow another role when blank (matching model_slots.ROLE_FOLLOWS).
 const FOLLOW_ROLES = new Set(['light', 'vision', 'consciousness', 'safety']);
+const SOURCE_OPTIONS = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY];
+
+const bindingSlots = slots => slots.filter(({ slot }) => slot === 'main' || FOLLOW_ROLES.has(slot));
+const optionMaps = settings => Object.fromEntries(SOURCE_OPTIONS.map(key => [key, modelRoleMap(settings[key])]));
+export const roleOptionsRead = settings => ({ maps: optionMaps(settings), authored: settings._meta?.role_models_authored,
+    saved: settings._meta?.role_options_saved, routes: Object.fromEntries(
+    bindingSlots(settings._meta?.setup_contract?.modelSlots || []).map(({ settingKey }) => [settingKey, settings[settingKey]])) });
 
 export const modelRoleValue = (row) => row.routeValue || composeModelSource(row.source, row.model);
 
@@ -308,10 +315,13 @@ export const fallbackEntryOnly = (key, value, read) => MAP_KEYS.includes(key)
  *  maps as read). An emptied list clears the Local box too: no lane is left for the next fallback to start on. */
 export function fallbackBody(fresh, list) {
     const body = { [FALLBACKS_KEY]: list.map((entry) => entry.value).join(', '), ...(list.length ? {} : { USE_LOCAL_FALLBACK: false }) };
+    const before = fallbackEntries(fresh);
+    const rebound = list.map((entry, i) => parseModelSource(entry.value).source !== parseModelSource(before[i]?.value).source);
     for (const key of MAP_KEYS) {
         const map = modelRoleMap(fresh[key]);
         const values = list.map((entry) => entry[MAP_FIELDS[key][0]] || MAP_FIELDS[key][1]);
-        if (JSON.stringify(trimmedList(values)) !== JSON.stringify(trimmedList(map.fallback))) body[key] = { ...map, fallback: values };
+        if (JSON.stringify(trimmedList(values)) !== JSON.stringify(trimmedList(map.fallback))
+            || (SOURCE_OPTIONS.includes(key) && values.some((value, i) => value && rebound[i]))) body[key] = { ...map, fallback: values };
     }
     return body;
 }
@@ -351,6 +361,7 @@ export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
 // A key's value as one text: what is sent, and what a read is compared with when an answer never came. The role tier map
 // is spelled in sorted member order, so a read that holds it in another order still confirms a lost write.
 export const canon = (key, value) => {
+    if (key === SEARCH_SOURCE) return JSON.stringify(normalizeSearchSource(value));
     if (!MAP_KEYS.includes(key)) return JSON.stringify(key.startsWith('USE_LOCAL_') || key === LOCAL_FALLBACK_ONLY_KEY ? truthy(value) : String(value ?? ''));
     const map = modelRoleMap(value);
     return JSON.stringify(map, key === MODEL_PROCESSING_PREFERENCES_KEY ? Object.keys(map).sort() : null);
@@ -363,10 +374,11 @@ export function sameModelKey(key, left, right) {
 }
 
 const modelKeysCodec = {
-    body: (value, row) => Object.fromEntries(row.keys.map((key, i) => {
+    // `extra` is a request field that is no setting (a search source's confirmation token): it travels with the write.
+    body: (value, row) => ({ ...Object.fromEntries(row.keys.map((key, i) => {
         const decoded = JSON.parse(value[i]);
         return [key, row.roleOptions && MAP_KEYS.includes(key) ? { [row.roleOptions]: decoded[row.roleOptions] } : decoded];
-    })),
+    })), ...row.extra }),
 };
 
 export const modelSaveOutcome = (state, message = '') => ({ state, effect: 'now', withheld: '', message, code: '' });
@@ -392,17 +404,29 @@ function fallbackAfter(fresh, body) {
     return expected;
 }
 
-/** Compatibility of the whole submitted search selection, even when the built-in DeepSeek key is spelled as a blank. */
-export const searchSaveFits = (backend, model, keyChoice) => (!keyChoice || backend === 'deepseek') && searchChoiceFits(backend, model);
+/** A Web search Source an installed skill offers (`plugin:<slug>`). It takes no model. */
+export const isSkillSource = (source) => String(source ?? '').trim().startsWith('plugin:');
+// Older clients could save surrounding whitespace. Keep the case of the slug and the spelling of built-in sources.
+export const normalizeSearchSource = (source) => isSkillSource(source) ? String(source).trim() : String(source ?? '');
+
+/** Compatibility of the whole submitted search selection, even when the built-in DeepSeek key is spelled as a blank. A
+ *  skill source leaves any saved model unapplied, so nothing there can clash with it. */
+export const searchSaveFits = (backend, model, keyChoice) => (!keyChoice || backend === 'deepseek')
+    && (isSkillSource(backend) || searchChoiceFits(backend, model));
 
 // A comparison, proving GET and display receipt use the same selection and its dependencies. Maps compare one role,
 // except a retained tier whose fill was explicitly saved; fallback arrays are inseparable from the whole order.
-function modelSelection(fresh, body, scope, guards, conditions, retiringTier) {
+function modelSelection(fresh, body, scope, guards, conditions, retiringTier, resets) {
     const tiers = MODEL_PROCESSING_PREFERENCES_KEY;
     const fallback = scope === 'fallback', search = scope === 'websearch';
     const role = !fallback && !search && fresh._meta?.setup_contract?.modelSlots?.find(slot => slot.slot === scope);
     const main = role && scope === 'main' && guards.includes(tiers);
     const expected = fallback ? fallbackAfter(fresh, body) : { ...fresh, ...body };
+    for (const { key, slot } of resets) {
+        const map = modelRoleMap(expected[key]);
+        delete map[slot];
+        expected[key] = map;
+    }
     const clearsBox = fallback && body.USE_LOCAL_FALLBACK === false && !Object.hasOwn(body, FALLBACKS_KEY);
     const mayRepropose = clearsBox && !fresh[LOCAL_FALLBACK_ONLY_KEY] && Boolean(fresh[FALLBACKS_KEY])
         && fresh[FALLBACKS_KEY] === fallbackLabel(fresh);
@@ -433,13 +457,14 @@ function modelSelection(fresh, body, scope, guards, conditions, retiringTier) {
             return fallbackState(read) === fallbackState(absent ? { ...expected, [LOCAL_FALLBACK_ONLY_KEY]: false } : expected);
         }
         return binding(read) === binding(other)
+            && (other !== expected || resets.every(({ key, slot }) => !modelRoleMap(read[key])[slot]))
             && (!search || [SEARCH_SOURCE, SEARCH_MODEL].every(key => same(key, read, other)))
             && Object.keys(body).every(key => same(key, read, other));
     };
     return { matches, readChain };
 }
 
-function modelWriteProof(selection, wrote, equal, conditions, scope, fresh) {
+function modelWriteProof(selection, wrote, equal, conditions, scope, fresh, chooseOptions) {
     const tiers = MODEL_PROCESSING_PREFERENCES_KEY;
     const stored = (read, key) => read._meta?.role_options_saved?.[key]?.includes(scope);
     const retained = fresh._meta?.retained_tier;
@@ -454,7 +479,8 @@ function modelWriteProof(selection, wrote, equal, conditions, scope, fresh) {
             const guarded = key === LOCAL_FALLBACK_ONLY_KEY ? FALLBACKS_KEY : key;
             if (scope && MAP_KEYS.includes(key) && !stored(read, key)) return false; // a launch entry is not a saved choice
             return conditions[guarded] && tokens[guarded]
-                && (tokens[guarded] !== conditions[guarded] || (key === tiers && scope && alreadyStoredTier()));
+                && (tokens[guarded] !== conditions[guarded] || (key === tiers && scope && alreadyStoredTier())
+                    || (chooseOptions.includes(key) && stored(fresh, key) && sameModelKey(key, fresh[key], wrote[key])));
         });
     };
 }
@@ -511,10 +537,18 @@ function projectModelWrite(view, changes, after, fresh, selection, wrote, guards
 const modelWriteGuards = (keys, unless) => [...new Set([...keys.filter(key => key !== LOCAL_FALLBACK_ONLY_KEY), ...unless,
     ...(keys.includes(LOCAL_FALLBACK_ONLY_KEY) ? [FALLBACKS_KEY] : [])])];
 
-/** Route and selected option entries travel in one write; unchanged sibling entries describe only the draft view. */
-export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {}, chooseTier = false, roleOptions = '', replyFirst = false, onObserved, observer } = {}) {
+// A successful confirmation installs approval even when the Source has no change receipt. Settle it in the row writer.
+WRITERS.webSearchApproval = async (...args) => {
+    const outcome = await WRITERS.generic(...args);
+    return outcome.state === 'unchanged' && outcome.code === 'no_changes' ? { ...outcome, state: 'saved', code: '' } : outcome;
+};
+
+/** Route and selected option entries travel in one write; unchanged sibling entries describe only the draft view.
+ *  `resend` names keys written although unchanged, and `extra` adds request fields that are no settings. */
+export async function writeModelKeys(id, body, fresh, { ask, unless = [], held = {}, chooseTier = false, chooseOptions = [], resets = [], roleOptions = '', replyFirst = false, onObserved, observer, resend = [], extra = null } = {}) {
     CODECS.modelKeys ??= modelKeysCodec;
-    const chosen = (key) => chooseTier && key === MODEL_PROCESSING_PREFERENCES_KEY;
+    if (roleOptions === 'fallback') chooseOptions = SOURCE_OPTIONS.filter(key => Object.hasOwn(body, key));
+    const chosen = (key) => chooseOptions.includes(key) || (chooseTier && key === MODEL_PROCESSING_PREFERENCES_KEY) || resend.includes(key);
     const keys = Object.keys(body), tokens = fresh._meta?.tokens || {};
     const changed = keys.filter((key) => chosen(key) || !sameModelKey(key, body[key], fresh[key]));
     const equal = Object.fromEntries(keys.filter(key => !changed.includes(key)).map(key => [key, tokens[key]]));
@@ -524,8 +558,10 @@ export async function writeModelKeys(id, body, fresh, { ask, unless = [], held =
     if (scoped && !fresh._meta?.role_options_saved) {
         return modelSaveOutcome('refused', 'This server cannot save the role on its own. Reload Settings before saving.');
     }
-    const checked = changed.some((key) => SAFETY_MODEL_KEYS.includes(key) && (chosen(key) || !fallbackEntryOnly(key, body[key], fresh[key])));
-    const writer = checked ? 'checker' : 'generic';
+    const checked = changed.some((key) => SAFETY_MODEL_KEYS.includes(key)
+        && ((roleOptions !== 'fallback' && chosen(key)) || !fallbackEntryOnly(key, body[key], fresh[key])));
+    const reconfirming = resend.includes(SEARCH_SOURCE);
+    const writer = reconfirming ? 'webSearchApproval' : checked ? 'checker' : 'generic';
     const guards = modelWriteGuards(keys, unless);
     const conditions = { ...Object.fromEntries(guards.filter(key => tokens[key]).map(key => [key, tokens[key]])), ...held };
     if (guards.some(key => !conditions[key])) {
@@ -533,18 +569,30 @@ export async function writeModelKeys(id, body, fresh, { ask, unless = [], held =
     }
     const wrote = Object.fromEntries(changed.map(key => [key, body[key]]));
     const retained = chooseTier && Boolean(fresh._meta?.retained_tier);
-    const selection = modelSelection(fresh, body, roleOptions, guards, conditions, retained);
-    const settle = (answer) => {
+    const selection = modelSelection(fresh, body, roleOptions, guards, conditions, retained, resets);
+    const settle = (answer, read = answer.observedRead) => {
         const marker = answer.changes?.[LOCAL_FALLBACK_ONLY_KEY];
         const fallbackChoice = roleOptions === 'fallback' && answer.needsRead ? read => selection.matches(read)
             && (!marker || truthy(read[LOCAL_FALLBACK_ONLY_KEY]) === truthy(marker.new)) : undefined;
-        return { ...answer, wrote, settled: { ...body }, token: { ...equal, ...answer.token }, fallbackChoice };
+        const changes = answer.changes || {};
+        const cleared = new Set(resets.filter(({ key, slot }) => read ? !modelRoleMap(read[key])[slot]
+            : changes[key] && !(slot === 'safety' && changes.OUROBOROS_MODEL_SAFETY)).map(({ key }) => key));
+        const sourceNote = cleared.size ? `Cleared ${[...(cleared.has(MODEL_ACCOUNTS_KEY) ? ['account'] : []),
+            ...(cleared.has(MODEL_CONTEXT_KEY) ? ['manual window'] : [])].join(' and ')} choices for the previous source.` : '';
+        return { ...answer, wrote, settled: { ...body }, token: { ...equal, ...answer.token }, fallbackChoice,
+            ...(sourceNote && !answer.message && { message: sourceNote }) };
     };
+    // For confirmation alone, a full read can settle the current choice when the selected skill is ready.
+    // It cannot prove which confirmation made it ready; a moved Source token alone proves neither fact.
+    const observedWrite = reconfirming ? (read) => sameModelKey(SEARCH_SOURCE, read[SEARCH_SOURCE], body[SEARCH_SOURCE])
+        && Array.isArray(read.websearch_sources) && read.websearch_sources.some((item) => item?.status === 'ready'
+            && sameModelKey(SEARCH_SOURCE, item.id, body[SEARCH_SOURCE]))
+        : modelWriteProof(selection, wrote, equal, conditions, roleOptions, fresh, chooseOptions);
     const outcome = await commitSetting({ id, keys: changed, receiptKeys: guards, writer,
-        codec: 'modelKeys', control: { kind: 'custom' }, roleOptions: scoped, replyFirst, observer,
-        observedWrite: modelWriteProof(selection, wrote, equal, conditions, roleOptions, fresh),
+        codec: 'modelKeys', control: { kind: 'custom' }, roleOptions: scoped, replyFirst, observer, extra,
+        observedWrite,
         writeProjection: (view, changes, after) => projectModelWrite(view, changes, after, fresh, selection, wrote, guards, conditions, roleOptions),
-        onObserved: onObserved && ((seen, read) => onObserved(settle(seen), read)) },
+        onObserved: onObserved && ((seen, read) => onObserved(settle(seen, read), read)) },
         changed.map(key => canon(key, body[key])), { ifUnchanged: conditions, ask, coalesce: false });
     return landed(outcome) ? settle(outcome) : outcome;
 }
@@ -575,6 +623,16 @@ function savedOptionBinding(settings, slot) {
     return JSON.stringify([boundRoute(settings, slot), source, accountSource, targetModel, targetAccount]);
 }
 
+/** Saved network identities for Main and its followers; the Local boxes do not rebind their options. */
+function sourceOptionMoves(fresh, body, slots) {
+    const sources = settings => {
+        const rows = modelRoleRows(settings, slots);
+        return rows.map(row => modelRoleTarget(row, rows)?.source || DEFAULT_API_PROVIDER);
+    };
+    const before = sources(fresh), after = sources({ ...fresh, ...body });
+    return slots.filter((slot, i) => before[i] !== after[i]).map(({ slot }) => slot);
+}
+
 function roleOptionConditions(fresh, body, base, entry, routeEdited) {
     if (!routeEdited && !MAP_KEYS.some(key => key in body)) return {};
     const current = optionScope(fresh, entry.slot), proposed = optionScope({ ...fresh, ...body }, entry.slot);
@@ -600,6 +658,9 @@ export function roleSaveBase(shown, entry, fresh, { wrote = {}, settled = wrote,
             ...(installed && { tier: entry.tier }) },
         readRoute: { ...shown.readRoute, ...sent }, readFallbacks: fallbackChoice ? null : fallbackState(proof || fallbackAfter(fresh, wrote)), fallbackChoice,
         readRetained: proof ? Boolean(proof._meta?.retained_tier) : shown.readRetained, confirmedTier: tiers in settled && Boolean(installed),
+        optionsRead: shown.optionsRead && { ...shown.optionsRead, maps: Object.fromEntries(SOURCE_OPTIONS.map(key => [key, {
+            ...shown.optionsRead.maps[key], ...(key in settled && { [entry.slot.slot]: entry[MAP_FIELDS[key][0]] }),
+        }])), routes: { ...shown.optionsRead.routes, ...(entry.slot.settingKey in settled && { [entry.slot.settingKey]: entry.value }) } },
         tokens: { ...shown.tokens, ...Object.fromEntries(Object.keys(wrote).map(key => [key, undefined])), ...token } };
 }
 
@@ -613,6 +674,15 @@ function roleFieldsChangedElsewhere(fresh, body, base, entry, sourceEdit) {
         return field in read && (Object.hasOwn(body, key) || (sourceEdit && MAP_KEYS.includes(key)))
             && read[field] !== base[field] && read[field] !== entry[field];
     });
+}
+
+/** Main can re-propose unauthored Light and the chain. A displayed model is not proof of an independent slot. */
+function proposedOptionRoles(fresh, slots) {
+    const mayRepropose = key => !fresh._meta?.role_models_authored?.includes(key);
+    const light = slots.find(slot => slot.slot === 'light')?.settingKey;
+    const safety = slots.find(slot => slot.slot === 'safety')?.settingKey;
+    return [...(light && mayRepropose(light) ? ['light', ...(!fresh[safety] ? ['safety'] : [])] : []),
+        ...(mayRepropose(FALLBACKS_KEY) ? ['fallback'] : [])];
 }
 
 /** The single guarded payload for the draft as pressed. Fresh unrelated fields stay; only that draft defines its source. */
@@ -634,7 +704,10 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
     const tiers = MODEL_PROCESSING_PREFERENCES_KEY;
     // A tier picked here, including Default, stops the old fill even when the map reads equal.
     if (entry.tierChosen && mine[tiers]) body[tiers] = mine[tiers];
-    if (slot === 'fallback') return { body, unless: FALLBACK_KEYS, roleOptions: slot };
+    if (slot === 'fallback') {
+        if (FALLBACKS_KEY in body) for (const key of SOURCE_OPTIONS) if (key in mine) body[key] = mine[key];
+        return { body, unless: FALLBACK_KEYS, roleOptions: slot };
+    }
 
     const routeKeys = ROUTE_FIELDS.map(([, keyOf]) => keyOf(entry.slot));
     const routeEdited = routeKeys.slice(0, 2).some(key => key in body);
@@ -648,6 +721,33 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
     const chooseTier = entry.tierChosen;
     const option = roleOptionConditions(fresh, body, asRead, entry, routeEdited);
     if (option.moved) return { moved: 'Not saved. This role uses another source now. Discard changes to see it.' };
+    // The editor starts a new network source with blank options. A nonblank choice there can equal the old value by
+    // coincidence; send it as an explicit scoped choice regardless of that equality.
+    const rebind = routeEdited && asRead.accountSource !== entry.accountSource;
+    const chooseOptions = rebind ? SOURCE_OPTIONS.filter(key => modelRoleMap(mine[key])[slot]
+        && (entry.optionSource !== 'local' || key === MODEL_ACCOUNTS_KEY)) : [];
+    for (const key of chooseOptions) body[key] = mine[key];
+    const slots = bindingSlots(fresh._meta?.setup_contract?.modelSlots || [entry.slot]);
+    const moved = routeEdited ? sourceOptionMoves(fresh, body, slots) : [], maps = optionMaps(fresh);
+    const proposed = slot === 'main' && moved.includes('main') ? proposedOptionRoles(fresh, slots) : [];
+    const resets = SOURCE_OPTIONS.flatMap(key => moved.filter(name => maps[key][name] && !proposed.includes(name)
+        && !(name === slot && key in body))
+        .map(name => ({ key, slot: name, value: maps[key][name] })));
+    const firstMoves = resets.length && shown.optionsRead ? sourceOptionMoves(shown.optionsRead.routes, body, slots) : [];
+    const staleProposal = SOURCE_OPTIONS.some(key => proposed.some(name => {
+        const before = shown.optionsRead?.maps[key]?.[name], now = maps[key][name];
+        if (![before, now].some(value => Array.isArray(value) ? value.some(Boolean) : Boolean(value))) return false;
+        if (!Array.isArray(shown.optionsRead?.authored) || !Array.isArray(fresh._meta?.role_models_authored)) {
+            return tokens[key] !== fresh._meta?.tokens?.[key];
+        }
+        return JSON.stringify(before) !== JSON.stringify(now)
+            || Boolean(shown.optionsRead.saved?.[key]?.includes(name)) !== Boolean(fresh._meta?.role_options_saved?.[key]?.includes(name));
+    }));
+    if (staleProposal || resets.some(({ key, slot: name, value }) => shown.optionsRead
+        ? !firstMoves.includes(name) || shown.optionsRead.maps[key]?.[name] !== value
+        : tokens[key] !== fresh._meta?.tokens?.[key])) {
+        return { moved: 'Not saved. An account or manual window this source change would clear was changed on another device. Discard changes to see it.' };
+    }
 
     if (binds) {
         const now = boundRoute(fresh, entry.slot);
@@ -672,7 +772,11 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
     if (roleFieldsChangedElsewhere(fresh, body, { ...asRead, ...readRoute }, entry, option.sourceEdit)) {
         return { moved: 'Not saved. It changed on another device. Discard changes to see it.' };
     }
-    const unless = [...(option.keys || []), ...(binds ? [...routeKeys, tiers] : kept || chooseTier ? [tiers] : [])];
+    const dependentRoutes = rebind ? slots.filter(follower => slot === 'main' ? FOLLOW_ROLES.has(follower.slot)
+        : slot === 'light' && follower.slot === 'safety').map(follower => follower.settingKey) : [];
+    const unless = [...(option.keys || []), ...(rebind ? SOURCE_OPTIONS : []), ...dependentRoutes,
+        ...(proposed.includes('fallback') ? [FALLBACKS_KEY] : []),
+        ...(binds ? [...routeKeys, tiers] : kept || chooseTier ? [tiers] : [])];
     const held = ultrafast ? { ultrafast: entry.tierBinding, ...(entry.revision && { [CONNECTION_CONDITION]: entry.revision }) } : {};
     // An ordinary route pick needs no second GET when the full read still supports every condition of that press.
     const keys = Object.keys(body);
@@ -680,7 +784,7 @@ export function prepareRoleSave(fresh, shown, entry, { index, draft, ultrafastUn
     const direct = !ultrafast && keys.length > 0 && keys.every(key => route.includes(key))
         && (slot === 'main' || slot === 'consciousness' || guards.every(key => route.includes(key)))
         && guards.every(key => tokens[key] && tokens[key] === fresh._meta?.tokens?.[key]);
-    return { body, unless, held, chooseTier, roleOptions: slot, ultrafast, direct };
+    return { body, unless, held, chooseTier, chooseOptions, resets, roleOptions: slot, ultrafast, direct };
 }
 
 /** Inline summary text for one Settings › Models role row (no hover): surfaces inherited tier and manual window. */

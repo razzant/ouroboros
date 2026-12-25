@@ -174,13 +174,14 @@ def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_
     """A helper's local send in pages (``local_request_pages``: C's closed pages as user messages of their own, the
     turn's rest last) attests the held owner words its C carries, as the one notice does, whether its rows are
     strings, sealed text blocks or a folded system string; a page changed after projection, or the fact of the other
-    form, attests nothing (Opus pc2-r2's probe)."""
+    form, attests nothing (Opus pc2-r2's probe). So does the copy Gemini gets on OpenRouter
+    (``close_declared_system_prefix``), only behind the host's exact closing turn."""
     import dataclasses
     import hashlib
 
     from ouroboros import context, dialogue_store, owner_relay
     from ouroboros.context_input_selection import helper_owner_rows_in_system
-    from ouroboros.llm_messages import STABLE_HEAD_KEY, project_local_system_prefix
+    from ouroboros.llm_messages import STABLE_HEAD_KEY, close_declared_system_prefix, project_local_system_prefix
     from ouroboros.task_results import write_task_result
 
     f = main_loop
@@ -223,6 +224,14 @@ def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_
     tampered[2]["content"] += " "
     assert digest not in helper_owner_rows_in_system(f.ctx, tampered, None, fact)
     assert digest not in helper_owner_rows_in_system(f.ctx, paged, None, one_fact)
+    closed, _moved, closed_fact = close_declared_system_prefix([composed, opened])
+    marked = [row if row["role"] != "user" else {**row, "content": [{"type": "text", "text": row["content"]}]} for row in closed]
+    assert digest in helper_owner_rows_in_system(f.ctx, closed, None, closed_fact)
+    assert digest in helper_owner_rows_in_system(f.ctx, marked, None, closed_fact)
+    for place in (1, 2, 3):  # the host's line, its dot, the notice after them
+        altered = deepcopy(closed)
+        altered[place]["content"] += " "
+        assert digest not in helper_owner_rows_in_system(f.ctx, altered, None, closed_fact), place
 
 
 @pytest.mark.parametrize("lane", ["anthropic", "openrouter-anthropic"])

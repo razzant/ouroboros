@@ -554,7 +554,7 @@ def reaches_directly(target: Mapping[str, Any], no_proxy: bool = False) -> bool:
     at a loopback address, or with no proxy configured that a client would honor (its mounts need the default
     transport). Only such a client of the person's own server records its connections, so only there can a send be
     cut, and only there does a blank limit queue it (``model_concurrency``)."""
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.loopback_http import is_loopback_base_url
 
     url = target.get("base_url")
     if not model_proxy_required():
@@ -772,9 +772,9 @@ def _keyless(target: Dict[str, Any]) -> bool:
 
 def profiled_client(target: Dict[str, Any]) -> bool:
     """Whether ``target``'s client is the profiled one, which drops the SDK's environment (``_profiled_client_class``):
-    a compatible row's ``profile`` or AI/ML API, the one predicate client construction and
+    a compatible row's ``profile``, AI/ML API or direct Z.ai, the one predicate client construction and
     ``sdk_environment_identity`` share; a keyless target is never it."""
-    profiled = target.get("provider") == "aimlapi" or (
+    profiled = target.get("provider") in {"aimlapi", "zai"} or (
         target.get("provider") == "openai-compatible" and bool(target.get("profile")))
     return profiled and not _keyless(target)
 
@@ -814,7 +814,7 @@ def sdk_environment_identity(target: Dict[str, Any]) -> list:
     (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
     organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
     ``Authorization`` a keyless endpoint omits from every request, and all of it on a profiled client
-    (``profiled_client``: compatible profiles and AI/ML API)."""
+    (``profiled_client``: compatible profiles, AI/ML API, Z.ai)."""
     if profiled_client(target):
         return []  # its client drops the SDK's environment (``_profiled_client_class``)
     direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}

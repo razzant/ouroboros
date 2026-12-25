@@ -186,8 +186,8 @@ def _route_project_chat_to_running_task(
     """Deliver ordinary room input to its sole live reader, under admission locks.
 
     Queued or paused roots remain explicit tell_task targets, never implicit
-    readers. Zero or several readers starts a fresh head in this room; the
-    model chooses whether to relay, move, detach, answer or start work. A late
+    readers, but for my human's words a closed door saved (``room_reader.is_reading``).
+    Zero or several readers starts a fresh head in this room; the model chooses whether to relay, move, detach, answer or start work. A late
     answer or a press on a finished author's card (``thread_of``: that author)
     reads only a head that a late answer or press of the same author started,
     in a Project or Main, the earliest of several: one author's late input is
@@ -204,7 +204,8 @@ def _route_project_chat_to_running_task(
     try:
         steerable = [row for row in (roots if roots is not None else addressable_roots(ctx)).rows(chat_id)
                      if row.get("room_reader") and (not thread_of or row.get("late_input_of") == thread_of)
-                     and _ordinary_room_reader(ctx, row) and not (from_connector and _opened_by_note(ctx, row))]
+                     and _ordinary_room_reader(ctx, row) and not (from_connector and _opened_by_note(ctx, row))
+                     and not (note and row.get("status") == "pending")]  # a saved opening reads my human's words alone
         if thread_of:
             steerable = sorted(steerable, key=_start_order)[:1]
         # Exactly one candidate => unambiguous transport. Zero or many => a routing
@@ -232,8 +233,8 @@ def _owner_turn_key(ctx: Any, row: Dict[str, Any], meta: Any, chat_id: int) -> s
     from supervisor.conversation_lane import conversation_row
 
     if (row.get("inline_presence") or not conversation_row(meta)
-            or meta.get("_unpublished") or meta.get("_inline_bind")):
-        return ""
+            or meta.get("_unpublished") or meta.get("_inline_bind") or meta.get("retained_for_boot")):
+        return ""  # nor does one a stop killed and keeps for the next start
     task = meta.get("task") or {}
     if (task.get("admission_author") or {}).get("late_report_ref"):
         return ""  # a subsequent owner message keeps its own full conversation authority
@@ -287,20 +288,30 @@ def _route_main_followup(
     lock, and never once its result settled: no settled-result check alone orders words against a loop in another
     process. A definite refusal or undeliverable row gets its own turn; an unconfirmed possible delivery never does.
     Words sent as new work (``_sent_as_new_work``) start their own turn too. Connectors pass by turns an agent's note
-    opened, as in a Project (``_route_project_chat_to_running_task``). ``roots``: the message's one root snapshot."""
+    opened, as in a Project (``_route_project_chat_to_running_task``). A Reply to a letter has one candidate, the turn
+    that wrote it (``work_reply.letter_author``), beside other readers too: refused here, it follows that turn by its
+    address (``_address_work_reply``), and none of them takes its place. ``roots``: the message's one root snapshot."""
+    from ouroboros.work_reply import letter_author
+
     try:
         roots = roots if roots is not None else addressable_roots(ctx)
         if roots.gap or (not note and _sent_as_new_work(task_metadata)):
             return ""
-        fallback = task_metadata.get("work_reply_fallback") if isinstance(task_metadata, dict) else None
+        told = task_metadata if isinstance(task_metadata, dict) else {}
+        fallback, author = told.get("work_reply_fallback"), letter_author(told.get("reply_reference"))
         excluded = str(fallback.get("target") or "") if isinstance(fallback, dict) else ""
         running = getattr(ctx, "RUNNING", {})
         owner_turns = [(row, meta, key) for row in roots.rows(chat_id)
                        if row.get("room_reader") and str(row.get("task_id") or "") != excluded
+                       and author in ("", str(row.get("task_id") or ""))
                        and not (from_connector and _opened_by_note(ctx, row))
                        for meta in (running.get(str(row["task_id"])),)
                        for key in (_owner_turn_key(ctx, row, meta, chat_id),)
                        if key and not _owner_turn_closed(row, meta, key)]
+        if not owner_turns and not note and not author:  # an unopened turn cannot have written a letter
+            owner_turns = [(row, None, "") for row in roots.rows(chat_id) if row.get("room_reader")
+                           and row.get("status") == "pending" and not row.get("project_id")
+                           and str(row.get("task_id") or "") != excluded]
         if len(owner_turns) != 1:
             return ""
         row, meta, key = owner_turns[0]
@@ -322,6 +333,25 @@ def _mail_input(message: str, row: Any) -> tuple[str, Optional[dict]]:
     if isinstance(row, AcceptedIngressRow):
         return accepted_mail_words(row), {"root": str(row.root), "row": dict(row)}
     return message, None
+
+
+def _row_as_it_stands(ctx: Any, tid: str) -> tuple[Any, Optional[dict]]:
+    """Under Q: ``(RUNNING meta, task)`` of this id; a saved opening that still waits has its task and no meta."""
+    meta = getattr(ctx, "RUNNING", {}).get(tid)
+    if isinstance(meta, dict):
+        return meta, meta["task"] if isinstance(meta.get("task"), dict) else meta
+    return None, next((row for row in list(getattr(ctx, "PENDING", None) or ()) if str(row.get("id") or "") == tid), None)
+
+
+def _original_recipient(root, task_metadata: Any, task: Dict[str, Any], tid: str, accepted_row: Any) -> Optional[dict]:
+    """A foreground letter author needs the same media check as an addressed one."""
+    from ouroboros.work_reply import letter_author, reply_media_route
+
+    told = task_metadata if isinstance(task_metadata, dict) else {}
+    reply = told.get("reply_reference")
+    if letter_author(reply) != tid:
+        return told.get("_attachment_route")
+    return reply_media_route(root, task, tid, (accepted_row or {}).get("attachments"), reply, accepted_row)
 
 
 def _deliver_to_reader(
@@ -394,7 +424,7 @@ def _deliver_to_reader(
             tid,
             task=task_obj or candidate,
             project_id=str((task_obj or candidate).get("project_id") or ""),
-            fallback="" if owner_key else "Task",
+            fallback="" if owner_key or candidate.get("status") == "pending" else "Task",
         )
         from ouroboros.conversation_lease import author_intake_accepting
         from ouroboros.owner_mailbox import mailbox_drain_ended, write_owner_message
@@ -487,9 +517,9 @@ def _deliver_to_reader(
             elif not direct_lock_held and not remote_author:
                 _queue_lock.acquire()
                 queue_lock_held = True
-                live_meta = getattr(ctx, "RUNNING", {}).get(tid)
-                if isinstance(live_meta, dict):
-                    task_obj = live_meta.get("task") if isinstance(live_meta.get("task"), dict) else live_meta
+                live_meta, task_obj = _row_as_it_stands(ctx, tid)
+                if task_obj is None or (live_meta is not None and candidate.get("status") == "pending"):
+                    return ""  # not the row chosen: a Stop took it, or it started and may have read its last words
                 from ouroboros.extension_late_result import restricted_return
                 if restricted_return(task_obj):
                     return ""  # including an explicit follow-up in this Project: the owner gets a normal turn
@@ -573,7 +603,7 @@ def _deliver_to_reader(
                             else None
                         ),
                         attachment_manifest=staged_manifest if staged_manifest else None,
-                        attachment_route=(task_metadata or {}).get("_attachment_route"),
+                        attachment_route=_original_recipient(ctx.DRIVE_ROOT, task_metadata, task_obj, tid, accepted_row),
                         late_answer=(
                             task_metadata.get("late_answer") if isinstance(task_metadata, dict) else None
                         ),
@@ -992,6 +1022,29 @@ def _transport_client_surface(metadata, incoming, chat_id, source):
     return {**metadata, "client_surface": {"channel": source, **received}}
 
 
+def _address_work_reply(ctx: Any, reply: Dict[str, Any], origin_ref: Dict[str, Any], accepted_row: Optional[dict],
+                        task_metadata: Dict[str, Any]) -> Any:
+    """Deliver an accepted Reply to the work it names, by that work's address (``work_reply.route_work_reply``). A
+    fallback leaves its facts in ``task_metadata`` for the turn that answers here.
+
+    The addressed work answers; its tree hears the Reply now as any row that reached the work: each live member's mail
+    (the work's drain catch-up writes the same bytes) and each open session of the tree, under the logical root a
+    retry's helpers and their sessions record. No other work is woken."""
+    from ouroboros.work_reply import route_work_reply, work_reply_fallback
+
+    delivery = route_work_reply(ctx, reply, origin_ref, accepted_row)
+    if delivery.outcome == "fallback":
+        task_metadata["work_reply_fallback"] = work_reply_fallback(delivery)
+        return delivery
+    task_metadata["_routing_target"] = delivery.task
+    if delivery.outcome == "delivered":
+        from ouroboros.owner_relay import carry_held_at_receipt
+
+        carry_held_at_receipt(ctx.DRIVE_ROOT, delivery.target, lambda: delivery.quote["owner_row"], reply=reply,
+                              tree=delivery.logical)
+    return delivery
+
+
 def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> None:
     """Route one non-command owner message through the canonical decision lane."""
     chat_id = int(incoming["chat_id"])
@@ -1184,30 +1237,23 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
     late, press = task_metadata.get("late_answer"), task_metadata.get("card_press")
     thread_of = (late_answer_ref(late) or late_press_ref(press) or {}).get("task_id", "")
     reply = raw_reply if isinstance(raw_reply := task_metadata.get("reply_reference"), dict) else {}
-    addressed = (_ingress_source == "web" and realtime_turn is None and (chat_id == 1 or bool(project_id))
-                 and not (note or late or press or task_constraint or _is_a2a(chat_id))  # owner words only
-                 and isinstance(origin_ref, dict) and bool(origin_ref.get("row_sha256")) and "work_task_id" in reply)
+    from ouroboros.work_reply import carry_reply_context, letter_author
+
+    owner_reply = (_ingress_source == "web" and realtime_turn is None and (chat_id == 1 or bool(project_id))
+                   and not (note or late or press or task_constraint or _is_a2a(chat_id))  # owner words only
+                   and isinstance(origin_ref, dict) and bool(origin_ref.get("row_sha256")))
+    # A letter's Reply is its author's alone. Main offers it first as that turn's own next words, below; a Project
+    # goes by address at once, as it does for every other Reply to that author.
+    letter = letter_author(reply) if owner_reply and not _sent_as_new_work(task_metadata) else ""
+    addressed = owner_reply and ("work_task_id" in reply or bool(letter and project_id))
     routed_to_task, unnamed_label, delivery_status = "", "Task", "delivered"
     roots = addressable_roots(ctx)
     delivery, work_fallback = None, False
     if addressed:
-        from ouroboros.work_reply import carry_reply_context, route_work_reply, work_reply_fallback
-
-        delivery = route_work_reply(ctx, reply, origin_ref, accepted_row)
+        delivery = _address_work_reply(ctx, reply, origin_ref, accepted_row, task_metadata)
         work_fallback = delivery.outcome == "fallback"
-        if delivery.outcome == "delivered":
-            # The addressed work answers; its tree hears the Reply now as any row that reached the work: each live
-            # member's mail (the work's drain catch-up writes the same bytes) and each open session of the tree, under
-            # the logical root a retry's helpers and their sessions record. No other work is woken.
-            from ouroboros.owner_relay import carry_held_at_receipt
-
-            carry_held_at_receipt(ctx.DRIVE_ROOT, delivery.target, lambda: delivery.quote["owner_row"], reply=reply,
-                                  tree=delivery.logical)
-        if work_fallback:
-            task_metadata["work_reply_fallback"] = work_reply_fallback(delivery)
-        else:
+        if not work_fallback:
             routed_to_task, delivery_status = delivery.target, delivery.outcome
-            task_metadata["_routing_target"] = delivery.task
     # A live call's admitted turn keeps the room it was opened in; it never re-routes. The owner bot's exact
     # Reply is answered by its own turn: no running work, here or in his chat, reads it as its input. The Project's
     # other live roots hear it as context, as any word of that room, read from the chat he wrote it in; none of them
@@ -1240,6 +1286,12 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
                 from_connector=_ingress_source != "web", accepted_row=accepted_row)
         except MailboxWriteUnconfirmed as exc:
             routed_to_task, delivery_status = exc.task_id, "unconfirmed"
+        if letter and not routed_to_task:
+            # A proven refusal: its author sleeps, detached, moved or runs in another chat of my human's by now. The
+            # Reply follows it by address; a proven non-reader leaves it its own turn, and nobody beside it is told.
+            followed = _address_work_reply(ctx, reply, origin_ref, accepted_row, task_metadata)
+            if followed.outcome != "fallback":
+                delivery, routed_to_task, delivery_status = followed, followed.target, followed.outcome
         unnamed_label = ""  # its turn named nothing yet: the receipt says saved, never a placeholder name
     # An unconfirmed fallback write leaves it unproven that a turn took the Reply: nobody is told the room handles it.
     if delivery is not None and not (work_fallback and delivery_status == "unconfirmed"):
@@ -1251,7 +1303,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         # ordinary room delivery carries its accepted row at receipt below: my human's words alone, never an agent's
         # note (inv. 26).
         if (not origin_suppressed and not note and delivery_status == "delivered"
-                and (not addressed or work_fallback)):
+                and (delivery is None or work_fallback)):
             from ouroboros.owner_relay import carry_row_at_receipt
 
             carry_row_at_receipt(ctx.DRIVE_ROOT, routed_to_task, chat_id, client_message_id,
@@ -1275,8 +1327,8 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         has_projects = True
     # Unknown roots, like unknown Projects, go to the decision lane, which is told so. So does any
     # root's record: Main without Projects reads a stop and its open Continue as Main with them does.
-    needs_decision_lane = (addressed or bool(project_id) or has_projects or bool(roots.rows()) or bool(roots.gap)
-                           or _root_results_exist(ctx))
+    needs_decision_lane = ("work_reply_fallback" in task_metadata or bool(project_id) or has_projects
+                           or bool(roots.rows()) or bool(roots.gap) or _root_results_exist(ctx))
     if needs_decision_lane:
         task_metadata = _decision_turn_metadata(ctx, chat_id, client_message_id, task_metadata, roots,
                                                 decided_project_id=project_id, foreground=True)

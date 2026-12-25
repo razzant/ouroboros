@@ -360,6 +360,7 @@ class EngineCatalogAccount(TypedDict):
     enabled: bool
     verification: str
     availability: str
+    credential_kind: NotRequired[str]  # as that engine names it; absent where it names none
     location_refused: NotRequired[bool]  # only true: that engine types Google refusing this Antigravity account (#793)
 
 

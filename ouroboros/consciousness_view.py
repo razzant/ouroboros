@@ -57,12 +57,6 @@ def clock_at(epoch: float) -> str:
     return date + at.strftime("%H:%M") + _zone_suffix(at)
 
 
-def _when(iso_value: Any) -> str:
-    """«at HH:MM» for a coming instant, «due since HH:MM» for a passed one: no line names a past time as next."""
-    parsed = parse_deadline_ts(str(iso_value or ""))
-    return ("due since " if parsed is not None and parsed.timestamp() <= time.time() else "at ") + _clock_of(iso_value)
-
-
 def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None, *, supervisor_failed: bool = False) -> dict:
     """Project the alarm clock's snapshot into one honest status + detail line
     for the client headline (unknown stored control does not say Off by itself — #1307).
@@ -112,14 +106,10 @@ def describe_consciousness_state(snapshot: dict, requested_enabled: bool | None,
         status = "allowance_exhausted"
         at_least = "at least " if int(snapshot.get("unknown_unmetered") or 0) > 0 else ""
         degraded = "; ledger integrity degraded" if snapshot.get("integrity_degraded") else ""
-        # Checked at the reset, or sooner once a changed daily limit moved the next attempt (``consciousness._due_at``).
-        reset = parse_deadline_ts(str(snapshot.get("allowance_resets_at") or ""))
-        sooner = deadline is not None and reset is not None and time.time() < deadline.timestamp() < reset.timestamp()
-        check = _when(snapshot.get("allowance_resets_at")) if snapshot.get("allowance_resets_at") and not sooner else next_at
         # A later window read that failed leaves the amount unknown now, never $0; the skip stays what happened.
         counted = (f"({at_least}${float(spent):.2f} of ${float(daily or 0):.2f} in the last 24 h{degraded})"
                    if type(spent) in (int, float) else "at its last check; what it spent in the last 24 h is unknown now")
-        detail = f"Daily allowance spent {counted}; next check {check}."
+        detail = f"Daily allowance spent {counted}; next check {next_at}."
     elif outcome.startswith("rejected:"):
         status = "wake_rejected"
         detail, detail_copy = phrase(status, f"The last wake-up was refused ({{reason}}); next attempt {when} {{time}}.",
@@ -1025,5 +1015,6 @@ def recent_wakes(drive_root, places, *, live_wake_task_id: str = "", now: float 
                      "checks": row.get("safety_checks", []), "note": notes.get(task_id),
                      **({"summary": first_sentence(row["wake_summary"])} if isinstance(row.get("wake_summary"), str) and row["wake_summary"] else {}),
                      **({"said_owner": bool(row["owner_message_sent"])} if "owner_message_sent" in row else {}),
+                     **({"spoke_elsewhere": True} if row.get("spoke_elsewhere") is True else {}),
                      **{k: row[k] for k in TASK_COST_META_FIELDS if k in row}})
     return rows

@@ -213,14 +213,18 @@ def _retry_reply_rows(root, task_id, record, state, read) -> dict:
 
 def takes_source(held: dict, late) -> bool:
     """Only a captured body for this row's exact Reply, not an answer card's display, can complete it."""
-    from ouroboros.chat_references import _same_selection, has_source
+    from ouroboros import peer_letter_reply as peer_reply
+    from ouroboros.chat_references import has_source
+    from ouroboros.delegated_owner_projection import same_passage
 
     reply = held.get("reply_to") if isinstance(held.get("reply_to"), dict) else {}
     address = str(reply.get("address") or "")
+    if peer_reply.is_key(address):
+        return not peer_reply.captured(held.get("_owner_reply_target")) and peer_reply.carry(reply, late) is not reply
     if not (address.startswith("row:") and has_source(late) and not has_source(held.get("_owner_reply_target"))):
         return False
     original = {**reply, "author": reply.get("author") or reply.get("author_label") or late.get("author")}
-    return _same_selection(original, late)
+    return same_passage(original, late)
 
 
 def standing(row: dict) -> int:

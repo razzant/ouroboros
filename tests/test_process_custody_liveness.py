@@ -187,7 +187,7 @@ def test_a_helper_its_owner_ended_passes_the_sweep_without_a_process_table_read(
             monkeypatch.setattr(process_custody, "kill_process_group_id", lambda _pgid: False)  # a signal that failed
             monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda *_a, **_kw: None)
             assert process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0) == (
-                False, [f"custody_service:{leader.pid}"])
+                False, [f"custody_service:{leader.pid} (maintenance): did not end, or its end could not be read"])
     finally:
         monkeypatch.setattr(subprocess, "run", run)
         leader.kill()  # the exact child this test started

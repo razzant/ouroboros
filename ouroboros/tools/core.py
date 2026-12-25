@@ -33,7 +33,7 @@ from ouroboros.tool_access import (
     path_is_relative_to, UserFilesPathBlockedError,
     user_files_path_block_reason,
 )
-from ouroboros.utils import atomic_write_json, read_text, safe_relpath, utc_now_iso, write_text_atomic  # noqa: F401
+from ouroboros.utils import atomic_write_json, read_text, safe_relpath, truncate_within_limit, utc_now_iso, write_text_atomic  # noqa: F401
 from ouroboros.contracts.task_constraint import normalize_task_constraint, resolve_payload_path
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_PAYLOAD_ALL_BUCKETS,
@@ -558,6 +558,13 @@ def _write_file(
 ) -> str:
     from ouroboros.tools.tool_resolution import inferred_file_root
 
+    if mode in (None, ""):  # an omitted option
+        mode = "overwrite"
+    if mode not in ("overwrite", "append"):  # guessing here replaced a file the call meant to extend
+        return publish_no_effect(ctx, argument_refusal(
+            ctx, "TOOL_ARG_ERROR (write_file)",
+            [f"mode={truncate_within_limit(repr(mode), 120)} is neither 'overwrite' (the default) nor 'append'"],
+            effect="Nothing was written; repeat the call with one of the two."), tool_name="write_file")
     if not files and content is None:
         return publish_no_effect(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR",
@@ -1373,8 +1380,8 @@ def get_tools() -> List[ToolEntry]:
         }, _send_file),
         ToolEntry("send_links", {
             "name": "send_links",
-            "description": "Buttons in this room (Presence: local only). HTTP(S) url or card place: skill-sign-in/<skill>/<service> or "
-                           "mcp-server/<server> (mcp_<server>__<tool>). No URL, account or code in a place. For MCP: title the problem, label Open settings unless sign-in requested; give directions too for old clients.",
+            "description": "Buttons in this room (Presence: local only): HTTP(S) link (url) or card (place: no URL, account or code). "
+                           "Owner sign-in: skill-sign-in/<skill>/<service>. For mcp-server/<server> (mcp_<server>__<tool>): title the problem, label Open settings unless sign-in requested. Give steps for old clients.",
             "parameters": {"type": "object", "properties": {
                 "title": {"type": "string", "description": "Optional heading above the buttons"},
                 "links": {"type": "array", "minItems": 1, "maxItems": _MAX_LINK_ACTIONS, "items": {
@@ -1392,10 +1399,9 @@ def get_tools() -> List[ToolEntry]:
             "name": "search_code",
             "description": (
                 (
-                'Search literal text (default) or regex under root/path. Returns root:file:line matches with context; '
-                'long lines include a read_file range around the first match. Skips binaries, caches, vendor '
-                'directories and files over 1MB. max_results bounds matches. Use query_code for definitions, callers, '
-                'references or impact.'
+                'Search literal text (default) or regex under root/path. Returns root:file:line matching lines (read_file '
+                'shows neighbours); long lines include a read_file range around the first match. Skips binaries, caches, '
+                'vendor directories and files over 1MB. Use query_code for definitions, callers, references or impact.'
             )
             ),
             "parameters": {"type": "object", "properties": {

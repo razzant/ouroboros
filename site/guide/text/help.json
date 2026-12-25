@@ -1,0 +1,163 @@
+{
+  "id": "help",
+  "name": ["Если что-то не работает", "If something goes wrong"],
+  "sub": [
+    "Чтение статусов и журналов, проверка сбоев через сам Ouroboros и решение частых проблем.",
+    "Reading status messages and logs, asking Ouroboros to diagnose, and common fixes."
+  ],
+  "min": 3,
+  "what": [
+    "Здесь собрано, что делать, если Ouroboros не запускается, завис или какая-то функция не отвечает: как прочитать статус, где лежат журналы и как исправить частые сбои.",
+    "This lesson covers what to do when Ouroboros does not start, hangs or a feature stops responding: how to read the status, where the logs are and how to fix common failures."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Вверху экрана появилось сообщение о потере связи, ошибка запуска или пауза.",
+      "The header shows a connection warning, startup error, or paused task."
+    ],
+    [
+      "Не работают голосовой ввод, Telegram, место (Place), навык, обновление или MCP.",
+      "Dictation, Telegram, a Circle place, a skill, updates, or MCP fails."
+    ],
+    [
+      "Нужно посмотреть журналы событий или собрать данные для отчёта об ошибке.",
+      "You need to read diagnostic logs or collect details for a bug report."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Посмотрите статус над чатом", "Check status above the chat"],
+      "p": [
+        "Посмотрите на статус над чатом, строку у `Restart` или карточку ожидания. Нажмите `Details`, чтобы увидеть причину: например, истёк вход или кончилась квота (лимит подписки).",
+        "Check the top status badge, any line beside `Restart`, or a wait card in chat. Click `Details` to read the exact reason, such as expired sign-in or spent quota."
+      ]
+    },
+    {
+      "t": ["Попросите сам Ouroboros проверить журналы", "Ask Ouroboros itself to check"],
+      "p": [
+        "Если чат отвечает, попросите Ouroboros в Main (главном чате) проверить свежие ошибки. Он прочитает журналы без паролей и ключей и объяснит причину сбоя.",
+        "When chat still replies, ask Ouroboros in Main to check recent errors. It can read its own logs without secrets and diagnose failing tasks or settings."
+      ]
+    },
+    {
+      "t": ["Откройте журналы в `Dashboard` → `Logs`", "Open the logs in `Dashboard` → `Logs`"],
+      "p": [
+        "Откройте `Dashboard` → `Logs` и выберите `Errors`. Если окно не открывается, проверьте `launcher.log` и `server.log` в `~/Ouroboros/data/logs/` (на Windows `~\\Ouroboros\\data\\logs\\`).",
+        "Open `Dashboard` → `Logs` and select `Errors`. If the app window cannot connect, check `launcher.log` and `server.log` in `~/Ouroboros/data/logs/` (or `~\\Ouroboros\\data\\logs\\` on Windows)."
+      ]
+    },
+    {
+      "t": ["Сообщите о проблеме разработчикам", "Report a problem"],
+      "p": [
+        "Скопируйте фрагмент журнала с ошибкой и удалите из него пароли и ключи. Откройте `Settings` → `Host computer` → `About`, где указана ваша версия и есть ссылки на GitHub и Telegram.",
+        "Copy the failing log excerpt and remove any keys or passwords. Open `Settings` → `Host computer` → `About` for your running version and links to GitHub and Telegram."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Кнопка `Clear` в `Dashboard` → `Logs` очищает только список на экране с этого момента. Сами файлы в `~/Ouroboros/data/logs/` на диске сохраняются.",
+      "Clicking `Clear` in `Dashboard` → `Logs` clears only the screen from that time onward. Log files in `~/Ouroboros/data/logs/` remain on disk."
+    ],
+    [
+      "Значок микрофона появляется в поле ввода только после выбора движка распознавания речи через `+` → `Add dictation…`.",
+      "The microphone icon appears in the message box only after you choose a speech engine via `+` → `Add dictation…`."
+    ],
+    [
+      "Не удаляйте файлы настроек, память и папку с данными при ошибке запуска. Прочитайте причину в `Dashboard` → `Logs` или в файлах журналов.",
+      "Never delete settings files, memory, or your data folder to recover from a startup error. Read the cause in `Dashboard` → `Logs` or the log files first."
+    ],
+    [
+      "Статус `Reconnecting…` означает потерю связи с программой. Если рядом написано `server answers`, страница открылась, но прокси обрывает связь (см. [[remote|«Сервер и терминал»]]).",
+      "`Reconnecting…` means the app lost connection. If it adds `server answers`, the page loads, but a proxy blocks live updates (see [[remote|Server, Docker, and terminal]])."
+    ],
+    [
+      "В корпоративной сети со своим сертификатом укажите его в `Extra certificate bundle`: `Settings` → `Host computer` → `Advanced`.",
+      "On a company network with its own certificate, enter it in `Extra certificate bundle` under `Settings` → `Host computer` → `Advanced`."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Вверху экрана постоянно остаётся надпись о переподключении", "The app stays stuck reconnecting"],
+      "a": [
+        "Программа перезапускается или при работе с сервером связь блокирует прокси. Подождите пару секунд, а для настройки прокси откройте [[remote|«Сервер и терминал»]].",
+        "The server is restarting, or a proxy blocks live updates on a server setup. Wait a few seconds, or see [[remote|Server, Docker, and terminal]] for proxy setup."
+      ]
+    },
+    {
+      "q": ["Ouroboros не запускается или сразу закрывается", "Ouroboros fails to start or closes right away"],
+      "a": [
+        "Запуск блокирует другая копия программы или ошибка в файле запуска. Проверьте `launcher.log` и `server.log` в `~/Ouroboros/data/logs/` (на Windows `~\\Ouroboros\\data\\logs\\`), не удаляя настройки.",
+        "Another copy may hold the port, or a startup file failed. Check `launcher.log` and `server.log` in `~/Ouroboros/data/logs/` (or `~\\Ouroboros\\data\\logs\\` on Windows) without deleting settings."
+      ]
+    },
+    {
+      "q": [
+        "Задача встала на паузу из-за входа, квоты или лимита",
+        "Work paused waiting for sign-in, quota, or budget"
+      ],
+      "a": [
+        "Истёк вход, кончилась квота или достигнут лимит. Проверьте `Settings` → `Accounts and keys` и общий лимит в [[costs|`Costs`]], а лимит начатой задачи поднимите в чате, затем нажмите `Resume`.",
+        "Sign-in expired, quota ran out, or a limit was hit. Check `Settings` → `Accounts and keys` and [[costs|`Costs`]], or ask in chat to raise a task’s limit, then click `Resume`."
+      ]
+    },
+    {
+      "q": ["В поле ввода нет кнопки микрофона", "No microphone button appears in the message box"],
+      "a": [
+        "Не выбран движок распознавания речи или запрещён доступ к микрофону. Нажмите `+` в поле ввода → `Add dictation…`, выберите движок и разрешите микрофон в системе.",
+        "No speech engine is chosen yet or microphone access was denied. Click `+` → `Add dictation…` in the message box, pick an engine, and allow mic permission."
+      ]
+    },
+    {
+      "q": ["Обновление или перезапуск завершаются с ошибкой", "Updates or in-app restart refuse to finish"],
+      "a": [
+        "Прошлое обновление не завершилось или нет связи с сервером обновлений. Полностью закройте приложение, откройте снова и нажмите `Check again`.",
+        "An active update did not finish cleanly or updates cannot reach the repository. Fully quit and reopen the app, then click `Check again`."
+      ]
+    },
+    {
+      "q": ["Установленный навык не включается и ждёт доступа", "An installed skill stays off or asks for access"],
+      "a": [
+        "Навыку нужна проверка, выдача прав или секретные ключи. Откройте `Settings` → `Extensions` → `Skills`, завершите проверку, нажмите `Grant access` и добавьте ключи.",
+        "The skill needs review, permission grants, or secret keys. Open `Settings` → `Extensions` → `Skills`, complete review, click `Grant access`, and add missing keys."
+      ]
+    },
+    {
+      "q": ["Задача зависла или работает слишком долго", "A running task seems stuck or takes too long"],
+      "a": [
+        "Задача может ждать ответа на карточку с вопросом или ожидания модели. Проверьте открытые карточки в Main (главном чате) и проекте или нажмите `Stop…` на карточке задачи.",
+        "It may be waiting on a question card or model wait card. Check Main and the project chat for open cards, or click `Stop…` on the task card."
+      ]
+    },
+    {
+      "q": ["Место в круге молчит и не отвечает на сообщения", "A Circle place stays silent and never replies"],
+      "a": [
+        "Место в `Silent`, выключена фоновая работа, кончился лимит за 24 часа или выбрана степень самостоятельности `Advises`. Включите фоновую работу в `Consciousness`, выберите `Active` и `Acts`.",
+        "The place is `Silent`, background work is off, its 24h limit is spent, or autonomy is `Advises`. Turn background work on in `Consciousness`, set the place to `Active`, and choose `Acts`."
+      ]
+    },
+    {
+      "q": ["Бот Telegram не отвечает на сообщения", "The Telegram bot does not reply to messages"],
+      "a": [
+        "Не указан токен бота (пароль от BotFather), не нажата `Start` при привязке или выключен навык Telegram. Проверьте токен в `Accounts and keys`, включите навык и нажмите `Start` в Telegram.",
+        "The bot token (BotFather password) is missing, `Start` was skipped, or the Telegram skill is off. Check the token in `Accounts and keys`, turn on the skill, and press `Start` in Telegram."
+      ]
+    },
+    {
+      "q": [
+        "MCP-сервер не подключается или не показывает инструменты",
+        "An MCP server fails to connect or lists no tools"
+      ],
+      "a": [
+        "Выключен сам сервер или общий переключатель, не завершён вход или нет локальной команды. Откройте сервер в `Settings` → `Extensions` → `MCP servers` и нажмите `Test`, а незавершённый вход закончите кнопкой `Finish sign-in`.",
+        "Global MCP or the server is off, sign-in is incomplete, or a local command is missing. Open the server in `Settings` → `Extensions` → `MCP servers` and click `Test`, or complete the sign-in with `Finish sign-in`."
+      ]
+    }
+  ],
+  "rel": ["stop", "costs", "updates", "remote"],
+  "keys": [
+    "отладка, диагностика, баг, сбой, краш, починка, саппорт, зависание",
+    "troubleshooting, debugging, crash, bug report, diagnostics, log files, repair"
+  ]
+}

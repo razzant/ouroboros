@@ -66,7 +66,7 @@ def _selected_place_start(tmp_path, monkeypatch, place):
     address = owner_row_address(physical)
     ref, words = owner_row_source(physical)
     assert retain_owner_message(turn, physical)
-    assert _start_task(turn, "Sort the label index", title="Label index", workspace="none", owner_source=address).startswith("OK: task")
+    assert _start_task(turn, "Sort the label index", title="Label index", workspace="none", owner_source=address).startswith("Queued to start: separate task")
     [first] = workers.PENDING
     return workers, turn, physical, address, ref, words, first
 
@@ -198,7 +198,7 @@ def test_a_place_opening_the_started_work_cannot_read_is_never_my_humans_words(t
         assert address in held_owner_messages(origin)
         workers.PENDING.clear()
         assert _start_task(origin, "Verify the index", title="Index", workspace="none",
-                           owner_source=address, owner_words=words).startswith("OK: task")
+                           owner_source=address, owner_words=words).startswith("Queued to start: separate task")
         [first] = workers.PENDING
         assert any(row.get("basis") == "cited" for row in first["metadata"]["owner_corpus"])
     digest, snapshot = ref["row_sha256"], first["metadata"]["origin_message_snapshot"]
@@ -279,7 +279,7 @@ def test_a_cited_copy_of_the_place_opening_follows_the_current_confirmation(tmp_
     assert address in held_owner_messages(reader)
     workers.PENDING.clear()
     assert _start_task(reader, "Check the label index again", title="Label recheck", workspace="none",
-                       owner_source=address, owner_words=words).startswith("OK: task")
+                       owner_source=address, owner_words=words).startswith("Queued to start: separate task")
     [second] = workers.PENDING
     corpus = second["metadata"]["owner_corpus"]
     assert any(row.get("row_sha256") == ref["row_sha256"] for row in corpus)
@@ -362,6 +362,71 @@ def test_one_confirmation_counts_in_every_room_of_its_bot_or_app_and_nowhere_els
     assert [(row["platform_actor_id"], row["place_id"], row["place_label"]) for row in shared] == [
         ("anton", place.place_id, "Team chat")]
     assert place_view(tmp_path, places.get_place(tmp_path, other_account.place_id))["shared_owner_accounts"] == []
+
+
+def test_remove_takes_back_exactly_the_pressed_confirmation_and_never_reports_another(tmp_path):
+    """A confirmation is one person on one of the connector's accounts. Taking one back leaves the others, and a
+    removal that names none of them is refused: a success would tell my human they are no longer heard as themselves."""
+    place = places.connect_place(tmp_path, connector="slack", provider="Slack")  # the whole app: no account of its own
+    def confirmed():
+        return [(a.platform_actor_id, a.account_id) for a in places.get_place(tmp_path, place.place_id).owner_accounts]
+    def counts(account):
+        now = places.get_place(tmp_path, place.place_id)
+        return places.owner_account_matches(now.owner_accounts, "anton", account)
+    for account in ("work", "home", ""):
+        places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner",
+                          platform_actor_id="anton", account_id=account)
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", platform_actor_id="anton", account_id="work")
+    assert confirmed() == [("anton", "home"), ("anton", "")] and counts("work"), "the unrestricted one still counts"
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", platform_actor_id="anton")
+    assert confirmed() == [("anton", "home")] and not counts("work") and counts("home")
+    revision = places.get_place(tmp_path, place.place_id).revision
+    for wrong in ({"platform_actor_id": "anton"}, {"platform_actor_id": "anton", "account_id": "work"}, {"platform_actor_id": "maya"}):
+        with pytest.raises(places.PlaceError, match="place_account_not_confirmed") as refused:
+            places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", **wrong)
+        assert ("'home'" in str(refused.value)) is (wrong["platform_actor_id"] == "anton"), "it names where they are confirmed"
+    assert confirmed() == [("anton", "home")] and places.get_place(tmp_path, place.place_id).revision == revision
+
+
+def test_a_repeated_removal_without_an_account_never_takes_back_another_one(tmp_path):
+    """A lost answer is repeated. The first removal took back the place's own account; what is left is another
+    decision of my human's, and a caller that names no account learns of it instead of undoing it."""
+    place = places.connect_place(tmp_path, connector="slack", provider="Slack", account_id="home")
+    for account in ("home", "work"):
+        places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="anton", account_id=account)
+    places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", platform_actor_id="anton")
+    with pytest.raises(places.PlaceError, match="place_account_not_confirmed.*it is for 'work'"):
+        places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner", platform_actor_id="anton")
+    assert [a.account_id for a in places.get_place(tmp_path, place.place_id).owner_accounts] == ["work"]
+
+
+def test_a_null_account_is_refused_at_the_door_and_read_as_the_places_own_where_an_older_door_stored_it(tmp_path):
+    """Explicit null used to be stored as it came, and Remove never matched it. ``stored`` is what 7.14.8 wrote for
+    one confirmation with null, one with an empty and one with an omitted account in a place of account T1."""
+    import json
+
+    place = places.connect_place(tmp_path, connector="slack", provider="Slack", account_id="T1", label="Slack")
+    stored = json.loads("""[
+        {"platform_actor_id": "U-null", "label": "U-null", "confirmed_at": "2026-12-24T13:51:38.025750+00:00", "account_id": null},
+        {"platform_actor_id": "U-empty", "label": "U-empty", "confirmed_at": "2026-12-24T13:51:38.066501+00:00", "account_id": ""},
+        {"platform_actor_id": "U-own", "label": "U-own", "confirmed_at": "2026-12-24T13:51:38.124893+00:00", "account_id": "T1"}]""")
+    path = places.places_path(tmp_path)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["places"][place.place_id]["owner_accounts"] = stored
+    path.write_text(json.dumps(document), encoding="utf-8")
+    read = places.get_place(tmp_path, place.place_id)
+    assert [(a.platform_actor_id, a.account_id) for a in read.owner_accounts] == [("U-null", "T1"), ("U-empty", ""), ("U-own", "T1")]
+    assert all(places.owner_account_matches(read.owner_accounts, actor, "T1") for actor in ("U-null", "U-empty", "U-own"))
+    assert not places.owner_account_matches(read.owner_accounts, "U-null", "T2"), "a null account is not every account"
+    for row in read.owner_accounts:  # each goes by the pair the sheet lists it with
+        after = places.edit_place(tmp_path, place.place_id, "revoke_owner_account", author="owner",
+                                  platform_actor_id=row.platform_actor_id, account_id=row.account_id)
+        assert row not in after.owner_accounts
+    assert after.owner_accounts == ()
+    for action in ("confirm_owner_account", "revoke_owner_account"):
+        for scope in (None, 7, ["T1"]):  # what counts as my human's word is never guessed from a value that names nothing
+            with pytest.raises(places.PlaceError, match="place_account_invalid"):
+                places.edit_place(tmp_path, place.place_id, action, author="owner", platform_actor_id="U-null", account_id=scope)
 
 
 def test_my_post_through_my_humans_account_is_never_their_words_and_their_same_words_still_are(tmp_path, place):

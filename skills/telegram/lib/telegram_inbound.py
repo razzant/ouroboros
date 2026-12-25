@@ -32,7 +32,8 @@ _DEFAULT_MIME = {"voice": "audio/ogg", "video_note": "video/mp4", "video": "vide
                  "audio": "audio/mpeg", "document": "application/octet-stream"}
 # Telegram's own container per kind; ``mimetypes`` differs per OS (.oga/.ogg).
 _DEFAULT_EXT = {"voice": ".ogg", "video_note": ".mp4", "video": ".mp4", "audio": ".mp3", "document": ""}
-_UNSUPPORTED_KINDS = ("sticker", "animation", "location", "contact", "poll", "venue", "dice", "game")
+_UNSUPPORTED_KINDS = ("sticker", "animation", "location", "contact", "poll", "venue", "dice", "game",
+                      "rich_message")  # a table the owner forwards back arrives so, without text
 
 _TEXTS_EN = {
     "unsupported": "This kind of message isn't supported — send text, a photo, or a file (document, video, audio, voice).",

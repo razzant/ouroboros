@@ -39,6 +39,7 @@ from ouroboros.contracts.skill_manifest import (
 )
 from ouroboros.contracts.plugin_api import ExtensionRegistrationError
 from ouroboros.extension_ui_validation import (
+    SEARCH_ADAPTER,
     validate_contributions,
     validate_settings_schema,
     validate_ui_render,
@@ -567,9 +568,10 @@ def _widget_entry_exists_finding(
 
 def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
-    if manifest is not None and manifest.contributes:
+    if manifest is not None and (manifest.contributes or manifest.raw_extra.get(SEARCH_ADAPTER) is not None):
         _, problems = validate_contributions(manifest, skill_dir=skill_dir)
-        findings.append({"item": "contributions_schema", "source": "manifest.contributes",
+        source = "manifest.contributes" if manifest.contributes else f"manifest.{SEARCH_ADAPTER}"
+        findings.append({"item": "contributions_schema", "source": source,
                          "ok": not problems, "verified": True,
                          "detail": "; ".join(problems) if problems else "valid contributions"})
     if manifest is not None and manifest.raw_extra.get("sign_in") is not None:
@@ -601,6 +603,10 @@ def _widget_schema_findings(skill_dir: pathlib.Path, manifest: Optional[SkillMan
         findings.append({"item": "widget_assets_exist", "source": row["source"], "verified": True,
                          "ok": not missing, "detail": f"missing, excluded or symlink files: {missing}" if missing else "ok"})
     return findings
+
+
+_SILENT_TOOLS = ("ok; the manifest has no tools: list, so these tools read as writes: the Safety Supervisor checks their "
+                 "calls and the Advises level refuses them. Give effect: read to each tool that changes no data.")
 
 
 def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[SkillManifest]) -> List[Dict[str, Any]]:
@@ -660,7 +666,7 @@ def _plugin_permission_findings(skill_dir: pathlib.Path, manifest: Optional[Skil
     findings: List[Dict[str, Any]] = []
     for perm, (line, proven) in sorted(seen.items()):
         if perm in declared:
-            detail = "ok"
+            detail = "ok" if perm != "tool" or "tools" in manifest.raw_extra else _SILENT_TOOLS
         elif proven:
             detail = f"plugin calls PluginAPI surface requiring permission {perm!r}"
         else:

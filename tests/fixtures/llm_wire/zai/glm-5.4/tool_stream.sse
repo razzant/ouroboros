@@ -1,0 +1,10 @@
+data: {"id":"fixture","created":1,"object":"chat.completion.chunk","model":"glm-5.4","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"  first\r\n"}}]}
+
+data: {"id":"fixture","created":1,"object":"chat.completion.chunk","model":"glm-5.4","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"\u03bb\tsecond  "}}]}
+
+data: {"id":"fixture","created":1,"object":"chat.completion.chunk","model":"glm-5.4","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_a","index":0,"type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}
+
+data: {"id":"fixture","created":1,"object":"chat.completion.chunk","model":"glm-5.4","choices":[{"index":0,"finish_reason":"tool_calls","delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+
+data: [DONE]
+

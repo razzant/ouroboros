@@ -19,7 +19,9 @@ from ouroboros.composer_cognition import (_seed_rows as _seed_cognition_rows, en
                                           new_room_choice, new_room_cognition, project_cognition, project_model_choice,
                                           project_processing_choice)
 from ouroboros.contracts.schema_versions import with_schema_version
-from ouroboros.project_facts import can_be_workspace_shelf, project_display_name, sanitize_project_id
+from ouroboros.project_facts import (
+    can_be_workspace_shelf, has_project_name_fallback, keyed_project_name, project_display_name, sanitize_project_id,
+)
 from ouroboros.project_closure import apply_closed, closed_identity, select_projects
 from ouroboros.project_sources import apply_folder, require_durable_folder
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget, open_store
@@ -59,7 +61,7 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 
 # Keep the registry facade stable; execution reads have their own strict contract.
 from ouroboros.project_admission import (  # noqa: E402, F401
-    ProjectAdmissionError, _strict_admission_snapshot, display_registry_snapshot,
+    ProjectAdmissionError, _strict_admission_snapshot, display_registry_snapshot, require_project_name,
     project_admission_basis, project_admission_guard, project_admission_view,
     project_scope_admission, reserved_rooms, task_project_membership, validate_project_admission,
 )
@@ -191,12 +193,12 @@ def bind_task_to_project(
     admission_basis: Optional[dict] = None,
     execution_readmission: bool = False,
     reopen_closed: bool | Literal["after_admission"] = True,
+    chosen_from: str = "",
 ) -> Dict[str, Any]:
     """Durably bind an existing task/live card to a project thread.
 
-    This is the post-hoc "Turn into project" bridge: old audit logs remain in
-    their original files, while history/live routing can resolve the task's
-    project chat from this lightweight binding (a row of the current store, ``store_bindings``).
+    A start, move, direct turn, Continue and "Turn into project" share it. Old audit logs keep their files;
+    history and live routing resolve the task's project chat from this row of the current store (``store_bindings``).
 
     ``origin`` is REQUIRED and typed (see ``_validated_origin``). A same-task same-project re-bind that supplies a
     valid ref UPGRADES a ref-less existing row (one-way enrichment); an existing valid ref is never changed.
@@ -204,6 +206,7 @@ def bind_task_to_project(
     store's wait is what remains of that lock's own budget, a shorter inherited one kept (``StoreBusy`` past it).
     ``reopen_closed=False`` requires an open room at the exact chat address. ``"after_admission"`` allows a
     closed room at that address without changing its closure: Continue is only preparing its binding here.
+    ``chosen_from``: the name this id was chosen by, which the locked row must still answer to.
     """
     tid = str(task_id or "").strip()
     pid = sanitize_project_id(project_id)
@@ -227,6 +230,7 @@ def bind_task_to_project(
         if not isinstance(project, dict) or project.get("lifecycle") != PROJECT_ACTIVE:
             lifecycle = project.get("lifecycle") if isinstance(project, dict) else "missing"
             raise ValueError(f"project {pid!r} is {lifecycle}; it cannot accept bindings")
+        require_project_name(project, chosen_from)
         if not reopen_now and (project.get("chat_id") != chat_id or (not defer_reopen and "closed" in project)):
             raise ValueError("the local Project return address no longer accepts bindings")
         try:
@@ -901,7 +905,6 @@ def get_reserved_project(drive_root: Any, project_id: str, *, strict: bool = Fal
     return next((dict(project) for project in rows if project.get("id") == pid), None)
 
 
-
 def _bounded_presentation_name(value: Any, *, fallback: str = "") -> str:
     name = " ".join(str(value or "").split()) or str(fallback or "")
     return name if len(name) <= PROJECT_NAME_MAX else name[: PROJECT_NAME_MAX - 1].rstrip() + "…"
@@ -961,14 +964,9 @@ def task_presentation_snapshot(drive_root: Any, task_id: str, *, task: Any = Non
     pname = ""
     registered = False
     if pid:
-        # ONE registry read serves both the display name and the additive
-        # ``project_routable`` fact: a workspace-derived proj_<hash> is
-        # project-SCOPED without having a room, and a producer that announces it
-        # would point the owner at a project that does not exist.
+        # One read supplies the name and routability. Workspace-only scopes and
+        # historical reservations (deleting or deleted) have no room to open.
         project = get_reserved_project(drive_root, pid, strict=strict) or {}
-        # ROUTABLE, not merely reserved: list_reserved_projects deliberately
-        # includes deleting/tombstoned history reservations, and those have no
-        # room left to open.
         registered = str(project.get("lifecycle") or "") == PROJECT_ACTIVE
         pname = _bounded_presentation_name(project_display_name(project.get("name"), pid))
     if pid and not pname:
@@ -1013,26 +1011,24 @@ def mirrored_answer(result: Any, phase: str) -> Dict[str, str]:
 
 def create_project(
     drive_root: Any, project_id: str, *, name: str = "", working_dir: str = "", origin: str = "owner",
-    admission_basis: Optional[dict] = None,
-    initial_choice: Optional[dict] = None,
-    settings: Optional[dict] = None,
+    admission_basis: Optional[dict] = None, chosen_from: str = "",
+    initial_choice: Optional[dict] = None, settings: Optional[dict] = None,
     provenance: str = "", clone_url: str = "", trusted_at: str = "",
 ) -> Dict[str, Any]:
-    """Register an active room with deterministic chat id and an optional folder; a NEW row never
-    names a host-managed temporary copy (``TemporaryCopyRefused``), a replay returns its row as it is.
-    The unpersisted ``created`` flag distinguishes this registration from replay. The new row starts with a model
-    of its own and the Main chat's tier (``composer_cognition.new_room_choice``), from the same settings read;
-    ``initial_choice``: the model its start was allowed to name for it, which no existing row takes. A settings
-    document that is there but cannot be read refuses only a NEW row (``SettingsDocumentUnknown``): its values are
-    unknown, so no default is written in their place; a replay needs none. ``settings``: that one strict read when
-    the caller made it before an effect of its own (a clone, a paid naming), so an unreadable document refuses before it.
-    Initial source facts describe the prepared folder and are saved with that new row, never on replay."""
+    """Register a room with deterministic chat id. A replay returns the unchanged row (transient created=False).
+    Only creation records source facts, checks TemporaryCopyRefused and seeds a model (initial_choice when
+    authorized) with Main's tier. An unreadable settings document refuses creation (SettingsDocumentUnknown);
+    pass the caller's single strict read if it preceded a clone or paid naming. A by-name start or move can
+    key an overlong title while keeping a readable label."""
     pid = sanitize_project_id(project_id)
     if not pid:
         raise ValueError(f"unusable project id: {project_id!r}")
     from ouroboros import config
     from ouroboros.settings_integrity import SettingsDocumentUnknown
-
+    keyed = len(chosen_from) > PROJECT_NAME_MAX
+    if keyed:
+        name = _bounded_presentation_name(chosen_from)
+    fallback = keyed or not str(name or "").strip()
     unknown = None
     try:  # one read, before the registry lock: Main's cognition and the room's first model
         settings = config.load_settings(strict=True) if settings is None else settings
@@ -1057,11 +1053,10 @@ def create_project(
         data = _load(drive_root, strict=True, project_id=pid)
         for existing in data["projects"]:
             if existing.get("id") == pid:
-                if existing.get("lifecycle") != PROJECT_ACTIVE:
-                    raise ValueError(
-                        f"project id {pid!r} is permanently reserved by a "
-                        f"{existing.get('lifecycle')} project"
-                    )
+                if (lifecycle := existing.get("lifecycle")) != PROJECT_ACTIVE:
+                    raise ProjectAdmissionError("project_routing_fence", f"project id {pid!r} is permanently reserved "
+                                                f"by a {lifecycle} project", lifecycle)
+                require_project_name(existing, chosen_from)
                 return {**existing, "created": False}
         if unknown is not None:
             raise unknown
@@ -1070,12 +1065,11 @@ def create_project(
         if any(_routing_row(row, identity_only=True)["chat_id"] == chat_id for row in data["projects"]):
             raise ValueError(f"Project {pid!r} cannot use chat {chat_id}: already reserved")
         entry = {
-            "id": pid,
-            "name": _validated_name(name, pid),
-            "chat_id": chat_id,
+            "id": pid, "name": _validated_name(name, pid),
+            "name_is_fallback": fallback, "chat_id": chat_id,
+            **({"name_key": keyed_project_name(chosen_from, name or pid)} if chosen_from and fallback else {}),
             "working_dir": str(working_dir or "").strip(),
-            "cognition": new_room_cognition(cognition),
-            **choice,
+            "cognition": new_room_cognition(cognition), **choice,
             "origin": str(origin or "owner"),
             "created_at": utc_now_iso(),
             "last_active_at": utc_now_iso(),
@@ -1096,7 +1090,8 @@ def create_project(
 
 def update_project(
     drive_root: Any, project_id: str, *, only_if_empty: tuple = (), admission_basis: Optional[dict] = None,
-    return_changed: bool = False, lock_wait_sec: float = 4.0, expected_closure: tuple | None = None, **updates: Any,
+    return_changed: bool = False, lock_wait_sec: float = 4.0, expected_closure: tuple | None = None,
+    chosen_from: str = "", **updates: Any,
 ) -> Optional[Dict[str, Any] | tuple[Dict[str, Any], bool]]:
     """Update metadata, including ``closed={at, by, note}`` or None to reopen.
     Provenance/clone_url/trusted_at are historical attach facts, not live Git data.
@@ -1123,6 +1118,7 @@ def update_project(
         for index, entry in enumerate(data["projects"]):
             if entry.get("id") != pid or entry.get("lifecycle") != PROJECT_ACTIVE:
                 continue
+            require_project_name(entry, chosen_from)
             original = dict(entry)
             if expected_closure is not None and closed_identity(entry) != expected_closure:
                 return (original, False) if return_changed else original
@@ -1132,6 +1128,8 @@ def update_project(
                     continue
                 if key == "name":
                     value = _validated_name(value, str(entry.get("id") or ""))
+                    entry.pop("name_key", None)
+                    entry["name_is_fallback"] = not bool(str(updates[key] or "").strip())
                 if key == "pinned" and type(value) is not bool:
                     raise ValueError("pinned must be a boolean")
                 if key in ("working_dir", "no_folder"):  # before _save: a refusal writes nothing
@@ -1512,6 +1510,7 @@ def projects_summary(drive_root: Any, *, limit: Optional[int] = 50, chat_id: Any
         out.append({
             "id": project.get("id"),
             "name": project.get("name"),
+            "name_is_fallback": has_project_name_fallback(project),
             "pinned": project.get("pinned") is True,
             "chat_id": project.get("chat_id"),
             "working_dir": project.get("working_dir") or "",
@@ -1574,12 +1573,10 @@ def project_thread_note_for_task(task: Any) -> str:
     the owner read that silence as a hung agent. The pointer names where the
     full result lives (v6.70.0); an unbound task gets no extra text."""
     try:
-        import pathlib as _pathlib
-
         from ouroboros.config import DATA_DIR
 
         chat_id = project_chat_for_task_tree(
-            _pathlib.Path(DATA_DIR),
+            pathlib.Path(DATA_DIR),
             str(task.get("id") or ""),
             str(task.get("parent_task_id") or ""),
             str(task.get("root_task_id") or ""),
@@ -1589,7 +1586,7 @@ def project_thread_note_for_task(task: Any) -> str:
         name = next(
             (
                 str(project.get("name") or "").strip()
-                for project in list_projects(_pathlib.Path(DATA_DIR))
+                for project in list_projects(pathlib.Path(DATA_DIR))
                 if int(project.get("chat_id") or 0) == int(chat_id)
             ),
             "",

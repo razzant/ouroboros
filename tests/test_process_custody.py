@@ -56,6 +56,9 @@ _SPAWN_ALLOWLIST = {
     # A capture's first-clone helper (Linux FICLONE): one stdlib-only child per capture, killed at its answer bound,
     # on a failure or at the capture's end, and reaped before the capture removes anything it may write into.
     "ouroboros/artifact_storage.py",
+    # The GNOME session's own request helper, one at a time: it ends when this process closes its pipe or ends, by
+    # itself after its term, and is killed if it does not (``stay_awake._ask``).
+    "ouroboros/stay_awake.py",
     # One raw-blob fast-import per staging call: reaped before the call returns,
     # killed on any early exit (stage_raw_payload_inventory).
     "ouroboros/subagent_worktrees.py",
@@ -244,9 +247,11 @@ _PROCESS_KINDS = {
     "ouroboros/cli.py::_start_local_server": "outside the server",
     "ouroboros/colab_bootstrap.py::_run_colab_git_network": "outside the server",
     "ouroboros/launcher_windows_runtime.py::rehome_legacy_handoff": "outside the server",
+    "ouroboros/stay_awake.py::_ask": "stay-awake request",
     "ouroboros/packaged_cli.py::_launch_desktop_app": "outside the server",
 }
 _STOPPERS = {
+    "stay-awake request": ("lifeline: the session's helper reads this process's pipe and ends with it",),
     "engine": {
         "quit": ("quit engine: OwnedClaudexorDaemon().stop_outcome",
                  "survives: a close that keeps running, a crash, launcher EOF or a direct server's signal keep it"),
@@ -889,6 +894,22 @@ def test_reaper_parses_companion_owner_as_middle_segment(tmp_path, monkeypatch):
 
 
 @_POSIX_ONLY
+@pytest.mark.parametrize("ends", [True, False])
+def test_the_sweep_claims_the_end_of_a_leaderless_service_group_only_once_it_sees_it(tmp_path, monkeypatch, ends):
+    """A service whose leader is gone is still its group. Asked to end, a group that still runs keeps its row."""
+    members, asked = [True], []
+    monkeypatch.setattr(process_custody, "pid_is_alive", lambda _pid: False)
+    monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _group: members[0])
+    monkeypatch.setattr(process_custody, "kill_process_group_id",
+                        lambda group, **_: (asked.append(group), members.__setitem__(0, not ends)))
+    monkeypatch.setattr(process_custody, "_REAP_CONFIRM_SEC", 0.0)
+    process_custody.append_jsonl(process_custody.ledger_path(tmp_path), {
+        "pid": 600, "pgid": 600, "purpose": "service:web", "scope": "session", "session_id": "earlier", "fingerprint": {}})
+    assert reap_orphaned_processes(tmp_path) == ([600] if ends else [])
+    assert asked == [600] and len(process_custody._read_ledger(tmp_path)) == (0 if ends else 1)
+
+
+@_POSIX_ONLY
 def test_task_scope_reaped_when_owner_task_gone(tmp_path):
     proc = _sleeper(tmp_path, "task-service", "task", owner_task_id="finished-task")
     try:
@@ -1353,12 +1374,17 @@ def test_installed_skill_names_is_disk_derived_and_none_on_failure(monkeypatch):
     assert server._installed_skill_names() == {"alpha", "beta"}
 
 
-# --- OB-06: /proc-first start times, matched dual-format for pre-upgrade rows ---
+# --- OB-06: a birth settles identity; ps's date in a pre-upgrade row settles it only with the command ---
 #
-# These call ``_fingerprint_matches`` DIRECTLY on purpose. The reaper's cheap
-# same-session liveness path would answer for a live session row before the
-# fingerprint is ever computed, so a reaper-level assertion would pass without
-# proving anything about the matcher.
+# ``_told`` is the one answer behind the matcher's two readings: True, False or None ("cannot tell"), which spares
+# a process and keeps its row (tolerant) but never authorizes a signal (``require_measured``).
+
+
+def _told(entry):
+    spared = process_custody._fingerprint_matches(entry)
+    proven = process_custody._fingerprint_matches(entry, require_measured=True)
+    assert bool(process_custody.measured_identity_mismatch(entry)) is not spared and (spared or not proven)
+    return True if proven else None if spared else False
 
 
 def _fingerprint_entry(tmp_path, *, start_time=None):
@@ -1402,41 +1428,6 @@ def test_fingerprint_accepts_a_pre_upgrade_ps_start_time(tmp_path, monkeypatch):
 
 
 @_POSIX_ONLY
-def test_fingerprint_refuses_a_bare_tick_row_on_a_ps_capable_host(tmp_path, monkeypatch):
-    """A recorded BARE tick (pre-change ps-failed fallback) must never authorize a kill:
-    ticks recur across reboots, so matching it against the tick half of a boot-qualified
-    live token is exactly the cross-boot collision the boot id exists to refuse. On a
-    ``ps``-capable host the row compares against the ``ps`` spelling, fails, and is
-    PRUNED — the safe direction. (The one host class that ever MINTS bare ticks has no
-    usable ``ps``; there ``process_start_time_legacy`` reproduces the bare tick and the
-    row still resolves — the matrix pins that arm.)
-    """
-    proc, entry = _fingerprint_entry(tmp_path, start_time="4242")
-    try:
-        monkeypatch.setattr(process_custody, "process_start_time", lambda pid: "4242.deadbeef")
-        monkeypatch.setattr(
-            process_custody, "process_start_time_legacy", lambda pid: "Mon Aug 25 12:00:00 2026")
-        assert process_custody._fingerprint_matches(entry) is False
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_fingerprint_rejects_identical_ticks_from_another_boot(tmp_path, monkeypatch):
-    """Boot-relative ticks RECUR across reboots — the boot id is what makes them an identity.
-
-    Same tick count, different boot: a bare-tick token would have matched and authorized a
-    kill of an unrelated process that merely inherited the pid. The qualified token must not.
-    """
-    proc, entry = _fingerprint_entry(tmp_path, start_time="4242.aaaaaaaa")
-    try:
-        monkeypatch.setattr(process_custody, "process_start_time", lambda pid: "4242.bbbbbbbb")
-        assert process_custody._fingerprint_matches(entry) is False
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
 def test_writer_keeps_the_legacy_spelling_downgrade_safe(tmp_path):
     """Rollback safety (the durable-format hazard): the unversioned ``start_time``
     field keeps the ``ps`` spelling an N−1 reader compares with its own
@@ -1453,13 +1444,11 @@ def test_writer_keeps_the_legacy_spelling_downgrade_safe(tmp_path):
         legacy = process_custody.process_start_time_legacy(proc.pid)
         assert fp_row["start_time"] == legacy, "the N-1 reader's comparison value"
         boot = process_custody.process_start_time(proc.pid)
-        if boot and boot != legacy:  # Linux with a readable boot id
+        if boot and boot != legacy:  # macOS, and Linux with a readable boot id
             assert fp_row.get("start_time_boot") == boot
-        else:  # macOS/BSD: one spelling only, no redundant sibling
+        else:  # BSD: one spelling only, no redundant sibling
             assert "start_time_boot" not in fp_row
-        # And the CURRENT reader accepts its own row (boot-first, no ps needed).
-        assert process_custody._fingerprint_matches(
-            {"pid": proc.pid, "fingerprint": fp_row}) is True
+        assert _told({"pid": proc.pid, "fingerprint": fp_row}) is True
     finally:
         proc.kill(); proc.wait(timeout=5)
 
@@ -1494,9 +1483,31 @@ def test_refuted_boot_evidence_never_requalifies_through_bare_ticks(tmp_path, mo
         fp = {"start_time": _B, "start_time_boot": _Q}
         monkeypatch.setattr(process_custody, "process_start_time", lambda pid: _Q2)
         monkeypatch.setattr(process_custody, "process_start_time_legacy", lambda pid: _B)
-        assert process_custody._fingerprint_matches(dict(entry, fingerprint=fp)) is False
+        assert _told(dict(entry, fingerprint=fp)) is False
     finally:
         proc.kill(); proc.wait(timeout=5)
+
+
+@_POSIX_ONLY
+def test_a_stranger_that_exited_on_the_rows_pid_takes_its_group_with_it(monkeypatch):
+    """It got the PID, led a group and exited unreaped, and its children run on. Its birth is still read, so that group
+    is not the row's to end. The recorded leader itself, exited the same way, leaves its group to the row; and of an
+    older release's row nothing is told by a command that ended with its process."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    try:
+        deadline = time.monotonic() + 30
+        while not process_custody.pid_is_zombie(proc.pid):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda _group: True)
+        own = process_custody.process_fingerprint(proc.pid)
+        date = {"start_time": "четверг, 24 декабря 2026 г. 07:41:59", "cmd_sha256": "0" * 64}
+        for recorded, stranger in ((own, False), (date, False), (process_custody.process_fingerprint(os.getpid()), True)):
+            row = {"pid": proc.pid, "pgid": proc.pid, "purpose": "maintenance", "scope": "session", "fingerprint": recorded}
+            assert process_custody._service_group_survives_leader(row) is not stranger
+            assert bool(process_custody.measured_identity_mismatch(row)) is stranger
+    finally:
+        proc.wait(timeout=5)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc start times are Linux-only")
@@ -1505,30 +1516,6 @@ def test_process_start_time_is_boot_qualified_on_linux():
     token = process_custody.process_start_time(os.getpid())
     assert re.fullmatch(r"\d+\.[0-9a-f]{1,32}", token), token
     assert token != process_custody.process_start_time_legacy(os.getpid())
-
-
-@_POSIX_ONLY
-def test_foreign_row_mismatch_costs_no_second_ps_without_proc(tmp_path, monkeypatch):
-    """On a host with no /proc the current token already IS the ``ps`` spelling.
-
-    Re-running ``ps`` there would return the byte-identical value that just failed to
-    match, so the mismatch path must refuse before paying for a second subprocess.
-    """
-    proc, entry = _fingerprint_entry(tmp_path, start_time="FOREIGN")
-    # The WRITE path legitimately pays one ``ps`` for the downgrade-safe legacy field;
-    # the claim under test is about the SWEEP's mismatch path, so count from here.
-    calls = []
-    real_legacy = process_custody.process_start_time_legacy
-    monkeypatch.setattr(
-        process_custody, "process_start_time_legacy",
-        lambda pid: (calls.append(pid), real_legacy(pid))[1],
-    )
-    monkeypatch.setattr(process_custody, "process_start_time", lambda pid: "Mon Aug 25 12:00:00 2026")
-    try:
-        assert process_custody._fingerprint_matches(entry) is False
-        assert calls == [], f"a legacy-form current token must not trigger a second ps; got {calls}"
-    finally:
-        proc.kill(); proc.wait(timeout=5)
 
 
 @_POSIX_ONLY
@@ -1548,7 +1535,7 @@ def test_unreadable_boot_id_prefers_the_collision_free_ps_token(monkeypatch):
         pathlib.Path, "read_text",
         lambda self, *a, **k: (_ for _ in ()).throw(OSError("no boot id here")),
     )
-    monkeypatch.setattr(platform_layer, "process_start_time_legacy", lambda pid: "Mon Aug 25 12:00:00 2026")
+    monkeypatch.setattr(platform_layer, "process_start_date", lambda pid: "Mon Aug 25 12:00:00 2026")
     assert platform_layer.process_start_time(os.getpid()) == "Mon Aug 25 12:00:00 2026"
 
 
@@ -1567,8 +1554,7 @@ def test_separator_form_is_the_last_resort_when_ps_also_fails(monkeypatch):
         pathlib.Path, "read_text",
         lambda self, *a, **k: (_ for _ in ()).throw(OSError("no boot id here")),
     )
-    # ps failed, so the legacy helper degrades to its own bare-tick fallback.
-    monkeypatch.setattr(platform_layer, "process_start_time_legacy", lambda pid: "4242")
+    monkeypatch.setattr(platform_layer, "process_start_date", lambda pid: "")
     token = platform_layer.process_start_time(os.getpid())
     assert token == "4242.", token
     assert token != "4242", "a /proc token must never be confusable with a pre-change bare tick"
@@ -1597,7 +1583,7 @@ def test_boot_id_read_failure_retries_then_latches(monkeypatch, boom):
 
     monkeypatch.setattr(platform_layer, "_BOOT_ID", "")
     monkeypatch.setattr(platform_layer, "_proc_start_ticks", lambda pid: 7)
-    monkeypatch.setattr(platform_layer, "process_start_time_legacy", lambda pid: "Mon Aug 25 12:00:00 2026")
+    monkeypatch.setattr(platform_layer, "process_start_date", lambda pid: "Mon Aug 25 12:00:00 2026")
     monkeypatch.setattr(pathlib.Path, "read_text", _read)
 
     # The failed read falls to the collision-free ps token, NOT to "7." (see the priority order).
@@ -1608,70 +1594,122 @@ def test_boot_id_read_failure_retries_then_latches(monkeypatch, boom):
     assert len(attempts) == 2, "a successful read must latch and stop re-reading"
 
 
-# The token forms a ledger row (or a live process) can carry, after the priority reorder:
-#   Q  boot-qualified "<ticks>.<boot8>"      — post-change, boot id readable
+# The token forms a ledger row (or a live process) can carry:
+#   Q  boot-qualified "<ticks>.<boot id>"    — Linux, boot id readable
 #   Q2 same ticks, DIFFERENT boot            — the cross-boot impostor
-#   P  ps wall-clock string                  — pre-change, or post-change without a boot id
-#   S  "<ticks>."                            — post-change last resort (no boot id AND no ps)
+#   P  ps's date                             — a pre-change row, or a live token without a boot id
+#   P2 another date                          — a pre-change row of another process, or of this one read elsewhere
+#   S  "<ticks>."                            — last resort (no boot id AND no ps)
 #   B  bare "<ticks>"                        — pre-change ps-failed fallback only
-_Q, _Q2, _P, _S, _B = "4242.aabbccdd", "4242.bbbbbbbb", "Mon Aug 25 12:00:00 2026", "4242.", "4242"
+_Q, _Q2 = "4242." + "aabbccdd" * 4, "4242." + "bbbbbbbb" * 4
+_P, _P2, _S, _B = "Mon Aug 25 12:00:00 2026", "Tue Aug 26 13:00:00 2026", "4242.", "4242"
 
 
 @_POSIX_ONLY
-@pytest.mark.parametrize(("live", "recorded", "expected", "why"), [
-    (_Q, _Q, True, "same boot, same ticks"),
-    (_Q, _Q2, False, "SAME ticks from another boot must never match"),
-    (_Q, _P, True, "pre-change ps row still matches after the upgrade"),
-    (_Q, _B, False, "a bare tick carries no boot id and must never authorize a kill (prunes)"),
-    (_Q, _S, False, "a row from a boot-id outage window mismatches after recovery (prunes, never kills)"),
-    (_P, _P, True, "no boot id on either side: the ps token is the identity"),
-    (_P, _Q, False, "a boot-qualified row mismatches once the boot id stops being readable"),
-    (_P, _B, False, "a bare-tick row against a ps-form live token prunes (never a tick-half kill)"),
-    (_S, _S, True, "the disclosed last-resort collision: both sides degraded identically"),
-    (_S, _B, True, "pre-change bare tick still matches the tick half of the last-resort form"),
-    (_S, _P, False, "ps is broken here, so a ps-format row cannot be re-derived"),
+@pytest.mark.parametrize(("live", "recorded", "same_command", "another_command"), [
+    (_Q, _Q, True, True),  # one birth: whatever it runs by now
+    (_Q, _Q2, False, False),  # the same ticks of another boot
+    (_Q, _P, True, None),  # a pre-change row, its date read the same way
+    (_Q, _P2, None, False),  # another date and another command, both read: another process
+    (_Q, _B, None, None),  # a tick without a boot id proves nothing, and refutes nothing
+    (_Q, _S, None, None),
+    (_P, _P, True, None),
+    (_P, _P2, None, False),
+    (_P, _Q, None, None),  # the birth cannot be read now
+    (_P, _B, None, None),
+    (_S, _S, True, None),  # boot-relative on both sides: the command decides with it
+    (_S, _B, True, None),
+    (_S, _P, None, None),  # ps is broken here: the date cannot be read again
 ])
-def test_start_time_match_matrix(tmp_path, monkeypatch, live, recorded, expected, why):
-    """Every (live form x recorded form) pair the priority reorder can produce."""
-    # ``ps`` answers only while the live token is not itself a ps string; when the live token
-    # IS ps-shaped, re-running ps returns that same value (which is what fix 1 short-circuits).
-    monkeypatch.setattr(process_custody, "process_start_time_legacy",
-                        lambda pid: _P if live in (_Q, _P) else _B)
+def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded, same_command, another_command):
+    """Every (live form x recorded form) pair, for the recorded command and for another one."""
+    legacy, plain = (_P, _P) if live in (_Q, _P) else (_B, "")
+    monkeypatch.setattr(process_custody, "process_start_time_legacy", lambda pid: legacy)
+    monkeypatch.setattr(process_custody, "process_start_date", lambda pid: plain)
     monkeypatch.setattr(process_custody, "process_start_time", lambda pid: live)
     proc, entry = _fingerprint_entry(tmp_path, start_time=recorded)
     try:
-        assert process_custody._fingerprint_matches(entry) is expected, why
+        assert _told(entry) is same_command
+        monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda pid: "another")
+        assert _told(entry) is another_command
+        monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda pid: "")  # unread
+        assert _told(entry) is (same_command if same_command == another_command else None)
     finally:
         proc.kill(); proc.wait(timeout=5)
 
 
-# --- OB-07: cheap liveness for the current generation's own session rows ---
+@_POSIX_ONLY
+def test_a_birth_recorded_beside_an_older_fingerprint_settles_it(tmp_path):
+    """The release before already wrote ``kernel_birth`` beside the rows of its single helpers and kept services, whose
+    fingerprint on a Mac held only a date: that birth decides, whatever language reads the date and whatever runs now."""
+    from ouroboros.process_identity import process_kernel_birth
+
+    proc, entry = _fingerprint_entry(tmp_path, start_time="четверг, 24 декабря 2026 г. 07:41:59")
+    entry["fingerprint"]["cmd_sha256"] = "another"
+    try:
+        born = process_kernel_birth(proc.pid)
+        assert _told({**entry, "kernel_birth": born}) is True
+        text = {**entry["fingerprint"], "start_time_boot": "Thu Dec 24 04:41:59 2026"}  # the kernel once did not answer
+        assert _told({**entry, "fingerprint": text, "kernel_birth": born}) is True
+        assert _told({**entry, "kernel_birth": born.replace(re.search(r"\d+", born)[0], "1", 1)}) is False
+    finally:
+        proc.kill(); proc.wait(timeout=5)
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("told", [None, True])
+def test_the_sweep_ends_only_what_it_proves_and_counts_only_what_ended(tmp_path, monkeypatch, told):
+    """A row that cannot be told from its process is kept and never signalled; a stop that ended nothing is no end:
+    the row stays for the next sweep instead of leaving the ledger as reaped."""
+    signalled = []
+    row = {"pid": 4242, "pgid": 4242, "purpose": "helper", "scope": "task", "owner_task": "t", "session_id": "earlier",
+           "fingerprint": {"start_time": _P, "cmd_sha256": "recorded"}}
+    assert process_custody.append_jsonl(ledger_path(tmp_path), row)
+    monkeypatch.setattr(process_custody, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(process_custody, "pid_is_zombie", lambda pid: False)
+    monkeypatch.setattr(process_custody, "_recorded_identity", lambda entry: (told, {}, []))
+    monkeypatch.setattr(process_custody, "_REAP_CONFIRM_SEC", 0.1)
+    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda pgid, **kw: signalled.append(pgid))
+    assert reap_orphaned_processes(tmp_path, running_task_ids=set()) == []
+    assert signalled == ([4242] if told else [])
+    assert process_custody._read_ledger(tmp_path) == [row]
+    assert not (tmp_path / "logs" / "supervisor.jsonl").exists()
+
+
+@_POSIX_ONLY
+def test_an_update_names_a_service_it_cannot_prove_and_leaves_it_alone(tmp_path, monkeypatch):
+    row = {"pid": 4242, "pgid": 4242, "purpose": "maintenance", "scope": "session", "session_id": "earlier",
+           "fingerprint": {"start_time": _P, "cmd_sha256": "recorded"}}
+    assert process_custody.append_jsonl(ledger_path(tmp_path), row)
+    monkeypatch.setattr(process_custody, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(process_custody, "pid_is_zombie", lambda pid: False)
+    monkeypatch.setattr(process_custody, "_recorded_identity", lambda entry: (None, {}, []))
+    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda pgid, **kw: pytest.fail("signalled a guess"))
+    done, blockers = process_custody.quiesce_custodied_services(tmp_path, timeout_sec=0)
+    assert not done and blockers == ["custody_service:4242 (maintenance): not proven ours, so not stopped"]
+    assert process_custody._read_ledger(tmp_path) == [row]
+
+
+# --- the current generation's own session rows ---
 
 
 @_POSIX_ONLY
 @pytest.mark.parametrize("purpose", ["live-session-service", "service:web", "workspace_service:api"])
-def test_reaper_skips_the_fingerprint_for_live_same_session_rows(tmp_path, monkeypatch, purpose):
-    """A live same-session session row is kept either way, so the `ps` is pure cost.
-
-    The counter is the assertion: worker-pool members, the SyncManager, the
-    local-model server and keep-services are ALL scope="session", so this is
-    the hot majority of the ledger on every 600s tick and startup sweep.
-    """
-    calls = []
-    real = process_custody._fingerprint_matches
-    monkeypatch.setattr(
-        process_custody, "_fingerprint_matches",
-        lambda entry: (calls.append(entry.get("pid")), real(entry))[1],
-    )
+def test_the_sweep_keeps_this_generation_s_live_rows_at_no_subprocess(tmp_path, monkeypatch, purpose):
+    """Workers, the SyncManager, the local model and kept services: most rows of every 600 s sweep. Each is one
+    kernel read now, so a PID the system gave away is seen in its own generation, not in the next one."""
     proc = _sleeper(tmp_path, purpose, "session")
     try:
-        reaped = reap_orphaned_processes(tmp_path)
-        assert proc.pid not in reaped
-        assert proc.poll() is None, "a live same-session service must be kept"
-        assert calls == [], f"no fingerprint should be computed for a live session row; got {calls}"
-        # and the row is still in the ledger for the next generation to judge
-        kept = [json.loads(line) for line in ledger_path(tmp_path).read_text().splitlines() if line.strip()]
-        assert [e["pid"] for e in kept] == [proc.pid]
+        [row] = process_custody._read_ledger(tmp_path)
+        with monkeypatch.context() as patch:
+            if "start_time_boot" in row["fingerprint"]:
+                patch.setattr(subprocess, "run", lambda *a, **k: pytest.fail(f"a subprocess for a live row: {a}"))
+            assert reap_orphaned_processes(tmp_path) == [] and proc.poll() is None
+        assert process_custody._read_ledger(tmp_path) == [row]
+        monkeypatch.setattr(process_custody, "_recorded_identity",
+                            lambda entry: (False, {"start_time": "another"}, ["start_time"]))
+        assert reap_orphaned_processes(tmp_path) == [] and proc.poll() is None
+        assert process_custody._read_ledger(tmp_path) == []
     finally:
         proc.kill(); proc.wait(timeout=5)
 
@@ -1680,12 +1718,11 @@ def test_reaper_keeps_dead_leader_session_service_with_a_live_group(tmp_path, mo
     """A DEAD pid must fall through to the group evidence, never take a prune shortcut.
 
     A session service whose leader died while its process group is still alive is
-    preserved by ``_service_group_survives_leader``; pruning on a dead pid inside the
-    cheap path would have silently dropped that row and orphaned the group.
+    preserved by ``_service_group_survives_leader``.
     """
     entry = {
         "pid": 123,
-        "pgid": 456,
+        "pgid": 123,
         "purpose": "service:background-child",
         "scope": "session",
         "session_id": process_custody._SESSION_ID,  # CURRENT generation
@@ -1694,7 +1731,7 @@ def test_reaper_keeps_dead_leader_session_service_with_a_live_group(tmp_path, mo
     rewritten = []
     assert process_custody.append_jsonl(ledger_path(tmp_path), entry)
     monkeypatch.setattr(process_custody, "pid_is_alive", lambda _pid: False)  # leader is dead
-    monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda pgid: pgid == 456)
+    monkeypatch.setattr(process_custody, "process_group_has_live_members", lambda pgid: pgid == 123)
     monkeypatch.setattr(
         process_custody, "kill_process_group_id",
         lambda pgid: pytest.fail(f"a surviving service group must not be killed (pgid={pgid})"),

@@ -2870,6 +2870,9 @@ def test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_
     pins = _group(view, "result_pins")
     assert [item["id"] for item in pins["items"]] == ["pins:snap-w"] and pins["items"][0]["bytes"] > 0
     assert _group(view, "working_copies")["count"] == 0, "a released checkout is no working copy"
+    subprocess.run(["git", "config", "gc.pruneExpire", "never"], cwd=repo, check=True)
+    assert _group(_preview(owner, root, tmp_path), "result_pins")["items"][0]["bytes"] == 0, "that repository drops nothing"
+    subprocess.run(["git", "config", "--unset", "gc.pruneExpire"], cwd=repo, check=True)
 
     before = sw.find_execution_snapshot("snap-w", root)
     real = work_domain.run

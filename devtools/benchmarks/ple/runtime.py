@@ -76,10 +76,13 @@ def settings_for(model: policy.Model, servers: list[dict], *, time_left: float |
         left = max(0.0, time_left)
         overrides[GRACE_KEY] = int(left - time_share(left, FINALIZATION_GRACE_DEFAULT_SEC))
     model_slots.fixed_model_actor_snapshot(
-        model.route, review_slots=1, review_effort=model.effort, target=overrides,
+        model.route, review_slots=1, review_effort=model.effort,
+        review_delivery=model_slots.CLEANROOM_REVIEW_DELIVERY, target=overrides,
     )
     settings = server_runner.build_isolated_settings({}, include_claude_sdk_defaults=False, **overrides)
-    actor = model_slots.runtime_actor_snapshot(settings, expected_model=model.route)
+    actor = model_slots.runtime_actor_snapshot(
+        settings, expected_model=model.route, review_delivery=model_slots.CLEANROOM_REVIEW_DELIVERY,
+    )
     grants = server_runner.isolated_credential_grants(settings, include_claude_sdk_defaults=False)
     compatible = {
         "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",

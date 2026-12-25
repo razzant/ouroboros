@@ -78,8 +78,8 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects and tokens (§7); clean key editors follow accepted reads; GET and previews (CLIENT_CONTRACT §9) run off-loop |
-| POST | `/api/settings` | origin, conditions and receipt, including the installed revision for conditional key edits (§7) |
+| GET | `/api/settings` | effects, tokens and `websearch_sources`; `websearch_preview=1` returns the route and any `extension_source`. Reads and previews run off-loop; key editors follow accepted reads (CLIENT_CONTRACT §9). |
+| POST | `/api/settings` | origin, conditions and receipt, including the revision for conditional key edits (§7); `websearch_confirmation_token` binds the presented skill Source to its exact address. |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
 | POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |
@@ -304,15 +304,15 @@ Update-status, log-tail and schedule-list run off-loop. `/api/state` reports `cu
 
 ### WebSocket protocol
 
-`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions and initial Project address lookup precede first open (lookup may fail). Decoded frames emit `message` before their type, including reviewed Widget events.
+`/ws` streams live events; REST/history recover durable facts (CLIENT_CONTRACT §5). `gateway/ws.py` admits JSON objects: owned extension namespaces, `command` text and `chat` text/files. Chat acceptance (row → queue → echo) is chained per socket in receive order via off-loop `run_sync_to_completion`. The receive loop does not await that chain so Panic/Restart stay responsive (§5 Bridge intake); disconnect awaits `settle_to_completion`. Public sockets carry no Host Service/daemon tokens. Feature subscriptions precede first open, which waits for no state read: until a body names the Projects, the bus's `project_thread` stamp keeps their rows out of Main. Decoded frames emit `message` before their type, including reviewed Widget events.
 
 #### WebSocket chat
 
-A `chat` frame carries owner text and/or uploads plus optional `sender_session_id`, `client_message_id`, `chat_id`, `project_id`, `reply_to`/`reply_excerpt` and send-time `client_surface`. The gateway normalizes surface (`client_surface.normalize_client_surface`), stamps `received_at` and shares `LocalChatBridge.enqueue_local_message` with other transports; promotion/steering keep origin surface while chat `transport` chooses the reply route.
+`chat`: owner text/uploads; optional `sender_session_id`, `client_message_id`, `chat_id`, `project_id`, `reply_to` (row, work or letter part), `reply_excerpt`, `client_surface`. Gateway normalizes send surface (`client_surface.normalize_client_surface`), stamps `received_at`, shares `LocalChatBridge.enqueue_local_message`; promotion/steering keep origin surface, chat `transport` routes answers.
 
-Same `client_message_id` retries rejoin only identical text, ordered attachments and Reply. Echo (`ingress_accepted`) and history show dispatch: retry/bus init dispatches `ingress_pending` once, `ingress_dispatched` has entered, unreadable history claims and writes nothing (`supervisor/message_ingress.py`), and `initialization_notice` correlates refusals and explains unusable sources or conflicting ids without reporting boot failure.
+`client_message_id` rejoins only identical text, ordered attachments and Reply. Echo (`ingress_accepted`) and history: retry/bus init dispatches `ingress_pending` once; `ingress_dispatched` already entered. Unreadable history claims/writes nothing (`supervisor/message_ingress.py`); `initialization_notice` correlates source and ID refusals separately from boot failure.
 
-Offline frames queue in memory (`ws.js`; overflow drops the oldest, reload clears it); uploads use `queue:false`, and failed writes release new uploads. `createUnconfirmedSends` (`chat_attachments.js`) holds non-command frames by ID with citation and upload refs (no file bytes): echo/history settles the ID, "Send again" reuses it, "Discard" drops it, and a selected reply's "Send as new" returns words and quote to an empty composer. Off-loop acceptance confines attachments to `data/uploads` basenames bound to measured `size`/`sha256` (swapped bytes rejected; model pixels come only from staged files). Web owner identity is fixed (`chat_id` selects a thread, never minting an external owner).
+Offline: `ws.js` queues in memory (overflow drops oldest, reload clears); uploads use `queue:false`. Failed writes release new uploads. `chat_attachments.js` holds unconfirmed non-commands by ID with quote and upload refs (no bytes). Echo/history settles, Send again reuses and Discard drops the ID. Send as new restores excerpt or letter-part Replies to an empty composer. Off-loop acceptance confines attachments to `data/uploads` basenames bound to measured `size`/`sha256` (swapped bytes rejected; model pixels come only from staged files). Web owner identity is fixed (`chat_id` selects a thread, never minting an external owner).
 
 `command` routes through the bridge without rebroadcast (authority/outcomes stay outside `ws.py`). Panic bypasses the queue on the existing socket (§9); header controls keep ordinary routing, and prose never implies a command (BIBLE P5).
 

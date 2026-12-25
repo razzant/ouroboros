@@ -90,6 +90,22 @@ def test_send_identical_requests_get_different_exact_reply_sources(tmp_path):
     assert a.read_source("work")["text"] == "Go ahead"
 
 
+def test_a_local_letter_reply_gives_the_skill_no_part_or_status_ref(tmp_path):
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from tests._peer_letter_reply import _row as card, _selection
+
+    part = "A report for the local reader."
+    row = card(tmp_path, roles={"ts": _stamp(1)}, text=part)
+    ref = ingress_reply(tmp_path, _selection(row, "letter"), web_chat_id=1, route_work=True)
+    task = _send(tmp_path, _row(tmp_path, 2, "Explain it here", reply_to=stored_reply(ref)))
+    task["metadata"]["reply_reference"] = ref  # the local reader has the capture
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=["conversation"])
+    assert view.request["work"]["reply_to"] is None and {"kind": "reply", "code": "not_found"} in view.request["gaps"]
+    assert part not in json.dumps([view.request, view.read_source("work")])
+    with pytest.raises(ValueError, match="^not_found$"):
+        view.read_source(ref["address"])
+
+
 def test_same_message_and_reply_target_keep_distinct_sender_selections(tmp_path):
     from ouroboros.chat_references import ingress_reply, stored_reply
 

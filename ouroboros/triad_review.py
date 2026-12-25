@@ -666,7 +666,7 @@ _REVIEW_JSON_ELEMENT_SCHEMA = """\
   "item": "<checklist item name>",
   "verdict": "PASS" | "FAIL",
   "severity": "critical" | "advisory",
-  "reason": "<for FAIL: file, line/symbol, what is wrong, how to fix>"
+  "reason": "<for FAIL: file, line/symbol, what is wrong, who is left with what, what would resolve it>"
 }"""
 
 # Findings-only: nothing-to-report is legitimate, so the empty array needs the

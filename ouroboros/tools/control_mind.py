@@ -289,12 +289,14 @@ def _cost_cap_instructions_digest(ctx, bound):
 
 
 def _cost_cap_instructions_result(ctx, bound, error):
+    from ouroboros.safety_evidence import cap_target_view
+
     return _cost_cap_result(
         error, note="Read all the instructions before reconsidering. If delivery omitted ranges, read them at the "
                     "exact source named in the result view. Cite the digest if proceeding; it identifies the "
                     "instructions and grants no permission.",
         instructions_sha256=_cost_cap_instructions_digest(ctx, bound),
-        target_work_owner_instructions=bound["target_work_owner_instructions"],
+        target_work_owner_instructions=cap_target_view(bound)["target_work_owner_instructions"],
     )
 
 

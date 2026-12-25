@@ -33,13 +33,13 @@ for (const [zone, past, future] of [['UTC', clock(11, 30), clock(13, 0)], ['Euro
             assert.equal(deadlineWords({ ...snapshot, status }, now), '', 'a passed explained outcome adds no time');
             assert.equal(deadlineWords({ ...snapshot, status, nextWakeAt: '2027-01-15T13:00:00Z' }, now), future);
         }
-        for (const allowanceResetsAt of ['2027-01-15T11:00:00Z', '2027-01-15T12:00:00Z', '2027-01-15T13:00:00Z']) {
-            assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', allowanceResetsAt }, now),
-                allowanceResetsAt.includes('13:00') ? future : '', 'an expired reset is not a coming check');
+        // A spent allowance names the clock's own next check, wherever the reset of the window shown beside it lies.
+        for (const reset of ['2027-01-15T11:00:00Z', '2027-01-15T12:30:00Z', '2027-01-16T13:00:00Z']) {
+            const spent = normalizeConsciousness({ ...facts, status: 'allowance_exhausted', allowance_resets_at: reset,
+                next_wake_at: '2027-01-15T13:00:00Z' });
+            assert.equal(deadlineWords(spent, now), future, reset);
         }
-        // a changed daily limit moved the next attempt before the reset: that sooner check is the time shown
-        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', nextWakeAt: '2027-01-15T13:00:00Z',
-            allowanceResetsAt: '2027-01-16T13:00:00Z' }, now), future);
+        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted' }, now), '');
         const localMidnight = Date.parse(zone === 'UTC' ? '2027-01-15T00:01:00Z' : '2027-01-14T21:01:00Z');
         const appointmentAt = new Date(localMidnight - 120000).toISOString();
         const previousDay = new Date(appointmentAt).toLocaleDateString([], { month: 'short', day: 'numeric' });
@@ -48,8 +48,8 @@ for (const [zone, past, future] of [['UTC', clock(11, 30), clock(13, 0)], ['Euro
         const tomorrow = new Date(localMidnight + 86400000).toISOString();
         const nextDay = new Date(tomorrow).toLocaleDateString([], { month: 'short', day: 'numeric' });
         assert.equal(deadlineWords({ ...snapshot, nextWakeAt: tomorrow }, localMidnight), `${nextDay} ${clock(0, 1)}`);
-        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', allowanceResetsAt: tomorrow, nextWakeAt: tomorrow },
-            localMidnight), `${nextDay} ${clock(0, 1)}`);
+        assert.equal(deadlineWords({ ...snapshot, status: 'allowance_exhausted', nextWakeAt: tomorrow }, localMidnight),
+            `${nextDay} ${clock(0, 1)}`);
     });
 }
 

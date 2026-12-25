@@ -146,14 +146,15 @@ def test_early_acknowledgement_is_shown_and_does_not_suppress_the_result(tmp_pat
     assert (result["outcome"], result["text"]) == ("message", "Here are the Q1 figures.")
 
 
-def test_declared_useful_partial_survives_failure_and_owed_child_stays_pollable(tmp_path, monkeypatch):
-    handoff = {"status": "scheduled", "task_id": "later-work"}
+@pytest.mark.parametrize("status,said", [("queued", "it was queued"), ("scheduled", "it is scheduled")], ids=["queued", "saved-before"])
+def test_declared_useful_partial_survives_failure_and_owed_child_stays_pollable(tmp_path, monkeypatch, status, said):
+    handoff = {"status": status, "task_id": "later-work", "routing_token": "tok-later"}
     result, stored, calls, _text = _run(tmp_path, monkeypatch, _forced("deferred", "Started the full audit."),
                                         handoff=handoff)
-    assert "deferred = acknowledge work that was actually scheduled (it was)" in str(calls[-1][-1]["content"])
+    assert f"deferred = acknowledge separate work you started ({said})" in str(calls[-1][-1]["content"])
     assert (result["outcome"], result["text"], result["work_ref"]) == ("deferred", "Started the full audit.", "later-work")
     silent, _stored, _calls, _text = _run(tmp_path / "silent", monkeypatch, RECORD, handoff=handoff)
-    # No declaration: nothing new is said, but the admitted child is still owed.
+    # No declaration: nothing new is said, but the started child is still owed.
     assert (silent["outcome"], silent["text"], silent["work_ref"]) == ("deferred", "", "later-work")
 
 

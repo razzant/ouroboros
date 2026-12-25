@@ -918,9 +918,9 @@ for (const phase of ['unknown', 'done', 'error', 'warn', 'cancelled']) {
     });
 }
 
-for (const [extraAxes, expected] of [[{}, 'Done'], [{ review: { status: 'degraded' } }, 'Done with warnings'],
-    [{ artifacts: { status: 'missing' } }, 'Failed']]) {
-    test(`history keeps the recorded ending through row and page ordering: ${expected}`, async t => {
+for (const [extraAxes, expected, by] of [[{}, 'Done', 'a delivered answer'], [{ review: { status: 'degraded' } }, 'Done with warnings', 'its review'],
+    [{ artifacts: { status: 'missing' } }, 'Done with warnings', 'lost files'], [{ review: { status: 'fail' } }, 'Failed', 'its review']]) {
+    test(`history keeps the recorded ending through row and page ordering: ${expected} by ${by}`, async t => {
         recordRenderedMarkup(t);
         const id = 'recovered-report';
         const outcome = { status: 'failed', terminal_origin: 'model_final',
@@ -3662,7 +3662,7 @@ test('an earlier episode stands alone with its own content when the newest episo
     assert.equal(walkCard(f.messages, 'A'), first, 'the same card, not a copy');
     assert.equal(first.dataset.episodeOf, undefined);
     assert.equal(first.querySelector('[data-live-timeline]'), own, 'with its original timeline');
-    assert.match(first.querySelector('[data-live-phase]').textContent, /Failed/, 'its own outcome redrawn');
+    assert.match(first.querySelector('[data-live-phase]').textContent, /Stopped/, 'its own outcome redrawn');
 });
 
 test('three episodes released newest first unfold one at a time, then nothing hidden is left', async (t) => {

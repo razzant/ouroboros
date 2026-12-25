@@ -395,9 +395,10 @@ def prior_source_text(row, address, current=None, *, condition=False):
     if files:
         body += "\n[Host-retained attachments]\n" + json.dumps(files, ensure_ascii=False)
     if isinstance(reply, dict) and reply:
+        from ouroboros.reply_source import quote_context
+
         target = {**reply, **({"attachments": answer_files(reply["attachments"])} if reply.get("attachments") else {})}
-        body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words]\n"
-                 + json.dumps(target, ensure_ascii=False))
+        body += quote_context(target)
     return body + ("\n" + limits if limits else "")
 
 
@@ -558,6 +559,56 @@ def timezone_error(name: str) -> str:
         return ""
     except Exception as exc:
         return f"invalid timezone: {type(exc).__name__}: {exc}"
+
+
+NO_END = "never"  # how the schedule tools say and take "no end"; a stored row and the HTTP API leave ``until`` out
+_UNTIL_INSTANT = re.compile(
+    r"(?P<minute>[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2})"
+    r"(?::(?P<second>[0-9]{2})(?:\.(?P<fraction>[0-9]{1,6}))?)?"
+    r"(?P<offset>Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def normalize_until(value: Any) -> str:
+    """A recurring schedule's end as its row stores it beside ``timezone``: a UTC ISO instant, or "" for no end.
+
+    ValueError says what to fix. A time without its offset, a bare date or other text is never read as some instant,
+    and never as no end."""
+    text = "" if value is None else value.strip() if isinstance(value, str) else None
+    if text == "":
+        return ""
+    if match := _UNTIL_INSTANT.fullmatch(text or ""):
+        minute, second, fraction, offset = match.groups()
+        # Pad instead of truncating: Python 3.10 accepts only three or six fractional digits.
+        iso = f"{minute}:{second or '00'}.{(fraction or '').ljust(6, '0')}{'+00:00' if offset == 'Z' else offset}"
+        try:
+            return datetime.datetime.fromisoformat(iso).astimezone(datetime.timezone.utc).isoformat()
+        except (ValueError, OverflowError):
+            pass
+    raise ValueError("until must be an ISO 8601 instant with its UTC offset (example: 2026-08-19T18:00:00+03:00), "
+                     f"not {str(value)[:80]!r}")
+
+
+def until_refusal(request: Any) -> str:
+    """Why a client must not send a schedule's ``until`` to this core, or "" when it may.
+
+    An older core drops a field it does not know in silence and would keep the series endless, so the core's own
+    published contract (``request("GET", "/api/contract")``) has to show that every request shape of
+    ``POST /api/schedules`` takes ``until``. A contract that cannot be read or does not describe that request tells
+    nothing, and refuses too."""
+    try:
+        document = request("GET", "/api/contract")
+        [entry] = [item for item in document["http"] if (item["method"], item["path"]) == ("POST", "/api/schedules")]
+        shapes = [document["schemas"][name]["properties"] for name in entry["request"]["schemas"]]
+        if not shapes or not all(isinstance(shape, dict) for shape in shapes):
+            raise ValueError("no request shape for POST /api/schedules")
+    except Exception as exc:  # noqa: BLE001 - unreachable, refused or malformed: each leaves the end unconfirmed
+        return (f"nothing was sent: this server's contract could not confirm that it keeps until "
+                f"({type(exc).__name__}: {str(exc)[:200]}); update that Ouroboros, then add the schedule again")
+    if all("until" in shape for shape in shapes):
+        return ""
+    return ("nothing was sent: this server's POST /api/schedules takes no until and would run the schedule without its "
+            "end; update that Ouroboros, then add the schedule again")
 
 
 WATCH_TRIGGER_KEYS = ("type", "tool", "mode", "interval_minutes", "max_runs", "label", "path")

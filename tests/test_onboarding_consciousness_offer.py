@@ -308,6 +308,22 @@ def test_a_state_minted_after_setup_owes_the_first_meeting_and_one_minted_before
     assert FIRST_MEETING_KEY not in state.init_state().values  # setup over an existing state: nothing owed
 
 
+def test_the_page_start_was_pressed_on_is_what_the_owed_meeting_knows_of_my_human(minted, tmp_path):
+    """No message has said their language or zone yet: the press of Start carries them as a message would (owner
+    22.12.2026), and a name that is no language tag, or anything the surface does not know, is left out."""
+    from supervisor import state
+    from supervisor.first_meeting import FIRST_MEETING_KEY
+
+    page = {"ua": "Test/1", "timezone": "Europe/Moscow", "narrow_layout": False}
+    for language, told in (("ru-ru", {"language": "ru-RU"}), ("Elvish", {})):
+        _complete(minted, client_surface={**page, "language": language, "cookie": "x"})
+        assert state.init_state().values[FIRST_MEETING_KEY]["client_surface"] == {**page, **told}
+        _complete(minted, client_surface={**page, "language": "de"})  # a state exists: setup changes nothing of it
+        assert state.init_state().values[FIRST_MEETING_KEY]["client_surface"] == {**page, **told}
+        _forget_state(tmp_path)
+        minted.settings_path.unlink(missing_ok=True)
+
+
 def test_a_field_sent_where_a_state_exists_changes_nothing_and_a_stale_page_lifts_no_stop(minted, tmp_path):
     """Review r1 (Opus M2, Astra C1): a second wizard tab still showing the fresh default finishes after the owner
     stopped consciousness. A state exists, so the field is ignored: the stop and its source stand, whatever it says."""

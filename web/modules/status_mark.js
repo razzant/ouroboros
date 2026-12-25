@@ -14,7 +14,7 @@ export const MARK_SHAPES = Object.freeze(['moving', 'still', 'pause', 'ring', 'd
 export const MARK_HUES = Object.freeze(['ink', 'unread', 'owner', 'ok', 'neutral', 'failed']);
 
 // A known outcome is a dot in its tone, always beside its word: Done and Done with warnings succeed (the word says the
-// warnings), Stopped was someone's decision, the rest failed.
+// warnings), Stopped ended before a result (a cut-off or someone's decision: its cause says which), the rest failed.
 const OUTCOME_HUES = Object.freeze({
     done: 'ok', warn: 'ok', cancelled: 'neutral', error: 'failed', timeout: 'failed', lifecycle_error: 'failed',
 });

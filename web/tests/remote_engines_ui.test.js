@@ -407,8 +407,58 @@ test('an agent\'s page reads what its engines serve per Settings read; only the 
     assert.equal(answers.length, 2, 'no engine saved: nothing is asked');
 });
 
+test('a remote Claude subscription agent gets the source and tier declared by its selected computer', async () => {
+    const { availableSubagentRowMarkup } = await import('../modules/subagents_settings.js');
+    const { computersFromSettings } = await import('../modules/computers.js');
+    const computers = computersFromSettings({ OUROBOROS_SUBAGENT_COMPUTERS: '{"r1":"vps"}',
+        OUROBOROS_ENGINE_CONNECTIONS: [{ name: 'vps', label: 'Build box', ssh_host: 'b', trusted: true }] });
+    const row = { subagent_id: 'r1', recommended_use: 'fixture', processing_preference: 'fast',
+        route: { kind: 'api_model', target_id: 'claudexor::claude=m' } };
+    const local = [{ id: 'codex', label: 'Mac-only models' }, { id: 'claude', label: 'Mac Claude', processingPreferences: ['standard', 'fast'] }];
+    const remote = { id: 'claude', label: 'Server Claude', credentialHarness: 'claude', processingPreferences: [],
+        models: [{ id: 'm', label: 'Server model', value: 'claudexor@vps::claude=m' }] };
+    const paint = (read) => availableSubagentRowMarkup(row, { computers, modelSources: local.slice(0, 1), sourceDescriptors: local,
+        sourcesKnown: true, remoteEngines: read && [{ ...REMOTE[0], ...read }] });
+    const field = (html, name) => html.match(new RegExp(`data-subagent-field="${name}"[^>]*>([\\s\\S]*?)</select>`))[1];
+    const served = paint({ sources: [remote] });
+    assert.match(field(served, 'route'), /value="subscription:claude" selected>Server Claude \(model\)/);
+    const { rowIdentity } = await import('../modules/subagent_status_primitives.js');
+    assert.equal(rowIdentity(row, { computers, sourceDescriptors: local,
+        remoteEngines: [{ ...REMOTE[0], sources: [remote] }] }).label, 'Server Claude · model');
+    assert.doesNotMatch(field(served, 'route'), /Mac-only|Mac Claude|not offered/);
+    assert.match(served, /Server model/);
+    assert.match(field(served, 'processing_preference'), /value="standard"/);
+    const keptFast = field(served, 'processing_preference').match(/<option value="fast"[^>]+>/)[0];
+    assert.match(keptFast, /\bselected\b/);
+    assert.match(keptFast, /\bdisabled\b/);
+    assert.doesNotMatch(field(served, 'processing_preference'), /value="economy"|value="ultrafast"/);
+    assert.match(field(paint(undefined), 'route'), /value="subscription:claude" selected>[^<]+not checked/);
+    assert.match(field(paint(undefined), 'processing_preference'), /value="economy"/);
+    assert.match(field(paint({ sources: [] }), 'route'), /value="subscription:claude" selected>[^<]+not offered/);
+});
+
+test('a remote session can switch to its computer\'s model source without treating it as a session model', async () => {
+    const { availableSubagentRowMarkup } = await import('../modules/subagents_settings.js');
+    const { computersFromSettings } = await import('../modules/computers.js');
+    const { changeRouteChoice } = await import('../modules/route_editor_primitives.js');
+    const row = { subagent_id: 'r1', recommended_use: 'fixture', route: { kind: 'agent_session', target_id: 'claude' } };
+    const state = { computers: computersFromSettings({ OUROBOROS_SUBAGENT_COMPUTERS: '{"r1":"vps"}' }),
+        snapshot: { harnesses: [{ id: 'claude', display_name: 'Claude session', models: [{ id: 'local-session-model' }] }] },
+        catalogKnown: true, sourcesKnown: true, modelSources: [{ id: 'codex', label: 'Mac-only source' }],
+        remoteEngines: [{ ...REMOTE[0], harnesses: ['claude'], sources: [{ id: 'claude', label: 'Server Claude',
+            models: [{ id: 'remote-model', value: 'claudexor@vps::claude=remote-model' }] }] }] };
+    const session = availableSubagentRowMarkup(row, state);
+    assert.match(session, /value="subscription:claude">Server Claude \(model\)/);
+    assert.match(session, /value="session:claude" selected>Claude session \(agent\)/);
+    assert.doesNotMatch(session, /Mac-only source|local-session-model|remote-model/);
+    const picked = { ...row, route: changeRouteChoice(row.route, 'subscription:claude') };
+    assert.deepEqual(picked.route, { kind: 'api_model', target_id: 'claudexor::claude=' });
+    assert.match(availableSubagentRowMarkup(picked, state), /remote-model/);
+    assert.doesNotMatch(availableSubagentRowMarkup(row, { ...state, remoteEngines: undefined }), /Mac-only source|Server Claude/);
+});
+
 test('remote pins come from that engine\'s roster, with disabled, unverified and unread said plainly', async () => {
-    const { REMOTE_ROSTER_UNKNOWN, remoteProfileOptions, routeSupportsAccount } = await import('../modules/route_editor_primitives.js');
+    const { REMOTE_ROSTER_UNKNOWN, remoteProfileOptions, remoteProfiles, routeSupportsAccount } = await import('../modules/route_editor_primitives.js');
     const rostered = [{ ...REMOTE[0], accounts_state: 'ok', accounts: [
         { harness_id: 'codex', profile_id: 'remote-main', label: 'Remote main', enabled: true, verification: 'passed' },
         { harness_id: 'codex', profile_id: 'remote-spare', label: 'remote-spare', enabled: false, verification: 'not_run' }] }];
@@ -417,6 +467,10 @@ test('remote pins come from that engine\'s roster, with disabled, unverified and
     const unread = remoteProfileOptions([{ ...REMOTE[0], accounts_state: 'unread', accounts_code: 'accounts_unavailable' }], 'vps', 'codex', 'remote-main');
     assert.deepEqual(unread.at(-1), { value: REMOTE_ROSTER_UNKNOWN, disabled: true, label: 'Accounts on Build box could not be read (accounts_unavailable)' });
     assert.equal(remoteProfileOptions([], 'lab', 'codex', '').at(-1).label, 'Accounts on lab: check it in Settings › Claudexor engines');
+    assert.deepEqual(remoteProfileOptions(rostered, 'vps', '', 'remote-main', { modelSource: true }), [
+        { value: '', label: 'automatic on Build box' }, { value: 'remote-main', label: 'remote-main · not checked' },
+    ], 'an unknown model-source harness cannot borrow an unrelated account, even on an ID collision');
+    assert.deepEqual(remoteProfiles(rostered, 'vps', ''), [], 'no unrelated profile can explain a refusal');
     assert.ok(routeSupportsAccount({ kind: 'api_model', target_id: 'claudexor@vps::codex=m' }));
 });
 

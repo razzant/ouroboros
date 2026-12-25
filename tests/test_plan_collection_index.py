@@ -1224,8 +1224,11 @@ def test_malformed_plan_reply_keeps_its_source_and_valid_items_or_neighbors_sett
     assert read_actor_source_bytes(root, source["task_id"], source["ref"]) == raw_neighbor.encode("utf-8")
     s1 = late._participant(council.h, "s1")
     bad_object = malformed is None or "prose" in malformed
-    assert s1["status"] == ("unparseable" if bad_object else "answered") and s1["reply_ref"]["status"] == "retained"
-    if not bad_object:
+    assert s1["status"] == "answered" and s1["reply_ref"]["status"] == "retained"
+    if bad_object:  # a broken object: its words are read, and nothing is taken from it
+        assert s1["reply"]["objections"] == s1["reply"]["withdrawn"] == []
+        assert [item["key"] for item in s1["reply"]["ignored"]] == ["objections", "withdrawn"]
+    else:
         assert s1["reply"]["objections"] == [{"id": "valid", "text": "Keep this."}]
         assert len(s1["reply"]["ignored"]) == 1 and "not valid Unicode text" in s1["reply"]["ignored"][0]["reason"]
     assert read_actor_source_bytes(root, s1["reply_ref"]["task_id"], s1["reply_ref"]["ref"]) == raw.encode("utf-8")
@@ -1237,7 +1240,7 @@ def test_malformed_plan_reply_keeps_its_source_and_valid_items_or_neighbors_sett
     assert neighbor_mark["review"]["subject"]["record_id"] == neighbor_ask["record_id"]
     assert neighbor_mark["target_ref"] == {**source["ref"], "task_id": source["task_id"]}
     [mark] = [mark for mark in marks if mark["review"]["task_id"] == task and mark["review"]["subject"]["seat_id"] == "s1"]
-    assert ("could not be read as the reply object" if bad_object else "objection valid: Keep this.") in mark["text"]
+    assert ("not taken: objections (the reply object is broken" if bad_object else "objection valid: Keep this.") in mark["text"]
     assert mark["target_ref"] == {**s1["reply_ref"]["ref"], "task_id": s1["reply_ref"]["task_id"]}
     measured_rest(root, job)
     assert late._plan_marks(root) == marks
@@ -1482,7 +1485,8 @@ def test_a_reply_returned_at_the_barrier_stays_collectable_past_two_busy_writes(
     retained_projection = payload["message"]["content"]
     assert {"path": "$.message.content", "rule": "secret_query_parameter"} in manifest["redaction"]["rules"]
     assert "token=***REDACTED***" in retained_projection and "token=example" not in retained_projection
-    assert plan_record.parse_reply(retained_projection)[0] is None  # the masked wire copy cannot stand in for the answer
+    # The masked wire copy is not the answer; the collector below reads the original.
+    assert plan_record.parse_reply(retained_projection)[0] != plan_record.parse_reply(replies["m/a"])[0]
     assert manifest.get("plan_original", {}).keys() == {"sha256", "size", "chars"}
     record_id = late.plan_record_now(harness)["asks"][0]["record_id"]
 

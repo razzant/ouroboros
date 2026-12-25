@@ -1250,8 +1250,12 @@ def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontex
             if rejoin is not None:
                 wave = _rejoin_wave(ctx, wave, rejoin)
             else:
-                prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions,
-                                      legacy_key=wave.legacy_reuse_key, owner_task=task_id)
+                try:
+                    prior = reuse_or_none(ledger_root(ctx), wave.reuse_key, questions=request.author_questions,
+                                          legacy_key=wave.legacy_reuse_key, owner_task=task_id)
+                except (OSError, ValueError) as exc:  # this review may be paid already, in a record nobody can read now
+                    raise ReviewChangeArgumentError(str(exc) if isinstance(exc, ValueError) else (
+                        f"The review records could not be read; no review was sent: {exc}")) from exc
                 if prior is not None:
                     from ouroboros.tools.review_collection import reference_lineage
 
@@ -1362,7 +1366,7 @@ def _handle_new_review_change(
                 goal=goal, scope=scope, author_questions=author_questions, reviewers=reviewers, reason=reason,
                 coupling_only=coupling_only, reviewer_effort=reviewer_effort, review_rebuttal=review_rebuttal,
                 treat_as_body=treat_as_body, answer=answer, since_review=since_review, frames_manifest=frames_manifest,
-                _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") == "passed" or exhibit.get("observed") else None,
+                _resolved_binding=_resolved_binding, _preflight_execution=exhibit if exhibit.get("status") != "not_run" or exhibit.get("observed") else None,
                 _public_execution=True)
     except ContinuationRefused as exc:  # a choice recorded on this round that could not be sent now
         if str(subject or "").strip() == "result":  # a typed $0 refusal of this result review (#3304)

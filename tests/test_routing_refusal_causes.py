@@ -140,6 +140,7 @@ def test_unknown_reasons_stay_raw_and_unconfirmed_stays_honest():
     unconfirmed act with an unknown reason reads as the honest uncertainty."""
     assert routing_refusal_cause("promote_chat_to_task", "needs_manual_target", "x_y") == "Not started (x_y)"
     assert routing_refusal_cause("steer_task", "rejected", "x_y") == "Not delivered (x_y)"
+    assert routing_refusal_cause("steer_task", "unconfirmed", "x_y") == "Not confirmed: the message may not have arrived"
     assert routing_refusal_cause("promote_chat_to_task", "unconfirmed", "x_y") == (
         "Not confirmed: the task may or may not have started"
     )

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
@@ -113,10 +113,12 @@ class _CallReach:
     touched: dict = field(default_factory=dict)  # TouchAddress -> the place_id it reached
     siblings: list = field(default_factory=list)
     attributable: bool = True
+    addressed: bool = True  # each place the call's own effect reached names its conversation
     problem: str = ""
 
     def reach(self, place: Any, effect: str, via: str, account: str, routes: list) -> None:
         found = self.reaches.setdefault((place.place_id, account), _Reach(place, account))
+        self.addressed = self.addressed and bool(routes or effect != self.effect.effect)
         found.effects.add(effect)
         found.via.add(via)
         found.routes.extend(route for route in routes if route not in found.routes)
@@ -366,6 +368,9 @@ def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallRea
                         "This call sent nothing. You cannot send here until that turn releases the conversation. "
                         "Then reread it and, if a reply is still needed, write it for the latest messages.")
             keys.append(key)
+    if not (call.attributable and call.addressed):
+        with suppress(AttributeError):  # a context that takes no attributes keeps no record
+            ctx._message_address_unknown = True  # some of these words leave for a conversation the call does not name
     _note_response_call(ctx, name, args, keys, call.effect)
     return ""
 
@@ -392,8 +397,8 @@ def authored_notes(records: Any, place: Any) -> list[dict[str, Any]]:
     ``standing_delegation`` is my human's standing consent and restriction: their own note, or their circle words
     through their own placement; through a placement I made their words still restrict, consenting to nothing, and
     words I wrote stay context."""
-    entries = [{"place_id": place.place_id, "text": note.text, "author": note.author, **({"at": note.at} if note.at else {}),
-                "standing_delegation": note.author in places.OWNER_VOICE} for note in place.notes]
+    entries = [{"place_id": place.place_id, "note_id": places.note_identity(place.place_id, at, note), "text": note.text, "author": note.author,
+                **({"at": note.at} if note.at else {}), "standing_delegation": note.author in places.OWNER_VOICE} for at, note in enumerate(place.notes)]
     circle = records.circle_context(place.place_id)
     if circle and circle["text"]:
         entries.append({"place_id": place.place_id, "circle": circle["name"], "circle_id": circle["circle_id"],
@@ -403,9 +408,10 @@ def authored_notes(records: Any, place: Any) -> list[dict[str, Any]]:
     return entries
 
 
-def destination_line(label: str, entries: list[Mapping[str, Any]]) -> str:
-    """One destination as the mind reads it beside an act or a refusal: its label, my human's notes for it and its
-    circle's words, labelled with who wrote them and who placed the place there (``authored_notes``)."""
+def destination_line(label: str, entries: list[Mapping[str, Any]], tag: str = "[DESTINATION]") -> str:
+    """One place as the mind reads it beside an act or a refusal: its label, my human's notes for it and its circle's
+    words, labelled with who wrote them and who placed the place there (``authored_notes``). ``tag``: a destination
+    of the call, or only a place it met."""
 
     def who(author: str) -> str:
         return "your human" if author in places.OWNER_VOICE else "you"
@@ -422,43 +428,7 @@ def destination_line(label: str, entries: list[Mapping[str, Any]]) -> str:
     circles = [f"; its circle {json.dumps(entry['circle'], ensure_ascii=False)}'s words, by {who(entry['author'])}, "
                f"placed there by {who(entry['placed_by'])}" + standing(entry)
                + f": {json.dumps(entry['text'], ensure_ascii=False)}" for entry in entries if "circle" in entry]
-    return f"[DESTINATION] {label}: your human's notes for this place: " + ("; ".join(notes) or "none") + "".join(circles)
-
-
-def with_destination_facts(ctx: Any, name: str, args: Mapping[str, Any], result: Any, *, ext_tool: Any = None) -> Any:
-    """A send into a place other than this turn's focus carries that place's label, my human's notes and its circle's
-    words beside its result, in every mode (my human's own work with Safety off included): the facts sit next to the
-    act, after it, never as guidance the act had before it ran. ``result``
-    is a ``ToolResult``; the note trails its text as a host annotation, the producer's text kept apart. A blocked
-    refusal before dispatch names its own destination. A host-refused further step can finish a dispatched call;
-    its destination line describes the target, not whether an earlier part was delivered. ``ext_tool`` is
-    the descriptor the call was dispatched with, so a publication that replaced it meanwhile never redescribes the
-    act. Every place the send changes counts, a group's write beside the words included; a group's read does not."""
-    try:
-        status = getattr(result, "status", "")
-        meta = getattr(result, "meta", None)
-        started_refusal = (status == "blocked" and isinstance(meta, Mapping)
-                           and meta.get("refused_step") is True and meta.get("physical_dispatch") is True)
-        if (not isinstance(args, Mapping) or (status == "blocked" and not started_refusal)
-                or effect_of(name, ext_tool=ext_tool, ctx=ctx, args=args).effect != EFFECT_MESSAGE):
-            return result
-        call = _call_destinations(ctx, name, args, ext_tool, False)
-        focus = (_metadata(ctx).get("focus") or {}).get("place_id")
-        others = dict.fromkeys(reach.place.place_id for reach in call.reaches.values()
-                               if reach.effects - {EFFECT_READ} and reach.place.place_id != focus)
-        records = places.place_records(_drive_root(ctx)) if others else None
-    except Exception:  # the call already ran: a missing note never turns its result into a failure
-        import logging
-        logging.getLogger(__name__).warning("destination facts for %s unavailable", name, exc_info=True)
-        return result
-    # Each destination's notes and circle words from one read of the store, the label it has now.
-    note = "\n".join(destination_line(place.label or place.place_id, authored_notes(records, place))
-                     for place in (records.places.get(key) for key in others) if place is not None)
-    if not note:
-        return result
-    from dataclasses import replace
-    return replace(result, text=f"{result.text}\n\n{note}", host_annotations=(*result.host_annotations, note),
-                   producer_text=(result.producer_text if result.host_annotations or result.producer_text is not None else result.text))
+    return f"{tag} {label}: your human's notes for this place: " + ("; ".join(notes) or "none") + "".join(circles)
 
 
 def _note_response_call(ctx: Any, name: str, args: Mapping[str, Any], keys: list[str], effect: ToolEffect) -> None:
@@ -484,6 +454,12 @@ def _note_response_call(ctx: Any, name: str, args: Mapping[str, Any], keys: list
                   **({"text": words} if isinstance(words, str) else {})})
 
 
+def message_calls(ctx: Any, conversation_key: str) -> list[Mapping[str, Any]]:
+    """This run's own dispatched ``message`` calls into that conversation, oldest first; a call proves no delivery."""
+    return [row for row in getattr(ctx, "_place_message_calls", None) or []
+            if isinstance(row, Mapping) and not row.get("gesture") and conversation_key in (row.get("conversation_keys") or ())]
+
+
 def this_turn_sends(ctx: Any, conversation_key: str) -> dict[str, Any]:
     """What this run already said in ``conversation_key``, as host facts: ``confirmed`` are the connector's receipts
     (``presence_send_facts``: delivered or accepted texts, uncertain parts, reactions, or an honest unknown);
@@ -501,11 +477,8 @@ def this_turn_sends(ctx: Any, conversation_key: str) -> dict[str, Any]:
     except Exception:
         record, confirmed = None, "unknown (receipts unreadable)"
     delivered = set(record["sent"]) if record else set()
-    calls = [row for row in getattr(ctx, "_place_message_calls", None) or []
-             if isinstance(row, Mapping) and not row.get("gesture")
-             and conversation_key in (row.get("conversation_keys") or ())]
     pending = [{key: row[key] for key in ("tool", "at", "text") if key in row}
-               for row in calls if row.get("text") is None or row["text"] not in delivered]
+               for row in message_calls(ctx, conversation_key) if row.get("text") is None or row["text"] not in delivered]
     return {"confirmed": confirmed, "calls_without_receipt": pending}
 
 

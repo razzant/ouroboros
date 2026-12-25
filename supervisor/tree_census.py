@@ -1,12 +1,12 @@
 """One tree's writer census, its durable facts read once per change of the tree's own rows (only the rows that moved).
 
-The settle pass, Pause and Resume (``conflicting_writers``) and the display and
-roster readers (``model_handoffs``) all ask the same store the same question about one tree. They share
-this memo. It holds INPUTS, never verdicts: the member rows' custody fields and each member's run
+The settle pass, Pause and Resume (``conflicting_writers``) all ask the same store the same question about one
+tree. They share this memo. It holds INPUTS, never verdicts: the member rows' custody fields and each member's run
 observation, keyed by the row sequences that produced them. Every blocker is still derived per call from these
 inputs plus what no revision can name (the queue, a process that exited, a receiver's owner, a tool's
 effect), so a hit never answers with a stale physical fact. The model requests are read fresh by the
-caller: their read IS their revision, and a tree with none needs no member at all.
+caller: their read IS their revision. The display and the roster (``model_handoffs``) name those requests alone and
+take no census: only the retirement each send's receiver may have (``_retirements``).
 
 The revision is read BEFORE its facts, so a write landing between the two leaves newer facts under an
 older key and only costs the next reader a re-read; it can never serve older facts under a newer key.
@@ -61,7 +61,7 @@ class _Facts:
 
 
 class WriterFacts:
-    """The durable half of one census: what ``conflicting_writers`` and ``model_handoffs`` read."""
+    """The durable half of one census: what ``conflicting_writers`` reads."""
 
     def __init__(self, root: pathlib.Path, facts: _Facts, revision: Optional[Revision]) -> None:
         self._root, self._facts, self._revision = root, facts, revision
@@ -389,20 +389,42 @@ def _model_handoff(attempt, member_results, for_continue):
             "review_owned": review_owned, "reason": receiver_reason(attempt)}
 
 
+def _retirements(custody_root: Any, attempts: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """What ``_model_handoff`` asks of the senders' records, by sender: the retirement each send's receiver may have
+    under its own key (its consumer, or the attempt of an unbound send: ``local_custody_repair``), one addressed read
+    for the sends of any number of trees. A row that is no JSON retires nothing: its send stays named."""
+    from ouroboros.local_custody_repair import UNBOUND_KEY
+    from ouroboros.store import open_store
+    from ouroboros.store_capture import capture
+
+    keys = sorted({(str(attempt.get("task_id") or ""),
+                    str(attempt.get("local_answer_consumer_id") or f"{UNBOUND_KEY}{attempt.get('attempt_id')}"))
+                   for attempt in attempts})
+    if not keys:
+        return {}
+    with open_store(pathlib.Path(custody_root), write=False) as txn:
+        captured = capture(txn.conn, "SELECT h.task_id, h.op_id, h.facts FROM json_each(?) AS sent CROSS JOIN "
+                           "task_handoffs AS h ON h.task_id=json_extract(sent.value,'$[0]') "
+                           "AND h.op_id=json_extract(sent.value,'$[1]') "
+                           "WHERE h.kind='retired_model_consumers' AND json_valid(h.facts)",
+                           (json.dumps(keys),), ("task_id", "op_id", "facts"))
+    senders: Dict[str, Dict[str, Any]] = {}
+    for task_id, op_id, facts in captured.tuples():
+        senders.setdefault(task_id, {"retired_model_consumers": {}})["retired_model_consumers"][op_id] = json.loads(facts)
+    return senders
+
+
 def model_handoffs(custody_root, predecessor, *, member_results=None, for_continue=False, attempts=None):
-    """Read the same unresolved model recipients for admission and display. Never repairs.
-    ``attempts``: the caller's in-flight sends (``None``: read the tree's model custody here)."""
+    """One tree's unresolved model recipients, for admission and display. Never repairs. ``attempts``: the caller's sends
+    in flight (``None``: read here). ``member_results``: an admission's own census rows (``None``: a display, which reads
+    its sends' retirements alone, so a retired send of a damaged or misfiled record is over for it, not for admission)."""
     blockers = []
     try:
         from ouroboros.owner_pause import tree_model_custody
-        links = ()
         if attempts is None:
-            links, attempts = tree_model_custody(custody_root, predecessor)
-        if (links or attempts) and member_results is None:
-            facts = writer_facts(custody_root, predecessor)
-            if facts.census_error:
-                raise ValueError(facts.census_error)
-            member_results = facts.rows
+            _links, attempts = tree_model_custody(custody_root, predecessor)
+        if member_results is None:
+            member_results = _retirements(custody_root, attempts)
         for attempt in attempts:
             try:
                 if blocker := _model_handoff(attempt, member_results, for_continue):
@@ -417,10 +439,10 @@ def model_handoffs(custody_root, predecessor, *, member_results=None, for_contin
 
 def trees_model_handoffs(custody_root: Any, roots: Any) -> Dict[str, List[Dict[str, Any]]]:
     """``model_handoffs`` of many trees over ONE read of their dispatched/unresolved attempts, the only states
-    it names: the display reader's seam over every paused root. Only a tree with such an attempt touches its
-    members, from the memo. A selective data or capture-size failure splits the read within the same display
-    acquisition deadline, which every nested member read also keeps. An outage leaves unobserved trees unknown
-    and keeps completed answers. Admission still reads its own census."""
+    it names, and one of those attempts' retirements: the display reader's seam over every paused root. No tree's
+    members are read. A selective data or capture-size failure splits the read within the same display acquisition
+    deadline, which the read of the retirements also keeps. An outage leaves unobserved trees unknown and keeps
+    completed answers. Admission still reads its own census."""
     from ouroboros.owner_pause import ModelHandoffDataError, trees_model_requests
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.store import acquisition_deadline
@@ -449,10 +471,11 @@ def trees_model_handoffs(custody_root: Any, roots: Any) -> Dict[str, List[Dict[s
             observe(selected[:middle])
             observe(selected[middle:])
         else:
-            for root in selected:
-                # The members' custody of a dispatched send is part of this same display read: the one
-                # deadline bounds it too.
-                answers[root] = model_handoffs(custody_root, root, attempts=attempts.get(root) or [])
+            answers.update((root, []) for root in selected if not attempts.get(root))  # nothing sent: answered
+            sent = {root: attempts[root] for root in selected if root not in answers}
+            retired = _retirements(custody_root, [attempt for sends in sent.values() for attempt in sends])
+            for root, sends in sent.items():
+                answers[root] = model_handoffs(custody_root, root, member_results=retired, attempts=sends)
 
     try:
         with acquisition_until(deadline):

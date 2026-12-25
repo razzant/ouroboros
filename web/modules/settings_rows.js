@@ -4,6 +4,9 @@
    its registries. A row that needs a function is hand-written in its page and listed in HAND_WRITTEN by id and keys.
    Append a page's rows as one block under its own comment. */
 
+export const CLAUDE_USAGE_NOTICE = 'With Usage credits (formerly Extra usage) on, Anthropic may charge for use beyond '
+    + 'your plan. Ouroboros spending limits do not cover these charges. Check Settings › Usage on claude.ai.';
+
 export const ROWS = [
     // Dashboard › Costs: the limits card, then its fold.
     { id: 'TOTAL_BUDGET', keys: ['TOTAL_BUDGET'], page: 'costs', fold: false,
@@ -374,6 +377,12 @@ export const ROWS = [
         control: { kind: 'door', to: 'models/local' },
         aliases: ['Local Model Runtime', 'GGUF'],
         writer: '', codec: '', confirm: '', hiddenWhen: '' },
+    // Claude Code models for Main are turned on on Claude Code's own page (OUROBOROS_CLAUDE_MODEL_SOURCE): a door there.
+    { id: 'models:claude-source', keys: [], page: 'models', fold: false,
+        name: 'Claude Code models', meta: 'Turned on under Accounts and keys › Claude Code, with its conditions.', more: '',
+        control: { kind: 'door', to: 'accounts/claude' },
+        aliases: ['Use Claude Code for Main'],
+        writer: '', codec: '', confirm: '', hiddenWhen: '' },
     { id: 'models:catalogue', keys: [], page: 'models', fold: false,
         name: 'Model catalog', meta: 'The models your accounts and keys offer.', more: '',
         control: { kind: 'custom', label: 'Read again' },
@@ -484,6 +493,29 @@ export const ROWS = [
             + 'Built-in web search works only with OpenAI itself, so keep this empty when you want it.',
         control: { kind: 'text', empty: 'none' }, aliases: ['Legacy OpenAI Base URL', 'Legacy Compatibility', 'OPENAI_BASE_URL'],
         writer: 'generic', codec: '', confirm: '', hiddenWhen: '' },
+    // Claude Code's page (claude_model_source.js draws the row with what the engine offers now): whether the engine
+    // Ouroboros starts offers Claude Code as a model source (claudexor_model_source.py). Only that start reads it.
+    { id: 'OUROBOROS_CLAUDE_MODEL_SOURCE', keys: ['OUROBOROS_CLAUDE_MODEL_SOURCE'], page: 'accounts/claude', fold: false,
+        name: 'Claude Code as a Main model source',
+        meta: 'For your own use on this computer, only if Anthropic\'s terms allow it for your account: Ouroboros has '
+            + 'no confirmation that they do.',
+        more: 'Each call starts the unmodified claude program with the whole conversation, so it is slower than an '
+            + 'API. It draws on the same plan limits as Claude Code agents and reviews; the program may retry or '
+            + 'continue inside a call and use more of them. ' + CLAUDE_USAGE_NOTICE + '\n\n'
+            + 'A text reply that is cut off and resumed returns no text. Images go inline, up to 5 MiB each, and only '
+            + 'the newest 20 of a conversation; a PDF, audio or video file is left out with a note.\n\n'
+            + 'The source reports no context window, output limit, input types or money cost. In Models, set the Main '
+            + 'model\'s Context window to the limit your account confirms for that exact model, including any [1m] '
+            + 'suffix. No output limit is sent to it, so Max output tokens only affects the '
+            + 'room Ouroboros keeps for a reply. A request that still does not fit is shortened, in Low context if '
+            + 'needed, and that work stays in Low until it ends.\n\n'
+            + 'Every client of this Claudexor that has its token can use the source, through a tunnel too: keep the '
+            + 'token private and give no one else access. Sign in to your own claude.ai account in a Claude Code '
+            + 'profile managed by this Claudexor. Your regular terminal login, API keys and manually supplied OAuth '
+            + 'tokens won’t work here.',
+        control: { kind: 'switch' }, aliases: ['Claude Code model source', 'claude -p', 'Claude subscription for Main'],
+        writer: 'generic', codec: 'bool', confirm: 'claudeSourceOn', hiddenWhen: '',
+        effectWords: { next_task_engine: 'applies when Ouroboros next starts Claudexor' } },
 ];
 
 /** Rows drawn by their page's own code: `{ id, keys, page }`, read by search and by the "one key, one control" test.
@@ -540,7 +572,7 @@ export const HAND_WRITTEN = [
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
-        meta: 'Where the built-in web search runs. Auto picks a source you have a key for; DeepSeek runs only when you choose it.', aliases: ['Search source', 'Search model'], writer: 'generic' },
+        meta: 'Auto tries available built-in sources, including DuckDuckGo without a key. DeepSeek and installed search skills run here only when chosen.', aliases: ['Search source', 'Search model'], writer: 'generic' },
     { id: 'models:role-choices', keys: ['OUROBOROS_MODEL_ACCOUNTS', 'OUROBOROS_MODEL_CONTEXT_WINDOWS', 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'],
         page: 'models', name: 'A role’s account, context window and processing', aliases: ['Context window', 'Maximum response', 'Max output tokens', 'Pinned account', 'A role’s account, window and processing', 'Processing', 'Fast', 'Flex', 'Economy', 'Priority'], writer: 'checker' },
     // The owner's model rules and each skill's own model: one profile, a door each on Settings › Models, written by its

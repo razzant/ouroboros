@@ -367,9 +367,11 @@ def _exact_custody_refusal(root, tree, task_id, row, external, fence_id, tree_re
     return refusal
 
 
-def _restart_or_update_refusal(q: Any, task: Any, result_root: pathlib.Path, task_id: str) -> Optional[Dict[str, Any]]:
-    """No Resume while an owner Restart runs, or while an update holds repo-writer admission closed (#2191)."""
-    from ouroboros.task_results import load_task_result
+def _restart_or_update_refusal(q: Any, task: Any) -> Optional[Dict[str, Any]]:
+    """No Resume while an owner Restart runs, or while an update holds repo-writer admission closed (#2191).
+
+    It answers and tells no chat: the door that was pressed says the words (``work_stop.resume_outcome``), and a
+    sleeper the host wakes by itself is asked again on a later pass, which is no news to a person."""
     from supervisor import workers
     if owner_restart_in_progress(q.DRIVE_ROOT):
         return {"ok": False, "error": "restart_no_resume", "action": "wait_or_cancel"}
@@ -378,19 +380,6 @@ def _restart_or_update_refusal(q: Any, task: Any, result_root: pathlib.Path, tas
                             and "managed_update" in meta)) or (isinstance(task, dict) and getattr(
             q, "repo_writer_task_allowed", workers.repo_writer_task_allowed)(task)):
         return None
-    chat_id = task.get("chat_id") if isinstance(task, dict) else None
-    try:  # the typed refusal stands even when the owner notice cannot be sent
-        if chat_id is None:
-            chat_id = (load_task_result(result_root, task_id, strict=False) or {}).get("chat_id")
-        if reason and chat_id is not None:
-            from ouroboros.host_notice import carried, phrase
-            from ouroboros.task_finalization import host_operation_reply_kwargs
-            text, said = phrase("update_blocks_resume", "An update is in progress; press Resume after the restart.")
-            getattr(q, "send_with_budget", workers.send_with_budget)(
-                int(chat_id), f"🔒 {text}", **carried(host_operation_reply_kwargs(None, "", ""), said),
-                role="system", system_type="managed_update_notice")
-    except Exception:
-        log.warning("update-admission Resume notice for %s was not sent", task_id, exc_info=True)
     return {"ok": False, "error": "update_in_progress", "reason": reason, "action": "resume_after_restart"} if reason else {"ok": False, "error": "selection_authority_unavailable"}
 
 
@@ -492,7 +481,7 @@ def panic_selection_lock(q, task, expected, selected_by, *, wake=False):
 def panic_working_resume_refusal(q, task, result_root, task_id, money):
     """A held working/unsent row uses the same clock and fresh money rules as exact Resume."""
     executed = max(float(task.get(key) or 0) for key in ("_execution_handoff_sec", "_execution_consumed_sec"))
-    return (_restart_or_update_refusal(q, task, result_root, task_id)
+    return (_restart_or_update_refusal(q, task)
             or resume_clock_refusal(task, executed, time.time())
             or _panic_money_refusal(money, check_tree=True))
 
@@ -553,7 +542,7 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "", gaps: O
         return None
     fence_id = str(fence.get("fence_id") or "")
     if refusal := (later_pause(asked, result_root, root_task_id, fence)
-                   or _restart_or_update_refusal(q, task, result_root, task_id)):
+                   or _restart_or_update_refusal(q, task)):
         return refusal
     actor, refusal = _resume_actor(result_root, root_task_id, task_id)
     if refusal:
@@ -994,7 +983,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     if refusal := release_refusal(observed_control_stop(
             result_root, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
         return refusal
-    if refusal := _restart_or_update_refusal(q, task, result_root, task_id):
+    if refusal := _restart_or_update_refusal(q, task):
         return refusal
     try:
         result_row = load_task_result(result_root, task_id, strict=True) or {}
@@ -1504,7 +1493,7 @@ def _late_phase_refusal(q: Any, root: pathlib.Path, task_id: str, row: Dict[str,
     from supervisor.events_budget import budget_hold_fact
     from supervisor.state import budget_remaining
 
-    if refusal := _restart_or_update_refusal(q, row, root, task_id):
+    if refusal := _restart_or_update_refusal(q, row):
         return refusal
     try:
         if has_active_intent(root, task_id, strict=True):

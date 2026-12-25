@@ -117,9 +117,9 @@ def test_owner_directives_survive_compaction_without_control_prose(tmp_path):
         owner_ctx=ctx,
     )
 
-    assert set(controls) == {"finalize_now", "finalize_deadline_ts"}
-    assert controls["finalize_now"] == "deadline control"
-    assert controls["finalize_deadline_ts"] == expected_deadline
+    # The whole result, by typed key: the control, and the fact that both follow-ups ask this very work.
+    assert controls == {"finalize_now": "deadline control", "finalize_deadline_ts": expected_deadline,
+                        "asks_this_work": True}
     assert [row["source"] for row in ctx._owner_directives] == [
         "initial_user", "direct_incoming", "owner_mailbox",
     ]
@@ -217,9 +217,42 @@ def test_time_budget_milestone_injects_once_per_threshold(monkeypatch):
 
     assert injected is True
     assert injected_again is False
+    from ouroboros import task_pacing
+
+    _, reserve_gloss = task_pacing.finalization_reserve_fact(420, 15)
     assert "[TIME BUDGET" in messages[-1]["content"]
     assert "50% remaining" in messages[-1]["content"]
+    assert "Host: finalization reserve is the last " in messages[-1]["content"]
+    assert reserve_gloss.strip() not in messages[-1]["content"]
     assert ctx._time_budget_milestones_seen == {"50%"}
+
+
+def test_time_budget_milestone_names_exact_seconds_and_active_reserve(monkeypatch):
+    from datetime import datetime, timezone
+    from ouroboros import task_pacing
+
+    _, reserve_gloss = task_pacing.finalization_reserve_fact(420, 15)
+    monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "15")
+    monkeypatch.setattr("ouroboros.task_pacing.utc_now", lambda: datetime(2026, 6, 10, 0, 8, 0, tzinfo=timezone.utc))
+    ctx_mid = SimpleNamespace(task_metadata={"created_at": "2026-06-10T00:00:00Z", "deadline_at": "2026-06-10T00:15:00Z"})
+    mid_note = task_pacing.build_time_budget_note(ctx_mid)
+    assert mid_note is not None
+    assert "Host: finalization reserve is the last 15 s before the nearer task bound." in mid_note.text
+    assert reserve_gloss.strip() not in mid_note.text
+
+    monkeypatch.setattr("ouroboros.task_pacing.utc_now", lambda: datetime(2026, 6, 10, 0, 14, 50, tzinfo=timezone.utc))
+    ctx_late = SimpleNamespace(task_metadata={"created_at": "2026-06-10T00:00:00Z", "deadline_at": "2026-06-10T00:15:00Z"})
+    late_note = task_pacing.build_time_budget_note(ctx_late)
+    assert late_note is not None
+    assert "Host: in finalization reserve (last 15 s before the nearer task bound)." in late_note.text
+
+    monkeypatch.setenv("OUROBOROS_FINALIZATION_GRACE_SEC", "0")
+    monkeypatch.setattr("ouroboros.task_pacing.utc_now", lambda: datetime(2026, 6, 10, 0, 8, 0, tzinfo=timezone.utc))
+    ctx_zero = SimpleNamespace(task_metadata={"created_at": "2026-06-10T00:00:00Z", "deadline_at": "2026-06-10T00:15:00Z"})
+    zero_note = task_pacing.build_time_budget_note(ctx_zero)
+    assert zero_note is not None
+    assert "Host: no finalization reserve (0 s)." in zero_note.text
+    assert reserve_gloss.strip() not in zero_note.text
 
 
 def test_no_deadline_gets_no_time_notice_with_or_without_the_protocol(monkeypatch):
