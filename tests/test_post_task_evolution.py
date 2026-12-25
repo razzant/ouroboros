@@ -489,7 +489,6 @@ def test_execute_panic_stop_wires_owner_stop(tmp_path, monkeypatch):
     # Neutralize destructive teardown: real process/port kills and the hard exit must not run.
     # The native Panic door also visits retained multiprocessing children.
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda *a, **k: None)
     monkeypatch.setattr(platform_layer, "force_kill_pid", lambda *a, **k: None)
     import ouroboros.tools.shell_process as _shell
     import ouroboros.local_model as _lm

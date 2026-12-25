@@ -1052,8 +1052,6 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
 ])
 def test_api_contributor_rereads_the_plan_and_probes_only_a_new_wave(tmp_path, monkeypatch, case):
     """Real CLI, final plan check, paid-wave identity and collection; only physical provider I/O and test execution are faked."""
-    import asyncio
-
     import httpx
 
     from ouroboros import llm_probe, review_substrate, reviewer_window
@@ -1158,14 +1156,14 @@ def test_api_contributor_rereads_the_plan_and_probes_only_a_new_wave(tmp_path, m
         assert slot.use_local is local_seat, slot
         invoke_review_paid_stamp(assignment.dispatch_stamp)
         with pytest.raises(TransportReached):
-            asyncio.run(LLMClient().chat_async(model=slot.model, use_local=slot.use_local, no_proxy=True,
-                                               messages=[{"role": "user", "content": "fixture"}]))
+            LLMClient().chat(model=slot.model, use_local=slot.use_local, no_proxy=True,
+                             messages=[{"role": "user", "content": "fixture"}])
         return SimpleNamespace(raw_text=shared.ANSWERS["s1"], message={"content": shared.ANSWERS["s1"]}, usage={
             **receipt, "cost": 0.0 if local_seat else 0.125})
 
     monkeypatch.setattr(httpx, "get", read_balance)
     monkeypatch.setattr(httpx, "post", probe)
-    monkeypatch.setattr(LLMClient, "_make_no_proxy_async_client", transport)
+    monkeypatch.setattr(LLMClient, "_make_no_proxy_client", transport)
     monkeypatch.setattr(LLMClient, "_chat_local", local_transport)
     monkeypatch.setattr(review_substrate, "_execute_slot_attempt", review)
     if case in {"budget", "accounting"}:

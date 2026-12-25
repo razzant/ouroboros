@@ -186,7 +186,8 @@ def test_a_successful_reask_is_the_calls_answer(isolated, asynchronous):
 @pytest.mark.parametrize(("asynchronous", "metadata"), [
     pytest.param(False, receipt(400, 402), id='False-402-among-attempts'),  # an upstream itself answered 402: its own billing verdict
     pytest.param(False, {"requested": MODEL, "attempt": 0, "summary": "available=16"}, id='False-no-attempts'),  # refused before any upstream
-    pytest.param(True, None, id='True-no-receipt'),  # no receipt at all
+    pytest.param(False, None, id='False-no-receipt'),  # no receipt at all
+    pytest.param(True, None, id='True-no-receipt'),
 ])
 def test_a_genuine_402_stays_quota_without_reask(isolated, asynchronous, metadata):
     outcome, sends = drive([Wire(error_frame(402, CREDITS, metadata))], asynchronous=asynchronous)

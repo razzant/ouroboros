@@ -188,6 +188,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | [icon] More actions | `chat-plus-btn ui-hit-area` | modules/composer.js | 1 |
 | More limits | `(no class)` | modules/costs.js | 1 |
 | More providers | `(no class)` | modules/settings_accounts.js | 1 |
+| More: effort, cache and Test order | `(no class)` | modules/hopscotch_preset.js | 1 |
 | More: GPU layers, port, chat format | `(no class)` | modules/settings_local_model.js | 1 |
 | More: legacy base address | `(no class)` | modules/settings_connections.js | 1 |
 | More: processing, prompt cache, requests at once | `(no class)` | modules/settings_models.js | 1 |

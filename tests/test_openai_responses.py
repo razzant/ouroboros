@@ -1282,9 +1282,10 @@ def test_provider_test_exercises_a_function_call_through_the_selected_api(monkey
     assert budget >= 1024
 
 
-def test_public_async_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path, monkeypatch):
-    """The async lane takes the same API and reading: a real attempt through the usage ledger, the exact items
-    retained, and a tool-less intermediate reply refused before any caller parses it."""
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_public_async_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path, monkeypatch, asynchronous):
+    """A real attempt through the usage ledger, the exact items retained, and a tool-less intermediate reply refused
+    before any caller parses it."""
     import asyncio
 
     from ouroboros.usage_accounting import UsageScope, usage_scope
@@ -1293,19 +1294,25 @@ def test_public_async_call_sends_responses_and_keeps_the_one_shot_rule(tmp_path,
     captured, replies = [], [_body(REASONING, _message("Reading.", "commentary"), _call()),
                              _body(_message("Plan first.", "commentary"))]
 
-    async def create(**kwargs):
+    def create(**kwargs):
         captured.append(kwargs)
         return _Response(replies.pop(0))
 
-    remote = SimpleNamespace(responses=SimpleNamespace(create=create))
+    async def create_async(**kwargs):
+        return create(**kwargs)
+
+    def ask(**options):
+        call = dict(messages=[{"role": "user", "content": "go"}], model="openai::gpt-6.1-terra", **options)
+        return asyncio.run(client.chat_async(**call)) if asynchronous else client.chat(**call)
+
+    remote = SimpleNamespace(responses=SimpleNamespace(create=create_async if asynchronous else create))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda _model: _target())
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda _target: remote)
-    monkeypatch.setattr(client, "_make_no_proxy_async_client", lambda *_a, **_k: (remote, None))
-    with usage_scope(UsageScope(drive_root=tmp_path, task_id="async-responses")):
-        message, usage = asyncio.run(client.chat_async([{"role": "user", "content": "go"}], "openai::gpt-6.1-terra",
-                                                       tools=[_tool()]))
+    monkeypatch.setattr(client, "_get_async_remote_client" if asynchronous else "_get_remote_client",
+                        lambda _target: remote)
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id="public-responses")):
+        message, usage = ask(tools=[_tool()])
         with pytest.raises(UnusableReplyError):
-            asyncio.run(client.chat_async([{"role": "user", "content": "go"}], "openai::gpt-6.1-terra"))
+            ask()
     assert captured[0]["store"] is False and "messages" not in captured[0]
     assert message["tool_calls"][0]["id"] == "call_1" and RESPONSES_RECEIPT_KEY in message
     assert len(usage["ledger_attempt_ids"]) == 1 and usage["response_status"] == "completed"

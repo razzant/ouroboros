@@ -72,7 +72,8 @@ def presence(root, monkeypatch, consumer):
     return loop.run_llm_loop(**kwargs)
 
 
-@pytest.mark.parametrize(("recover", "asynchronous", "cost"), [(False, False, 0.0), (True, True, 1.25)])
+@pytest.mark.parametrize(("recover", "asynchronous", "cost"), [
+    (False, False, 0.0), (True, False, 1.25), (True, True, 1.25)])
 def test_real_inline_presence_recovers_priced_incomplete_stream_with_shared_wait(
         isolated, monkeypatch, cost, asynchronous, recover):
     consumer = StreamConsumer(cost, asynchronous=asynchronous, recover=recover)

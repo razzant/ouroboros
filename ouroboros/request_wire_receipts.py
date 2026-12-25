@@ -74,6 +74,7 @@ def _route_identity(profile: RequestWireProfile) -> Tuple[str, ...]:
         profile.model,
         profile.provider_routing_sha256,
         profile.contract_headers_sha256,
+        profile.connection_profile,
     )
 
 
