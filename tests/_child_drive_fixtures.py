@@ -48,7 +48,7 @@ def _pending_foreground(data, monkeypatch, pid, **launch):
         return owned_shutdown._write_pending(owned_shutdown.installation_root(data), entry)
 
     monkeypatch.setattr(workspace_executor, "invocation_binding", lambda: {})
-    monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _pid: "")
+    monkeypatch.setattr(workspace_executor, "_host_fingerprint", lambda _pid: {})
     monkeypatch.setattr(owned_shutdown, "record_executor_process", publish)
     return workspace_executor._register_process(data, {
         "record_type": "foreground", "executor_type": "local", "executor_id": "host",
