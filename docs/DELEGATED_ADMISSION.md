@@ -537,7 +537,7 @@ before the posting mark. If it cannot confirm them, no run request or linked wor
 leave (`linked_inputs_withdrawn`), though the folder may have transferred. Unsent
 cleanup retires the copy and closes the permission; without confirmed closure the
 start stays pending. The sweep never resends linked words. Each prompt-bearing
-claim request rechecks its sources and recipient; [settlement](architecture/06-9-delegated-runs.md#nanny-transport-and-custody)
+claim request rechecks its sources and recipient; [settlement](architecture/06-9-delegated-runs.md#claimed-starts)
 sends only the recorded claim identity, never creates work and never rereads the selection.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native
