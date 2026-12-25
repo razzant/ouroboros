@@ -46,7 +46,7 @@ def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_cal
                 requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
             words, msg_id = REASON_OWNER_REQUESTED_FINALIZATION, owner_stop_control_id(intent)
         else:
-            words, msg_id = "deadline", "grace"
+            words, msg_id = "absolute_ceiling", "grace"  # a lifetime limit lowered while the work runs: only the host knows
         assert owner_mailbox.write_owner_message(ctx.drive_root, words, "task-one", msg_id=msg_id,
                                                  kind=owner_mailbox.KIND_FINALIZE_NOW)
 

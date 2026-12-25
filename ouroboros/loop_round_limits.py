@@ -1007,7 +1007,7 @@ def _loop_exit_after_exception(
     transport_episode: Optional[TransportWaitEpisode],
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Return a refused opening as its own notice. Outside the model-call try, route controls ending tool
-    admission or a budget hold through the same no-call deadline/stop rails as a live wait. Re-raise already
+    admission or a budget hold through the same deadline/stop rails as a live wait. Re-raise already
     routed controls (including Stop for supervisor settlement) and all other errors with their loop evidence."""
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.model_wait import ModelWaitInterrupted, propagate_model_control
