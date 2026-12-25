@@ -100,7 +100,7 @@ _STATE_KEPT = (
     "panic_stop.flag", "panic_sweep_pending.json",
     "install.json", "installation_scope.json",
     "process_ledger.jsonl", "owned_processes.json", "owned_processes.pending", "task_scopes",
-    "workspace_executor_processes", "extension_companions.json", "server_process.json",
+    "workspace_executor_processes", "server_process.json",
     "cx", "python-userbase", "body_adoption",
 )
 # The open journals the logs clear retains: Windows keeps these regular files held open by the

@@ -269,13 +269,15 @@ def test_provider_failure_remains_unresolved(data_root):
     assert _ledger(data_root)[-1]["state"] == "unresolved"
 
 
-def test_generic_physical_attempt_releases_typed_connect_failure(data_root):
-    with pytest.raises(httpx.ConnectError):
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_generic_physical_attempt_releases_typed_connect_failure(data_root, failure):
+    with pytest.raises(failure):
         ua.execute_physical_attempt(
             _request(data_root),
-            lambda: (_ for _ in ()).throw(httpx.ConnectError("connection refused")),
+            lambda: (_ for _ in ()).throw(failure("no connection")),
         )
-    assert (_ledger(data_root)[-1]["state"], _ledger(data_root)[-1]["reason"]) == ("released", "before_dispatch_failed:ConnectError")
+    assert (_ledger(data_root)[-1]["state"], _ledger(data_root)[-1]["reason"]) == (
+        "released", f"before_dispatch_failed:{failure.__name__}")
     assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 0.0
 
 

@@ -45,7 +45,6 @@ def _run_panic(monkeypatch, tmp_path, *, daemon_stop, panic_request=None, diagno
         panic_stop=lambda **kw: [], stop_server=lambda: None))
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda _root: None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: list(children))
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **kw: SimpleNamespace(
         panic_stop=lambda *, request_only: panic_request(request_only=request_only) if panic_request else [],
