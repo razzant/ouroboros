@@ -144,6 +144,7 @@ const STOP_WAITS = {
     post_task_synthesis: 'Stop pending: the task is still finalizing',
     inline_presence: 'Stop pending: the conversation has not reached its next stop check',
     inline_executor: 'Stop pending: the conversation is still running on the server',
+    helpers_still_stopping: 'Stop pending: its subagents are still stopping',
 };
 const waitWords = (part) => (own(STOP_WAITS, part) ? tr(`logs.stop.waiting_${part}`, STOP_WAITS[part])
     : part ? fmt('Stop pending: waiting for {part}', { part: part.replace(/_+/g, ' ') }) : tr('logs.stop.waiting', 'Stop pending'));

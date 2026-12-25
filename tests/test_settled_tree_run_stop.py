@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import queue as std_queue
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -755,7 +756,7 @@ def test_only_a_stop_waiting_on_a_producer_is_spared_the_alarm(tmp_path, caplog)
     owns stays an ERROR and writes no row; a Stop waiting on a producer writes its one row and no alarm."""
     import logging
 
-    from supervisor.cancel_publication import report_unsettled_cascade
+    from supervisor.cancel_publication import _PRODUCER_WAITS, report_unsettled_cascade
 
     q, press = SimpleNamespace(DRIVE_ROOT=tmp_path), {"request_id": "ci_press", "followup_stop": {"control_id": "c1"}}
     name = "supervisor.cancel_publication"
@@ -776,6 +777,9 @@ def test_only_a_stop_waiting_on_a_producer_is_spared_the_alarm(tmp_path, caplog)
     rows = [json.loads(line) for line in _log_rows(tmp_path, "supervisor.jsonl")]
     assert [(row["type"], row["event"], row["task_id"], row["request_id"], row["control_id"], row["waiting_for"])
             for row in rows] == [("cancel_intent", "cascade_waiting", ROOT, "ci_press", "c1", part) for part in parts]
+    page = (Path(__file__).parents[1] / "web" / "modules" / "cancel_presentation.js").read_text(encoding="utf-8")
+    words = page.split("const STOP_WAITS = {", 1)[1].split("};", 1)[0]
+    assert [part for part in _PRODUCER_WAITS if f"\n    {part}: 'Stop pending: " not in words] == [], "Logs says each in words"
 
 
 def test_a_seen_presence_carrier_does_not_account_for_other_running_or_resumed_work(qenv, caplog):

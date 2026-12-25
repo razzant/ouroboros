@@ -10,7 +10,7 @@ from supervisor.events_subagent_admission import _compose_subagent_text
 # (admit_child_start_folder refuses different ones).
 # The rule that refuses a start closes it, said once for both surfaces that write a folder named inside a repository.
 _EXTERNAL_WORKSPACE_CLAUSE = ("external_workspace shares write_root or workspace_root (match if both), "
-                              "else my folder, else a new Git tree; "
+                              "else my folder, else this work's own Git tree, made once; "
                               "in Git both take the worktree root, never a subfolder")
 _SELF_WORKTREE_CLAUSE = "self_worktree (Git only) isolates eligible files incl. uncommitted (integrate_subagent_patch)"
 
