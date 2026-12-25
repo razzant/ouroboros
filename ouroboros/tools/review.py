@@ -1091,11 +1091,9 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         what = {
             "coupling_not_performed": (NOT_PERFORMED_PHRASES["coupling_not_performed"]
                                        + f" — asked of: {', '.join(asked) or 'no seat'}"),
-            "change_unanswered": NOT_PERFORMED_PHRASES["change_unanswered"],
             "review_late_result_pending": (NOT_PERFORMED_PHRASES["review_late_result_pending"]
                                            + f" ({', '.join(pending_models) or 'custody open'}); no verdict is counted yet"),
-            "no_counted_reviewers": NOT_PERFORMED_PHRASES["no_counted_reviewers"],
-        }.get(reason, f"the wave reduced to no countable answer ({reason})")
+        }.get(reason) or NOT_PERFORMED_PHRASES.get(reason) or f"the wave reduced to no countable answer ({reason})"
         part = {"coupling_not_performed": "coupling", "change_unanswered": "change"}.get(reason, "")
         seat_lines = _uncounted_part_seat_lines(rows, part) if part else []
         if reason == "coupling_not_performed" and not asked:

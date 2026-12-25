@@ -755,6 +755,13 @@ def _part_verdict(seat: Dict[str, Any], part: str) -> Optional[str]:
     return str(answer.get("verdict") or "").upper()
 
 
+def _uncounted_criticals(seat: Dict[str, Any]) -> List[tuple]:
+    """``(part, row)`` of each critical FAIL the seat states in a part that gives no verdict (``discarded``)."""
+    return [(part, row) for part, answer in (seat.get("answers") or {}).items()
+            if isinstance(answer, dict) and answer.get("status") != ANSWER_RESPONDED for row in answer.get("discarded") or ()
+            if (row.get("verdict"), row.get("severity")) == (VERDICT_FAIL, "critical")]
+
+
 def row_verdict(seat: Dict[str, Any]) -> str:
     """FAIL when any assigned part FAILed, PASS when every assigned part PASSed, else the seat's own status word
     (``unanswered`` for a seat that spoke without a usable answer to one of its parts)."""
@@ -806,9 +813,9 @@ def reduce_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = False, ga
     """Reduce assigned seats to the shared aggregate; additional seats remain in ``per_row`` only. A change wave asks
     ``PARTS``; a single-question wave (a result, a skill) its one question, so no coupling can leave it unperformed.
     Order is refusal, adviser-only ``no_counted_reviewers``, open custody, quorum, unanswered coupling, FAIL, gate
-    block, then PASS. ``reason`` names the branch and the record preserves the open state. ``recorded``
-    (``_recorded_decisions``) keeps an older body's recorded decisions for seats whose ``answers`` the rows no longer
-    carry, instead of re-deriving them."""
+    block, a critical finding no verdict counts, then PASS. ``reason`` names the branch and the record preserves the
+    open state. ``recorded`` (``_recorded_decisions``) keeps an older body's recorded decisions for seats whose
+    ``answers`` the rows no longer carry, instead of re-deriving them."""
     recorded = recorded or {}
     per_row = {str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows}
     per_row.update(recorded.get("per_row") or {})
@@ -841,6 +848,8 @@ def reduce_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = False, ga
         aggregate, reason = VERDICT_FAIL, "critical_findings"
     elif gate_blocked:
         aggregate, reason = VERDICT_NOT_PERFORMED, f"gate_block:{gate_reason}" if gate_reason else "gate_block"
+    elif any(_uncounted_criticals(seat) for seat in counted):
+        aggregate, reason = VERDICT_NOT_PERFORMED, "critical_not_counted"
     elif per_question[main_part] == VERDICT_PASS:
         aggregate, reason = VERDICT_PASS, "pass"
     else:
@@ -877,16 +886,14 @@ def apply_severity_policy(answer: Dict[str, Any], policy: Any) -> Dict[str, Any]
     return changed
 
 
-# The gate's own words for a wave that reduced to NOT_PERFORMED, keyed by the
-# ``reason`` above; the commit gate's block message and ``review_status``'s
-# reason line say the same thing about the same code.
+# The one set of words for a wave that reduced to NOT_PERFORMED, keyed by the ``reason`` above, for every reader.
 NOT_PERFORMED_PHRASES: Dict[str, str] = {
     "coupling_not_performed": "the coupling question (Part 2) was answered by no seat",
     "change_unanswered": "no seat answered the change (Part 1) with a PASS/FAIL verdict",
+    "critical_not_counted": "a critical finding stands in an uncountable answer; no PASS forms over it: read it, then ask again or decide",
     "review_late_result_pending": "physical review operation(s) remain unresolved",
     "no_counted_reviewers": "only additional reviewers were seated; their opinions are heard but never counted",
-    "result_unanswered": "no seat answered the result question with a PASS/FAIL verdict",
-    "skill_unanswered": "no seat answered the skill question with a PASS/FAIL verdict",
+    **{f"{part}_unanswered": f"no seat answered the {part} question with a PASS/FAIL verdict" for part in SINGLE_QUESTION_PARTS},
 }
 
 
@@ -1379,16 +1386,18 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
 
 def seat_findings(triad_raw: Iterable[Dict[str, Any]],
                   additional: set) -> tuple:
-    """(critical, advisory, additional) FAIL items, each attributed to its seat
-    and the PART it answered (``answers`` by part; a record without ``answers``
-    is a packet seat whose ``parsed_items`` are the change's)."""
+    """(critical, advisory, additional) FAIL items, each attributed to its seat and the PART it answered
+    (``answers`` by part; a record without ``answers`` is a packet seat whose ``parsed_items`` are the
+    change's). A critical one that no verdict counts is advice that says so, as in the commit gate's list."""
+    from ouroboros.triad_review import uncounted_finding
+
     critical, advisory, extra = [], [], []
     for raw in triad_raw:
         seat = str(raw.get("slot_id") or "")
         answers = raw.get("answers") if isinstance(raw.get("answers"), dict) else None
         if answers:
-            items = [(part, item) for part in ALL_PARTS for item in (answers.get(part) or {}).get("findings") or []
-                     if isinstance(item, dict)]
+            items = [(part, item) for part in ALL_PARTS for item in (answers.get(part) or {}).get("findings") or [] if isinstance(item, dict)]
+            items += [(part, uncounted_finding(part, answers[part], row)) for part, row in _uncounted_criticals(raw)]
         else:
             items = [(PART_CHANGE, item) for item in raw.get("parsed_items") or []
                      if isinstance(item, dict) and str(item.get("verdict") or "FAIL").upper() == "FAIL"]
@@ -1587,6 +1596,5 @@ __all__ = [
     "note_commit_landing", "panel_facts", "read_source", "read_selected_source",
     "recent_records", "record_path", "record_sources_resolvable", "reduce_verdict", "retain_text_source", "reuse_key_digest",
     "counted_roster", "record_revision", "revise_record", "row_verdict", "rows_from_plan", "seat_findings", "seat_open", "open_additional_seats", "settle_from_collected",
-    "seat_text_source", "settle_pending_payload", "single_question_part",
-    "CouplingOutcome", "coupling_outcome", "seat_parts", "source_ref_resolvable", "write_record",
+    "seat_text_source", "settle_pending_payload", "single_question_part", "CouplingOutcome", "coupling_outcome", "seat_parts", "source_ref_resolvable", "write_record",
 ]

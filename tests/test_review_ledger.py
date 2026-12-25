@@ -488,6 +488,32 @@ def test_coupling_not_performed_blocks_a_wave_of_packet_seats_only():
     assert missing["per_row"]["s1"] == "unanswered"
 
 
+@pytest.mark.parametrize("part", ["change", "coupling"])
+def test_no_pass_forms_over_a_critical_finding_no_verdict_counts(part):
+    """Two clean seats passed the wave over a third whose critical finding stood in an answer the gate could not count.
+    It is no FAIL, since it may be a quote; the round has no verdict, so the same call asks again instead of replaying."""
+    held = _answer(part, status="unanswered", error="the answer is not the asked form alone", discarded=[CRITICAL])
+    clean = [_raw("s1", "openai/gpt-5", parts=BOTH), _raw("s2", "anthropic/claude-x", parts=BOTH)]
+    seat = _raw("s3", "google/gemini", "parse_failure" if part == "change" else "responded", parts=BOTH,
+                answers={"change": _answer("change"), "coupling": _answer("coupling"), part: held})
+
+    def settled(*raws):
+        return rl.build_commit_gate_record(_facts(list(raws))).to_dict()
+
+    record = settled(*clean, seat)
+    assert (record["verdict"]["aggregate"], record["verdict"]["reason"]) == ("NOT_PERFORMED", "critical_not_counted")
+    assert record["verdict"]["per_row"]["s3"] == "unanswered" and record["rows"][2]["critical_count"] == 0
+    assert not rl.reusable_outcome(record) and rl.reusable_outcome(settled(*clean))
+    # Advice holds nothing, nor does a row that is no FAIL though it echoes the checklist's weight; a counted FAIL says
+    # more, and an adviser is heard, never counted.
+    for row in ({"severity": "advisory"}, {"verdict": "N/A"}):
+        other = {**seat["answers"], part: {**held, "discarded": [{**CRITICAL, **row}]}}
+        assert settled(*clean, {**seat, "answers": other})["verdict"]["aggregate"] == "PASS", row
+    objects = _raw("s2", "anthropic/claude-x", parts=BOTH, answers={"change": _answer("change", "FAIL", [CRITICAL]), "coupling": _answer("coupling")})
+    assert settled(clean[0], objects, seat)["verdict"]["reason"] == "critical_findings"
+    assert rl.reduce_verdict([{**row, "additional": row["seat_id"] == "s3"} for row in record["rows"]])["aggregate"] == "PASS"
+
+
 def test_a_coupling_only_seat_answers_the_coupling_alone():
     rows = [*_three(), _raw("critic", "openai/gpt-5", parts=("coupling",), raw_text="matrix")]
     verdict = rl.build_commit_gate_record(_facts(rows)).to_dict()["verdict"]

@@ -926,7 +926,7 @@ def outcome_status(result: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], s
         reason = (str(refusal.get("message") or "") if aggregate == "NOT_DISPATCHED" else "") or (
             "the review is still running. Read its current result at $0 with skill_review by passing the returned "
             "reference as review_reference" if state == "pending" else
-            f"no verdict was formed ({aggregate or 'unknown'}: {str(result.get('per_question') or '')})")
+            f"no verdict was formed ({aggregate or 'unknown'}: {result.get('reason') or result.get('per_question') or ''})")
         return STATUS_PENDING, findings, reason
     if aggregate == "FAIL":
         return STATUS_BLOCKERS, findings, ""
