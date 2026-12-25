@@ -246,8 +246,8 @@ def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, reco
     status, findings, reason = outcome_status(result)
     actors = legacy_actor_records(result)
     told = [{"model_id": a["model_id"], "slot_id": a["slot_id"], "status": a["status"], "read_by_light": a.get("read_by_light"),
-             "raw_text": "(raw reviewer output withheld from chat; retained with the review record)"}
-            for a in actors if a["status"] != "responded" or a.get("read_by_light")]
+             "author_wrote_to_it": a.get("author_wrote_to_it"), "raw_text": "(raw reviewer output withheld from chat; retained with the review record)"}
+            for a in actors if a["status"] != "responded" or a.get("read_by_light") or a.get("author_wrote_to_it")]
     usage = skill_result_usage(drive_root, skill_name, result)
     outcome = {"skill": skill_name, "status": status, "content_hash": str((record.get("subject") or {}).get("tree_sha") or ""),
                "total_usd": usage.get("total_usd"), "total_tokens": usage.get("total_tokens"),

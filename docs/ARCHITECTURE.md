@@ -27,6 +27,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 - [6.7 Agent Core — Results & Routing](architecture/06-7-results-and-routing.md)
 - [6.8 Agent Core — Waits, Pauses & Saved Work](architecture/06-8-waits-pauses-and-saved-work.md)
 - [6.9 Agent Core — Delegated Runs](architecture/06-9-delegated-runs.md)
+- [6.10 Agent Core — How a Review Runs](architecture/06-10-how-a-review-runs.md)
 - [6.11 Agent Core — Memory](architecture/06-11-memory.md)
 - [6.12 Agent Core — Routes & Cache](architecture/06-12-routes.md)
 - [6.13 Agent Core — My Own Life](architecture/06-13-my-own-life.md)

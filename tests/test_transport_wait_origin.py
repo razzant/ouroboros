@@ -386,3 +386,24 @@ def test_agent_progress_seam_projects_an_explicit_incident():
     }
     OuroborosAgent._emit_progress(agent, "plain note")
     assert "task_incident" not in events.get_nowait().get("progress_meta", {})
+
+
+@pytest.mark.parametrize("exceptions, local, named", [
+    ("", False, " through the proxy proxy.example:8080 set on this computer"), ("openrouter.ai", False, ""), ("", True, "")],
+    ids=["through", "excepted", "built-in"])
+def test_a_wait_names_the_proxy_a_request_did_not_get_through(tmp_path, monkeypatch, exceptions, local, named):
+    """A proxy in the computer's settings that does not carry the provider: chats waited without end, and nothing on the
+    screen named it, nor did the later note, the only one a messenger hears. Its host and port are said, never the name
+    and password in its address; and nothing for the built-in model, which no proxy carries."""
+    from tests._proxies import behind_a_proxy
+
+    clock = _FakeClock(monkeypatch)
+    behind_a_proxy(monkeypatch, "http://anna:se/cret@proxy.example:8080", exceptions=exceptions, system=True)
+    ctx, notes = _ctx(active_use_local=local), _NoteRecorder()
+    _enter(tmp_path, ctx, notes)
+    episode = loop_transport.TransportWaitEpisode.resumed(
+        {"wait_cause": "transport_unavailable", "waited_sec": 60.0}, clock.now, time.time())
+    assert _step(episode, tmp_path, SimpleNamespace(_ctx=ctx), notes) is True
+    first, later = notes.texts
+    assert first == ENTRY.replace(" — ", f"{named} — ", 1)
+    assert later.startswith(f"🌐 Still waiting for a provider connection{named} — ")
