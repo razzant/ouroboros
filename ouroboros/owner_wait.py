@@ -767,8 +767,8 @@ def park_owner_pause_warm(limit_ctx: Any, ctx: Any, *, fence: dict, detached: li
     return outcome
 
 
-def consume_warm_resume(ctx: Any) -> bool:
-    """Spend this member's explicit Resume where its stack actually continues.
+def consume_warm_resume(ctx: Any, messages: list | None = None) -> bool:
+    """Spend this member's explicit Resume where its stack actually continues; an allowance it lifts is said in ``messages``.
 
     Under the root's launch lock: an open fence carrying the root's warm
     ``resume_grant`` gets ``consumed_at`` (once — a second reader finds it
@@ -809,8 +809,11 @@ def consume_warm_resume(ctx: Any) -> bool:
                                 state=str(fence.get("state") or ""), expected_state=str(fence.get("state") or ""),
                                 resume_grant={**grant, **stamp})
                 if grant.get("producer_allowance_lifted"):  # the owner's own Resume of a moved Presence turn (#2566)
-                    from ouroboros.presence_carrier import lift_live_allowance
+                    from ouroboros.presence_carrier import allowance_lift_line, lift_live_allowance
+                    known = allowance_lift_line(ctx)
                     lift_live_allowance(ctx, grant["producer_allowance_lifted"])
+                    if messages is not None and not known and (line := allowance_lift_line(ctx)):
+                        messages.append({"role": "user", "content": "[SYSTEM NOTICE]" + line})
     held = getattr(ctx, "_cost_ceiling", None)
     if task_id != root_task_id and isinstance(held, CostCeiling):
         ctx._cost_ceiling = restore_cost_ceiling(ctx, asdict(held))
@@ -833,17 +836,20 @@ def owner_pause_resume_notice(ctx: Any, checkpoint: dict, outcome: str, *, cold:
             "[SYSTEM NOTICE]\nThe application stopped while this Pause was warm. "
             "Detached review operations recorded at the pause: "
             + json.dumps(pause.get("detached_reviews") or [], ensure_ascii=False)
-            + ". Their former process-local state is not current liveness or a verdict. "
-            "Collect the original review records before deciding what remains; "
-            "an unknown paid outcome is not permission to dispatch it again.")}
+            + ". Their former process-local state is not current liveness or a verdict: what came back stands in the "
+            "original review records, and an unknown paid outcome is not permission to dispatch it again.")}
     lines = []
     for item in pause.get("detached_reviews") or []:
         if not isinstance(item, dict):
             continue
         state = review_operation_state(str(item.get("owner_id") or ""))
         lines.append(f"- {item.get('surface') or 'review'} operation {item.get('owner_id')}: {state}")
-    reviews = ("\n".join(lines) if lines else "- none")
+    reviews = ("Reviewers launched before the Pause kept running:\n" + "\n".join(lines) + "\nYour review tool returned a pending "
+               "result for them. Calling the same review again with an unchanged subject rejoins or replays that attempt in "
+               "this process without a new dispatch; a changed subject is a new review. Nothing was committed, applied or "
+               "published after the Pause, and a reviewer whose state is unknown was not resent. " if lines else "")
     from ouroboros.external_runs import paused_runs_notice
+    from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER
 
     runs = paused_runs_notice(ctx, _parked_owner_pause(ctx, checkpoint, pause))
     abandoned = list(getattr(ctx, "_abandoned_model_attempts", None) or [])
@@ -852,15 +858,9 @@ def owner_pause_resume_notice(ctx: Any, checkpoint: dict, outcome: str, *, cold:
             "the provider may still have finished and charged them; any late answer was recorded but NOT used "
             "and its tools were not run. " if abandoned else "")
     return {"role": "user", "content": (
-        "[SYSTEM NOTICE]\nThis task was paused and has now been resumed. Reviewers you had already "
-        f"launched kept running while you were paused:\n{reviews}\nWhat became of the delegated runs this Pause "
-        f"stopped or observed (current custody; engine facts are evidence, never a grant):\n{runs}\n"
-        "Your review tool returned a pending "
-        "result for them; nothing was committed, applied or published after the Pause. Calling the same "
-        "review again with an unchanged subject rejoins or replays that attempt in this process without a "
-        "new dispatch; a changed subject is a new review. A reviewer whose state is unknown was not resent. "
-        f"{late}Nothing you asked for after the Pause ran. Cumulative spend, rounds and elapsed time were "
-        "not reset; prior tool results remain recorded; do not repeat completed effects.")}
+        f"[SYSTEM NOTICE]\nThis task was paused and has now been resumed. {reviews}What became of the delegated runs "
+        f"this Pause stopped or observed (current custody; engine facts are evidence, never a grant):\n{runs}\n"
+        f"{late}Nothing you asked for after the Pause ran. {COUNTERS_STAND} {EFFECTS_STAND} {FILES_MAY_DIFFER}")}
 
 
 def _parked_owner_pause(ctx: Any, checkpoint: dict, pause: dict) -> dict:
@@ -1009,42 +1009,33 @@ def announce_wait_ended(root: Any, task_id: str, quiz_id: str, chat_id: int) -> 
         log.debug("owner-wait end not broadcast for quiz %s", quiz_id, exc_info=True)
 
 
-def owner_wait_ended_notice(ctx: Any, checkpoint: dict, reason: str = "timeout",
+def owner_wait_ended_notice(checkpoint: dict, block: dict | None, reason: str = "timeout",
                             *, woke_by: str = "") -> dict:
     """Host frame for a wait that ended without THIS question being answered.
 
     ``reason`` is ``timeout`` (the bound closed) or ``not_answered`` (something
-    else woke the task — task mail, an owner hurry request, unconfirmed input —
-    and ``woke_by`` names it). A host notice, never owner-marked content: the
-    model must not read it as something the owner said. The card stays open,
-    so the honest instruction depends on whether an assumption was recorded —
-    without one, silence is explicitly NOT consent.
+    else woke the task — task mail, an owner hurry request, another model for
+    this work, unconfirmed input — and ``woke_by`` names it). A host notice,
+    never owner-marked content: the model must not read it as something the
+    owner said. Facts only; what to do next is the mind's. ``block`` is the
+    question's record: its card stays open and the assumption recorded with it
+    is quoted; ``None``, a record that could not be read, claims neither.
+    Without an assumption silence is explicitly NOT consent.
     """
-    if reason == "not_answered":
-        return {"role": "user", "content": (
-            f"[SYSTEM NOTICE]\nThe wait on question {(checkpoint or {}).get('quiz_id')} ended "
-            f"after {woke_by or 'unconfirmed input'}, not a confirmed owner answer. "
-            "The question remains open and answerable. Continue by your judgment; "
-            "ask again only if you must wait.")}
-    if reason != "timeout":
+    if reason not in {"timeout", "not_answered"}:
         raise ValueError(f"unknown owner wait end reason: {reason!r}")
     minutes = int((checkpoint or {}).get("wait_max_minutes") or 0)
     window = f"within {minutes} minutes" if minutes > 0 else "within the requested window"
-    assumption = ""
-    try:
-        from ouroboros.owner_quiz import quiz_states
-
-        root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-        block = quiz_states(root, ctx.task_id).get(str((checkpoint or {}).get("quiz_id") or "")) or {}
-        assumption = str(block.get("assumption") or "").strip()
-    except Exception:
-        assumption = ""
-    stance = (f"Proceed under your stated assumption: {assumption}" if assumption
-              else "No assumption was recorded; no answer is not consent")
-    return {"role": "user", "content": (
-        f"[SYSTEM NOTICE]\nNo owner answer arrived {window}. The question card stays open — "
-        "a later answer reaches you as an ordinary owner message. "
-        f"{stance} — or finish and say what is unresolved.")}
+    ended = f"No owner answer arrived {window}." if reason == "timeout" else (
+        f"The wait on question {(checkpoint or {}).get('quiz_id')} ended after {woke_by or 'unconfirmed input'}, "
+        "not a confirmed owner answer.")
+    stated = str((block or {}).get("assumption") or "").strip()
+    stands = ("The question's record could not be read, so whether it is still open, and whether you stated an assumption "
+              "with it, is unknown; no answer is not consent." if block is None else
+              "The question stays open: a later answer reaches you as an ordinary owner message." + (
+                  "" if reason != "timeout" else f" The assumption you stated with it: «{stated}»." if stated else
+                  " No assumption was recorded; no answer is not consent."))
+    return {"role": "user", "content": f"[SYSTEM NOTICE]\n{ended} {stands}"}
 
 
 def _wake_description(outcome: str, entries: list[dict]) -> str:
@@ -1052,7 +1043,7 @@ def _wake_description(outcome: str, entries: list[dict]) -> str:
     if outcome == "hurry":
         return "an owner hurry request (a request to finish sooner, not an answer)"
     if outcome == "model":
-        return "my human's change of this work's primary route"
+        return "a decision about this work's model"
     sources = sorted({str(row.get("source_task_id") or row.get("kind") or "mail") for row in entries})
     return f"task mail from {', '.join(sources)}" if sources else "unconfirmed input"
 
@@ -1093,12 +1084,17 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
             messages.append(notice)
         return
     if checkpoint.get("review_binding") or not (
-            outcome in {"timeout", "hurry", "unknown", "question_closed"} or outcome.startswith("mail")):
+            outcome in {"timeout", "hurry", "model", "unknown", "question_closed"} or outcome.startswith("mail")):
         return
     from ouroboros.owner_quiz import quiz_states
 
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    block = quiz_states(root, ctx.task_id).get(str(checkpoint.get("quiz_id") or "")) or {}
+    try:
+        record = quiz_states(root, ctx.task_id, strict=True).get(str(checkpoint.get("quiz_id") or "")) or {}
+    except Exception:
+        log.warning("Question record of %s unreadable at its wait's end", ctx.task_id, exc_info=True)
+        record = None
+    block = record or {}
     if block.get("state") == "answered":
         return
     if block.get("state") == "closed":
@@ -1112,12 +1108,12 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
             "Its paired wait has ended without an owner answer. Closure is not owner approval.")})
         return
     if outcome == "timeout":
-        messages.append(owner_wait_ended_notice(ctx, checkpoint, "timeout"))
+        messages.append(owner_wait_ended_notice(checkpoint, record, "timeout"))
         return
     entries = _wait_entries(ctx)
     if _rendered_owner_authority(entries):
         return  # the owner's or a principal's words explain the wake themselves
-    messages.append(owner_wait_ended_notice(ctx, checkpoint, "not_answered",
+    messages.append(owner_wait_ended_notice(checkpoint, record, "not_answered",
                                             woke_by=_wake_description(outcome, entries)))
 
 
@@ -1536,11 +1532,11 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     model_sleep.announce_resumed(ctx, outcome)
     ctx.owner_wait_resume = None
     plan, mode = rebind_restored_route(tools, state, messages)
+    from ouroboros.pause_notices import EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED
+
     messages.append({"role": "user", "content": (
         "[SYSTEM NOTICE]\nThis task continued from its saved owner wait in a new process. "
-        "Prior tool results remain recorded; do not repeat completed effects. "
-        "The previous browser process and task-local services ended or are out of reach; "
-        "their recorded results remain evidence, not proof they are still running.")})
+        f"{EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER}")})
     left = getattr(ctx, "_left_review_wait", None)
     if isinstance(left, dict) and left.get("done") and not left.get("noticed") and left.get("notice"):
         messages.append({"role": "user", "content": str(left["notice"])})
