@@ -608,14 +608,16 @@ def _audit_one_skill(
             )
         except (OSError, RuntimeError) as exc:
             # ``SkillPayloadUnreadable`` (a RuntimeError) names the file, the
-            # folder or the looping link nobody could read. This skill's PASS
+            # folder or the looping link nobody could read; a folder changed
+            # during the audit can still raise a raw error. This skill's PASS
             # is unverifiable, but the rest of the install still gets audited
             # (blocking finding, not exit 2).
             findings.append(_finding(
                 "unauditable-source", SEV_INCOMPATIBLE, rel,
-                f"skill payload unreadable ({exc}) — the hash-bound review "
-                "PASS cannot be verified against the current bytes",
-                "fix the payload files or links, then re-run the audit",
+                f"skill payload unreadable ({type(exc).__name__}: {exc}) — the "
+                "hash-bound review PASS cannot be verified against the current "
+                "bytes",
+                "fix the payload files, folders or links, then re-run the audit",
             ))
             return
         if stored_hash == current_hash:
