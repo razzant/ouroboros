@@ -71,6 +71,9 @@ SESSION_UNAVAILABLE = "evidence-session-unavailable"
 # less than two thirds of the step's 280 minutes. It runs its share in so many passes: one that a dead worker breaks off costs
 # the machine that answers for them all a part of a share, and a further pass costs the slowest machine two or three minutes.
 MACHINE_BYTES, MACHINE_PASSES = 25_000_000, 4
+# How many times an xdist pass goes on after a test took its worker with it (``_goes_on``). Each costs a quarter of an hour for a
+# test that hangs and some minutes for what it left, and beside its share the slowest machine has about an hour.
+FURTHER_ROUNDS = 3
 
 
 def _cpu_default() -> int:
@@ -402,13 +405,35 @@ def _sealed(inventory: dict) -> dict:
             for key, value in inventory.items()}
 
 
+def _goes_on(spec, code, inventory, root):
+    """The pass over the tests ``spec`` still owed when one took its worker with it, which ends the session there; nothing after
+    any other end, whose tests stay unmeasured. ``inventory`` then names that pass in the place of its problem (``went_on``,
+    empty where no test was left), and the post-merge check adds the two up."""
+    from ouroboros.preflight_inventory import IDS_DIFFER, failed_reports, repeat_pass
+
+    killers = failed_reports({"": inventory})["worker_lost"]
+    if not (spec.parallel and killers and code == inventory["exitcode"] == 1 and inventory.get("problem") == IDS_DIFFER):
+        return None
+    label, _, turn = spec.label.partition("-round-")
+    left, turn = set(inventory["expected"]) - set(inventory["executed"]) - set(killers), int(turn or 1)
+    if left and turn > FURTHER_ROUNDS:
+        return None
+    del inventory["problem"]
+    inventory["went_on"] = f"{label}-round-{turn + 1}" if left else ""
+    if not left:
+        return None
+    print(f"=== {spec.label}: a test took its worker with it; the {len(left)} test(s) it left run in {inventory['went_on']}, "
+          "after the other passes", flush=True)
+    return repeat_pass(spec, left, inventory["went_on"], alone=False, temp_root=root, inventory_dir=root)
+
+
 def _taken_over(source, machines, root, held, record) -> set:
     """Put the passes that the machines sharing this run finished (``--part``) beside its own: their labels.
 
-    A pass counts when the post-merge check would count it had it run here. What one that broke off saw stays under ``cut/``
-    for that check (no second run excuses a crash), and its modules run here. ``record["shared"]`` says of each pass why it
-    runs here, or nothing."""
-    from scripts.post_merge_check import unfinished
+    A pass counts when the post-merge check would count it had it run here, with each round it went on in. What one that broke
+    off saw stays under ``cut/`` for that check (no second run excuses a crash), and its modules run here. ``record["shared"]``
+    says of each pass why it runs here, or nothing."""
+    from scripts.post_merge_check import rounds, unfinished
 
     shared, record["cut"] = dict.fromkeys(held, "no record of it came from another machine"), {}
     numbers = lambda path: [int(part) for part in path.parent.name.split("-") if part.isdecimal()]  # noqa: E731
@@ -421,16 +446,16 @@ def _taken_over(source, machines, root, held, record) -> set:
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
         for label in [label for label in passes if shared.get(label)]:
-            left = path.parent / label
-            if why := unfinished(path.parent, label) or ("" if left.is_dir() else "left no files"):
-                shared[label] = f"on its machine: {why}"
-                if left.is_dir():
-                    record["cut"][f"cut/{path.parent.name}/{label}"] = label
-                    shutil.copytree(left, root / "cut" / path.parent.name / label, dirs_exist_ok=True)
-                continue
-            shared[label] = ""
-            shutil.copytree(left, root / label, dirs_exist_ok=True)
-            record["outcomes"][label], record["inventory"][label] = passes[label], theirs["inventory"][label]
+            why = unfinished(path.parent, label) or ("" if (path.parent / label).is_dir() else "left no files")
+            shared[label] = why and f"on its machine: {why}"
+            for name in rounds(theirs["inventory"], label):
+                folder = f"cut/{path.parent.name}/{name}" if why else name
+                if (left := path.parent / name).is_dir():
+                    shutil.copytree(left, root / folder, dirs_exist_ok=True)
+                    if why:
+                        record["cut"][folder] = label
+                if not why:
+                    record["outcomes"][name], record["inventory"][name] = passes[name], theirs["inventory"][name]
     record["shared"], record["machines"] = shared, machines
     for label, why in shared.items():
         print(f"=== {label}: " + (f"left to this machine ({why})" if why else "done on another machine"), flush=True)
@@ -524,6 +549,9 @@ def _selected(args, evidence) -> int:
             inventory, problem = read_inventory(root, spec.label)
             if inventory.get("exitcode") is not None and inventory["exitcode"] != code and not inventory.get("problem"):
                 problem = inventory["problem"] = f"runner exit {code} disagrees with pytest exit {inventory['exitcode']}"
+            if args.keep_going and (further := _goes_on(spec, code, inventory, root)):
+                passes.append(further)  # this loop reaches it after the passes that are still to come
+                record["outcomes"][further.label] = "skipped"
             record["inventory"][spec.label] = _sealed(inventory) if number else inventory
             record["outcomes"][spec.label] = "success" if code in (0, _PYTEST_EXIT_NO_TESTS) and not problem else "failure"
             _keep(output, record)

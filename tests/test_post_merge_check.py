@@ -740,27 +740,27 @@ def test_one_retry_separates_failed_from_flaky(tmp_path):
     assert record["failed"][0]["pass"] == "serial" and record["problems"] == []
 
 
-def test_a_crashed_worker_stays_failed_when_its_retry_passes(tmp_path, monkeypatch):
-    """A test whose worker crashed (a timeout's kill among them) is handed over though its one retry passes: the row
-    keeps that pass as its retry, attribution bisects nothing that did not repeat, and the summary stays RED. A failed
-    call whose retry passes is still FLAKY (#4863)."""
+def test_a_test_whose_worker_crashed_is_failed_and_not_run_again(tmp_path, monkeypatch):
+    """A test whose worker crashed (a timeout's kill among them) is handed over without a retry, in whose one process it
+    would end the answers of all the others too: attribution bisects nothing that did not repeat, and the summary stays
+    RED. A failed call whose retry passes is still FLAKY (#4863)."""
     crashed, flaky = "tests/t.py::test_crashed", "tests/t.py::test_flaky"
     crash = {**_row(crashed, "failed", "crash"), "error_type": "WorkerCrash", "worker": "gw1", "timeout_callback_seconds": 300.0}
     _selection(tmp_path, parallel="failure", reports={"parallel": [
         _row(crashed, phase="setup"), crash, *_whole(flaky, _row(flaky, "failed")), *_whole("tests/t.py::test_fine")]})
-    record = pmc.classify(tmp_path, run=lambda ids, directory: _results(directory, [*_whole(crashed), *_whole(flaky)]),
+    record = pmc.classify(tmp_path, run=lambda ids, directory: _results(directory, [row for node in ids for row in _whole(node)]),
                           node=lambda: 0)
-    assert [(row["id"], row["why"], row["retry"]) for row in record["failed"]] == [(crashed, "its worker crashed", "passed")]
+    assert [(row["id"], row["why"], row["retry"]) for row in record["failed"]] == [(crashed, "its worker crashed", "not run, as it ends its process")]
     assert [(row["id"], row["retry"]) for row in record["flaky"]] == [(flaky, "passed")]
     assert record["complete"] and not record["selection_executed"]  # the pass a worker died in measured nothing
     (tmp_path / "classification.json").write_text(json.dumps(record), encoding="utf-8")
     monkeypatch.setattr(pmc, "first_parent_chain", lambda *_: pytest.fail("a red that did not repeat is not bisected"))
     assert pmc.main(["attribute", "--evidence-dir", str(tmp_path), "--base", "b" * 40, "--head", HEAD]) == 0
     assert json.loads((tmp_path / "attribution.json").read_text(encoding="utf-8"))["verdicts"] == [
-        {"id": crashed, "verdict": "unattributed", "why": "retry: passed"}]
+        {"id": crashed, "verdict": "unattributed", "why": "retry: not run, as it ends its process"}]
     text, red = pmc.render_summary(tmp_path, system="windows")
     flaky_section = text.split("### Flaky (1)")[1]
-    assert red and "its worker crashed (retry: passed)" in text and flaky in flaky_section and crashed not in flaky_section
+    assert red and "its worker crashed (retry: not run, as it ends its process)" in text and flaky in flaky_section and crashed not in flaky_section
 
 
 def test_a_module_that_does_not_collect_again_leaves_the_retry_complete_and_the_other_outcomes_kept(tmp_path):

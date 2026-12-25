@@ -14,11 +14,11 @@
 # A lint finding or a red size test is red without a retry. A red test runs once more (passing
 # then = flaky: reported, never handed over); a red again is bisected over the first-parent merges
 # to the merge that broke it and handed to Ouroboros: a `post-merge-red` issue for that leg's system
-# links the pull request, which gets a comment only if that record failed. A worker crash of the parallel pass
-# (a timeout's kill among them) stays red though the test's retry passes: it is handed to
-# Ouroboros, unbisected since it did not repeat. The serial pass has no workers: a test still
-# running when its session ended (on Windows a timeout ends it) is unfinished, and flaky when its
-# retry passes. The same leg retires settled rows:
+# links the pull request, which gets a comment only if that record failed. A test whose worker crashed (a
+# timeout's kill among them) is red without a retry, in which it would end the answers of the others too: it
+# is handed to Ouroboros, unbisected since it did not repeat, and its pass goes on without it. The serial pass
+# has no workers: a test still running when its session ended (on Windows a timeout ends it) is unfinished,
+# and flaky when its retry passes. The same leg retires settled rows:
 # passes, eligible removals and exact expected failures that ran (not passes). The check never
 # blocks merges, reverts, or runs on a schedule. It uses only this workflow's own GITHUB_TOKEN
 # with the permissions below; see scripts/post_merge_check.py --help and ARCHITECTURE §8.
@@ -222,8 +222,9 @@ jobs:
       # battery inside this limit. A Windows one does not when it is an older machine, so there a wide
       # selection is shared (`windows-part` below) and this step takes over the passes that came to their
       # end, runs the others itself, and with them all that is not shared: Node and the serial pass.
-      # On Windows a test that reaches its limit takes its worker and the rest of the pass with it, and on
-      # the slowest machine sound tests came within a minute of the usual 300 seconds: 900 there.
+      # On Windows a test that reaches its limit takes its worker with it and ends its pass, which goes on
+      # without it after the others; and on the slowest machine sound tests came within a minute of the
+      # usual 300 seconds: 900 there.
       - name: Run the affected tests (contract floor + affected modules and the complete Node lane)
         id: selected
         if: >-
