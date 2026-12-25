@@ -520,8 +520,10 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
     runtime_data.update(body_facts(canonical_root, observed_at=runtime_data["context_captured_at"]))
     runtime_data.update(_task_authority_projection(env, task, owner_rows), **_readers_of(ctx, canonical_root, canonical_readers))
     from ouroboros.chat_references import reply_target
+    from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+    from ouroboros.memory_view import view_role
 
-    _meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    _meta, helper = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}, view_role(task) in DELEGATED_FOCUS_ROLES
     reply = _meta.get("reply_reference")
     target = reply_target(canonical_root, reply)
     if supplementary_messages_out is not None:
@@ -623,7 +625,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             # (shell/writable roots/lane) up front. The lane is the one dispatch
             # resolved; a fallback to the REQUEST would name an unresolved strength.
             try:
-                if str(task.get("delegation_role") or "").strip() == "subagent":
+                if helper:
                     from ouroboros.tool_access import active_tool_profile, summarize_subagent_profile
 
                     runtime_data["capabilities"]["self_profile"] = summarize_subagent_profile(
@@ -646,13 +648,13 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         if scheduled_tasks_digest_out is not None:
             scheduled_tasks_digest_out.update(schedule_digest)
     # Surface running tasks so a busy-chat turn can steer instead of duplicating it.
-    if ctx is not None and _meta.get("delegation_role") != "subagent":  # a helper has no verb that takes a handle
+    if ctx is not None and not helper:  # a helper has no verb that takes a handle
         from ouroboros.owner_citation import opening_address
         from ouroboros.owner_relay import held_owner_messages
         runtime_data["owner_quote_handles"] = list(dict.fromkeys([*held_owner_messages(ctx), *opening_address(ctx)]))
     runtime_data.update(_owner_message_facts(_meta, program_source=target.get("program_source", "")))
     _current_chat = _meta.get("current_chat") if isinstance(_meta.get("current_chat"), dict) else None
-    if not declared:
+    if not helper:  # its own work stands in its assignment and in the notes of its tree
         from ouroboros.live_works import context_present
         runtime_data["live_works_present"] = context_present(env, task)
     if not declared and _current_chat and (_current_chat.get("running_tasks") or _current_chat.get("addressable_root_tasks")):

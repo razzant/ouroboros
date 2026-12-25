@@ -128,6 +128,36 @@ def test_the_new_head_reads_the_present_at_capture_outside_the_cache_prefix(tmp_
     assert "last_line_source" not in present and works["sleeper"]["title"] == focus["text"]
 
 
+def test_a_helpers_head_lists_no_work_of_others_and_keeps_the_notes_of_its_tree(tmp_path, monkeypatch):
+    """The list is for a focus that integrates. A helper, a nanny among them, starts without it, as ``live_roots`` and
+    the late note already refuse it to them, and no later refresh of the section brings it back; what belongs to its
+    work, the notes of its tree, stands. The root beside it lists every other work."""
+    from ouroboros import context, context_sections
+    from ouroboros.task_tree_ledger import tree_ledger_append
+    from tests.test_cache_optimization import _make_env_and_memory
+
+    env, memory = _make_env_and_memory(tmp_path)
+    _fixture(env.drive_root)
+    assert tree_ledger_append("native", "decision", "TREE_NOTE the frame of this tree", task_id="native",
+                              data_root=env.drive_root).startswith("OK")
+    lineage = {"delegation_role": "subagent", "parent_task_id": "native", "root_task_id": "native"}
+    nanny = {"configured_subagent": {"route": {"kind": "agent_session"}}}
+    reads, live = [], context_sections._live_works_if_readable
+    monkeypatch.setattr(context_sections, "_live_works_if_readable", lambda root, **kw: reads.append(root) or live(root, **kw))
+    for facts, foreign in (({}, True), (lineage, False), ({**lineage, **nanny}, False)):
+        task = {"id": "head", "type": "task", "text": "Next request", "metadata": dict(facts), **facts}
+        messages, _ = context.build_llm_messages(env=env, memory=memory, task=task)
+        ctx = SimpleNamespace(task_id="head", drive_root=env.drive_root, task_metadata=dict(facts))
+        for again in (False, True):
+            if again:  # a cold Resume renders the works of now into a section that lists them
+                context_sections.refresh_runtime_for_resume(ctx, messages, None)
+                assert reads.pop() == (env.drive_root if foreign else None), "a helper's return reads no roster"
+            runtime = _runtime(messages)
+            assert ("live_works_present" in runtime) is foreign, (facts, again)
+            assert ("Which version?" in str(messages)) is foreign and ("A moved work" in str(messages)) is foreign
+        assert ("TREE_NOTE the frame of this tree" in str(messages)) is not foreign
+
+
 def test_new_head_discloses_prepared_and_uncertain_intents_without_replaying(tmp_path):
     from ouroboros.promotion_intent import prepare_promotion_intent, claim_promotion_intent, reconcile_promotion_intents
     from ouroboros.server_routing_context import _recent_root_results
