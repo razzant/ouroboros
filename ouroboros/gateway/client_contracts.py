@@ -337,7 +337,7 @@ class _MainMemoryBudgetCounts(TypedDict, total=False):
 
 
 class MainMemoryBudgetResponse(_MainMemoryBudgetCounts, total=False):
-    """``GET /api/settings?main_memory_budget=1`` (§6.6): the read-only compact Main Nano budget.
+    """``GET /api/settings?main_memory_budget=1`` (§6.12): the read-only compact Main Nano budget.
 
     ``reference`` names the verified template/vocabulary family on success. The internal measurement of a
     pending edit adds ``pending`` only on exact in-process measurement; the Settings GET accepts no edits.
