@@ -1035,12 +1035,15 @@ def test_a_refused_tool_exchange_beside_a_skipped_spare_model_is_diagnosed_once(
 
 def test_an_unavailable_pool_keeps_what_was_tried_and_promises_no_cure():
     refusal = {"reason": "unavailable", "reset_at": "2026-12-26T08:00:00Z",
-               "account_rotation": {"stop": "no_alternative"}, "fallbacks_tried": ["a/one", "b/two"]}
+               "account_rotation": {"stop": "pinned_account"}, "fallbacks_tried": ["a/one", "b/two"]}
     hint = loop_transport.provider_recovery_hint(
         {"resource_refusal": refusal, "_last_llm_reset_at": "another attempt's"}, kind="subscription_window_exhausted")
     assert "quota exhaustion was not established" in hint and "waiting cures" not in hint
     assert "a reset time of 2026-12-26T08:00:00Z; availability remains unconfirmed" in hint and "another" not in hint
-    assert "Account rotation stopped (no_alternative)" in hint and "without an answer: a/one, b/two." in hint
+    assert "This route asked no further account: it is pinned to one account." in hint
+    assert "without an answer: a/one, b/two." in hint
+    refusal["account_rotation"] = {"stop": "a_code_without_words"}
+    assert " This route asked no further account. Configured" in loop_transport.provider_recovery_hint({"resource_refusal": refusal})
     # A bare reason says no more, and the record of another refusal lends it nothing.
     for other in ({}, {"resource_refusal": {**refusal, "reason": "quota"}}):
         usage = {"_last_llm_resource_refusal": "unavailable", **other}

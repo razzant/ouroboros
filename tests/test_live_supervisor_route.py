@@ -93,6 +93,20 @@ def test_preparation_fact_uses_text_cognition_before_a_call_host_exists(monkeypa
     assert current_cognitive_route_and_billing(task)[0] == 'openai::room-text'
 
 
+@pytest.mark.parametrize('role, expected', [('consciousness', 'openai::wake-text'), ('main', 'openai::main-text')])
+def test_a_work_reads_its_own_roles_supervisor_before_its_route_is_open(monkeypatch, role, expected):
+    """The line stands in a work's first context, built before its loop: a wake once read Main's model there."""
+    from types import SimpleNamespace
+
+    from ouroboros.subagent_runtime import subagent_supervision_fact_line
+
+    monkeypatch.setenv('OUROBOROS_MODEL', 'openai::main-text')
+    monkeypatch.setenv('OUROBOROS_MODEL_CONSCIOUSNESS', 'openai::wake-text')
+    fact = subagent_supervision_fact_line({}, ctx=SimpleNamespace(task_metadata={'model_role': role}),
+                                          catalog={'rows': [{'route_class': 'Agent session'}]})
+    assert f'a supervising child on {expected}; its calls bill as' in fact
+
+
 def test_call_supervisor_uses_durable_move_before_execution_readmission(tmp_path, monkeypatch):
     from ouroboros.composer_cognition import update_project_model_choice
     from ouroboros.projects_registry import bind_task_to_project, create_project

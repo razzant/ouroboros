@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import inspect
 import json
 import math
 import re
@@ -56,7 +55,6 @@ from ouroboros.usage_accounting import (
     current_physical_attempt_predicate,
     current_usage_scope,
     execute_physical_attempt,
-    execute_physical_attempt_async,
     last_physical_attempt_capture,
 )
 
@@ -104,7 +102,7 @@ def grant_host_repair_send() -> None:
     server's ``none`` with its template switch, ``request_wire_recovery``; a strict template's turn order,
     ``local_role_order``) is the host's send, never one of the caller's, so a one-send rail (verdict extraction, a
     conversion's name) still reaches the server's supported form. The grant is the bound's own, kept on its shared
-    state under its lock: the coroutines that share one bound widen it once between them, not once each."""
+    state under its lock: the calls that share one bound widen it once between them, not once each."""
     from ouroboros.usage_accounting import _PHYSICAL_LIMIT
 
     state = _PHYSICAL_LIMIT.get()
@@ -210,7 +208,6 @@ class ConnectionUnavailable(ProviderPolicyRefusal):
 def recipient_refused(exc: BaseException, *roles: str) -> bool:
     """A typed recipient refusal of this pinned send, on the error or its explicit transport cause."""
     from ouroboros.remote_recipients import SEND_REFUSAL
-    from ouroboros.transport_custody import transport_exception_cause
 
     seen: set[int] = set()
     while isinstance(exc, BaseException) and id(exc) not in seen:
@@ -219,7 +216,7 @@ def recipient_refused(exc: BaseException, *roles: str) -> bool:
             if ((isinstance(exc, ConnectionUnavailable) and exc.reason == "changed")
                     or getattr(exc, "code", "") in ("recipient_unconfirmed", SEND_REFUSAL)):
                 return True
-        exc = transport_exception_cause(exc)
+        exc = exc.__cause__
     return False
 
 
@@ -385,7 +382,7 @@ def plan_reply_reserve_retry(target: Dict[str, Any], sent: Any, error: BaseExcep
 
 
 def reply_reserve_send(target, send, last_candidate, *, enabled=True):
-    """Insert one length-only retry beneath a sync recovery ladder's other actions.
+    """Insert one length-only retry beneath a recovery ladder's other actions.
 
     Each driver owns its mutable candidate dict. It carries the reduced copy up the ladder,
     including on failure; the prepared physical dict from the previous attempt stays intact.
@@ -1080,21 +1077,12 @@ def _wire_surface(target: Dict[str, Any]) -> str:
 
 
 def _finalized_chat_candidate(target, payload, api_surface, *, openrouter_catalog=None):
-    from ouroboros.openrouter_serving_fit import dispatch_tariff_reader
+    from ouroboros.openrouter_serving_fit import dispatch_tariff
 
-    read = dispatch_tariff_reader(target, payload) if openrouter_catalog is None else None
+    if openrouter_catalog is None:
+        openrouter_catalog = dispatch_tariff(target, payload)
     return _finalized_physical_candidate(target, payload, api_surface, fresh_clock=True,
-                                        openrouter_catalog=read() if read else openrouter_catalog, reseal_ordinary_chat=True)
-
-
-async def _finalized_chat_candidate_async(target, payload, api_surface, *, openrouter_catalog=None):
-    from ouroboros._usage_wait import presend_off_loop
-    from ouroboros.openrouter_serving_fit import dispatch_tariff_reader
-
-    read = dispatch_tariff_reader(target, payload) if openrouter_catalog is None else None
-    catalog = await presend_off_loop(read) if read else openrouter_catalog
-    return _finalized_physical_candidate(target, payload, api_surface, fresh_clock=True,
-                                        openrouter_catalog=catalog, reseal_ordinary_chat=True)
+                                        openrouter_catalog=openrouter_catalog, reseal_ordinary_chat=True)
 
 
 def reseal_ordinary_chat_before_reservation(target):
@@ -1102,26 +1090,14 @@ def reseal_ordinary_chat_before_reservation(target):
     from ouroboros.pricing import OrdinaryCatalogReseal
 
     def wrap(send):
-        def reprepare(payload, parameters, handoff):
-            if parameters is not None:
-                target["_raised_openrouter_parameters"] = parameters
-            return send(payload, openrouter_catalog=handoff.rows)
-
-        if inspect.iscoroutinefunction(send):
-            async def run_async(payload):
-                parameters = target.get("_raised_openrouter_parameters")
-                try:
-                    return await send(payload)
-                except OrdinaryCatalogReseal as handoff:
-                    return await reprepare(payload, parameters, handoff)
-            return run_async
-
         def run(payload):
             parameters = target.get("_raised_openrouter_parameters")
             try:
                 return send(payload)
             except OrdinaryCatalogReseal as handoff:
-                return reprepare(payload, parameters, handoff)
+                if parameters is not None:
+                    target["_raised_openrouter_parameters"] = parameters
+                return send(payload, openrouter_catalog=handoff.rows)
         return run
     return wrap
 
@@ -1355,13 +1331,13 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
 
 
 def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any, *, extractor=None) -> Any:
-    """Keep existing two-argument injected executors usable. A send that gave a local engine to a turn the owner
-    awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
-    attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
-    retry, backoff, cooldown or fallback. Never a strict send (``single_physical_send``), a yield the ledger did not
-    settle (``attempt_end_known``: it stays open) or one whose worker's caller left (``caller_left``). A local one
-    notice its server got holds its turn's form on that route (``local_request_pages.reached_form``)."""
-    from ouroboros._usage_wait import caller_left, retry_presend
+    """One accounted send. A send that gave a local engine to a turn the owner awaits (``YieldedToOwnerTurn``, settled
+    with no answer) goes again: the same prepared request as a new physical attempt behind that turn in the model's
+    queue, past the same controls and its admission after a wait, spending no retry, backoff, cooldown or fallback.
+    Never a strict send (``single_physical_send``) or a yield the ledger did not settle (``attempt_end_known``: it
+    stays open). A local one notice its server got holds its turn's form on that route
+    (``local_request_pages.reached_form``)."""
+    from ouroboros._usage_wait import retry_presend
     from ouroboros.local_request_pages import reached_form
     sent, prepared = _deadline_checked_send(send, before_dispatch)
     while True:
@@ -1369,29 +1345,8 @@ def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any,
         retry_presend(require_physical_dispatch_window, check=False)
         with reached_form(request):
             try:
-                if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
-                    return execute_physical_attempt(request, sent)
                 return execute_physical_attempt(request, sent, before_dispatch=prepared,
                                                 **({"extractor": extractor} if extractor is not None else {}))
-            except YieldedToOwnerTurn as yielded:
-                capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
-                if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():
-                    raise
-
-
-async def _execute_candidate_async(request: AttemptRequest, send: Any, before_dispatch: Any) -> Any:
-    """``_execute_candidate`` for an async sender, the same repeat of a yielded send and the same form note."""
-    from ouroboros._usage_wait import presend_off_loop, retry_presend
-    from ouroboros.local_request_pages import reached_form
-    sent, prepared = _deadline_checked_send(send, before_dispatch)
-    while True:
-        adopt_physical_attempt_capture(None)
-        await presend_off_loop(retry_presend, require_physical_dispatch_window, check=False)
-        with reached_form(request):
-            try:
-                if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
-                    return await execute_physical_attempt_async(request, sent)
-                return await execute_physical_attempt_async(request, sent, before_dispatch=prepared)
             except YieldedToOwnerTurn as yielded:
                 capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
                 if single_physical_send_active() or not attempt_end_known(capture, yielded):

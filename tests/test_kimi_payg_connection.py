@@ -259,8 +259,6 @@ STUDIO_ROUTE = 'openai-compatible@studio::k3.1-pro'
 def _publish_studio_wait(monkeypatch, root, saved_key, *, billing=False, local=False, task_id='studio-work'):
     """Capture the actual wait event and its saved resolution without sending anything."""
     from queue import Queue
-    from threading import Event
-
     from ouroboros.llm_attempt import ConnectionUnavailable
     from ouroboros.model_wait import ModelWaitInterrupted, task_model_wait_scope
     from ouroboros.route_health import API_KEY_BILLING
@@ -280,13 +278,14 @@ def _publish_studio_wait(monkeypatch, root, saved_key, *, billing=False, local=F
             resolve_target(STUDIO_ROUTE, doc)
         error = unavailable.value
     write_task_result(root, task_id, 'running', chat_id=1, root_task_id=task_id)
-    publications, cancel = Queue(), Event()
-    cancel.set()  # One waiting event, then normal resolution; no poll, sleep, thread or dispatch.
+    publications = Queue()
     with task_model_wait_scope(task={'id': task_id, 'chat_id': 1}, drive_root=root,
                                event_queue=publications, worker_slot_held=False) as wait:
         with pytest.raises(ModelWaitInterrupted) as stopped:
-            wait.wait(None, error, {'model': STUDIO_ROUTE, 'model_role': 'main', 'use_local': local}, cancel)
-        assert stopped.value.control_reason == 'caller_cancelled'
+            wait.wait(None, error, {'model': STUDIO_ROUTE, 'model_role': 'main', 'use_local': local,
+                                    # One waiting event, then normal resolution; no poll, sleep, thread or dispatch.
+                                    'model_poll_control': lambda: 'cancelled'})
+        assert stopped.value.control_reason == 'cancelled'
         waiting, resolved = [event for event in publications.queue if event['type'] == 'task_model_wait']
         saved = wait.read_rows()[waiting['wait_id']]
     assert (waiting['state'], resolved['state'], saved['state']) == ('waiting', 'resolved', 'resolved')

@@ -85,13 +85,13 @@ def scenario(tmp_path, monkeypatch):
 
         wait = model_wait.TaskModelWait.wait
 
-        def choose(owner, llm, error, values, caller_cancel=None, *, after_fallback_walk=False):
+        def choose(owner, llm, error, values, *, after_fallback_walk=False):
             if on_wait is None and not real_wait:
                 pytest.fail("an ordinary reply or unrelated failure opened a key wait")
             waits.append((model_wait.model_wait_reason(error, caller_reason=False), values["model"],
                           values["model_role"], error.physical_attempt_capture.attempt_id, after_fallback_walk, len(sent)))
             if real_wait:
-                return wait(owner, llm, error, values, caller_cancel, after_fallback_walk=after_fallback_walk)
+                return wait(owner, llm, error, values, after_fallback_walk=after_fallback_walk)
             return on_wait(owner, values)
 
         _socket_wire(monkeypatch, from_provider)
