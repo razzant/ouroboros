@@ -338,8 +338,9 @@ class PanicIngress:
     def invalidate_owner(self) -> None:
         self._owner = [False, None]
 
-    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool:
-        """``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
+    def request(self, text: str, *, source="web", user_id=0, chat_id=0, evidence=None, data_dir=None) -> bool | None:
+        """Whether the stop runs; None for a phone while who the owner is is not known: the same press can come again.
+        ``data_dir``: the door's data folder, whose publication it confirms (default: this door's). The stop is
         bound to this door's own folder; a press for another one takes that folder to it (``stop(folder)``), so its
         input, its stop and its controls keep one (#5015)."""
         if self._stop is None or read_command(text).name != "/panic":
@@ -349,8 +350,10 @@ class PanicIngress:
         pair = self._owner[1]
         if source != "web":
             positive = type(user_id) is int and type(chat_id) is int and user_id > 0 and chat_id > 0
-            if pair is None or not positive or (pair is not _EXTERNAL_OWNER_FREE and pair != (user_id, chat_id)):
+            if not positive or pair not in (None, _EXTERNAL_OWNER_FREE, (user_id, chat_id)):
                 return False
+            if pair is None:
+                return None
         global _restart_stop_requested
         # Claim termination before the callback is scheduled: the restart
         # watcher must leave Panic time to persist its stop even if it runs first.
@@ -401,23 +404,30 @@ def _stop_or_exit(stop, root: pathlib.Path | None) -> None:
 
 
 def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,
-                  source="web", user_id=0, chat_id=0, data_dir=None) -> bool:
-    """Accept an emergency through its owner, never ordinary command admission.
+                  source="web", user_id=0, chat_id=0, data_dir=None) -> bool | None:
+    """Accept an emergency through its owner, never ordinary command admission. None: ``PanicIngress.request``.
 
-    Only authenticated web ingress may use the startup callback. External
-    senders need the bridge's positively bound owner pair even during startup,
-    or a slot the door observed positively free (``PanicIngress``).
+    External senders need the bridge's positively bound owner pair, or a slot the
+    door observed positively free (``PanicIngress``). Before the chat opens the
+    startup callback serves both; for an external sender it reads the pair once.
     ``data_dir``: the door's data folder, whose publication it confirms (the bridge's door's and the startup
     callback's); either stop takes it too, so its own writes and drain stay there (#5015).
     """
     panic = getattr(bridge, "panic", None)
     identity = {"source": source, "user_id": user_id, "chat_id": chat_id}
-    if panic is not None and panic.request(text, evidence=evidence, data_dir=data_dir, **identity):
-        return True
-    if source != "web" or not callable(startup_owner_command):
-        return False
+    stops = None if panic is None else panic.request(text, evidence=evidence, data_dir=data_dir, **identity)
+    if stops or (source != "web" and panic is not None) or not callable(startup_owner_command):
+        return stops
     action = startup_owner_command(text, send_kwargs={"broadcast": False}, data_dir=data_dir)
-    return action is not None and PanicIngress(action, data_dir).request(text, evidence=evidence)
+    if action is None:
+        return False
+    door = PanicIngress(action, data_dir)
+    if source != "web":
+        with contextlib.suppress(Exception):  # an unreadable pair stays unknown, and this door refuses
+            from supervisor.state import read_state
+
+            door.observe_owner(read_state(data_dir).projection())
+    return door.request(text, evidence=evidence, **identity)
 
 
 def restart_arguments(environ) -> tuple[str, ...]:
