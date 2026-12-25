@@ -110,21 +110,6 @@ def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
             **_or_provider_value(connection_routing)}
 
 
-def sent_openrouter_routing(target: Mapping[str, Any], messages: Optional[list], **composition: Any) -> Dict[str, Any]:
-    """``openrouter_chat_routing`` for a request about to leave. Where nobody could read what is saved for its route it
-    does not leave: my human may have said where it must never go. Refused unsent and on this route alone
-    (``llm_attempt.RoutingRefusal``), so a fallback through another provider still answers."""
-    from ouroboros.llm_attempt import ROUTING_REFUSED, RoutingRefusal
-    from ouroboros.serving_preferences import UNREADABLE
-
-    routing = openrouter_chat_routing(target, messages, **composition)
-    composed = target.get("_routing_provenance") or {}
-    if composed.get("_drop_code") == UNREADABLE:
-        model = str(target.get("usage_model") or target.get("resolved_model") or "").strip() or "This model"
-        raise RoutingRefusal(ROUTING_REFUSED, f"{model} was not asked. {composed['_drop_message']}")
-    return routing
-
-
 def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list], *, drive_root: Any = None,
                             tools: Any = None, reply_tokens: int = 0, parameters: frozenset = frozenset(),
                             mind: bool = True, processing_mode: Optional[str] = None, input_counts=None,

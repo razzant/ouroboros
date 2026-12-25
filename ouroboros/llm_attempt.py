@@ -228,7 +228,7 @@ ROUTING_REFUSED = "model_routing_refused"  # the routing rules refuse this route
 
 class RoutingRefusal(ProviderPolicyRefusal, ProviderNotDispatched):
     """A send the routing rules of its work do not admit (``route_rules.lead_send``), or whose saved provider
-    preferences could not be read (``llm_route_options.sent_openrouter_routing``), refused before any provider is
+    preferences could not be read (``sent_openrouter_routing``), refused before any provider is
     asked ($0). ``code``: ``ROUTING_WITHHELD`` when a recipient they need is unconfirmed, they are unreadable, or the
     consent the lead they chose stood on is gone (the host's veto: no other model is asked), else ``ROUTING_REFUSED``
     (this route alone); ``presend_guidance`` is what my human reads. A server engine states the same codes on its own
@@ -237,6 +237,21 @@ class RoutingRefusal(ProviderPolicyRefusal, ProviderNotDispatched):
     def __init__(self, code: str, words: str) -> None:
         super().__init__(f"{code}: {words}")
         self.code, self.presend_guidance = code, words
+
+
+def sent_openrouter_routing(target: Dict[str, Any], messages: Optional[list], **composition: Any) -> Dict[str, Any]:
+    """``llm_route_options.openrouter_chat_routing`` for a request about to leave. Where nobody could read what is saved for
+    its route it does not leave: my human may have said where it must never go. Refused unsent and on this route alone, so a
+    fallback through another provider still answers."""
+    from ouroboros.llm_route_options import openrouter_chat_routing
+    from ouroboros.serving_preferences import UNREADABLE
+
+    routing = openrouter_chat_routing(target, messages, **composition)
+    composed = target.get("_routing_provenance") or {}
+    if composed.get("_drop_code") == UNREADABLE:
+        model = str(target.get("usage_model") or target.get("resolved_model") or "").strip() or "This model"
+        raise RoutingRefusal(ROUTING_REFUSED, f"{model} was not asked. {composed['_drop_message']}")
+    return routing
 
 
 def _is_provider_policy_refusal(exc: BaseException) -> bool:
@@ -974,7 +989,6 @@ def _finalized_physical_candidate(
     if (parameters := target.pop("_raised_openrouter_parameters", None)) is not None:
         from functools import cache
         from ouroboros.llm_helper_window import wire_input_counts
-        from ouroboros.llm_route_options import sent_openrouter_routing
         from ouroboros.openrouter_attribution import seal_openrouter_session_id
         from ouroboros.openrouter_serving_fit import request_parameters
         from ouroboros.pricing import _read_endpoint_catalog

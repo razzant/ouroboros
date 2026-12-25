@@ -529,7 +529,7 @@ def test_a_running_process_does_not_go_by_a_choice_it_sees_replaced(isolated_roo
     """Unchanged, the file is not opened again. Changed and not read, an earlier permission is no answer: my human may
     have just forbidden it. The next read that succeeds serves the new choice."""
     from ouroboros.llm_attempt import RoutingRefusal
-    from ouroboros.llm_route_options import sent_openrouter_routing
+    from ouroboros.llm_attempt import sent_openrouter_routing
 
     path, opened = sp.preferences_path(isolated_root), Path.read_text
     say = lambda zdr: sp.save_serving_preference(SAID, {"zdr": zdr}, by="owner_words", owner_words="my words",  # noqa: E731
@@ -585,7 +585,7 @@ def test_a_row_this_version_cannot_use_is_kept_and_holds_only_its_own_route(isol
     """What a later version may write under the same schema, or a hand edit: this one serves the rest and carries that
     row along. An option it does not know is a wish it cannot keep, so the route does not go out without it."""
     from ouroboros.llm_attempt import RoutingRefusal
-    from ouroboros.llm_route_options import sent_openrouter_routing
+    from ouroboros.llm_attempt import sent_openrouter_routing
 
     path = sp.preferences_path(isolated_root)
     path.parent.mkdir(parents=True, exist_ok=True)
