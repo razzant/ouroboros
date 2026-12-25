@@ -62,7 +62,7 @@ export const HOST_NOTICE_PREFIXES = new Map(Object.entries({
     processing_preference_retired_notice: ['⚙️ Global Processing (', '⚙️ Environment variable '],
     budget_notice: ['🚫 Model budget reached. '],
     runtime_liveness_notice: ['⚠️ A chat turn looks wedged '],
-    initialization_notice: ['⚠️ Ouroboros could not confirm that this message was saved ', '⚠️ The data store is still being prepared ',
+    initialization_notice: ['⚠️ Ouroboros could not confirm that this ', '⚠️ The data store is still being prepared ',
         '⚠️ Startup failed before the chat could accept messages', '⚠️ The chat is not accepting messages right now',
         '⚠️ Your message was not saved: '],
     worker_failure: ['❌ Task failed after '],

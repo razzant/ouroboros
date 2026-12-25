@@ -481,7 +481,8 @@ async def _dispatch_extension_message(
 # browser projects them. The receive loop never touches language settings or memory: even a passive read can
 # block on disk before the next /panic. The warning marks stay in the original content for older readers.
 WS_NOTICE_TEMPLATES = {
-    "ws_unconfirmed": "Ouroboros could not confirm that this message was saved ({cause}). Send again does not double it.",
+    "ws_unconfirmed": "Ouroboros could not confirm that this message was saved ({cause}). Sending it again will not double it.",
+    "ws_unconfirmed_command": "Ouroboros could not confirm that this command was accepted ({cause}).",
     "ws_store_busy": "Your message was not saved: the dialogue store is busy. Please send it again.",
     "ws_quote_unavailable": "The quoted message is unavailable. Retry or clear the quote.",
     "ws_quote_not_authored": "This message has no text you can quote. Clear the quote or select another passage.",
@@ -515,14 +516,16 @@ def _initialization_notice(client_message_id: str = "", chat_id: int = 1, *, kin
     return json.dumps(row)
 
 
-def _unconfirmed(exc: BaseException) -> dict[str, Any]:
+def _unconfirmed(exc: BaseException, client_message_id: str) -> dict[str, Any]:
     """The words of a failure that has no name of its own (a full disk, a damaged store, a broken change): the log
-    keeps it whole, the sender reads its root cause, never a path or a value."""
-    _LIFECYCLE_LOG.log(log, logging.ERROR, "A chat message was not confirmed as saved", exc_info=exc)
+    keeps it whole, the sender reads its root cause, never a path or a value. A repeat joins the first one by the
+    message's id; a control's command has none, so nothing is promised of its repeat."""
+    _LIFECYCLE_LOG.log(log, logging.ERROR, "A chat message or command was not confirmed", exc_info=exc)
     while exc.__cause__ is not None:
         exc = exc.__cause__
     cause = getattr(exc, "strerror", None) or (str(exc) if isinstance(exc, sqlite3.Error) else type(exc).__name__)
-    text, said = host_notice.phrase("ws_unconfirmed", WS_NOTICE_TEMPLATES["ws_unconfirmed"], cause=cause)
+    kind = "ws_unconfirmed" if client_message_id else "ws_unconfirmed_command"
+    text, said = host_notice.phrase(kind, WS_NOTICE_TEMPLATES[kind], cause=cause)
     return {"reason": "⚠️ " + text, "said": said}
 
 
@@ -579,7 +582,7 @@ async def _accept_chat_after(websocket: WebSocket, previous: asyncio.Task | None
         elif isinstance(exc, _RoomWordLapsed):
             kind = "ws_room_word_lapsed"
             code = exc.reason_code
-        words = {"kind": kind, "reason": reason, "said": said} if kind or reason else _unconfirmed(exc)
+        words = {"kind": kind, "reason": reason, "said": said} if kind or reason else _unconfirmed(exc, client_message_id)
         try:
             await websocket.send_text(_initialization_notice(client_message_id, chat_id, reason_code=code, **words))
         except Exception:
@@ -798,9 +801,11 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                             websocket, accepting, accept, send_kwargs["client_message_id"], thread_id))
                     else:
                         bridge.ui_send(payload, **send_kwargs)
+                except WebSocketDisconnect:
+                    raise
                 except Exception as exc:
-                    await websocket.send_text(_initialization_notice(str(msg.get("client_message_id") or ""), thread_id,
-                                                                     **_unconfirmed(exc)))
+                    message_id = str(msg.get("client_message_id") or "") if msg_type == "chat" else ""
+                    await websocket.send_text(_initialization_notice(message_id, thread_id, **_unconfirmed(exc, message_id)))
     except WebSocketDisconnect as exc:
         close_code, close_reason = (exc.code if type(exc.code) is int else None), exc.reason
     except Exception as exc:

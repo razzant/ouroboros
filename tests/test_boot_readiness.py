@@ -893,14 +893,18 @@ def test_a_message_that_was_not_confirmed_says_why(failure, caplog):
         raise RuntimeError("canonical message acceptance could not be persisted") from cause
 
     asyncio.run(ws._accept_chat_after(Socket(), None, accept, client_message_id="cm-1", chat_id=3))
-    [frame] = sent
+    asyncio.run(ws._accept_chat_after(Socket(), None, accept))  # a control's command: it has no id a repeat could join
+    frame, command = sent
+    if failure != "busy":
+        assert ("will not double" in frame["content"], "double" in command["content"]) == (True, False)
+        assert command["notice"]["code"] == "ws_unconfirmed_command" and said in command["content"]
     assert frame["client_message_id"] == "cm-1" and frame["system_type"] == "initialization_notice"
     assert frame["notice"]["code"] == ("ws_store_busy" if failure == "busy" else "ws_unconfirmed")
     assert said in frame["content"] and "initializing" not in frame["content"] and "private" not in _json.dumps(frame)
     if (writer := ws._LIFECYCLE_LOG.thread) is not None:
         writer.join(10)
-    logged = [row for row in caplog.records if "not confirmed as saved" in row.getMessage()]
-    assert [bool(row.exc_text or row.exc_info) for row in logged] == ([] if failure == "busy" else [True])
+    logged = [row for row in caplog.records if "was not confirmed" in row.getMessage()]
+    assert [bool(row.exc_text or row.exc_info) for row in logged] == ([] if failure == "busy" else [True, True])
 
 
 # --- the event bus's head start overlaps registration, never recovery ----------------------------
