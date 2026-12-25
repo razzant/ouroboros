@@ -332,7 +332,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         return _refused(ctx, "hides_untold", HIDES_UNTOLD, untold=hidden)
     taken, standing, quotes, fact = coverage.owner_words(
         root, author, lineage, sorted_rows[coverage.READ] + sorted_rows[coverage.GIST], quotes=quotes, told=told,
-        held=[found["id"] for found in held_records], unread=sorted_rows[coverage.UNREAD], finished=sorted_rows[coverage.SETTLED])
+        held=[found["id"] for found in held_records], unread=sorted_rows[coverage.UNREAD])
     for room, entries in _by_room(taken).items():
         rooms_out[room] = [entry[0]["row_sha256"] for entry in entries] + rooms_out.get(room, [])
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however

@@ -280,17 +280,16 @@ def _finish_lead(root: bool) -> str:
     return "\n\n".join(filter(None, (
         "Ends this work. An ordinary reply needs no tool: plain text without a call finishes. "
         f"A {'visible ' if root else ''}finish or stop carries exactly one of answer, the complete reply, or "
-        "answer_sha256, a reply the host keeps; a stop also needs rationale. "
+        "answer_sha256, a reply the host keeps. "
         + ("Neither summary nor words beside the call are the answer. Where nobody is owed words, silent=true sends "
-           "no reply: my own wake, or my live message already answered and a second reply would repeat it."
+           "no reply."
            if root else "Words beside the call are not the answer."),
         GIST_RULE if root else "",
         "finish: nothing of this work is left for me. stop: a step is still open and a deadline, the budget or the round "
-        "limit ends my turn; the work then stands as unfinished, with my rationale. A full window is not such a limit: "
+        "limit ends my turn; the work then stands as unfinished. A full window is not such a limit: "
         "older steps fold, and after a real size refusal the host tries to renew this work's view."
-        + (" Only a root's stop can be continued, by my human's Continue or continue_task, and not once its deadline or "
-           "money limit is reached; a finish or a plain final reply cannot, even when its text calls it partial."
-           if root else ""),
+        + (" Only a root's stop can be continued (Continue, continue_task), and not once its deadline or "
+           "money limit is reached; a finish or a plain reply cannot, even if its text calls it partial." if root else ""),
         "Ending closes the browser, task-session connections and unkept services. "
         + ("If this work needs my human's answer to go on, a live root waits for it with "
            "escalate(wait_for_answer=true) instead of ending. " if root else "")
@@ -317,7 +316,7 @@ def _finish_task_entry() -> ToolEntry:
                 "While a review of this result still runs: wait (the default) holds the finish for its verdict; "
                 "finish, where offered, delivers now, shown as Done with warnings, and the late verdict is kept for "
                 "me. A stop waits for nothing: review_change(review_reference=..., read=true) first hears "
-                "those still running in this process, sending nothing; after a restart, what is recorded.")},
+                "those still running in this process and sends nothing; after a restart it returns what is recorded.")},
             "swarm_comparison": {"type": "string", "description": "What helpers changed against working alone."},
             "silent": {"type": "boolean", "default": False, "description": (
                 "With finish: any answer stays my internal note. Only for a wake, a scheduled root without a place, a "
@@ -326,9 +325,8 @@ def _finish_task_entry() -> ToolEntry:
                 "owes an answer.")},
             "summary": {"type": "string", "default": "", "description": "The gist, as said above."},
             "told": {"type": "array", "items": {"type": "string"}, "description": (
-                "My human's messages from owner_quote_handles, by the #… ending each, that the gist settles: all asked "
-                "done, or dropped and why. Telling this work takes them. Unnamed, one stays open: a part left, "
-                "unknown, passed on, a rule still binding.")},
+                "My human's messages (owner_quote_handles, by the #… ending each) that the gist settles: all asked done, or "
+                "dropped and why. Unnamed, one stays open: partly left, unknown, passed on, a rule still binding.")},
             "about_work": {"type": "string", "description": (
                 "In my human's own turn: the exact id of the task it started or told that this final is about, so that a "
                 "Reply reaches it.")},

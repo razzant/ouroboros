@@ -1433,6 +1433,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
     native ``finish_task`` call or its serialized text and executes nothing (DEVELOPMENT "Forced
     resolution is pure"). The argument names are the handler's own signature."""
     from ouroboros.consciousness_authority import is_focus_wake, is_own_clock_wake
+    from ouroboros.delivery_facts import settled
     from ouroboros.dialogue_provenance import presence_caller_binding
     from ouroboros.place_reply import carrier_now
     from ouroboros.task_results import resolve_ctx_lineage
@@ -1500,7 +1501,7 @@ def completion_request(ctx: ToolContext | None, arguments: object) -> tuple[dict
         "pending_review": arguments.get("pending_review"), "wake_silent": bool(silent) or None,
         "wake_summary": (not ignored and summary) or None, "fold_read": True if fold_read and not ignored else None,
         "swarm_comparison": arguments.get("swarm_comparison"), "ignored": ignored or None,
-        "about_work_task_id": work or None, "told": (summary and not ignored and arguments.get("told")) or None,
+        "about_work_task_id": work or None, "told": (summary and not ignored and settled(ctx, arguments.get("told"))["told"]) or None,
     }, allow_empty=bool(silent), had_summary=bool(summary))
 
 

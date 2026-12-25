@@ -208,13 +208,18 @@ def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | Non
 SETTLED = "settled_messages"  # usage key: what a finish says became of my human's messages it held (``settled``)
 
 
-def settled(held: Any, names: Any) -> Dict[str, List[str]]:
-    """My human's messages a finishing run held, by the ``#…`` that ends each address: ``told``, those its author named
-    as settled (``finish_task(told=…)``), and ``left``, the others. Only a held message can be named; anything else in
-    ``names`` closes nothing, and never holds the finish."""
-    codes = ["#" + str(address).rpartition("#")[2] for address in (held if isinstance(held, dict) else ())]
-    said = {"#" + str(name).strip().rpartition("#")[2] for name in (names if isinstance(names, (list, tuple)) else ())}
-    return {"told": [code for code in codes if code in said], "left": [code for code in codes if code not in said]}
+def settled(ctx: Any, names: Any) -> Dict[str, List[str]]:
+    """My human's messages this run holds (``owner_quote_handles``), by the ``#…`` that ends each address: ``told``, those
+    its author named as settled (``finish_task(told=…)``, by that code or the whole address), and ``left``, the others.
+    Anything else in ``names`` closes nothing, and never holds the finish."""
+    from ouroboros.owner_citation import opening_address
+
+    held = getattr(ctx, "_held_owner_messages", None)
+    codes = {address: "#" + address.rpartition("#")[2] for address in (
+        *(held if isinstance(held, dict) else ()), *(opening_address(ctx) if ctx is not None else ()))}
+    said = {str(name).strip() for name in (names if isinstance(names, (list, tuple)) else ())}
+    told = {code for address, code in codes.items() if said & {address, code}}
+    return {"told": sorted(told), "left": sorted(set(codes.values()) - told)}
 
 
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
@@ -229,7 +234,7 @@ def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
             usage[key] = value
     usage.pop(SETTLED, None)
     if selected.get("wake_summary"):
-        usage[SETTLED] = settled(getattr(tool_ctx, "_held_owner_messages", None), selected.get("told"))
+        usage[SETTLED] = settled(tool_ctx, selected.get("told"))
         usage.pop("wake_summary_own", None)
         if (by := written_by(tool_ctx, selected, "summary")) is not None:
             usage["wake_summary_own"] = by

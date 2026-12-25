@@ -115,7 +115,6 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
 
 
 READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
-SETTLED = "settled"  # beside those groups: ``settled``'s codes, for ``owner_words``
 UNREAD_LEFT, RUNNING_LEFT = "not shown to this writer whole or read", "running work"
 _ReaderRow = TypeVar("_ReaderRow")
 _Placed = Tuple[Any, Tuple[Any, Any, int]]  # (room, (address, row, stream position))
@@ -152,7 +151,7 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
         root, record, author, placed, lineage, opening,
         selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None)
     free, *words = owner_words(root, author, lineage, groups[READ] + groups[GIST], quotes=quotes, told=told,
-                               unread=groups[UNREAD], finished=groups[SETTLED])
+                               unread=groups[UNREAD])
     taken, gist = ({id(entry) for _room, entry in items} for items in (free, groups[GIST]))
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
     busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
@@ -214,10 +213,9 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
       (``opening``: row digests);
     - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
       stands in a view only as its task's line, a reply of mine the gist is established for, or a message of my human's
-      that finish named settled. Never a row read, nor one another attempt of that work wrote (a Retry): that gist does
-      not tell it;
-    - ``unread``: the rest, every other human row of such a work among them.
-    Beside them ``settled``: what the works told here named in their own finish, for ``owner_words``."""
+      that this very finish named (``settled``). Never a row read, nor one another attempt of that work wrote (a Retry):
+      that gist does not tell it;
+    - ``unread``: the rest, every other human row of such a work among them."""
     from ouroboros.dialogue_provenance import row_class
     from ouroboros.memory_inventory import membership_facts, row_meta, rooms_of_row
     from ouroboros.project_completion_facts import recorded_attempt
@@ -226,8 +224,6 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
     entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
     busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
     gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
-    shown = {str(task): int(gist["pos"]) for task, gist in gists.items()}
-    named = settled(root, shown) if shown else set()
     projects, facts = _project_chats(root), cache(lambda: membership_facts(root))
     for room, entry in entries:
         address, row, pos = entry
@@ -245,39 +241,37 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
                                    and pos in (told.get("replies") or {}).get(room, ())):
             name = GIST
-        elif named and message_code(address) in named:
-            name = GIST
         else:
             name = UNREAD
         out[name].append((room, entry))
-    ends = {**endings(entries), **shown}
-    out[SETTLED] = named if ends == shown else settled(root, ends)
+    his = [each for each in out[UNREAD] if whose(each[1][1], each[1][2], lineage or {}) == "his"] if gists else []
+    named = settled(root, (entry for _room, entry in his)) if his else {}
+    if told_there := {id(entry) for _room, entry in his if (by := named.get(message_code(entry[0]))) is not None
+                      and by[0] in gists and gists[by[0]].get("finish_attempt", by[1]) == by[1]}:
+        out[GIST] += [each for each in out[UNREAD] if id(each[1]) in told_there]
+        out[UNREAD] = [each for each in out[UNREAD] if id(each[1]) not in told_there]
     return out
 
 
 def message_code(address: Any) -> str:
     """The ``#…`` that ends a row's address, as ``told`` takes it."""
-    return "#" + format_address(address).rpartition("#")[2]
+    return "#" + (address if isinstance(address, str) else format_address(address)).rpartition("#")[2]
 
 
-def settled(root: Any, ends: Mapping[str, int]) -> set:
-    """My human's messages that finished works named settled in their own finish (``finish_task(told=…)``), by the ``#…``
-    that ends each address: named there is named (owner, 22 Dec 2026), so whoever tells such a work takes them with it.
-    ``ends``: each work's ending and its position. The later ending decides: one that held a message and did not name it
-    leaves it open, whatever an earlier one said."""
-    from ouroboros.memory_reading import reply_marks
+def settled(root: Any, messages: Iterable[Tuple[Any, Any, int]]) -> Dict[str, Tuple[str, Any]]:
+    """Of my human's ``messages``, those that a finish of mine named (``finish_task(told=…)``), by ``message_code``, each with
+    that work and its attempt. The last ending that held a message decides, wherever it stands: a later work that held it
+    and left it unnamed keeps it open. One read of the endings after the earliest message."""
+    from ouroboros.memory_inventory import terminal_rows
 
-    marks, named = reply_marks(root, ends), set()
-    for task in sorted(ends, key=lambda each: ends[each]):
-        mark = marks.get(task) or {}
-        named.difference_update(mark.get("left") or ())
-        named.update(mark.get("told") or ())
-    return named
-
-
-def endings(entries: Iterable[_Placed]) -> Dict[str, int]:
-    """The works whose closing gist stands among ``entries``, a Project's in Main included, each with its position."""
-    return {str(row["task_id"]): pos for _room, (_address, row, pos) in entries if row.get("task_id") and row.get("wake_summary")}
+    wanted = {message_code(address): pos for address, _row, pos in messages}
+    found: Dict[str, Optional[Tuple[str, Any]]] = {}
+    for _address, meta, _pos, _status in terminal_rows(root, after_pos=min(wanted.values()) - 1) if wanted else ():
+        mark = meta.get("read_spans")
+        if isinstance(mark, Mapping):  # a Project's copy in Main carries none: one ending counts once
+            found.update(dict.fromkeys(wanted.keys() & set(mark.get("left") or ())))
+            found.update(dict.fromkeys(wanted.keys() & set(mark.get("told") or ()), (str(meta.get("task_id")), meta.get("finish_attempt"))))
+    return {code: by for code, by in found.items() if by is not None}
 
 
 def knows(record: Mapping[str, Any], author: Mapping[str, Any], found: Mapping[str, Any]) -> bool:
@@ -388,12 +382,11 @@ def judged(root: Any, quote: Any) -> Tuple[str, Any, Optional[str]]:
 
 def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[str, Any]], entries: Iterable[_Placed] = (),
                 *, quotes: Iterable[Any] = (), told: Iterable[Any] = (), held: Iterable[str] = (),
-                unread: Iterable[_Placed] = (), finished: Iterable[str] = ()
-                ) -> Tuple[List[_Placed], List[_Placed], List[Any], Dict[str, Any]]:
+                unread: Iterable[_Placed] = ()) -> Tuple[List[_Placed], List[_Placed], List[Any], Dict[str, Any]]:
     """``(taken, standing, quotes, fact)``: every writer's one filter behind its read floor (owner, 22 Dec 2026). A
-    record takes a message of my human's only when its quote holds it whole (stored as the row spells it), or it is named
-    by its address or the ``#…`` that ends it: in ``told`` by my own call, or in ``finished``, by me at the end of the
-    work told here (``settled``), whoever tells that work; ``standing``: the others open now. A helper names none. The records in ``held`` leave the view with this write: my human's whole quotes in view there stay beside it by
+    record takes a message of my human's only when its quote holds it whole (stored as the row spells it) or I named it by
+    its address or the ``#…`` that ends it: my own call in ``told``, or my finish of the work that held it (``settled``),
+    whoever writes the record; ``standing``: the others open now. A helper names none. The records in ``held`` leave the view with this write: my human's whole quotes in view there stay beside it by
     reference (``kept``) unless quoted or named again; ``partial``: messages open nowhere whose last quote held a part."""
     def codes(addresses: Iterable[str]) -> set:
         return {code for address in addresses for code in (address, "#" + address.rpartition("#")[2])}
@@ -425,7 +418,10 @@ def owner_words(root: Any, author: Mapping[str, Any], lineage: Optional[Mapping[
              and any(there[1] == each[1] and there[3] is not None for there in shown(over))]  # under another record: what that shows whole
     whole = {address for _quote, address, _entry, words in said if words is not None}
     named = {address for address in (*(each[0] for each in his), *(each[1] for each in below))
-             if (mine and codes([address]).intersection(names)) or codes([address]).intersection(finished)}
+             if mine and codes([address]).intersection(names)}
+    if ask := [entry for address, _room, entry in his if address not in whole | named]:
+        done = settled(root, ask)
+        named |= {format_address(entry[0]) for entry in ask if message_code(entry[0]) in done}
     kept = {address: ref for ref, address, _entry, words in below if words is not None and address not in whole | named}
     parts = {address: entry for _ref, address, entry, _words in below if address not in whole | named | set(kept)}
     seen = open_words(root, ((None, entry) for entry in parts.values() if entry), lineage) if parts else ()

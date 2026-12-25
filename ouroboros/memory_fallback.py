@@ -50,7 +50,7 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
 from ouroboros.dialogue_provenance import (memory_row_header, program_source, recorded_finality, render_memory_row,
                                            render_row_text, row_class)
-from ouroboros.memory_coverage import endings, open_words, owner_words, settled, whose
+from ouroboros.memory_coverage import message_code, open_words, owner_words, settled, whose
 from ouroboros.memory_floor import crowded_by_memory
 from ouroboros.memory_inventory import VIEW_TRACE_KEY, OpenSegment, ShortageFact, shortage_from_trace
 from ouroboros.memory_view_account import kept_quotes
@@ -621,7 +621,9 @@ def _page_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
         return None
     positions = {entry[0]["row_sha256"]: entry[2] for entry in segment.rows}
     every, lineage = _rows(root, read["rows"], positions), row_lineage(root)
-    his = {id(entry) for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage, every=True)}
+    his = [entry for _room, entry in open_words(root, ((unit.room_id, item.entry) for item in every), lineage, every=True)]
+    done = settled(root, his)  # one a finish of mine named is told like any other row
+    his = {id(entry) for entry in his if message_code(entry[0]) not in done}
     items = [item for item in every if id(item.entry) not in his]  # an old period's rows, before the frontier, go as they did
     owners = _owner_words(root, items)
     tail = ""
@@ -783,8 +785,7 @@ def _publish(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, draf
                                   author=author, expected_sequence=unit.head_sequence, quotes=quotes,
                                   metadata=metadata, host_stamp=draft.stamp, quote_resolver=resolver)
     *_facts, rows = _expand(root, unit.room_id, lineage, from_addr=unit.segment.from_addr, to_addr=draft.fitted_to)
-    placed = [(unit.room_id, entry) for entry in rows]
-    taken, _standing, _quotes, told = owner_words(root, author, lineage, placed, finished=settled(root, endings(placed)))
+    taken, _standing, _quotes, told = owner_words(root, author, lineage, ((unit.room_id, entry) for entry in rows))
     if set(draft.covers["rows"]) - {entry[0]["row_sha256"] for _room, entry in taken}:
         return refuse("revision_conflict", "a sender of these rows was confirmed as my human while Light wrote")
     metadata.update(room_label=page_room_label(root, unit.room_id, unit.segment.rows), told=told)
