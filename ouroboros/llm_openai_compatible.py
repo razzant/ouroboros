@@ -962,7 +962,7 @@ def openrouter_web_search_server_tool(
             },
         }],
     )
-    if unusable := unusable_owner_rule():
+    if unusable := unusable_owner_rule(target.get("provider_routing")):
         raise RoutingRefusal(ROUTING_REFUSED, unusable)
     routing = _resolve_or_provider(target.get("provider_routing"))
     if routing:

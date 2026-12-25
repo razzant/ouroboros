@@ -88,7 +88,7 @@ def _openrouter_owner_policy(model: str, target: dict, drive_root, *, ctx=None) 
 
     if openrouter_pool_sort(model):
         raise video_api.VideoAPIError("VIDEO_POLICY_UNSUPPORTED", "Video generation cannot honor this sort suffix.")
-    if unusable := unusable_owner_rule():
+    if unusable := unusable_owner_rule(target.get("provider_routing")):
         raise video_api.VideoAPIError("VIDEO_POLICY_UNSUPPORTED", unusable)
     floor = _resolve_or_provider(target.get("provider_routing"))
     if ctx is None:

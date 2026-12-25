@@ -84,7 +84,7 @@ def openrouter_host_pins(model: str, messages: Optional[list] = None) -> Dict[st
     return pins
 
 
-ROUTING_RULE_SHAPE = f"must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+ROUTING_RULE_SHAPE = f"must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}), a JSON object, or off for no rule."
 
 
 def routing_rule(raw: Any) -> Optional[Dict[str, Any]]:
@@ -110,14 +110,16 @@ def _or_provider_value(raw: Any) -> Dict[str, Any]:
     return routing_rule(raw) or {}
 
 
-def unusable_owner_rule() -> str:
-    """Why nothing leaves for OpenRouter while ``OUROBOROS_OR_PROVIDER`` holds what nobody can use, "" otherwise. A save
-    refuses such a value; a launch variable or a hand-edited file can still bring one, and taken for "no rule" it would
-    send my human's words where they may have said never to send them."""
-    if routing_rule(runtime_setting("OUROBOROS_OR_PROVIDER")) is not None:
-        return ""
-    return ("The provider rule in OUROBOROS_OR_PROVIDER can't be read, and it may limit who receives your messages, so "
-            f"nothing is sent to OpenRouter. It {ROUTING_RULE_SHAPE} Correct it in settings.json, or where Ouroboros is launched.")
+def unusable_owner_rule(connection_routing: Any = None) -> str:
+    """Why what this rule governs (chat, web search, video) does not leave for OpenRouter while ``OUROBOROS_OR_PROVIDER``,
+    or the connection's own rule, holds what nobody can use, "" otherwise. A save refuses such a value; a launch variable or
+    a hand-edited file can still bring one, and taken for "no rule" it would send my human's words where they may have said
+    never to send them."""
+    where = ("provider_routing of this connection" if routing_rule(connection_routing) is None else
+             "OUROBOROS_OR_PROVIDER" if routing_rule(runtime_setting("OUROBOROS_OR_PROVIDER")) is None else "")
+    return where and (f"The provider rule in {where} can't be read, and it may limit who receives your messages, so no "
+                      f"conversation, web search or video is sent to OpenRouter under it. It {ROUTING_RULE_SHAPE} Correct it "
+                      "in settings.json, or where Ouroboros is launched.")
 
 
 def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
@@ -174,7 +176,7 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         work_opts, work_by = ctx_work_opts, ctx_work_by
     conn_rev, owner_words_opts, standing_opts, work_opts, standing_refused, work_refused = prepare_dispatch_refusal_layers(
         route_model, route_key, target, drive_root=drive_root, work_opts=work_opts, work_by=work_by)
-    if unusable := unusable_owner_rule():  # said like a preference nobody could read: a request with it does not leave
+    if unusable := unusable_owner_rule(target.get("provider_routing")):  # said like a preference nobody could read: a request with it does not leave
         standing_refused = {"code": UNREADABLE, "message": unusable}
     if not mind:  # the mind's layers may yield at the send: a planned budget never rests on them
         standing_opts, work_opts = None, work_opts if work_by == "owner_words" else None

@@ -146,7 +146,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MAIN_WEB_SEARCH | off | Inline web search (§6) |
 | OUROBOROS_MAIN_WEB_SEARCH_ENGINE | auto | Inline-search engine |
 | OUROBOROS_MAIN_WEB_SEARCH_MAX_TOTAL_RESULTS | 10 | Inline-search result cap |
-| OUROBOROS_OR_PROVIDER | "" | OpenRouter provider-routing preference: `resilience`, `repro` or a JSON object. Another value is not saved; brought by a launch variable or an edited file, it stops sends to OpenRouter. |
+| OUROBOROS_OR_PROVIDER | "" | OpenRouter provider-routing preference for chat, web search and video: `resilience`, `repro`, a JSON object, or `off` (also over a launch variable). Another value is not saved; brought by a launch variable or an edited file, it stops those sends. |
 | OUROBOROS_SEARCH_CODE_WALL_SEC | 45 | `search_code` wall budget |
 | OUROBOROS_PRESENTATION | unset | `desktop_window`/`browser_fallback`/`android_app` (absent = `web`) |
 | OUROBOROS_DESKTOP_BACKGROUND | unset | `1` when desktop launcher can run hidden |

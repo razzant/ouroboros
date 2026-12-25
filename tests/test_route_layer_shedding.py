@@ -545,6 +545,11 @@ def test_nothing_leaves_for_openrouter_under_an_owner_rule_nobody_can_use(isolat
             send()
         assert not sent and refused.value.code == ROUTING_REFUSED and "OUROBOROS_OR_PROVIDER" in refused.value.presend_guidance
     monkeypatch.setenv("OUROBOROS_OR_PROVIDER", '{"data_collection": "deny"}')
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps(  # a row edited by hand holds its own requests alone
+        [{"kind": "openrouter", "name": "byok", "api_key": "fixture", "provider_routing": rule}]))
+    with pytest.raises(RoutingRefusal, match="provider_routing of this connection"):
+        _chat("openrouter@byok::vendor/model", "sync")
+    assert not sent
     _chat("openrouter::vendor/model", "sync")
     assert len(sent) == 1
 
