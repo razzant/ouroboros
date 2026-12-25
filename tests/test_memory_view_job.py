@@ -267,6 +267,9 @@ _BORN = ("import sys; o = sys.stdout.buffer; sys.stdin.buffer.readline(); o.writ
     (_BORN + "o.write(b'\\tX\\t{\"error\": \"MemoryError: no room\"}\\n')", "MemoryError: no room"),  # its own named failure
     (_BORN + "o.write(b'\\tH\\t{\"sequence\": 1, \"rendered\": [], \"window\": {}}\\nstory\\n\\n"
              "\\tX\\t{\"error\": \"MemoryError: a frame\"}\\n')", "MemoryError: a frame"),  # named while it sent its view
+    # The real job, whose second piece of a field has no bytes: its own failure is named, not a frame cut before it.
+    ("from ouroboros import memory_view_job as j; j.frames = lambda _view: iter([('story', None), ('story', '\\ud800')]); "
+     "j.main()", "surrogates not allowed"),
     (_BORN + "o.write(b'\\n\\tX\\t[]\\n')", "no view"),  # a failure line that is no object
     # A stray line where its head belongs, then more than a pipe holds from a job that never ends by itself: the
     # worker does not wait for it, and what is no frame is no raw decoding error either.

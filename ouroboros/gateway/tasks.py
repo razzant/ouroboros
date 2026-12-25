@@ -691,18 +691,13 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
     workspace_preflight_summary: Dict[str, Any] = {}
     if workspace_root:
         metadata["workspace_root"] = str(workspace_root)
+        report: Dict[str, Any] = {"workspace_root": str(workspace_root)}
         try:
-            preflight = collect_workspace_preflight(workspace_root)
-            workspace_preflight_summary = summarize_workspace_preflight(preflight)
-            metadata["workspace_preflight"] = workspace_preflight_summary
-            artifacts.append(write_workspace_preflight_artifact(drive_root, task_id, preflight))
-        except Exception as exc:
-            workspace_preflight_summary = {
-                "schema_version": 1,
-                "workspace_root": str(workspace_root),
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-            metadata["workspace_preflight"] = workspace_preflight_summary
+            collect_workspace_preflight(workspace_root, report)
+            artifacts.append(write_workspace_preflight_artifact(drive_root, task_id, report))
+        except Exception as exc:  # what was measured stays, the starting commit above all: the work's patch needs it
+            report["error"] = f"{type(exc).__name__}: {exc}"
+        workspace_preflight_summary = metadata["workspace_preflight"] = summarize_workspace_preflight(report)
 
     try:
         attachment_authority = attachment_manifest_projection(effective_drive, task_id, attachment_manifest)

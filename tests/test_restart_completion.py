@@ -60,8 +60,7 @@ def start_panic():
     def stop():
         if panic_entry != "executor":
             pause_panic()  # accepted, but the executor has not run even its first line
-        server_control.execute_panic_stop(None, lambda: None,
-            data_dir=server.DATA_DIR, panic_exit_code=99, log=server.log)
+        server_control.execute_panic_stop(None, data_dir=server.DATA_DIR, panic_exit_code=99, log=server.log)
 
     if panic_entry == "failed-ingress":
         start = threading.Thread.start
@@ -84,12 +83,12 @@ audit.stop = pause_panic if phase == "early-cleanup" else lambda: None
 server_control._write_panic_flag = paused_flag
 import multiprocessing
 import ouroboros.claudexor_daemon, ouroboros.extension_companion
-import ouroboros.local_model, ouroboros.tools.shell, ouroboros.tools.services
+import ouroboros.local_model, ouroboros.tools.shell_process, ouroboros.tools.services
 import ouroboros.workspace_executor, supervisor.update_merge
 multiprocessing.active_children = lambda: []
 ouroboros.claudexor_daemon.get_owned_daemon = lambda **kw: SimpleNamespace(stop_outcome=lambda: True)
 ouroboros.local_model.get_manager = lambda **kw: None
-ouroboros.tools.shell.kill_all_tracked_subprocesses = lambda **kw: []
+ouroboros.tools.shell_process.kill_all_tracked_subprocesses = lambda **kw: []
 ouroboros.tools.services.kill_all_services = lambda *a, **kw: []
 ouroboros.workspace_executor.kill_all_foreground = lambda *a, **kw: []
 ouroboros.extension_companion.panic_kill_all = lambda **kw: []
@@ -584,6 +583,28 @@ def test_posix_transfer_observes_panic_accepted_during_its_last_log(monkeypatch,
         server_control._restart_stop_requested = True
 
     log = SimpleNamespace(info=accept_panic, exception=lambda *a: pytest.fail("no transfer should be attempted"))
+    server_control.restart_current_process("127.0.0.1", 9123, repo_dir=tmp_path, log=log)
+    assert server_control._restart_stop_requested
+
+
+@pytest.mark.parametrize("windows", [True, False], ids=["windows-transfer", "posix-exec-failed"])
+def test_a_panic_accepted_before_a_spawned_successor_starts_none(monkeypatch, tmp_path, windows):
+    """Its stop would reach that server only after it began."""
+    from ouroboros import config, process_custody, server_control
+
+    def accept_panic(*_args):
+        server_control._restart_stop_requested = True
+        if not windows:
+            raise OSError("exec failed")
+
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_control, "IS_WINDOWS", windows)
+    monkeypatch.setattr(server_control, "os", SimpleNamespace(environ={}, execvpe=accept_panic))
+    monkeypatch.setattr(server_control, "sys", SimpleNamespace(executable="python", argv=["server.py"], modules={}))
+    monkeypatch.setattr(server_control, "finish_display_and_socket_lines", lambda **_kw: None)
+    monkeypatch.setattr(config, "load_settings", lambda: {})
+    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *a, **kw: pytest.fail("Panic owns the exit"))
+    log = SimpleNamespace(info=accept_panic if windows else lambda *_args: None, exception=lambda *_args: None)
     server_control.restart_current_process("127.0.0.1", 9123, repo_dir=tmp_path, log=log)
     assert server_control._restart_stop_requested
 

@@ -886,8 +886,7 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
         messages.append({"role": "tool", "tool_call_id": call_id, "content": (
             f"[HOST NOTICE] No result for this tool call was recorded before the {kind}. "
             "Its execution state is UNKNOWN: it may have run and produced effects, or not run at all. "
-            "It was NOT re-executed. Verify from authoritative state (files, git, services, custody) "
-            "before repeating it.")})
+            "It was NOT re-executed. Files, git, services or custody may show what happened.")})
     return pending
 
 
@@ -980,28 +979,22 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
                                  reason="working_recovery_disclosure", request_stop=False)
     except Exception:
         runs = {"custody_read": "failed", "runs": []}
-    run_lines = "".join(f"\n- run {run.get('run_id') or run.get('invocation_id')}: {run.get('state')}"
-                        for run in runs.get("runs") or [] if isinstance(run, dict)) or (
-        "\n- none" if runs.get("custody_read") == "ok" else "\n- custody unreadable: treat every run as possibly live")
+    from ouroboros.external_runs import held_run_lines
+    from ouroboros.pause_notices import COUNTERS_STAND, EFFECTS_STAND, FILES_MAY_DIFFER, TOOLS_ENDED
     boundary = str(handoff.get("boundary") or "")
     opaque = (state.get("working") or {}).get("opaque_values") or []
-    question = (" It was waiting for the owner's answer to its question; that question stays open and an "
-                "answer that arrives is delivered to this task as a message — never assume one you have not "
-                "received." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
+    question = (" It was waiting for the owner's answer to its question; that question stays open, and an answer "
+                "arrives here as a message." if handoff.get("source_kind") == SOURCE_OWNER_WAIT and boundary != "review_wait" else "")
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nThis task continued from its working checkpoint ({boundary}, saved "
         f"{handoff.get('saved_at') or 'earlier'}) because {_CAUSES.get(str(handoff.get('cause') or ''), 'it was interrupted')}"
-        + ("" if same_id else f"; this is a new execution of task {handoff.get('source_task_id')} — its earlier "
-           "review state does not carry over")
-        + ". Work after that point may be lost. Cumulative spend, rounds and elapsed time were NOT reset; prior "
-        "tool results remain recorded; do not repeat completed effects. The previous browser process and "
-        "task-local services ended or are out of reach; their recorded results are evidence, not proof they still "
-        "run. Re-read files before building on them."
-        + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result and were NOT "
-           "re-executed (host rows above); their execution state is unknown." if pending else "")
+        + ("" if same_id else f"; this is a new execution of task {handoff.get('source_task_id')}: rounds and working time go "
+           "on, its own spend counts from here while the tree's stays counted, and its earlier review state does not carry over")
+        + f". Work after that point may be lost. {COUNTERS_STAND + ' ' if same_id else ''}{EFFECTS_STAND} {TOOLS_ENDED} {FILES_MAY_DIFFER}"
+        + (f" {len(pending)} tool call(s) of the interrupted batch have no recorded result (host rows above)." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
-        + f"\nDelegated runs of this task:{run_lines}\nAn unknown or merely requested stop is not proof of "
-        "termination: never start a second writer over such a run; the host never continues one by itself."
+        + f"\nDelegated runs of {'this task' if same_id else f'task {source_task}'}:{held_run_lines(runs)}"
+        + ("\nThe host continues none of them by itself." if runs.get("runs") else "")
         + held_review_notice((canonical_data_root(ctx), ctx.drive_root), str(getattr(ctx, "task_id", "") or "")))})
     # A batch rejoins its tool tail; a no-tool post_batch advances to the next
     # round's no-tool tail; ready state repeats its logical round. A candidate

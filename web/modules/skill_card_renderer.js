@@ -28,7 +28,7 @@ import { statusMarkHtml } from './status_mark.js';
 import { hasSemanticVerdict, lifecycleMeta } from './review_presentation.js';
 import { signInMetaHtml, signInTray } from './skill_sign_in.js';
 import {
-    buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantPhrases, officialMarkHtml,
+    buttonHtml, canUpdateWithoutReview, chipHtml, connectsServices, connectsText, countsAsYoursText, declaredPermissionWords, grantItemLabel, grantPhrases, officialMarkHtml,
     plural, relativeAge, shortDate, skillIconHtml, skipReviewButtonHtml, trayHtml, updateRejectionSentence, versionText,
     manifestUnread, opensDetail, skillDoorNameHtml, skillTitle,
 } from './skill_presentation.js';
@@ -509,7 +509,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
         const keys = grants.missing_keys || grants.requested_keys || [];
         const permissions = grants.missing_permissions || grants.requested_permissions || [];
         const parts = [];
-        if (keys.length) parts.push(`Wants to use ${escapeHtml(keys.join(', '))}.`);
+        if (keys.length) parts.push(`Wants to use ${escapeHtml(keys.map(grantItemLabel).join(', '))}.`);
         if (permissions.length) parts.push(`Wants your permission to ${escapeHtml(grantPhrases(permissions).join(', '))}.`);
         // The same fact the readiness line carries: the grant exists, for an earlier version of the files.
         const earlier = new Set(grants.earlier_grant ? [...(grants.earlier_grant.keys || []), ...(grants.earlier_grant.permissions || [])] : []);

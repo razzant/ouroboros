@@ -342,7 +342,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         # chat record, state update or reply; an external transport's Panic goes to its door
         # (``PanicIngress``: a positively bound pair, or a slot observed free) and never registers anyone.
         if panic and not is_external_transport:
-            _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
+            _execute_panic_stop(ctx.consciousness)
             return offset  # Never drain another already-queued message after Panic.
         from supervisor.state import StateUnavailable, control_value
 
@@ -354,7 +354,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
         bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
         if panic and bound_owner:
-            _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
+            _execute_panic_stop(ctx.consciousness)
             return offset
         # A task's owner binding and the owner's zone match the bridge's positive identities, not the display defaults above.
         bound_external_owner = is_external_transport and bound_owner and all(type(value) is int and value > 0 for value in (sender_id, conversation_id))
@@ -967,8 +967,8 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
         return False
 
 
-def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
-    _execute_panic_stop_impl(consciousness, kill_workers_fn, data_dir=DATA_DIR if data_dir is None else data_dir,
+def _execute_panic_stop(consciousness, data_dir=None) -> None:
+    _execute_panic_stop_impl(consciousness, data_dir=DATA_DIR if data_dir is None else data_dir,
                              panic_exit_code=PANIC_EXIT_CODE, log=log)  # the accepting door's folder, end to end (#5015)
 
 def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
@@ -983,10 +983,8 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
     def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
-        from supervisor import workers
-
-        if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir if accepted is None else accepted)
+        if verb == "/panic":  # nothing is loaded before it: a broken module cannot stand between Panic and the exit
+            _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
             return True
         if source != "web":
             from ouroboros.server_control import external_owner_binding
@@ -1006,7 +1004,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
                 bridge.enqueue_local_message(command, source=source, user_id=user_id,
                                              chat_id=chat_id, **(send_kwargs or {}))
             return True
-        from supervisor import state, git_ops
+        from supervisor import state, git_ops, workers
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)

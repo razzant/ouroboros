@@ -811,13 +811,14 @@ Room writers return saved `cognition` (`context_mode`, `effort_range`, `subagent
 - **Deleting:** `DELETE /api/chat/upload` with `{filename}` deletes only pending uploads (otherwise 409); a repeat answers 404.
 - **Downloading:** `GET /api/files/download?upload=<id>`.
 
-**The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). Every path is relative to that root:
+**The file browser** works inside one root: the configured file-browser folder. Without one, a loopback request browses the home folder and a remote one is refused (400). A configured folder that is not there (an unplugged disk) is refused for everyone, never replaced by another. Every path is relative to that root, spelled exactly as `list` gave it: a space at the end of a name or, outside Windows, a backslash belongs to the name.
 - **Reading:** `GET /api/files/list` (at most 500 entries: the folder's own before its hidden dot entries, directories first in each; `filter=` keeps the names that contain it, ignoring case, before that cap), `read` (text capped at 256 KiB or 120,000 characters), `content` and `download` with `?path=`.
-- **Writing:** `POST /api/files/upload` (multipart `file` and `path`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`.
-- **Repeating a write:** `write` overwrites. A repeated `delete` or `move` answers 404 once its source is gone.
+- **Editing a text:** offer it only when `read` answered `truncated: false`; then `content` is the file byte for byte. Otherwise show it without saving; `read_only` says why: `size`, or `encoding` where it holds a NUL or bytes that are not UTF-8 (shown as replacement signs). A `<textarea>` turns every line break into `\n`: put the file's own back before `write`, which saves what it is sent.
+- **Writing:** `POST /api/files/upload` (multipart `file` and `path`; `name` beside them is the name to give it, since a browser writes a quote in the part's own as `%22`; at most 100 MiB), `mkdir`, `write`, `delete` and `transfer`. Each answers `FileChangeResponse`. `delete` also takes what the list showed: the entry's `type`, or `symlink` for a link. A file or folder that is another kind by now answers 409; of a link only the link goes, whatever was sent.
+- **A new file:** `upload` creates only under a free name and never replaces a file (a volume with neither hard links nor an exclusive rename takes it under a name just seen free). `write` overwrites, also with `create: true`, so it can be repeated. A repeated `delete` or `move` answers 404 once its source is gone.
 
 Errors:
-- `..`, control characters or escaping links answer 400.
+- `..`, escaping links or a control character in a path (a tab and line breaks apart) answer 400. In a new name a control character becomes a space.
 - Owner-only files answer 403.
 - A destination collision on `mkdir`, `upload` or `transfer` answers 409 with the existing `error` text, `code: "path_already_exists"` and the destination leaf `name`. Translate the fixed message; insert `name` literally. Older or unknown responses retain their error text.
 
