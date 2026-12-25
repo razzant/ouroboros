@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from ouroboros.tools.core import _check_data_shrink_guard, _edit_text, _write_file
 from ouroboros.tools.registry import ToolContext
-from tests._workspace_git import git_repository
+from tests._workspace_git import git_repository, world_git
 
 
 def _ctx(tmp_path):
@@ -52,10 +52,26 @@ def test_write_file_normal_growth_unaffected(tmp_path):
     assert res.startswith("OK")
 
 
+def test_the_repository_guard_asks_git_about_this_very_name(tmp_path):
+    """A tracked name that begins with a dash was read as an option and lost the guard; ``[a].md``, which Git does not
+    track, matched a tracked ``a.md`` and got it."""
+    ctx = _ctx(tmp_path)
+    for name in ("-draft.md", "a.md", "[a].md"):
+        (ctx.repo_dir / name).write_text("K" * 200, encoding="utf-8")
+    world_git(ctx.repo_dir, "add", "--", "-draft.md", "a.md")
+    assert "WRITE_BLOCKED" in _write_file(ctx, path="-draft.md", content="K")
+    assert _write_file(ctx, path="[a].md", content="K").startswith("✅")
+
+    # The guard speaks before the first write of a batch: the file ahead of the shrinking one stood before.
+    refused = _write_file(ctx, files=[{"path": "new.md", "content": "K"}, {"path": "a.md", "content": "K"}])
+    assert refused.startswith("⚠️ WRITE_BLOCKED: new content for 'a.md'") and refused.endswith("Nothing was written."), refused
+    assert not (ctx.repo_dir / "new.md").exists() and (ctx.repo_dir / "a.md").read_text(encoding="utf-8") == "K" * 200
+
+
 def test_edit_text_shrink_blocked_force_bypass(tmp_path):
     ctx = _ctx(tmp_path)
     _write_file(ctx, path="e.txt", content="KEEP " + ("Z" * 200), root="runtime_data")
     blocked = _edit_text(ctx, path="e.txt", old_str="Z" * 200, new_str="z", root="runtime_data")
     assert "WRITE_BLOCKED" in blocked
     forced = _edit_text(ctx, path="e.txt", old_str="Z" * 200, new_str="z", root="runtime_data", force=True)
-    assert forced.startswith("OK")
+    assert forced.startswith("✅")

@@ -376,6 +376,9 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "ARCHIVE_UNAVAILABLE": (True, "unavailable"),
     "ARCHIVE_MEMBER_UNAVAILABLE": (True, "unavailable"),
     "ARCHIVE_READ_FAILED": (True, "error"),
+    # edit_text, edit_batch and apply_patch whose first write the disk refused: nothing of the call landed. An execution
+    # failure like its sibling EDIT_OPS_PARTIAL_WRITE_FAILED, never a refusal of the arguments.
+    "EDIT_OPS_WRITE_FAILED": (True, "error"),
     # mcp_oauth: a remote MCP server that needs the owner's sign-in ran nothing; the substrate cannot serve the call yet.
     "MCP_AUTH_REQUIRED": (True, "unavailable"),
     # start_task / schedule_followup / manage_schedules: owner_words not found verbatim in my human's words that reached
