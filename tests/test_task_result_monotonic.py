@@ -132,9 +132,10 @@ def test_replica_word_projection_compares_long_plain_text_without_reencoding(mon
 
 def test_running_to_failed_without_metadata_compacts_nested_owner_word_copies(drive):
     """A supervisor exhausting crash retries only sends failure fields at the first terminal write."""
-    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.owner_words import FIELD, ROOM_FIELD, ROOM_GAPS_FIELD
 
-    words = {FIELD: [{"text": "source", "attachments": [{"ordinal": 1}]}], ROOM_FIELD: [{"text": "room"}]}
+    words = {FIELD: [{"text": "source", "attachments": [{"ordinal": 1}]}], ROOM_FIELD: [{"text": "room"}],
+             ROOM_GAPS_FIELD: ["[Host fact: a mark could not be read here (OSError).]"]}
     metadata = {**words, "other_fact": "keep"}
     tr.write_task_result(drive, "child", tr.STATUS_RUNNING, delegation_role="subagent", parent_task_id="parent",
                          root_task_id="parent", metadata=metadata, **words)
@@ -148,9 +149,10 @@ def test_running_to_failed_without_metadata_compacts_nested_owner_word_copies(dr
 
 @pytest.mark.parametrize("legacy_child", [False, True], ids=["new-root", "existing-child-final"])
 def test_terminal_owner_word_copies_leave_roots_and_legacy_nested_values_alone(drive, legacy_child):
-    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.owner_words import FIELD, ROOM_FIELD, ROOM_GAPS_FIELD
 
-    words = {FIELD: [{"text": "source"}], ROOM_FIELD: [{"text": "room"}]}
+    words = {FIELD: [{"text": "source"}], ROOM_FIELD: [{"text": "room"}],
+             ROOM_GAPS_FIELD: ["[Host fact: a mark could not be read here (OSError).]"]}
     if legacy_child:
         seed_result(drive, "t", {
             "status": tr.STATUS_COMPLETED, "delegation_role": "subagent", "parent_task_id": "p", "root_task_id": "p",

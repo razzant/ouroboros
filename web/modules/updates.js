@@ -1,12 +1,12 @@
 import { escapeHtmlAttr as escapeHtml, lastAppVersion, watchAppVersion } from './utils.js';
 import { paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { mountVersionList } from './update_versions.js';
-import { openConfirmDialog } from './confirm_dialog.js';
+import { captureQuestionTurn, openConfirmDialog } from './confirm_dialog.js';
 import { showToast } from './toast.js';
 import { apiClient, apiFetch } from './api_client.js';
 import { fmt, isEnglish, lookupString, tx, withPassiveLookups } from './i18n.js';
 import {
-    ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_QUEUE_WAIT, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows,
+    ASSISTED_RECOVERY_TITLE, RECOVERY_RETRY, UPDATE_QUEUE_WAIT, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows, announceableTarget,
     assistedBootWait, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts, checkedSince, failureWords,
     unfinishedRecovery, updateAttemptView, updateReadTicket,
     updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
@@ -18,7 +18,7 @@ import {
     provenanceWords, requestView, retainUnreadLetter, shortRange, preflightDescription, preflightDescriptionNote, preflightEvidenceRows,
     unsavedRequestWords, updateLetterView,
 } from './update_letter_view.js';
-import { sayUnsavedCheck } from './update_announcement.js';
+import { sayUnsavedCheck, updatesPageShows } from './update_announcement.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
@@ -543,6 +543,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const letterSizes = typeof ResizeObserver === 'function' ? new ResizeObserver(() => scheduleLetterMeasure()) : null;
     let letterDoor = '';
     let latestStatus = null, latestTicket = 0; // the issue order of the read whose attempt facts it holds
+    let paintedOffer = {}; // the build the last paint offers with an enabled Update, its channel; `drawn` by a frame of this visit
+    let offerWatch = null;
+    const offerPage = { offer: () => (inView() ? paintedOffer : null), measure: measureOffer, watch: watchOffer };
     let phase = 'loading';
     let restartReconcileInFlight = false;
     let restartReconcileQueued = false;
@@ -979,6 +982,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         ].includes(verdict.state);
         renderAttempt(verdict);
         renderLetter();
+        paintedOffer = action?.id === 'update' && !action.disabled
+            ? { target: announceableTarget(latestStatus), channel: String(latestStatus?.update_channel || '') } : {};
+        sayShown();
     }
 
     function setPhase(next) {
@@ -1157,8 +1163,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
 
     // The owner decides by a version's name and date; the exact commit is the confirmation's Details.
     async function rollback({ target, label = target, when = '', version = label }) {
+        const newest = captureQuestionTurn();  // here and below: a form opened during the reads is not replaced by this question
         const remote = await remoteImpactText(apiClient, target, { engine: true });  // this engine and connected computers, said before the press
-        const confirmed = await openConfirmDialog({
+        const asks = newest(), confirmed = asks && await openConfirmDialog({ ...asks,
             title: 'Restore an earlier version',
             body: `${fmt(when ? 'Go back to {version} from {when}?' : 'Go back to {version}?', { version, when })}\n\n${tx('Running work will be interrupted, a rescue snapshot will be saved, and the server will restart. Nothing will be pushed.')}${remote}`,
             details: { summary: 'Details', rows: [{ label: tx('Exact target'), value: target, authored: true }] },
@@ -1194,6 +1201,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
 
     async function applyUpdate() {
         if (!latestStatus?.available) return;
+        const newest = captureQuestionTurn();
         const shownStatus = latestStatus;
         setPhase('preflighting');
         try {
@@ -1212,7 +1220,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const remote = await remoteImpactText(apiClient, plan.target_sha || latestStatus?.checked_target_sha || '');
             // The description reads as rendered prose in its own region; the consequences of
             // applying stay plain text below it, and the per-commit evidence sits in Details.
-            const proceed = await openConfirmDialog({
+            const asks = newest(), proceed = asks && await openConfirmDialog({ ...asks,
                 title: applyTitle(shownStatus, plan),  // the pinned range's versions, else neutral; commits lead Details
                 content: description ? { label: "What's new", mount: (el) => mountDescription(el, description) } : null,
                 body: (descriptionNote ? `${descriptionNote}\n\n` : '') + tx(assisted
@@ -1256,6 +1264,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
 
     async function replaceWithOfficial() {
         if (replaceBtn.disabled) return;
+        const newest = captureQuestionTurn();
         // In-flight latch, not a bare .disabled: a tab reopen re-renders the panel mid-request, and render() would
         // otherwise re-enable Replace while this destructive recovery is still pending (final-review finding, round 3).
         replaceInFlight = true;
@@ -1267,7 +1276,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 throw new Error(plan.error || 'Could not resolve an exact recovery target.');
             }
             const remote = await remoteImpactText(apiClient, plan.target_sha);
-            const proceed = await openConfirmDialog({
+            const asks = newest(), proceed = asks && await openConfirmDialog({ ...asks,
                 title: 'Replace with official version',
                 body: `${tx('Recovery will reset the active checkout to the exact official version. A rescue snapshot and local keep branch preserve your work.')}\n\n`
                     + updateEffectsText(preflight, { replace: true }) + remote,
@@ -1417,13 +1426,97 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (letterRefreshError && checkedSince(status.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null;
         render();
     });
-    const readInView = (options = { preservePhase: true }) => { if (livePageShown('updates') && page.parentElement.getClientRects().length && !statusRefreshPromise) loadStatus(options); };
+    function inView() { return Boolean(livePageShown('updates') && page.parentElement?.getClientRects().length); }
+    const readInView = (options = { preservePhase: true }) => { if (inView() && !statusRefreshPromise) loadStatus(options); };
+    // The arrival toast yields to what this page has on screen (update_announcement.js), which it reads when it decides. The
+    // page keeps its reading place (live_pages.js), so a new build is often painted above the window: it is shown once its
+    // Update stands there, and it is the build painted then. Read again at paint, in the frame that draws it, as Update moves
+    // in the window, at the end of a cover and when the page is shown or left, so a page a door merely passes is not shown.
+    function sayShown() { updatesPageShows(offerPage); }
+    // Measured when asked: an observer's frame may be older than the paint or than a cover's end. A paint waits for the frame
+    // that draws it: a check's answer and the Loading… of a read queued behind it are painted in one turn. Half of Update must
+    // stand in the window, of which a pinch shows a part, and take a press there. What takes it instead (the drawer's scrim,
+    // the page's `inert`, which a leaving Project keeps longer (app.js), a notice, a menu) is watched until it goes.
+    function measureOffer() {
+        if (!paintedOffer.drawn) return { undrawn: true };
+        const scrim = document.getElementById('nav-drawer-backdrop'), shell = scrim?.hidden === false ? scrim : primaryBtn.closest('[inert], [data-leaving]');
+        if (shell) return { covers: [shell] };
+        const box = primaryBtn.getBoundingClientRect(), view = page.getBoundingClientRect(), { clientWidth, clientHeight } = document.documentElement;
+        const { offsetLeft = 0, offsetTop = 0, width = clientWidth, height = clientHeight } = window.visualViewport || {};
+        const left = Math.max(box.left, view.left, offsetLeft), right = Math.min(box.right, view.right, offsetLeft + width);
+        const top = Math.max(box.top, view.top, offsetTop), bottom = Math.min(box.bottom, view.bottom, offsetTop + height);
+        const area = Math.max(0, right - left) * Math.max(0, bottom - top), half = 0.5 * box.width * box.height;
+        if (!area || area < half) return { away: true }; // no press could make enough of Update visible
+        let reached = 0;
+        const covers = new Set();
+        for (const x of [1, 3, 5, 7, 9]) for (const y of [1, 3, 5]) {
+            const hit = document.elementFromPoint ? document.elementFromPoint(left + (right - left) * x / 10, top + (bottom - top) * y / 6) : primaryBtn;
+            if (primaryBtn.contains(hit)) reached += 1; else if (hit) covers.add(hit);
+        }
+        return { visible: reached > 0 && reached / 15 * area >= half, covers: covers.size ? covers : null };
+    }
+    function watchOffer(sight) {
+        if (sight) (offerWatch ??= openOfferWatch()).measured(sight);
+        else { offerWatch?.close(); offerWatch = null; }
+    }
+    function openOfferWatch() {
+        let live = true, frame = null;
+        let inside;
+        let away;
+        const again = () => {
+            if (!live || frame !== null) return;
+            const next = frame = {};
+            next.id = requestAnimationFrame(() => {
+                if (frame !== next) return;
+                frame = null;
+                paintedOffer.drawn = true;
+                sayShown();
+            });
+        };
+        const dropFrame = () => { if (frame?.id != null) cancelAnimationFrame(frame.id); frame = null; };
+        const moves = [[page, 'scroll'], [window, 'resize'], [window.visualViewport, 'scroll'], [window.visualViewport, 'resize']];
+        for (const [place, type] of moves) place?.addEventListener(type, again, { passive: true });
+        let covering = null;
+        const crossing = typeof IntersectionObserver === 'function' ? new IntersectionObserver((entries) => {
+            const entry = entries.at(-1);
+            if (!entry) return;
+            const next = entry.intersectionRatio >= 0.5, came = (inside === false || (inside === undefined && away)) && next;
+            inside = next;
+            if (came) again();
+        }, { threshold: 0.5 }) : null;
+        crossing?.observe(primaryBtn);
+        return {
+            measured(sight) {
+                dropFrame();
+                away = sight.away;
+                covering?.disconnect();
+                covering = null;
+                if (sight.undrawn) return again();
+                if (!sight.covers || typeof MutationObserver !== 'function') return;
+                // A cover can change itself or leave together with an ancestor up to the first one that also holds Update.
+                const watched = new Set();
+                const watch = covering = new MutationObserver(() => { if (covering === watch) again(); });
+                for (let node of sight.covers) for (; node && !watched.has(node); node = node.contains(primaryBtn) ? null : node.parentElement) {
+                    watched.add(node);
+                    watch.observe(node, { attributes: true, childList: true });
+                }
+            },
+            close() {
+                live = false;
+                dropFrame();
+                crossing?.disconnect();
+                covering?.disconnect();
+                for (const [place, type] of moves) place?.removeEventListener(type, again);
+            },
+        };
+    }
     // The page on screen under either list is this one reader (live_pages.js). Opened (its tab, its Settings row, a door) it
     // reads; returned to beside its list, a visit no tab event announces, it reads under what is shown, a door's own
     // opening first. What such a read may say over a restart asked for or owed is the read's own rule (loadStatus `kept`).
     watchLivePage('updates', state, { shown(how) {
+        queueMicrotask(sayShown);
         if (how === 'returned') return void queueMicrotask(readInView);
         loadStatus({ fetchRemote: false });
         versions.load();
-    } });
+    }, hidden() { watchOffer(null); paintedOffer.drawn = false; queueMicrotask(sayShown); } });
 }

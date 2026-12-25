@@ -219,12 +219,12 @@ Rows of chat and progress live in `state/dialog.sqlite`. The address of a row na
 
 **Which reads may go through everything.** These calls of mine may read every row and are slow on a long history:
 
-- `chat_history` with `search` or a filter (provider, account, conversation, thread or person) but without dates; a room is no such filter, it goes only with `words`; a sparse, indexed `conversation_id` can narrow the scan;
+- `chat_history` with `search` or a filter (provider, account, conversation, thread or person) but without dates; a room is no such filter, it goes only with `words`, and the filter by one conversation often has an index (below);
 - `chat_history` with dates, as long as the import is not complete;
 - a plain page of `chat_history`, if an outside place holds imported older messages and the store has no index `dialogue_room_reading` yet;
 - `memory_mark` on a task with a quote.
 
-Reads by `words`, room or dates normally use an index. On WAL, a full scan overlaps bounded windows, starting their snapshots in order. After import, `dialogue_conversation_index` proposes rows for an exact conversation, including uncovered rows. The original filter decides each hit. If the index is absent, unreadable or proposes too many rows, the full scan answers.
+Reads by `words`, by room or by dates normally answer from an index. Once the import is complete, a filter by one exact `conversation_id` can use one too: `ouroboros/dialogue_conversation_index.py` proposes the rows of that conversation and every row it does not cover yet, and the filter decides each of them on the original. If this index is missing or unreadable, or proposes too many rows, every row is read. In a store with a write-ahead log (WAL) such a full read takes several bounded stretches of the history at once. Each stretch begins only when the one before it has its view of the store, so a later stretch never shows an older state than an earlier one.
 
 Recall by words over all rooms reads every row whenever its index of words cannot be used, for example before the first pass is finished, or when more than 50,000 rows could match (`dialogue_recall.RECHECK_BOUND`). Some work reads every row as well: the activation of the chronicle, and a wake without a valid mark of an earlier wake. The maintenance job `memory_tail` reads the rows after the old memory and stores their facts beside the chronicle, without their texts. A capture of my memory uses what is stored there and reads the rest itself. Maintenance reads the rows in chunks to build the index of words and the index of rows that belong to other rooms too.
 

@@ -109,7 +109,7 @@ The words for a question's state are kept once in the browser, `STATUS` in `ques
 
 **The host decides what waits for the owner.** It stamps `requires_owner_action` on a wait for model access, such as an account needing a new sign-in. Read this field, never the displayed reason. `main_waiting.js` owns the amber pill and the System rows of works that cannot go on without the owner. A wait that ends by itself gets no such row. On the host, ask `current_stop` and `stop_presentation` in `ouroboros/work_stop.py` whether stopped work can be resumed and why it stopped. If saved work cannot go on for a technical reason, record that in `continuation_refusal` and never as a stop.
 
-The tests are `tests/test_main_decisions.py`, `tests/test_main_question_lifecycle.py`, `web/tests/main_decisions.test.js`, `web/tests/question_mirrors.test.js` and, in Chromium and WebKit, `tests/test_main_shared_state_browser.py` and `tests/test_main_answer_census_first_browser.py`.
+The tests are `tests/test_main_decisions.py`, `tests/test_main_question_lifecycle.py`, `web/tests/main_decisions.test.js`, `web/tests/question_mirrors.test.js` and, in Chromium and WebKit, `tests/test_main_shared_state_browser.py` and `tests/test_main_answer_census_first_browser.py`. No CI job runs the last one, so run it yourself (chapter 14, "Pytest marker lanes").
 
 **A Project's result in Main.** When a root task in a Project ends and the Project still has its room, Main gets a row about it in two cases: the work ran in the worker pool, or it began in Main as a direct turn, an answer given in the chat itself, and moved to the Project. A copy that is already owed is delivered even if the Project is deleted meanwhile. An ordinary reply in the Project's own room stays there, and a run that finished without a message tells nobody (DESIGN "Project completion mirror").
 
@@ -117,7 +117,7 @@ If the mind wrote a final answer, the row carries it whole in `completion_answer
 
 On the server three rules keep such a message from being lost or shown in the wrong room (ARCHITECTURE §3.1 "Main rows and host-stamped card rows"). Save the destination room of a question or result before anybody sees it, and keep that room if the work later moves to a Project. Count delivery as done only once its row is stored in chat history; until then the task record keeps the complete message, because the bounded list of retries may drop it. If nobody can tell whether the first sending succeeded, record that and do not send again.
 
-The tests are `tests/test_project_completion_mirror.py`, `tests/test_quiz_delivery_recovery.py`, `tests/test_main_terminal_delivery.py`, `web/tests/chat_plain_system_rows.test.js` and, for the way from Main into the Project, `tests/test_main_materials_browser.py`.
+The tests are `tests/test_project_completion_mirror.py`, `tests/test_quiz_delivery_recovery.py`, `tests/test_main_terminal_delivery.py`, `web/tests/chat_plain_system_rows.test.js` and, for the way from Main into the Project, `tests/test_main_materials_browser.py`, which no CI job runs.
 
 **The reader for files and pictures.** `document_reader.js` opens a text file or a picture over the chat (DESIGN "Document reading"). It never reads a path on the disk, only the message's own copy: the content sent with it live, a saved artifact of the task, the owner's upload as it is stored now, without a new hash, or the source that a picture's tile shows.
 
@@ -201,7 +201,7 @@ Keep the question and the effect of a critical action in one function that recei
 - Close a menu before its action opens a dialog, so the dialog can return focus to the control that opened the menu.
 - Bind a message field to its Send button with `bindEnterSubmit`, and add no second way to send and no handler for all text fields. The checks behind the button then decide what goes out, and a held key sends once. The composer passes its own send function so `/panic` goes out even while the button is disabled. Multiline fields that are not messages keep Enter for a new line (DESIGN §3 "Controls and editable choices").
 
-`web/tests/ui_interactions.test.js` pins keys, focus, geometry and cleanup, and `tests/test_ui_quiz_comment_only_browser.py` types into real fields.
+`web/tests/ui_interactions.test.js` pins keys, focus, geometry and cleanup, and `tests/test_ui_quiz_comment_only_browser.py`, which no CI job runs, types into real fields.
 
 ### Declarative widgets
 

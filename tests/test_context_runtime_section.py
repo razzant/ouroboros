@@ -1111,6 +1111,15 @@ def test_setup_names_what_setup_left_running_and_a_first_message_of_mine_before_
     assert fact["startup_problems"] == ("2026-11-21 09:59 UTC, 2 issues: model not set, version_sync warning "
                                         "(its startup_verification row in logs/events.jsonl)")
     assert fact["finished_at"] == "none recorded"  # no setup ran here (Colab, headless, a preset)
+    for issues, checks, said in (  # what could not be checked is named, with or without a problem beside it
+            (0, {"uncommitted_changes": {"status": "unchecked", "error": "git"}, "version_sync": {"status": "warning"}},
+             "0 issues; not checked: uncommitted_changes"),
+            (1, {"uncommitted_changes": {"status": "unchecked"}, "version_sync": {"status": "warning"}},
+             "1 issue: version_sync warning; not checked: uncommitted_changes")):
+        (tmp_path / "logs" / "events.jsonl").write_text(
+            json.dumps({**verification, "issues_count": issues, "checks": checks}) + "\n", encoding="utf-8")
+        assert setup_fact(tmp_path)["startup_problems"] == (
+            f"2026-11-21 09:59 UTC, {said} (its startup_verification row in logs/events.jsonl)")
     clean = {**verification, "issues_count": 0, "checks": {"version_sync": {"status": "ok"}}}
     (tmp_path / "logs" / "events.jsonl").write_text(json.dumps(clean) + "\n", encoding="utf-8")
     (tmp_path / "state" / "skill_starter.json").write_text(json.dumps({"state": "upgrade"}), encoding="utf-8")

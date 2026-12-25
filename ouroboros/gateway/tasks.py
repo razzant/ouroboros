@@ -40,7 +40,7 @@ from ouroboros.gateway.task_events import (  # noqa: F401
 # wiring and tests address gateway.tasks.api_task_hurry.
 from ouroboros.gateway.task_hurry import api_task_hurry  # noqa: F401
 from ouroboros.gateway.task_pause import api_task_pause, owner_tree_control_routes  # noqa: F401 -- same split as hurry
-from ouroboros.gateway.task_decision import api_decision_answer  # noqa: F401
+from ouroboros.gateway.task_decision import api_decision_answer, question_response  # noqa: F401
 from ouroboros.gateway.task_archive import (
     chat_media_identity, directory_archives, download_refusal, plain_segments, serve_directory_archive, serve_task_file,
     task_artifact_location, recorded_identity, serve_letter_words, serve_task_source, serve_wrap_up_document,
@@ -915,6 +915,8 @@ def _task_get_response(request: Request) -> JSONResponse:
             return json_error(str(exc), 400)
         return UTF8JSONResponse({"review_wait": review_wait_view(drive_root, task_id, wait_id)},
                                 headers={"Cache-Control": "no-store"})
+    if (quiz_id := getattr(request, "query_params", {}).get("quiz_id")) is not None:
+        return question_response(drive_root, task_id, quiz_id)
     try:
         data = load_effective_task_result(drive_root, task_id)
         if not data:

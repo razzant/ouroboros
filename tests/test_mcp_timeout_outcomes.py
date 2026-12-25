@@ -141,16 +141,11 @@ def test_timeout_disclosure_survives_registry_and_status_read(
     assert closed_sessions == [True, False] and closed_transports == [True, True]
 
 
-@pytest.mark.parametrize("proven", [False, True])
-def test_a_server_that_is_down_is_no_alarm_about_what_the_call_may_have_done(monkeypatch, registry, proven):
-    """The connection fails before the call is handed over: the facts say so and nothing warns of an effect. A refusal that
-    already proved that nothing was opened keeps its proof."""
+def test_a_server_that_is_down_is_no_alarm_about_what_the_call_may_have_done(monkeypatch, registry):
+    """The connection fails before the call is handed over: the facts say so and nothing warns of an effect."""
     @asynccontextmanager
     async def refused(_cfg):
-        failure = ConnectionError("All connection attempts failed")
-        if proven:
-            failure.mcp_unsent_joined = True
-        raise failure
+        raise ConnectionError("All connection attempts failed")
         yield
 
     async def list_tools(_cfg, _timeout):
@@ -163,7 +158,7 @@ def test_a_server_that_is_down_is_no_alarm_about_what_the_call_may_have_done(mon
     assert manager.refresh_server("controlled")["ok"]
     result = registry.execute_result("mcp_controlled__apply", {})
     assert (result.status, result.code, result.meta["mcp_call_not_sent"]) == ("error", "MCP_ERROR", True)
-    assert result.meta["operation_outcome"] == ("completed_no_effect" if proven else "unknown")
+    assert result.meta["operation_outcome"] == "completed_no_effect"
     assert "All connection attempts failed" in result.text and "outcome is unknown" not in result.text
     assert result.producer_text is None and not result.host_annotations, "the host added nothing"
 

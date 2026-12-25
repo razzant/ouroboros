@@ -11,6 +11,7 @@ import {
 } from '../modules/log_events.js';
 import { timelineReadFields } from '../modules/chat_history_replay.js';
 import { updateLiveTimelineItem } from '../modules/chat_render_batch.js';
+import { checkpointHasWords } from '../modules/task_checkpoints.js';
 import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
 import { noteHandoverAttempt, terminalChildFrame } from '../modules/settled_card.js';
 
@@ -129,6 +130,20 @@ test('every typed cause the loop can record has a sentence', () => {
             `no owner-facing sentence for degraded_reason "${code}" — add one to TASK_CAUSE_PHRASES`,
         );
     }
+});
+
+test('every checkpoint kind the host writes has words for a person', () => {
+    const pkg = new URL('../../ouroboros/', import.meta.url);
+    const written = readdirSync(pkg, { recursive: true }).filter((name) => name.endsWith('.py'))
+        .flatMap((name) => [...readFileSync(new URL(name.replaceAll('\\', '/'), pkg), 'utf8').matchAll(/"checkpoint_kind": ([^,}\n]+)/g)])
+        .map(([, value]) => value);
+    const literals = (value) => [...value.matchAll(/"([a-z]+_[a-z_]+)"/g)].map(([, kind]) => kind);
+    const kinds = new Set(written.flatMap(literals));
+    assert.ok(['completion_held', 'context_memory_coarsened', 'service_stop', 'wake_input_inline'].every((kind) => kinds.has(kind)),
+        `the producers are read: ${[...kinds]}`);
+    assert.deepEqual([...kinds].filter((kind) => !checkpointHasWords(kind)), [], 'kinds without words: add them to CHECKPOINT_LABELS');
+    // Services, cost milestones and the prefix break pass theirs through a name; host_lifecycle_rows.test.js pins their words.
+    assert.deepEqual([...new Set(written.filter((value) => !literals(value).length))].sort(), ['CHECKPOINT_KIND', 'kind']);
 });
 
 test('an accepted decision with a sentence still states its cause', () => {

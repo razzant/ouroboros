@@ -7,6 +7,7 @@ import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, 
 import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { historyNodeIsHeld, stampHistoryNode } from './chat_history_replay.js';
 import { createMediaRows, mediaAddress, mediaPending, stampMediaFacts } from './chat_media_rows.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
@@ -316,7 +317,7 @@ export function createChatMedia({
     const fileGroups = new Map();
     const photoMenus = new Map(); // exact opener tile -> portalled menu binding, only while open
     let fileDialog = null;
-    let dialogOpening = null;  // {file} of the file dialog as it stands; every opening is its own
+    let dialogOpening = null;  // {file, leave} of the file dialog as it stands; every opening is its own
     let dialogOwner = null;  // the card's item (buildGallery may move it to an earlier group): releasing it or its holder closes the dialog
     // An overlay a row's action opened over the room (Share's sheet): it closes with the room's reader (closeTransient),
     // with its row (release) and with the room (reset, destroy).
@@ -611,10 +612,9 @@ export function createChatMedia({
                 </div>
                 <button type="button" class="btn btn-default btn-glyph chat-file-dialog-close" data-file-action="close" aria-label="Close" title="Close">${SHELL_ICONS.close}</button>
             </form>`;
-        document.body.appendChild(fileDialog);
         listen(fileDialog.querySelector('[data-file-action="close"]'), 'click', closeFileDialog);
         listen(fileDialog, 'cancel', closeFileDialog);
-        // Back closes a bare dialog natively (layers.js): the same teardown. A queued close of a reopened dialog is stale.
+        // A native close (the engine's own) is the same teardown. A queued close of a reopened dialog is stale.
         listen(fileDialog, 'close', () => { if (!fileDialog.open) closeFileDialog(); });
         // A success closes the dialog it was asked in, never a later opening (of the same file either).
         listen(fileDialog.querySelector('[data-file-action="open"]'), 'click', async () => {
@@ -630,9 +630,8 @@ export function createChatMedia({
         return fileDialog;
     }
 
-    // A failure keeps the dialog open, so its notice is the dialog's own and leaves with it. A success closes the
-    // dialog, and an answer that outlives its opening has no dialog of its own: both are the page's. A native close
-    // (Back) shuts the dialog before its queued `close` event, so the opening counts only while the dialog is open.
+    // A failure keeps the dialog open, so its notice is the dialog's own and leaves with it. A success closes the dialog, and an
+    // answer that outlives its opening (a native close is heard only by its queued event) has none: both are the page's.
     function dialogNotice(opening) {
         return (message, tone, options = {}) => showToast(message, tone,
             { ...options, ...(tone === 'error' && dialogOpening === opening && fileDialog.open ? { host: fileDialog } : {}) });
@@ -641,6 +640,7 @@ export function createChatMedia({
     // Every notice the dialog hosts belongs to its current opening and leaves with it.
     function endOpening() {
         disposeNotices(fileDialog);
+        dialogOpening?.leave();
         dialogOpening = null;
     }
 
@@ -658,14 +658,14 @@ export function createChatMedia({
         reader.close({ restoreFocus: false });
         const dialog = ensureFileDialog();
         endOpening();  // a native close may still owe its event: nothing of that opening stays
-        dialogOpening = { file };
         if (dialogOwner && dialogOwner !== owner) surfaceReleased();
         dialogOwner = owner;
         dialog.querySelector('.chat-file-dialog-title').textContent = file.filename;
-        const open = dialog.querySelector('[data-file-action="open"]');
-        open.hidden = !file.source.durable;
-        if (typeof dialog.showModal === 'function') dialog.showModal();
-        else dialog.setAttribute('open', '');
+        dialog.querySelector('[data-file-action="open"]').hidden = !file.source.durable;
+        if (!dialog.open) document.body.appendChild(dialog);  // each opening mounts last, over what the page already shows (layers.js)
+        owner?.querySelector('.chat-file-card')?.focus({ preventScroll: true });  // a close returns here; WebKit focuses no pressed button
+        if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
+        dialogOpening = { file, leave: bindDialogLayer(dialog, closeFileDialog) };
     }
 
     function wirePlayer(root, media, { audio = false, source, filename, mime, fullscreenTarget = root }) {

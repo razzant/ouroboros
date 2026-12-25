@@ -194,10 +194,9 @@ async def panic_input_confirmed(timeout: float | None = None, data_dir=None) -> 
 
     publication.notify(wake)
     try:
-        if not publication.done.is_set():
-            await asyncio.wait_for(landed, max(0.0, timeout))
-    except asyncio.TimeoutError:
-        return False
+        # Not wait_for: Python 3.10's loses a stop that lands with this word.
+        if not publication.done.is_set() and not (await asyncio.wait({landed}, timeout=max(0.0, timeout)))[0]:
+            return False
     finally:
         publication.answer()  # counted from the first look: the exit's drain knows a reply is being written
     return publication.written
@@ -408,6 +407,14 @@ def _stop_or_exit(stop, root: pathlib.Path | None) -> None:
             _panic_input_saved(root)
         finally:
             os._exit(_PANIC_EXIT_CODE)
+
+
+def loaded_bridge():
+    """The chat's bridge as this process already holds it, for a door of Panic: a message bus nobody loaded, or one still
+    loading, has none yet, and a door that loaded it would put a slow disk or a broken copy between a press and its stop."""
+    with contextlib.suppress(Exception):
+        return sys.modules["supervisor.message_bus"].try_get_bridge()
+    return None
 
 
 def request_panic(bridge, text: str, *, startup_owner_command=None, evidence=None,

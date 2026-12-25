@@ -14,7 +14,7 @@ from ouroboros import config, mcp_catalog, mcp_client, mcp_oauth, server_boot, t
 from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
-from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
+from tests._mcp_loopback import loopback, refuses  # noqa: F401 -- the HTTP fixture of a real answer
 from tests._mcp_task_harness import raw_server
 
 
@@ -1126,34 +1126,16 @@ def test_an_answer_stays_one_when_the_sdks_output_schema_listing_runs_out_of_tim
     assert call_now()["ok"] is True  # but the server had answered the call itself
 
 
-def test_an_http_404_to_the_calls_post_is_no_answer_though_the_sdk_raises_an_error_for_it(loopback):  # noqa: F811
-    expired = threading.Event()
-
-    def expire(app):
-        async def route(scope, receive, send):
-            if not expired.is_set() or scope.get("type") != "http" or scope.get("method") != "POST":
-                return await app(scope, receive, send)
-            events = []
-            while not events or events[-1].get("more_body"):
-                events.append(await receive())
-            if json.loads(b"".join(event.get("body", b"") for event in events)).get("method") == "tools/call":
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b"session expired"})
-                return
-
-            async def replay():
-                return events.pop(0) if events else await receive()
-            return await app(scope, replay, send)
-        return route
-
-    _app, url = loopback("http", {}, wrap=expire)
+def test_an_http_404_to_the_calls_post_is_no_answer(loopback):  # noqa: F811
+    expired = threading.Event()  # the server lost the session: its POST answers 404 with no JSON-RPC message
+    _app, url = loopback("http", {}, wrap=refuses(404, "session expired", when=expired.is_set))
     manager = mcp_client.MCPManager()
     manager.reconfigure(settings(url=url, transport="streamable_http"))
     assert manager.refresh_server("demo")["ok"]
     assert manager._call_tool_result("mcp_demo__echo", {"text": "live"}).status == "ok" and call_now()["ok"] is True
-    expired.set()  # the server lost the session: its POST answers 404 with no JSON-RPC message
+    expired.set()
     lost = manager._call_tool_result("mcp_demo__echo", {"text": "expired"})
-    assert lost.code == "MCP_ERROR" and "Session terminated" in lost.text  # the SDK's own error for that id
+    assert lost.code == "MCP_ERROR" and "HTTP 404 Not Found, Retry-After: 60: session expired" in lost.text
     assert call_now()["ok"] is False
 
 
@@ -1168,20 +1150,8 @@ def test_an_http_404_at_the_end_of_a_same_origin_redirect_is_no_answer_either(lo
                 await send({"type": "http.response.start", "status": status, "headers": [(b"location", b"/mcp")]})
                 await send({"type": "http.response.body", "body": b""})
                 return
-            if not expired.is_set() or scope.get("type") != "http" or scope.get("method") != "POST":
-                return await app(scope, receive, send)
-            events = []
-            while not events or events[-1].get("more_body"):
-                events.append(await receive())
-            if json.loads(b"".join(event.get("body", b"") for event in events)).get("method") == "tools/call":
-                reached.append((scope["path"], dict(scope["headers"]).get(b"x-api-key")))
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b"session expired"})
-                return
-
-            async def replay():
-                return events.pop(0) if events else await receive()
-            return await app(scope, replay, send)
+            await refused(scope, receive, send)
+        refused = refuses(404, "session expired", when=expired.is_set, seen=reached)(app)
         return route
 
     _app, url = loopback("http", header, wrap=alias)
@@ -1191,8 +1161,9 @@ def test_an_http_404_at_the_end_of_a_same_origin_redirect_is_no_answer_either(lo
     assert manager._call_tool_result("mcp_demo__echo", {"text": "live"}).status == "ok" and call_now()["ok"] is True
     expired.set()
     lost = manager._call_tool_result("mcp_demo__echo", {"text": "expired"})
-    assert reached == [("/mcp", b"synthetic-alias-key" if key else None)]  # the redirected POST, its header as sent
-    assert lost.code == "MCP_ERROR" and "Session terminated" in lost.text and call_now()["ok"] is False
+    [(path, headers)] = reached  # the redirected POST, its header as sent
+    assert (path, headers.get(b"x-api-key")) == ("/mcp", b"synthetic-alias-key" if key else None)
+    assert lost.code == "MCP_ERROR" and "HTTP 404 Not Found" in lost.text and call_now()["ok"] is False
 
 
 @pytest.mark.parametrize("mode, answered", [("protocol", True), ("invalid_result", True), ("good", True),

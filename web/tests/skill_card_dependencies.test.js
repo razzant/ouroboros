@@ -59,8 +59,7 @@ test('a refused start is said whole and in the page’s own words, however long 
     assert.ok(busy.includes('Close it or ask Ouroboros in chat, then start this skill again.') && !busy.includes('[truncated]'));
     assert.match(busy, /skills-tray-note"><span data-i18n-authored>\(companion &#39;daemon&#39; exited with code 1\)</);
     assert.doesNotMatch(busy, /data-i18n-authored>Port/, 'the page translates its own sentence');
-    for (const line of ['Port 80 can\'t be opened: Permission denied.', 'Port 80 was in use. Start this skill again.',
-        'Port 80 is in use by the skill other. Turn one of the two off.']) {
+    for (const line of ['Port 80 can\'t be opened: Permission denied.', 'Port 80 is in use by the skill other. Turn one of the two off.']) {
         assert.ok(said(line).includes(line.replace('\'', '’')) && !said(line).includes('data-skill-action="repair"'), line);
     }
     assert.match(said('skill \'demo\' load failure: ImportError: boom'), /data-i18n-authored>skill/);

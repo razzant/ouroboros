@@ -338,7 +338,9 @@ async def _host_post(api, path: str, payload: Dict[str, Any] | None,
         raise RuntimeError("Host Service port is invalid.") from None
     if not 1 <= port <= 65535:
         raise RuntimeError("Host Service port is invalid.")
-    async with httpx.AsyncClient(timeout=60, trust_env=False, follow_redirects=False) as client:
+    # An open door of this computer takes a connection at once. Windows refuses a closed one only after two seconds, as long
+    # as a Panic waits for its whole answer: by then nobody could tell it from a door that was asked and stayed silent.
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=1), trust_env=False, follow_redirects=False) as client:
         url = f"http://127.0.0.1:{port}{path}"
         try:
             response = await (client.get(url, headers=_host_headers(api)) if method == "GET" else
@@ -369,20 +371,17 @@ def _panic_is_current(update: Dict[str, Any]) -> bool:
         return False
 
 
-# The pause before an update the host did not accept is asked again, and the wait the phone hears of; any other failure
-# is never retried.
+# The pause before an update the host did not take is asked again, and the wait the phone hears of; a failure the host
+# answered with is never retried.
 _NOT_ACCEPTED_RETRY_SEC, _NOT_ACCEPTED_TOLD_SEC = 2.0, 15.0
 
 
-async def _accepted_after_unknown(api, payload: Dict[str, Any]) -> bool:
-    """After an unknown answer, the host's receipt for this exact message id, read once and never sent again:
-    True only when this skill's accepted row is there and its work was not lost (``GET /chat/operations``)."""
+async def _receipt(api, payload: Dict[str, Any]) -> str:
+    """The host's word on this exact message id, read once (``GET /chat/operations``): the state of its work, ``lost``
+    where the process that took it ended first, "" where the host has no such message of this skill."""
     ref = f"{int(payload.get('chat_id') or 0)}:{payload.get('client_message_id') or ''}"
-    try:
-        status, body = await _host_post(api, f"/chat/operations/{ref}", None, method="GET")
-    except Exception:
-        return False
-    return status == 200 and body.get("ok") is True and body.get("status") != "lost"
+    status, body = await _host_post(api, f"/chat/operations/{ref}", None, method="GET")
+    return str(body.get("status") or "") if status == 200 and body.get("ok") is True else ""
 
 
 async def _inject(api, payload: Dict[str, Any]) -> None:
@@ -390,18 +389,20 @@ async def _inject(api, payload: Dict[str, Any]) -> None:
     pinned_chat = str(settings.get("TELEGRAM_CHAT_ID") or "").strip()
     if not pinned_chat:
         raise InjectNotAccepted("The owner chat was unbound meanwhile")  # its next delivery meets the binding as it is
-    # An unknown outcome of an owner message (never Panic's door, never a press) is read back by its receipt.
-    reconcile = bool(payload.get("client_message_id")) and payload.get("text") != "/panic"
+    # The host knows an owner message by its id and takes it once, however often it comes: where no answer comes, the same
+    # one goes again until there is one. Never Panic, whose door is its own, and never a press, which has no id.
+    named, asked = bool(payload.get("client_message_id")) and payload.get("text") != "/panic", time.monotonic()
     try:
         status, body = taken(await _host_post(api, "/chat/inject", payload))
-    except InjectNotAccepted:
-        raise
-    except Exception:
-        if not (reconcile and await _accepted_after_unknown(api, payload)):
+        if named and (status >= 500 or body.get("rejoined")) and (state := await _receipt(api, payload)):
+            # In the host's history: one ordinary answer follows, no failure notice, unless a restart lost the work.
+            status = 500 if state == "lost" else 202
+    except httpx.TransportError as exc:
+        if not named:
             raise
-        status, body = 202, {}
-    if status >= 500 and reconcile and await _accepted_after_unknown(api, payload):
-        status = 202  # its words are in the host's history: one ordinary answer follows, no failure notice
+        silent = InjectNotAccepted("The host gave no answer")
+        silent.unanswered = time.monotonic() - asked
+        raise silent from exc
     if status >= 400:
         raise HostAnswered(status, body.get("code"))
     # A new user turn starts here — break the silent-mode chain so the next
@@ -852,15 +853,22 @@ async def _handle_owner_message(
         user_id = int(sender.get("id") or chat_id)
         try:
             sender_label = f"Telegram ({_extract_sender_label(sender, chat_id)})"
-            await asyncio.wait_for(_inject(api, {
+            asked = asyncio.ensure_future(_inject(api, {
                 "client_message_id": telegram_inbound.owner_client_id(client.bot_id, chat_id, int(message.get("message_id") or update_id)),
                 "text": "/panic", "chat_id": chat_id,
                 "sender_label": sender_label, "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label},
-                "user_id": user_id, "source": "telegram"}), timeout=2)
+                "user_id": user_id, "source": "telegram"}))
+            try:  # not wait_for: Python 3.10's loses a stop that lands with the answer, and this reader lived on
+                if not (await asyncio.wait({asked}, timeout=2))[0]:
+                    raise asyncio.TimeoutError
+            finally:
+                asked.cancel()
+            asked.result()
             return True
         except Exception as exc:
-            # A closed or silent service asked nobody. Its own answer stands: a refusal, or a stop that runs unsaved.
-            stops = (None if exc.code == "panic_unconfirmed" else False) if isinstance(exc, HostAnswered) else await panic_here(user_id, chat_id)
+            # A closed, silent or broken (500) service asked nobody. Its own answer stands: a refusal, or a stop that runs unsaved.
+            answered = isinstance(exc, HostAnswered) and exc.status != 500
+            stops = (None if exc.code == "panic_unconfirmed" else False) if answered else await panic_here(user_id, chat_id)
             if stops:
                 return True
             if stops is False and isinstance(exc, InjectNotAccepted):

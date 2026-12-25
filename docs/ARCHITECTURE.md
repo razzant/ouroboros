@@ -48,7 +48,7 @@ This book keeps three layers current. **Structural**: the components, modules, e
 
 ## Reference Atlas
 
-- [DEVELOPMENT.md](DEVELOPMENT.md) — how I change my body, a chapter for each kind of change.
+- [DEVELOPMENT.md](DEVELOPMENT.md) — how I change my body.
 - [DESIGN.md](DESIGN.md) — my interface and host-styled widgets (`web/ui.css`). Always read before designing one or its mockup, in any folder (`start_task`: `context_requires_self_body_docs=True`).
 - [PERSISTENCE.md](PERSISTENCE.md) — my data folder: forms, writers, lifetimes, effects of a deletion.
 - [CLIENT_CONTRACT.md](CLIENT_CONTRACT.md) — client rules beyond `GET /api/contract`: order, outcomes, identities, cards.
@@ -60,9 +60,9 @@ This book keeps three layers current. **Structural**: the components, modules, e
 - [PASSIVE_QUOTA_READ.md](PASSIVE_QUOTA_READ.md) — reading subscription quotas without spending them.
 - [USAGE_STORE.md](USAGE_STORE.md) — `state/usage.sqlite`, the record of money.
 - [MODEL_SEND_OBSERVABILITY.md](MODEL_SEND_OBSERVABILITY.md) — requests my host sends to models, not what a delegated model saw.
-- [Making and editing images](IMAGE_GENERATION.md); [video orders, their cost and recovery](VIDEO_GENERATION.md).
+- [IMAGE_GENERATION.md](IMAGE_GENERATION.md) — also editing; [VIDEO_GENERATION.md](VIDEO_GENERATION.md) — orders, cost and recovery.
 - [DEPLOYMENT.md](DEPLOYMENT.md) — folders, ports, first run without a screen, containers, hosted interfaces, policy.
 - [ANDROID_INSTALL.md](ANDROID_INSTALL.md) and [ANDROID_RECOVERY.md](ANDROID_RECOVERY.md) — experimental Android host.
 - [inventories/UI_CONTROL_TEXT_INVENTORY.md](inventories/UI_CONTROL_TEXT_INVENTORY.md) — generated list of UI texts.
 - `ouroboros/domains.toml` — each module's domain, allowed dependencies, owning manuals.
-- `README.md` and `CONTRIBUTING.md` — overview, releases; contributing, version policy.
+- `README.md` and `CONTRIBUTING.md` — overview, releases; version policy.

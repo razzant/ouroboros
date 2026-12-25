@@ -361,13 +361,14 @@ def test_the_second_check_reads_here_on_this_macs_engine_or_a_key(supervisor):
 
 def test_processing_tiers_come_from_the_engine_that_serves_the_call(monkeypatch):
     from ouroboros import llm_claudexor, remote_engines
+    from ouroboros.gateways import claudexor_metadata
 
     asked = []
     proven = {"ssh_host": "build.invalid", "engine_home": "~/.claudexor/v3", "store": "srv-store",
               "engine_version": "6.4.0", "engine_build_sha": "same-build"}
     published = {"vps": proven}
     monkeypatch.setattr(llm_claudexor, "_PROCESSING_PREFERENCES", {})
-    monkeypatch.setattr(llm_claudexor, "current_engine", lambda: ("6.4.0", "same-build"))  # the same build as vps
+    monkeypatch.setattr(claudexor_metadata, "current_engine", lambda: ("6.4.0", "same-build"))  # the same build as vps
     monkeypatch.setattr(remote_engines, "published", lambda name: published.get(name))
     monkeypatch.setattr(llm_claudexor, "model_sources",
                         lambda *, processing_view=False, engine="": (asked.append(engine), CATALOGS[engine])[1])

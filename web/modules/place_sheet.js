@@ -5,7 +5,7 @@
 import { disposeNotices } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { shellLayers } from './layers.js';
+import { bindDialogLayer, shellLayers } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { renderSegmentedField } from './page_header.js';
@@ -380,18 +380,15 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
     return dialog;
 }
 
-let sheetsShown = 0;
-
 export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shellLayers() }) {
     const body = dialog.querySelector('[data-place-body]');
-    const layer = `sheet:${++sheetsShown}`;
     let closed = false;
-    let disposeFocus = null;
+    let disposeFocus = null, disposeLayer = null;
     const disposeFade = bindScrollFade(body);
     const close = () => {
         if (closed) return;
         closed = true;
-        layers?.remove(layer);
+        disposeLayer?.();
         disposeNotices(dialog);  // what a link pressed in the sheet answered (toast.js `modalNotice`) leaves with it
         if (dialog.open && typeof dialog.close === 'function') dialog.close();
         disposeFade();
@@ -401,7 +398,7 @@ export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shell
     };
     const back = () => { if (!onBack?.()) close(); };
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); back(); });
-    dialog.addEventListener('close', close);  // a native close (the shared Back's fallback) disposes the sheet too
+    dialog.addEventListener('close', close);  // a native close (the engine's own) disposes the sheet too
     dialog.addEventListener('click', (event) => {
         if (event.target === dialog || event.target.closest('[data-place-close]')) close();
     });
@@ -409,10 +406,8 @@ export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shell
     document.body.appendChild(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
     disposeFocus = bindDialogFocus(dialog, { initialFocus: body, returnFocus, onEscape: back });
-    // The open sheet is a layer of the shell's stack (layers.js), whichever page opened it: Telegram shows its Back while it
-    // is open, and Back (Telegram's, the system's, the browser's) takes what it shows first, a question over it, then its
-    // reader, then the sheet. Its native modal holds the page inert and its own focus, so the stack does neither.
-    layers?.push({ id: layer, el: dialog, modal: false, focus: false, opener: null, onClose: () => { back(); return closed; } });
+    // Back (Telegram's, the system's, the browser's) takes a question over the sheet, then its reader, then the sheet.
+    disposeLayer = bindDialogLayer(dialog, back, layers);
     return { close, body, layers, get closed() { return closed; } };
 }
 

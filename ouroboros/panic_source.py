@@ -76,15 +76,3 @@ def record_source(root, **evidence):
     except Exception:
         log.exception("Panic source evidence could not be prepared")
 
-
-def source_evidence(request, kind, *, skill_name=None, client_surface=None):
-    client = getattr(request, "client", None)
-    return {"ingress": kind, "owner_surface": "unknown",
-            "peer": {"address": list(client) if client else None},
-            "client_surface": client_surface, "skill_name": skill_name}
-
-
-def ingress_record(request, kind, *, skill_name=None, client_surface=None):
-    from ouroboros.config import resolve_data_dir
-    record_source(resolve_data_dir(), **source_evidence(request, kind, skill_name=skill_name,
-                                                       client_surface=client_surface))

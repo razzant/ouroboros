@@ -27,6 +27,7 @@ import {
     renderMarkdown,
 } from './utils.js';
 import { formatLimitUsd } from './storage_format.js';
+import { captureQuestionTurn } from './confirm_dialog.js';
 import { renderSkillIcon } from './page_icons.js';
 import { keepSelection, restoreSelection, ownFootEnd, ownLiveActionsEl, paintCardFactMarkup, paintCardFactRows, timelineReplyAttrs } from './chat_render_batch.js';
 export { ownLiveActionsEl, resayLiveCard } from './chat_render_batch.js';
@@ -364,13 +365,14 @@ async function readLiveActivities() {
  * destructive command for a later reconnect.
  */
 export async function confirmAndSendRestart({ openConfirmDialog, ws, readActivities = readLiveActivities }) {
+    const newest = captureQuestionTurn();  // the census may answer late: a key meant for what was opened meanwhile restarts nothing
     let activities = null;
     try {
         activities = await readActivities();
     } catch {
         activities = null;
     }
-    const confirmed = await openConfirmDialog({
+    const asks = newest(), confirmed = asks && await openConfirmDialog({ ...asks,
         title: 'Restart agent', body: restartConfirmBody(activities), details: RESTART_FACTS, confirmLabel: 'Restart', danger: true,
     });
     if (!confirmed) return 'cancelled';

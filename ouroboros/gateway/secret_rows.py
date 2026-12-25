@@ -165,7 +165,7 @@ def mask_connections(rows: Any) -> list:
                 if value := str(clone.get(field) or ""):
                     # Mask the key the compatible client sends. Padding can otherwise shrink a
                     # placeholder on read-back or make a short key look long enough to show.
-                    if flat == "OPENAI_COMPATIBLE_API_KEY":
+                    if flat == PROVIDER_KINDS["openai-compatible"].flat_key("api_key"):
                         # Keep the legacy echo for blank-filled keys. The new Hopscotch form reads them as unset.
                         value = value.strip() or ("" if profile_of(row) == hopscotch.PROFILE else "***")
                     clone[field] = mask_settings_secret(flat, value)

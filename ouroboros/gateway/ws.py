@@ -21,8 +21,9 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from ouroboros import chat_uploads, host_notice
 from ouroboros.asgi_beat import ASGI_BEAT
 from ouroboros.config import DATA_DIR
-from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion
+from ouroboros.gateway._helpers import run_sync_to_completion, settle_to_completion, take_panic
 from ouroboros.gateway.completion_gist import short_gist_frame
+from ouroboros.owner_commands import read_command
 from ouroboros.process_logging import RecordHandoff
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
@@ -658,6 +659,19 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                 continue
 
             msg_type = str(msg.get("type", "") or "")
+            payload = msg.get("content", "") if msg_type == "chat" else msg.get("cmd", "")
+            command = read_command(payload).name if msg_type in ("chat", "command") else ""
+            if command == "/panic":  # before a skill's frames, the schema and every module below, never in the chat's order
+                saved = await take_panic(websocket, payload, "chat_command" if msg_type == "chat" else "web_ui_ws",
+                                         msg.get("client_surface"))
+                # Acknowledged once the stop is saved for the next start, saying so (``persisted``: a core before #5015 sent
+                # this frame unsaved); unconfirmed, no frame: the page's own wait reports it, and nothing resends.
+                if saved:
+                    await websocket.send_text(json.dumps({"type": "panic_accepted", "persisted": True}))
+                elif saved is None:
+                    await websocket.send_text(json.dumps({"type": "log", "data": {
+                        "level": "warning", "message": "Panic emergency owner is unavailable."}}))
+                continue
             if await _dispatch_extension_message(websocket, msg, msg_type):
                 continue
 
@@ -668,14 +682,8 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                 from ouroboros.gateway.contracts import ChatInbound, CommandInbound
                 from ouroboros.gateway.schema import validate_ingress
                 from ouroboros.peer_letter_reply import is_selection as selects_letter_part
-                from ouroboros.owner_commands import read_command
 
                 peer_reply = selects_letter_part(msg.get("reply_to"))
-                command = read_command(msg.get("content" if msg_type == "chat" else "cmd", "")).name
-                if peer_reply and command == "/panic":
-                    # The independent emergency path consumes no Reply and must never wait for its admissibility.
-                    msg = {k: v for k, v in msg.items() if k not in ("reply_to", "reply_excerpt")}
-                    peer_reply = False
                 schema_errors = validate_ingress(
                     msg, ChatInbound if msg_type == "chat" else CommandInbound)
                 if peer_reply and (schema_errors or msg_type == "command" or command):
@@ -696,7 +704,6 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     }))
                     continue
 
-            payload = msg.get("content", "") if msg_type == "chat" else msg.get("cmd", "")
             if msg_type in ("chat", "command") and (payload or (msg_type == "chat" and msg.get("attachments"))):
 
                 try:
@@ -708,24 +715,6 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     from supervisor.message_bus import try_get_bridge
 
                     bridge = try_get_bridge()
-                    if command == "/panic":
-                        from ouroboros.gateway._helpers import request_drive_root
-                        from ouroboros.panic_source import source_evidence
-                        from ouroboros.server_control import panic_input_confirmed, request_panic
-                        evidence = source_evidence(websocket, "chat_command" if msg_type == "chat" else "web_ui_ws",
-                                                   client_surface=msg.get("client_surface"))
-                        root = request_drive_root(websocket)  # the folder this door's publication is saved in
-                        if request_panic(bridge, payload, evidence=evidence, data_dir=root,
-                                         startup_owner_command=getattr(websocket.app.state, "startup_owner_command", None)):
-                            # Acknowledged once the stop is saved for the next start, saying so (``persisted``: a core
-                            # before #5015 sent this frame unsaved); unconfirmed, no frame: the page's own wait reports
-                            # it, and nothing resends.
-                            if await panic_input_confirmed(data_dir=root):
-                                await websocket.send_text(json.dumps({"type": "panic_accepted", "persisted": True}))
-                        else:
-                            await websocket.send_text(json.dumps({"type": "log", "data": {
-                                "level": "warning", "message": "Panic emergency owner is unavailable."}}))
-                        continue  # Never enter ordered chat acceptance or ordinary command admission.
                     if msg_type == "chat":
                         # Live admission is bound to this serving connection's confirmed profile:
                         # a frame whose page proves a DIFFERENT profile is not saved here (#3294).

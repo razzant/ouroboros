@@ -113,7 +113,7 @@ def test_named_owner_inject_in_publication_room_needs_no_command_binding(tmp_pat
     room = create_project(tmp_path, "reports")["chat_id"]
     task, (question, _), _ = _waiting(tmp_path, ingress, room)
 
-    async def authenticate(_ctx, token, permission):
+    async def authenticate(_ctx, token, permission, *, urgent=False):
         assert (token, permission) == ("test-token", "inject_chat")
         return "reviewed-connector", {}  # exercise the real route after its owner grant check
 
@@ -177,7 +177,7 @@ def test_unnamed_host_inject_counts_only_after_canonical_dequeue(tmp_path, ingre
     unrelated = create_project(tmp_path, "unrelated")["chat_id"]
     task, (question, wrong_question), _ = _waiting(tmp_path, ingress, room)
 
-    async def authenticate(_ctx, token, permission):
+    async def authenticate(_ctx, token, permission, *, urgent=False):
         assert (token, permission) == ("test-token", "inject_chat")
         return "reviewed-connector", {}
 
@@ -225,7 +225,7 @@ def test_unnamed_inject_replay_rejoins_its_row_but_next_bridge_has_a_new_identit
     room = create_project(tmp_path, "reports")["chat_id"]
     text = "Keep the report private."
 
-    async def authenticate(_ctx, token, permission):
+    async def authenticate(_ctx, token, permission, *, urgent=False):
         assert (token, permission) == ("test-token", "inject_chat")
         return "reviewed-connector", {}
 
@@ -298,7 +298,7 @@ def test_web_main_accepts_only_linked_reply_of_bound_external_owner(tmp_path, in
     publication = create_project(tmp_path, "reports")["chat_id"] if mode == "project" else 1
     task, (question, other_question), _ = _waiting(tmp_path, ingress, publication)
 
-    async def authenticate(_ctx, token, permission):
+    async def authenticate(_ctx, token, permission, *, urgent=False):
         assert (token, permission) == ("test-token", "inject_chat")
         return "reviewed-connector", {}
 

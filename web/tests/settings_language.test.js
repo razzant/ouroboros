@@ -299,6 +299,13 @@ test('import reads the chosen file into the import endpoint and reloads; export 
     assert.deepEqual(regen[1], { language: 'ru' });
     assert.equal(client.calls.filter(([name]) => name === 'uiI18n').length, readsBeforeRegen + 1, 'regenerate re-reads the memory once');
     assert.equal(toasts.at(-1)[1], 'success');
+
+    const { currentPayload } = await import('../modules/i18n.js');
+    const held = currentPayload();
+    client.set({ language: '', chosen: false, english: true, entries: {}, revision: 0, memory_error: 'busy', languages: [] });
+    p.regenerateButton.fire('click');
+    await settle();
+    assert.equal(currentPayload(), held, 'a read that brings no dictionary takes none away');
 }));
 
 for (const oldEntry of [true, false]) {

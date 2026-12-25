@@ -11,13 +11,11 @@ from __future__ import annotations
 
 import json
 import sys
-from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import mcp_client
-from ouroboros.mcp_catalog import (_HTTP_REJECTION, _POST_EXCHANGE, _note_rejected_notification,
-                                   carrying_http_rejection)
+from ouroboros.mcp_catalog import _HTTP_REJECTION, _note_rejected_notification, carrying_http_rejection
 from ouroboros.mcp_client import _list_tools_async, _run_async, normalize_server_config
 from ouroboros.mcp_schema import _exception_text
 from tests.test_mcp_client import _FakeTransport, _good_server, _settings, _wire_manager
@@ -505,7 +503,6 @@ def test_note_joins_only_the_closed_stream_family():
 def test_hook_records_only_a_standard_stage_name():
     class Response:
         status_code = 500
-        request = SimpleNamespace(extensions={_POST_EXCHANGE: object()})
 
     slot = {}
     token = _HTTP_REJECTION.set(slot)
@@ -514,8 +511,7 @@ def test_hook_records_only_a_standard_stage_name():
         _note_rejected_notification(Response(), {"method": "tools/call"})
         assert slot == {}
         _note_rejected_notification(Response(), {"method": "notifications/initialized"})
-        assert slot == {"method": "notifications/initialized", "status": 500,
-                        "exchange": Response.request.extensions[_POST_EXCHANGE]}
+        assert slot == {"method": "notifications/initialized", "status": 500}
     finally:
         _HTTP_REJECTION.reset(token)
 

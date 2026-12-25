@@ -23,6 +23,7 @@ the older field; their comparators let ``same_birth`` decide first.
 
 from __future__ import annotations
 
+import os
 import re
 
 from ouroboros import platform_darwin_abi
@@ -74,6 +75,19 @@ def process_kernel_birth(pid: int) -> str | None:
     except Exception:
         return None  # unknown evidence holds; it must never abort a custody sweep
     return token if birth_identity(token) else None
+
+
+_OWN = (0, "")  # this process's number and birth, once the system has answered
+
+
+def own_kernel_birth() -> str:
+    """This process's own birth, "" while the system does not tell it. It never changes, so an answer is kept (a fork
+    asks for its own): on Windows every lock stamps it."""
+    global _OWN
+    own, pid = _OWN, os.getpid()
+    if own[0] != pid and (born := process_kernel_birth(pid)):
+        own = _OWN = (pid, born)
+    return own[1] if own[0] == pid else ""
 
 
 def process_zombie(pid: int) -> bool | None:

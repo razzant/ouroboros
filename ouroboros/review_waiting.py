@@ -297,9 +297,9 @@ def wake_on_schema():
                            "Panel waves only; subject=system retains its synchronous report wait.",
             "properties": {**{key: {"type": "array", "items": {"type": "string"}, "description": description}
                               for key, description in {
-                                  "tasks": "Readable task ids whose letter or terminal wakes you.",
-                                  "runs": "Your ordinary delegated run ids whose terminal wakes you.",
-                                  "reviewers": "Counted row ids/handles in this ask; answer or terminal unavailability wakes you."}.items()},
+                                  "tasks": "Readable task ids whose letter or terminal wakes me.",
+                                  "runs": "My ordinary delegated run ids whose terminal wakes me.",
+                                  "reviewers": "Counted row ids/handles in this ask; answer or terminal unavailability wakes me."}.items()},
                            "wake_at": {"type": "string", "description": "Absolute ISO-8601 time with timezone."}}}
 
 

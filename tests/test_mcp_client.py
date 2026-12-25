@@ -909,7 +909,7 @@ def test_helpers_round_trip_with_global_singleton():
     _wire_manager(mgr, fake)
     mcp_client.reconfigure_from_settings(_settings(_good_server(id="svc")))
     mgr.refresh_server("svc")
-    out = mcp_client.call_mcp_tool("mcp_svc__echo", {})
+    out = mcp_client.get_manager().call_tool("mcp_svc__echo", {})
     assert "global-result" in out
     assert "untrusted data" in out
 
