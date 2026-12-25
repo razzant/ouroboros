@@ -30,7 +30,8 @@ WINDOW_CADENCE_NOTE = "Window watches may make extra checks around an opening or
 WATCH_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "description": (
-        "A read repeated without a model until its answer changes, on my human's request cited in owner_words. The host "
+        "A read repeated without a model between checks, on my human's request cited in owner_words; a change in its "
+        "answer starts the task. The host "
         "takes only a tool that declares itself a read; what each read costs it does not know, and it asks nobody "
         "again: my human has seen the setup only if I showed it. The first answer is the baseline; an already due window fires. The task sees counts/times or window "
         "keys in schedule_occurrence.watch, never the value or the arguments: its text needs a private pointer to them. An "

@@ -475,13 +475,13 @@ def get_tools() -> List[ToolEntry]:
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "name": {"type": "string", "description": "Optional label for this promise, in your own words."},
+                        "name": {"type": "string", "description": "A label, in your own words."},
                         "relation": {"type": "string", "enum": ["related", "independent"],
                                      "description": "related = this work continued: its money limit, hard deadline and Stop still hold. independent = separate work. The author, cron and text do not decide it. A note is always independent."},
                         "destination": {"type": "string", "enum": ["place", "owner"], "description": (
                             "'place': this place's promise. 'owner' schedules "
                             "nothing: start the owner's private work with start_task(destination='owner', owner_quote=...) "
-                            "and let that new root schedule its follow-up.")},
+                            "and that new root schedules its follow-up.")},
                         "run_at": {
                             "type": "string",
                             "description": "One-shot ISO 8601 instant to fire at/after (naive = UTC).",
@@ -503,7 +503,7 @@ def get_tools() -> List[ToolEntry]:
                             "type": "string",
                             "description": (
                                 "The future task's assignment or the note's exact text, in your own words "
-                                f"(max {_MAX_OBJECTIVE_CHARS} chars; longer is refused, never cut). It can name the skill or "
+                                f"(max {_MAX_OBJECTIVE_CHARS} chars; longer is refused). It can name the skill or "
                                 "knowledge that holds the procedure."
                             ),
                         },
@@ -515,7 +515,7 @@ def get_tools() -> List[ToolEntry]:
                             "type": "string",
                             "description": (
                                 "What the future task should start from: facts, ids, paths "
-                                f"(max {_MAX_CONTEXT_CHARS} chars; longer is refused, never cut)."
+                                f"(max {_MAX_CONTEXT_CHARS} chars; longer is refused)."
                             ),
                         },
                         "reasoning_effort": {
@@ -547,7 +547,7 @@ def get_tools() -> List[ToolEntry]:
                 "with its state and last outcome; update = only the fields you give: a blank one keeps its value, a pause "
                 "or hold stays; disable = pause; delete = withdraw, which restore undoes until retention removes the row; "
                 "restore = turn a paused or withdrawn one on, or release a hold. disable and delete stop future starts; "
-                "work already started goes on. A schedule that has fired or ended starts again only with a new run_at, "
+                "work already started goes on. A schedule with nothing left to fire starts again only with a new run_at, "
                 "cron or watch, or a later until. Only a root task changes schedules; a place sees and withdraws only its "
                 "own."
             ),

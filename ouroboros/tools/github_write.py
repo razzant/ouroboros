@@ -531,8 +531,8 @@ def run_write(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) -
 SCHEMA: Dict[str, Any] = {
     "name": "github_write",
     "description": (
-        "Write to GitHub as the identity github_read whoami names. Merging is pr_merge; nothing here pushes a branch or "
-        "forks a repository. Methods: comment = on an issue, a PR or a discussion, or a reply in a PR's code thread or a "
+        "Write to GitHub as the identity github_read whoami names. Merging is pr_merge; nothing here pushes or forks. "
+        "Methods: comment = on an issue, a PR or a discussion, or a reply in a PR's code thread or a "
         "discussion (reply_to); create_issue; create_pr = open a PR from a branch already on GitHub, with expect head_sha "
         "and base_sha; update = the title, body, state or labels of an issue or PR; with kind='pr' also base or draft, and "
         "title, body, base and draft then take expect head_sha, base also base_sha; review = submit a PR review; "
@@ -542,11 +542,11 @@ SCHEMA: Dict[str, Any] = {
     "parameters": {"type": "object", "properties": {
         "method": {"type": "string", "enum": list(METHODS)},
         "kind": {"type": "string", "enum": ["issue", "pr", "discussion"],
-                 "description": "comment: 'discussion' targets a discussion number; issue and pr share one conversation route. update: 'pr' as above"},
+                 "description": "comment: 'discussion' for a discussion; issue and pr are one conversation. update: 'pr' as above"},
         "target": {"type": ["integer", "string"], "default": "",
                    "description": "issue/PR/discussion number; for resolve_thread the review thread node id"},
         "body": {"type": "string", "description": "Markdown body; PR update: omitted leaves it, empty clears it"},
-        "title": {"type": "string", "description": "create_issue / create_pr / update: the title"},
+        "title": {"type": "string", "description": "create_issue / create_pr / update"},
         "head": {"type": "string", "description": "create_pr: existing branch or OWNER:BRANCH; a fork uses the same repository name"},
         "base": {"type": "string", "description": "create_pr / update kind=pr: base branch"},
         "draft": {"type": "boolean", "description": "create_pr: default false; update kind=pr: true makes draft, false makes ready; separate from field edits"},
@@ -566,9 +566,9 @@ SCHEMA: Dict[str, Any] = {
         "expect": {"type": "object", "default": {}, "properties": {
             "head_sha": {"type": "string"}, "base_sha": {"type": "string"}, "state": {"type": "string"}, "updated_at": {"type": "string"}},
                    "description": (
-                       "What you last read of the target (40-hex SHAs); if it has moved since, nothing is sent. Elsewhere optional, "
-                       "on an issue or PR: head_sha, state, updated_at. Checked just before sending, not a server-side "
-                       "compare-and-swap")},
+                       "What you last read of the target (40-hex SHAs); if it has moved since, nothing is sent. Required as "
+                       "above by create_pr and update kind='pr'; optional on other writes to an issue or PR: head_sha, state, "
+                       "updated_at. Checked just before sending, not a server-side compare-and-swap")},
         "http_method": {"type": "string", "enum": list(HTTP_METHODS), "default": "POST", "description": "api: the REST verb"},
         "route": {"type": "string", "default": "", "description": "api: REST route, e.g. repos/{owner}/{repo}/issues/7/labels"},
         "input": {"type": "object", "default": {}, "description": "api: the JSON request body"},
