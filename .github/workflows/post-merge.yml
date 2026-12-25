@@ -123,9 +123,13 @@ jobs:
       # As in ci.yml's full-test-runs: Windows runners report two physical cores for four vCPUs,
       # and the workload waits on storage, not the CPU.
       OUROBOROS_PREFLIGHT_TEST_WORKERS: ${{ matrix.os == 'windows-latest' && '4' || '' }}
+    # Every set-up step ends long before the job would (the longest of seven checks took 55 seconds): a job that meets its own
+    # limit ends the whole run as `cancelled`, a tolerated `windows-part` too and whatever the legs found (run 51722502290),
+    # and no reader takes a cancelled run for a measurement.
     steps: &leg_steps
       - &checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 5
         with:
           fetch-depth: 0  # the base and every commit a bisection probes
       - name: Prepare OpenSSH for the disposable local test daemon
@@ -148,6 +152,7 @@ jobs:
       - &setup_python
         uses: ./.github/actions/setup-python-env
         id: setup_python
+        timeout-minutes: 5
         with:
           interpreter: ${{ matrix.interpreter }}
           install-project: 'false'
@@ -160,6 +165,7 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: ${{ !cancelled() }}
         id: setup_node
+        timeout-minutes: 3
         with:
           node-version: '22'
       # The POSIX utilities the Windows legs of ci.yml give the same tests (rsync among them).
@@ -167,6 +173,7 @@ jobs:
         name: Set up Windows POSIX test utilities
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         id: posix_tools
+        timeout-minutes: 5
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
         with:
           msystem: MSYS
@@ -200,7 +207,7 @@ jobs:
         run: python scripts/post_merge_check.py growth --evidence-dir "$RUNNER_TEMP/$EVIDENCE_NAME" --base "$BASE" --head "$GITHUB_SHA"
       - name: Fetch what other Windows machines ran
         if: ${{ !cancelled() && runner.os == 'Windows' && needs.window.outputs.parts != '[]' }}
-        timeout-minutes: 10
+        timeout-minutes: 5
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -322,7 +329,7 @@ jobs:
         include:
           - &windows {os: windows-latest, leg: windows, interpreter: setup-python, journal: PERSIST, gates: ''}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 320
+    timeout-minutes: *leg_minutes
     permissions:
       contents: read
     defaults: *leg_defaults
@@ -341,6 +348,7 @@ jobs:
       # With the inventory of each pass (selection.json), by which the leg judges it as one of its own.
       - name: Hand the share to the Windows leg
         if: ${{ !cancelled() }}
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: post-merge-part-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}

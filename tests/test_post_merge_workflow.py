@@ -212,8 +212,10 @@ def test_the_steps_check_retry_attribute_hand_over_and_report_in_order():
     publish = STEPS["publish"]
     assert publish["run"].startswith("python scripts/post_merge_check.py summary ")
     assert publish["if"] == "${{ !cancelled() }}" and "continue-on-error" not in publish
-    # Every step, the job timeout included, ends before GitHub would cancel the run.
-    assert sum(step.get("timeout-minutes", 0) for step in JOB["steps"]) < JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES
+    # Every step, the job timeout included, ends before GitHub would cancel the run: on each system, its own steps together.
+    for system, others in (("Linux", ("runner.os == 'Windows'",)), ("Windows", ("runner.os == 'Linux'", "'--size'"))):
+        own = [step for step in JOB["steps"] if not any(other in step.get("if", "") for other in others)]
+        assert sum(step.get("timeout-minutes", 0) for step in own) < JOB["timeout-minutes"] <= HOSTED_JOB_MINUTES, system
 
 
 def test_every_machine_can_finish_what_the_widest_window_gives_it():
@@ -228,8 +230,10 @@ def test_every_machine_can_finish_what_the_widest_window_gives_it():
     selected = STEPS["selected"]
     [work] = [step for step in PART["steps"] if "--part " in step.get("run", "")]
     assert MACHINE_BYTES / 1e6 * SLOWEST_MINUTES_A_MEGABYTE + REST_OF_THE_STEP < min(selected["timeout-minutes"], work["timeout-minutes"])
-    # A part cut by the limit of its step still hands over what it saw; cut with its whole job it would not.
-    assert work["continue-on-error"] is True and work["timeout-minutes"] + 30 < PART["timeout-minutes"] <= HOSTED_JOB_MINUTES
+    # A part cut by the limit of a step still hands over what it saw. Cut with its whole job it would not, and GitHub would
+    # call the run `cancelled`, tolerated or not (run 51722502290): a measurement that no installed reader accepts.
+    limits = [step.get("timeout-minutes") for step in PART["steps"] if "uses" in step or "scripts/" in step["run"]]
+    assert work["continue-on-error"] is True and all(limits) and sum(limits) + 30 < PART["timeout-minutes"] <= HOSTED_JOB_MINUTES
     later = [STEPS[name] for name in ("classify", "attribute", "route", "cost_contract")]
     assert all(type(step["timeout-minutes"]) is int and step["timeout-minutes"] > 0 for step in later)
     assert selected["timeout-minutes"] + sum(step["timeout-minutes"] for step in [STEPS["growth"], *later]) < (
