@@ -181,9 +181,15 @@ function earlierFilesHtml(files) {
         + `<div>${files.map((file) => fileRow(fileHtml(file))).join('')}</div></details>`;
 }
 
-// The capture's own names of its kinds, in a person's words; its other reasons are sentences already.
-const LEFT_OUT_REASONS = { 'dotenv secret': 'may hold passwords or keys', 'junk artifact': 'a temporary or system file',
-    'incidental lockfile: no matching changed manifest found': 'a lock file whose own project file did not change' };
+// The capture's own names of its kinds, in a person's words; any other reason is shown as the host wrote it.
+const LEFT_OUT_REASONS = new Map([
+    ['dotenv secret', 'may hold passwords or keys'],
+    ['private key material (PEM private-key header)', 'holds a private key'],
+    ['junk artifact', 'a temporary or system file'],
+    ['incidental lockfile: no matching changed manifest found', 'a lock file whose own project file did not change'],
+    ['a folder with a Git repository of its own: no patch carries it', 'a folder with a Git repository of its own'],
+    ['a link to a folder: this patch does not carry it', 'a link to a folder'],
+]);
 
 // Files of this task that the host left out of its result by its rules; a tap opens the reasons, on a phone too.
 function leftOutHtml({ rows, total }) {
@@ -191,7 +197,8 @@ function leftOutHtml({ rows, total }) {
     const names = rows.slice(0, RESULT_FILE_ROWS).map(name);
     const more = total - names.length;
     if (more > 0) names.push(fmt('… {count} more', { count: number(more) }));
-    const reasons = rows.map((row) => fileRow(escapeHtml(`${name(row)}: ${tx(LEFT_OUT_REASONS[row.reason] || row.reason)}`)));
+    const why = (reason) => (LEFT_OUT_REASONS.has(reason) ? tx(LEFT_OUT_REASONS.get(reason)) : reason);
+    const reasons = rows.map((row) => fileRow(escapeHtml(`${name(row)}: ${why(row.reason)}`)));
     return `<details class="ui-disclosure md-li"><summary>${escapeHtml(
         fmt('Not included in the result: {names}', { names: names.join(', ') }))}</summary><div>${reasons.join('')}`
         + `<span class="md-li">${escapeHtml(tx('Leaving a file out of the result does not delete it from the folder.'))}</span></div></details>`;

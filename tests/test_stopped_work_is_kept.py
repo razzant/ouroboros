@@ -42,28 +42,36 @@ def _patch(env):
     return "".join(path.read_text(encoding="utf-8") for path in task_artifacts_dir(env.root, TASK).rglob("*.patch"))
 
 
-@pytest.mark.parametrize("door", ["stop", "tree", "assignment_pass", "assignment_pass_without_money"])
+@pytest.mark.parametrize("door", ["stop", "tree", "assignment_pass", "while_the_pass_asks_for_money"])
 def test_a_parked_tasks_stop_saves_its_edits_first(env, tmp_path_factory, monkeypatch, door):
     fields = _folder(tmp_path_factory)
     row, _pause = _parked(env.root, env.monkeypatch, task_id=TASK,
                           extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
     write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
-    _stop(env, door)
-    if door.startswith("assignment_pass"):  # a parent's Stop is written first and wakes its custody later: the tick is earlier
+    if door == "while_the_pass_asks_for_money":  # a reached limit does not end the row before its Stop does
         from ouroboros import usage_admission
         from supervisor import state
-        from supervisor.worker_assignment import _assign_before_capacity, _candidate_ineligible
+        from supervisor.worker_assignment import _assign_before_capacity
+
+        def refused(rows, **_kwargs):
+            _stop(env)
+            return dict.fromkeys(rows, True)
+
+        row.pop("_budget_pause")
+        monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+        monkeypatch.setattr(usage_admission, "global_limit_refusals", refused)
+        _assign_before_capacity()
+        assert load_task_result(env.root, TASK)["status"] == "scheduled" and env.workers.PENDING == [row]
+    else:
+        _stop(env, door)
+    if door == "assignment_pass":  # a parent's Stop is written first and wakes its custody later: the tick is earlier
+        from supervisor.worker_assignment import _candidate_ineligible
 
         row.pop("_budget_pause")  # a continuation about to run, not a row a hold keeps out of the choice anyway
         with env.q._queue_lock:
             assert env.workers._drop_cancelled_pending() is True
         assert [task["id"] for task in env.workers.PENDING] == [TASK] and ci.active_intent(env.root, TASK)
         assert _candidate_ineligible(env.q, row, 5.0, set()) is True
-        if door == "assignment_pass_without_money":  # a reached limit does not end the row before its Stop does
-            monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
-            monkeypatch.setattr(usage_admission, "global_limit_refusals", lambda rows, **_k: dict.fromkeys(rows, True))
-            _assign_before_capacity()
-            assert load_task_result(env.root, TASK)["status"] == "scheduled" and env.workers.PENDING == [row]
     env.q.drive_cancel_intent_scope(TASK)
     ended = load_task_result(env.root, TASK)
     assert (ended["status"], ended["artifact_status"]) == ("cancelled", "ready_with_changes"), ended
