@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
-from ouroboros.net_transport import LOOPBACK_MOUNTS, ExtraCaBundleError, extra_ca_bundle, verify_kwargs
+from ouroboros.net_transport import LOOPBACK_MOUNTS, ExtraCaBundleError, verify_kwargs
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
@@ -261,37 +261,20 @@ async def _fetch_anthropic_model_catalog(
     return models
 
 
-async def _fetch_gigachat_model_catalog(
-    credentials: str,
-    scope: str,
-    base_url: str,
-    verify_ssl_certs: bool,
-    user: str = "",
-    password: str = "",
-) -> list[dict[str, str]]:
+async def _fetch_gigachat_model_catalog(target: dict) -> list[dict[str, str]]:
     """List GigaChat models via the `gigachat` library (not OpenAI-compatible).
 
-    Auth is either an authorization key (OAuth) or user/password. Uses the
+    Its client is built as a send's is (``llm_gigachat.gigachat_client_options``): a field left out would be filled from
+    the built-in account's environment, and that account's token went to a named connection's server. Uses the
     library's native async client so no blocking call / thread offload is needed
     (the catalog loader stays fully async and fork-safe). Failures propagate to
     the loader, which degrades gracefully per-provider.
     """
     from gigachat import GigaChatAsyncClient
 
-    kwargs: dict = {"scope": scope or "GIGACHAT_API_PERS", "verify_ssl_certs": verify_ssl_certs}
-    bundle = extra_ca_bundle()
-    if bundle:
-        kwargs["ca_bundle_file"] = bundle
-    if credentials:
-        kwargs["credentials"] = credentials
-    if user:
-        kwargs["user"] = user
-    if password:
-        kwargs["password"] = password
-    if base_url:
-        kwargs["base_url"] = base_url
+    from ouroboros.llm_gigachat import gigachat_client_options
 
-    async with GigaChatAsyncClient(**kwargs) as client:
+    async with GigaChatAsyncClient(**gigachat_client_options(target)) as client:
         result = await client.aget_models()
 
     entries: list[dict[str, str]] = []
@@ -325,9 +308,8 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
         return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
     if kind == "gigachat":
         # GigaChat isn't OpenAI-compatible; the loader ignores the shared httpx
-        # client and uses the gigachat library directly (auth via key or basic).
-        return lambda _client: _fetch_gigachat_model_catalog(
-            key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
+        # client and uses the gigachat library directly.
+        return lambda _client: _fetch_gigachat_model_catalog(target)
     if qwencloud.is_qwencloud_target(target):
         return _no_listed_models  # QwenCloud serves no /models: its model is typed in by hand (``ouroboros.qwencloud``)
     # These routes share the OpenAI list shape.
