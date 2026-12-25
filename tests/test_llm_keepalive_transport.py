@@ -7,6 +7,7 @@ server, whoever asks, and a child forked on macOS never asks the system."""
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 import sys
 import types
@@ -453,6 +454,20 @@ def test_a_socks_proxy_of_windows_carries_every_client(monkeypatch, server, http
         for url, way in (("https://openrouter.ai/api/v1", https), ("http://model.example/v1", http)):
             proxy = client._transport_for_url(httpx.URL(url))._pool._proxy_url
             assert (proxy.scheme.decode(), proxy.port) == way, (client, url)
+
+
+@pytest.mark.parametrize(("address", "read"), [("socks://127.0.0.1:7890/", "socks5h://127.0.0.1:7890/"),
+                                              ("SOCKS4://127.0.0.1:7890", "socks5h://127.0.0.1:7890")])
+def test_a_socks_proxy_of_the_environment_carries_every_client(monkeypatch, address, read):
+    """GNOME's terminal sets ``ALL_PROXY=socks://127.0.0.1:7890/``: no client could be built, so every
+    call to a model failed. It is SOCKS5 now for every client and for the programs this process starts."""
+    behind_a_proxy(monkeypatch, address, schemes=("all",))
+    net_transport._read_socks_as_socks5(types.SimpleNamespace())
+    assert os.environ["ALL_PROXY"] == read
+    main, (_sdk, one_call) = LLMClient._new_remote_client(_target()), net_transport.make_no_proxy_client(_target(), 5)
+    for client in (main._client, one_call, httpx.Client()):
+        proxy = client._transport_for_url(httpx.URL("https://openrouter.ai/api/v1"))._pool._proxy_url
+        assert (proxy.scheme.decode(), proxy.port) == ("socks5h", 7890), client
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Python reads this registry on Windows alone")

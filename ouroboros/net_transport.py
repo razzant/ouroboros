@@ -506,14 +506,22 @@ def sdk_http_client(target: Mapping[str, Any], *, follow_redirects: bool = True)
     return keepalive_http_client(follow_redirects=follow_redirects, target=target)
 
 
+_SOCKS_OF_NO_VERSION = re.compile("^socks(4a?)?://", re.I)
+
+
 def _read_socks_as_socks5(module: Any) -> None:
-    """A SOCKS proxy in Windows' settings is used as SOCKS5. The settings name no version, Python writes ``socks4://``
-    for it, and httpx, which asks Python for the proxies in every client it builds, ours and a library's, knows no
-    SOCKS4 and fails right there. The programs behind such a setting speak SOCKS5; the names are looked up by them."""
+    """A SOCKS proxy set with no version is used as SOCKS5. Python writes ``socks4://`` for one in Windows' settings,
+    GNOME's terminal writes ``socks://`` into the environment, and httpx, which asks Python for the proxies in
+    every client it builds, ours and a library's, knows neither and fails right there. The programs behind such a
+    setting speak SOCKS5; the names are looked up by them. The environment itself is corrected, because its readers
+    hold Python's own function by now, and because pip and git, which this process starts, read it too."""
+    for name, url in list(os.environ.items()):
+        if name.lower().endswith("_proxy") and _SOCKS_OF_NO_VERSION.match(url):
+            os.environ[name] = _SOCKS_OF_NO_VERSION.sub("socks5h://", url)
     read = getattr(module, "getproxies_registry", None)  # Windows alone; asked anew for every client
     if read is not None:
         module.getproxies_registry = lambda: {
-            scheme: re.sub("^socks4a?://", "socks5h://", url) for scheme, url in read().items()}
+            scheme: _SOCKS_OF_NO_VERSION.sub("socks5h://", url) for scheme, url in read().items()}
 
 
 _read_socks_as_socks5(urllib.request)
