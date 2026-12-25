@@ -552,5 +552,18 @@ def test_a_save_replaces_only_the_text_it_began_from(monkeypatch, tmp_path):
         assert (refused.status_code, refused.json()["code"], refused.json()["name"]) == (409, "file_changed", "january.csv")
         assert path.read_bytes() == stands.encode("utf-8")
     assert save("mine").status_code == 200 and path.read_bytes() == b"mine", "without it a write replaces what is there"
+    # Windows refuses the rename while a program holds the file, and that program may save it before it lets go.
+    replace, tries = os.replace, []
+
+    def held(staged, place):
+        tries.append(place)
+        if len(tries) == 1:
+            path.write_bytes(b"saved in Excel")
+            raise PermissionError(errno.EACCES, "in use")
+        replace(staged, place)
+
+    monkeypatch.setattr(os, "replace", held)
+    assert save("mine again", expected="mine").status_code == 409 and _snapshot(tmp_path) == {"january.csv": b"saved in Excel"}
+    assert save("mine again").status_code == 200 and path.read_bytes() == b"mine again"
     path.unlink()
     assert save("mine", expected="mine").status_code == 404 and not path.exists(), "a file gone meanwhile is not made anew"

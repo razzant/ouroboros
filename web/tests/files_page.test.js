@@ -115,7 +115,7 @@ test('Open externally hands over the file itself, so back in front the page show
     assert.equal(disk['clients.csv'], 'name;phone\nAnna;111\nBoris;777\n', 'both corrections');
 });
 
-const CHANGED = 'clients.csv was changed elsewhere; Save will ask before replacing it.';
+const CHANGED = 'clients.csv was changed elsewhere; your draft does not have those changes.';
 const ASKED = 'clients.csv was changed after it was read here. Your text will take the place of those changes.';
 const EXCEL = 'saved in Excel', DRAFT = 'name;phone\nAnna;5\nBoris;777\n';
 
@@ -188,6 +188,13 @@ test('what the person does while the page reads the file again comes first', asy
     await far();
     assert.equal(at('.files-editor').value, `${EXCEL} again`, 'Refresh pressed meanwhile brings the open file along');
     disk['clients.csv'] = EXCEL;
+    at('#files-refresh').click();
+    reading = () => { reading = null; return settle(); };
+    await press(row('january.csv'));  // before the list came, and read slowly: the file pressed last is the one that opens
+    await settle();
+    assert.equal(at('.files-editor').value, 'January, corrected');
+    await press(row('clients.csv'));
+    disk['clients.csv'] = EXCEL;
     await press(row('january.csv'));
     // Saved here meanwhile: the page's own words are no change of another program's.
     reading = async () => {
@@ -209,14 +216,18 @@ test('a text that grew here past what the page is shown is still the page\'s own
     await back();
     type('many', 'several');
     assert.deepEqual([status(), await save(), status()], ['', false, 'Saved.']);
-    disk['january.csv'] = disk['january.csv'].replace('corrected', 'correct');  // past the beginning the page is shown
+    const mine = disk['january.csv'];
+    disk['january.csv'] = mine.replace('corrected', 'corrupted');  // as long as before, past the beginning the page is shown
     await back();
     type('several', 'ten');
     assert.match(await save('cancel'), /^january\.csv was changed after it was read here\./);
-    most = Infinity;
     await press(at('#files-refresh'));
-    assert.equal(status(), 'january.csv was changed elsewhere; Save will ask before replacing it.');
+    assert.equal(status(), '', 'only the host sees it');
+    disk['january.csv'] += '!';
+    await press(at('#files-refresh'));
+    assert.equal(status(), 'january.csv was changed elsewhere; your draft does not have those changes.');
     await save();
+    most = Infinity;
 });
 
 test('a text only shown is read again when it changed, never at every return', async () => {

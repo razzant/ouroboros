@@ -544,15 +544,15 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     // meanwhile; a draft kept (owner 2026-11-03) stays, and the page says that the file changed under it.
     async function noticeChangedElsewhere() {
         const { editorPath: path, editorOriginal: original, editorWritable: writable } = state, request = viewRequest;
-        if (state.editorIsNew || state.editorSaving || !path) return;
+        if (state.editorSaving || !path) return;
         const data = await fetchJson(`/api/files/read?${new URLSearchParams({ path })}`).catch(() => null);
         if (!data || state.editorPath !== path || state.editorOriginal !== original) return;
         const content = data.content || '', why = readOnlyWhy(data);
-        // A text that grew here past what the host returns: only its beginning is compared, the rest when it is saved.
-        const grown = writable && why.includes('size') && content !== original && original.startsWith(content);
+        // A text that grew here past what the host returns: its beginning and its length are compared, all of it when it is saved.
+        const grown = writable && why.includes('size') && content !== original && original.startsWith(content) && data.size === new Blob([original]).size;
         if (data.is_text && (grown || (content === original && writable === !why.length))) return;
         if (!state.editorDirty && request === viewRequest) await loadFile(state.selectedPath, true).catch(showError);
-        if (state.editorDirty && state.editorPath === path) showStatus('{name} was changed elsewhere; Save will ask before replacing it.', 'warn', { name: state.editorFilename });
+        if (state.editorDirty && state.editorPath === path) showStatus('{name} was changed elsewhere; your draft does not have those changes.', 'warn', { name: state.editorFilename });
     }
 
     // `text` is an English template (or a fact, or several) and `params` its values: names, paths and diagnostics stay as given.
@@ -953,7 +953,8 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
     });
 
     refreshBtn.addEventListener('click', () => {
-        loadDirectory(state.path || '.').then(noticeChangedElsewhere).catch(showError);
+        const request = viewRequest + 1;  // a file or folder pressed before the list came is what the person wants now
+        loadDirectory(state.path || '.').then(() => request === viewRequest && noticeChangedElsewhere()).catch(showError);
     });
 
     listen(window, 'beforeunload', (event) => {

@@ -3213,7 +3213,7 @@ def test_a_files_draft_kept_across_pages_says_when_its_file_changed_meanwhile(di
             expect(editor).to_have_value("Draft kept across pages")
             fixture["content"]["sample.txt"] = "Saved meanwhile by another client\n"
             away_and_back()
-            expect(status).to_have_text("sample.txt was changed elsewhere; Save will ask before replacing it.")
+            expect(status).to_have_text("sample.txt was changed elsewhere; your draft does not have those changes.")
             expect(editor).to_have_value("Draft kept across pages")
             _capture(page, f"files-{engine}-changed-elsewhere")
             save = page.locator("#files-save")

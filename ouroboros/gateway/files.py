@@ -580,6 +580,10 @@ async def api_files_content(request: Request) -> FileResponse | JSONResponse:
         return json_error(str(exc), status=500)
 
 
+class _FileChanged(Exception):
+    """Someone else saved the file since the text this save began from was read."""
+
+
 def _holds(path: pathlib.Path, *texts: str) -> bool:
     """Whether the file is one of these texts, byte for byte and whole."""
     wanted = {text.encode("utf-8") for text in texts}
@@ -619,14 +623,17 @@ async def api_files_write(request: Request) -> JSONResponse:
         elif target.suffix.lower() in _IMAGE_PREVIEW_EXTENSIONS or not _guess_text_file(target):
             return json_error("Only text files can be edited in the browser.", status=400)
         content, expected = str(payload.get("content")), payload.get("expected")
-        # Someone else saved the file since its text was read. The new text there already is this save, its answer lost.
-        if not created and expected is not None and not _holds(resolved, str(expected), content):
-            return JSONResponse({"error": f"File was changed since it was read: {target.name}", "code": FILE_CHANGED,
-                                 "name": target.name}, status_code=409)
+
+        def land(replace: Any, staged: Any, place: Any) -> None:
+            # The last look before the rename, and before each retry Windows needs while a program holds the file. The new
+            # text there already is this same save, its answer lost.
+            if not created and expected is not None and not _holds(resolved, str(expected), content):
+                raise _FileChanged
+            replace(staged, place)
 
         # The text as sent, its line endings included; the file a link names, so the link and the file's mode stay. A link
         # that names no file gives its place to the new one.
-        write_text_atomic(target if created else resolved, content)
+        write_text_atomic(target if created else resolved, content, publication=land)
         rel = _relative_path(root_dir, target)
         return JSONResponse({
             "ok": True,
@@ -636,6 +643,9 @@ async def api_files_write(request: Request) -> JSONResponse:
             "name": target.name,
             "size": int(target.stat().st_size),
         })
+    except _FileChanged:
+        return JSONResponse({"error": f"File was changed since it was read: {target.name}", "code": FILE_CHANGED,
+                             "name": target.name}, status_code=409)
     except ValueError as exc:
         return json_error(str(exc), status=400)
     except Exception as exc:
