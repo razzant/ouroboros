@@ -179,10 +179,13 @@ def test_a_packet_index_says_the_reference_atlas_is_not_there_in_one_line():
         "docs/architecture/02-web.md": b"# Web\n\nWhat the web gives me.\n",
     }
     book = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
-    packet = cl.book_navigation(book, instructions=False)
-    # what this reader cannot open is named, not addressed: sections without lines, their subheadings not at all
-    assert packet.endswith("Core: 01-core.md\nWhat the core gives me.\nSections: Loop; Stop\n"
+    packet = cl.book_navigation(book, instructions=False, lines=False)
+    # a change's packet: what this reader can neither open nor ask for is named, not addressed
+    assert packet.endswith("Core: 01-core.md\nWhat the core gives me.\n"
+                           "Sections: Loop; Stop\n"
                            "Web (listed as The web): 02-web.md\nWhat the web gives me.")
+    # a plan's packet: its participant asks the author for lines, so every heading keeps its range
+    assert "\n5-12 Loop\n9-12 Rounds\n13-15 Stop\n" in cl.book_navigation(book, instructions=False)
     assert "Loop — lines " in cl.book_navigation(book) and "Rounds — lines " in cl.book_navigation(book)
     assert packet.startswith("# Body\n\nThe map; the Reference Atlas below lists the rest.\n\n## Chapters\n\n"
                              f"{cl.PACKET_ATLAS}\n## See also\n\nA closing word.\n")

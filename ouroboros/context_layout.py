@@ -294,7 +294,7 @@ def task_design_navigation(ctx: Any, task: Mapping[str, Any]) -> str:
     return HostSection("design_bible", view, navigation)
 
 
-def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: str = "") -> str:
+def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: str = "", lines: bool = True) -> str:
     """The compact, CHAPTER-ADDRESSED view of one reference book.
 
     The authored introductions are the overview (there is no second editable
@@ -309,6 +309,10 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
     revision is one physical file, and the single-source mapper is the right
     map for it. That is a fact about the revision, not a migration switch —
     callers declare the VIEW they want and both shapes answer.
+
+    ``lines`` false, for a reader who can neither open a file nor ask for lines (a change's packet): each chapter's
+    sections are named in one line (``PACKET_SECTIONS``, the packet says once that it is so). A plan's participant without tools names the lines he lacks
+    and the author attaches them, so his index keeps every range.
     """
     if book.legacy:
         return generate_doc_nav_map(
@@ -318,7 +322,7 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
             instructions=instructions,
         )
     if not instructions and _plain_contents(book):
-        return _packet_book_index(book, inline=inline)
+        return _packet_book_index(book, inline=inline, lines=lines)
     return overview_book(
         book,
         lambda chapter: generate_doc_nav_map(
@@ -332,8 +336,10 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
 
 
 PACKET_INDEX = ("Indexes: `first-last title` per heading, inclusive lines of the file above; a heading within another's "
-                "range is its subheading. A chapter of a book names its sections only. An introduction inlined above is "
-                "not repeated.")
+                "range is its subheading. An introduction inlined above is not repeated.")
+# In a change's packet (``book_navigation``, ``lines`` false): said once, then one line for each chapter.
+PACKET_SECTIONS_ONLY = "Of a book's chapter the sections are named, without their lines and subheadings."
+PACKET_SECTIONS = "Sections: {titles}"
 PACKET_CHAPTER_DIR = "Chapters in `{folder}/`:"
 PACKET_ATLAS = "Reference Atlas: not delivered in this packet; a seat without tools opens none of its documents."
 
@@ -356,15 +362,16 @@ def _plain_contents(book: ReferenceBook) -> bool:
         for item, link in zip(items, links))
 
 
-def _packet_book_index(book: ReferenceBook, *, inline: str = "") -> str:
+def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines: bool = True) -> str:
     """The view a reader without tools gets: the same facts as the overview, each written once.
 
     The overview repeats each chapter's title and address (the contents list, the chapter heading, its source
     line, its map's heading) and spells the range convention on every heading. Here the contents list gives way
     to one line per chapter (title, the list's own wording where it differs, physical path); the entrypoint's
-    other text and each authored introduction stay verbatim. One line names the chapter's sections, without their
-    lines and their own subheadings: this reader opens no file, so an address would only take room from the change it
-    judges, and it grows with every heading of the books. An introduction is skipped only when ``inline`` (the text the same
+    other text, each authored introduction and every heading with its range stay verbatim, in the notation
+    ``PACKET_INDEX`` states once for the packet. ``lines`` false names a chapter's sections in one line instead: an
+    address nobody can follow would only take room from the change, and more of it with every heading of the books
+    (``book_navigation``). An introduction is skipped only when ``inline`` (the text the same
     packet already carries: a chapter inlined whole, a selected opening) holds it verbatim, so it is sent once.
     The entrypoint's Reference Atlas is one line here (``PACKET_ATLAS``): the resident Body Map carries it for a
     mind that can open its documents, and this reader can open none."""
@@ -389,8 +396,10 @@ def _packet_book_index(book: ReferenceBook, *, inline: str = "") -> str:
         opening = chapter.text_at(_preamble(chapter)).strip()
         intro = [] if opening in inline else [opening]  # the packet already carries it (a whole or selected unit)
         address = chapter.source_path[len(folder) + 1:] if folder else chapter.source_path
-        sections = "; ".join(name for level, name, _first, _last in _nav_entries(chapter.text) if level <= 3)
-        rows.append("\n".join([f"{title}{listed_as}: {address}", *intro, *([f"Sections: {sections}"] if sections else ())]))
+        entries = _nav_entries(chapter.text)
+        titles = "; ".join(name for level, name, _first, _last in entries if level <= 3)
+        headings = _nav_lines(entries, compact=True) if lines else [PACKET_SECTIONS.format(titles=titles)] if titles else []
+        rows.append("\n".join([f"{title}{listed_as}: {address}", *intro, *headings]))
     return "\n".join(rows)
 
 

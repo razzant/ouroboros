@@ -306,7 +306,7 @@ def _book_navigation(repo_dir: Path, book_id: str, book, load_doc, *, instructio
 
     entrypoint = BOOK_ENTRYPOINTS[book_id]
     if book is not None:
-        return book_navigation(book, instructions=instructions, inline=inline)
+        return book_navigation(book, instructions=instructions, inline=inline, lines=instructions)
     # No book: map whatever the entrypoint reader returns, so the document stays
     # named and addressable even when its membership cannot be assembled.
     text = load_doc(repo_dir, entrypoint, on_missing="explicit")
@@ -360,7 +360,8 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): a layer's governance navigation
     as its renderer composes it for ``delivery``, over placeholders (the subject's documents, the sources a skill
     owes). The documents it names, their headings and the guides' own text are not here."""
-    from ouroboros.context_layout import PACKET_ATLAS, PACKET_CHAPTER_DIR, PACKET_INDEX, design_navigation
+    from ouroboros.context_layout import (PACKET_ATLAS, PACKET_CHAPTER_DIR, PACKET_INDEX, PACKET_SECTIONS,
+                                          PACKET_SECTIONS_ONLY, design_navigation)
     from ouroboros.tools.review_helpers import GOVERNANCE_OMISSION
 
     words = NAVIGATION_WORDS.get(layer, {})
@@ -375,9 +376,10 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
                 pointers += [_DESIGN_SCREEN_GAP, _left_out_line([(_DESIGN_SCREEN_PATH, 0)], {})]
             pointers.extend(design_navigation("", source="⟨source⟩", disclosure=note, compact=compact) for note in notes)
             pointers.append(_INVARIANTS_UNAVAILABLE)
+        index = [PACKET_INDEX, PACKET_SECTIONS_ONLY, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS,
+                 PACKET_SECTIONS.format(titles="⟨titles⟩")] if delivery == PACKET_DELIVERY else []
         return [*(text.format(required="⟨required⟩") for text in words.get(delivery, ())), *omissions,
-                *(pointers if layer == BODY_LAYER else ()), *([PACKET_INDEX, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS]
-                  if delivery == PACKET_DELIVERY else ())]
+                *(pointers if layer == BODY_LAYER else ()), *index]
     heading, with_rules, without_rules, subject_words = words["every"]
     (tail,) = words[delivery]
     return [heading, *(rules + subject_words + tail for rules in (with_rules, without_rules)),
@@ -475,7 +477,7 @@ def _contract_text(root: Path, path: str) -> str:
 def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklist_section_text: str,
                          manifest_facts: Any) -> GovernanceContext:
     """The skill layer (module docstring): tiers by the manifest's facts, never by a verdict."""
-    from ouroboros.context_layout import PACKET_INDEX, generate_doc_nav_map
+    from ouroboros.context_layout import PACKET_INDEX, PACKET_SECTIONS_ONLY, generate_doc_nav_map
     from ouroboros.tools.review_helpers import load_governance_doc
 
     root = Path(repo_dir)
@@ -541,7 +543,7 @@ def _skill_layer_context(repo_dir: Any, *, surface: str, delivery: str, checklis
     required_names = [row["path"] for row in rows if row["disposition"] == "required"]
     heading, words = NAVIGATION_WORDS[SKILL_LAYER][PACKET_DELIVERY if packet else RETRIEVING_DELIVERY]
     navigation = _join([heading, words.format(required=", ".join(f"`{name}`" for name in required_names)),
-                        PACKET_INDEX if packet else "", *maps])
+                        f"{PACKET_INDEX} {PACKET_SECTIONS_ONLY}" if packet else "", *maps])
     stable_inline = _join(_render(title, text) for title, text in tier1)
     selected_inline = _join(_render(title, text) for title, text in selected)
     return GovernanceContext(
@@ -615,7 +617,7 @@ def governance_context(
     from this one the fallback this one already built."""
     call = dict(locals())  # this selection's arguments: a selection derived from it overrides only what differs
     settled = dict(settled or {})
-    from ouroboros.context_layout import PACKET_INDEX, design_navigation, design_section
+    from ouroboros.context_layout import PACKET_INDEX, PACKET_SECTIONS_ONLY, design_navigation, design_section
     from ouroboros.tools.review_helpers import load_checklist_section, load_governance_doc
 
     if layer not in GOVERNANCE_LAYERS:
@@ -844,7 +846,7 @@ def governance_context(
     navigation = _join([
         nav_heading, nav_words,
         "\n".join(pointer for pointer in pointers if pointer),
-        PACKET_INDEX if packet else "",
+        f"{PACKET_INDEX} {PACKET_SECTIONS_ONLY}" if packet else "",
         _left_out_line(left_out, inline_texts) if packet else "",
         design_map,
         *(_book_navigation(root, book_id, book, load_governance_doc, instructions=not packet,

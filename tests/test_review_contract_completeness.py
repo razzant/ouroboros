@@ -251,8 +251,8 @@ def _corpus(*roots: Path, extra: tuple = ()) -> str:
     for root in roots:
         for book_id in BOOK_ENTRYPOINTS:
             try:
-                texts += [book_navigation(load_reference_book(Path(root), book_id), instructions=flag)
-                          for flag in (True, False)]
+                texts += [book_navigation(load_reference_book(Path(root), book_id), instructions=flag, lines=lines)
+                          for flag, lines in ((True, True), (False, True), (False, False))]
             except (OSError, ValueError):
                 continue
     for root in (*roots, Path(REPO_ROOT) / "docs", Path(REPO_ROOT) / "BIBLE.md"):
