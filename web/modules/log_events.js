@@ -5,7 +5,7 @@ import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_pr
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
     handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, resourceRefusalCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
-import { checkpointHasProgressRow, checkpointLabelFacts, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
+import { checkpointHasProgressRow, checkpointHasWords, checkpointLabelFacts, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
 import { compactModel, displayApiModelTarget, recordedCoordinator, routeEngine, routeIdentity } from './harness_presentation.js';
 import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, admissionRefusalText, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
@@ -1031,7 +1031,7 @@ function summarizeHostLogEvent(evt, t, view, about, tool) {
         return view(['context_fit_low_retry', 'service_finalization_error'].includes(evt.checkpoint_kind) ? 'warn' : 'thinking', taskCheckpointLabel(evt), {
             meta: [evt.model ? compactModel(evt.model) : '', evt.round ? `r${evt.round}` : '',
                 evt.context_tokens ? `~${evt.context_tokens} tok` : '',
-                formatLogMoney(evt.task_cost)],
+                formatLogMoney(evt.task_cost), checkpointHasWords(evt.checkpoint_kind) ? '' : evt.checkpoint_kind],
         });
     }
 
