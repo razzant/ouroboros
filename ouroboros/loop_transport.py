@@ -25,9 +25,9 @@ Each lap lengthens the pause to a minute and each unique lost answer to 30 minut
 a probe, a slice and a letter are no lap. Owner input, Hurry, a waking place or a route
 move can end it early, never a binding's Retry-After, which survives mail and
 fallback trials and goes only with its pin or connection revision. Every episode note is
-the host speaking about the turn: it passes ``incident=None`` and keeps the
-default voice, so an ``emit_progress`` callable handed to ``run_llm_loop`` must
-accept the emitter's keyword facts (``incident``, ``narration``, ``reasoning``).
+the host speaking about the turn: it passes as ``incident`` only what the asking
+chat is told of it (``reply_wait.say``) and keeps the default voice, so an ``emit_progress`` callable handed
+to ``run_llm_loop`` must accept the emitter's keyword facts (``incident``, ``narration``, ``reasoning``).
 
 Terminal/fallback text and salvage readers share this owner (extracted from byte-capped ``loop.py``).
 """
@@ -59,6 +59,7 @@ from ouroboros import loop_routes  # its round's route rules: ``denial_terminal`
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
+from ouroboros.reply_wait import CONNECTION, ENGINE, Waits, outage_facts, say
 from ouroboros.model_slots import local_lane_label
 from ouroboros.net_transport import through_proxy
 from ouroboros.owner_mailbox import OwnerMailboxPeek
@@ -111,7 +112,6 @@ class TransportWaitEpisode:
     noted_losses: int = 0  # the lost answers a note already told; a missed probe adds none
     inline: bool = False  # only the rest of an inline Retry-After a letter cut: the ordinary round follows it
     vendor_binding: tuple = ()
-    reply_wait_told: bool = False  # a chat without cards was told that its reply waits (``reply_wait``)
     ended_detail: str = ""  # closed: its one durable ``ended`` row names this
     saved: Dict[str, Any] = field(default_factory=dict, repr=False)  # its copy beside the round's usage, for an exact Pause
     # A context-only place arrival shortens no backoff: it reaches the next round's drain at the scheduled redial.
@@ -120,17 +120,6 @@ class TransportWaitEpisode:
     def note_unsent(self, usage: Any) -> None:
         """Word the next notes by the latest failure: ``None`` for one that was sent or refused by the provider."""
         self.engine_unanswered, self.consent_unconfirmed = engine_unanswered(usage), consent_unconfirmed(usage)
-
-    def reply_wait(self, sec: float) -> Optional[Dict[str, str]]:
-        """The fact that lets a note through to a messenger, which hides progress and has no card of the wait: once, when
-        the owner awaits this work's reply and the quick redials are spent, or the pause alone is as long as the longest
-        lap. A shorter break is over before anyone asks. The note that ends a told wait carries it too (``REPLY_BACK``)."""
-        from ouroboros.model_wait import owner_awaits_current_call
-
-        if self.reply_wait_told or sec < _TRANSIENT_BACKOFF_CAP_SEC or not owner_awaits_current_call(any_root=True):
-            return None
-        self.reply_wait_told = True
-        return {"reply_wait": "entered"}
 
     def pace(self, at: float, route: tuple, after_call: str, *, last: bool = False) -> None:
         """Set the one timer of a lap. The provider's own Retry-After clock is separate and stays."""
@@ -145,6 +134,9 @@ class TransportWaitEpisode:
     @classmethod
     def resumed(cls, saved: Dict[str, Any], now: float, wall: float, window: Optional[float] = None) -> "TransportWaitEpisode":
         """The same wait after that Pause: the paused time counts toward its timers. ``window``: ``dispatch_window`` now."""
+        from ouroboros.model_wait import current_model_wait
+        if saved.get("reply_wait_told") and (waiter := current_model_wait()) is not None:
+            waiter.reply_wait.told = Waits(CONNECTION)  # a copy saved before the work's own row kept what its chat was told
         facts = {key: saved[key] for key in cls.__dataclass_fields__ if key in saved and key not in _LIVE_WAIT_FACTS}
         facts.update({key: now + max(0.0, facts[key] - wall) for key in _WAIT_CLOCKS if facts.get(key) is not None})
         facts.update({key: tuple(facts.get(key) or ()) for key in ("route", "vendor_binding")})  # JSON keeps lists
@@ -320,14 +312,13 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
 
 
 PRIMARY_REFUSAL_KINDS = frozenset({"provider_transient", "rate_limit"})
-REPLY_BACK = {"reply_wait": "recovered"}  # on the note that ends a wait a messenger was told of (``reply_wait``)
 
 
 SLOT_WAITED_KEY = "_slot_waited_sec"  # a work's seconds in the install's own queue so far (its facts line states them)
+CONFIRM_SEND_WORDS = "Confirm it with the model on this work's card or in its room's Model sheet (the Main chat's, outside a room)"
 CONSENT_WAIT_WORDS = ("🌐 Sending to this work's server engine is not confirmed where the work runs now, or its confirmation "
-                      "cannot be read, so this request was not sent ($0). Confirm it with the model on this work's card or in "
-                      "its room's Model sheet (the Main chat's, outside a room); the work keeps its model and retries by "
-                      "itself within its existing limits.")
+                      f"cannot be read, so this request was not sent ($0). {CONFIRM_SEND_WORDS}; the work keeps its model "
+                      "and retries by itself within its existing limits.")
 
 
 def _paid_words(text: str, sent: bool) -> str:
@@ -434,12 +425,12 @@ def reconcile_transport_wait(
 ) -> Optional[TransportWaitEpisode]:
     """Reconcile an open wait before and after the configured walk; only a usable answer closes the round's losses."""
     from ouroboros.failure_classification import acting_vendor_delay, format_wait_duration, live_retry_binding, sync_vendor_timer
+    from ouroboros.model_wait import current_model_wait
     usage = getattr(ctx, "_accumulated_usage", None)
     usage = usage if isinstance(usage, dict) else {}
     now = time.monotonic()
     if msg_present:
         count = len(round_lost_answers(usage, round_idx, answered=True))
-        back = REPLY_BACK if episode and episode.reply_wait_told else None
         elapsed = now - episode.started_monotonic if episode else 0.0
         own = episode is not None and not by_configured_route and not episode.continuation_granted
         if episode and by_configured_route:
@@ -447,14 +438,17 @@ def reconcile_transport_wait(
         elif own:
             emit_network_wait_event(drive_logs, task_id=task_id, phase="recovered", elapsed_sec=elapsed,
                                     redials=episode.redials, model=model)
-        if not count and (own or back):  # a messenger told of the wait hears of its end, whichever model answered
-            minutes = f"{elapsed / 60.0:.1f} min — resuming."
-            emit_progress(f"🌐 Model response received after {minutes}" if not own or episode.engine_unanswered
-                          or episode.consent_unconfirmed else
-                          f"🌐 Primary provider answered after {minutes}" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else
-                          f"🌐 Provider connection restored after {minutes}", incident=back)
+        waiter, minutes = current_model_wait(), f"{elapsed / 60.0:.1f} min — resuming."
+        words, back = waiter.reply_wait.answered(outage=episode is not None, lost=count > 0) if waiter is not None else ("", None)
         if count:
-            emit_progress(f"{lost_answer_words(count)} Model answered. Resuming.", incident=back)
+            words = f"{lost_answer_words(count)} Model answered. Resuming."
+        elif not words and (own or back is not None):  # who was told of the wait hears of its end, whichever model answered
+            words = (f"🌐 Model response received after {minutes}" if not own or episode.engine_unanswered
+                     or episode.consent_unconfirmed else
+                     f"🌐 Primary provider answered after {minutes}" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else
+                     f"🌐 Provider connection restored after {minutes}")
+        if words:  # one note ends the wait, whatever was waited for
+            say(emit_progress, words, back)
         return None
     if error_kind == "deadline_exhausted":
         return episode  # may be a dispatch refusal immediately after an observed probe
@@ -467,6 +461,7 @@ def reconcile_transport_wait(
     acting = usage.get("_acting_route_failure") or {}
     acting_kind = acting.get("failure_code", error_kind) if acting.get("model") == model else error_kind
     mixed = mixed_call(acting if acting.get("model") == model else usage.get("_last_llm_failure") or {})
+    consent_words = _paid_words(CONSENT_WAIT_WORDS, mixed)  # only the owner can end this wait: the chat that asked hears them at once
     count = len(round_lost_answers(usage, round_idx))
     declared = primary_refusal_wait(ctx, acting_kind)
     live = live_retry_binding(_acting_binding(ctx, model))
@@ -490,7 +485,7 @@ def reconcile_transport_wait(
                                 detail=cause if declared or vendor is not None else "")
         if not count:
             episode.note_unsent(usage)
-            emit_progress((f"🌐 The provider asked to wait ~{format_wait_duration(vendor)} before retrying — "
+            entry_words = (f"🌐 The provider asked to wait ~{format_wait_duration(vendor)} before retrying — "
                            "pacing to vendor Retry-After with no early redials; prior attempt costs remain recorded."
                            if vendor is not None else
                            "🌐 The primary provider temporarily refused the request. Waiting as chosen, then continuing "
@@ -502,11 +497,11 @@ def reconcile_transport_wait(
                            _paid_words("🌐 The local Claudexor engine is not answering, so this request was not sent ($0 for it). The "
                                        "work keeps its model, tries no other route and retries automatically within its existing "
                                        "limits.", mixed) if episode.engine_unanswered else
-                           _paid_words(CONSENT_WAIT_WORDS, mixed) if episode.consent_unconfirmed else
+                           consent_words if episode.consent_unconfirmed else
                            _paid_words("🌐 The request did not reach the provider"
                                        + through_proxy(model, getattr(ctx, "active_use_local", False)) + " — waiting and redialing "
                                        "automatically (failed attempts are $0).", mixed or sent_in_round(usage, round_idx)))
-                          + " Stop cancels.", incident=None)
+            say(emit_progress, entry_words + " Stop cancels.", outage_facts(0.0, 0.0, confirm=True) if entry_words is consent_words else None)
     was_unconfirmed = episode.consent_unconfirmed
     old_cause, granted = episode.wait_cause, episode.continuation_granted
     if old_cause != cause and not {old_cause, cause} <= PRIMARY_REFUSAL_KINDS:
@@ -525,18 +520,20 @@ def reconcile_transport_wait(
             episode.note_due = False
             emit_progress("🌐 Provider connection was lost after dispatch. The outcome and any unreported cost remain unknown. "
                           "Waiting for connectivity before another attempt; another charge is possible.", incident=None)
-    elif granted and cause == "transport_unavailable":
-        emit_network_wait_event(drive_logs, task_id=task_id, phase="continued", elapsed_sec=episode.waited_sec,
-                                redials=episode.redials, model=model, detail="continuation_transport_unavailable",
-                                outcome_custody=episode.outcome_custody)
-        if not count or episode.consent_unconfirmed:
-            episode.note_due = False
-            emit_progress(_paid_words(CONSENT_WAIT_WORDS if episode.consent_unconfirmed else
-                                      "🌐 The new attempt could not reach the provider — waiting and redialing "
-                                      "automatically (that attempt was $0).", mixed), incident=None)
-    elif episode.consent_unconfirmed and not was_unconfirmed:  # said once where the wait meets it: only the owner can end it
-        episode.note_due = False
-        emit_progress(_paid_words(CONSENT_WAIT_WORDS, mixed), incident=None)
+    else:
+        if granted and cause == "transport_unavailable":
+            emit_network_wait_event(drive_logs, task_id=task_id, phase="continued", elapsed_sec=episode.waited_sec,
+                                    redials=episode.redials, model=model, detail="continuation_transport_unavailable",
+                                    outcome_custody=episode.outcome_custody)
+            if not count and not episode.consent_unconfirmed:
+                episode.note_due = False
+                emit_progress(_paid_words("🌐 The new attempt could not reach the provider — waiting and redialing "
+                                          "automatically (that attempt was $0).", mixed), incident=None)
+        if episode.consent_unconfirmed and (granted or not was_unconfirmed):  # said once where the wait meets it
+            episode.consent_unconfirmed = not before_walk  # a walk may still answer: the pass after it says this, if none did
+            if not before_walk:
+                episode.note_due = False
+                say(emit_progress, consent_words, outage_facts(0.0, 0.0, confirm=True))
     episode.continuation_granted = bool(granted and unknown and not pending)
     return episode
 
@@ -719,7 +716,7 @@ def transport_wait_step(
     lost = len(round_lost_answers(usage, round_idx))
     capacity = capacity_refusal(usage)
     unsent = capacity or episode.engine_unanswered or episode.consent_unconfirmed
-    waiting_for = ("the model queue" if capacity else "the local Claudexor engine" if episode.engine_unanswered
+    waiting_for = ("the model queue" if capacity else ENGINE if episode.engine_unanswered
                    else "a confirmation to send to its server engine" if episode.consent_unconfirmed
                    else "the provider Retry-After window" if episode.vendor_paced
                    else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS
@@ -770,20 +767,22 @@ def transport_wait_step(
         # own place among the acting. It outlives its slice by one redial's allowance and nothing by itself.
         declare_in_slot_wait(ctx, MODEL_WAIT_MARK, time.time() + min(sec, beat) + _TRANSIENT_BACKOFF_CAP_SEC,
                              kind="consent_wait" if episode.consent_unconfirmed else "connection_wait")
-        told = episode.reply_wait(max(sec, now_el))
-        if episode.note_due or told:
+        told = outage_facts(now_el, sec, waiting_for, confirm=episode.consent_unconfirmed)
+        first = told is not None  # the first note its reader sees of this wait: it says how to confirm, or when the next try is
+        if episode.note_due or first:
             episode.note_due = False
             if lost:
                 wait_end = (f"Wait ends in {format_wait_duration(sec)}." if rem is not None and sec >= rem else
                             f"Next retry in {format_wait_duration(sec)}.")
-                emit_progress(f"{lost_answer_words(lost)} {wait_end}{_condition()}" + (" Still waiting for the model." if told else ""),
-                              incident=told)
-            else:  # a messenger has seen no earlier note: how to confirm, or when the next try is, is said here
-                emit_progress(CONSENT_WAIT_WORDS if told and episode.consent_unconfirmed else (
-                    f"🌐 Still waiting for {waiting_for} — {now_el / 60.0:.0f} min elapsed, {episode.redials} " + (
-                        "retries; the latest request was not sent" if unsent else "redials")
+                note, more = f"{lost_answer_words(lost)} {wait_end}{_condition()}", "Still waiting for the model."
+            else:
+                note, more = (f"🌐 Still waiting for {waiting_for} — {now_el / 60.0:.0f} min elapsed, {episode.redials} " + (
+                    "retries; the latest request was not sent" if unsent else "redials")
                     + ("; the work keeps its model" if episode.engine_unanswered or episode.consent_unconfirmed else "")
-                    + "; will resume automatically." + (f" Next try in {format_wait_duration(sec)}." if told else "")), incident=told)
+                    + "; will resume automatically."), f"Next try in {format_wait_duration(sec)}."
+            if first:
+                note += f" {CONFIRM_SEND_WORDS}." if episode.consent_unconfirmed else f" {more}"
+            say(emit_progress, note, told)
         emit_network_wait_event(drive_logs, task_id=task_id, phase="waiting", elapsed_sec=now_el,
                                 redials=episode.redials, model=model, next_sleep_sec=min(sec, beat), window_remaining_sec=rem)
     if episode.redial_at is None:
