@@ -418,19 +418,21 @@ test('an API failure cannot retain a positively omitted Claude source or turn an
 
 test('a stored route is said around its key, account and computer: the translator is asked for the words between them', (t) => {
     const page = overlayPage(t);
-    const connections = [{ id: 'openai-compatible@quill', kind: 'openai-compatible', profile: 'kimi-code', label: 'Quill desk · membership key', bareLabel: 'Quill desk' }];
+    const connections = [{ id: 'openai-compatible@quill', kind: 'openai-compatible', profile: 'kimi-code', label: 'Quill desk · membership key', bareLabel: 'Quill desk' },
+        { id: 'openai-compatible@quill-hop', kind: 'openai-compatible', profile: 'hopscotch', choiceLabel: 'Hopscotch · Quill desk' }];
     const shown = [
         routeWords('claudexor::codex=gpt-x', { account: 'quill-01' }),
         routeWords('claudexor@quill-box::codex=gpt-x', { account: 'quill-01', engines: [{ name: 'quill-box', label: 'Quill box' }] }),
         routeWords('claudexor@quill-box::codex=gpt-x', { engines: [] }),
         routeWords('anthropic@quill::claude-opus'),
         routeWords('openai-compatible@quill::k3.1-pro', { connections }),
+        routeWords('openai-compatible@quill-hop::z-ai/glm-5.3', { connections }),
     ].map(({ label, source }) => source.slice(label.length).trim());
     assert.deepEqual(shown, ['subscription · account quill-01', 'On Quill box · Codex subscription · account quill-01',
-        'On quill-box · Codex subscription · its accounts in turn', 'Anthropic (quill) · by API key', 'Quill desk · membership key']);
+        'On quill-box · Codex subscription · its accounts in turn', 'Anthropic (quill) · by API key', 'Quill desk · membership key', 'Hopscotch · Quill desk · by API key']);
     page.draw(shown.map((words) => `<span>${words}</span>`).join(''));
     const asked = page.asked();
     assert.deepEqual(asked.filter((said) => /quill/i.test(said)), []);
     for (const words of ['subscription · account {account}', 'On {computer} · {source} subscription · account {account}',
-        'On {computer} · {source} subscription · its accounts in turn', '{provider} ({key}) · by API key', '{key} · membership key']) assert.ok(asked.includes(words), words);
+        'On {computer} · {source} subscription · its accounts in turn', '{provider} ({key}) · by API key', '{key} · membership key', '{key} · by API key']) assert.ok(asked.includes(words), words);
 });

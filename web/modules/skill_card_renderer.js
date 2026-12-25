@@ -527,9 +527,9 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     for (const companion of Object.keys(skill.retained_companions || {})) {
         trays.push(trayHtml({ sentence: escapeHtml(fmt('Waiting for {process} to exit.', { process: companion })) }));
     }
-    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => `${escapeHtml(program || 'a program')} (process ${escapeHtml(pid)})`);
+    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => fmt('{program} (process {pid})', { program: program || { own: 'a program' }, pid }));
     if (left.length) {
-        trays.push(trayHtml({ sentence: `Left running: ${left.join(', ')}.`,
+        trays.push(trayHtml({ sentence: escapeHtml(fmt('Left running: {programs}.', { programs: saidMetaParts(left, ', ') })),
             note: `This skill started ${left.length === 1 ? 'it' : 'them'} apart from itself. Close ${left.length === 1 ? 'it' : 'them'} yourself if you don’t need ${left.length === 1 ? 'it' : 'them'}.` }));
     }
     const secrets = secretConfigTray(skill);

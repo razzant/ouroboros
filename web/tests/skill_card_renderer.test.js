@@ -846,7 +846,7 @@ test('a card keeps every name, key, error and hash as written and asks for none 
     assert.match(card.querySelector('.skills-card-who').textContent, /^Settings · v1\.0\.0 · installed /, 'and so may its source');
     assert.equal(card.querySelector('.skills-toggle').getAttribute('aria-label'), 'quill_skill');
     assert.equal(card.querySelector('[data-skill-menu-trigger]').getAttribute('title'), 'More actions for quill_skill');
-    draw({ load_error: 'quill broke', enabled: true });
+    draw({ load_error: 'quill broke', enabled: true, left_running: { 812: 'Quill Browser', 813: '' } });
     draw({ review_status: 'blockers', review_gate: { executable_review: false }, review_findings: [{ verdict: 'FAIL', severity: 'critical', reason: 'quill is wrong.' }] });
     draw({ conflict: { code: 'skill_conflict', skills: ['quill_a'] } });
     const wants = draw({ enabled: true, grants: { all_granted: false, missing_keys: ['QUILL_TOKEN'], missing_permissions: ['inject_chat'] } });
@@ -858,6 +858,7 @@ test('a card keeps every name, key, error and hash as written and asks for none 
     for (const key of ['Installed without review on {when} because you trust {source}.', 'Asks for {asked} · granted {granted}. Access granted.', 'More actions for {name}',
         'installed {n} months ago', 'installed without review — you trusted', '{servers}. The skill’s own instructions say what else its tools need.',
         '{problems} First: “{finding}”', 'Uses the same tool names as {skills}. Turn one of them off to use the other.', 'Wants to use {keys}. Wants your permission to {permissions}.',
+        'Left running: {programs}.', '{program} (process {pid})', 'a program',
         'write into your chat', 'The review didn’t finish: {reason}', 'Skill review round {round} — snapshot {snapshot} (attempt {attempt})', 'Reason: {reason}',
         'Regression: was live at {version} ({sha}); broken after a code update.', 'Read findings']) assert.ok(asked.includes(key), `${key} is asked for`);
     speak({ ...RUSSIAN, revision: 2, entries: { 'write into your chat': { text: 'писать в ваш чат' } } });

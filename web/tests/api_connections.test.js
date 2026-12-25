@@ -335,6 +335,16 @@ test('Accounts names a saved Second check using its API key, and skips the local
     assert.equal(meta(''), 'No role uses it');
 });
 
+test('the model of a key\'s last test stands in its head and is never asked of the translator', (t) => {
+    t.after(() => adoptConnectionLabels([]));
+    const id = 'openai-compatible@local-vllm';
+    const settings = { ...SETTINGS, _meta: { connections: CONNECTIONS.map((row) => ({ ...row, edit_revision: `r-${row.id}` })) } };
+    const tests = new Map([[id, { text: 'Works', tone: 'ok', revision: `r-${id}`, model: 'quill/glm-9' }]]);
+    const { page, asked } = overlaid(() => `<p>${keyHeads(settings, { tests }).keys.find((key) => key.id === id).meta}</p>`);
+    assert.match(page.textContent, /^Last Test model: quill\/glm-9 · /);
+    assert.deepEqual([asked.includes('Last Test model: {model}'), asked.filter((key) => /quill/.test(key))], [true, []]);
+});
+
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
     assert.equal(connectionNameFor('Claude credits'), 'claude-credits');
     assert.equal(connectionNameFor('  Crédits — équipe 2 '), 'credits-equipe-2');
