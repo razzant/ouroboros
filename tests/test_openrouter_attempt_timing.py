@@ -36,23 +36,20 @@ def _measured(row) -> int:
     return row["duration_ms"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_json_send_time_is_settled_from_its_attempt_never_from_returned_usage(isolated, slow_clock, asynchronous):
+def test_json_send_time_is_settled_from_its_attempt_never_from_returned_usage(isolated, slow_clock):
     spoofed = completion(usage={"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.25,
                                 "duration_ms": 1, "ttft_ms": 1})
-    result = run_driver(lambda **_k: spoofed, payload(), target(), asynchronous=asynchronous)
+    result = run_driver(lambda **_k: spoofed, payload(), target())
     row = rows(isolated)[-1]
     assert row["state"] == "settled" and _measured(row) and "ttft_ms" not in row  # a JSON send has no first token
     usage, _cost, _final = usage_from_response(result, provider="openrouter")
     assert "duration_ms" not in usage and "ttft_ms" not in usage  # returned usage carries no timing
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_stream_time_and_first_token_are_its_own_assembly_receipt(isolated, slow_clock, asynchronous):
+def test_stream_time_and_first_token_are_its_own_assembly_receipt(isolated, slow_clock):
     wire = sse(chunk({"role": "assistant", "content": "do"}), chunk({"content": "ne"}, "stop"),
                chunk({}, "stop", usage={**completion()["usage"], "duration_ms": 1, "ttft_ms": 1}))
-    result = run_driver(lambda **_k: SimpleNamespace(response=WireResponse(wire)), payload(stream=True), target(),
-                        asynchronous=asynchronous)
+    result = run_driver(lambda **_k: SimpleNamespace(response=WireResponse(wire)), payload(stream=True), target())
     row = rows(isolated)[-1]
     assert row["state"] == "settled" and _measured(row) and row["ttft_ms"] >= OFFSET_MS
     assert result.body["_stream_receipt"]["attempt_id"] == row["attempt_id"]

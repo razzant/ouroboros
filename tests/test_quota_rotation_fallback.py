@@ -11,7 +11,6 @@ cooldown. A refusal before dispatch is the engine's own verdict, and only its
 
 from __future__ import annotations
 
-import asyncio
 import json
 import queue
 import time
@@ -80,13 +79,10 @@ def _waits(events):
 # -- account rotation (transport) ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_unpinned_vendor_quota_reasks_the_same_payload_and_the_engine_picks_the_next_account(setup, asynchronous):
+def test_unpinned_vendor_quota_reasks_the_same_payload_and_the_engine_picks_the_next_account(setup):
     root, gateway, client = setup
     gateway.results, gateway.dispatch = [_vendor_quota(), result(route=ROUTE_B)], ["response_received"] * 2
-    call = client.chat_async if asynchronous else client.chat
-    answer = call(_history(), MODEL, None, "high", model_role="main", cache_affinity="affinity")
-    message, usage = asyncio.run(answer) if asynchronous else answer
+    message, usage = client.chat(_history(), MODEL, None, "high", model_role="main", cache_affinity="affinity")
     assert message["content"] == result()["message"]["content"]
     assert usage["claudexor"]["route"]["credentialProfileId"] == "account-b"
     assert usage["claudexor"]["account_rotation"] == {"refused_accounts": ["account-a"]}

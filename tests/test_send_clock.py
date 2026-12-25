@@ -9,7 +9,6 @@ manifest) and sent (the transport's arguments) are one candidate.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import copy
 import datetime as dt
@@ -131,22 +130,14 @@ def test_the_anthropic_line_is_exactly_what_the_next_canonical_request_replays(t
 # --- real provider lanes --------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("provider", "asynchronous"), [
-    ("openai", False),
-    ("openrouter", False),
-    ("openrouter", True),
-    ("anthropic", False),
-])
+@pytest.mark.parametrize("provider", ["openai", "openrouter", "anthropic"])
 def test_each_remote_lane_measures_prices_seals_and_sends_one_clocked_candidate(
-        transport, ticking, provider, asynchronous):  # noqa: F811
+        transport, ticking, provider):  # noqa: F811
     root, client, sent = transport
     kwargs = dict(messages=[{"role": "user", "content": "unchanged input"}], model=f"{provider}::test-model",
                   model_role="main", max_tokens=123, reasoning_effort="high")
     with sc.MainSendClock(MOSCOW).bound() as clock:
-        if asynchronous:
-            asyncio.run(client.chat_async(**kwargs))
-        else:
-            client.chat(**kwargs)
+        client.chat(**kwargs)
     candidate = sent[0]["payload"] if provider == "anthropic" else sent[0]
     messages = candidate["messages"]
     if provider == "anthropic":
@@ -158,8 +149,7 @@ def test_each_remote_lane_measures_prices_seals_and_sends_one_clocked_candidate(
     assert [row["state"] for row in rows] == ["settled"]
     assert {row["candidate_raw_sha256"] for row in rows} == {_digest(candidate)} == {_sealed(rows[-1])}
     assert rows[-1]["candidate_raw_size_bytes"] == len(_canonical_candidate_bytes(candidate))
-    if not asynchronous:  # the async driver runs in its own context copy; the sync Main send is the consumer
-        assert clock.consumed_note() == clock.notes[0]
+    assert clock.consumed_note() == clock.notes[0]
 
 
 def test_the_clock_free_identity_is_the_candidate_without_its_line():
@@ -173,8 +163,7 @@ def test_the_clock_free_identity_is_the_candidate_without_its_line():
     assert _attempt_request({"provider": "openai", "usage_model": "m"}, stamped).candidate_clock_free_sha256 is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_every_compatibility_attempt_refreshes_its_clock_and_preserves_recovery(tmp_path, monkeypatch, ticking, asynchronous):
+def test_every_compatibility_attempt_refreshes_its_clock_and_preserves_recovery(tmp_path, monkeypatch, ticking):
     import ouroboros.request_wire_contract as wire
     from tests.test_request_wire_recovery_phase2b import _Rejected, _Response, _payload, _target
 
@@ -194,19 +183,9 @@ def test_every_compatibility_attempt_refreshes_its_clock_and_preserves_recovery(
 
         with request_wire_call_scope(), ua.usage_scope(ua.UsageScope(drive_root=tmp_path / "ledger", task_id="wire")), \
                 sc.MainSendClock(MOSCOW).bound():
-            if asynchronous:
-                async def create_async(**candidate):
-                    return create(**candidate)
-                async def send_and_normalize():
-                    response = await client._create_chat_completion_with_retries_async(
-                        create_async, payload, _target(provider="openai"))
-                    return client._normalize_remote_response(
-                        response.model_dump(), _target(provider="openai"), skip_cost_fetch=True)[1]
-                usage = asyncio.run(send_and_normalize())
-            else:
-                response = client._create_chat_completion_with_retries(create, payload, _target(provider="openai"))
-                _message, usage = client._normalize_remote_response(
-                    response.model_dump(), _target(provider="openai"), skip_cost_fetch=True)
+            response = client._create_chat_completion_with_retries(create, payload, _target(provider="openai"))
+            _message, usage = client._normalize_remote_response(
+                response.model_dump(), _target(provider="openai"), skip_cost_fetch=True)
         return sent, usage
 
     # A rejected attempt creates a new physical preparation; the canonical recovery source survives.
@@ -775,8 +754,7 @@ live_wait = _live_wait
 main_call = _main_call
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_anthropic_compatibility_retry_has_a_fresh_sealed_clock(transport, ticking, monkeypatch, asynchronous):  # noqa: F811
+def test_native_anthropic_compatibility_retry_has_a_fresh_sealed_clock(transport, ticking, monkeypatch):  # noqa: F811
     import requests
     from tests.test_anthropic_native_custody import _NativeResponse, _target
 
@@ -787,12 +765,8 @@ def test_native_anthropic_compatibility_retry_has_a_fresh_sealed_clock(transport
         return _NativeResponse(reject=len(sent) == 1)
     monkeypatch.setattr(requests, "post", post)
     with sc.MainSendClock(MOSCOW).bound() as clock:
-        if asynchronous:
-            message, usage = asyncio.run(client.chat_async(
-                [{"role": "user", "content": "hi"}], "anthropic::test-model", reasoning_effort="none", max_tokens=64))
-        else:
-            message, usage = client._chat_anthropic(_target(), [{"role": "user", "content": "hi"}], None,
-                                                   "none", 64, "auto")
+        message, usage = client._chat_anthropic(_target(), [{"role": "user", "content": "hi"}], None,
+                                               "none", 64, "auto")
     assert message["content"] == "ok" and len(sent) == 2
     assert "thinking" in sent[0] and "thinking" not in sent[1]
     assert len(clock.notes) == 2 and clock.notes[0] != clock.notes[1]
@@ -805,9 +779,9 @@ def test_native_anthropic_compatibility_retry_has_a_fresh_sealed_clock(transport
     assert usage["request_wire"]["applied_effort"] == "provider_default"
 
 
-@pytest.mark.parametrize(("dialect_first", "asynchronous"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("dialect_first", [False, True])
 def test_clock_refresh_preserves_composed_tool_dialect_and_effort_recovery(
-        tmp_path, monkeypatch, ticking, asynchronous, dialect_first):
+        tmp_path, monkeypatch, ticking, dialect_first):
     import ouroboros.request_wire_contract as wire
     from ouroboros.request_wire_recovery import current_wire_candidate, request_wire_call_scope
     from tests.test_openai_chat_dispatch import _DialectError
@@ -828,19 +802,12 @@ def test_clock_refresh_preserves_composed_tool_dialect_and_effort_recovery(
             raise errors[len(sent) - 1]
         return _Response()
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     def normalize(response):
         return client._normalize_remote_response(response.model_dump(), _target(provider="openai"), skip_cost_fetch=True)[1]
 
-    async def asynchronous_send():
-        return normalize(await client._create_chat_completion_with_retries_async(create_async, source, _target(provider="openai")))
-
     with request_wire_call_scope(), ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="composed-clock")), \
             sc.MainSendClock(MOSCOW).bound() as clock:
-        usage = (asyncio.run(asynchronous_send()) if asynchronous else
-                 normalize(client._create_chat_completion_with_retries(create, source, _target(provider="openai"))))
+        usage = normalize(client._create_chat_completion_with_retries(create, source, _target(provider="openai")))
         assert len(clock.notes) == len(set(clock.notes)) == 3
         assert [sc.split_clock_note(candidate)[0] for candidate in sent] == clock.notes
     assert [wire.infer_tool_dialect(p) for p in sent] == (

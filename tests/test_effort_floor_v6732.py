@@ -62,7 +62,7 @@ def test_terminal_retry_death_discards_clamp_note(
     import ouroboros.llm_attempt as llm_attempt_mod
     from ouroboros.llm import LLMClient
 
-    monkeypatch.setattr(llm_attempt_mod, "execute_physical_attempt", lambda req, fn: fn())
+    monkeypatch.setattr(llm_attempt_mod, "execute_physical_attempt", lambda req, fn, **_options: fn())
     client = LLMClient(api_key="test")
     sends = []
 

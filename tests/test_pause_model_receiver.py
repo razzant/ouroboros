@@ -322,105 +322,9 @@ def test_completion_at_poll_boundary_wins_over_pause(monkeypatch, ending):
                 assert caught.value is failure
 
 
-@pytest.mark.parametrize("late_error", [False, True])
-def test_async_pause_leaves_sender_accounting_and_retires_receiver(tmp_path, scope, late_error):
-    from ouroboros.observability import read_call_payload
-    async def run():
-        sent, release = asyncio.Event(), asyncio.Event()
-        answer = {"content": "late async", "tool_calls": [{"id": "never"}]}
-        async def send():
-            sent.set()
-            await release.wait()
-            if late_error:
-                raise TimeoutError("late provider timeout")
-            return answer
-        owner = model_wait.TaskModelWait(task={"id": "root", "_attempt": 1}, drive_root=tmp_path,
-                                        event_queue=None, worker_slot_held=True)
-        with ua.usage_scope(scope), model_wait.operation_wait_scope(owner), receiver_abandonable():
-            receiver = asyncio.create_task(ua.execute_physical_attempt_async(_request(), send, extractor=_extract))
-            await asyncio.wait_for(sent.wait(), 5)
-            consumer = owner.answer_consumer_id
-            owner_pause.install_fence(tmp_path, "root", request_id="pause")
-            try:
-                with pytest.raises(model_wait.ModelWaitInterrupted) as caught:
-                    await asyncio.wait_for(receiver, 5)
-                error = caught.value
-                assert error.receiver_abandoned and error.physical_attempt_capture.state == "dispatched"
-                assert attempt_rows_in_start_order(tmp_path)[0]["state"] == "dispatched"
-                assert consumer in load_task_result(tmp_path, "root")["retired_model_consumers"]
-            finally:
-                release.set()
-            await asyncio.wait_for(error.model_sender_future, 5)
-            row, = attempt_rows_in_start_order(tmp_path)
-            assert row["state"] == ("unresolved" if late_error else "settled")
-            if not late_error:
-                manifest, payload, _ = read_call_payload(tmp_path, task_id="root",
-                    call_id=f"physical_{row['attempt_id']}_response")
-                assert manifest["control_reason"] == "owner_pause_abandoned"
-                assert payload["response"] == answer and row["cost_usd"] == pytest.approx(.1)
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("abandonable", [False, True])
-def test_async_provider_timeout_propagates_after_accounting(tmp_path, scope, monkeypatch, abandonable):
-    failure = TimeoutError("async provider timed out")
-    async def send():
-        raise failure
-    async def run():
-        with ua.usage_scope(scope), receiver_abandonable() if abandonable else nullcontext():
-            with pytest.raises(TimeoutError) as caught:
-                await asyncio.wait_for(ua.execute_physical_attempt_async(_request(), send), 5)
-        assert caught.value is failure
-        assert caught.value.physical_attempt_capture.state == "unresolved"
-    asyncio.run(run())
-    row, = attempt_rows_in_start_order(tmp_path)
-    assert row["state"] == "unresolved" and row.get("cost_usd") is None
-
-
-def test_async_cancellation_still_joins_received_answer_during_abandonable_poll(tmp_path, scope, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-    original = ua.settle_attempt
-    answer = {"content": "received before cancellation"}
-    def settle(*args, **kwargs):
-        entered.set()
-        assert release.wait(10)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(ua, "settle_attempt", settle)
-    async def send():
-        return answer
-    async def run():
-        received = {}
-        async def call():
-            try:
-                return await ua.execute_physical_attempt_async(_request(), send, extractor=_extract)
-            except asyncio.CancelledError as error:
-                received["error"] = error  # inspect before Task synthesizes its cancellation
-                raise
-        with ua.usage_scope(scope), receiver_abandonable():
-            receiver = asyncio.create_task(call())
-            assert await asyncio.to_thread(entered.wait, 5)
-            receiver.cancel()
-            await asyncio.sleep(.02)
-            assert not receiver.done(), "caller cancellation must join received-answer accounting"
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await receiver
-            assert received["error"].response == answer
-            assert received["error"].response_manifest_ref
-            assert received["error"].physical_attempt_capture.state == "settled"
-    try:
-        asyncio.run(run())
-    finally:
-        release.set()
-    row, = attempt_rows_in_start_order(tmp_path)
-    assert row["state"] == "settled" and row["cost_usd"] == pytest.approx(.1)
-
-
-@pytest.mark.parametrize(("late", "retention_fails", "asynchronous"), [
-    ("answer", False, True), ("answer", False, False), ("answer", True, False),
-    ("refusal", False, True), ("refusal", False, False)])
+@pytest.mark.parametrize(("late", "retention_fails"), [("answer", False), ("answer", True), ("refusal", False)])
 def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
-        subscription_setup, monkeypatch, late, asynchronous, retention_fails):  # noqa: F811 - the imported fixture
+        subscription_setup, monkeypatch, late, retention_fails):  # noqa: F811 - the imported fixture
     """The receiver is gone while the operation's result is still being read, an answer or a refusal (HTTP 503): the
     sender keeps the exact bytes, acknowledges what it kept, bills nothing it was not told, and nobody adopts it."""
     from ouroboros import llm_claudexor
@@ -448,8 +352,7 @@ def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
     monkeypatch.setattr(llm_claudexor, "persist_call", retain)
     async def run():
         with receiver_abandonable():
-            call = client.chat_async([], MODEL) if asynchronous else asyncio.to_thread(client.chat, [], MODEL)
-            receiver = asyncio.create_task(call)
+            receiver = asyncio.create_task(asyncio.to_thread(client.chat, [], MODEL))
             assert await asyncio.to_thread(sent.wait, 30)
             owner_pause.install_fence(root, "task-one", request_id="pause")
             try:
@@ -461,7 +364,7 @@ def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
             finally:
                 release.set()
             sender = caught.value.model_sender_future
-            await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 60)
+            await asyncio.wait_for(asyncio.wrap_future(sender), 60)
     try:
         asyncio.run(run())
     finally:
@@ -487,9 +390,8 @@ def test_subscription_chat_pause_preserves_late_receipt_without_adopting_it(
         assert stats["failure_causes"] == [{"status": 503, "words": "overload", "count": 1}]
 
 
-@pytest.mark.parametrize(("terminal", "asynchronous"), [
-    ("settled", False), ("settled", True), ("unresolved", False), ("dispatched", False)])
-def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, monkeypatch, terminal, asynchronous):
+@pytest.mark.parametrize("terminal", ["settled", "unresolved", "dispatched"])
+def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, monkeypatch, terminal):
     """The late answer is retained in every state its accounting reaches: settled, open because the settlement was
     refused, or still dispatched because its fallback record was refused too."""
     from ouroboros.llm import LLMClient
@@ -504,15 +406,10 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
         assert release.wait(60)
         assert not closed.is_set(), "caller closed the sender's transport"
         return response
-    async def send_async(**kwargs):
-        return await asyncio.to_thread(send, **kwargs)
-    async def close_async():
-        closed.set()
-    transport = SimpleNamespace(close=closed.set, aclose=close_async)
-    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=send_async if asynchronous else send)))
+    transport = SimpleNamespace(close=closed.set)
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=send)))
     monkeypatch.setattr(client, "_resolve_remote_target", lambda *_: _target())
-    monkeypatch.setattr(client, "_make_no_proxy_async_client" if asynchronous else "_make_no_proxy_client",
-                        lambda *_args, **_kwargs: (sdk, transport))
+    monkeypatch.setattr(client, "_make_no_proxy_client", lambda *_args, **_kwargs: (sdk, transport))
     monkeypatch.setattr(client, "_build_remote_kwargs", lambda *_args, **_kwargs: {"model": "gpt-5.2", "messages": []})
     monkeypatch.setattr(ua, "estimate_cost_optional", lambda *_args, **_kwargs: .2)
     monkeypatch.setattr(client, "_normalize_remote_response", lambda *_args, **_kwargs: pytest.fail("late answer adopted"))
@@ -523,9 +420,7 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
         monkeypatch.setattr(ua, write, refuse)
     async def run():
         with ua.usage_scope(scope), receiver_abandonable(), ua.physical_attempt_limit(1):
-            call = (client.chat_async([], "m", no_proxy=True) if asynchronous
-                    else asyncio.to_thread(client.chat, [], "m", no_proxy=True))
-            receiver = asyncio.create_task(call)
+            receiver = asyncio.create_task(asyncio.to_thread(client.chat, [], "m", no_proxy=True))
             assert await asyncio.to_thread(entered.wait, 30)
             owner_pause.install_fence(tmp_path, "root", request_id="pause")
             try:
@@ -535,7 +430,7 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
             finally:
                 release.set()
             sender = caught.value.model_sender_future
-            await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 60)
+            await asyncio.wait_for(asyncio.wrap_future(sender), 60)
             assert await asyncio.to_thread(closed.wait, 60)
             assert ua._PHYSICAL_LIMIT.get().used == 1
     try:
@@ -552,11 +447,9 @@ def test_temporary_api_client_stays_with_its_abandoned_sender(tmp_path, scope, m
     assert payload["response"]["choices"][0]["message"]["content"] == "late API answer 🐍\r\n" and sends == [True]
 
 
-@pytest.mark.parametrize(("held", "asynchronous"), [
-    ("reply", True), ("reply", False), ("end", False), ("ps", False), ("prefix", False)])
+@pytest.mark.parametrize("held", ["reply", "end", "ps", "prefix"])
 @pytest.mark.parametrize("stream", [False, True])
-def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, install_http, monkeypatch, held,
-                                                             asynchronous, stream):
+def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, install_http, monkeypatch, held, stream):
     """What the server still holds when the owner presses Pause: its whole reply, the end after the terminal bytes (the
     body's own, or the close of a stream), the optional read of the loaded model after them, or the rest of a reply cut
     midway. The first three settle that one paid answer; a prefix stays unresolved with its exact bytes."""
@@ -584,15 +477,10 @@ def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, in
         hold("end")
         raise httpx.ReadError("reset after done")
 
-    class Stream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    class Stream(httpx.SyncByteStream):
         def __iter__(self):
             hold("reply")
             yield from frames()
-
-        async def __aiter__(self):
-            await asyncio.to_thread(hold, "reply")
-            for chunk in frames():
-                yield chunk
 
         def close(self):
             hold("end")
@@ -614,9 +502,7 @@ def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, in
                   max_tokens=16, tool_choice="auto", stream=stream)
     async def run():
         with ua.usage_scope(scope), receiver_abandonable():
-            call = (llm_ollama.chat_ollama_async(**kwargs) if asynchronous
-                    else asyncio.to_thread(llm_ollama.chat_ollama, **kwargs))
-            receiver = asyncio.create_task(call)
+            receiver = asyncio.create_task(asyncio.to_thread(llm_ollama.chat_ollama, **kwargs))
             try:
                 assert await asyncio.to_thread(entered.wait, 20)
                 owner_pause.install_fence(tmp_path, "root", request_id="pause")
@@ -627,7 +513,7 @@ def test_pause_leaves_native_client_to_settle_one_late_reply(tmp_path, scope, in
                 release.set()
             sender = caught.value.model_sender_future
             with pytest.raises(IncompleteProviderStream) if held == "prefix" else nullcontext():
-                await asyncio.wait_for(sender if asynchronous else asyncio.wrap_future(sender), 5)
+                await asyncio.wait_for(asyncio.wrap_future(sender), 5)
     asyncio.run(run())
     (row,) = attempt_rows_in_start_order(tmp_path)
     assert len(server.posts) == 1
@@ -695,11 +581,10 @@ def _low_context(**changes):
     return replace(low, **changes)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("neighbour", ["alone", "after-genuine-send", "beside-newer-send"])
 @pytest.mark.parametrize("direct", [False, True], ids=["pooled", "direct"])
 def test_a_late_proof_of_no_start_retracts_the_paused_send_in_the_public_census(
-        tmp_path, scope, monkeypatch, direct, neighbour, asynchronous):
+        tmp_path, scope, monkeypatch, direct, neighbour):
     """Pause leaves the sent Low request dispatched and its call closed; its sender later proves it never started.
     The real ledger releases it, the sender publishes that release through the bound observer (``llm_observability``),
     and the activity record (pooled RUNNING or the direct registry) retracts exactly that retained identity after its
@@ -727,11 +612,6 @@ def test_a_late_proof_of_no_start_retracts_the_paused_send_in_the_public_census(
         assert release.wait(10)
         refused()
 
-    async def send_async():
-        sent.set()
-        await asyncio.to_thread(release.wait, 10)
-        refused()
-
     closed = threading.Event()
 
     def close(exc):  # the loop's own closing frame of the paused call, as ``loop_llm_call`` emits it
@@ -739,23 +619,12 @@ def test_a_late_proof_of_no_start_retracts_the_paused_send_in_the_public_census(
         emit_main_call_state(queue_, paused, "failed", capture=ua.physical_attempt_capture_from_exception(exc))
         closed.set()
 
-    async def attempt_async():
-        try:
-            await ua.execute_physical_attempt_async(request, send_async, extractor=_extract)
-        except BaseException as exc:  # noqa: BLE001 - the test inspects the exact interruption
-            close(exc)
-            if (sender := getattr(exc, "model_sender_future", None)) is not None:
-                await asyncio.wait_for(sender, 10)  # the abandoned sender settles before this loop ends
-
     def run():
         emit_main_call_state(queue_, paused, "started")
         try:
             with ua.usage_scope(scope), model_wait.operation_wait_scope(owner), receiver_abandonable(), \
                     observe_dispatch(lambda capture: emit_main_call_state(queue_, paused, "dispatched", capture=capture)):
-                if asynchronous:
-                    asyncio.run(attempt_async())
-                else:
-                    ua.execute_physical_attempt(request, send, extractor=_extract)
+                ua.execute_physical_attempt(request, send, extractor=_extract)
         except BaseException as exc:  # noqa: BLE001 - the test inspects the exact interruption
             close(exc)
 
@@ -825,10 +694,9 @@ def test_a_late_proof_of_no_start_retracts_the_paused_send_in_the_public_census(
     registry.clear()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("ending", ["a-settled", "a-unresolved", "a-unresolved-released", "a-released", "b-settled", "a-settled-first", "a-released-first"])
 @pytest.mark.parametrize("direct", [False, True], ids=["pooled", "direct"])
-def test_the_newest_request_not_proven_unsent_stands_in_the_census(tmp_path, scope, monkeypatch, direct, ending, asynchronous):
+def test_the_newest_request_not_proven_unsent_stands_in_the_census(tmp_path, scope, monkeypatch, direct, ending):
     """P settled in Max, A dispatched in Low and abandoned by Pause, B dispatched in Max and then released: the capsule's
     fact is the newest request not proven unsent, whichever way A's real sender ends and in whichever order the
     proofs arrive. A's outcome arrives through the real ledger and its own sender's observer, after its call closed."""
@@ -855,11 +723,6 @@ def test_the_newest_request_not_proven_unsent_stands_in_the_census(tmp_path, sco
         assert release.wait(10)
         return conclude()
 
-    async def send_async():
-        sent.set()
-        await asyncio.to_thread(release.wait, 10)
-        return conclude()
-
     def close(exc):
         outcome["error"] = exc
         emit_main_call_state(queue_, a_call, "failed", capture=ua.physical_attempt_capture_from_exception(exc))
@@ -870,23 +733,12 @@ def test_the_newest_request_not_proven_unsent_stands_in_the_census(tmp_path, sco
     def prepared(reservation):
         outcome["reservation"] = reservation
 
-    async def attempt_async():
-        try:
-            await ua.execute_physical_attempt_async(request, send_async, extractor=_extract, before_dispatch=prepared)
-        except BaseException as exc:  # noqa: BLE001 - the test inspects the exact interruption
-            close(exc)
-            if (sender := getattr(exc, "model_sender_future", None)) is not None:
-                await asyncio.wait_for(sender, 10)
-
     def run():
         emit_main_call_state(queue_, a_call, "started")
         try:
             with ua.usage_scope(scope), model_wait.operation_wait_scope(bench.owner), receiver_abandonable(), \
                     observe_dispatch(lambda capture: emit_main_call_state(queue_, a_call, "dispatched", capture=capture)):
-                if asynchronous:
-                    asyncio.run(attempt_async())
-                else:
-                    ua.execute_physical_attempt(request, send, extractor=_extract, before_dispatch=prepared)
+                ua.execute_physical_attempt(request, send, extractor=_extract, before_dispatch=prepared)
         except BaseException as exc:  # noqa: BLE001 - the test inspects the exact interruption
             close(exc)
 
@@ -1087,9 +939,8 @@ def test_a_late_typed_refusal_is_logged_once(tmp_path, scope):
     assert rows[0]["refused_send"]["host"]["input"] == 1000
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("ending", ["answer", "refusal", "not-started", "unknown"])
-def test_abandoned_low_retirement_names_only_a_confirmed_physical_send(tmp_path, scope, asynchronous, ending):
+def test_abandoned_low_retirement_names_only_a_confirmed_physical_send(tmp_path, scope, ending):
     import hashlib
     import json
     from dataclasses import replace
@@ -1132,11 +983,6 @@ def test_abandoned_low_retirement_names_only_a_confirmed_physical_send(tmp_path,
         assert release.wait(10)
         return conclude()
 
-    async def send_async():
-        sent.set()
-        assert await asyncio.to_thread(release.wait, 10)
-        return conclude()
-
     def admit(hint):
         assert hint.for_low(hint(lambda _: True), trial)(request)
 
@@ -1148,20 +994,8 @@ def test_abandoned_low_retirement_names_only_a_confirmed_physical_send(tmp_path,
         closed.set()
         return sender
 
-    async def call_async():
-        try:
-            with first_contact_guard(ctx) as hint:
-                admit(hint)
-                await ua.execute_physical_attempt_async(request, send_async, extractor=_extract)
-        except BaseException as error:  # assert the real receiver interruption below
-            if sender := closed_guard(error):
-                await asyncio.wait_for(sender, 10)
-
     def run():
         with ua.usage_scope(scope), model_wait.operation_wait_scope(owner), receiver_abandonable():
-            if asynchronous:
-                asyncio.run(call_async())
-                return
             try:
                 with first_contact_guard(ctx) as hint:
                     admit(hint)

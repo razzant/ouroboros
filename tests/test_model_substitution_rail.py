@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from copy import deepcopy
 
@@ -58,14 +57,12 @@ def call(client, messages=None):
     return client.chat(messages or [{"role": "user", "content": "go"}], MODEL, None, "high")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_substituted_round_is_discarded_and_asked_again(setup, asynchronous, monkeypatch):
+def test_substituted_round_is_discarded_and_asked_again(setup, monkeypatch):
     root, gateway, client = setup
     gateway.results = [substituted(), result()]
     gateway.dispatch = ["response_received"] * 2
     messages = [{"role": "user", "content": "go"}]
-    message, usage = (asyncio.run(client.chat_async(messages, MODEL, None, "high")) if asynchronous
-                      else call(client, messages))
+    message, usage = call(client, messages)
     # The accepted answer is the second generation, and the first one is gone.
     assert message["content"] == "Ответ 🐍"
     assert usage["claudexor"]["route"]["model"] == "exact-model"
@@ -199,18 +196,14 @@ def test_a_redo_uses_a_send_the_caller_can_still_spare(setup):
     assert message["content"] == "Ответ 🐍" and len(gateway.creates) == 2
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_strict_single_send_keeps_the_typed_model_mismatch(setup, monkeypatch, asynchronous):
+def test_strict_single_send_keeps_the_typed_model_mismatch(setup, monkeypatch):
     root, gateway, client = setup
     monkeypatch.setattr(transport.config, "get_model_substitution_redos", lambda: 1)
     gateway.results = [substituted(), result()]
     gateway.dispatch = ["response_received"] * 2
     messages = [{"role": "user", "content": "go"}]
     with single_physical_send(lambda _reservation: None), pytest.raises(transport.ClaudexorModelError) as raised:
-        if asynchronous:
-            asyncio.run(client.chat_async(messages, MODEL, None, "high"))
-        else:
-            call(client, messages)
+        call(client, messages)
     assert raised.value.code == "model_substituted" and not raised.value.retryable
     assert raised.value.problem["context"]["reason"] == "send_budget_spent"
     assert raised.value.physical_attempt_capture is not None
@@ -219,8 +212,7 @@ def test_strict_single_send_keeps_the_typed_model_mismatch(setup, monkeypatch, a
     assert row["disposition"] == "send_budget_spent" and row["result_custody"]["state"] == "acknowledged"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_strict_no_start_reaches_the_caller_without_adapter_repair(setup, asynchronous):
+def test_strict_no_start_reaches_the_caller_without_adapter_repair(setup):
     _, gateway, client = setup
     history = [
         {"role": "user", "content": "first"},
@@ -233,10 +225,7 @@ def test_strict_no_start_reaches_the_caller_without_adapter_repair(setup, asynch
                               problem={"code": "invalid_continuation", "message": "different account"}), result()]
     gateway.dispatch = ["not_started", "response_received"]
     with single_physical_send(lambda _reservation: None), pytest.raises(transport.ClaudexorModelNotDispatched) as raised:
-        if asynchronous:
-            asyncio.run(client.chat_async(history, MODEL, None, "high"))
-        else:
-            call(client, history)
+        call(client, history)
     assert raised.value.code == "invalid_continuation"
     assert raised.value.physical_attempt_capture.state == "released"
     assert len(gateway.creates) == len(gateway.uploads) == 1
@@ -300,8 +289,7 @@ def test_a_redo_that_changes_account_spends_the_one_continuation_repair_and_reco
     assert len(events(root, "model_served_mismatch")) == 2
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_repair_after_a_redo_never_brings_the_account_preference_back(setup, monkeypatch, asynchronous):
+def test_a_repair_after_a_redo_never_brings_the_account_preference_back(setup, monkeypatch):
     """A no-start repair rebuilds the request from the caller's parameters.
 
     Without the redo's decision carried on those parameters, the rebuilt request
@@ -324,15 +312,13 @@ def test_a_repair_after_a_redo_never_brings_the_account_preference_back(setup, m
     ]
     gateway.results = [substituted(), refusal("fast", "unsupported"), {**result(), "processing": receipt()}]
     gateway.dispatch = ["response_received"] * 3
-    kwargs = dict(messages=history, model=MODEL, processing_preference="fast")
-    asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+    client.chat(messages=history, model=MODEL, processing_preference="fast")
     accounts = [payload["account"] for payload, _ in gateway.uploads]
     assert accounts == [{"mode": "auto", "preferredProfileId": "account-a"}, {"mode": "auto"}, {"mode": "auto"}]
     assert gateway.uploads[2][0]["options"]["processingPreference"] == "standard"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_the_account_preference_is_dropped_on_both_transports(setup, asynchronous):
+def test_the_account_preference_is_dropped_on_both_transports(setup):
     root, gateway, client = setup
     history = [
         {"role": "user", "content": "first"},
@@ -345,10 +331,7 @@ def test_the_account_preference_is_dropped_on_both_transports(setup, asynchronou
     gateway.dispatch = ["response_received"] * 2
     # The async loop offloads its blocking work to a thread, whose context is a
     # copy: a preference dropped there would never reach the next request.
-    if asynchronous:
-        asyncio.run(client.chat_async(history, MODEL, None, "high"))
-    else:
-        client.chat(history, MODEL, None, "high")
+    client.chat(history, MODEL, None, "high")
     first, second = (payload for payload, _ in gateway.uploads)
     assert first["account"] == {"mode": "auto", "preferredProfileId": "account-a"}
     assert second["account"] == {"mode": "auto"}

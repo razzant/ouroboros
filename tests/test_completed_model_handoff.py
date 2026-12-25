@@ -59,7 +59,7 @@ def _handoffs(queue):
     return [row for row in conflicting_writers(queue, "root") if row["kind"] == "model_handoff"]
 
 
-def _failed_send(root, *, asynchronous=False, owner=None, error=None, while_sending=None, public_chat=False):
+def _failed_send(root, *, owner=None, error=None, while_sending=None, public_chat=False):
     reservations = []
     request = _request(root)
     if public_chat:
@@ -73,29 +73,21 @@ def _failed_send(root, *, asynchronous=False, owner=None, error=None, while_send
             while_sending()
         raise error
 
-    async def async_send():
-        return send()
-
     def before(reservation):
         reservations.append(reservation)
 
     scope = ua.UsageScope(drive_root=root, task_id="root", root_task_id="root")
     with ua.usage_scope(scope), (model_wait.operation_wait_scope(owner) if owner else contextlib.nullcontext()):
         with pytest.raises(type(error)):
-            if asynchronous:
-                asyncio.run(ua.execute_physical_attempt_async(request, async_send, before_dispatch=before))
-            else:
-                ua.execute_physical_attempt(request, send, before_dispatch=before)
+            ua.execute_physical_attempt(request, send, before_dispatch=before)
     return reservations[0]
 
 
-@pytest.mark.parametrize(("bound", "asynchronous", "panic"), [
-    pytest.param(False, False, False, id='unbound-sync'),
-    pytest.param(True, False, False, id='bound-sync'),
-    pytest.param(True, True, False, id='bound-async'),
-    pytest.param(False, False, True, id='panic-stays'),
+@pytest.mark.parametrize(("bound", "panic"), [
+    pytest.param(False, False, id='unbound'), pytest.param(True, False, id='bound'),
+    pytest.param(False, True, id='panic-stays')
 ])
-def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, monkeypatch, asynchronous, bound, panic):
+def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, monkeypatch, bound, panic):
     from supervisor.events_budget import observe_held_budget_selection
 
     queue, _, _ = _install_queue(tmp_path, monkeypatch)
@@ -104,7 +96,7 @@ def test_producer_to_continue_preserves_live_receiver_and_late_money(tmp_path, m
                                     event_queue=None, worker_slot_held=True) if bound else None
     inflight = []
     try:
-        reservation = _failed_send(tmp_path, asynchronous=asynchronous, owner=owner, public_chat=True,
+        reservation = _failed_send(tmp_path, owner=owner, public_chat=True,
                                     while_sending=lambda: inflight.extend(_handoffs(queue)))
         assert len(inflight) == 1, "the real sender is still a writer before its error returns"
         before = _row(tmp_path, reservation.attempt_id)
@@ -163,16 +155,14 @@ def _paused_root(tmp_path, monkeypatch):
     return queue, install
 
 
-@pytest.mark.parametrize(("terminal_http", "asynchronous"), [
-    pytest.param(False, False, id='transport-unknown-sync'),
-    pytest.param(True, False, id='http-finished-sync'),
-    pytest.param(True, True, id='http-finished-async'),
+@pytest.mark.parametrize("terminal_http", [
+    pytest.param(False, id='transport-unknown'), pytest.param(True, id='http-finished')
 ])
-def test_actual_paused_task_resume_observes_completion(tmp_path, monkeypatch, asynchronous, terminal_http):
+def test_actual_paused_task_resume_observes_completion(tmp_path, monkeypatch, terminal_http):
     from ouroboros import owner_pause
 
     queue, install = _paused_root(tmp_path, monkeypatch)
-    reservation = _failed_send(tmp_path, asynchronous=asynchronous, public_chat=True,
+    reservation = _failed_send(tmp_path, public_chat=True,
                                 error=None if terminal_http else httpx.ReadTimeout("outcome unknown"))
     before = _row(tmp_path, reservation.attempt_id)
     assert before["state"] == "unresolved" and before["physical_failure"]["stage"] == "raised_exception"
@@ -189,8 +179,7 @@ def test_actual_paused_task_resume_observes_completion(tmp_path, monkeypatch, as
     assert owner_pause.read_fence(tmp_path, "root") == fence_before
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_observed_http_response_is_held_until_unbound_send_exits(tmp_path, monkeypatch, asynchronous):
+def test_observed_http_response_is_held_until_unbound_send_exits(tmp_path, monkeypatch):
     from supervisor.events_budget import observe_held_budget_selection
 
     queue, _, _ = _install_queue(tmp_path, monkeypatch)
@@ -205,8 +194,7 @@ def test_observed_http_response_is_held_until_unbound_send_exits(tmp_path, monke
 
     def caller():
         try:
-            reservations.append(_failed_send(tmp_path, asynchronous=asynchronous,
-                                               error=error, while_sending=receiving))
+            reservations.append(_failed_send(tmp_path, error=error, while_sending=receiving))
         except BaseException as exc:
             failures.append(exc)
 
@@ -234,8 +222,7 @@ def test_observed_http_response_is_held_until_unbound_send_exits(tmp_path, monke
     assert resumed["ok"], resumed
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_failed_completion_evidence_write_keeps_continue_held(tmp_path, monkeypatch, asynchronous):
+def test_failed_completion_evidence_write_keeps_continue_held(tmp_path, monkeypatch):
     queue, _, _ = _install_queue(tmp_path, monkeypatch)
     write_task_result(tmp_path, "root", "running", root_task_id="root")
 
@@ -244,7 +231,7 @@ def test_failed_completion_evidence_write_keeps_continue_held(tmp_path, monkeypa
 
     with monkeypatch.context() as patch:
         patch.setattr(usage_store.Txn, "record_evidence", failed_write)
-        reservation = _failed_send(tmp_path, asynchronous=asynchronous)
+        reservation = _failed_send(tmp_path)
     before = _row(tmp_path, reservation.attempt_id)
     assert before["state"] == "unresolved" and "physical_failure" not in before
     assert before.get("cost_usd") is None
@@ -417,9 +404,8 @@ class RealtimeSetupError(RuntimeError):
     """A realtime provider's setup refusal: neither an HTTP response nor a transport cause."""
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("failure", ["TimeoutError", "RealtimeSetupError"])
-def test_probe_shaped_send_holds_the_pause_only_while_it_runs(tmp_path, monkeypatch, failure, asynchronous):
+def test_probe_shaped_send_holds_the_pause_only_while_it_runs(tmp_path, monkeypatch, failure):
     """A standalone realtime probe attributed to a paused root, with no receiver bound.
 
     While its send runs, the owner Pause stays requested and Resume names the
@@ -452,11 +438,8 @@ def test_probe_shaped_send_holds_the_pause_only_while_it_runs(tmp_path, monkeypa
                               source="voice.protocol_probe")
         try:
             with ua.usage_scope(scope):
-                if asynchronous:
-                    asyncio.run(ua.execute_physical_attempt_async(request, send, before_dispatch=reservations.append))
-                else:  # the session keeps its own loop inside the ordinary sender
-                    ua.execute_physical_attempt(request, lambda: asyncio.run(send()),
-                                                before_dispatch=reservations.append)
+                ua.execute_physical_attempt(request, lambda: asyncio.run(send()),
+                                            before_dispatch=reservations.append)
         except BaseException as exc:
             errors.append(exc)
 

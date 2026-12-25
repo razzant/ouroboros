@@ -575,7 +575,7 @@ def openai_peer(monkeypatch):
     import ouroboros.llm_attempt as llm_attempt
 
     peer, targets = _OpenAIPeer(), []
-    monkeypatch.setattr(llm_attempt, "execute_physical_attempt", lambda _request, send: send())
+    monkeypatch.setattr(llm_attempt, "execute_physical_attempt", lambda _request, send, **_options: send())
     monkeypatch.setattr(LLMClient, "_new_remote_client", lambda _self, target: targets.append(target) or peer)
     return peer, targets
 

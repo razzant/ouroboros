@@ -267,9 +267,9 @@ def _retained_lookup_identity(request: dict) -> dict:
 
 
 def keep_model_outcome(drive_root, response, evidence: dict | None = None) -> None:
-    """After a received reply could not be retained or billed, or its caller left: the attempt's own row gains the known
-    outcome and nothing else. Recovered usage already includes the host's credit binding; a raw response needs it
-    separately. A failure here is logged; the caller's own error stands."""
+    """After a received reply could not be retained or billed: the attempt's own row gains the known outcome and nothing
+    else. Recovered usage already includes the host's credit binding; a raw response needs it separately. A failure
+    here is logged; the caller's own error stands."""
     if not isinstance(response, ModelResponse):
         return
     from ouroboros import usage_store

@@ -57,14 +57,9 @@ def transport(tmp_path, monkeypatch):
         sent.append(copy.deepcopy(candidate))
         return Response(candidate)
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     client = LLMClient(api_key="test-key")
     monkeypatch.setattr(client, "_get_remote_client", lambda target: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))))
-    monkeypatch.setattr(client, "_get_async_remote_client", lambda target: SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create_async))))
 
     def post(url, *, headers, json, **kwargs):
         sent.append({"payload": copy.deepcopy(json), "headers": copy.deepcopy(headers)})

@@ -635,13 +635,11 @@ def _queued(monkeypatch, during):
         return nullcontext((True, None))  # waited, no additional slot-specific deadline check
 
     monkeypatch.setattr(model_concurrency, "model_call_slot", waited_slot)
-    monkeypatch.setattr(model_concurrency, "model_call_slot_async", waited_slot)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("replacement", ["chat-only", "tools", "unknown", "changed-twice"])
 def test_rebuilding_a_withheld_copy_after_a_tag_change(install_http, monkeypatch, data_root,  # noqa: F811
-                                                        asynchronous, replacement):
+                                                        replacement):
     """The old runner remains in /ps; only the tag selected by /show can decide the replacement copy."""
     from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
     from tests._usage_store_testing import attempt_rows_in_start_order
@@ -664,7 +662,7 @@ def test_rebuilding_a_withheld_copy_after_a_tag_change(install_http, monkeypatch
                                                 "unknown": []}[replacement]
 
     _queued(monkeypatch, repull)
-    args = dict(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+    args = dict(target=target, tools=TOOLS, tools_optional=True)
     with ua.usage_scope(_scope(data_root)):
         if replacement == "changed-twice":
             with pytest.raises(OllamaRouteUnsettledError, match="tool support changed"):
@@ -682,23 +680,17 @@ def test_rebuilding_a_withheld_copy_after_a_tag_change(install_http, monkeypatch
         "released", "released" if replacement == "changed-twice" else "settled"]
 
 
-@pytest.mark.parametrize("tag, ending, asynchronous", [
-    pytest.param(tag, ending, asynchronous, id=f"{tag}-{ending}-{'async' if asynchronous else 'sync'}")
-    for tag, ending in (
-        ("same-tag", "stands"), ("supports-tools", "stands"), ("same-tag", "unwaited"), ("supports-tools", "unwaited"),
-        ("same-tag", "withdrawn-waiting"), ("same-tag", "withdrawn-reading"), ("supports-tools", "withdrawn-reading"),
-        ("busy-once", "stands"), ("busy-once", "withdrawn-reading"), ("supports-tools", "withdrawn-rebuilding"),
-        ("supports-tools", "withdrawn-rebuilt"), ("same-tag", "stopped"), ("same-tag", "cancelled"))
-    for asynchronous in (False, True) if asynchronous or ending != "cancelled"])
+@pytest.mark.parametrize("tag, ending", [
+    ("same-tag", "stands"), ("supports-tools", "stands"), ("same-tag", "unwaited"), ("supports-tools", "unwaited"),
+    ("same-tag", "withdrawn-waiting"), ("same-tag", "withdrawn-reading"), ("supports-tools", "withdrawn-reading"),
+    ("busy-once", "stands"), ("busy-once", "withdrawn-reading"), ("supports-tools", "withdrawn-rebuilding"),
+    ("supports-tools", "withdrawn-rebuilt"), ("same-tag", "stopped")])
 def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
-        install_http, monkeypatch, data_root, tag, ending, asynchronous):  # noqa: F811
+        install_http, monkeypatch, data_root, tag, ending):  # noqa: F811
     """A copy without its catalogue reads its tag once more after its queue admitted it. When its call has waited, the
     caller is asked again before anything follows that read: its one repeat for a busy server, the chat of an unchanged
-    tag, or each read and the chat of the copy built anew for a changed one. A Stop or a cancellation that comes with
-    that word holds the chat as well. Nothing sent, the attempt is given back. A call that did not wait is asked
-    nothing."""
-    import asyncio
-
+    tag, or each read and the chat of the copy built anew for a changed one. A Stop that comes with that word holds
+    the chat as well. Nothing sent, the attempt is given back. A call that did not wait is asked nothing."""
     from ouroboros import _usage_wait, model_wait
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.physical_attempt_context import LinkedRowsWithheld, with_queue_wait_admission
@@ -708,13 +700,11 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
     target = _native_route(monkeypatch)
     prepared, confirmed, rebuilt = 3, 4, 7  # the requests made once each of these reads its tag
     withdrawn_at = {"withdrawn-reading": confirmed, "withdrawn-rebuilding": confirmed + 1, "withdrawn-rebuilt": rebuilt}
-    paths, asked, gone, stopped, caller = [], [], [], [], []
+    paths, asked, gone, stopped = [], [], [], []
     mark, control = ua.mark_dispatched, model_wait.dispatch_control_reason
 
     def serve(request):
         paths.append(request.url.path)
-        if asynchronous and not caller:
-            caller.append(asyncio.current_task())
         if tag == "supports-tools" and len(paths) == confirmed:
             server.shown["capabilities"] = ["completion", "tools"]
         if len(paths) == withdrawn_at.get(ending):
@@ -735,9 +725,6 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
             raise LinkedRowsWithheld("withdrawn")
         if ending == "stopped" and len(paths) == confirmed:
             stopped.append(True)
-        if ending == "cancelled" and len(paths) == confirmed:
-            caller[0].get_loop().call_soon_threadsafe(caller[0].cancel)
-            assert _usage_wait._CANCEL.get().wait(5), "the caller left while its word was still open"
 
     install_http(serve)
     monkeypatch.setattr(ua, "mark_dispatched", dispatched)
@@ -745,12 +732,11 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
                         lambda *args, **kwargs: "cancelled" if stopped else control(*args, **kwargs))
     goes_on = ending in ("stands", "unwaited")
     with ua.usage_scope(_scope(data_root)), with_queue_wait_admission(admission):
-        args = dict(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+        args = dict(target=target, tools=TOOLS, tools_optional=True)
         if goes_on:
             assert chat(**args)[0]["content"] == "391"
         else:
-            with pytest.raises({"stopped": PhysicalDispatchInterrupted, "cancelled": asyncio.CancelledError}.get(
-                    ending, LinkedRowsWithheld)):
+            with pytest.raises(PhysicalDispatchInterrupted if ending == "stopped" else LinkedRowsWithheld):
                 chat(**args)
     reads = ["/api/version", "/api/ps", "/api/show"]
     before_chat = [*reads, "/api/show", *{"supports-tools": reads, "busy-once": ["/api/show"]}.get(tag, [])]
@@ -763,16 +749,15 @@ def test_after_its_last_tag_read_a_waited_copy_goes_on_only_by_its_callers_word(
     else:
         held = withdrawn_at.get(ending, prepared if ending == "withdrawn-waiting" else confirmed)
         assert paths == before_chat[:held] and asked[-1] == held, "nothing is read or sent past the word that held it"
-        reason = {"stopped": "_PhysicalSendNotStarted", "cancelled": "PresendReadCancelled"}.get(
-            ending, "_WithheldCatalogueExpired" if tag == "supports-tools" else "LinkedRowsWithheld")
+        reason = ("_PhysicalSendNotStarted" if ending == "stopped" else
+                  "_WithheldCatalogueExpired" if tag == "supports-tools" else "LinkedRowsWithheld")
         assert [(row["state"], row["reason"]) for row in rows] == [("released", f"before_dispatch_failed:{reason}")]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("tag", ["healthy", "same-tag", "supports-tools", "still-unavailable", "strict", "leave-revoked",
                                  "recovers-to-tools", "recovers-to-chat"])
 def test_final_ollama_show_recovers_once_before_any_chat_post(install_http, monkeypatch, data_root,  # noqa: F811
-                                                            asynchronous, tag):
+                                                            tag):
     """After a lost confirmation and reread, the rebuild must use its own fresh evidence in either direction."""
     from contextlib import nullcontext
 
@@ -809,7 +794,7 @@ def test_final_ollama_show_recovers_once_before_any_chat_post(install_http, monk
     install_http(serve)
     target = _native_route(monkeypatch)
     first_show = len(server.shows)
-    args = dict(target=target, tools=TOOLS, tools_optional=lambda: leave, asynchronous=asynchronous)
+    args = dict(target=target, tools=TOOLS, tools_optional=lambda: leave)
     scope = single_physical_send(lambda _reservation: None) if tag == "strict" else nullcontext()
     with ua.usage_scope(_scope(data_root)), scope:
         if tag in ("strict", "leave-revoked"):
@@ -915,9 +900,8 @@ def test_the_extra_read_adds_no_think_to_a_call_without_a_catalogue(install_http
     assert len(server.posts) == 2 and len(server.shows) == reads and "think" not in server.posts[-1]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("named", [False, True], ids=["no digest", "selected digest"])
-def test_the_optional_read_uses_the_replacement_tag_policy(install_http, monkeypatch, asynchronous, named):
+def test_the_optional_read_uses_the_replacement_tag_policy(install_http, monkeypatch, named):
     """A complete /show of the tag sets wire policy, even if /ps names the old load and /show names no digest."""
     server = install_http(_Ollama(["completion"], template_source="gguf_chat_template"))
     target = _native_route(monkeypatch)
@@ -931,7 +915,7 @@ def test_the_optional_read_uses_the_replacement_tag_policy(install_http, monkeyp
     else:
         del server.shown["manifests"]
     reads = len(server.shows)
-    message, usage = chat(target=target, tools=TOOLS, tools_optional=True, window=200_000, asynchronous=asynchronous)
+    message, usage = chat(target=target, tools=TOOLS, tools_optional=True, window=200_000)
     [post] = server.posts
     assert message["content"] == "391" and len(server.shows) == reads + 1
     assert post["tools"] and post["think"] == "high" and post["options"]["num_ctx"] == 98_304
@@ -941,13 +925,11 @@ def test_the_optional_read_uses_the_replacement_tag_policy(install_http, monkeyp
     assert (record["maximum"], record["thinking_mode"], record["template_source"]) == (98_304, "legacy", "go_template")
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("cloud_show", [
     {"remote_host": "https://example.invalid", "capabilities": ["completion", "tools"]},
     {"remote_model": "mock-cloud"},
 ], ids=["host with capabilities", "model alone"])
-def test_an_optional_read_of_a_cloud_tag_cannot_borrow_the_old_manual_window(
-        install_http, monkeypatch, asynchronous, cloud_show):
+def test_an_optional_read_of_a_cloud_tag_cannot_borrow_the_old_manual_window(install_http, monkeypatch, cloud_show):
     from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
 
     server = install_http(_Ollama(["completion", "thinking"], template_source="gguf_chat_template"))
@@ -957,7 +939,7 @@ def test_an_optional_read_of_a_cloud_tag_cannot_borrow_the_old_manual_window(
     server.shown = cloud_show
     reads = len(server.shows)
     with pytest.raises(OllamaRouteUnsettledError, match="did not state .* context maximum") as caught:
-        chat(target=target, tools=TOOLS, tools_optional=True, window=4096, asynchronous=asynchronous)
+        chat(target=target, tools=TOOLS, tools_optional=True, window=4096)
     assert caught.value.code == "ollama_window_unavailable"
     assert not server.posts and len(server.shows) == reads + 1
     record = _native_route(monkeypatch)["ollama_record"]
@@ -975,12 +957,10 @@ def _native_route(monkeypatch):
     return target
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("model", ["pulled again with tools", "still without tools"])
 def test_removing_the_last_fallback_during_ps_requires_its_own_tag_read(install_http, monkeypatch, data_root,
-                                                                       model, asynchronous):  # noqa: F811
+                                                                       model):  # noqa: F811
     """Read the live leave after /ps, through both LLMClient entry points, never the now-stale loaded runner."""
-    import asyncio
 
     without = model == "still without tools"
     server = _Ollama(["completion"], reply=lambda body: httpx.Response(400, json={
@@ -1001,19 +981,17 @@ def test_removing_the_last_fallback_during_ps_requires_its_own_tag_read(install_
     reads = len(server.shows)
     armed = True
     client = LLMClient()
-    args = dict(model=SETTINGS["OUROBOROS_MODEL"], messages=copy.deepcopy(ROWS), tools=TOOLS,
-                tools_optional=lambda: leave, no_proxy=True)
-    message, _ = asyncio.run(client.chat_async(**args)) if asynchronous else client.chat(**args)
+    message, _ = client.chat(model=SETTINGS["OUROBOROS_MODEL"], messages=copy.deepcopy(ROWS), tools=TOOLS,
+                             tools_optional=lambda: leave, no_proxy=True)
     [post] = server.posts
     assert message["content"] == "391" and bool(post.get("tools")) is not without
     assert len(server.shows) == reads + (2 if without else 1)  # an actually withheld copy also checks immediately before POST
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("had_fallback", [False, True], ids=["unchanged-leave", "late-leave"])
 @pytest.mark.parametrize("repulled", [False, True])
 def test_the_alternating_copy_after_a_500_reads_its_own_tag(install_http, monkeypatch, data_root,
-                                                          asynchronous, had_fallback, repulled):  # noqa: F811
+                                                          had_fallback, repulled):  # noqa: F811
     """The first /api/chat actually refuses before output; each new wire copy must earn its own omission."""
     history, leave, reads_at_refusal = [*ROWS, *EXCHANGE, {"role": "user", "content": "And now?"}], not had_fallback, []
 
@@ -1031,17 +1009,16 @@ def test_the_alternating_copy_after_a_500_reads_its_own_tag(install_http, monkey
 
     server = install_http(_Ollama(["completion"], reply=reply, template_source="gguf_chat_template"))
     message, _ = chat(target=_native_route(monkeypatch), messages=copy.deepcopy(history), tools=TOOLS,
-                      tools_optional=lambda: leave, asynchronous=asynchronous)
+                      tools_optional=lambda: leave)
     first, second = server.posts
     assert message["content"] == "391" and first["messages"] != second["messages"]
     assert [bool(post.get("tools")) for post in (first, second)] == [had_fallback, repulled]
     assert len(server.shows) - reads_at_refusal[0] == (1 if repulled else 2)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("moment", ["while its statement waits for the store", "before its statement"])
 def test_a_leave_withdrawn_before_the_post_holds_a_request_without_its_catalogue(install_http, monkeypatch, data_root,
-                                                                                moment, asynchronous):  # noqa: F811
+                                                                                moment):  # noqa: F811
     """No Fallback was set and this send's own /api/show said no tools, so the request was built without its
     catalogue; the owner saves a Fallback while the send's load statement waits for the evidence store, or before it
     is written. The leave is read again after that statement, last before the POST: nothing goes, and a request held
@@ -1065,16 +1042,13 @@ def test_a_leave_withdrawn_before_the_post_holds_a_request_without_its_catalogue
             return execute(request, send, before_dispatch)
         return dispatched
     monkeypatch.setattr(llm_ollama, "record_window", statement)
-    for name in ("_execute_candidate", "_execute_candidate_async"):
-        monkeypatch.setattr(llm_attempt, name, saved_first(getattr(llm_attempt, name)))
+    monkeypatch.setattr(llm_attempt, "_execute_candidate", saved_first(llm_attempt._execute_candidate))
     with pytest.raises(OllamaRouteUnsettledError, match="route changed while waiting"):
-        chat(tools=TOOLS, tools_optional=lambda: leave[0], asynchronous=asynchronous)
+        chat(tools=TOOLS, tools_optional=lambda: leave[0])
     assert server.posts == [] and len(written) == (1 if waiting else 0)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_successful_rollback_journal_reservation_commit_can_outlive_a_tag(install_http, monkeypatch, data_root,
-                                                                         asynchronous):  # noqa: F811
+def test_a_successful_rollback_journal_reservation_commit_can_outlive_a_tag(install_http, monkeypatch, data_root):  # noqa: F811
     """A real SQLite reader pins COMMIT without surfacing a retry. PENDING (blocking a new reader) orders the pull."""
     import sqlite3
     import time
@@ -1112,7 +1086,7 @@ def test_a_successful_rollback_journal_reservation_commit_can_outlive_a_tag(inst
 
     def send():
         with ua.usage_scope(_scope(data_root)):
-            return chat(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+            return chat(target=target, tools=TOOLS, tools_optional=True)
 
     with closing(sqlite3.connect(path, isolation_level=None)) as reader, \
             closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as observer, ThreadPoolExecutor(1) as pool:
@@ -1150,10 +1124,9 @@ def test_a_successful_rollback_journal_reservation_commit_can_outlive_a_tag(inst
     assert answered["candidate_raw_sha256"] == hashlib.sha256(physical_candidate_bytes(server.posts[0])).hexdigest()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stage", ["load-thread", "load-sidecar", "manifest-thread", "extra-read-busy"])
 def test_a_withheld_catalogue_is_rechecked_if_an_evidence_write_waited(install_http, monkeypatch, data_root,
-                                                                     stage, asynchronous):  # noqa: F811
+                                                                     stage):  # noqa: F811
     """Keep /api/ps on the old runner. Change the tag only once the real capability lock is contended."""
     import time
     from threading import Event, Thread
@@ -1173,7 +1146,7 @@ def test_a_withheld_catalogue_is_rechecked_if_an_evidence_write_waited(install_h
     install_http(serve)
     target = _native_route(monkeypatch)
     reads = len(server.shows)
-    chat(target=target, tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+    chat(target=target, tools=TOOLS, tools_optional=True)
     assert len(server.shows) == reads + 2 and "tools" not in server.posts[-1] and cuts[-1] is not None
     server.posts.clear()
 
@@ -1230,7 +1203,7 @@ def test_a_withheld_catalogue_is_rechecked_if_an_evidence_write_waited(install_h
         return original(*args, **kwargs)
 
     def send():
-        return chat(target=_native_route(monkeypatch), tools=TOOLS, tools_optional=True, asynchronous=asynchronous)
+        return chat(target=_native_route(monkeypatch), tools=TOOLS, tools_optional=True)
 
     if stage == "manifest-thread":  # a first negative /api/show which actually needs to publish
         server.shown["manifests"][0]["digest"] = "sha256:before-wait"
@@ -1250,11 +1223,10 @@ def test_a_withheld_catalogue_is_rechecked_if_an_evidence_write_waited(install_h
         assert cuts[-1] is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("ending", ["revoked", "answered", "already loaded", "no closing read", "lost wire",
                                     "rival", "same size rival", "400 loaded", "400 not loaded"])
 def test_an_explicit_new_window_is_not_a_load_until_observed(install_http, monkeypatch, data_root,
-                                                           ending, asynchronous):  # noqa: F811
+                                                           ending):  # noqa: F811
     from ouroboros import llm_attempt, llm_ollama
     from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
 
@@ -1307,13 +1279,11 @@ def test_an_explicit_new_window_is_not_a_load_until_observed(install_http, monke
         return dispatch
 
     def send():
-        return chat(target=_native_route(monkeypatch), tools=TOOLS, tools_optional=lambda: leave[0], window=requested,
-                    asynchronous=asynchronous)
+        return chat(target=_native_route(monkeypatch), tools=TOOLS, tools_optional=lambda: leave[0], window=requested)
 
     order = None
     if ending == "revoked":
-        for name in ("_execute_candidate", "_execute_candidate_async"):
-            monkeypatch.setattr(llm_attempt, name, revoked(getattr(llm_attempt, name)))
+        monkeypatch.setattr(llm_attempt, "_execute_candidate", revoked(llm_attempt._execute_candidate))
         with pytest.raises(OllamaRouteUnsettledError, match="route changed while waiting"):
             send()
         assert server.posts == []
@@ -1371,17 +1341,14 @@ def test_a_slot_wait_keeps_one_final_negative_read(install_http, monkeypatch, da
     assert message["content"] == "391" and len(server.posts) == 1 and "tools" not in server.posts[0]
 
 
-@pytest.mark.parametrize("entry", ["chat", "chat_async"])
-def test_a_positional_caller_of_the_client_never_gives_the_leave(monkeypatch, install_http, data_root,
-                                                                 entry):  # noqa: F811
-    """Every parameter the client's entries had before this change, ``work_role`` last, bound by position: a role
+def test_a_positional_caller_of_the_client_never_gives_the_leave(monkeypatch, install_http, data_root):  # noqa: F811
+    """Every parameter ``chat`` had before this change, ``work_role`` last, bound by position: a role
     there never lands on the leave, so the catalogue goes to a model whose ``/api/show`` says it takes no tools."""
-    import asyncio
     import inspect
 
     server = install_http(_Ollama(["completion"]))
     _compatible_target(monkeypatch, OLLAMA)
-    method = getattr(LLMClient(), entry)
+    method = LLMClient().chat
     given = {"messages": copy.deepcopy(ROWS), "model": "openai-compatible::mock-model", "tools": TOOLS,
              "no_proxy": True, "max_tokens": 32, "work_role": "main"}
     parameters = inspect.signature(method).parameters
@@ -1389,7 +1356,7 @@ def test_a_positional_caller_of_the_client_never_gives_the_leave(monkeypatch, in
     slots = [p for p in parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
     assert slots[-1].name == "work_role"
     positional = [given.get(p.name, p.default) for p in slots]
-    reply = asyncio.run(method(*positional)) if entry == "chat_async" else method(*positional)
+    reply = method(*positional)
     assert reply[0]["content"] and server.posts[-1]["tools"]
 
 

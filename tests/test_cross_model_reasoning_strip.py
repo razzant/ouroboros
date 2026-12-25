@@ -7,6 +7,8 @@ which 400'd with "Invalid `signature` in `thinking` block" — and the old recov
 keyed on an error-STRING allowlist that did not contain that phrase, so it never
 fired. These guards lock in the structural fix."""
 
+import contextlib
+
 import pytest
 
 
@@ -356,19 +358,11 @@ def _signed_turn_kwargs(client, target):
     return client._build_remote_kwargs(target, history, "high", 128, "auto", None, None, skip_capability_fetch=True)
 
 
-@pytest.mark.parametrize(("scenario", "asynchronous"), [
-    ("answered", False),
-    ("refused_then_answered", False),
-    ("refused_then_answered", True),
-    ("refused_twice", False),
-    ("refused_then_error_body", False),
-    ("refused_then_error_body", True),
-])
-def test_only_an_answered_send_without_the_replayed_reasoning_notes_the_omission(monkeypatch, asynchronous, scenario):
+@pytest.mark.parametrize("scenario", ["answered", "refused_then_answered", "refused_twice", "refused_then_error_body"])
+def test_only_an_answered_send_without_the_replayed_reasoning_notes_the_omission(monkeypatch, scenario):
     """The omission fact describes the send whose generated answer came back: the stripped
     retry after a 400 notes it; an untouched success, a retry answered only with an error
     body (the model read nothing) and a ladder that ends in an exception note nothing."""
-    import asyncio
     from ouroboros.llm import LLMClient
     from ouroboros.reasoning_artifacts import note_replay_omission, pop_replay_omission
 
@@ -399,30 +393,10 @@ def test_only_an_answered_send_without_the_replayed_reasoning_notes_the_omission
             raise _BadReq("Error code: 400 - Invalid `signature` in `thinking` block")
         return _Resp(reply)
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
-    def observe(outcome):  # the fact lives in the caller's context: read it there
-        return outcome, pop_replay_omission()
-
-    async def run_async():
-        note_replay_omission(True)  # residue of an earlier call must not survive the ladder's entry
-        try:
-            return observe(await client._create_chat_completion_with_retries_async(
-                create_async, _signed_turn_kwargs(client, target), target))
-        except _BadReq as error:
-            return observe(error)
-
-    def run_sync():
-        note_replay_omission(True)
-        try:
-            return observe(client._create_chat_completion_with_retries(create, _signed_turn_kwargs(client, target), target))
-        except _BadReq as error:
-            return observe(error)
-
-    outcome, omitted = asyncio.run(run_async()) if asynchronous else run_sync()
-    assert isinstance(outcome, _BadReq) is (scenario == "refused_twice")
-    assert omitted is (scenario == "refused_then_answered")
+    note_replay_omission(True)
+    with pytest.raises(_BadReq) if scenario == "refused_twice" else contextlib.nullcontext():
+        client._create_chat_completion_with_retries(create, _signed_turn_kwargs(client, target), target)
+    assert pop_replay_omission() is (scenario == "refused_then_answered")
     assert LLMClient._has_replayed_reasoning_metadata(sent[-1]) is (scenario == "answered")
 
 

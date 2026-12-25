@@ -3,7 +3,6 @@ atomically with the budget check. Events and state only project them; pricing an
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import copy
 import hashlib
@@ -49,7 +48,7 @@ __all__ = (
     "UsageAccountingError", "UsageLedgerCorrupt", "UsageScope", "capture_attempt_ids",
     "bind_physical_attempt_context", "current_physical_attempt_context",
     "current_physical_attempt_predicate", "current_usage_scope",
-    "execute_physical_attempt", "execute_physical_attempt_async",
+    "execute_physical_attempt",
     "last_physical_attempt_capture", "last_root_accounting", "physical_attempt_capture_from_exception",
     "mark_dispatched", "mark_unresolved", "paid_admission", "physical_attempt_limit",
     "record_subscription_session",
@@ -1278,22 +1277,10 @@ def _return_physical_claim(attempt_id: str) -> None:
 
 
 def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseException,
-                                request: Optional[AttemptRequest] = None, *, dispatch_seq: Optional[int] = None) -> str:
+                                request: Optional[AttemptRequest] = None) -> str:
     """Route a raised provider send to its honest terminal ledger state."""
     if getattr(exc, "receiver_abandoned", False):  # owner Pause: the sender settles it late; still dispatched
         return "dispatched"
-    from ouroboros._usage_wait import PresendReadCancelled, bounded_cleanup
-
-    if (isinstance(exc, PresendReadCancelled) and dispatch_seq is not None
-            and exc.attempt_id == reservation.attempt_id):
-        # The joined preparatory read never entered the wire sender. Do not apply its proof
-        # to a row already changed by another settlement, even if that row accepts late receipts.
-        with bounded_cleanup():
-            row = _transition(reservation, "released", _allow_dispatched_release=True, _expected_seq=dispatch_seq,
-                              reason="before_dispatch_failed:PresendReadCancelled")
-        if row["state"] == "released":
-            _return_physical_claim(reservation.attempt_id)
-        return row["state"]
     if isinstance(exc, YieldedToOwnerTurn):  # cut by the host for a turn the owner awaits: known end, request goes again
         _transition(reservation, "settled", **_usage_settlement.yielded_settlement(reservation, exc))
         _return_physical_claim(reservation.attempt_id)
@@ -1431,7 +1418,7 @@ def _pre_dispatch_failure(
     except Exception:
         log.exception("Failed to release pre-dispatch attempt: %s", reservation.attempt_id)
     failure = exc if isinstance(exc, (PhysicalAttemptPreparationFailed, PhysicalAttemptLimitExceeded, BudgetExceeded,
-                                      BillingAuthorityUnavailable, ControlAuthorityUnavailable, asyncio.CancelledError)) else PhysicalAttemptPreparationFailed(
+                                      BillingAuthorityUnavailable, ControlAuthorityUnavailable)) else PhysicalAttemptPreparationFailed(
         f"physical candidate preparation failed: {type(exc).__name__}: {exc}",
         attempt_id=reservation.attempt_id,
     )
@@ -1524,73 +1511,6 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     return response
 
 
-async def execute_physical_attempt_async(
-    request: AttemptRequest,
-    send: Callable[[], Any],
-    *,
-    extractor: Callable[[Any], Tuple[Dict[str, Any], Optional[float], bool]] = usage_from_response,
-    before_dispatch: Optional[Callable[[AttemptReservation], Any]] = None,
-    late_owner: Optional[Callable[[Any, Optional[BaseException]], None]] = None,
-) -> Any:
-    _LAST_PHYSICAL_ATTEMPT.set(None)
-    from ouroboros._usage_wait import model_send_async, postresponse_off_loop, presend_off_loop, retain_unadopted
-
-    reservation = await presend_off_loop(reserve_attempt, request, on_cancel=lambda held: (
-        _pre_dispatch_failure(held, request, asyncio.CancelledError())))
-    manifest_ref = None
-    try:
-        if before_dispatch is not None:
-            pending_manifest = await presend_off_loop(before_dispatch, reservation)
-            manifest_ref = await pending_manifest if hasattr(pending_manifest, "__await__") else pending_manifest
-        if manifest_ref is not None and not isinstance(manifest_ref, dict):
-            raise TypeError("before_dispatch must return a manifest ref object or None")
-        prepared_capture = _record_attempt_capture(reservation, request, "reserved", candidate_manifest_ref=manifest_ref)
-        if (claim := single_send_claim()) is not None:
-            await presend_off_loop(claim, reservation)
-        dispatch_stamp = await presend_off_loop(
-            mark_dispatched, reservation, candidate_manifest_ref=manifest_ref, local_answer_owner_pid=os.getpid(),
-        )
-        request = with_dispatch_stamp(request, dispatch_stamp)
-        dispatch_capture = replace(prepared_capture, state="dispatched", physical_context=request.physical_context)
-        _LAST_PHYSICAL_ATTEMPT.set(dispatch_capture)
-    except BaseException as exc:
-        failure = await presend_off_loop(_pre_dispatch_failure,
-            reservation, request, exc, candidate_manifest_ref=manifest_ref)
-        if failure is exc:
-            raise
-        raise failure from exc
-    _observe_dispatched(dispatch_capture)
-    async def complete():
-        try:
-            response = await send()
-        except BaseException as exc:
-            terminal_state = "dispatched"
-            try:
-                terminal_state = await presend_off_loop(_terminalize_failed_attempt, reservation, exc, request,
-                                                        dispatch_seq=dispatch_stamp[0])
-            except Exception:
-                log.exception("Failed to mark provider attempt unresolved: %s", reservation.attempt_id)
-            _record_attempt_capture(
-                reservation, request, terminal_state, candidate_manifest_ref=manifest_ref, exc=exc,
-            )
-            raise
-        return await postresponse_off_loop(_account_response, reservation, request, response, extractor, manifest_ref,
-                                           retain_on_cancel=retain_unadopted(request, reservation))
-
-    try:
-        return await model_send_async(reservation, complete, retain_on_cancel=retain_unadopted(request, reservation),
-            retain_on_abandon=retain_unadopted(request, reservation, control_reason="owner_pause_abandoned"),
-            late_owner=late_owner)
-    except BaseException as exc:
-        if getattr(exc, "receiver_abandoned", False):
-            _record_attempt_capture(reservation, request, "dispatched", candidate_manifest_ref=manifest_ref, exc=exc)
-        elif getattr(exc, "model_sender_cancelled_before_entry", False):
-            await presend_off_loop(_pre_dispatch_failure, reservation, request, exc, candidate_manifest_ref=manifest_ref)
-        elif getattr(exc, "model_sender_not_started", False):
-            terminal_state = await presend_off_loop(_terminalize_failed_attempt, reservation, exc)
-            _record_attempt_capture(reservation, request, terminal_state,
-                                    candidate_manifest_ref=manifest_ref, exc=exc)
-        raise
 # Read-side admission projections over this ledger (the review wave's fit and the
 # whole-work group axis) live in their own leaf; the historical binding stays here.
 from ouroboros.usage_admission import review_wave_admission  # noqa: E402,F401 -- historical import surface

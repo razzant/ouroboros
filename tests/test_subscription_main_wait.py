@@ -1,6 +1,5 @@
 """The live Main call rebinds routes without replaying its completed work."""
 
-import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -47,20 +46,13 @@ def _dispatch(ctx):
     return loop._call_round_model(ctx)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_account_repair_rebinds_real_physical_candidate_before_send(main_call, asynchronous):
+def test_native_account_repair_rebinds_real_physical_candidate_before_send(main_call):
     ctx, gateway, controller, _events, _decide, observations = main_call
     original = deepcopy(ctx.messages)
     gateway.results = [_failed("invalid_continuation", ROUTE_B), result(route=ROUTE_B)]
     gateway.dispatch = ["not_started", "response_received"]
-    if asynchronous:
-        disposition = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
-        with controller.register_reprepare("main", lambda values: _reprepare_waiting_main(ctx, values)):
-            with ua.bind_physical_attempt_context(loop._physical_context_for_fit(disposition)):
-                asyncio.run(ctx.llm.chat_async(ctx.messages, MODEL, model_role="main"))
-    else:
-        answer, _cost, _mode = _dispatch(ctx)
-        assert answer["content"] == result()["message"]["content"]
+    answer, _cost, _mode = _dispatch(ctx)
+    assert answer["content"] == result()["message"]["content"]
     rows = ledger(ctx.drive_root)  # one current row per attempt: the released send, then the answered one
     assert [(row["state"], row["revision"]) for row in rows] == [("released", 4), ("settled", 3)]
     assert rows[0]["physical_failure"]["stage"] == "raised_exception"
@@ -73,11 +65,9 @@ def test_native_account_repair_rebinds_real_physical_candidate_before_send(main_
     assert len(gateway.accepted_operations) == 2 and gateway.creates[0] != gateway.creates[1]
     resent = _without_context_facts(gateway.uploads[1][0]["messages"], physical=True)
     assert "nativeContinuation" not in resent[2]
-    # A Main round's repaired send is a new host preparation: canonical rows, then its own
-    # clock line. The bare async driver binds no Main clock.
-    clocked = resent[-1]["content"].startswith(CLOCK_NOTE_PREFIX)
-    assert clocked is (not asynchronous)
-    assert resent[2]["tool_calls"] == original[2]["tool_calls"] and resent[3:len(resent) - clocked] == original[3:]
+    # A Main round's repaired send is a new host preparation: canonical rows, then its own clock line.
+    assert resent[-1]["content"].startswith(CLOCK_NOTE_PREFIX)
+    assert resent[2]["tool_calls"] == original[2]["tool_calls"] and resent[3:-1] == original[3:]
     assert "nativeContinuation" not in ctx.messages[2]
     assert ctx.context_fit_plan.core_sha256 == "a" * 64
 
@@ -583,9 +573,8 @@ def _slot(envelope=None):
     return ModelTurnState(deepcopy(envelope) if envelope else None)
 
 
-@pytest.mark.parametrize(("repaired", "asynchronous"), [(False, False), (True, False), (True, True)])
-def test_a_same_route_wait_and_reprepare_update_the_original_slot(main_call, turn_engine, repaired, asynchronous,
-                                                                  monkeypatch):
+@pytest.mark.parametrize("repaired", [False, True])
+def test_a_same_route_wait_and_reprepare_update_the_original_slot(main_call, turn_engine, repaired, monkeypatch):
     """Both real reprepare routes deep-copy their kwargs and must keep ONE owner: the live quota wait and the
     proven-un-sent account repair (``repaired``)."""
     ctx, gateway, controller, _events, _decide, _observations = main_call
@@ -596,13 +585,7 @@ def test_a_same_route_wait_and_reprepare_update_the_original_slot(main_call, tur
     gateway.dispatch = ["not_started", "response_received"]
     slot = _slot()
     ctx.tools._ctx.model_turn_state = slot
-    if asynchronous:
-        disposition = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
-        with controller.register_reprepare("main", lambda values: _reprepare_waiting_main(ctx, values)):
-            with ua.bind_physical_attempt_context(loop._physical_context_for_fit(disposition)):
-                asyncio.run(ctx.llm.chat_async(ctx.messages, MODEL, model_role="main", model_turn_state=slot))
-    else:
-        assert _dispatch(ctx)[0]
+    assert _dispatch(ctx)[0]
     # The slot the loop still owns is the one the durable result must have replaced.
     assert ctx.tools._ctx.model_turn_state is slot and slot.envelope == TURN
     assert len(gateway.accepted_operations) == 2 and gateway.uploads[-1][0]["nativeContinuation"] is None
@@ -686,8 +669,7 @@ def test_every_round_of_one_loop_shares_its_slot_and_a_next_loop_starts_empty(tm
     assert again[0][0] is not first_slot and again[0][1] is None
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_legacy_shaped_exchange_leaves_a_live_turn_untouched(setup, monkeypatch, asynchronous):
+def test_a_legacy_shaped_exchange_leaves_a_live_turn_untouched(setup, monkeypatch):
     """A legacy result is SILENCE about the turn, not a disclaimer (BIBLE P1).
 
     The version floor can be closed while the caller already holds a token: an
@@ -700,16 +682,12 @@ def test_a_legacy_shaped_exchange_leaves_a_live_turn_untouched(setup, monkeypatc
     _root, gateway, client = setup
     monkeypatch.setattr(llm_claudexor, "owned_engine_version", lambda: "")
     slot, messages = _slot(TURN), [{"role": "user", "content": "hi"}]
-    if asynchronous:
-        asyncio.run(client.chat_async(messages, MODEL, model_turn_state=slot))
-    else:
-        client.chat(messages, MODEL, model_turn_state=slot)
+    client.chat(messages, MODEL, model_turn_state=slot)
     assert "nativeContinuation" not in gateway.uploads[-1][0]
     assert slot.envelope == TURN
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_an_opted_in_exchange_still_adopts_and_then_clears_the_turn(setup, turn_engine, asynchronous):
+def test_an_opted_in_exchange_still_adopts_and_then_clears_the_turn(setup, turn_engine):
     """Both entrypoints keep the opt-in contract the legacy guard sits beside."""
     _root, gateway, client = setup
     gateway.results = [{**result(), "nativeContinuation": deepcopy(TURN)}, result()]
@@ -717,10 +695,7 @@ def test_an_opted_in_exchange_still_adopts_and_then_clears_the_turn(setup, turn_
     slot, messages = _slot(), [{"role": "user", "content": "hi"}]
 
     def send():
-        if asynchronous:
-            asyncio.run(client.chat_async(messages, MODEL, model_turn_state=slot))
-        else:
-            client.chat(messages, MODEL, model_turn_state=slot)
+        client.chat(messages, MODEL, model_turn_state=slot)
 
     send()
     assert slot.envelope == TURN and gateway.uploads[0][0]["nativeContinuation"] is None

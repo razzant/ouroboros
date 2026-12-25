@@ -64,5 +64,5 @@ def test_the_mode_reaches_the_send_only_through_the_bound_physical_context():
     from ouroboros.llm import LLMClient
     from ouroboros.llm_local import _LocalLaneMixin
 
-    for function in (LLMClient.chat, LLMClient.chat_async, _LocalLaneMixin._chat_local, _LocalLaneMixin._build_local_candidate):
+    for function in (LLMClient.chat, _LocalLaneMixin._chat_local, _LocalLaneMixin._build_local_candidate):
         assert "context_mode" not in inspect.signature(function).parameters, function.__qualname__
