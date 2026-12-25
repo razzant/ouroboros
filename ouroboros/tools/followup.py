@@ -468,7 +468,9 @@ def get_tools() -> List[ToolEntry]:
                     "cron (repeatedly) or watch (when a read my human asked to follow changes). It fires only while "
                     "Ouroboros runs; after downtime what was missed is caught up once, not per missed cron tick, and not "
                     "at all once its until has come. A later task can read files of this task's task_drive and "
-                    "artifact_store by the paths you name, not an earlier task's. manage_schedules changes or withdraws it."
+                    "artifact_store by the paths you name, not an earlier task's. From a Presence conversation or work "
+                    "acting for a place, independent work needs destination; elsewhere omit it. manage_schedules changes "
+                    "or withdraws a schedule."
                 ),
                 "parameters": {
                     "type": "object",
@@ -477,8 +479,7 @@ def get_tools() -> List[ToolEntry]:
                         "relation": {"type": "string", "enum": ["related", "independent"],
                                      "description": "related = this work continued: its money limit, hard deadline and Stop still hold. independent = separate work. The author, cron and text do not decide it. A note is always independent."},
                         "destination": {"type": "string", "enum": ["place", "owner"], "description": (
-                            "Required for independent work from a Presence conversation or work acting for a place; "
-                            "refused elsewhere. 'place': this place's promise. 'owner' schedules "
+                            "'place': this place's promise. 'owner' schedules "
                             "nothing: start the owner's private work with start_task(destination='owner', owner_quote=...) "
                             "and let that new root schedule its follow-up.")},
                         "run_at": {
