@@ -1789,4 +1789,4 @@ def test_memory_rows_keep_and_name_their_stored_order_in_a_room_read_by_time(roo
     assert said(paged(other)[0]) == ["OTHER-1", "OTHER-2"]
     schema = next(entry.schema for entry in chronicle.chronicle_tools() if entry.name == "memory_read")
     rows_doc = schema["parameters"]["properties"]["rows"]["description"]
-    assert "stored order" in schema["description"] and "stored order" in rows_doc and "chat_history" in rows_doc
+    assert "stored order" in rows_doc and "chat_history" in rows_doc  # said where rows are asked for

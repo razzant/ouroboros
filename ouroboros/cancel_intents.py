@@ -1527,13 +1527,13 @@ def _ancestor_immediate_stop(drive_root, task_id, tree_root_id, intents, unseen)
 
 
 def ancestor_stop_pending(task_id: str, tree_root_id: str, intents: dict[str, dict[str, Any]],
-                          unseen: list[str] | None, parent_of: Callable[[str], str]) -> bool:
-    """Resolve a covering Stop from one intent projection and a strict parent reader."""
+                          unseen: list[str] | None, parent_of: Callable[[str], str], *, wrap_up: bool = False) -> bool:
+    """Resolve a covering Stop from one intent projection and a strict parent reader; ``wrap_up``: a graceful one too."""
     if unseen is None or task_id in unseen:
         raise CancelIntentProjectionCorrupt(f"the cancel intent of {task_id} is unreadable")
     candidates = {tid for tid, row in intents.items()
                   if tid != task_id and str(row.get("scope") or "") == SCOPE_CASCADE
-                  and stop_policy(row) != STOP_POLICY_FINALIZE}
+                  and (wrap_up or stop_policy(row) != STOP_POLICY_FINALIZE)}
     candidates.update(unseen)
     if not candidates:
         return False

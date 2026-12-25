@@ -101,8 +101,12 @@ class CompanionRuntime:
     def running(self) -> bool:
         """Its root lives, or ended cleanly and left its work to a child: its monitor's word, or a look where it has none yet."""
         code = self.process.poll()
-        return code is None or self.lingers or (code == 0 and not self.exited and not self.retiring
-                                                and bool(_tree_remains(self.process, wait=1.0)))
+        return code is None or self.lingers or (code == 0 and not self.exited and not self.retiring and self.left_work())
+
+    def left_work(self) -> bool:
+        """Whether its group or Job still runs something after its root; a look that could not tell, where one can, is no end of it."""
+        remains, held = _tree_remains(self.process, wait=1.0), vars(self.process)
+        return bool(remains or remains is None and (held.get("_ouroboros_group_held") or held.get("_ouroboros_job")))
 
     @property
     def death_known(self) -> bool:
@@ -149,8 +153,8 @@ def _port_error(port: int) -> Optional[OSError]:
     return None
 
 
-class CompanionPortRefused(RuntimeError):
-    """A companion cannot have a port it declared; the message is the whole sentence the skill's card shows."""
+class CompanionRefused(RuntimeError):
+    """A companion cannot start now for a reason outside its skill's files; the message is the whole sentence its card shows."""
 
 
 def _setting_text(value: Any) -> bytes:
@@ -213,9 +217,10 @@ class CompanionSupervisor:
                 with descriptor.launch_scope() as env:
                     return self._start(replace(descriptor, env=env), only_if)
             return self._start(descriptor, only_if)
-        except CompanionPortRefused as refused:  # who holds it is asked outside the lock: every other helper's too
-            [port] = refused.args
-            raise CompanionPortRefused(self._port_refusal(port) or f"Port {port} was in use. Start this skill again.") from None
+        except CompanionRefused as refused:  # who holds a port is asked outside the lock: every other helper's too
+            [why] = refused.args
+            raise CompanionRefused(why if isinstance(why, str) else self._port_refusal(why)
+                                   or f"Port {why} was in use. Start this skill again.") from None
 
     def _start(self, descriptor: CompanionDescriptor, only_if: Optional[Callable[[], bool]]) -> bool:
         key = self._key(descriptor.skill_name, descriptor.name)
@@ -224,10 +229,10 @@ class CompanionSupervisor:
                 return False
             existing = self._runtimes.get(key)
             if existing is not None and existing.running and (  # a child whose stop is under way gives way to the new start
-                    not existing.lingers or not existing.retiring and _tree_remains(existing.process, wait=1.0)):
+                    not existing.lingers or not existing.retiring and existing.left_work()):
                 if existing.retiring:
-                    raise RuntimeError(f"companion {key} is retained until its death is observed "
-                                       f"({existing.retiring}); replacement refused")
+                    raise CompanionRefused(f"The process {descriptor.name} that this skill started before had not ended yet. "
+                                           "Turn the skill on again once it has.")
                 return True
             if existing is not None:
                 self._settle_runtime(key, existing)
@@ -235,7 +240,7 @@ class CompanionSupervisor:
 
             for port in filter(None, descriptor.ports):
                 if _port_error(port):
-                    raise CompanionPortRefused(port)
+                    raise CompanionRefused(port)
 
             argv, launcher_env = _interpreter_command(list(descriptor.command))
             popen_kwargs: Dict[str, Any] = {
@@ -573,16 +578,14 @@ class CompanionSupervisor:
         # not turn an already observed crash into a clean or intentional exit.
         unexpected = returncode != 0 and not runtime.retiring and not self._panic_requested
         observed_at = utc_now_iso()
-        runtime.lingers = returncode == 0 and not runtime.retiring and _tree_remains(runtime.process, wait=1.0) is True
+        runtime.lingers = returncode == 0 and not runtime.retiring and runtime.left_work()
         # A stop under way still gives what the root left its grace: it ends that itself and drops the entry after it,
         # so the server's end or a Panic meanwhile finds the tree here.
         stopping = bool(runtime.retiring) and not runtime.stop_unconfirmed
         if not runtime.lingers and not stopping:
             self._end_leftovers(runtime)  # a crash's leftovers would hold the port of the start that replaces it
         descriptor = runtime.descriptor
-        restart_times = None
-        terminal = False
-        exhausted = False
+        restart_times, terminal, exhausted = None, False, False
         with self._lock:
             runtime.exited = True
             current = self._runtimes.get(key)
@@ -636,7 +639,7 @@ class CompanionSupervisor:
                 log.debug("Failed to journal a companion exit", exc_info=True)
         while runtime.lingers:  # once the work it left behind ends too, this was an ordinary clean exit
             time.sleep(_LINGER_LOOK_SEC)
-            if self._runtimes.get(key) is not runtime or _tree_remains(runtime.process) is False:
+            if self._runtimes.get(key) is not runtime or not runtime.left_work():
                 runtime.lingers = not self._settle_runtime(key, runtime)
 
     def _record_failure(self, key: str, runtime: CompanionRuntime, returncode: int, observed_at: str,
@@ -741,7 +744,7 @@ class CompanionSupervisor:
         if not _await_exit(proc, deadline):
             _force_tree(proc)
             _await_exit(proc, time.monotonic() + 1.0)  # observe the forced death instead of assuming it
-        while time.monotonic() < deadline and (_tree_remains(proc) or still_running(runtime.serving)):
+        while time.monotonic() < deadline and (runtime.left_work() or still_running(runtime.serving)):
             time.sleep(0.25)
         if left := still_running(apart):
             self._left_apart.setdefault(runtime.descriptor.skill_name, {}).update(left)
@@ -961,7 +964,7 @@ def companion_spawn_env(
     from ouroboros.deployment_policy import child_policy_env, fixed_settings
     from ouroboros.extension_isolated_deps import _isolated_python_site_dirs
     from ouroboros.gateway.host_service import DEFAULT_HOST_SERVICE_HOST, host_service_port
-    from ouroboros.node_runtime import prepend_skill_node_emergency_path, skill_manifest_owns_path
+    from ouroboros.node_runtime import keep_explicit_driver_node, prepend_skill_node_emergency_path, skill_manifest_owns_path
     from ouroboros.process_custody import PARENT_PID_ENV
     from ouroboros.tools.skill_exec import _scrub_env
 
@@ -978,8 +981,6 @@ def companion_spawn_env(
                     if str(key).upper() not in reserved}
     env = overlay_env(_scrub_env(list(env_allow), state_dir, skill, granted_keys=list(granted_upper),
                                  settings=settings, drive_root=drive_root), manifest_env)
-    from ouroboros.node_runtime import keep_explicit_driver_node
-
     keep_explicit_driver_node(env, manifest_env)  # the manifest's driver Node is its own, even one equal to ours
     env["HOST_SERVICE_URL"] = f"http://{DEFAULT_HOST_SERVICE_HOST}:{host_service_port()}"
     env["HOST_SERVICE_TOKEN"] = token

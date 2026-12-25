@@ -136,14 +136,38 @@ function repairableSource(skill) {
         && /^skills\/(external|clawhub|ouroboroshub)\//.test(payloadRoot);
 }
 
-// A port another program holds is freed outside the skill: no repair of its files, and the switch stays for the next try.
-const portRefused = (skill) => /^Port \d+ /.test(String(skill.load_error || ''));
+// A start refused for a reason outside the skill's files, in the server's own sentences (extension_companion.py): nothing to
+// repair in them, so the switch stays, and the card says each whole and in the page's language, its names as written.
+const START_REFUSALS = [
+    'Port {port} is in use by the skill {skill}. Turn one of the two off.',
+    'Port {port} is in use by {programs}. Ouroboros can’t tell whether it started that program, so it left it running. Close it or ask Ouroboros in chat, then start this skill again.',
+    'Port {port} can’t be opened: {reason}.',
+    'Port {port} was in use. Start this skill again.',
+    'The process {process} that this skill started before had not ended yet. Turn the skill on again once it has.',
+].map((phrase) => [phrase, new RegExp(`^${phrase.replace(/’/g, '\'').replace(/\./g, '\\.').replace(/\{(\w+)\}/g, '(?<$1>.+?)')}`)]);
+const programSaid = (program, pid) => fmt('{program} (process {pid})', { program: program || { own: 'a program' }, pid });
+const programsSaid = (names) => boundedText(saidMetaParts(names.replace(/(\(process \d+\)) and /g, '$1\n').split('\n').map((one) => {
+    const [, program, pid] = /^(.*) \(process (\d+)\)$/.exec(one) || [];
+    return pid ? programSaid(program === 'a program' ? '' : program, pid) : one;
+}), ', '), 200);
+
+/** The refusal's sentence and what the server added after it; null for any other failure, which is shown as written. */
+function startRefusal(skill) {
+    const line = String(skill.load_error || '').split('\n')[0];
+    for (const [phrase, shape] of START_REFUSALS) {
+        const found = shape.exec(line);
+        if (!found) continue;
+        const { programs, ...names } = found.groups;
+        return { sentence: fmt(phrase, { ...names, ...(programs ? { programs: programsSaid(programs) } : {}) }), rest: line.slice(found[0].length).trim() };
+    }
+    return null;
+}
 
 function repairReady(skill) {
     return repairableSource(skill)
         && (skill.review_status === 'blockers'
             || preflightFailed(skill)
-            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !portRefused(skill)));
+            || (Boolean(skill.load_error) && !missingGrantLoadError(skill) && !packagesInstallable(skill) && !startRefusal(skill)));
 }
 
 function skillConflictReason(skill) {
@@ -445,7 +469,10 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     } else if (skill.load_error && !missingGrantLoadError(skill)) {
         if (!pending) chip = chipHtml(companionStopped(skill) ? 'Background process stopped' : 'Couldn’t start', 'danger');
         needs = true;
-        trays.push(trayHtml({ tone: 'danger', sentence: authored(boundedText(String(skill.load_error).split('\n')[0], 240)),
+        const refused = startRefusal(skill);
+        trays.push(trayHtml({ tone: 'danger',
+            sentence: refused ? escapeHtml(refused.sentence) : authored(boundedText(String(skill.load_error).split('\n')[0], 240)),
+            note: refused?.rest ? authored(boundedText(refused.rest, 240)) : '',
             actions: repairReady(skill) ? smallButton('Ask Ouroboros to fix', name, 'repair')
                 : packagesInstallable(skill) ? smallButton('Install packages', name, 'turn_on') : '' }));
         lockReason = repairReady(skill) ? 'Ask Ouroboros to fix it first.' : '';
@@ -527,7 +554,7 @@ export function installedSkillModel(skill, { reviewing = false, repairing = fals
     for (const companion of Object.keys(skill.retained_companions || {})) {
         trays.push(trayHtml({ sentence: escapeHtml(fmt('Waiting for {process} to exit.', { process: companion })) }));
     }
-    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => fmt('{program} (process {pid})', { program: program || { own: 'a program' }, pid }));
+    const left = Object.entries(skill.left_running || {}).map(([pid, program]) => programSaid(program, pid));
     if (left.length) {
         trays.push(trayHtml({ sentence: escapeHtml(fmt('Left running: {programs}.', { programs: saidMetaParts(left, ', ') })),
             note: `This skill started ${left.length === 1 ? 'it' : 'them'} apart from itself. Close ${left.length === 1 ? 'it' : 'them'} yourself if you don’t need ${left.length === 1 ? 'it' : 'them'}.` }));

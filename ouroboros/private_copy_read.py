@@ -8,6 +8,8 @@ import (``import_pending``)."""
 from __future__ import annotations
 
 import os
+import re
+import stat
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -130,6 +132,58 @@ def _copy_owner(name: str) -> str:
         if name.startswith(prefix):
             return name[len(prefix):].rsplit("_", 1)[0]
     return name[len("body_"):] if name.startswith("body_") else name
+
+
+_COPY_NAME = re.compile(r"dlgp?_.+_[0-9a-f]{16}|body_[0-9a-f]{16}")  # a prefix and an id minted here: no one else's name
+_ID_NAME = re.compile(r"[0-9a-f]{8}(?:[0-9a-f]{8})?")  # a minted task id; a dated folder (20240115, 1feb2024) reads the same
+
+
+def _marked(path: Path) -> bool:
+    """Whether a maker left its mark there: a plain file, no link followed."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def made_here(entry: Path, data_dir: Any) -> Optional[Tuple[int, int]]:
+    """The identity of a folder of the copies' root that Ouroboros made, else ``None``. The owner may point that root at
+    a folder with work of their own, so a missing record does not say whose a folder is; a sign has to. A test run and an
+    environment carry their maker's mark; a copy, or its environment, lies in the copies folder, has a record (an
+    unreadable one too) or a name only copies bear. A bare task id needs more: for a helper's copy that task's stored
+    result naming this very copy, for a body copy (``body_<id>``) that task being known here, for either the branch it
+    was made on. A removal asks again and compares: the folder it was shown, not another one under its name."""
+    from ouroboros.body_candidate import BRANCH_PREFIX
+    from ouroboros.task_results import load_task_results
+    from ouroboros.test_environment import SCRATCH_MARKER
+    from ouroboros.test_evidence import EVIDENCE_RUN_MARKER
+    from ouroboros.unindexed import COPIES
+    from ouroboros.worktree_removal import _worktree_field, worktree_admin_path
+
+    name = entry.name.removesuffix(".env")
+    task = name.removeprefix("body_")
+    try:
+        info = entry.lstat()
+        if entry.name.startswith(".") or not stat.S_ISDIR(info.st_mode):
+            return None
+        seen = info.st_dev, info.st_ino
+        if entry.parent.name == ".test-evidence":
+            return seen if _marked(entry / EVIDENCE_RUN_MARKER) else None
+        if (entry.parent.name == COPIES or _COPY_NAME.fullmatch(name) or name != entry.name and _marked(entry / SCRATCH_MARKER)
+                or os.path.lexists(sw._record_file(entry, data_dir, canonical=True))):
+            return seen
+        if not _ID_NAME.fullmatch(task):
+            return None
+        row = load_task_results(data_dir, [task]).get(task)
+        made = (row or {}).get("task_constraint")
+        if row is not None and (name != task or isinstance(made, dict) and made.get("surface") == "self_worktree"
+                                and Path(str(made.get("write_root"))) == entry.with_name(name)):
+            return seen
+        branch = _worktree_field(worktree_admin_path(entry) / "HEAD")
+        made_on = f"ref: refs/heads/{sw._BRANCH_PREFIX if name == task else BRANCH_PREFIX}{task}"
+        return seen if branch == made_on or name != task and branch.startswith(made_on + "-") else None  # a body's: -2, -3
+    except (OSError, ValueError):
+        return None
 
 
 def record_at(path: Any, data_dir: Optional[Any] = None, *, canonical: bool = False) -> Optional[Dict[str, Any]]:

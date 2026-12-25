@@ -117,7 +117,7 @@ class LetterCost(TypedDict):
 class LetterResult(TypedDict, total=False):
     letter_id: Required[str]
     state: Required[Literal["done"]]
-    result: Required[str]  # the answer addressed to the sender (``peer_letters.letter_result``); "" when none was kept
+    result: Required[str]  # the answer addressed to the sender (``peer_letters.disclosed_letter_result``); "" when none was kept
     # Whether such an answer is given, an empty one included: never read from ``result``.
     result_available: Required[bool]
     result_held: str  # beside result_available false: an answer cleared for this link is held now (``LETTER_HOLDS``)

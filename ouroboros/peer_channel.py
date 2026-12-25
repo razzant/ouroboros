@@ -1,9 +1,9 @@
 """Channel transport and letters-door custody for linked Ouroboroses.
 
 On POSIX a cross-machine link speaks only to its own derived Unix-domain socket inside an owner-only (0700)
-door directory (``door.sock``, ``l-<link16>.sock``, ``r-<link16>-<session12>.sock``). A Windows installation
-is an opener only: its channel end is the verified loopback listener of its own ``ssh.exe``, published as an
-owner-only descriptor (``ouroboros/peer_win_endpoint.py``); hosting a v2 invitation stays POSIX-only. A v3 link
+door directory (``door.sock``, ``l-<link16>.sock``, ``r-<link16>-<session12>.sock``). Of a v2 link a
+Windows installation is the opener only: its channel end is the verified loopback listener of its own ``ssh.exe``,
+published as an owner-only descriptor (``ouroboros/peer_win_endpoint.py``); hosting one stays POSIX-only. A v3 link
 sends only pinned TLS 1.3, to the one end ``ouroboros/peer_channel_tls.py`` names (an opener's ``-L`` end, a host's
 promoted ``127.0.0.1:<channel_return_port>``). Queue storage, channel fault classification, and event-driven
 flushing live in ``ouroboros/peer_channel_queue.py``.

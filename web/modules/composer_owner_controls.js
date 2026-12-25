@@ -275,7 +275,7 @@ export function createEffortRangeControl({
                 if (state.destroyed) return false;
                 ok = false;
                 state.queued = null;  // later edits were built on the refused draft
-                showToast(error?.message || 'Could not change the effort range.', 'error', { translate: error?.status === undefined });
+                showToast(error?.message || 'Could not change the effort range.', 'error', { translate: error?.status === undefined || 'server' });
                 applyServer(state.stored);  // the server's value, never the unsaved preview
             }
         }
@@ -472,7 +472,7 @@ function createContextModeControl({ el, row, chatId, saveContextMode, showToast,
             } catch (e) {
                 if (destroyed) return false;
                 lastOk = false;
-                showToast(e.message || 'Could not change context mode.', 'error', { translate: e.status === undefined });
+                showToast(e.message || 'Could not change context mode.', 'error', { translate: e.status === undefined || 'server' });
             } finally {
                 saving = null;
                 if (!destroyed) {

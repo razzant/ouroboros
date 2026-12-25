@@ -457,7 +457,7 @@ def test_named_running_result_read_gap_never_becomes_cancellation(tmp_path, monk
         return not stopped()
 
     def stopped():
-        return behavior == "stop" and "unreadable" in waits
+        return behavior == "stop" and "saved_work" in waits
 
     monkeypatch.setattr(rr, "recover_saved_running", recover_with_gap)
     if behavior == "persistent":
@@ -469,7 +469,7 @@ def test_named_running_result_read_gap_never_becomes_cancellation(tmp_path, monk
     else:
         assert queue.restore_pending_from_snapshot(waiting=waiting, terminalized=terminalized,
                                                   stop_requested=stopped) == (1 if behavior == "once" else None)
-    assert waits == ["read", "unreadable"]
+    assert waits == ["read", "saved_work"]  # the one work waits; the queue itself was read
     assert len(failed_reads) == (2 if behavior == "persistent" else 1)
     assert not has_active_intent(tmp_path, "named-running", strict=True)
     receipt = dr._read_restart_transaction(tmp_path, tx)
@@ -1241,7 +1241,7 @@ def test_a_named_schedule_born_continuation_returns_by_itself(tmp_path, monkeypa
         _stop_and_boot(queue, workers)
     assert faults == ["digest"] * failures
     if failures:
-        assert waits.count("unreadable") == 1
+        assert waits.count("saved_work") == 1
     if failures == 2:
         return  # a failed application is not replayed within this waiting generation
     [row] = workers.PENDING

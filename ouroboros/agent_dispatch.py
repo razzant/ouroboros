@@ -291,11 +291,12 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
                     + (" when started with a reference to the original input." if rescue else ".")
                     + " On the same route, the original input is estimated to need a total window of about {need} tokens.")
     else:
-        subject = "This work's start" + (", with the development handbook it requires," if book else
+        subject = "This work's start" + (", with the development handbook it requires (about {book} tokens)," if book else
                                         " using a reference to the original input" if rescue else "")
-        key = "estimate" if measured else "need"
-        values[key] = f"{need:,}"
-        template = (subject + (" was estimated at {estimate}" if measured else " needs at least {need}")
+        # Beside the handbook the number is only the least: a wider window shows more of my view with it (#4352).
+        key = "estimate" if measured and not book else "need"
+        values.update({key: f"{need:,}", **({"book": f"{book:,}"} if book else {})})
+        template = (subject + (" was estimated at {estimate}" if key == "estimate" else " needs at least {need}")
                     + (" input tokens" if input_limit else " tokens with the reserve for reply and work")
                     + " against this model's " + named_limit + ".")
     if other is not None:
@@ -319,9 +320,10 @@ def _context_capacity_terminal(unfit: Any) -> Tuple[str, Dict[str, Any], Dict[st
         if local_ollama:
             template += " For a local Ollama model, a larger window may reload the model and use more memory."
     if book:
-        said = f"This task directly requires the whole development handbook (~{book:,} tokens)"
+        said = "This task directly requires the whole development handbook"
         said += ("; without it the start fits." if unfit.ordinary_view_fits else
                  ". The handbook alone exceeds the input available on this route.")
+        said += " A wider window shows more beside it and can need more."
     inside = [("core, request and tools", unfit.fixed_input_tokens - book), ("handbook", book),
               ("further memory", unfit.memory_view_tokens)]
     facts = (f"Measured, in tokens: input {'' if measured else 'at least '}{unfit.estimated_input_tokens:,} ("

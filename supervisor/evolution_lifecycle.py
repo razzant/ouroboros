@@ -207,7 +207,7 @@ def enqueue_evolution_task_if_needed() -> None:
     # pause once; entry points already refuse new starts up front.
     block = q.evolution_block_reason()
     if block:
-        q.pause_evolution_campaign("Access was Light")
+        q.pause_evolution_campaign("access_light")
         q.disable_evolution_projection()
         q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
                            role="system", system_type="evolution_notice")
@@ -277,7 +277,7 @@ def enqueue_evolution_task_if_needed() -> None:
             if transaction.get("admission_refused", {}).get("reason") != reason:
                 log.warning("evolution cycle %s was not admitted (%s); retrying on the next pass", tid, reason)
             return
-        q.pause_evolution_campaign(f"its next cycle was not admitted ({reason})")
+        q.pause_evolution_campaign(reason)
         q.disable_evolution_projection()
         q.send_with_budget(  # the admission's code and detail are the notice's details (DESIGN principle 7)
             int(owner_chat_id), fixed_source("evolution_admission_refused"),
@@ -360,10 +360,8 @@ def _write_evolution_campaign(
             state.release_file_lock(lock_path, lock_fd)
 
 
-_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and require runtime "
-                     "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
-                     "(self-modification is disabled), so no campaign was started. Switch "
-                     "the runtime mode in Settings to evolve.")
+_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and need Access above Light, so none runs now. "
+                     "Choose a higher level in Settings › Permissions and checks and restart Ouroboros.")
 
 
 def evolution_light_notice() -> dict:
@@ -453,6 +451,7 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
             campaign.update({k: v for k, v in consciousness_origin_metadata(origin).items() if not campaign.get(k)})
             campaign["status"] = "active"
             campaign.pop("pause_reason", None)
+            campaign.pop("pause_detail", None)
             campaign["updated_at"] = now
         generation = current_evolution_boot_generation()
         if generation:
@@ -470,14 +469,15 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
         state.release_file_lock(state.STATE_LOCK_PATH, lock_fd)
 
 
-def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
+def pause_evolution_campaign(reason: str = "", detail: str = "") -> Dict[str, Any]:
     """Pause the active evolution campaign without deleting its state.
 
     RESUMABLE: a later ``/evolve start`` resumes the SAME campaign in place
     (start_evolution_campaign treats ``paused`` as resumable). Used by the system
     breakers (light mode, a refused consciousness admission, a blocked bootstrap or
     its own restart) — NOT by an owner stop. For an owner stop use
-    ``complete_evolution_campaign`` (terminal).
+    ``complete_evolution_campaign`` (terminal). ``reason`` is a code, said in words by the
+    Evolution page (``PAUSED_BY`` in evolution.js); ``detail`` is what a refusal said, its first line.
     """
     from supervisor import state
 
@@ -491,6 +491,7 @@ def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
             campaign["status"] = "paused"
             campaign["updated_at"] = utc_now_iso()
             campaign["pause_reason"] = str(reason or "")
+            campaign["pause_detail"] = (str(detail or "").splitlines() or [""])[0]
             if not _write_evolution_campaign(campaign, _state_lock_held=True):
                 return {}
         return campaign
@@ -551,6 +552,7 @@ def complete_evolution_campaign(
                 campaign.pop("active_transaction", None)
             campaign.pop("post_task_backlog_id", None)
             campaign.pop("pause_reason", None)
+            campaign.pop("pause_detail", None)
             campaign["status"] = str(status or "stopped")
             campaign["updated_at"] = now
             campaign["completed_at"] = now

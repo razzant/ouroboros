@@ -141,6 +141,10 @@ class PlanReplySourceUnavailable(OSError):
     """A reply source could not be retained or read; a free collection remains possible."""
 
 
+class LedgerRevisionRefused(OSError):
+    """The ledger refused a seat's outcome again; the reply Plan holds stands and a free collection repeats the revision."""
+
+
 def _reply_source_write_failed(exc: Exception) -> None:
     from ouroboros.evidence_packs import evidence_read_contended
     from ouroboros.store import StoreBusy
@@ -207,9 +211,11 @@ def producer_answer(root, task_id, record_id, seat_id, operation, row) -> tuple[
 
 
 def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, seat_id: str, facts: Mapping[str, Any],
-                       raw_text: str = "", *, reply_ref: Optional[Dict[str, Any]] = None,
-                       masked_producer: bool = False, producer_assignment: Any = None) -> Optional[Dict[str, Any]]:
-    """Preserve the reply before settling it. A masked producer cannot replace it at collection time:
+                       raw_text: str = "", *, reply_ref: Optional[Dict[str, Any]] = None, masked_producer: bool = False,
+                       producer_assignment: Any = None) -> tuple[Optional[Dict[str, Any]], Optional[Exception]]:
+    """Preserve the reply before settling it: a source that cannot be kept raises. Returns the kept source beside the
+    error of a ledger that refused this revision or lacks its record (None when nothing is owed): such a reply is safe to
+    link, and its Plan row owes the revision (``settle_owed_seat``). A masked producer cannot replace the reply at collection time:
     only for that case use the same private source's loose placement if its container is busy."""
     from ouroboros import review_ledger as ledger
     from ouroboros.store import StoreBusy
@@ -290,10 +296,32 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
         return payload
 
     try:
-        ledger.revise_record(state_root, record_id, _mutate)
-    except Exception:
+        if ledger.revise_record(state_root, record_id, _mutate) is None:
+            raise LedgerRevisionRefused(f"the ask's ledger record {record_id} is missing")
+    except Exception as exc:
         log.warning("intention ledger record %s could not be revised for %s", record_id, seat_id, exc_info=True)
-    return reply_ref
+        return reply_ref, exc
+    return reply_ref, None
+
+
+def settle_owed_seat(state_root: pathlib.Path, task_id: str, ask: Mapping[str, Any],
+                     participant: Mapping[str, Any]) -> Dict[str, Any]:
+    """Repeat the ledger revision a settled Plan row owes (``ledger_owed``), at $0 and from that row's own facts and kept
+    source. Returns the plan record without the debt; a ledger that refuses again raises and the debt stays."""
+    from ouroboros.plan_record import update_participant
+    from ouroboros.store import StoreBusy
+
+    seat_id = participant["seat_id"]
+    _source, refused = settle_ledger_seat(state_root, task_id, ask["record_id"], seat_id, participant,
+                                          reply_ref=participant.get("reply_ref"), producer_assignment=(ask, participant))
+    if isinstance(refused, StoreBusy):
+        raise refused  # contention keeps the after-end pass due
+    if getattr(refused, "reason", "") == "contention":  # so does the ledger's own held lock
+        raise StoreBusy(f"the ledger is busy for {seat_id}'s outcome", reason="contention") from refused
+    if refused is not None:
+        raise LedgerRevisionRefused(f"the ledger still refuses {seat_id}'s outcome") from refused
+    return update_participant(state_root, task_id, ask_id=ask["ask_id"], seat_id=seat_id, retry_key=ask["retry_key"],
+                              facts={"operation_id": participant.get("operation_id"), "ledger_owed": False}, expected=participant)
 
 
 def recorded_intention_seats(root: Any, task_id: str, ask: Mapping[str, Any]) -> Dict[str, dict]:

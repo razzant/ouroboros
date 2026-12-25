@@ -636,7 +636,7 @@ test('a run\'s project and ids and the engine\'s errors are never asked of the t
     asks.runs.error = 'quill: socket closed';
     const { page, asked } = overlaid(() => {
         const copy = restartConfirmCopy(asks);
-        const notes = [{ stop: 'stopped', serving: false, error: 'quill: exit 1' }, { stop: 'none', serving: false }].map((receipt) => restartOutcomeNote(receipt).text);
+        const notes = [{ stop: 'stopped', serving: false, error: 'quill: exit 1' }, { stop: 'none', serving: false }].map((receipt) => restartOutcomeNote(receipt, { daemon: GONE }).text);
         return renderConfirmDialogDetails(copy.details) + [copy.body, ...notes].map((line) => `<p>${line}</p>`).join('');
     });
     assert.deepEqual(asked.filter((key) => /quill|bbbb/i.test(key)), []);

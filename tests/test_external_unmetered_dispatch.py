@@ -660,7 +660,7 @@ def test_companion_disclosure_failure_retains_unconfirmed_owner_until_death(tmp_
     try:
         with pytest.raises(RuntimeError, match="ledger down"):
             supervisor.start(descriptor)
-        with pytest.raises(RuntimeError, match="replacement refused"):
+        with pytest.raises(RuntimeError, match="had not ended yet"):
             supervisor.start(descriptor)  # no second spawn, no false already-running success
         supervisor.stop("alpha", "model-daemon")  # unconfirmed stop keeps the exact owner
         assert len(spawned) == 1 and supervisor.snapshot()["alpha:model-daemon"]["pid"] == 20001
@@ -681,6 +681,7 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
     from ouroboros.gateway.extensions import _build_extensions_index
     from tests._extension_loader_shared import _prepare_extension
     from tests._shared import clean_extension_runtime_state
+    from tests.test_companion_tree_stop import card_says
 
     init_server_process_pid()
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
@@ -724,19 +725,20 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
         assert row.get("retained_companions") == {"daemon": "cost disclosure failed"}
         assert failed.get("retained_companions") == row["retained_companions"]
         assert row["health_observations"]["server"]["retained_companions"] == row["retained_companions"]
-        assert "replacement refused" in reconcile(revert=finale == "panic")["load_error"]  # no duplicate spawn
+        assert "had not ended yet" in reconcile(revert=finale == "panic")["load_error"]  # no duplicate spawn
         assert len(spawned) == 1 and supervisor.snapshot()["unmetered:daemon"]["pid"] == 20001
         assert spawned[0].kill_requests >= 2
         if finale == "panic":
             row = listed()
-            assert not row["enabled"] and not row["live_loaded"] and "replacement refused" in row["load_error"]
+            assert not row["enabled"] and not row["live_loaded"]
+            assert card_says(row["load_error"]), "the card keeps its switch by these words"
             assert row["retained_companions"] == {"daemon": "cost disclosure failed"}
             assert supervisor.panic_kill_all(request_only=True) == [{"pid": 20001, "requested": True}]
         spawned[0].exited.set()
         _join_companion_monitors()
         assert supervisor.snapshot() == {}
         row = listed()
-        assert "retained_companions" not in row and "replacement refused" in row["load_error"]
+        assert "retained_companions" not in row and "had not ended yet" in row["load_error"]
         if finale == "retry":
             ledger["down"] = False
             assert reconcile()["action"] == "extension_loaded"

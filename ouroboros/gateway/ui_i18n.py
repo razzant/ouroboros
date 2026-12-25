@@ -32,6 +32,7 @@ import logging
 import pathlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -45,7 +46,7 @@ from ouroboros.gateway.owner_settings import (
     settings_document_mutation,
     unsaved_error,
 )
-from ouroboros.i18n_cleanup import for_export
+from ouroboros.i18n_cleanup import for_export, host_spells
 from ouroboros.ui_language import LANGUAGE_NOT_CHOSEN, SETTING_KEY, is_english, normalize_language_tag, words_tag
 
 log = logging.getLogger(__name__)
@@ -286,6 +287,11 @@ async def api_ui_i18n_language_post(request: Request) -> JSONResponse:
     return await _run_settings_writer(_language_post_sync, request, body)
 
 
+def _said_here(item: Dict[str, Any]) -> bool:
+    context = item.get("context")
+    return isinstance(context, dict) and context.get("said") == "server"
+
+
 async def api_ui_i18n_missing_post(request: Request) -> JSONResponse:
     body = await request_json_or(request, None)
     if not isinstance(body, dict):
@@ -302,6 +308,9 @@ async def api_ui_i18n_missing_post(request: Request) -> JSONResponse:
     if is_english(tag):
         return JSONResponse({"accepted": 0, "dropped": len(items), "pending": 0})
     cleaned = [item for item in items[:MAX_MISSING_ITEMS] if isinstance(item, dict)]
+    if any(map(_said_here, cleaned)):  # an answer of this server may hold somebody's name: only what the host spells whole is bought
+        cleaned = await run_in_threadpool(
+            lambda: [item for item in cleaned if not _said_here(item) or host_spells(str(item.get("key") or ""))])
     result = memory.record_missing(drive_root, tag, cleaned)
     result["dropped"] += len(items) - len(cleaned)
     if result["accepted"]:

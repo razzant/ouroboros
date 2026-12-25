@@ -178,7 +178,7 @@ _DOOR_ROUTINES = {
     "launcher close": "launcher.py::main._on_closing",
     "launcher reaper": "ouroboros/launcher_server_reaper.py::kill_runtime_orphans",
     "quit engine": "ouroboros/launcher_server_reaper.py::QuitEngineStop._stop",
-    "launcher panic": "ouroboros/launcher_background.py::Background.request_panic",
+    "launcher panic": "ouroboros/launcher_server_reaper.py::request_captured_stops",  # for its window, tray and Android's watch
 }
 _DOORS = {
     "quit": {"teardown", "owned stop", "launcher close", "launcher reaper", "quit engine"},
@@ -373,7 +373,7 @@ _STOPPERS = {
                  "next start: a preflight scan the server leaves behind is a session row the next start reaps"),
         "restart": ("waited: as at Quit", "cleanup: stop_owned_work", "cleanup: kill_workers",
                     "next start: as at Quit"),
-        "panic": ("launcher panic: kill_process_tree",
+        "panic": ("launcher panic: _pl.kill_process_tree",
                   "exits: the worker request misses a scan's own session or group; detect ends at its own --timeout, "
                   "a capture at its natural end",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
@@ -397,7 +397,7 @@ _STOPPERS = {
     "server generation": {
         "quit": ("launcher close: stop_agent",),
         "restart": ("exits: it exits 42 and the launcher starts the next generation",),
-        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: kill_process_tree"),
+        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: _pl.kill_process_tree"),
         "fault": ("exits: it exits 1 and the launcher starts it again",),
     },
     "bootstrap command": {
