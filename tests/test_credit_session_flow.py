@@ -80,6 +80,7 @@ class Engine:
         self.starts, self.runs = {}, {}
         self.lose_next_reply = self.hide_accepted = self.stop_next_run = False
         self.engine_ref = None
+        self.unreached = None  # the error that ends the next creating POST before this engine receives anything
         self.before_post = self.on_credit_read = lambda: None
 
     def _start(self, request, body):
@@ -143,6 +144,9 @@ class Engine:
             payload = {"thread": {"id": "thread-credit", "repoRoot": str(self.repo),
                                   "headRunId": self.turns[-1]["runId"] if self.turns else ""}, "turns": self.turns}
         elif method == "POST" and path in (RUNS, TURN):
+            if self.unreached is not None:
+                failure, self.unreached = self.unreached, None
+                raise failure
             return self._start(request, json.loads(request.content))
         elif method == "POST" and path in (RUNS + "/lookup", TURN + "/lookup"):
             key = request.headers["Idempotency-Key"]
@@ -513,6 +517,27 @@ def test_delegated_credit_start_closes_a_preworker_refusal_when_custody_recovers
     _assert_send(engine, post, path=RUNS, token=fresh["invocation_id"], approval=_approval())
 
 
+@pytest.mark.parametrize("mode", ["ask", "plan"], ids=["run", "thread-turn"])
+def test_delegated_credit_start_that_never_connected_closes_and_its_approval_goes_nowhere(engine, mode):
+    ctx = _delegating_ctx(engine.root, acting=False)
+    engine.unreached = httpx.ConnectTimeout("no connection")
+    with _scope(engine, ctx.task_id):
+        refused = _delegate(ctx, mode=mode)
+        [start] = [row for row in custody.custody_rows(engine.root) if row["type"] == custody.START_REQUESTED]
+        token = start["invocation_id"]
+        assert (refused["reason"], refused["definitely_unrun"]) == ("daemon_unreachable", True), refused
+        record = custody.invocation_record(engine.root, token)
+        assert record["state"] == "failed_definite" and record["request"]["creditApproval"] == _approval()
+        retry = json.loads(exact_start(ctx, "", {"retry_of": token}).text)
+        assert retry["reason"] == "invocation_definitely_refused" and not engine.posts
+        engine.accounts[0]["revision"] = "revision-later"
+        fresh = _delegate(ctx, mode=mode)
+    assert fresh["status"] == "started" and fresh["invocation_id"] != token
+    [post] = engine.posts
+    _assert_send(engine, post, path=TURN if mode == "plan" else RUNS, token=fresh["invocation_id"],
+                 approval=_approval("revision-later"))
+
+
 def test_delegated_start_stays_subscription_only_when_known_spend_reaches_budget(engine, monkeypatch):
     monkeypatch.setenv("TOTAL_BUDGET", "1")
     ctx = _delegating_ctx(engine.root, acting=False)
@@ -543,6 +568,9 @@ def test_addressed_plan_answer_sends_a_new_turn_with_its_own_credit_revision(eng
         wrong = _delegate_answer(ctx, rid, reply_to={**plan["reply_to"], "question_ids": ["wrong"]}, **args)
         assert json.loads(wrong.text)["reason"] == "reply_to_mismatch"
         assert engine.posts == [first_post]  # a wrong question cannot create a paid answer turn
+        engine.unreached = httpx.ConnectTimeout("no connection")
+        unsent = json.loads(_delegate_answer(ctx, rid, reply_to=plan["reply_to"], **args).text)
+        assert unsent["definitely_unrun"] and engine.posts == [first_post], unsent  # the plan stands, still unanswered
         answer = json.loads(_delegate_answer(ctx, rid, reply_to=plan["reply_to"], **args).text)
     assert answer["status"] == "started", answer
     assert answer["invocation_id"] != first["invocation_id"]
@@ -935,7 +963,7 @@ def test_claimed_credit_review_observes_consumed_claim_after_grant_withdrawal(en
 
 
 @pytest.mark.parametrize("threaded", [False, True], ids=["run", "thread-turn"])
-@pytest.mark.parametrize("case", ["fresh", "late-budget", "lost-reply"])
+@pytest.mark.parametrize("case", ["fresh", "late-budget", "no-connection", "lost-reply"])
 def test_fresh_review_has_one_durable_credit_bearing_send(engine, monkeypatch, threaded, case):
     invocation = _review_invocation(threaded=threaded)
     cell = {}
@@ -967,6 +995,15 @@ def test_fresh_review_has_one_durable_credit_bearing_send(engine, monkeypatch, t
             assert _worker_exception_operation_state(refused.value, cell) == "not_dispatched"
             assert not cell and not stamp.fired and waves() == 0
             return
+        if case == "no-connection":  # that start closes; what is sent below is another, under its own approval
+            engine.unreached = httpx.ConnectTimeout("no connection")
+            with pytest.raises(ClaudexorUnavailable) as unsent:
+                _review(engine, invocation)
+            [start] = [row for row in custody.custody_rows(engine.root) if row["type"] == custody.START_REQUESTED]
+            saved = custody.invocation_record(engine.root, start["invocation_id"])
+            assert saved["state"] == "failed_definite" and saved["request"]["creditApproval"] == _approval()
+            assert _worker_exception_operation_state(unsent.value, cell) == "not_dispatched"
+            assert not cell and not engine.posts and not engine.lookups and waves() == 1
         if case == "lost-reply":
             engine.lose_next_reply = engine.hide_accepted = True
             with pytest.raises(ReviewRouteUnavailable) as lost:
@@ -1014,6 +1051,7 @@ def test_fresh_review_has_one_durable_credit_bearing_send(engine, monkeypatch, t
     [post] = engine.posts
     _assert_send(engine, post, path=TURN if threaded else "/v2/runs",
                  token=result["answer_read_invocation_id"], approval=_approval())
+    assert case != "no-connection" or post[1] != start["invocation_id"]
 
 
 @pytest.mark.parametrize("case", ["smaller-wire-cap", "single-second", "included", "expired-enabled", "expired-disabled",

@@ -37,9 +37,10 @@ def _with_coordination_context(ctx: Any, raw: str) -> str:
 # LOAD-BEARING COUPLING: "malformed_response"/"daemon_unreachable" can also be
 # raised post-POST (a run may be live) — they are safe here ONLY because the
 # ClaudexorUnavailable handler in tools/delegate attaches the pending
-# invocation handle to every fault after its POST was entered (a 4xx too), and the custody-handle guard
-# below then forces the wake. Refactors of that error path must keep
-# post-POST refusals carrying a handle.
+# invocation handle to every fault after its POST was entered (a 4xx too) whose
+# request is not proven never to have left (``remote_deadline.start_proven_unrun``),
+# and the custody-handle guard below then forces the wake. Refactors of that
+# error path must keep every other post-POST refusal carrying a handle.
 _DEFINITE_UNRUN_REASONS = frozenset({
     "route_not_in_capability_catalog",
     "route_disabled",

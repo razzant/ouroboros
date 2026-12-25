@@ -352,6 +352,12 @@ def test_pre_marker_record_falls_back_to_the_stored_request(tmp_path):
     custody_record = dc.invocation_record(tmp_path, "inv-legacy")
     assert "project_persistent" not in custody_record
     assert record_persistent(custody_record) is True
+    # So does the closure of such a start: only a registration its row calls temporary is owed a retirement.
+    from ouroboros.delegate_engine_claims import closing_facts
+
+    for marker, owed in (({}, False), ({"project_persistent": False}, True)):
+        closed = closing_facts(None, "inv-legacy", "daemon_unreachable", {**custody_record, **marker})
+        assert closed["definite"] is True and ("registration_owed" in closed) is owed
 
     # Direct predicate table (authoritative key beats derivation).
     assert record_persistent({"project_persistent": False, "request": stable_request}) is False

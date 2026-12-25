@@ -78,11 +78,16 @@ def test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven(monkey
         assert 'not confirmed saved' in str(failure) and getattr(failure, 'definite_refusal', False) is not True
 
 
-@pytest.mark.parametrize('flag, recovering, written, closed, definite', [
-    ('unsent', False, True, 'unsent', True), ('definite_refusal', False, True, 'sent', True),
-    ('definite_refusal', False, False, 'sent', False), ('', False, True, '', False), ('unsent', True, True, '', False),
+@pytest.mark.parametrize('staged, flag, recovering, written, closed, definite', [
+    (True, 'unsent', False, True, 'unsent', True), (True, 'definite_refusal', False, True, 'sent', True),
+    (True, 'definite_refusal', False, False, 'sent', False), (True, '', False, True, '', False),
+    (True, 'unsent', True, True, '', False),
+    # A local engine's own no-send counts like a remote one's; its refusal of a sent start does not.
+    (False, 'unsent', False, True, 'unsent', True), (False, 'unsent', False, False, 'unsent', False),
+    (False, 'unsent', True, True, '', False), (False, 'definite_refusal', False, True, '', False),
 ])
-def test_ordinary_receipt_and_cleanup_consume_the_same_proof(monkeypatch, flag, recovering, written, closed, definite):
+def test_ordinary_receipt_and_cleanup_consume_the_same_proof(
+        monkeypatch, staged, flag, recovering, written, closed, definite):
     from ouroboros import delegate_continuation
     from ouroboros.tools import delegate
 
@@ -100,11 +105,12 @@ def test_ordinary_receipt_and_cleanup_consume_the_same_proof(monkeypatch, flag, 
         (k['definite_refusal'], k['invocation_id'], k['history_facts'].get('start_sent', False))) or {})
     monkeypatch.setattr(delegate, '_fail', lambda *a, **k: k)
     result = delegate._settle_failed_start(
-        SimpleNamespace(task_id='task', task_metadata={}), SimpleNamespace(stages_workspace=True), failure,
+        SimpleNamespace(task_id='task', task_metadata={}), SimpleNamespace(stages_workspace=staged), failure,
         recovering=recovering, start_attempted=True, requested=True, invocation_id='inv', owned_project_id='',
         project_persistent=False, history_facts=None, registration_resolution=None, snapshot_id='copy',
         drive='fixture-drive', inputs=SimpleNamespace(selected=[]))
-    assert bool(lookups) is not bool(closed) and closures == ([closed] if closed else [])
+    assert bool(lookups) is (not staged or not closed), 'a local start first reads what custody already bound'
+    assert closures == ([closed] if closed else [])
     one_row = closed == 'sent' and definite  # its own START_FAILED landed: cleanup writes no second failure row
     assert retirements == [(definite, '' if one_row else 'inv', closed == 'sent')]
     assert result.get('definitely_unrun', False) is definite
