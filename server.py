@@ -1449,11 +1449,11 @@ def main() -> int:
     except SettingsIntegrityError as refusal:
         log.error("Server not started: settings verification failed: %s", refusal)
         return 2
-    try:
-        saved_host = str(load_settings().get("OUROBOROS_SERVER_HOST") or "").strip()
+    env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
+    try:  # with a start's patience: a refusal of a few seconds must not bind this server to another address
+        saved_host = "" if env_host else str(start_settings(load_settings)[0].get("OUROBOROS_SERVER_HOST") or "").strip()
     except Exception:
         saved_host = ""
-    env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
     default_host = (reset_launch and reset_launch.boot_host) or env_host or saved_host or DEFAULT_HOST
     args = parse_server_args(default_host, DEFAULT_PORT)
     host_source = "cli" if args.host_explicit else (

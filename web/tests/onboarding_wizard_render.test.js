@@ -2169,12 +2169,15 @@ for (const [query, kept, refusal] of [
         { kind: 'openai-compatible', name: 'lab', base_url: 'https://lab.invalid/v1' },
     ] }, 'Main uses Hopscotch · Team, which has no configured access in this setup.'],
     ['local-main', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'all' }, ''],
+    ['local-main-in-settings', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'saved' }, ''],
 ]) {
 test(`${query}: Review & start keeps Main as the owner left it, and only Start judges its access`, async () => {
     const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
     const initialState = { ...BOOTSTRAP.initialState, ...kept,
         automaticModels: BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'mainModel') };
-    await withWizard({ ...BOOTSTRAP, initialState }, `kept-${query}`, async ({ doc }) => {
+    const contract = { ...BOOTSTRAP.contract, localRoutingModes: [...BOOTSTRAP.contract.localRoutingModes,  // the row a mixture made in Settings adds
+        { value: 'saved', buttonLabel: 'As in Settings', label: 'As set in Settings', flags: [true, false, false, false] }] };
+    await withWizard({ ...BOOTSTRAP, contract, initialState }, `kept-${query}`, async ({ doc }) => {
         const el = (id) => doc.getElementById(id);
         const click = async (id) => { el(id).fire('click'); await settle(); };
         await settle();
@@ -2571,7 +2574,7 @@ test('the server\'s sentence about a failed preview is marked as written in the 
 // setup saves the provider's image-capable Vision; an owner's edit and an existing
 // install's saved value, blank included, are what gets saved instead.
 async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, revisit = false,
-    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply } = {}) {
+    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply, again } = {}) {
     const posted = [];
     const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
     let connected = false;
@@ -2580,6 +2583,7 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
         if (String(url) === '/api/onboarding/complete') {
             posted.push(JSON.parse(init.body));
             body = { ok: true, runtime_mode: 'advanced', restart_required: false };
+            if (again && posted.length === 1) return { ok: false, status: 500, json: async () => ({ ok: false, saved: true, post_commit_failed: 'supervisor start', error: 'late' }) };
         } else if (String(url) === '/api/providers/test') {
             const request = JSON.parse(init.body);
             tests.push(request);
@@ -2640,9 +2644,14 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
             if (shortcut) assert.match(doc.getElementById('root').innerHTML, /Start Ouroboros/, 'then Summary');
         }
         for (let step = 0; step < (shortcut ? 1 : bootstrap.stepOrder.length - 1); step += 1) await click('next-btn');   // … → Start Ouroboros.
+        if (again) {  // that Start was saved but answered an error: back to Accounts, these inputs, and Start once more
+            for (let step = 1; step < bootstrap.stepOrder.length; step += 1) await click('back-btn');
+            type(again);
+            for (let step = 0; step < bootstrap.stepOrder.length; step += 1) await click('next-btn');
+        }
     }, { fetch, location, prepare });
-    assert.equal(posted.length, 1, 'the walk reached the completion POST');
-    return posted[0];
+    assert.equal(posted.length, again ? 2 : 1, 'the walk reached the completion POST');
+    return again ? posted : posted[0];
 }
 
 const ZAI_KEY = 'zai-test-key-not-a-secret';
@@ -2672,6 +2681,18 @@ test('a reopened wizard saves an existing install\'s Vision as it was, blank or 
         const body = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, `zai-existing-${saved || 'blank'}`);
         assert.equal(body.OUROBOROS_MODEL_VISION, saved);
     }
+});
+
+test('Start leaves out the blank fields of a provider this page did not change; one cleared, or typed for an earlier Start, goes', async () => {
+    const saved = BOOTSTRAP.secretPlaceholder;
+    // The API choice an OpenAI key left behind when it was removed says nothing about a key added since in another window.
+    const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, openaiApiSurface: 'responses', automaticModels: [] };
+    const bodies = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, 'untouched-blanks',
+        { inputs: { 'anthropic-key': '', 'zai-key': ZAI_KEY }, again: { 'zai-key': '' } });
+    const sent = bodies.map((body) => Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
+        .filter((key) => key in body).map((key) => [key, body[key]])));
+    const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
+    assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
 });
 
 test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {
@@ -2869,11 +2890,11 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
 }
 
 test('Back keeps the last visible consent choice of the built-in and a named compatible key: Start sends exactly it', async () => {
-    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
+    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED ?? 'left out', body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
     const cases = [  // [what happens, stored, before Next, after Back, the boxes ticked on return, what Start sends]
         ['given in the first setup', false, true, undefined, [], [LAB, LAB_ROW], false],
         ['given, kept across Back', false, true, undefined, [true, true], [LAB, LAB_ROW]],
-        ['given, then cleared after Back', false, true, false, [true, true], ['', '']],
+        ['given, then cleared after Back', false, true, false, [true, true], ['left out', '']],
         ['given only after Back', false, undefined, true, [false, false], [LAB, LAB_ROW]],
         ['given, then the address retyped after Back', false, true, 'address', [true, true], ['', '']],
         ['a stored one withdrawn, kept across Back', true, false, undefined, [false, false], ['', '']],

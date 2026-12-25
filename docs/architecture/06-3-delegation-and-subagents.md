@@ -1,6 +1,6 @@
 # 6.3 Agent Core — Delegated Subagents & Vendor Maintenance
 
-I give work to a helper with `schedule_subagent`. I read first, then take over: `get_task_result`, then `integrate_subagent_patch`; for a run `delegate_wait`, then `integrate_delegated_patch`.
+I give work to a helper with `schedule_subagent`. I read first, then take over: `get_task_result`, then `integrate_subagent_patch`; for a run `delegate_wait`, then `integrate_delegated_patch`. My human's Stop and later words reach helpers but give them no new right. A cancel is a request until the host confirms the end.
 
 ### Delegated subagents (Claudexor transport + the nanny)
 

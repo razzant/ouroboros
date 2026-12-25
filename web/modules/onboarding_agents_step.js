@@ -16,6 +16,7 @@ import {
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { tierMapKey } from './model_role_values.js';
+import { PROVIDER_CARDS } from './settings_provider_cards.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
 export const AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }));
@@ -161,6 +162,16 @@ export function onboardingSettingsDraft({
         ...(state.modelProcessingPreferences !== undefined ? { [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences } : {}),
         OUROBOROS_RUNTIME_MODE: clean(state.runtimeMode) || 'advanced',
     };
+}
+
+/** The draft as setup sends it. The blank fields of a provider that neither it nor an earlier Start of this page changed
+ *  from the form as it `opened` are left out: they say nothing of a key saved meanwhile in another window, and the
+ *  server keeps what is saved for a field the body does not name. */
+export function withoutUntouchedBlanks(draft, opened, starts) {
+    const text = (form, key) => String(form[key] ?? '').trim();
+    const untouched = PROVIDER_CARDS.map((card) => [...card.fields, card.consent].flatMap((field) => field?.settingKey ?? []))
+        .filter((keys) => keys.every((key) => [draft, ...starts].every((form) => text(form, key) === text(opened, key)))).flat();
+    return Object.fromEntries(Object.entries(draft).filter(([key]) => text(draft, key) || !untouched.includes(key)));
 }
 
 /** Settings' local-only Fallback (`initialState.localFallbackOnly`) reads as Main's local label, which is no saved chain:

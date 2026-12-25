@@ -644,7 +644,7 @@ def test_delegation_fact_failure_never_drops_capability_digest(tmp_path, monkeyp
     assert "delegation" not in capabilities
     # The surrounding digest survives intact.
     assert "allow_mutative_subagents" in capabilities
-    assert "write_surfaces" in capabilities
+    assert "mutative_subagent_surfaces" in capabilities
 
 
 def test_runtime_names_its_capture_instant_and_how_this_run_learns_the_time(tmp_path):

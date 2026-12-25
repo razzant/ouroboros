@@ -1,6 +1,6 @@
 # 6.8 Agent Core — Waits, Pauses & Saved Work
 
-How I wait, pause, sleep and go on.
+How I wait (for quota or a sign-in too), pause, sleep and go on.
 
 The words used here are explained in §10 "Words used here". Which model answers, in which role and tier, where the limits are set and what a call costs is covered in §6.2, and the context modes Max, Low and Nano in §6.6. What the queue does with a waiting or paused task and how a Stop ends work is in §5.1, and a shutdown and Panic in §9. How my human's own server serves one call at a time is covered in §6.16. **Warm** means that a waiting task keeps its process, **cold** that it gives it up and goes on later from its saved state.
 

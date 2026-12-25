@@ -352,7 +352,7 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         const pasteItem = contextMenuEl.querySelector('[data-action="paste"]');
         const deleteItem = contextMenuEl.querySelector('[data-action="delete"]');
         if (downloadItem) downloadItem.hidden = type !== 'file';
-        if (pasteItem) pasteItem.hidden = !state.clipboard || (type === 'file');
+        if (pasteItem) pasteItem.hidden = pasteBtn.disabled || (type === 'file');  // off while nothing is copied, or a paste runs
         if (deleteItem) deleteItem.hidden = !path;
         contextMenuEl.querySelectorAll('[data-action="copy"], [data-action="move"]').forEach((item) => {
             item.hidden = !path;
@@ -708,11 +708,12 @@ export function initFiles({ state: appState, setBeforePageLeave, layers = null }
         if (!(await canLeaveEditor())) return;
         const view = { request: viewRequest, revision: draftRevision };
         showStatus(clipboard.mode === 'move' ? 'Moving {name}…' : 'Copying {name}…', 'muted', { name: clipboard.name });
+        pasteBtn.disabled = true;  // until the answer: a second press would only meet the name that this one is taking
         const data = await jsonPost('/api/files/transfer', {
             source_path: clipboard.path,
             destination_dir: destinationPath || '.',
             mode: clipboard.mode,
-        });
+        }).finally(updateClipboardActions);
 
         if (state.clipboard === clipboard) state.clipboard = null;
         updateClipboardActions();
