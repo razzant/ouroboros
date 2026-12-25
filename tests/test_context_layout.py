@@ -181,20 +181,13 @@ def test_a_packet_index_says_the_reference_atlas_is_not_there_in_one_line():
     }
     book = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
     packet = cl.book_navigation(book, instructions=False, lines_of=())
-    # a change's packet: what this reader can neither open nor ask for is named, not addressed
-    assert packet.endswith("Core: 01-core.md\nWhat the core gives me.\n"
-                           "Sections: Loop; Stop\n"
-                           "Web (listed as The web): 02-web.md\nWhat the web gives me.")
-    # a chapter the change touches keeps its ranges, which place a hunk; so does every chapter in a plan's packet,
-    # whose participant asks the author for the lines he lacks
-    ranges = "\n5-12 Loop\n9-12 Rounds\n13-15 Stop\n"
-    assert ranges in cl.book_navigation(book, instructions=False, lines_of=["docs/architecture/01-core.md"])
-    assert ranges in cl.book_navigation(book, instructions=False)
-    # a chapter whose only headings are deep ones still names them
-    files["docs/architecture/02-web.md"] = b"# Web\n\nWhat the web gives me.\n\n#### Pages\n\nD.\n\n#### Rooms\n\nE.\n"
-    deep = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
-    assert cl.book_navigation(deep, instructions=False, lines_of=()).endswith("Sections: Pages; Rooms")
-    files["docs/architecture/02-web.md"] = b"# Web\n\nWhat the web gives me.\n"
+    # a change's packet: a chapter this reader can neither open nor ask for is one line
+    assert packet.endswith("\nCore: 01-core.md\nWeb (listed as The web): 02-web.md")
+    # a chapter the change touches keeps its introduction and its ranges, which place a hunk; so does every chapter in
+    # a plan's packet, whose participant asks the author for the lines he lacks
+    core = "Core: 01-core.md\nWhat the core gives me.\n5-12 Loop\n9-12 Rounds\n13-15 Stop\nWeb (listed as The web): 02-web.md"
+    assert cl.book_navigation(book, instructions=False, lines_of=["docs/architecture/01-core.md"]).endswith(core)
+    assert cl.book_navigation(book, instructions=False).endswith(f"{core}\nWhat the web gives me.")
     assert "Loop — lines " in cl.book_navigation(book) and "Rounds — lines " in cl.book_navigation(book)
     assert packet.startswith("# Body\n\nThe map; the Reference Atlas below lists the rest.\n\n## Chapters\n\n"
                              f"{cl.PACKET_ATLAS}\n## See also\n\nA closing word.\n")
@@ -207,7 +200,7 @@ def test_a_packet_index_says_the_reference_atlas_is_not_there_in_one_line():
     assert cl.PACKET_ATLAS not in cl.book_navigation(plain, instructions=False)
 
 
-def test_a_change_packet_keeps_the_lines_of_the_chapter_it_touches_and_names_the_sections_of_the_rest():
+def test_a_change_packet_keeps_the_index_of_the_chapter_it_touches_and_only_names_the_rest():
     """The real books through the reviewer's own caller; the touched paths may come as an iterator."""
     from ouroboros.tools.governance_context import governance_context
 
@@ -215,7 +208,8 @@ def test_a_change_packet_keeps_the_lines_of_the_chapter_it_touches_and_names_the
     index = governance_context(Path(__file__).resolve().parents[1], surface="triad", touched_paths=iter([touched]),
                                usable_window_tokens=0, delivery="packet").navigation.split(cl.PACKET_CHANGE_INDEX, 1)[1]
     assert re.search(r"(?m)^\d+-\d+ Governance delivery$", index)
-    assert not re.search(r"(?m)^\d+-\d+ Process custody$", index) and re.search(r"(?m)^Sections: .*; Process custody", index)
+    [named] = re.findall(r"(?m)^9\. .*: 09-shutdown-and-process-cleanup\.md\n.*$", index)
+    assert "Process custody" not in index and named.split("\n")[1].startswith("10. ")  # the next chapter follows at once
 
 
 def test_the_words_of_the_index_bind_only_the_reviews_that_read_it(monkeypatch):
@@ -229,12 +223,10 @@ def test_the_words_of_the_index_bind_only_the_reviews_that_read_it(monkeypatch):
 
     before = material()
     assert before[RESULT_LAYER][-3:] == [cl.PACKET_INDEX, cl.PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), cl.PACKET_ATLAS]
-    for name, words in (("PACKET_CHANGE_INDEX", "Another legend."), ("PACKET_SECTIONS", "Parts: {titles}")):
-        monkeypatch.setattr(cl, name, words)
-        after = material()
-        assert after[RESULT_LAYER] == before[RESULT_LAYER]
-        assert all(after[layer] != before[layer] for layer in (gov.BODY_LAYER, gov.SKILL_LAYER)), name
-        before = after
+    monkeypatch.setattr(cl, "PACKET_CHANGE_INDEX", "Another legend.")
+    after = material()
+    assert after[RESULT_LAYER] == before[RESULT_LAYER]
+    assert all(after[layer] != before[layer] for layer in (gov.BODY_LAYER, gov.SKILL_LAYER))
 
 
 def test_a_legacy_revision_navigates_as_the_single_source_it_is():

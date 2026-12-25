@@ -361,7 +361,7 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
     as its renderer composes it for ``delivery``, over placeholders (the subject's documents, the sources a skill
     owes). The documents it names, their headings and the guides' own text are not here."""
     from ouroboros.context_layout import (PACKET_ATLAS, PACKET_CHANGE_INDEX, PACKET_CHAPTER_DIR, PACKET_INDEX,
-                                          PACKET_SECTIONS, design_navigation)
+                                          design_navigation)
     from ouroboros.tools.review_helpers import GOVERNANCE_OMISSION
 
     words = NAVIGATION_WORDS.get(layer, {})
@@ -376,9 +376,9 @@ def navigation_material(layer: str, delivery: str, *, packet_frames: bool = Fals
                 pointers += [_DESIGN_SCREEN_GAP, _left_out_line([(_DESIGN_SCREEN_PATH, 0)], {})]
             pointers.extend(design_navigation("", source="⟨source⟩", disclosure=note, compact=compact) for note in notes)
             pointers.append(_INVARIANTS_UNAVAILABLE)
-        indexed = layer in (BODY_LAYER, SKILL_LAYER)  # a result's packet has no index: its identity keeps the words it had
-        index = [PACKET_CHANGE_INDEX if indexed else PACKET_INDEX, PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS,
-                 *([PACKET_SECTIONS.format(titles="⟨titles⟩")] if indexed else ())] if delivery == PACKET_DELIVERY else []
+        # a result's packet has no index of the books: its identity keeps the words it had
+        index = [PACKET_CHANGE_INDEX if layer in (BODY_LAYER, SKILL_LAYER) else PACKET_INDEX,
+                 PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), PACKET_ATLAS] if delivery == PACKET_DELIVERY else []
         return [*(text.format(required="⟨required⟩") for text in words.get(delivery, ())), *omissions,
                 *(pointers if layer == BODY_LAYER else ()), *index]
     heading, with_rules, without_rules, subject_words = words["every"]

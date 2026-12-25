@@ -312,9 +312,10 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
     callers declare the VIEW they want and both shapes answer.
 
     ``lines_of``, for a reader who can neither open a file nor ask for lines (a change's packet): only the chapters
-    at these paths, the ones the change touches, keep their headings with ranges, which place a hunk of the diff; of
-    the others one line names the sections (``PACKET_SECTIONS``). ``None`` keeps every range: a plan's participant
-    without tools names the lines he lacks, and the author attaches them.
+    at these paths, the ones the change touches, keep their introduction and their headings with ranges, which place a
+    hunk of the diff. Any other chapter is one line, its title and file: more about a text he cannot open would only
+    take room from the changed files, and more of it with every longer book. ``None`` keeps every range: a plan's
+    participant without tools names the lines he lacks, and the author attaches them.
     """
     if book.legacy:
         return generate_doc_nav_map(
@@ -340,8 +341,7 @@ def book_navigation(book: ReferenceBook, *, instructions: bool = True, inline: s
 PACKET_INDEX = ("Indexes: `first-last title` per heading, inclusive lines of the file above; a heading within another's "
                 "range is its subheading. An introduction inlined above is not repeated.")
 # The index of a change's or a skill's packet (``book_navigation``, ``lines_of``): one string, sent and bound whole.
-PACKET_CHANGE_INDEX = f"{PACKET_INDEX} A line `Sections:` names a chapter's outer headings without their lines."
-PACKET_SECTIONS = "Sections: {titles}"
+PACKET_CHANGE_INDEX = f"{PACKET_INDEX} A chapter named without an index is not part of what you review."
 PACKET_CHAPTER_DIR = "Chapters in `{folder}/`:"
 PACKET_ATLAS = "Reference Atlas: not delivered in this packet; a seat without tools opens none of its documents."
 
@@ -371,9 +371,8 @@ def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines_of: Colle
     line, its map's heading) and spells the range convention on every heading. Here the contents list gives way
     to one line per chapter (title, the list's own wording where it differs, physical path); the entrypoint's
     other text, each authored introduction and every heading with its range stay verbatim, in the notation
-    ``PACKET_INDEX`` states once for the packet. A chapter outside ``lines_of`` names in one line the headings that
-    stand under no other: an address nobody can follow would only take room from the change, and more of it with every
-    heading of the books (``book_navigation``). An introduction is skipped only when ``inline`` (the text the same
+    ``PACKET_INDEX`` states once for the packet. A chapter outside ``lines_of`` keeps that first line alone
+    (``book_navigation``). An introduction is skipped only when ``inline`` (the text the same
     packet already carries: a chapter inlined whole, a selected opening) holds it verbatim, so it is sent once.
     The entrypoint's Reference Atlas is one line here (``PACKET_ATLAS``): the resident Body Map carries it for a
     mind that can open its documents, and this reader can open none."""
@@ -395,17 +394,12 @@ def _packet_book_index(book: ReferenceBook, *, inline: str = "", lines_of: Colle
     for chapter, link in zip(book.chapters, links):
         title = chapter.headings[0].title
         listed_as = "" if link.label == title else f" (listed as {link.label})"
-        opening = chapter.text_at(_preamble(chapter)).strip()
-        intro = [] if opening in inline else [opening]  # the packet already carries it (a whole or selected unit)
         address = chapter.source_path[len(folder) + 1:] if folder else chapter.source_path
-        entries = _nav_entries(chapter.text)
+        rows.append(f"{title}{listed_as}: {address}")
         if lines_of is None or chapter.source_path in lines_of:
-            headings = _nav_lines(entries, compact=True)
-        else:
-            top = [name for _level, name, first, _last in entries
-                   if not any(other < first <= last for _l, _n, other, last in entries)]
-            headings = [PACKET_SECTIONS.format(titles="; ".join(top))] if top else []
-        rows.append("\n".join([f"{title}{listed_as}: {address}", *intro, *headings]))
+            opening = chapter.text_at(_preamble(chapter)).strip()
+            rows += [] if opening in inline else [opening]  # the packet already carries it (a whole or selected unit)
+            rows += _nav_lines(_nav_entries(chapter.text), compact=True)
     return "\n".join(rows)
 
 
