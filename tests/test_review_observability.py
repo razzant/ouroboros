@@ -625,6 +625,9 @@ def test_parse_failure_does_not_count_toward_quorum(tmp_path):
     assert statuses["model-responded"] == "responded"
     assert statuses["model-parse-fail"] == "parse_failure"
     assert statuses["model-error"] == "error"
+    # The seat that failed is told with what its row recorded, never with a guessed cause.
+    told = next(line for line in advisory_warns if line.startswith("[model-error]"))
+    assert "No answer from" in told and "(model-error) · error" in told and "transport" not in told, told
 
 
 def test_two_responded_plus_one_parse_failure_meets_quorum(tmp_path):

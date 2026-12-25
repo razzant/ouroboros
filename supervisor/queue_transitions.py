@@ -700,7 +700,9 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return select_held_budget_row(q, task, selection_record(task), selected_by=selected_by, observation=observation)
     try:
         from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+        from supervisor.task_admission import PRESTART_PROOF
 
+        proof = (observation or {}).get("prestart_proof")  # this record replaces the pause that stood as the proof
         write_task_result(
             pathlib.Path(payer_root(task, q.DRIVE_ROOT)),
             task_id,
@@ -711,6 +713,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                 "status": "resumed",
                 "resumed_at": resumed_at,
                 "auto_resume": False,
+                **({PRESTART_PROOF: proof} if proof else {}),
             },
         )
     except Exception:

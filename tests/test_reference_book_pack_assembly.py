@@ -107,13 +107,13 @@ def test_the_declared_files_choose_the_chapters_however_the_plan_spells_them():
 def test_a_section_that_names_a_module_only_by_its_function_is_found():
     """``owner_hurry.plan_gate_decision``: the rule that a pending answer of the council never holds the final one stands
     in the planning chapter, which does not own that module. A one-word module (``loop.py``) is a common word."""
-    from ouroboros.tools.governance_context import _mentions, _touched_names
+    from ouroboros.tools.book_matches import mentions, touched_names
 
     text = _prompts("ouroboros/owner_hurry.py").packet()
     assert "owner_hurry.plan_gate_decision" in text.split("## What the books say about the files this plan declares", 1)[1]
-    names = _touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
-    assert _mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
-    assert _mentions("the loop. It ends; `loop.run` too, `owner_hurry.json`, and my_owner_hurry.gate", names) == (0, 0)
+    names = touched_names(["ouroboros/owner_hurry.py", "ouroboros/loop.py"])
+    assert mentions("`owner_hurry.plan_gate_decision` and `owner_hurry.py`", names) == (1, 1)
+    assert mentions("the loop. It ends; `loop.run` too, `owner_hurry.json`, and my_owner_hurry.gate", names) == (0, 0)
 
 
 def test_a_plan_that_declares_nothing_gets_what_every_body_plan_is_held_to_and_is_told_so():
