@@ -723,6 +723,9 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
         elif setting_key in secret_keys and value:
             typed.add(value)
         keys[setting_key] = value
+    if ("OPENAI_COMPATIBLE_API_KEY" not in data
+            and keys["OPENAI_COMPATIBLE_BASE_URL"] != _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL"))):
+        keys["OPENAI_COMPATIBLE_API_KEY"] = ""  # a saved key never goes to another address than the one it was saved for
     return connections, keys, typed, None
 
 
@@ -847,7 +850,7 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
     if has_local and not has_remote and not any(use_local.values()):
         return {}, "Local-only setups must route at least one model to the local runtime."
 
-    prepared = {key: value for key, value in keys.items() if key in data}
+    prepared = {key: value for key, value in keys.items() if key in data or not value and _string(current_settings.get(key))}
     if "OUROBOROS_CONNECTIONS" in data:
         prepared["OUROBOROS_CONNECTIONS"] = connections
     if not isinstance(data.get(TIERS_READ_FIELD, ""), str):

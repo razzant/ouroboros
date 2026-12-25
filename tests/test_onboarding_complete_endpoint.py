@@ -2669,6 +2669,10 @@ def test_start_keeps_a_built_in_key_the_page_never_showed(onboarding, sent, key)
     assert response.status_code == 200, response.text
     saved = onboarding.saved()
     assert {name: saved.get(name, "") for name in newer} == {**newer, "DEEPSEEK_API_KEY": key}
+    # The page still shows the address it opened with: the newer server's key must not go there.
+    older = {"OPENAI_COMPATIBLE_BASE_URL": "https://older.example.invalid/v1"}
+    assert onboarding.client.post("/api/onboarding/complete", json={**WIZARD_PAYLOAD, **older}).status_code == 200
+    assert {**older, "OPENAI_COMPATIBLE_API_KEY": ""}.items() <= onboarding.saved().items()
 
 
 @pytest.mark.parametrize("profile,launched", [
