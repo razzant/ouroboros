@@ -745,7 +745,8 @@ def cancel_task_custody(
                     and retry_root_shape(task_id, prepared)["is_retry_root_attempt"] else None)
         if captured_pending is not None:
             return _finish_captured_pending(task_id, captured_pending, intent=intent, awaiting=captured_awaiting,
-                                            may_close=not cascade_claim, covering_retry_stop=covering)
+                                            may_close=not cascade_claim, covering_retry_stop=covering,
+                                            told=observation.sessions if observation is not None else None)
         if captured_worker is not None:
             # ``settled_status`` (GR6-1b): a settled RESULT with a live WORKER
             # goes through the SAME kill/join path — the stored terminal truth
@@ -1075,10 +1076,11 @@ def _restore_custody(
 
 def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Optional[Dict[str, Any]] = None,
                              awaiting: Any = None, may_close: bool = True, exact_park: Any = None,
-                             covering_retry_stop: Optional[Dict[str, Any]] = None) -> str:
+                             covering_retry_stop: Optional[Dict[str, Any]] = None,
+                             told: Optional[List[Dict[str, Any]]] = None) -> str:
     """A queued task (or a lane turn ``awaiting`` its carrier) has no process, but a parked one may have run: what it left
     is saved first (``prepare_stop``), the result persisted second, published third. Under a cascade (``may_close``
-    False) a closure intent it joined is an ordinary cancel of the row, and the cascade stops the tree's runs."""
+    False) a closure intent it joined is an ordinary cancel of the row, and the cascade stops the tree's runs (``told``)."""
     q = _queue_module()
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
     from supervisor.cancel_publication import with_terminal_parent
@@ -1098,7 +1100,7 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
         return closure
     closing, saved = closure or {}, {"note": "", "captured": "never_started", "ran": False}
     if not closing and awaiting is None:
-        saved = prepare_stop(q, task_id, task, intent, cost_fields, settles=covering_retry_stop is None)
+        saved = prepare_stop(q, task_id, task, intent, cost_fields, settles=covering_retry_stop is None, told=told)
         if isinstance(saved, str):
             return saved
     try:
@@ -1129,7 +1131,7 @@ def _finish_captured_pending(task_id: str, task: Dict[str, Any], *, intent: Opti
             _settle_intent(q, task_id, outcome=SETTLED_ALREADY, detail=str((stored or {}).get("status") or ""), intent=intent)
         return CANCEL_ALREADY_SETTLED
     if closing or may_close and saved["ran"]:
-        stop_closed_runs(q, task_id)  # behind that durable verdict, before the intent settles
+        stop_closed_runs(q, task_id, told=not closing)  # behind that durable verdict, before the intent settles
     if not announce(CANCEL_CANCELLED):  # the written verdict stands; the replay delivers, then settles and publishes
         return CANCEL_FAILED
     if covering_retry_stop is None:  # only the logical cascade's postcondition settles its claim
@@ -1499,7 +1501,8 @@ def _cancel_subtree_sweep(
         _prune_cancellation_fences(protected={task_id, *cancel_order})
     if not cancel_order:
         return False, {}
-    (observation or CascadeObservation()).snapshot_subtree(q, task_id, cascade_claim or {}, cancel_order, bool(already))
+    observation = observation or CascadeObservation()
+    observation.snapshot_subtree(q, task_id, cascade_claim or {}, cancel_order, bool(already))
     # Every captured descendant gets its OWN durable intent before custody runs
     # (owner batch-4 1=A applies to the whole tree, not only the id the owner
     # named): a crash mid-cascade otherwise leaves the descendants with no
@@ -1549,16 +1552,15 @@ def _cancel_subtree_sweep(
     outcomes: Dict[str, str] = {}
     cancelled = False
     for live_id in cancel_order:
-        # So do the sessions of those parked, all at once: each folder then takes its time. A Wrap up (no claim of the
-        # tree) lets the root finish with its own sessions; each parked helper's end there with its own row.
-        if live_id in parked and cascade_claim:
-            parked = set()
-            _stop_open_tree_runs(q, task_id, cascade_claim)
+        # So do the sessions of those parked, all at once and once in a Stop: each folder then takes its time, and an
+        # engine that does not answer costs one wait, not one for each helper. A Wrap up (no claim of the tree) lets the
+        # root finish with its own sessions; each parked helper's end there with its own row.
+        if live_id in parked and cascade_claim and observation.sessions is None:
+            observation.sessions = _stop_open_tree_runs(q, task_id, cascade_claim)
         # Children first among those that run, then among the rest (cancel_order), each with its own typed
         # result — the parent's success can never mask a child's refusal.
         # deliver=False: the cascade delivers ONE root summary, not N messages.
-        outcomes[live_id] = q.cancel_task_custody(live_id, deliver=False, cascade_claim=cascade_claim,
-                                                **({"observation": observation} if observation is not None else {}))
+        outcomes[live_id] = q.cancel_task_custody(live_id, deliver=False, cascade_claim=cascade_claim, observation=observation)
         cancelled = outcomes[live_id] == q.CANCEL_CANCELLED or cancelled
     return cancelled, outcomes
 

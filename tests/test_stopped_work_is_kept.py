@@ -166,6 +166,39 @@ def test_a_shared_folder_is_not_read_while_a_session_of_the_task_still_writes_th
     assert "still in the folder" in ended["artifact_error"]
 
 
+@pytest.mark.parametrize("scope,questions", [("single", 1), ("tree", 2)])
+def test_a_stop_asks_an_engine_that_does_not_answer_once_for_all_its_sessions(env, tmp_path_factory, monkeypatch, scope, questions):
+    """A question to a hung engine costs a minute, and that is when a Stop is pressed: one before the first folder is
+    looked at, for every session of the work, and one at the end of a whole Stop. No end is confirmed; each card says so."""
+    from ouroboros import claudexor_daemon, delegate_custody as custody, delegate_directory
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    fields, asked = _folder(tmp_path_factory), []
+    lineage = {"root_task_id": TASK, "parent_task_id": TASK, "delegation_role": "subagent", "depth": 1, "chat_id": 7}
+    _parked(env.root, env.monkeypatch, task_id=TASK, extra={**fields, "chat_id": 7, "admitted_dispatch": "possible"})
+    members = {TASK: {"root_task_id": TASK, "chat_id": 7}, **({"one": lineage, "two": lineage} if scope == "tree" else {})}
+    for member, rows in members.items():
+        write_task_result(env.root, member, "scheduled", **rows, **fields)
+        if member != TASK:
+            env.workers.PENDING.append({"id": member, "type": "task", "admitted_dispatch": "possible", **rows, **fields})
+        assert custody.record_started(env.root, custody.RunCustody(
+            run_id=f"run-{member}", task_id=member, route_id="r", invocation_id=f"start-{member}", root_task_id=TASK,
+            execution_root=fields["workspace_root"], target_root=fields["workspace_root"],
+            resource_ref=delegate_directory.in_place_ref()))
+
+    def silent():
+        asked.append("engine")
+        raise ClaudexorUnavailable("daemon_unreachable", "no answer")
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", silent)
+    _stop(env, scope)
+    env.q.drive_cancel_intent_scope(TASK)
+    assert len(asked) == questions
+    for member in members:
+        ended = load_task_result(env.root, member)
+        assert ended["status"] == "cancelled" and "still in the folder" in ended["artifact_error"], (member, ended)
+
+
 @pytest.mark.parametrize("claim,done,expected", [
     ({"request_id": "ci_1"}, (), ["helper", "lead", "(their sessions)", "deeper", "parked"]),
     (None, ("lead",), ["helper", "deeper", "parked"])], ids=["stop", "wrap-up"])
@@ -181,7 +214,7 @@ def test_a_stop_of_the_whole_work_ends_what_runs_before_it_looks_at_what_is_park
     env.workers.RUNNING.update({"lead": {"task": row("lead")}, "helper": {"task": row("helper", "lead", 1)}})
     order = []
     monkeypatch.setattr(env.q, "cancel_task_custody", lambda task_id, **_k: order.append(task_id) or env.q.CANCEL_CANCELLED)
-    monkeypatch.setattr(task_lifecycle, "_stop_open_tree_runs", lambda *_a: order.append("(their sessions)"))
+    monkeypatch.setattr(task_lifecycle, "_stop_open_tree_runs", lambda *_a: order.append("(their sessions)") or [])
     task_lifecycle._cancel_subtree_sweep(env.q, "lead", already=set(done), cascade_claim=claim)
     assert order == expected
 
