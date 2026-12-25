@@ -76,6 +76,7 @@ def close_expired_response(task_id: str, token: Any) -> JSONResponse:
         return _unconfirmed(task_id, request_id)
     closed, kept, status = record
     if closed:
+        queue.publish_queue_snapshot(reason="close_answered")  # as for a Stop: Activity reads the queue on this answer
         return JSONResponse({"ok": True, "task_id": task_id, "request_id": request_id})
     if kept or own == queue.CANCEL_ALREADY_SETTLED and status not in {"", "cancelled"}:
         return JSONResponse({"ok": True, "task_id": task_id, "request_id": request_id, "reason_code": "result_kept"})

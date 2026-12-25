@@ -1199,10 +1199,8 @@ def _drive_stop(task_id: str, intent: Dict[str, Any], *, cascade: bool) -> JSONR
     task detail shows meanwhile; closed by a concurrent settle, 404. A cascade
     that raised or has no explanation from this pass is also an owner-visible incident.
     """
-    from supervisor.queue import (
-        CANCEL_ALREADY_SETTLED, CANCEL_CANCELLED, CANCEL_NOT_FOUND, DRIVE_ROOT,
-        drive_cancel_intent_scope,
-    )
+    from supervisor.queue import (CANCEL_ALREADY_SETTLED, CANCEL_CANCELLED, CANCEL_NOT_FOUND, DRIVE_ROOT,
+                                  drive_cancel_intent_scope, publish_queue_snapshot)
     from supervisor.cancel_publication import CascadeObservation
 
     from ouroboros.cancel_intents import SCOPE_CASCADE, active_intent, stop_policy
@@ -1219,6 +1217,7 @@ def _drive_stop(task_id: str, intent: Dict[str, Any], *, cascade: bool) -> JSONR
             _record_cascade_incident(target, "task_cancel_cascade_error", repr(exc))
         outcome = ""
     if outcome == CANCEL_CANCELLED:
+        publish_queue_snapshot(reason="stop_answered")  # Activity reads the queue once, on this answer, ahead of the tick
         return JSONResponse({"ok": True, "task_id": task_id, **echo})
     if outcome not in (CANCEL_ALREADY_SETTLED, CANCEL_NOT_FOUND):
         diagnosed = False

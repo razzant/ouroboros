@@ -660,6 +660,30 @@ def cancel_http(qenv):
         yield client
 
 
+@pytest.mark.parametrize("cascade", [False, True])
+def test_the_answer_to_a_stop_comes_once_the_saved_queue_has_lost_the_row(qenv, restart_cancel_queue, cancel_http, cascade):
+    """Activity reads the saved queue once, on that answer, and the tick writes it only later: a helper stopped within
+    50 ms stayed in the list as "Activity unconfirmed", its Stop beside it, until the page was opened again."""
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue_publication
+
+    def listed():
+        return [row["id"] for row in load_queue_document(qenv.drive)["pending"]]
+
+    restart_cancel_queue()
+    qenv.q.restore_pending_from_snapshot()
+    for tid in ("stopped", "waiting"):
+        write_task_result(qenv.drive, tid, "scheduled", chat_id=1, parent_task_id="parent", root_task_id="parent")
+        qenv.q.PENDING.append({"id": tid, "type": "task", "chat_id": 1, "parent_task_id": "parent", "root_task_id": "parent",
+                               "admitted_dispatch": "none"})
+    assert qenv.q.persist_queue_snapshot(reason="two_helpers_wait") is True
+    queue_publication.tick_publisher_started()  # a running loop: from here an ordinary change waits for its tick
+    assert qenv.q.persist_queue_snapshot(reason="an_ordinary_change") is None and listed() == ["stopped", "waiting"]
+    answer = cancel_http.post("/api/tasks/stopped/cancel", json={"cascade": True} if cascade else None)
+    assert answer.status_code == 200 and load_task_result(qenv.drive, "stopped")["status"] == STATUS_CANCELLED
+    assert listed() == ["waiting"]
+
+
 @pytest.mark.parametrize("phase", ["before-restore", "during-restore", "restore-write-failed", "return-unconfirmed"])
 def test_http_cascade_before_saved_queue_restore(qenv, monkeypatch, restart_cancel_queue, cancel_http, phase):
     from time import time

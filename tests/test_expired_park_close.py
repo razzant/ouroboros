@@ -469,6 +469,22 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
         assert answers[case][0] == 409 and answers[case][1]["reason_code"] == epc.CHANGED, answers[case]
 
 
+def test_a_close_is_answered_once_the_saved_queue_has_lost_the_row(env, monkeypatch):
+    """Activity reads the saved queue once, on that answer, and the tick writes it only later: the closed row stayed
+    in its list until the page was opened again (a Stop's answer: ``test_cancel_queue_integration``)."""
+    from ouroboros.gateway import task_close
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue_publication
+
+    def listed():
+        return [row["id"] for row in load_queue_document(env.root)["pending"]]
+
+    token = _offer(env, _helper(env))["close_expired"]
+    assert env.q.persist_queue_snapshot(reason="a_parked_helper") is True and listed() == [CHILD]
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda publisher=None: True)  # a running loop
+    assert task_close.close_expired_response(CHILD, token).status_code == 200 and listed() == []
+
+
 def test_an_unread_close_outcome_answers_retry_never_closed_or_nothing_closed(env, monkeypatch):
     """A failed readback is unknown: 503 with the request id and the same Close to retry, whatever the driver said.
     Known corruption is its own 503: before the request was recorded nothing was requested; after it, unknown."""
