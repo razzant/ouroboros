@@ -929,7 +929,8 @@ def _handle_review_skill(
         if finished.get("error"):
             return str(finished["error"])
         markdown = render_skill_review_block(
-            finished, attempt_idx=_review_attempt_index(binding.state_drive_root, skill_name, str(finished.get("content_hash") or "")))
+            finished, attempt_idx=_review_attempt_index(binding.state_drive_root, skill_name, str(finished.get("content_hash") or "")),
+            ledger=binding.state_drive_root)
         return markdown + (
             f"\n\nReviewer hash: {finished['reviewed_content_hash']}; author hash: {finished['content_hash']}."
             f"\n{finished['review_gate']['summary']} Dependencies: {finished['deps_status']} {finished['deps_error']}"
@@ -970,7 +971,8 @@ def _handle_review_skill(
 
         ref = {key: payload[key] for key in ("record_id", "job_id", "content_hash")}
         return read_skill_review(ctx, skill_name, ref, binding=binding, rejoin=True)
-    markdown = render_skill_review_block(payload, attempt_idx=_review_attempt_index(drive_root, skill_name, content_hash))
+    markdown = render_skill_review_block(payload, attempt_idx=_review_attempt_index(drive_root, skill_name, content_hash),
+                                         ledger=drive_root)
     # The rendered block above already contains every finding (items x reviewers, full reasons, fix
     # suggestions) — that is what the agent needs; forensic records stay on disk in review.json and the
     # review ledger (Skills page + on-demand reads).

@@ -315,6 +315,7 @@ def test_overload_stops_bounded_allocator_with_largest_member(tmp_path, owned, s
     assert "overload_stop: machine under its reserve" in diagnostic
     assert f"largest pid={child[0]}" in diagnostic
     assert "tree_rss=" in diagnostic and "floor=67108864" in diagnostic
+    assert container.peak_rss_bytes > 67108864  # the largest sample stays with the container
     assert container.reap() == diagnostic, "repeated cleanup must not erase an overload stop"
     _until(lambda: not _live(child))  # Windows ends Job members asynchronously
     assert _live(sentinel)

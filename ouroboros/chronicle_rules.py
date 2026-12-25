@@ -278,8 +278,8 @@ class RecordRules:
         ids = [str(mapping(ref).get("id")) for ref in (*held, *cite)]
         if len(set(ids)) != len(ids):
             return refuse("invalid", "over.tellings and cite name distinct records: one is stood over or cited, not both")
-        if not (rooms or held or cite):
-            return refuse("invalid", "a telling stands over rows or records, or cites the records it stands beside")
+        if not (rooms or held or cite or mapping(mapping(record.get("metadata")).get("told")).get("open")):
+            return refuse("invalid", "a telling stands over rows or records, or beside what it cites or leaves open")
         if any(not isinstance(over.get(key, {}), dict) for key in ("left", "through_gist", "scope")):
             return refuse("invalid", "over.left (what was left where it stood, and why), over.through_gist (the works "
                           "taken through their own gist) and over.scope (the conversations stood over) are objects")

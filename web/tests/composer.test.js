@@ -651,11 +651,12 @@ test('a Reply to a letter\'s part names the choice: the work that wrote it is no
     } finally { r.close(); }
 });
 
-test('a literal path replying to a letter\'s part still names the choice; one quoting a plain bubble reads its slash as before', async () => {
+test('a path is words: it names the choice alone, replying to a letter\'s part and quoting a plain bubble', async () => {
     const path = '/tmp/report.txt', wire = { row_address: LETTER_PART.row_address, letter_part: 'letter' };
     for (const [staged, reply_to, token, face, after] of [
+        [null, undefined, 'token-sol', ['New task', 'New task...'], ['Send', 'Message Ouroboros...']],
         [LETTER_PART, wire, 'token-sol', ['Send', 'Reply or new task...'], ['Send', 'Message Ouroboros...']],
-        [PLAIN_ROW, PLAIN_ROW.address, undefined, ['Send', 'Message Ouroboros...'], ['New task', 'New task...']],
+        [PLAIN_ROW, PLAIN_ROW.address, 'token-sol', ['Send', 'Reply or new task...'], ['Send', 'Message Ouroboros...']],
     ]) {
         const r = modelRoom({ staged });
         try {
@@ -681,16 +682,12 @@ test('a command refused before saving a letter Reply leaves the model pick for t
         await tick(); await tick();
         r.press('/status');
         await tick();
-        assert.equal(r.frames[0].new_work, 'token-sol');
-        const refused = id => r.fire('chat', { type: 'chat', role: 'system', system_type: 'initialization_notice',
-            chat_id: 7, client_message_id: id, reason_code: 'peer_letter_reply_command',
+        assert.deepEqual([r.frames[0].new_work, r.send.textContent], [undefined, 'New task'], 'a command names no pick');
+        r.fire('chat', { type: 'chat', role: 'system', system_type: 'initialization_notice',
+            chat_id: 7, client_message_id: 'cm-1', reason_code: 'peer_letter_reply_command',
             content: 'Commands cannot reply to a letter part. Clear the quote to send the command.' });
-        refused('different-message');
-        assert.equal(r.send.textContent, 'Send');
-        refused('cm-1');  // The mock transport returns the id in its receipt, separately from the sent frame.
-        await tick();
+        await tick();  // The mock transport returns the id in its receipt, separately from the sent frame.
         assert.deepEqual(r.actions(1), ['Send again', 'Send as new', 'Discard']);
-        assert.equal(r.send.textContent, 'New task');
         r.press('Make the report.');
         await tick();
         assert.equal(r.frames[1].new_work, 'token-sol');

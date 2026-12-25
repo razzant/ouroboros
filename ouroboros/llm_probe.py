@@ -685,7 +685,7 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.utils import utc_now_iso
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, provider_for_model
-    from ouroboros.transport_custody import is_loopback_base_url
+    from ouroboros.loopback_http import is_loopback_base_url
     try:
         if use_local:
             from ouroboros.server_window import owned_local_server_ready

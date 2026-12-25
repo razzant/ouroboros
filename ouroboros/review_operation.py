@@ -74,8 +74,8 @@ _CLOSED_DETACHED: Dict[str, str] = {}
 
 
 def controller_identity() -> Dict[str, Any]:
-    """This process as a review controller: pid, birth (the ps spelling every release
-    reads), validated ``kernel_birth`` (``process_identity``) and custody session."""
+    """This process as a review controller: pid, birth, validated ``kernel_birth``
+    (``process_identity``) and custody session."""
     from ouroboros.platform_layer import process_start_time
     from ouroboros.process_custody import current_custody_session_id
     from ouroboros.process_identity import process_kernel_birth
@@ -975,7 +975,7 @@ def recover_review_producer(root: Any, request: Any, slot: Any, row: dict, *, ra
         message = payload.get("message")
         actor.raw_text = str(message.get("content") or "") if isinstance(message, dict) else ""
         actor.usage = recovered_producer_usage(payload, invocation)
-        from ouroboros.review_seat_outcome import unvoted_output  # the masked words of a seat that voted nothing, as read
+        from ouroboros.review_seat_outcome import unvoted_output  # the masked words of its own a seat shows, as read
         unvoted_output(actor, message if isinstance(message, dict) else {})
         actor.prompt_ref = prompt_ref or None
         actor.response_ref = {**refs, "redaction": manifest["redaction"]} if "redaction" in manifest else refs

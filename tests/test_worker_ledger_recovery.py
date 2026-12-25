@@ -30,11 +30,21 @@ def test_worker_registration_and_restart_reaping(tmp_path, monkeypatch, same_ses
         monkeypatch.setattr(custody, "_SESSION_ID", "next-generation")
     monkeypatch.setattr(custody, "pid_is_alive", lambda pid: True)
     monkeypatch.setattr(custody, "pid_is_zombie", lambda pid: False)
-    monkeypatch.setattr(custody, "_fingerprint_matches", lambda row: matches)
     killed = []
+    monkeypatch.setattr(custody, "_fingerprint_matches", lambda row, **_: matches and not killed)
     monkeypatch.setattr(custody, "kill_process_group_id", lambda pid, **kw: killed.append(pid))
     reaped = custody.reap_orphaned_processes(tmp_path)
     assert reaped == killed == ([111] if matches and not same_session else [])
+
+
+def test_a_worker_recorded_before_its_own_session_names_no_group(tmp_path, monkeypatch):
+    """The child calls ``setsid`` itself, a moment after its start: until then its group is the server's."""
+    slot = workers.Worker(wid=0, proc=SimpleNamespace(pid=111, is_alive=lambda: True), in_q=None)
+    monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(workers, "WORKERS", {0: slot})
+    monkeypatch.setattr(custody, "process_group_id", lambda pid: 42)
+    worker_pool_lifecycle._record_worker_processes()
+    assert [row["pgid"] for row in custody._read_ledger(tmp_path)] == [0]
 
 
 def test_corrupt_worker_ledger_never_proves_empty_ownership(tmp_path):

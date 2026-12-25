@@ -1,0 +1,70 @@
+{
+  "answers": {
+    "/api/ui/contributions": {
+      "contributions": [
+        {
+          "key": "browser_speech:stt",
+          "skill": "browser_speech",
+          "skill_label": "Browser speech",
+          "label": "Browser speech",
+          "provides": "stt",
+          "runtime": "server",
+          "route_url": "/api/extensions/browser_speech/stt",
+          "formats": ["audio/webm", "audio/mp4"],
+          "destination": "host",
+          "revision": "1"
+        },
+        {
+          "key": "device_voice:tts",
+          "skill": "device_voice",
+          "skill_label": "Device voice",
+          "label": "This device",
+          "provides": "tts",
+          "runtime": "client",
+          "destination": "device",
+          "revision": "1"
+        },
+        {
+          "key": "live_conversation:call",
+          "skill": "live_conversation",
+          "skill_label": "Calls (beta)",
+          "label": "Live Conversation",
+          "kind": "live_conversation",
+          "provides": "conversation",
+          "placement": "providers",
+          "revision": "1"
+        }
+      ],
+      "offers": {},
+      "preferences": {"voice": {"stt": "browser_speech:stt", "tts": "device_voice:tts", "tts_voice": "samantha"}},
+      "voice": {},
+      "icons": [],
+      "problems": {}
+    }
+  },
+  "screens": {
+    "appearance": {
+      "devices": ["desk"],
+      "state": {
+        "bg_consciousness_state": {
+          "enabled": true,
+          "level": "act",
+          "status": "waiting",
+          "detail": "Waiting",
+          "position": "Also on its own and in places",
+          "position_short": "Also on its own"
+        },
+        "accounting": {"available": true}
+      },
+      "do": [
+        [
+          "run",
+          "() => {\n  // the program's own window, where the size of the interface has a slider\n  const size = { supported: true, min: 75, max: 150, percent: 100 };\n  window.pywebview = { api: { shell_info: async () => ({ version: \"{version}\", interface_size: size }), set_interface_size: async (percent) => ({ ok: true, percent }) } };\n  dispatchEvent(new Event(\"pywebviewready\"));\n}"
+        ],
+        ["nav"],
+        ["tap", "[data-nav-page=\"settings\"]"],
+        ["tap", "#page-settings [data-settings-open=\"appearance\"]"]
+      ]
+    }
+  }
+}

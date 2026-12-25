@@ -11,6 +11,7 @@ ownership predicate conservatively reports a holder.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import pathlib
 import threading
@@ -44,6 +45,21 @@ def settlement_control_fields(row):
     return fields
 
 
+def without_stack(exc):
+    """The same refusal as a value to keep and raise again. The caught one holds its traceback, whose frames hold this
+    reader and every body it has read: a circle only a full collection opens, in a server a pass of bodies each time."""
+    try:
+        kept = copy.copy(exc)
+    except Exception:  # its class takes other arguments than it keeps
+        kept = type(exc).__new__(type(exc), *exc.args)
+        kept.__dict__.update(exc.__dict__)
+    if exc.__cause__ is not None:  # a busy store is told from damage by what lies under the error, named or not
+        kept.__cause__ = without_stack(exc.__cause__)
+    elif exc.__context__ is not None:
+        kept.__context__ = without_stack(exc.__context__)
+    return kept.with_traceback(None)
+
+
 class TaskOwnershipRead:
     def __init__(self, root, *, signed_result=None):
         self.root = pathlib.Path(root)
@@ -67,7 +83,7 @@ class TaskOwnershipRead:
         from supervisor import queue
 
         if task_id in self.errors:
-            raise self.errors[task_id]
+            raise without_stack(self.errors[task_id])
         if task_id in self.rows:
             state = self.recheck((task_id,))  # a drive move's: at its barrier
             if state == BUSY:  # unknown, not a change: the cause names the contention a sweep waits out
@@ -88,9 +104,9 @@ class TaskOwnershipRead:
                 from ouroboros.owner_pause import read_fence
                 read_fence(self.root, task_id)  # Preserve missing/quarantined fence authority.
         except Exception as exc:
-            self.errors[task_id] = exc
+            kept = self.errors[task_id] = without_stack(exc)
             if self.store_error is None and isinstance(exc, StoreError):
-                self.store_error = exc
+                self.store_error = kept
             raise
         self.stamps[task_id] = stamp
         return self.rows[task_id]
@@ -118,7 +134,7 @@ class TaskOwnershipRead:
                 return UNCHANGED if all(self.stamps[tid] == self._stamp(tid) for tid in task_ids) else CHANGED
         except StoreError as exc:
             if self.store_error is None:
-                self.store_error = exc
+                self.store_error = without_stack(exc)
             if isinstance(exc, StoreBusy):
                 return BUSY
             raise

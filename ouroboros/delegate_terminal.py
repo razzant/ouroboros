@@ -960,7 +960,7 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
     """
     from supervisor.events_task_done import _refresh_terminal_task_cost
     from supervisor.queue import task_has_live_ownership
-    from supervisor.task_ownership import TaskOwnershipRead
+    from supervisor.task_ownership import TaskOwnershipRead, without_stack
 
     try:
         with store.open_store(root, write=False) as txn:
@@ -970,7 +970,7 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
         ownership = TaskOwnershipRead(root)
         owned = task_has_live_ownership(tid, ownership=ownership)
         if report_store_failure and ownership.store_error is not None:
-            raise ownership.store_error
+            raise without_stack(ownership.store_error)
         if owned:
             return
         failures = [] if report_store_failure else None

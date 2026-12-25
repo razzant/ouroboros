@@ -326,7 +326,7 @@ def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any
     write_text_atomic(path, json_dumps_utf8(payload, ensure_ascii=False, indent=2) + "\n")
     _keep_preflight_head(drive_root, *_places_head(drive_root, payload, previous))  # first: a rotation never archives the seed
     _rotate_index_if_needed(drive_root)
-    append_jsonl(index_path(drive_root), index_row(drive_root, payload))
+    append_jsonl(index_path(drive_root), index_row(drive_root, payload), ensure_record_boundary=True)
 
 
 def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:
@@ -524,10 +524,12 @@ def newest_rotation_ts(drive_root: Any, gap_reasons: set[str] | None = None) -> 
 
 
 def _index_rows(drive_root: Any, *, task_id: str = "", surface: str = "", limit: Optional[int] = None,
-                hot_only: bool = False, exact_task: bool = False, gap_reasons: set[str] | None = None) -> List[Dict[str, Any]]:
-    seen: Dict[str, int] = {}
-    out: List[Dict[str, Any]] = []
-    for path in [index_path(drive_root)] + ([] if hot_only else [*reversed(_index_segments(drive_root, gap_reasons))]):
+                hot_only: bool = False, exact_task: bool = False, gap_reasons: set[str] | None = None, segments: Any = None) -> List[Dict[str, Any]]:
+    def paths():  # the archive is listed once the hot index was read: a rotation in between repeats a row, never hides one
+        yield index_path(drive_root)
+        yield from () if hot_only else reversed(_index_segments(drive_root, gap_reasons)) if segments is None else segments
+    seen, out = {}, []
+    for path in paths():
         rows: List[Dict[str, Any]] = []
         try:  # with ``gap_reasons`` an unreadable segment is its reason beside the rows read (in it too), else the caller's
             rows.extend(iter_jsonl_objects(path, gap_reasons=gap_reasons))
@@ -561,20 +563,18 @@ def task_record_page(drive_root: Any, task_id: str, *, offset: int = 0, limit: i
 
 
 def recent_records(drive_root: Any, task_id: str = "", limit: int = 20, *, hot_only: bool = False, surface: str = "",
-                   gap_reasons: set[str] | None = None, exact_task: bool = False) -> List[Dict[str, Any]]:
+                   gap_reasons: set[str] | None = None) -> List[Dict[str, Any]]:
     """Newest-first index rows (junction for context assembly): the hot index, then archived segments newest-first,
-    one row per record at its highest revision. ``task_id`` matches the record's task OR root task (``exact_task``:
-    its own task alone, filtered before ``limit``); empty matches all; ``surface`` keeps one surface's records.
-    ``hot_only`` reads the bounded hot index alone (``INDEX_MAX_BYTES``) and leaves archived segments unopened.
-    If supplied, ``gap_reasons`` collects parse gaps from the segments actually read."""
+    one row per record at its highest revision. ``task_id`` matches the record's task OR root task (one task's own, whole:
+    ``review_history.task_rows``); empty matches all; ``surface`` keeps one surface's records. ``hot_only`` reads the
+    bounded hot index alone (``INDEX_MAX_BYTES``). ``gap_reasons`` collects parse gaps from the segments actually read."""
     return _index_rows(drive_root, task_id=task_id, surface=surface, limit=max(1, int(limit)),
-                       hot_only=hot_only, exact_task=exact_task, gap_reasons=gap_reasons)
+                       hot_only=hot_only, gap_reasons=gap_reasons)
 
 
 def surface_records(drive_root: Any, surface: str) -> List[Dict[str, Any]]:
-    """Every index row of one surface, newest first, one per record at its highest revision: the whole index
-    (hot and archived) in ONE read. A reader that answers many lookups memoizes the result under
-    ``index_stamp`` instead of reading the index once per lookup."""
+    """Every index row of one surface, newest first, one per record at its highest revision: the whole index in ONE
+    read, which a reader of many lookups memoizes under ``index_stamp``."""
     return _index_rows(drive_root, surface=str(surface or ""))
 
 
@@ -942,7 +942,7 @@ def typed_critical_items(listed: Any) -> List[Dict[str, Any]]:
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     """One answer onto its seat; ``_apply_execution`` always follows with what ran, its model and cost kind."""
     from ouroboros.helper_receipt import service_gap_fact  # a start's failed preparation: kept past an outcome-less end
-    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
+    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts, unvoted_words
     from ouroboros.review_session_usage import incomplete_review_cash
 
     outcome = raw.get("outcome") or {}
@@ -980,7 +980,7 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
                 parts_answered=[p for p in seat["parts"] if seat["answers"][p]["status"] == ANSWER_RESPONDED],
                 usd=None if (incomplete := incomplete_review_cash(usage)) else raw.get("cost_usd"),
                 cost_kind="unknown" if incomplete else "",  # reset on every new answer
-                raw_text=str(raw.get("raw_text") or (raw.get("error") if not answered else "") or ""),
+                raw_text=str(raw.get("raw_text") or unvoted_words(usage) or (raw.get("error") if not answered else "") or ""),
                 critical_count=sum(int(seat["answers"][p].get("critical") or 0) for p in seat["parts"]),
                 operation_state=str(raw.get("operation_state") or ("settled" if answered else status)))
     # Only this answer says these: a legacy terminal keeps no earlier pending interpretation, a settling answer no pending timeout's
@@ -1082,9 +1082,9 @@ def _retain_wave_sources(drive_root: Any, task_id: str, record_id: str, rows: Li
 
 def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict, *, retain=True) -> None:
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
-    if retain and seat.get("raw_text"):
+    if retain and (seat.get("raw_text") or seat.get("status") == "parse_failure"):  # an empty answer keeps an empty source
         pending = seat_open(seat)
-        role = "pending" if pending else "response" if seat.get("status") in ANSWERED_STATUSES else "failure"
+        role = "pending" if pending else "response" if seat.get("status") in {*ANSWERED_STATUSES, "parse_failure"} else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(
             drive_root, task_id, record_id=record_id, seat_id=seat["seat_id"], role=role,
             part=",".join(seat["parts"]), text=seat["raw_text"]))

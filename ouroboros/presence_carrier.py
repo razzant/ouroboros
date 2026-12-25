@@ -562,7 +562,7 @@ def unstarted_stop_waiter(turn_id: str, awaiting: dict[str, Any]) -> Callable[[]
     return answer
 
 
-def settle_ended_turn(turn_id: str) -> bool:
+def settle_ended_turn(turn_id: str, *, answered: bool = False) -> bool:
     """The server published this turn's terminal and released its row (``task_done``): a Host waiter still live
     heard nothing from the carrier (a Stop's kill, a crash, a pool stop never send ``presence_turn_settled``).
 
@@ -570,10 +570,11 @@ def settle_ended_turn(turn_id: str) -> bool:
     dead execution, and the transport's resend reads the turn's durable row (a replay, or the retained refusal).
     A settlement the carrier sent before it ended rides the same control lane ahead of this terminal and
     already retired the execution, so it is never overwritten. Called after the row left RUNNING, so a resend
-    admits a fresh row. Never raises."""
+    admits a fresh row. ``answered``: only one whose waiter has its answer (a park gives it and keeps the place for
+    the carrier's end); an answer still on its way is never overtaken. Never raises."""
     try:
         registry, execution = _find_execution(str(turn_id or ""))
-        if execution is None or registry is None:
+        if execution is None or registry is None or answered and not execution.result.done():
             return False
         registry.settle_from_frame(execution, error=PresenceTurnInterrupted(
             f"presence turn {turn_id} ended in its carrier without a settlement; resend the same event"))
@@ -745,6 +746,14 @@ def owner_resume_lift(task: dict[str, Any], drive_root: Any) -> dict[str, Any]:
         return {"ok": False, "error": "grant_not_recorded", "detail": str(exc)[:200]}
     lift_allowance(task, lift)
     return {}
+
+
+def allowance_lift_line(ctx: Any) -> str:
+    """What a return says of the owner's own Resume that took this turn off its producer allowance; "" while none did (#2566)."""
+    lift = (getattr(ctx, "task_metadata", None) or {}).get("producer_allowance_lifted")
+    return (f"\nThe owner's own Resume moved this turn off its ${float(lift.get('ceiling_usd') or 0):.2f} "
+            "producer allowance: it runs on the ordinary project budget now. Its tree cap, the shared Total "
+            "budget and its deadline still bind, and the spend so far still counts.") if isinstance(lift, Mapping) else ""
 
 
 def lift_live_allowance(ctx: Any, lift: Any) -> None:
@@ -1125,11 +1134,7 @@ class _SavedCarrier:
                 messages.append({"role": "assistant", "content": ready.full_text})
                 unsent = "\nYour answer above stood ready when the application stopped. It was not sent."
         note = reentry_note(self.binding, ctx, parked_by=self.parked_by, observation=observation) + unsent
-        lift = (getattr(ctx, "task_metadata", None) or {}).get("producer_allowance_lifted")
-        if isinstance(lift, Mapping):  # said, not implied (#2566)
-            note += (f"\nThe owner's own Resume moved this turn off its ${float(lift.get('ceiling_usd') or 0):.2f} "
-                     "producer allowance: it runs on the ordinary project budget now. Its tree cap, the shared Total "
-                     "budget and its deadline still bind, and the spend so far still counts.")
+        note += allowance_lift_line(ctx)
         messages.append({"role": "user", "content": note})
         record_reentry_contribution(ctx, messages[-1], observation)
         self.binding.restored = False

@@ -1376,8 +1376,8 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
                         or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):
         return lapse_round_refusal(ctx, cost)  # neither an expended timeout repeat nor a host veto admits image/size retries
-    from ouroboros.vision_routing import retry_refused_image_round  # the capture is read right after the send
-    retried = None if msg is not None else retry_refused_image_round(ctx, _loop().last_physical_attempt_capture())
+    from ouroboros.vision_routing import settle_round_images  # the capture is read right after the send
+    retried = settle_round_images(ctx, msg, _loop().last_physical_attempt_capture())
     if retried is not None:
         msg, retry_cost = retried
         cost = float(cost or 0.0) + float(retry_cost or 0.0)
@@ -1592,7 +1592,7 @@ def _apply_refusal_step(ctx: _RoundModelCallContext, step: str, fit: Any, target
     deficit = fit.measurement.capacity_deficit_tokens
     excess, asked = ((max(0, target - slack), min(slack, target)) if target else (deficit, slack) if deficit
                      else (WHOLE_CATEGORY, 0) if step == "memory_rest" else (0, slack or WHOLE_CATEGORY))
-    order = {"telling_floor": True} if step == "floor" and target is not None else {}
+    order = {"telling_floor": True} if step == "floor" and target is not None else {"last_forms": True} if step == "memory_rest" and excess < WHOLE_CATEGORY else {}
     if step == "floor" and (getattr(ctx, "refusal_policy", None) or {}).get("tellings_only"):
         order = {"tellings_only": True}
     if target:  # the refusal measured this rest on its request, whose line then bounds the retry beside any window

@@ -347,7 +347,7 @@ def test_a_failed_terminal_file_preparation_stamps_the_artifact_axis_with_its_bu
 def test_effective_result_preserves_workspace_patch_kind_with_child_drive(tmp_path, monkeypatch):
     from pathlib import Path
     from ouroboros.artifacts import copy_file_to_task_artifacts
-    from ouroboros.cli import _patch_from_result
+    from ouroboros.cli import _patch_bytes_from_result
     from ouroboros.task_results import STATUS_COMPLETED
     from ouroboros.task_status import load_effective_task_result
 
@@ -402,8 +402,8 @@ def test_effective_result_preserves_workspace_patch_kind_with_child_drive(tmp_pa
     with task_file_client(parent) as http:
         client, _ = use_cli_http(monkeypatch, http)
         public = http.get(f"/api/tasks/{task_id}").json()
-        expected_patch = Path(patch_artifacts[0]["path"]).read_bytes().decode("utf-8")
-        assert _patch_from_result(client, task_id, public, strict=True) == expected_patch
+        expected_patch = Path(patch_artifacts[0]["path"]).read_bytes()
+        assert _patch_bytes_from_result(client, task_id, public, strict=True) == expected_patch
 
 
 

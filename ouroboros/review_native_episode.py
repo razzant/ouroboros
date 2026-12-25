@@ -51,6 +51,7 @@ from ouroboros._usage_response import usage_reply_unfinished, usage_reply_usabil
 from ouroboros.review_dispatch import bind_api_review_paid_stamp, invoke_late_review_paid_stamp
 from ouroboros.review_verdict_extraction import canonicalize_session_verdict
 from ouroboros.review_native_images import NativeReviewImages, staged_image_registry
+from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.triad_review import request_output_shape
 from ouroboros.delegate_custody_usage import observe_failed_review_send
 from ouroboros.usage_accounting import (
@@ -1202,10 +1203,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         # thread's own bookkeeping over the transcript, not a
                         # call that can wedge on anything outside it.
                         from ouroboros.tools.compact_context import _compact_context
-                        if not args.get("inspect") and args.get("working_note") is None:
+                        if not args.get("inspect") and args.get("working_note") is None and not args.get("restore_unit_refs"):
                             result = _FOCUS_GUIDANCE
                         else:
-                            unsupported = [key for key in ("schema_names", "review_notes", "review_transfers")
+                            unsupported = [key for key in ("schema_names", "review_notes", "review_transfers", "view_address")
                                            if key in args and args[key] is not None]
                             supported = {key: value for key, value in args.items() if key not in unsupported}
                             result = _compact_context(self._inspection_ctx, **supported)
@@ -1508,6 +1509,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             deadline_at=getattr(self.assignment.request, "deadline_at", "") or "",
             transport_timeout_sec=getattr(self.assignment.slot, "transport_timeout_sec", None),
             shape=request_output_shape(self.assignment.request),
+            parts=tuple(contract_parts(self.assignment.request, self.assignment.slot)),
+            severity_policy=(self.assignment.request.policy or {}).get("severity_policy"),
         )
         usage = dict(self._episode_usage)
         deltas: List[Dict[str, Any]] = list(self._episode_deltas)

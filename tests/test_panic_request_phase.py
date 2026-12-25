@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import os
+import signal
 import sys
 import threading
 import time
@@ -62,17 +64,13 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
         return result
 
     def persist_after_requests(_root):
-        expected = {procs[1].pid} if platform.IS_MACOS else {p.pid for p in procs}
         deadline = time.monotonic() + 2  # written from acceptance, beside the requests: they never wait for it (#5015)
         while {p.pid for p in procs} - {r["pid"] for r in receipt_calls} and time.monotonic() < deadline:
-            time.sleep(0.01)  # every receipt comes on its own thread, the macOS refusal too
-        assert {r["pid"] for r in receipt_calls if r["requested"]} == expected
-        if platform.IS_MACOS:
-            assert any(r["pid"] == procs[0].pid and not r["requested"] for r in receipt_calls)
+            time.sleep(0.01)  # every receipt comes on its own thread
+        assert {r["pid"] for r in receipt_calls if r["requested"]} == {p.pid for p in procs}
         assert manager._lock.locked() and model._lock.locked()
         for proc in procs:
-            if proc.pid in expected:
-                assert proc.wait(timeout=2) is not None
+            assert proc.wait(timeout=2) is not None
 
     def save_input(root):  # the publication swallows a write's failure: its future brings it to this thread
         write = pool.submit(persist_after_requests, root)
@@ -90,7 +88,7 @@ def test_public_panic_requests_attached_and_local_children_before_blocked_settle
         started = time.monotonic()
         with caplog.at_level(logging.CRITICAL):
             future = pool.submit(server_control.execute_panic_stop, SimpleNamespace(stop=lambda: None),
-                                 lambda **_: None, data_dir=tmp_path, panic_exit_code=99,
+                                 data_dir=tmp_path, panic_exit_code=99,
                                  log=logging.getLogger("panic-request-test"))
             with pytest.raises(SystemExit) as exited:
                 future.result(timeout=3)
@@ -137,13 +135,7 @@ def test_attached_request_uses_pinned_identity_without_rereading_custody(
         manager._lock.acquire()
         try:
             receipts = manager.panic_stop(request_only=True)
-            assert receipts[0]["pid"] == proc.pid
-            if platform.IS_MACOS:
-                assert not receipts[0]["requested"] and "signalable identity" in receipts[0]["error"]
-                assert proc.poll() is None
-                platform.request_process_tree_kill(proc)  # ordinary owned child remains signalable
-            else:
-                assert receipts[0]["requested"]
+            assert receipts[0]["pid"] == proc.pid and receipts[0]["requested"], receipts
             assert proc.wait(timeout=2) is not None
         finally:
             manager._lock.release()
@@ -197,21 +189,31 @@ def test_windows_job_refusal_still_requests_exact_handle_without_taskkill(monkey
     assert receipt == {"pid": 123, "requested": True, "scope": "process", "error": "Job termination unconfirmed"}
 
 
-@pytest.mark.skipif(not platform.IS_MACOS, reason="native Darwin exit watch")
-def test_darwin_exit_watch_refusal_stays_invalid_after_repeated_requests(tmp_path):
-    proc = _child(tmp_path, "watch-test")
+@pytest.mark.skipif(not platform.IS_MACOS, reason="other platforms hold a handle that signals")
+@pytest.mark.parametrize("holder", ["the captured process", "another process", "nobody"])
+def test_a_captured_darwin_target_is_ended_by_its_birth(tmp_path, holder):
+    """No handle signals there, so the request reads the captured birth again: Panic's first request reaches an engine
+    an earlier server started; whatever took its PID since is left alone, and a target that ended stays refused."""
+    proc = _child(tmp_path, "birth-test")
     target = platform.capture_process_stop_target(proc.pid)
     try:
-        proc.kill()
-        proc.wait(timeout=2)
-        first = platform.request_process_tree_kill(target)
-        assert not first["requested"] and target["handle"].closed
-        second = platform.request_process_tree_kill(target)
-        assert not second["requested"]
+        if holder == "another process":
+            target["birth"] = platform.process_start_time(os.getpid())
+        elif holder == "nobody":
+            proc.kill()
+            proc.wait(timeout=10)
+            with pytest.raises(ProcessLookupError):
+                platform.capture_process_stop_target(proc.pid)
+        for _again in range(2):
+            receipt = platform.request_process_tree_kill(target)
+            assert receipt["requested"] is (holder == "the captured process"), receipt
+            if receipt["requested"]:
+                assert proc.wait(timeout=10) == -signal.SIGKILL
+                holder = "nobody"
+        assert (proc.poll() is None) is (holder == "another process")
     finally:
         platform.request_process_tree_kill(proc)
         proc.wait(timeout=5)
-        target["handle"].close()
 
 
 def test_failed_panic_control_write_is_reported_after_independent_steps(monkeypatch, tmp_path):
@@ -232,12 +234,7 @@ def test_panic_settlement_does_not_request_a_successor_daemon(tmp_path, monkeypa
     successor = None
     try:
         manager.ensure_running()
-        receipt = manager.panic_stop(request_only=True)[0]
-        if platform.IS_MACOS:
-            assert not receipt["requested"]
-            platform.request_process_tree_kill(original)
-        else:
-            assert receipt["requested"]
+        assert manager.panic_stop(request_only=True)[0]["requested"]
         original.wait(timeout=2)
         successor = _child(tmp_path, daemon.CUSTODY_PURPOSE)
         monkeypatch.setattr(manager, "_classify_liveness", lambda **_: (object(), "running", ""))

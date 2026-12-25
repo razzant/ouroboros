@@ -9,12 +9,9 @@ import contextlib
 import contextvars
 from dataclasses import dataclass
 import hashlib
-import ipaddress
 import json
 import logging
-import socket
 from typing import Any, Dict, Mapping
-from urllib.parse import urlsplit
 
 from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF, is_public_openrouter_api
 from ouroboros.zai_chat import captured_interrupted_batch_end, private_batch_diagnostic
@@ -209,42 +206,6 @@ class YieldedToOwnerTurn(RuntimeError):
 def is_processing_refusal(error: Any) -> bool:
     """Only the tier retry may handle these refusals, and only with proof of no work."""
     return isinstance(error, ProcessingNotStarted) or getattr(error, "processing_refusal_conflict", False)
-
-
-def is_loopback_base_url(base_url: Any) -> bool:
-    """True when the configured route targets this very host.
-
-    A loopback OPENAI_COMPATIBLE_BASE_URL (the documented Ollama / LM Studio /
-    vLLM setups) is a LOCAL server even though its provider name is not
-    "local": its connect failure means that server is down, not that the
-    network egress is — so such routes must never classify as a remote
-    transport outage worth waiting out. Loopback is
-    the whole class: ``localhost`` by name (one trailing dot tolerated, as the
-    resolver does), every 127.0.0.0/8 address in every form ``inet_aton``
-    accepts — the dotted quad, the ``127.1`` / ``127.0.1`` shorthands, decimal
-    ``2130706433``, hex ``0x7f000001``, octal ``0177.0.0.1`` — ``::1`` and the
-    IPv4-mapped IPv6 form; any other name stays remote.
-    """
-    text = str(base_url or "").strip()
-    if not text:
-        return False
-    try:
-        host = (urlsplit(text).hostname or "").lower()  # IPv6 brackets already stripped
-    except ValueError:
-        return False
-    host = host.removesuffix(".")
-    if host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)  # exact dotted quad, IPv6, IPv4-mapped
-    except ValueError:
-        try:
-            # The OS accepts every inet_aton spelling for a local server's URL; so must the class.
-            address = ipaddress.IPv4Address(socket.inet_aton(host))
-        except (OSError, ValueError):
-            return False
-    mapped = getattr(address, "ipv4_mapped", None)
-    return bool(address.is_loopback or (mapped is not None and mapped.is_loopback))
 
 
 def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:

@@ -195,6 +195,70 @@ def test_legacy_selection_is_read_only_then_maintenance_and_old_writer_rederive(
         assert txn.row("task-00", "list_stable") == 0
 
 
+def test_ended_children_do_not_make_every_filtered_list_read_their_bodies(tmp_path, monkeypatch):
+    """Every ended child names the drive it worked in. Held uncertain for that, all of them were read whole by any list
+    with a status: 23,000 rows and 11 GB for "what is running", and the server grew to 67 GB."""
+    from ouroboros import maintenance
+
+    root, drives = tmp_path / "root", tmp_path / "drives"
+    for index in range(20):
+        tid, drive = f"child-{index:02}", drives / f"child-{index:02}"
+        row = {"status": "completed", "ts": f"2026-01-{index + 1:02}", "result": "host's answer", "task_attempt": 1}
+        seed_result(drive, tid, {**row, "status": "failed", "ts": "2026-02-01"})  # what a drive says later moves nothing
+        seed_result(root, tid, {**row, "child_drive_root": str(drive)})
+    seed_result(root, "live", {"status": "running", "ts": "2026-01-01"})
+    seed_result(root, "saving", {"status": "completed", "ts": "2026-01-01", "artifact_status": "pending",
+                                 "workspace_root": str(tmp_path / "workspace"), "child_drive_root": str(drives / "child-00")})
+
+    def reads_of(client, reads, query):
+        reads.clear()
+        rows = client.get(f"/api/tasks?{query}").json()["tasks"]
+        return [(row["task_id"], row["status"]) for row in rows], {tid for tid, _size in reads}
+
+    def expect_only_the_page():
+        with client_for(root) as client, observed_bodies(root, monkeypatch) as reads:
+            rows, read = reads_of(client, reads, "status=running&limit=0")
+            assert sorted(rows) == [("live", "running"), ("saving", "running")] and read == {"live", "saving"}
+            rows, read = reads_of(client, reads, "status=completed&limit=2")
+            assert rows == [("child-19", "completed"), ("child-18", "completed")]
+            assert read == {"child-19", "child-18", "live", "saving"}
+            assert client.get("/api/tasks/child-19").json()["status"] == "completed", "the task's own page says the same"
+
+    expect_only_the_page()
+    # A store an earlier rule wrote: one pass of the maintenance child settles it, and rests.
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE tasks SET list_stable=0")
+    before = task_store.inventory(root)
+    monkeypatch.setattr(task_store, "_PAGE", 4)
+    with client_for(root) as client:  # until then a list still reads them all, four in memory at a time
+        assert [row["task_id"] for row in client.get("/api/tasks?status=completed&limit=6").json()["tasks"]] == [
+            f"child-{index}" for index in range(19, 13, -1)]
+        assert len(client.get("/api/tasks?status=completed&limit=0").json()["tasks"]) == 20
+    assert "list_order" in maintenance.due(root)
+    looks = iter([False])
+    monkeypatch.setattr(task_store, "_PAGE", 32)  # the pass takes a quarter: eight rows, "saving" among the first
+    assert task_store.settle_list_order(root, lambda: next(looks, True)) == {"state": "pending", "items": 7}
+    assert maintenance.run_job(root, "list_order") == {"state": "done", "items": 13}
+    assert task_store.inventory(root) == before and "list_order" not in maintenance.due(root)
+    expect_only_the_page()
+
+
+@pytest.mark.parametrize("attempt", [1, 2], ids=["the same attempt", "another attempt"])
+def test_a_drive_does_not_reopen_an_ended_row_for_a_workspace_only_it_names(tmp_path, attempt):
+    """The list answers from the row, the task's page from the row and its drive: they say the same."""
+    root, drive = tmp_path / "root", tmp_path / "drive"
+    row = {"status": "completed", "ts": "2026-01-01", "result": "answer", "task_attempt": 1}
+    place = {"workspace_root": str(tmp_path / "workspace"), "artifact_status": "pending"}
+    seed_result(drive, "child", {**row, "task_attempt": attempt, **place, "metadata": place})
+    seed_result(root, "child", {**row, "child_drive_root": str(drive)})
+    with store.open_store(root, write=False) as txn:
+        assert txn.row("child", "list_stable") == 1
+    with client_for(root) as client:
+        assert client.get("/api/tasks/child").json()["status"] == "completed"
+        assert [r["task_id"] for r in client.get("/api/tasks?status=completed&limit=5").json()["tasks"]] == ["child"]
+        assert client.get("/api/tasks?status=running&limit=5").json()["tasks"] == []
+
+
 def test_queue_only_and_unfiltered_keep_bounded_paths(tmp_path, monkeypatch):
     for index in range(20):
         seed_result(tmp_path, str(index), {"status": "completed", "ts": f"2026-01-{index + 1:02}"})

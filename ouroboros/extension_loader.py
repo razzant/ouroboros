@@ -38,7 +38,7 @@ from ouroboros.extension_ui_validation import (
     validate_settings_schema as _validate_settings_schema,  # noqa: F401
     validate_ui_render as _validate_ui_render,  # noqa: F401
 )
-from ouroboros.extension_isolated_deps import _isolated_python_site_dirs, async_isolated_site_dirs_scope, invalidate_import_caches, isolated_site_dirs_scope, is_skill_cache_path  # noqa: F401
+from ouroboros.extension_isolated_deps import expose_isolated_packages, invalidate_import_caches, one_handler
 from ouroboros.extension_child_catalog import (
     _out_of_process_handler_proxy,  # noqa: F401
     _stage_out_of_process_surfaces,
@@ -139,7 +139,6 @@ def _publish_out_of_process_registration(
     state_dir: pathlib.Path,
     settings_reader: Callable[[], Dict[str, Any]],
     granted_keys: Sequence[str],
-    dependency_site_dirs_enabled: bool,
     current_hash: str | None = None,
     expected_generation: str | None = None,
     plugin_api_generation: str = "",
@@ -198,7 +197,6 @@ def _publish_out_of_process_registration(
         companion_processes=list(getattr(skill.manifest, "companion_processes", []) or []),
         skill_dir=skill.skill_dir,
         runtime_skill_dir=skill.skill_dir,
-        dependency_site_dirs_enabled=dependency_site_dirs_enabled,
         plugin_api_generation=plugin_api_generation or negotiation.generation,
         loaded_skill=skill,
     ))
@@ -543,7 +541,6 @@ def ensure_companions_running(
                 state_dir=state_dir,
                 settings_reader=settings_reader,
                 granted_keys=list(grant_status.get("granted_keys") or []),
-                dependency_site_dirs_enabled=bool(auto_specs),
                 expected_generation=observed_generation, repo_path=resolved_repo_path,
             )
         except ExtensionStaleRecoveryError as exc:
@@ -711,7 +708,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
                     state_dir=state_dir,
                     settings_reader=settings_reader,
                     granted_keys=granted_core,
-                    dependency_site_dirs_enabled=bool(auto_specs),
                     current_hash=current_hash,
                     plugin_api_generation=negotiation.generation, repo_path=repo_path,
                     runtime_identity=runtime_identity,
@@ -743,7 +739,10 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             return f"skill {skill.name!r}: importlib could not build spec"
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_key] = module
-        with isolated_site_dirs_scope(skill.skill_dir, enabled=bool(auto_specs)):
+        if auto_specs and current_execution_mode() is ExecutionMode.OUT_OF_PROCESS:
+            # Never taken off again: only in the process of one call, where the host sent this skill above.
+            expose_isolated_packages(skill.skill_dir)
+        with one_handler(skill.skill_dir):
             spec.loader.exec_module(module)
             register = getattr(module, "register", None)
             if not callable(register):
@@ -765,7 +764,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
                 companion_processes=list(getattr(skill.manifest, "companion_processes", []) or []),
                 skill_dir=skill.skill_dir,
                 runtime_skill_dir=staged_import_root / "skill",
-                dependency_site_dirs_enabled=bool(auto_specs),
                 plugin_api_generation=negotiation.generation,
                 loaded_skill=skill,
             ))

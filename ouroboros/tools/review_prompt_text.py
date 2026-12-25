@@ -46,15 +46,6 @@ evidence requirements still apply.
 """
 
 
-# Both layers use the same behavioral countercheck; keep the exported core name.
-REPO_ANTI_PATTERN_LOCK_GUARD_CORE = REPO_ANTI_PATTERN_LOCK_GUARD
-
-
-def anti_pattern_lock_guard(layer: str = "body") -> str:
-    """The shared behavioral countercheck for either checklist layer."""
-    return REPO_ANTI_PATTERN_LOCK_GUARD if layer == "body" else REPO_ANTI_PATTERN_LOCK_GUARD_CORE
-
-
 _ANTI_THRASHING_RULE_VERDICT = (
     "The JSON `\"verdict\"` field is the **authoritative signal** — withdrawal notes in "
     "`\"reason\"` text are silently ignored by the system. If you verify a finding is "
@@ -134,10 +125,9 @@ def build_review_history_section(
 
 def author_questions_block(questions, *, note: str = "") -> str:
     """The author's own questions to the panel, numbered as asked — the ONE rendering
-    every surface uses (``review_change``'s wave, the public brief builder, the
-    system review's task), so a brief rebuilt outside the gate reads as the brief
-    the seat was sent. The questions are passed verbatim (``review_change``'s
-    contract); blank entries are dropped. ``note`` qualifies the heading (the system
+    every surface uses (``review_change``'s wave, the system review's task). The
+    questions are passed verbatim (``review_change``'s contract); blank entries are
+    dropped. ``note`` qualifies the heading (the system
     review asks them after its own questionnaire). ``""`` without questions."""
     asked = [str(question) for question in (questions or ()) if str(question or "").strip()]
     if not asked:

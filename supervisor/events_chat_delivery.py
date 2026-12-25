@@ -489,7 +489,7 @@ def _terminal_send_allowed(ctx, key, event, pending, *, fenced, first_fence, lin
                                                      pending.get("registered_at") or event.get("ts"))
             if live_notice_superseded(key[0], event, born_at=born):
                 return False  # the volatile handoff still owes the entire bundle's dispositions
-    except (StoreError, ValueError):
+    except (StoreError, ValueError, OSError):  # OSError: the registry of deliveries was not read
         if not fenced:
             # A fresh, even insured Stop has not entered the sender. Don't age it as a lost replay.
             if progress_delivery.is_first_original(event, pending):

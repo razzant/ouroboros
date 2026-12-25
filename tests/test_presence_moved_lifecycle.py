@@ -154,9 +154,14 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     dispatch_event(early, sup)
     assert sent == [(project_chat, "Before the park", tid)]
     assert not execution.initial.done() and not execution.result.done() and tid in workers.RUNNING
+    assert presence_carrier.settle_ended_turn(tid, answered=True) is False  # an answer on its way is not overtaken
 
     [(park, *_)] = bus.drain(1)
     assert park["type"] == "budget_pause" and park["task_id"] == tid and "worker_id" not in park
+    row = workers.RUNNING[tid]
+    died = {"kind": "confirmed_dead_worker", "worker_id": carrier.wid, "worker": carrier, "task_id": tid, "meta": row,
+            "task": dict(row["task"]), "attempt": int(row["task"].get("_attempt") or 1), "exitcode": -9,
+            "drive_root": str(workers.DRIVE_ROOT)}  # what a health look before the park captured
 
     def unavailable_card(*args, **kwargs):
         observed.append(kwargs.get("reason_code"))
@@ -184,6 +189,18 @@ def test_a_park_keeps_the_turns_own_record_answers_its_waiter_and_leaves_its_car
     [(neighbor, *_)] = bus.drain(1)
     assert neighbor["task_id"] == "neighbor"
     assert released == [] and tid in registry.live()
+    # The carrier had died right after it sent that park: its end gives the Host's place back before the slot is free.
+    from supervisor import task_reaper
+    from supervisor.worker_health import recover_confirmed_dead_worker
+
+    respawned = []
+    monkeypatch.setattr(task_reaper, "_respawn_after_reap",
+                        lambda *_a, **kw: respawned.append((kw["expected_worker"], carrier.busy_task_id, list(released))))
+    monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda *_a: None)
+    carrier.proc, carrier.reaping = SimpleNamespace(pid=4242, is_alive=lambda: False, exitcode=-9), True
+    recover_confirmed_dead_worker(died)
+    assert respawned == [(carrier, None, [1])] and released == [1] and tid not in registry.live()
+    assert [task["id"] for task in workers.PENDING if task["id"] == tid] == [tid], "the parked turn waits as it did"
     assert seed["id"] == tid
     assert any(row["id"] == tid for row in load_queue_document(root, fresh=True)["pending"])
     if card_unavailable:

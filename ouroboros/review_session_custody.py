@@ -478,14 +478,16 @@ def _legacy_capture(root: Any, entry: Any, invocation: Any, successor: Any, chec
 
 
 def _recover_recorded_review_start(root: Any, gateway: Any, record: dict, token: str) -> tuple[Any, dict]:
-    """Reuse the keyed lookup with the credit start's original store as its read scope, not as proof of admission."""
+    """Reuse the keyed lookup with the credit start's original store as its read scope, not as proof of admission. A
+    gateway that proves no store now (its descriptor moved under it) is sent nothing: a later read attaches again."""
     from ouroboros.delegate_accepted import recover
 
     expected = (record.get("daemon_store_id") or record.get("handshake_store_id")) if (
         "creditApproval" in (record.get("request") or {})) else None
-    mismatch = {"lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
-    if expected and (serving := getattr(gateway, "store_identity", "")) and serving != expected:
-        return None, mismatch
+    retained = {"invocation_id": token, "task_id": str(record.get("task_id") or ""), "action": "invocation_retained"}
+    mismatch = {**retained, "lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
+    if expected and (serving := getattr(gateway, "store_identity", "")) != expected:
+        return None, mismatch if serving else {**retained, "lookup": "unavailable", "reason": "accepted_start_unavailable"}
     held, read = recover(root, gateway, {**record, "invocation_id": token, **(
         {"daemon_store_id": expected} if expected else {})})
     return (None, mismatch) if expected and read.get("bound_elsewhere") else (held, read)

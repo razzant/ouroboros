@@ -12,7 +12,6 @@ import copy
 import logging
 import os
 import pathlib
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -468,50 +467,6 @@ def cached_prompt_blocks(stable_text: str, dynamic_text: str = "", *, ttl: str |
     return blocks
 
 
-# The canonical governance corpus a packed review surface owes IN FULL. Two of
-# the five are reference-book entrypoints, so their chapters are canonical too:
-# `is_canonical_governance_path` is the one predicate that answers for both
-# forms, and `canonical_governance_sources` resolves the actual population of a
-# given tree. Four surfaces used to keep their own copy of this list.
-CANONICAL_GOVERNANCE_DOCS = (
-    "BIBLE.md",
-    "docs/DEVELOPMENT.md",
-    "docs/DESIGN.md",
-    "docs/ARCHITECTURE.md",
-    "docs/CHECKLISTS.md",
-)
-
-
-def is_canonical_governance_path(path: str) -> bool:
-    """One of the canonical five, or a chapter of one of the two books."""
-    from ouroboros.reference_books import book_path_role
-
-    normalized = str(path or "").replace("\\", "/").lstrip("./")
-    return normalized in CANONICAL_GOVERNANCE_DOCS or book_path_role(normalized) == "chapter"
-
-
-def canonical_governance_sources(repo_dir: Path) -> tuple[str, ...]:
-    """Every canonical path a packed review inlines in full for THIS tree.
-
-    The five documents plus the chapters each book's entrypoint declares, so a
-    pack that inlined a composed book does not ALSO owe its chapters as
-    separate snapshots. A book that cannot be read contributes its entrypoint
-    alone — the reader that assembles it reports the failure; this resolver
-    must not turn an unreadable book into a claim of wider coverage.
-    """
-    from ouroboros.reference_books import BOOK_ENTRYPOINTS, load_reference_book
-
-    root = Path(repo_dir)
-    resolved = [doc for doc in CANONICAL_GOVERNANCE_DOCS if (root / doc).is_file()]
-    for book_id, entrypoint in BOOK_ENTRYPOINTS.items():
-        if entrypoint in resolved:
-            try:
-                resolved.extend(c.source_path for c in load_reference_book(root, book_id).chapters)
-            except (OSError, ValueError):
-                pass
-    return tuple(dict.fromkeys(resolved))
-
-
 def load_governance_doc(
     repo_dir: Path,
     rel_path: str,
@@ -725,28 +680,19 @@ def check_worktree_readiness(
     *, information: "list[str] | None" = None,
 ) -> "list[str]":
     """Run cheap deterministic pre-advisory checks; never crash."""
-    from ouroboros.git_observation import host_git_env
+    from ouroboros.commit_admission import changed_worktree_paths
     repo_dir = Path(repo_dir)
     warnings: list = []
 
     # 1. Uncommitted changes.
-    status_result = None
+    touched: "list[str]" = []
     try:
-        path_args = (["--"] + list(paths)) if paths else []
-        status_result = subprocess.run(
-            ["git", "status", "--porcelain"] + path_args,
-            cwd=str(repo_dir), capture_output=True, text=True, timeout=10, env=host_git_env(),
-        )
-        if status_result.returncode != 0:
-            stderr_text = (status_result.stderr or "").strip()
-            warnings.append(f"git status failed (rc={status_result.returncode}): {stderr_text}")
-        else:
-            status_output = (status_result.stdout or "").strip()
-            if not status_output:
-                warnings.append("No uncommitted changes detected — nothing to review.")
-                return warnings  # Blocking: no point running advisory on clean worktree
-    except Exception:
-        pass  # Skip this check on error
+        touched = changed_worktree_paths(repo_dir, paths, strict=True)
+        if not touched:
+            warnings.append("No uncommitted changes detected — nothing to review.")
+            return warnings  # Blocking: no point running advisory on clean worktree
+    except Exception as exc:  # unread is not clean: the checks below still run
+        warnings.append(str(exc) if isinstance(exc, RuntimeError) else f"git status did not answer: {exc}")
 
     # 2. Version-sync.
     try:
@@ -766,7 +712,6 @@ def check_worktree_readiness(
 
         inventory = collect_size_ratchet_inventory(repo_dir) if information is not None else None
         if information is not None and inventory is not None:
-            touched = parse_changed_paths_from_porcelain(status_result.stdout or "") if status_result is not None else []
             information.extend(size_headroom_lines(inventory, paths=touched))
         for finding in validate_size_ratchet(repo_dir, inventory=inventory):
             warnings.append(f"official CI will enforce: {finding}")
@@ -821,7 +766,6 @@ def _run_review_preflight_tests(ctx: "Any", timeout: Optional[int] = None, *, fo
 # here so this facade stays the single import surface for callers and tests.
 from ouroboros.tools.review_prompt_text import (  # noqa: E402, F401 -- intentional public re-exports
     REPO_ANTI_PATTERN_LOCK_GUARD,
-    REPO_ANTI_PATTERN_LOCK_GUARD_CORE,
     REVIEW_PREAMBLE,
     REVIEW_PREAMBLE_CORE,
     REVIEW_REPAIR_JUDGMENT,
@@ -829,7 +773,6 @@ from ouroboros.tools.review_prompt_text import (  # noqa: E402, F401 -- intentio
     _HISTORY_VERIFICATION_ONLY_RULE,
     _OBLIGATION_SUFFIX_RE,
     _make_fence,
-    anti_pattern_lock_guard,
     author_questions_block,
     build_anti_thrashing_rules_section,
     build_rebuttal_section,
@@ -863,16 +806,12 @@ from ouroboros.tools.review_file_pack import (  # noqa: E402, F401 -- intentiona
     _raw_bytes_binary,
     build_touched_file_pack,
     format_name_status_for_preflight,
-    iter_repo_pack_entries,
     list_changed_paths_from_git_status,
     list_git_tracked_paths,
     pack_exclusion_note,
     pack_omission_note,
-    parse_changed_paths_from_porcelain,
     parse_changed_paths_from_porcelain_z,
     parse_git_name_status,
-    paths_from_name_status,
-    paths_from_porcelain_line,
     span_only_release_carriers,
     triad_pack_exclusions,
 )
