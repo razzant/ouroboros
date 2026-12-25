@@ -333,6 +333,7 @@
               "user": "fixture-user",
               "password": "fixture-password",
               "base_url": "https://api.giga.chat/v1",
+              "timeout": 2700.0,
               "max_retries": 0,
               "credentials": "",
               "access_token": ""
