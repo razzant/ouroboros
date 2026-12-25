@@ -509,7 +509,8 @@ def test_a_stop_pressed_beside_new_words_still_ends_the_work_whichever_drain_rea
         assert ("it has not read them" in str(usage.get("terminal_host_notice"))) is unanswered
     last = json.dumps(turn.calls[1], ensure_ascii=False)
     assert said in last and "[OWNER_STOP]" in last
-    assert "The answer was not sent." in last and "Your next answer needs no separate selection" not in last
+    assert "[SYSTEM NOTICE] Completion held: " in last, "whichever drain held it, its author is told"
+    assert "Your next answer needs no separate selection" not in last, "the wrap-up's own prompt says how to answer"
 
 
 def test_words_carried_into_a_cut_wait_are_read_before_a_helpers_kept_answer_leaves(tmp_path, monkeypatch):
