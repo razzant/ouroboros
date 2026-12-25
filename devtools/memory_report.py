@@ -8,33 +8,36 @@ period of the events and tools logs (``ROOT/archive``, ``ROOT/logs``) and the ch
 opens no retained request. The chronicle's text is read only to be measured: the output holds counts, sizes, kinds,
 models and days, never words, and names no room, work or account.
 
-- days: the figures to compare, one line a day. ``room_…`` is one room's memory, so that a busy day elsewhere does
-  not move it: the room ``--room`` names, else the one with most receipts. Compare two periods with the same ``--room``.
-- starts: ``context_memory_view`` receipts of integrating roles (all but a child and a nanny). One work writes one
-  at its start and one at each later rebuild. The Max gate weighs the memory in host tokens: ``memory_whole`` with
-  every word in place, ``memory_told`` as its tellings stand, weighed only where the whole did not fit. ``need`` adds
-  the rest of the request at the route's own density, so it moves with the model. Where Max was not chosen or a running
-  work was rebuilt, no gate was measured: these are ``-``, and ``memory_sent``, the memory as it went out, is the only
-  size. ``max, window unknown`` is a route that named no window: nothing was weighed or cut before its first send, so it
-  has no size here and is not among ``held_max``, the starts Max was measured to fit.
-- holding: what stands in the room's view by kind, in host tokens. Untold words of other conversations keep the price
-  of their whole text there even where only their address stands.
+- days: the figures to compare, one line a day. ``room_…`` is one room's memory, so that a busy day elsewhere does not
+  move it: the room ``--room`` names, else the one with most receipts. Compare two periods with the same ``--room``.
+- starts: ``context_memory_view`` receipts of integrating roles (all but a child and a nanny). One work writes one at
+  its start and one at each later rebuild. The Max gate weighs the memory in host tokens: ``memory_whole`` in its
+  ordinary form, ``memory_told`` in its shortest telling, weighed only where the ordinary form did not fit. ``need``
+  is the request with the last form weighed, at the route's own density, so it moves with the model. Where Max was not
+  chosen no gate was measured, and some rebuilds carry none: these are ``-``, and ``memory_sent``, the memory as drawn
+  for the send, is the only size. ``max, window unknown`` is a route that named no window and no limit: nothing was
+  weighed or cut before its first send, so it has no size here and is not among ``held_max``, the starts Max was
+  measured to fit.
+- holding: what stands in the room's view by kind, in host tokens, without the views of an unknown window. Untold
+  words of other conversations keep the price of their whole text there even where only their address stands.
 - cache: the works' own model calls (``llm_usage`` rows of the loop) by model. A first request is the work's first
-  call in the files read. The daily share moves with the choice of models: compare ``by_model``. A row with more cached than input tokens is counted as unreadable, not as a full hit.
+  call in the files read. The daily share moves with the choice of models: compare ``by_model``. A row with more
+  cached than input tokens is counted as unreadable, not as a full hit.
 - long_term: the chronicle's records by kind and writer. ``told_tokens`` are the words a record took the place of when
   it was written: a telling keeps them itself, a page's or a part's stand only in its receipt in the tool log, and one
-  whose receipt was cut or is gone counts as ``unsized``. A telling over tellings counts their words, so the sum
-  measures the retelling, not distinct speech. A helper's offered telling takes nothing until it is accepted: offers
-  stand apart and count as told on the day of acceptance.
-- folds: accepted ``compact_context`` calls that write a working note. They are requests: whether one was applied and
-  what it freed stands in a ``context_view`` checkpoint, which a work with a drive of its own keeps there, so
+  whose receipt was cut or is gone counts as ``unsized``, on its day too. A telling over tellings counts their words,
+  so the sum measures the retelling, not distinct speech. A helper's offered telling takes nothing until it is
+  accepted: offers stand apart and count as told on the day of acceptance.
+- folds: accepted ``compact_context`` calls that say what folds. They are requests: whether one was applied and what
+  it freed stands in a ``context_view`` checkpoint, which a work with a drive of its own keeps there, so
   ``not_in_these_logs`` says how many are unknown. One known not to have applied is left out of what follows a fold.
 
-"Asked again" counts the calls of the built-in reading tools (``READ_TOOLS``) that name a source (``SOURCES``) which one
-of the ``LOOK_BACK`` calls before them named to the same tool; ``same_call`` are those whose every argument is the same,
-the rest read another part. Extension and MCP tools, shell commands and writes are not counted. The 20 calls after a
-fold stand beside the 20 before it, neither reaching past the neighbouring fold. Only long works fold, so compare
-periods, or after with before, never works that fold with works that do not.
+"Asked again" counts the calls of the built-in reading tools (``READ_TOOLS``) that name a source (``SOURCES``) which
+one of the ``LOOK_BACK`` calls before them named to the same tool; ``same_call`` are those whose every argument is the
+same, the rest read another part. Extension and MCP tools, shell commands and writes are not counted. The 20 calls
+after a fold stand beside the 20 before it, neither reaching past the neighbouring fold, and a call too early in its
+work to have ``LOOK_BACK`` calls before it is left out on both sides. Only long works fold, so compare periods, or
+after with before, never works that fold with works that do not.
 """
 from __future__ import annotations
 
@@ -51,7 +54,8 @@ from statistics import median
 WINDOW_CALLS = 20
 LOOK_BACK = 40  # the same reach on both sides of a fold, or the later side finds more by itself
 DELEGATED = ("child", "nanny")
-SELECTORS = ("keep_last_n", "fold_last_n", "keep_unit_ids", "replace_note_ids", "restore_unit_refs", "view_address")
+FOLDING = ("keep_last_n", "fold_last_n", "keep_unit_ids", "replace_note_ids")  # without one a call folds nothing
+SELECTORS = (*FOLDING, "restore_unit_refs", "view_address")
 READ_TOOLS = frozenset({"read_file", "list_files", "search_code", "query_code", "vcs_read", "github_read", "read_archive",
                         "knowledge_read", "memory_read", "chat_history", "browse_page", "web_search", "query_data",
                         "view_image", "extract_pdf_text", "extract_video_frames"})
@@ -99,7 +103,7 @@ def _view(row: dict, ts: str, task: str) -> dict:
     weighed, mode = isinstance(need, int) and isinstance(window, int), str(floor.get("mode") or "unknown")
     if switch:
         mode = f"{switch.get('from')} to {switch.get('to')}"
-    elif mode == "max" and floor.get("window_tokens", 0) is None:
+    elif mode == "max" and not gate and floor.get("window_tokens", 0) is None and not floor.get("preparation_limit_tokens"):
         mode = UNKNOWN_WINDOW
     return {"ts": ts, "task": task, "role": str(row.get("role") or "unknown"), "room": str(row.get("room_id")), "mode": mode,
             "held": mode == "max" and weighed, "whole": None if None in whole else sum(whole), "told": gate.get("telling"),
@@ -119,7 +123,7 @@ def scan(path: Path) -> dict:
             tool, ts, task = str(row.get("tool") or ""), str(row.get("ts") or ""), str(row.get("task_id") or "")
             if tool == "compact_context":
                 what = ("refused" if row.get("is_error") else "inspected" if args.get("inspect") else
-                        "" if args.get("working_note") else "restored_or_memory_form")
+                        "" if any(args.get(k) is not None for k in FOLDING) else "folded_nothing")
                 if what:
                     out["other"].append((ts, what))
                 else:
@@ -243,7 +247,7 @@ def _long_term(root: Path, inside, receipts: dict, broken: Counter) -> tuple[dic
     path = root / "memory" / "chronicle" / "records.jsonl"
     if not path.is_file():
         return {"chronicle": "not found under --data"}, None
-    groups, told, offers, accepted, decided = defaultdict(list), Counter(), {}, set(), Counter()
+    groups, told, unsized, offers, accepted, decided = defaultdict(list), Counter(), Counter(), {}, set(), Counter()
     for line in _rows(path, (b'"records"',), broken):
         for record in line.get("records") or ():
             kind, ts, meta = str(record.get("kind")), str(record.get("ts") or ""), record.get("metadata") or {}
@@ -262,6 +266,7 @@ def _long_term(root: Path, inside, receipts: dict, broken: Counter) -> tuple[dic
                 continue
             if kind in ("telling", "page", "part") and not offer:
                 told[ts[:10]] += words or 0
+                unsized[ts[:10]] += words is None or bool(facts.get("unsized"))
             author, text = record.get("author") or {}, str(record.get("text") or "")
             role = str((author.get("focus") or {}).get("role") or author.get("kind") or "unknown")
             taken = (facts.get("rows") or sum((facts.get("by_author") or {}).values())
@@ -277,7 +282,8 @@ def _long_term(root: Path, inside, receipts: dict, broken: Counter) -> tuple[dic
                              unsized=sum(a[2] is None or a[4] for a in acts),
                              median_compression=_median(a[2] / a[3] for a in acts if a[2] and a[3]))
     return {"told_tokens": sum(told.values()), "offers_accepted": decided["offers"],
-            "rejected_or_withdrawn": decided["withdrawn"], "by_kind_and_role": table}, {day: n for day, n in told.items() if n}
+            "rejected_or_withdrawn": decided["withdrawn"], "by_kind_and_role": table}, {
+                day: (told[day], unsized[day]) for day in {*told, *unsized}}
 
 
 def _by_task(rows: list) -> dict:
@@ -310,12 +316,13 @@ def _folds(data: dict, inside) -> tuple[dict, dict]:
                 selectors[name] += 1
                 numbers[name].append(number)
             following = own[index + 1].ts if index + 1 < len(own) else "9999"
-            outcome = next((o for o in outcomes[task] if fold.ts < o.ts <= following), None)
+            answer = next(iter(answered[bisect_right(round_times, fold.ts):][:1]), None)
+            bound = min(following, answer.ts) if answer else following  # a fold is applied before the call that sees it
+            outcome = next((o for o in outcomes[task] if fold.ts < o.ts <= bound), None)
             statuses[outcome.status if outcome else "not_in_these_logs"] += 1
             if outcome and outcome.status != "applied":
                 continue
             freed.append(outcome.freed if outcome else None)
-            answer = next(iter(answered[bisect_right(round_times, fold.ts):][:1]), None)
             if answer and answer.ts <= following and _counted(answer):
                 uncached[answer.model].append(answer.input - answer.cached)
             else:
@@ -323,12 +330,13 @@ def _folds(data: dict, inside) -> tuple[dict, dict]:
             previous, split, end = splits[index:index + 3]
             for side, start, stop in (("after", split, min(split + WINDOW_CALLS, end)),
                                       ("before", max(previous, split - WINDOW_CALLS), split)):
+                start = max(start, LOOK_BACK)
                 named = [index for index in range(start, stop) if work[index].source]
-                again[side].update(calls=stop - start, named=len(named), same_source=sum(repeats[index][0] for index in named),
+                again[side].update(calls=max(0, stop - start), named=len(named), same_source=sum(repeats[index][0] for index in named),
                                    same_call=sum(repeats[index][1] for index in named))
     others = Counter(what for ts, what in data["other"] if inside(ts))
     return {"requests": sum(days.values()), "works": len(works), "inspected": others["inspected"], "refused": others["refused"],
-            "restored_or_memory_form": others["restored_or_memory_form"],
+            "folded_nothing": others["folded_nothing"],
             "selectors": [{"selector": k, "requests": n, "median_number": _median(numbers[k])} for k, n in selectors.most_common()],
             "outcomes": dict(statuses.most_common()), "median_tokens_freed": _median(freed),
             "next_call_missing": missing,
@@ -365,15 +373,16 @@ def report(root: Path, since: str = "", until: str = "", room: str = "") -> dict
     for day in sorted({*starts, *cache_days, *(told or ()), *fold_days}):
         rows, day_cache = starts.get(day, []), cache_days.get(day, {})
         own = [v for v in rows if v["room"] == held]
+        words, unsized = (None, None) if told is None else told.get(day, (0, 0))
         days[day] = {"receipts": len(rows), "held_max": sum(v["held"] for v in rows), "room_receipts": len(own),
                      "room_memory_whole": _median(v["whole"] for v in own), "room_memory_told": _median(v["told"] for v in own),
                      "room_memory_sent": _median(v["sent"] for v in own),
                      "cached_share": day_cache.get("cached_share"), "first_cached_share": day_cache.get("first_cached_share"),
-                     "told_tokens": None if told is None else told.get(day, 0), "fold_requests": fold_days.get(day, 0)}
+                     "told_tokens": words, "told_unsized": unsized, "fold_requests": fold_days.get(day, 0)}
     return {"period": {"since": since or None, "until": until or None, "room": "named" if room else "busiest"},
             "files": len(paths), "broken_lines": broken["lines"], "days": days,
             "starts": {**_starts(whole, held), "delegated_receipts": dict(Counter(v["role"] for v in views if v["role"] in DELEGATED)),
-                       "holding": _holding([v for v in whole if v["room"] == held])},
+                       "holding": _holding([v for v in whole if v["room"] == held and v["mode"] != UNKNOWN_WINDOW])},
             "cache": cache,
             "long_term": {**long_term, "refused_writes": sum(what == "refused_writes" and inside(ts) for ts, what in data["other"])},
             "folds": folds}

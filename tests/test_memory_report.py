@@ -84,6 +84,7 @@ def make_root(tmp_path: Path) -> Path:
         call("main", 5, "compact_context", {"inspect": True}),
         call("main", 6, "compact_context", {"keep_last_n": 1}, is_error=True),
         call("main", 7, "compact_context", {"view_address": ["mode:max"]}),  # folds nothing
+        call("main", 8, "compact_context", {"working_note": "a note alone"}),  # nor does this
         call("main", 10, "compact_context", {"keep_last_n": 2, "working_note": "secret words"}),
         call("main", 13, "read_file", {"path": "a.py", "start_line": 5}),  # the same source, another part
         call("main", 14, "read_file", {"path": "c.py"}),
@@ -120,7 +121,8 @@ def test_a_day_line_follows_one_room_and_sections_name_what_is_unknown(tmp_path:
     assert result["broken_lines"] == 1
     assert result["days"] == {DAY: {
         "receipts": 6, "held_max": 1, "room_receipts": 3, "room_memory_whole": 500, "room_memory_told": 1000, "room_memory_sent": 100,
-        "cached_share": round(190 / 2000, 4), "first_cached_share": round(90 / 1400, 4), "told_tokens": 4900, "fold_requests": 3}}
+        "cached_share": round(190 / 2000, 4), "first_cached_share": round(90 / 1400, 4), "told_tokens": 4900, "told_unsized": 2,
+        "fold_requests": 3}}
 
     starts = result["starts"]
     assert starts["all"]["modes"] == {"max to low": 3, "max": 1, "low": 1, "max, window unknown": 1}
@@ -173,7 +175,7 @@ def test_tellings_are_sized_by_the_chronicle_and_offers_stand_apart(tmp_path: Pa
 def test_folds_are_requests_with_the_outcomes_these_logs_hold(tmp_path: Path) -> None:
     folds = memory_report.report(make_root(tmp_path), DAY, DAY)["folds"]
 
-    assert (folds["requests"], folds["works"], folds["inspected"], folds["refused"], folds["restored_or_memory_form"]) == (3, 2, 1, 1, 1)
+    assert (folds["requests"], folds["works"], folds["inspected"], folds["refused"], folds["folded_nothing"]) == (3, 2, 1, 1, 2)
     assert folds["selectors"] == [{"selector": "keep_last_n", "requests": 2, "median_number": 1.0},
                                   {"selector": "keep_unit_ids", "requests": 1, "median_number": 0},
                                   {"selector": "replace_note_ids", "requests": 1, "median_number": 2}]
@@ -181,27 +183,43 @@ def test_folds_are_requests_with_the_outcomes_these_logs_hold(tmp_path: Path) ->
     assert folds["median_tokens_freed"] == 300
     assert folds["next_uncached_by_model"] == [{"model": "acme::m1", "requests": 1, "median": 500}]
     assert folds["next_call_missing"] == 1  # what follows the one that did not apply is no consequence of a fold
-    after, before = folds["asked_again"]["after"], folds["asked_again"]["before"]
-    assert (after["calls"], after["named"], after["same_source"], after["same_call"]) == (4, 3, 2, 1)
-    assert (before["calls"], before["named"], before["same_source"], before["same_call"]) == (4, 3, 0, 0)
+    assert folds["asked_again"]["after"]["calls"] == 0  # too early in their works to look equally far back
 
 
 def test_steady_reading_shows_no_difference_around_a_fold(tmp_path: Path) -> None:
     """Three calls of four name a source read four calls earlier, before the fold as after it: both sides look equally far
     back, so a fold that changed nothing shows nothing."""
-    fold = call("w", 30, "compact_context", {"keep_last_n": 0, "working_note": "n"})
-    put(tmp_path / "logs" / "tools.jsonl", [
-        *[call("w", i, "read_file", {"path": f"{i % 4}.py" if i % 4 else f"new{i}.py"}) for i in range(60)],
-        {**fold, "ts": f"{DAY}T10:30:30+00:00"}])
+    def reads(first: int, last: int, day: str) -> list:
+        return [call("w", i % 60, "read_file", {"path": f"{i % 4}.py" if i % 4 else f"new{i}.py", "start_line": i % 8}) for i in range(first, last)]
+
+    rows = [{**row, "ts": f"{DAY}T{10 + i // 60}:{i % 60:02d}:00+00:00"} for i, row in enumerate(reads(0, 120, DAY))]
+    fold = {**call("w", 0, "compact_context", {"keep_last_n": 0, "working_note": "n"}), "ts": f"{DAY}T11:20:30+00:00"}
+    early = {**fold, "ts": f"{DAY}T10:12:30+00:00"}  # its calls cannot look forty back: counted on neither side
+    put(tmp_path / "logs" / "tools.jsonl", [*rows, fold, early])
 
     again = memory_report.report(tmp_path)["folds"]["asked_again"]
 
-    assert again["before"]["source_share"] == again["after"]["source_share"] == 0.75
+    assert again["before"] == again["after"] == {"calls": 20, "named": 20, "same_source": 15, "same_call": 15,
+                                                 "source_share": 0.75, "call_share": 0.75}
+
+
+def test_a_start_under_a_preparation_limit_was_weighed(tmp_path: Path) -> None:
+    """Claude Code names no window but a limit: such a start was priced and cut, unlike one nothing was known about."""
+    row = view("w", "integrator", 1, 0, window=None)
+    limited = {**row, "floor": {**row["floor"], "preparation_limit_tokens": 1000}, "max_room": view("w", "integrator", 1, 0)["max_room"]}
+    put(tmp_path / "logs" / "events.jsonl", [limited])
+
+    result = memory_report.report(tmp_path)
+
+    assert result["starts"]["all"]["modes"] == {"max": 1}
+    assert (result["days"][DAY]["held_max"], result["days"][DAY]["room_memory_sent"]) == (1, 100)
 
 
 def test_a_fold_past_the_period_still_bounds_the_one_inside(tmp_path: Path) -> None:
     root = make_root(tmp_path)
+    before = [{**call("main", 0, "run_command", {"cmd": "ls"}), "ts": f"{DAY}T09:{i:02d}:00+00:00"} for i in range(40)]
     put(root / "logs" / "tools.jsonl", [
+        *before,
         {**call("main", 58, "compact_context", {"keep_last_n": 0, "working_note": "w"}), "ts": f"{DAY}T23:58:00+00:00"},
         {**call("main", 1, "read_file", {"path": "a.py"}), "ts": at(1, "2026-12-06")},
         {**call("main", 2, "compact_context", {"keep_last_n": 0, "working_note": "w"}), "ts": at(2, "2026-12-06")},
