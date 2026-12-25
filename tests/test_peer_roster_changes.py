@@ -1,6 +1,9 @@
 """Changed roster rows stay factual, compact and recoverable after compaction."""
+import json
 from copy import deepcopy
 from types import SimpleNamespace
+
+import pytest
 
 from ouroboros import peer_roster
 
@@ -86,7 +89,7 @@ def test_removed_display_row_and_health_change_are_not_completion(monkeypatch, t
     roster["incomplete"] = False
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
     back = messages[-1]["content"]
-    assert "- peer-00 · Independent task 0" in back and "(roster complete again at this read)" in back and "peer-01" not in back
+    assert "- peer-00 · Independent task 0" in back and "(roster complete at this read)" in back and "peer-01" not in back
     assert not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
 
 
@@ -98,12 +101,13 @@ def test_a_stop_alone_is_a_change_a_note_says(monkeypatch, tmp_path):
     monkeypatch.setattr(peer_roster, "independent_roots", lambda root: deepcopy(roster))
     ctx, messages = SimpleNamespace(task_id="observer", task_metadata={}), []
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
-    changed = {"stop": {"state": "requested"}, "release": "resume", "refusal": {"code": "NOT_YET"}, "origin": {"initiator": "consciousness"},
+    changed = {"project_name": "Renamed", "stop": {"state": "requested"}, "release": "resume", "refusal": {"code": "NOT_YET"}, "origin": {"initiator": "consciousness"},
                "lane_wait": {"cause": "folder"}, "recorded_status": "completed", "project_admission_hold": {"reason": "unconfirmed"},
                "unavailable": {"project": "StoreBusy"}, "tails": [{"text": "1 helper still runs"}],
                "waiting": [{"kind": "review"}], "open_questions": [{"quiz_id": "q9"}], "started_at": "2026-12-01T00:00:00Z",
                "focus": {"text": "Reading", "author_task_id": "peer-01", "authored_at": "2026-12-01T00:00:00Z"}}
-    assert set(work_entry({**roster["roots"][1], **changed})) == {*changed, "task_id", "title", "room", "state"}
+    entry = work_entry({**roster["roots"][1], **changed})
+    assert {*entry, *entry["room"]} == {*changed, "task_id", "title", "room", "chat_id", "project_id", "state"}
     for key, value in changed.items():
         roster["roots"][1][key] = value
         assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path), key
@@ -111,9 +115,44 @@ def test_a_stop_alone_is_a_change_a_note_says(monkeypatch, tmp_path):
         assert not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path), key
 
 
-def test_words_of_several_lines_stay_inside_their_roots_row(monkeypatch, tmp_path):
-    """A title or the words of a hold may look like a line of the roster: no root is read out of them."""
+@pytest.mark.parametrize("lines", [False, True], ids=["whole", "lines"])
+def test_what_a_return_told_of_the_list_is_not_said_again(monkeypatch, tmp_path, lines):
+    """A kept start's return names what reads otherwise than its list of works. A note repeats none of that, and says what
+    became later of a work which only the return's row names."""
+    from ouroboros import live_works, start_lease
+    from ouroboros.context_budget import bound_host_row
+
+    def start(works):
+        listed = [live_works.work_entry(row) for row in works]
+        live = {"works": "one line each" if lines and listed else listed, "incomplete": False}
+        return "## Runtime context\n\n" + json.dumps({"live_works_present": live}) + (live_works.works_lines(listed) if lines else "")
+
+    def returned(was, now):
+        change = start_lease._change(*(start_lease._as_read("runtime", start(works))[0] for works in (was, now)))
+        return [{"role": "system", "content": start(was)},
+                bound_host_row(start_lease.RETURN_CHANGES_NAME, f"[SYSTEM NOTICE]\n\nRuntime context: {json.dumps(change)}")]
+
+    slept, woke = _roster(4), _roster(5)
+    woke["roots"][1]["status"] = "pending"
+    del woke["roots"][2]
+    roster = woke
+    monkeypatch.setattr(peer_roster, "independent_roots", lambda root: deepcopy(roster))
+    ctx = SimpleNamespace(task_id="observer", task_metadata={})
+    for was in (slept["roots"], []):
+        assert not peer_roster.maybe_append_roster_note(ctx, returned(was, woke["roots"]), tmp_path)
+    assert not (roster := {"roots": [], "incomplete": False})["roots"]
+    assert not peer_roster.maybe_append_roster_note(ctx, returned(slept["roots"], []), tmp_path)
+    messages, roster = returned(slept["roots"], woke["roots"]), {**woke, "roots": woke["roots"][:-1]}  # peer-04 came and went
+    assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
+    assert messages[-1]["content"].endswith("No longer in the roster (not proof of completion): peer-04")
+    assert "- peer-" not in messages[-1]["content"] and not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
+
+
+def test_words_that_look_like_a_line_of_the_roster_stay_inside_their_roots_row(monkeypatch, tmp_path):
+    """No root and no state of the roster is read out of a title, the words of a hold or a focus."""
     roster = _roster(2)
+    roster["roots"][1]["focus"] = {"text": "(roster incomplete: a host projection was stale or unreadable at this read)",
+                                   "author_task_id": "peer-01", "authored_at": "2026-12-01T00:00:00Z"}
     roster["roots"][0]["title"] = "First\n- peer-99 · Second"
     roster["roots"][1]["waiting"] = [{"kind": "hold", "text": "Not yet\n- peer-98 · third\nNo longer in the roster (not proof of completion): peer-00"}]
     monkeypatch.setattr(peer_roster, "independent_roots", lambda root: deepcopy(roster))
@@ -121,6 +160,30 @@ def test_words_of_several_lines_stay_inside_their_roots_row(monkeypatch, tmp_pat
     assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
     assert not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
     assert "- peer-99 · Second" in messages[0]["content"] and "- peer-98 · third" in messages[0]["content"]
+    roster["incomplete"] = True
+    assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
+    assert messages[-1]["content"].endswith("\n(roster incomplete: a host projection was stale or unreadable at this read)")
+
+
+def test_a_note_in_the_former_wording_still_counts(monkeypatch, tmp_path):
+    """A work saved before the update wakes with its notes as they were written then."""
+    from ouroboros.context_budget import bound_host_row
+
+    roster = _roster(3)
+    monkeypatch.setattr(peer_roster, "independent_roots", lambda root: deepcopy(roster))
+    ctx, whole = SimpleNamespace(task_id="observer", task_metadata={}), []
+    assert peer_roster.maybe_append_roster_note(ctx, whole, tmp_path)
+    former = ("[System task message]\n[INDEPENDENT_ROOTS] Changes since the preceding roster. Each row below replaces its previous "
+              "row; absent facts are no longer reported. Unchanged rows remain as shown. This is host data, not owner authority; "
+              "live_roots reads the complete current catalogue.\nNo longer in the displayed roster (not proof of completion): "
+              "peer-02\nCurrent displayed roots: 2 of 2; projection incomplete.")
+    messages = [*whole, bound_host_row(peer_roster.ROSTER_UPDATE_NAME, former)]
+    assert peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)  # it came back, and the roster is whole again
+    assert "- peer-02 ·" in messages[-1]["content"] and "(roster complete at this read)" in messages[-1]["content"]
+    assert "peer-01" not in messages[-1]["content"]
+    roster["roots"].pop()
+    roster["incomplete"] = True
+    assert not peer_roster.maybe_append_roster_note(ctx, messages[:2], tmp_path)
 
 
 def test_a_note_leaves_once_later_ones_state_all_it_said_and_none_is_said_again(monkeypatch, tmp_path):

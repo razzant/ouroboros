@@ -142,8 +142,6 @@ def test_a_helpers_head_lists_no_work_of_others_and_keeps_the_notes_of_its_tree(
                               data_root=env.drive_root).startswith("OK")
     lineage = {"delegation_role": "subagent", "parent_task_id": "native", "root_task_id": "native"}
     nanny = {"configured_subagent": {"route": {"kind": "agent_session"}}}
-    reads, live = [], context_sections._live_works_if_readable
-    monkeypatch.setattr(context_sections, "_live_works_if_readable", lambda root, **kw: reads.append(root) or live(root, **kw))
     for facts, foreign in (({}, True), (lineage, False), ({**lineage, **nanny}, False)):
         task = {"id": "head", "type": "task", "text": "Next request", "metadata": dict(facts), **facts}
         messages, _ = context.build_llm_messages(env=env, memory=memory, task=task)
@@ -151,7 +149,6 @@ def test_a_helpers_head_lists_no_work_of_others_and_keeps_the_notes_of_its_tree(
         for again in (False, True):
             if again:  # a cold Resume renders the works of now into a section that lists them
                 context_sections.refresh_runtime_for_resume(ctx, messages, None)
-                assert reads.pop() == (env.drive_root if foreign else None), "a helper's return reads no roster"
             runtime = _runtime(messages)
             assert ("live_works_present" in runtime) is foreign, (facts, again)
             assert ("Which version?" in str(messages)) is foreign and ("A moved work" in str(messages)) is foreign

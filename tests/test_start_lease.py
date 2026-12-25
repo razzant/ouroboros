@@ -171,8 +171,8 @@ def test_a_work_that_sleeps_again_keeps_the_same_start(main_call, monkeypatch, t
     assert {row["class"] for row in work.rows()[1:]} == {"append"}
     last = [_text(row) for row in work.sent[-1][1][1:]]
     assert sum("You slept" in row for row in last) == 2
-    for standing in ("[CAPABILITY_OMISSION_MANIFEST", "[INDEPENDENT_ROOTS]"):  # what did not change is not said again
-        assert sum(standing in row for row in last) == 1, standing
+    assert sum("[CAPABILITY_OMISSION_MANIFEST" in row for row in last) == 1  # what did not change is not said again
+    assert not any("[INDEPENDENT_ROOTS]" in row for row in last)  # the start and its return's row say all of the roster
 
 
 @pytest.mark.parametrize("by_hand", [False, True], ids=["its time came", "resumed by hand"])
@@ -754,7 +754,7 @@ def test_a_mark_changed_during_the_sleep_is_told_once_at_the_end(main_call, monk
 
 
 def test_a_work_that_began_during_the_sleep_is_told_as_a_change(main_call, monkeypatch, tmp_path):
-    """The roster told before the sleep still stands in the sent rows, so the end names only what changed since."""
+    """The start that stays lists the works from before the sleep, so the return's row alone names what reads otherwise."""
     from ouroboros import peer_roster
     from tests.test_peer_roster_changes import _roster
 
@@ -766,9 +766,9 @@ def test_a_work_that_began_during_the_sleep_is_told_as_a_change(main_call, monke
     roster["roots"].append({**roster["roots"][0], "task_id": "peer-new", "title": "Begun meanwhile"})
     work.wakes()
     [back] = work.returns
-    heard, meanwhile = [text for row in work.request(back)[3] if "[INDEPENDENT_ROOTS]" in (text := _text(row))]
-    assert "peer-07" in heard and "peer-new" in meanwhile
-    assert not any(f"peer-{i:02}" in meanwhile for i in range(18))
+    [heard] = [text for row in work.request(back)[3] if "[INDEPENDENT_ROOTS]" in (text := _text(row))]
+    works = _news(work.request(back)[3])[1]["Runtime context"]["live_works_present"]["works"]
+    assert "peer-07" in heard and set(works) == {"peer-07", "peer-new"}
 
 
 def _merged(was, change):
@@ -860,6 +860,7 @@ def test_the_start_and_the_row_after_it_say_what_a_new_start_would(main_call, mo
     assert runtime["budget"] == {"total_usd": 120.0, "remaining_usd": 35.0, "per_task_tree_room_usd": None}
     assert "LATE_NOTE" in row and "EARLY_NOTE" in start and "EARLY_NOTE" not in row
     assert health[0] in start and f"## Health Invariants\n\n{health[1]}" in row
+    assert "[INDEPENDENT_ROOTS]" not in _text(added), "a work's change stands once, in the return's row"
 
 
 def test_a_report_that_shrank_or_went_away_is_told_whole(main_call, monkeypatch, tmp_path):

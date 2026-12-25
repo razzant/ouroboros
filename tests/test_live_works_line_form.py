@@ -216,7 +216,8 @@ def test_the_list_holds_what_started_a_work_and_which_conversation_it_is(tmp_pat
     assert "owner_ingress" in works["w00foc"]["origin"] and "origin=" in work_line(works["w00foc"])
     row = {"task_id": "talk", "title": "", "suggested_name": "A name", "chat_id": 1, "project_id": "", "status": "running"}
     for lane, kind in (({}, None), ({"direct_chat": True}, "direct_conversation"), ({"inline_presence": True}, "inline_presence")):
-        assert work_entry({**row, **lane}).get("kind") == kind and work_entry(row)["title"] == "A name"
+        entry = work_entry({**row, **lane})
+        assert (entry.get("kind"), entry["title"], entry["suggested_name"]) == (kind, "", "A name")  # nobody gave it one yet
 
 
 def _stale(root):

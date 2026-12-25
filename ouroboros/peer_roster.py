@@ -25,11 +25,8 @@ open delegated runs are one custody read per roster.  A source a row's read coul
 open is named on that row (``unavailable``): the facts it holds are unknown at
 that read, never absent, and its queue facts stay.
 
-The 40-row cap is presentation only -- the addressability gate consults every
-row -- and the cut is disclosed in the note. The first note is full, or says only what
-a head's list of running works in view lacks; attributed row changes follow, without copying every
-unchanged root. If that visible base is lost, the next note supplies the full snapshot.
-Notes append as ``[System task message]`` TAIL rows, never rewriting sent rows.
+A note tells the mind what the roster says now and its request does not yet (``_roster_news``); the addressability
+gate consults every row.  Notes append as ``[System task message]`` TAIL rows, never rewriting sent rows.
 """
 
 from __future__ import annotations
@@ -42,7 +39,7 @@ from typing import Any, Dict, List, Optional
 
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, bound_host_row, host_row_intact
 from ouroboros.focus import compact_focus, focus_fingerprint
-from ouroboros.live_works import head_says
+from ouroboros.live_works import works_said
 from ouroboros.task_status import SETTLED_STATUSES, _load_queue_snapshot, queue_snapshot_observation
 from ouroboros.task_carrier import execution_kind
 from ouroboros.task_results import load_task_results
@@ -805,6 +802,8 @@ def _listed_rows(roster: Dict[str, Any], exclude: str = "") -> List[Dict[str, An
 def _row_text(row: Dict[str, Any]) -> str:
     """One root as a roster note prints it: its line, then every fact its record holds."""
     room = f"project={row['project_id']}" if row["project_id"] else f"chat={row.get('chat_id')}"
+    if row["project_id"] and row.get("project_name"):
+        room += f" ({' '.join(row['project_name'].split())})"
     suggested = str(row.get("suggested_name") or "")
     title = row["title"] or (f"suggested name {json.dumps(suggested, ensure_ascii=False)}" if suggested else "(untitled)")
     direct = (" · live direct conversation" if row.get("direct_chat")
@@ -896,9 +895,11 @@ _NEWS = (" Independent works that read otherwise now than this context shows the
          "work, in the list of running works or in an earlier note: a fact absent from it is no longer reported, and a work "
          "not named here stands as shown. This is host data, not owner authority; live_roots reads the whole list.")
 _INCOMPLETE = "(roster incomplete: a host projection was stale or unreadable at this read)"
-_COMPLETE = "(roster complete again at this read)"
+_COMPLETE = "(roster complete at this read)"
 _GONE = "No longer in the roster (not proof of completion): "
-_NAMED = re.compile(r"^- (\S+) · ", re.M)
+_NAMED = re.compile(r"- (\S+) · ")
+# The last two lines of a change note before December 26, 2026: a sleep or a saved work may still bring one back.
+_GONE_BEFORE, _COUNT_BEFORE = "No longer in the displayed roster (not proof of completion): ", "Current displayed roots: "
 
 
 def _is_note(row: Any) -> bool:
@@ -908,10 +909,17 @@ def _is_note(row: Any) -> bool:
 
 
 def _said(note: str) -> Dict[str, bool]:
-    """What a note states: of each root it names, whether the roster lists it; under ``""``, whether the roster is complete."""
-    said, (_before, left, gone) = dict.fromkeys(_NAMED.findall(note), True), note.rpartition("\n" + _GONE)
-    said.update(dict.fromkeys(gone.partition("\n")[0].split(", ") if left else (), False))
-    return {**said, "": _COMPLETE in note} if _COMPLETE in note or _INCOMPLETE in note else said
+    """What a note states: of each root it names, whether the roster lists it; under ``""``, whether the roster is complete.
+    Read by whole lines at the margin, which no title, focus or words of a hold reach (``_row_text``)."""
+    said: Dict[str, bool] = {}
+    for line in note.split("\n"):
+        if named := _NAMED.match(line):
+            said[named[1]] = True
+        elif line.startswith((_GONE, _GONE_BEFORE)):
+            said.update(dict.fromkeys(line.partition("): ")[2].split(", "), False))
+        elif line in (_COMPLETE, _INCOMPLETE) or line.startswith(_COUNT_BEFORE):
+            said[""] = line == _COMPLETE or line.endswith(" complete.")
+    return said
 
 
 def superseded_note_rows(messages: List[Dict[str, Any]]) -> set:
@@ -936,26 +944,33 @@ def _states(note: str, text: str) -> bool:
 
 def _roster_news(roster: Dict[str, Any], messages: List[Dict[str, Any]], exclude: str) -> tuple:
     """``(the note's kind, its text)``: what the roster says now and the request in view does not; no text for nothing.
-    In view stand the head's list of running works (``live_works.head_says``) and the notes after it, and of each root its
-    newest statement there counts. All of it is read from the request itself: what a fold took is said again, and what
-    still stands is not. The whole roster where nothing in view lists the works."""
+    In view stand the list of running works and what a return told of it (``live_works.works_said``) and the notes, and of
+    each root its newest statement there counts. All of it is read from the request itself: what a fold took is said again,
+    and what still stands is not. The whole roster where nothing in view lists the works."""
     rows = {row["task_id"]: row for row in _listed_rows(roster, exclude)}
-    head, notes = head_says(messages, rows), [row["content"] for row in messages if _is_note(row)]
-    if head is None and not notes:
+    lists, notes = works_said(messages, rows), [at for at, row in enumerate(messages) if _is_note(row)]
+    if not lists and not notes:
         return ROSTER_SNAPSHOT_NAME, render_roster_note(roster, exclude=exclude)
-    listed, same, incomplete = head or (set(), set(), False)
-    named: Dict[str, str] = {}  # of each root the newest note about it, "" once one says it left the roster
-    for note in notes:
-        said = _said(note)
-        incomplete = not said.pop("", not incomplete)
-        named.update((task_id, note if there else "") for task_id, there in said.items())
+    # Of each root its newest statement: the note, or whether a list states it as it is now; None once it is said to be gone.
+    named, incomplete = {}, False
+    for at in sorted({*lists, *notes}):
+        if at in lists:
+            said, gap = lists[at]
+        else:
+            note = messages[at]["content"]
+            said = _said(note)
+            gap = not said.pop("") if "" in said else None
+            said = {task_id: note if there else None for task_id, there in said.items()}
+        named.update(said)
+        incomplete = incomplete if gap is None else gap
     lines = [text for task_id, text in ((task_id, _row_text(row)) for task_id, row in rows.items())
-             if not (_states(named[task_id], text) if task_id in named else task_id in same)]
-    if gone := sorted(task_id for task_id in listed | named.keys() if task_id not in rows and named.get(task_id) != ""):
+             if not (_states(how, text) if isinstance(how := named.get(task_id), str) else how)]
+    if gone := sorted(task_id for task_id, how in named.items() if how is not None and task_id not in rows):
         lines.append(_GONE + ", ".join(gone))
     if bool(roster.get("incomplete")) != incomplete:
         lines.append(_COMPLETE if incomplete else _INCOMPLETE)
-    return ROSTER_UPDATE_NAME, "\n".join([ROSTER_NOTE_HEADER + _NEWS + ("" if notes else _ROSTER_GUIDE), *lines]) if lines else ""
+    guided = any(_ROSTER_GUIDE in messages[at]["content"] for at in notes)  # a fold may take the note that had it
+    return ROSTER_UPDATE_NAME, "\n".join([ROSTER_NOTE_HEADER + _NEWS + ("" if guided else _ROSTER_GUIDE), *lines]) if lines else ""
 
 
 def maybe_append_roster_note(ctx: Any, messages: List[Dict[str, Any]], drive_root: Any) -> bool:

@@ -270,6 +270,24 @@ def _change(was: Any, now: Any) -> Any:
     return {key: _change(was.get(key), now.get(key)) for key in {**now, **was} if was.get(key) != now.get(key)}
 
 
+def patched(was: Any, change: Any) -> Any:
+    """``now`` of ``was`` and the ``change`` between them (``_change``)."""
+    if not (isinstance(was, dict) and isinstance(change, dict)):
+        return change
+    now = {**was, **{key: patched(was.get(key), item) for key, item in change.items()}}
+    return {key: item for key, item in now.items() if item is not None}
+
+
+def returned(row: Mapping[str, Any]) -> dict:
+    """What a return's row tells of the Runtime section, as its change (``return_changes``); {} for any other row."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, host_row_intact
+
+    if not isinstance(row, dict) or row.get(HOST_CONTEXT_KIND_KEY) != RETURN_CHANGES_NAME or not host_row_intact(row):
+        return {}
+    told = re.search(r"^Runtime context: (?=\{)", row["content"], re.M)
+    return json.JSONDecoder().raw_decode(row["content"], told.end())[0] if told else {}
+
+
 def _as_read(name: str, text: str) -> tuple[Any, str]:
     """A mixed section as a request shows it: its facts, the works under their ids in either form of their list, and the
     text after them. It stands there exactly once, or this raises: a quoted copy could be taken for it."""
