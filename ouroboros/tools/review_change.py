@@ -1490,15 +1490,17 @@ def _review_change_tool_timeout_sec() -> Optional[float]:
 _DESCRIPTION = (
     "Ask reviewers, other minds, to judge a change, this task's result or the whole system. It commits nothing: "
     "changes of Ouroboros's own body land only through commit_reviewed, which asks its own panel. In any other "
-    "repository a review happens only when you call this. It runs no tests (tests.policy=NOT_RUN). A new review freezes "
-    "its subject and is one paid wave, recorded in the ledger; one about code counts in this work's single paid "
-    "allowance, shared with commit_reviewed (code_review_allowance). The same subject, surface, panel and ask return the "
-    "settled verdict for free (reused=true), even after a guide change; if that wave settled without one, they buy a new "
-    "wave. A message that reaches you while the reviewers read returns the call as pending: they go on, and a saved wait "
-    "can notify this task. A verdict never locks anything. subject=result asks whether this task's result does what was "
-    "asked: with Task review on Auto you ask for it yourself, when another mind's check could change what you deliver or "
-    "your human asks for one. surface=preflight is an early look by one row. subject=system with surface=system is "
-    "/review: the call waits for its report, and every call pays anew."
+    "repository a review happens only when you call this. It runs no tests (tests.policy=NOT_RUN). subject says what "
+    "they read: worktree (the live files), index (what is staged), base..head (with base and head), result or system. A "
+    "new review freezes its subject and is one paid wave, recorded in the ledger; one about code counts in this work's "
+    "single paid allowance, shared with commit_reviewed (code_review_allowance). The same subject, surface, panel and ask "
+    "return the settled verdict for free (reused=true), even after a guide change; if that wave settled without one, they "
+    "buy a new wave. A message that reaches you while the reviewers read returns the call as pending: they go on, and a "
+    "saved wait can notify this task. A verdict never locks anything. subject=result asks whether this task's result does "
+    "what was asked. With Task review on Auto nobody asks this for you: ask when another mind's check could change what "
+    "you deliver or your human asks for one. surface=preflight is an early look by the one row you name in reviewers. "
+    "subject=system with surface=system is /review: one row reads the whole system against BIBLE.md, the call waits for "
+    "the report, and every call pays anew."
 )
 
 
@@ -1535,21 +1537,17 @@ def get_tools() -> List[ToolEntry]:
                         enum=list(ROOTS), default="active_workspace"),
         "workspace_root": _string("A registered folder to review instead (schedule_subagent's workspace_root policy)."),
         "subject": {"type": "string", "enum": list(PUBLIC_SUBJECT_KINDS),
-                    "description": ("base..head = commits between two revisions; index = staged; worktree = live; "
-                                    "system = /review: one row (Main by default) reads the whole installed system "
-                                    "against BIBLE.md and reports (with surface=system); result = this task's result "
-                                    "against what was asked. Its reviewers get the reply and the files and effects the "
-                                    "task produced, frozen by digest, so a view of the result you looked at (a page, a "
-                                    "slide, a frame) reaches them only as a produced file. They judge the result, and "
-                                    "the method only where the owner's words or explicit choice fixed it. A result you "
-                                    "revise after its review is reviewed again only if you ask: delivering it is your "
-                                    "own acceptance. When a Required root delivers unreviewed, the host asks the whole "
-                                    "pool. Result reviews count their own paid cycles.")},
+                    "description": ("What the reviewers read. result: the reply and the files and effects the task produced, "
+                                    "frozen by digest, so a view of the result you looked at (a page, a slide, a frame) "
+                                    "reaches them only as a produced file. They judge the result, and the method only where "
+                                    "the owner's words or explicit choice fixed it. A result you revise after its review is "
+                                    "reviewed again only if you ask: delivering it is your own acceptance. When a Required "
+                                    "root delivers unreviewed, the host asks the whole pool. Result reviews count their own "
+                                    "paid cycles.")},
         "base": _string("Base revision (required for base..head; index/worktree default HEAD)."),
         "head": _string("Head revision (base..head only)."),
-        "surface": _string("change = the panel review; preflight = an optional early look by the ONE row you name, never the "
-                           "commit panel; system and result go with that subject (result is implied by it).",
-                           enum=list(PUBLIC_SURFACES), default=SURFACE),
+        "surface": _string("change = the panel review; preflight = an optional early look, never the commit panel; result is "
+                           "implied by its subject.", enum=list(PUBLIC_SURFACES), default=SURFACE),
         "answer": _string("subject=result only: the reply under review. Omitted = your latest reply in this task."),
         "goal": _string("What the change is meant to achieve."),
         "scope": _string("What the change deliberately covers."),

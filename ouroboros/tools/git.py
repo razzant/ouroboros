@@ -1439,12 +1439,14 @@ def get_tools() -> List[ToolEntry]:
     from ouroboros.review_doctrine import AUTHOR_DISPOSITION_SCHEMA
     from ouroboros.review_waiting import wake_on_schema
     reviewed_commit_contract = (  # one contract, two leads: the older name keeps it whole for callers that see only that name
-        "free deterministic checks, tests, then both panel questions. It takes two calls. The first returns every "
-        "outcome, a PASS or a still running review included, before any commit, tag or push; while reviewers still run, "
-        "the same unchanged call collects their answers. The second brings review_reference and author_disposition, "
-        "your decision on that outcome: it takes the reviewed paths as they are now, or the ones you name, repeats the "
-        "checks and the tests, asks no reviewer and commits. A new panel is paid and counts in the one code-review "
-        "allowance of this work (code_review_allowance), which review_change and a preflight_reviewer share."
+        "free deterministic checks, tests, then both panel questions. It takes two calls. The first, with commit_message, "
+        "takes what this task changed, or the paths you name, and returns every outcome, a PASS or a still running review "
+        "included, before any commit, tag or push; while reviewers still run, the same unchanged call collects their "
+        "answers. The second brings review_reference and author_disposition, your decision on that outcome: it takes the "
+        "reviewed paths as they are now (name any other file in paths), repeats the checks and the tests, asks no reviewer "
+        "and commits. A new panel is paid and counts in the one code-review allowance of this work "
+        "(code_review_allowance), which review_change and a preflight_reviewer share. Any other repository is committed "
+        "with ordinary git."
     )
     reviewed_commit_description = "Commit already-changed files of Ouroboros's own body (system_repo) through the unified reviewed commit workflow: " + reviewed_commit_contract
     legacy_commit_description = "Older name of commit_reviewed: commit changes to Ouroboros's own body through the same reviewed workflow. It runs " + reviewed_commit_contract

@@ -91,14 +91,15 @@ _SCHEMA = {
     "name": "plan_task",
     "description": (
         'Record a plan or consult a council for code, research, deliverables, computer use or action in the world. '
-        'WRITE (free): goal, done_when, affected_paths and/or plan create a revision. Omitted fields carry forward. '
+        'WRITE (free): goal, done_when, affected_paths and/or plan create a revision; the first one needs affected_paths '
+        '([] when no files change). Omitted fields carry forward. '
         "Identical content changes nothing. A path in Ouroboros's own body makes it a body plan and gives participants "
         "the constitutional pack. ASK (the only paid act): ask='council' sends the current revision to the review pool "
         '(Main alone when no reviewer is marked), ask=[ids] to exactly those participants. Asked before any revision, '
         "it is a reading: participants receive your human's words, the objective with its author, the room and your "
         'message, no plan, and say how they read the request; what they raise then is advice. Participants answer in '
         "parallel the first time and see each other's answers on later asks; each receives the plan or its delta, the "
-        'council so far, its own open objections, your message and your attachments. You go on working while they '
+        'council so far, its own open objections, your message and what you attach. You go on working while they '
         'answer; neither a pending ask nor an open objection holds your ending. READ (no arguments, free) shows the current revision, every open '
         'objection with who raised it, who saw which revision, the latest contributions and the pending asks. An '
         'objection stands until the participant who raised it withdraws it (ask that participant again after you revise '
