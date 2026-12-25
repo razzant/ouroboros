@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 
 
 _SKILL_OWNER_STATE_FILENAMES = SKILL_OWNER_STATE_FILENAMES
-_OWNER_STATE_READ_REFUSAL = "⚠️ DATA_READ_BLOCKED: skill owner state is not readable through generic data tools."
+_OWNER_STATE_READ_REASON = "skill owner state is not readable through generic data tools."
 
 
 def _skill_owner_state_read_allowed(ctx: ToolContext) -> bool:
@@ -76,7 +76,7 @@ def _runtime_data_read_check(ctx: ToolContext, *, listing: bool = False, root: s
             if reason := _project_store_access_block(relative) or peer_state(given, target, root=data_root):
                 return str(reason)
         if owner_state_blocked and is_skill_owner_state_read_blocked(target, roots):
-            return _OWNER_STATE_READ_REFUSAL
+            return f"⚠️ DATA_READ_BLOCKED: {_OWNER_STATE_READ_REASON}"
         return ""
 
     return check
@@ -634,7 +634,7 @@ def _data_read(
         return _publish_tool_result(ctx, ToolResult(
             status="blocked",
             code="DATA_BLOCKED",
-            text=_OWNER_STATE_READ_REFUSAL,
+            text=f"⚠️ DATA_READ_BLOCKED: {_OWNER_STATE_READ_REASON}",
         ))
     try:
         content = _read_source_text(target, extent)
