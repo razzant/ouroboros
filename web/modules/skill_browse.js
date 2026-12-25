@@ -13,12 +13,13 @@ import { SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { doorSignHtml } from './page_icons.js';
 import { skillSourcesApi } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { installedSkillModel } from './skill_card_renderer.js';
 import { openSkillDetailSheet } from './skill_detail_sheet.js';
 import { modalNotice } from './toast.js';
 import {
-    buttonHtml, catalogNeedsText, catalogWhoHtml, chipHtml, connectsServices, connectsText, countsAsYoursText, factsText, nameMatch, officialMarkHtml, plural,
-    relativeAge, skillIconHtml, skillNames, skillOfferChanged, skipReviewButtonHtml, statusHtml, trustSentence, versionText,
+    buttonHtml, catalogNeedsText, catalogWhoHtml, chipHtml, connectsServices, connectsText, countsAsYoursText, factsText, isOwnSource, nameMatch,
+    officialMarkHtml, plural, relativeAge, skillIconHtml, skillNames, skillOfferChanged, skipReviewButtonHtml, sourceWords, statusHtml, trustSentence, versionText,
     skillDoorNameHtml,
 } from './skill_presentation.js';
 
@@ -210,20 +211,20 @@ function cardState(item, { policy, installed, other, sameFiles, tied, unsigned, 
     }
     if (failure) {
         return {
-            status: statusHtml(`Couldn’t install ${escapeHtml(item.name)} from ${escapeHtml(item.source_name || 'its source')}`, 'danger'),
+            status: statusHtml(escapeHtml(fmt('Couldn’t install {name} from {source}', { name: item.name, source: sourceWords(item.source_name) || { own: 'its source' } })), 'danger'),
             action: act('Try again', 'install'),
-            note: `${escapeHtml(failure)} Nothing was installed.`,
+            note: escapeHtml(fmt('{error} Nothing was installed.', { error: failure })),
         };
     }
     if (!listed && item.installed && !(item.registry_slug && item.installed.state === 'name_taken')) {
         // The catalog's own join, until the installed listing (which carries every action) has been read.
         return item.installed.state === 'name_taken'
-            ? { status: statusHtml(`You have another “${escapeHtml(item.name)}” (from ${escapeHtml(item.installed.source_name || 'another source')})`, 'warn'), action: '' }
+            ? { status: statusHtml(escapeHtml(fmt('You have another “{name}” (from {source})', { name: item.name, source: sourceWords(item.installed.source_name) || { own: 'another source' } })), 'warn'), action: '' }
             : { status: statusHtml(`Installed · ${escapeHtml(versionText(item.installed.version))}`, 'muted'), action: '' };
     }
     if (other) {
-        const source = other.install?.source?.name || 'another source';
-        return { status: statusHtml(`You have another “${escapeHtml(item.name)}” (from ${escapeHtml(source)})`, 'warn'), action: act('Compare…', 'compare') };
+        const source = sourceWords(other.install?.source?.name) || tx('another source');
+        return { status: statusHtml(escapeHtml(fmt('You have another “{name}” (from {source})', { name: item.name, source })), 'warn'), action: act('Compare…', 'compare') };
     }
     if (unsigned && tied.lifecycle_pending) return { status: statusHtml(tied.lifecycle_kind === 'update' ? 'Updating…' : 'Working…', 'muted', { work: true }), action: '' };
     if (sameFiles || tied) {
@@ -249,7 +250,7 @@ function cardState(item, { policy, installed, other, sameFiles, tied, unsigned, 
         if (installed.enabled) return { status: statusHtml(`On · ${v}`, 'ok'), action: model.widgets ? act('Open widgets', 'widgets', 'ghost') : act('Details', 'open', 'ghost') };
         return { status: statusHtml(`Off · ${v}`, 'muted'), action: act('Turn on', 'turn_on') };
     }
-    if (item.withdrawn) return { status: statusHtml(`Withdrawn by ${escapeHtml(item.source_name || 'its source')}`, 'muted'), action: '' };
+    if (item.withdrawn) return { status: statusHtml(escapeHtml(fmt('Withdrawn by {source}', { source: sourceWords(item.source_name) || { own: 'its source' } })), 'muted'), action: '' };
     return { status: statusHtml(escapeHtml(trustSentence(policy)), 'muted'), action: act('Install', 'install', 'primary') };
 }
 
@@ -371,9 +372,9 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         const counts = new Map();
         for (const item of catalogItems()) counts.set(item.source_id, (counts.get(item.source_id) || 0) + 1);
         const options = [['all', 'All sources'], ...sourceRows().map((source) => [source.id,
-            source.kind === 'registry' ? source.name : `${source.name} (${counts.get(source.id) || 0})`])];
+            source.kind === 'registry' ? source.name : `${source.name} (${counts.get(source.id) || 0})`, !isOwnSource(source.name)])];
         if (!options.some(([value]) => value === state.source)) state.source = 'all';
-        sourceSelect.innerHTML = options.map(([value, label]) => `<option value="${escapeHtml(value)}"${value === state.source ? ' selected' : ''}>${escapeHtml(label)}</option>`).join('');
+        sourceSelect.innerHTML = options.map(([value, label, authored]) => `<option value="${escapeHtml(value)}"${value === state.source ? ' selected' : ''}${authored ? ' data-i18n-authored' : ''}>${escapeHtml(label)}</option>`).join('');
     }
 
     function paintCategories() {
@@ -402,17 +403,19 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     const registry = () => sourceRows().find((source) => source.kind === 'registry'
         && (state.source === 'all' || state.source === source.id)) || null;
 
+    // The status line is plain text: each piece is said whole in the interface's language, a name and an error stand in it as written.
+    const countWords = (count) => `{n} ${count === 1 ? 'skill' : 'skills'}`;
     function browseStatus(count) {
-        const name = escapeHtml(browsedRegistry().name);
+        const source = browsedRegistry().name;
         const { items = [], loading = true, more = false, error = '' } = state.browse || {};
         const order = state.sort === 'updated' ? 'recently updated' : 'most downloaded';
-        if (error && !more) return `Couldn’t read ${escapeHtml(error)}`;
-        if (loading && !more) return `Asking ${name} for its ${order} skills…`;
-        if (!count) return items.length ? `No ${name} skill is marked Official` : `${name} answered with no skills`;
-        const parts = [`${plural(count, 'skill')} from ${name}, ${order} first`];
-        if (error) parts.push(`couldn’t read more from ${escapeHtml(error)}`);
-        else if (loading) parts.push('reading more…');
-        else parts.push(`type and press Enter to search all of ${name}`);
+        if (error && !more) return fmt('Couldn’t read {error}', { error });
+        if (loading && !more) return fmt(`Asking {source} for its ${order} skills…`, { source });
+        if (!count) return fmt(items.length ? 'No {source} skill is marked Official' : '{source} answered with no skills', { source });
+        const parts = [fmt(`${countWords(count)} from {source}, ${order} first`, { n: count, source })];
+        if (error) parts.push(fmt('couldn’t read more from {error}', { error }));
+        else if (loading) parts.push(tx('reading more…'));
+        else parts.push(fmt('type and press Enter to search all of {source}', { source }));
         return parts.join(' · ');
     }
 
@@ -420,29 +423,30 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         if (browsedRegistry()) return browseStatus(count);
         const parts = [];
         const sourceNames = new Set(visibleItems().map((item) => item.source_id));
-        const asked = escapeHtml(registry()?.name || '');
+        const asked = registry()?.name || '';
         if (!state.catalog && !state.catalogError) return 'Reading the catalogs…';
-        if (state.catalogError && !state.catalog) return `Couldn’t read the catalogs: ${escapeHtml(state.catalogError)}. Refresh to try again.`;
-        if (state.catalogError) parts.push(`Couldn’t refresh the catalogs: ${escapeHtml(state.catalogError)}. Showing the earlier list`);
+        if (state.catalogError && !state.catalog) return fmt('Couldn’t read the catalogs: {error}. Refresh to try again.', { error: state.catalogError });
+        if (state.catalogError) parts.push(fmt('Couldn’t refresh the catalogs: {error}. Showing the earlier list', { error: state.catalogError }));
         if (state.query) {
-            parts.push(`${plural(count, 'skill')} match “${escapeHtml(state.query)}”`);
-            if (state.searching) parts.push(`asking ${asked}…`);
-            else if (state.searchError) parts.push(`${asked} couldn’t be searched: ${escapeHtml(state.searchError)}`);
-            else if (state.search?.registry_error) parts.push(`couldn’t search ${escapeHtml(state.search.registry_error)}`);
-            else if (state.search) parts.push(`${asked} answered`);
-            else if (asked) parts.push(`press Enter to search ${asked} too`);
+            parts.push(fmt(`${countWords(count)} match “{query}”`, { n: count, query: state.query }));
+            if (state.searching) parts.push(fmt('asking {source}…', { source: asked }));
+            else if (state.searchError) parts.push(fmt('{source} couldn’t be searched: {error}', { source: asked, error: state.searchError }));
+            else if (state.search?.registry_error) parts.push(fmt('couldn’t search {error}', { error: state.search.registry_error }));
+            else if (state.search) parts.push(fmt('{source} answered', { source: asked }));
+            else if (asked) parts.push(fmt('press Enter to search {source} too', { source: asked }));
         } else if (state.category !== 'all') {
-            parts.push(`${plural(count, 'skill')} in ${escapeHtml(categoryLabels().get(state.category) || state.category)}`);
+            parts.push(fmt(`${countWords(count)} in {category}`, { n: count, category: { own: categoryLabels().get(state.category) || state.category } }));
         } else {
-            parts.push(`${plural(count, 'skill')} from ${plural(sourceNames.size, 'source')}`);
-            if (asked) parts.push(`${asked} joins the list when you search`);
+            parts.push(tx(`${plural(count, 'skill')} from ${plural(sourceNames.size, 'source')}`));
+            if (asked) parts.push(fmt('{source} joins the list when you search', { source: asked }));
         }
         // A failed fetch keeps the last list (state ready, the failure in `error`); the line says both.
         for (const source of state.catalog?.sources || []) {
             if (source.state === 'error' || (source.state === 'ready' && source.error)) {
                 const age = source.state === 'ready' ? relativeAge(source.last_read_at) : '';
-                parts.push(`${escapeHtml(source.name)} couldn’t be read just now (${escapeHtml(source.error || 'no answer')})${age ? `. Showing its skills from ${escapeHtml(age)}` : ''}`);
-            } else if (source.state === 'reading') parts.push(`reading ${escapeHtml(source.name)}…`);
+                parts.push(fmt(age ? '{source} couldn’t be read just now ({error}). Showing its skills from {age}' : '{source} couldn’t be read just now ({error})',
+                    { source: source.name, error: source.error || { own: 'no answer' }, age: { own: age } }));
+            } else if (source.state === 'reading') parts.push(fmt('reading {source}…', { source: source.name }));
         }
         return parts.join(' · ');
     }
@@ -540,7 +544,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     function shelfCopy(items) {
         if (new Set(items.map((item) => item.source_id)).size !== 1) return 'Picked by Ouroboros · Each card says how it installs';
         const hub = (state.catalog?.sources || []).find((row) => row.id === items[0].source_id && row.kind === 'hub');
-        return `Picked by ${hub?.name || 'Ouroboros'} · ${trustSentence(policyOf(items[0]))}`;
+        return `${fmt('Picked by {source}', { source: hub?.name || 'Ouroboros' })} · ${trustSentence(policyOf(items[0]))}`;
     }
 
     function render() {
@@ -552,7 +556,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
         officialToggle.setAttribute('aria-checked', state.officialOnly ? 'true' : 'false');
         const browsing = browsedRegistry();
         const items = browsing ? visibleItems() : sortCatalogItems(visibleItems(), state.sort, state.query);  // a registry's page keeps its order
-        statusEl.innerHTML = statusLine(items.length);
+        statusEl.innerHTML = escapeHtml(statusLine(items.length));
         statusEl.dataset.tone = (state.catalogError && !state.catalog) || (browsing && state.browse?.error) ? 'danger' : 'muted';
         const shelf = shelfItems(state.catalog, host.installedByName(), state);
         // Shown once: Hide dismisses the shelf on this device for good (SPEC §8.2).
@@ -596,8 +600,8 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     function browseEmptyHtml(source) {
         const { items = [], loading = true, error = '' } = state.browse || {};
         if (loading) return '';
-        if (error) return `<p class="skills-empty">Nothing was loaded from ${escapeHtml(source.name)}.</p>${buttonHtml('Try again', { attrs: 'data-browse-action="browse_retry"' })}`;
-        return items.length ? `<p class="skills-empty">${escapeHtml(source.name)}’s skills have no Official mark here, so Official only hides them.</p>` : '';
+        if (error) return `<p class="skills-empty">${escapeHtml(fmt('Nothing was loaded from {source}.', { source: source.name }))}</p>${buttonHtml('Try again', { attrs: 'data-browse-action="browse_retry"' })}`;
+        return items.length ? `<p class="skills-empty">${escapeHtml(fmt('{source}’s skills have no Official mark here, so Official only hides them.', { source: source.name }))}</p>` : '';
     }
 
     /** Repaint only the action rows (installed listing changed); scroll position and grids stay. */
@@ -746,12 +750,12 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             });
             if (result?.already_installed) {
                 state.pending.delete(item.id);
-                notice(`${item.name} is already installed from ${item.source_name || 'this source'}.`, 'muted');
+                notice(fmt('{name} is already installed from {source}.', { name: item.name, source: sourceWords(item.source_name) || { own: 'this source' } }), 'muted');
             } else {
                 state.pending.set(item.id, { phase: result?.basis === 'review' ? 'reviewing' : 'installing', startedAt: Date.now() });
-                notice(result?.basis === 'review'
-                    ? `${item.name} is installing. Ouroboros reviews it before it runs.`
-                    : `${item.name} is installing. It turns on as soon as it is ready.`, 'ok');
+                notice(fmt(result?.basis === 'review'
+                    ? '{name} is installing. Ouroboros reviews it before it runs.'
+                    : '{name} is installing. It turns on as soon as it is ready.', { name: item.name }), 'ok');
             }
         } catch (err) {
             state.pending.delete(item.id);
@@ -761,7 +765,7 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
             if (code === 'candidate_changed') {
                 if (state.sheet?.item === item) state.sheet.handle.rejectOffer();
                 notice('This offer changed. Refresh Browse and try again.', 'warn');
-            } else if (['name_taken', 'name_collision', 'update_instead'].includes(code)) notice(`${item.name}: ${err.message}`, 'warn');
+            } else if (['name_taken', 'name_collision', 'update_instead'].includes(code)) notice(fmt('{name}: {error}', { name: item.name, error: err.message }), 'warn');
             else state.failures.set(item.id, err?.message || String(err));
         }
         repaintStates();

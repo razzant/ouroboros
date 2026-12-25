@@ -8,7 +8,9 @@ import { configuredApiProviders, routeChoiceGroups } from '../modules/route_edit
 import { markChosenTiers, modelRoleRows as roleRows, resolveModelRoleAssignments, retainedTierOf, roleBody, setupTiers,
     tierMapKey } from '../modules/model_role_values.js';
 import { settingsTitle } from '../modules/settings_home.js';
+import { pendingMisses } from '../modules/i18n.js';
 import { toneOf } from './helpers/button_html.js';
+import { ENGLISH, RUSSIAN, markupOf, overlaid, speak } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 
@@ -703,6 +705,20 @@ test('the wizard cannot apply a draft from a prior server after returning to the
     await scene.type('8192');
     await scene.apply();
     assert.deepEqual(scene.writes, [[scene.a, 'server-a2', 8192]]);
+});
+
+test('a refused maximum shows the server\'s own words as written; the next words of that line are the interface\'s again', async (t) => {
+    const scene = await maximumProposalScene(t), line = scene.row.querySelector('[data-response-note]');
+    await scene.type('8192');
+    scene.writeError = 'Settings';
+    await scene.apply();
+    assert.deepEqual([line.textContent, line.hasAttribute('data-i18n-authored')], ['Settings', true]);
+    assert.equal(overlaid(() => markupOf(line)).page.textContent, 'Settings', 'a word the memory knows is not changed there');
+    scene.writeError = '';
+    await scene.type('8192');
+    await scene.apply();
+    assert.match(line.textContent, /8,192 tokens/);
+    assert.equal(line.hasAttribute('data-i18n-authored'), false);
 });
 
 for (const outcome of ['saved', 'refused', 'new edit']) {
@@ -1704,6 +1720,21 @@ test('an empty Safety Supervisor\'s page names the route it runs on as the runti
     const viaLight = await rolePage(t, 'safety', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_LIGHT: 'openai::gpt-light',
         OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'fast' } });
     assert.equal(placeholder(viaLight), 'Empty uses the Light model: gpt-light');
+});
+
+test('an account\'s name and a key\'s own label in a role\'s lines are never asked of the translator; the lines around them are', async (t) => {
+    speak(RUSSIAN);
+    t.after(() => speak(ENGLISH));
+    const safety = await rolePage(t, 'safety', { ...MAIN_ON_CODEX, OUROBOROS_MODEL_ACCOUNTS: { main: 'quill' } });
+    const placeholder = safety.host.querySelector('[data-model-role-model]').getAttribute('placeholder');
+    assert.equal(placeholder, 'Empty uses the Light model: gpt-6-astra · account quill');
+    const key = (name) => ({ id: `openai@${name}`, kind: 'openai', name, label: `Quill ${name}`, builtin: false, enabled: true, configured: true, source: 'settings', display: `OpenAI · Quill ${name}` });
+    const main = await rolePage(t, 'main', { OUROBOROS_MODEL: 'openai::gpt-main', _meta: { main_connection_choice: ['openai@work', 'openai@home'], connections: [key('work'), key('home')] } });
+    const status = main.host.querySelector('[data-model-role-status]');
+    assert.match(status.textContent, /Main is not set yet\. Choose the key it uses: .*Quill work or .*Quill home\./);
+    const templates = pendingMisses();
+    assert.deepEqual([...templates, ...overlaid(() => `<input placeholder="${placeholder}">${markupOf(status)}`).asked].filter((said) => /quill/i.test(said)), []);
+    for (const said of ['account {name}', 'Empty uses the Light model', 'Main is not set yet. Choose the key it uses: {keys} or {last}.']) assert.ok(templates.includes(said), `${said} is asked for`);
 });
 
 /* --- Read again beside a role's unread catalogue (owner decision of 27.11.2026: retry where the field is) --- */

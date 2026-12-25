@@ -7,7 +7,7 @@ import test from 'node:test';
 
 import { normalizeConnector, normalizePlace, normalizePlacesResponse, normalizePlaceStatus } from '../modules/consciousness_api.js';
 import { SILENT_CARD, WAKE_FACT_WORDS } from '../modules/consciousness_words.js';
-import { inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
+import { failureStatus, inheritedModelWords, placeChangeFor, placeSheetBodyHtml, placeSheetMetaText, openPlaceSheet, recentRooms } from '../modules/place_sheet.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { createLayerStack } from '../modules/layers.js';
 import { buttonsIn } from './helpers/button_html.js';
@@ -16,6 +16,7 @@ import { setup, NodeStub } from './dashboard_dom_fixture.js';
 import { FLUENT } from '../modules/fluent_glyphs.js';
 import { installCardDom } from './helpers/card_dom.js';
 import { doorIn, drawnDoor } from './helpers/door_sign.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const FIXTURE = JSON.parse(fs.readFileSync(new URL('./fixtures/consciousness_contract.json', import.meta.url), 'utf8'));
@@ -318,6 +319,26 @@ test('a row names its account only where one person has several', () => {
     const at = (...accounts) => placeSheetBodyHtml({ ...slack, ownerAccounts: accounts.map((accountId) => ({ actorId: 'U1', label: 'Anton', confirmedAt: '', accountId })) });
     for (const accountId of ['T1', 'T2', '']) assert.doesNotMatch(at(accountId), /for account|for every account/);
     assert.match(at('', 'T2'), /for every account<[\s\S]*for account T2</);
+});
+
+test('the translator is asked for the sheet\'s words, never for an account, a place, a thread, a connector\'s kind or a refusal', (t) => {
+    const page = overlayPage(t);
+    const place = { ...slack, serviceLabel: 'Settings', label: 'Settings', description: { text: 'Quill purpose', author: 'owner' }, workingFolder: '/quill/7',
+        facts: ['mention', 'signal.quill_mail'], wakes: [{ fact: 'mention', author: 'owner' }],
+        ownerAccounts: [{ actorId: 'U1', label: 'Settings', confirmedAt: '2026-11-07T13:09:35Z', accountId: 'quill-1' }, { actorId: 'U1', label: 'Settings', confirmedAt: '', accountId: '' }],
+        sharedOwnerAccounts: [{ actorId: 'U7', label: 'Quill 7', confirmedAt: '', accountId: '', placeLabel: 'Settings' }],
+        accountCandidates: [{ actorId: 'quill@private.test', label: '' }] };
+    const refused = failureStatus(Object.assign(new Error('Quill 7 is not here'), { status: 409 }));
+    const rooms = [{ room_chat_id: 7, label: 'Settings', address: 'quill', last_at: '', thread_id: 'quill-7', unanswered_count: 2 }];
+    const root = page.draw(placeSheetBodyHtml(place, { circles: [], roomIndex: { rooms }, serviceLabel: 'Settings', status: { state: refused },
+        identity: { sends_as: { id: 'Q2', label: 'Quill 2', kind: 'user' }, reads_as: [{ id: 'Q3', label: 'Settings', kind: 'user' }] } }));
+    assert.deepEqual(page.asked().filter((key) => /quill/i.test(key)), []);
+    assert.deepEqual(root.querySelectorAll('strong').map((node) => node.textContent), ['Settings', 'Settings', 'Quill 7', 'quill@private.test']);
+    assert.equal(root.querySelector('.place-room-row').getAttribute('title'), 'Thread quill-7');
+    assert.ok(root.querySelectorAll('[data-i18n-authored]').some((node) => node.textContent === 'Signal.quill mail'), 'a kind only its connector knows keeps its spelling');
+    for (const key of ['Not my account: remove {name}', 'confirmed in {place}', 'It writes here as {label}', 'Thread {id}', 'Mentions', 'This is me', '{n} open focuses']) {
+        assert.ok(page.asked().includes(key), key);
+    }
 });
 
 test('place and connector normalization keep labels and Safety without projected identity or confirm flags', () => {

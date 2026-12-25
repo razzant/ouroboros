@@ -68,7 +68,7 @@ First start (§2)
   onboarding_overlay.js — the sandbox of the setup frame, the one place that sets it
 Shared
   page_header.js, ui_interactions.js, scroll_fade.js, utils.js — headers and tabs, dialogs and menus, the fade at an edge, small helpers ("Navigation and shared UI contracts")
-  i18n.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names
+  i18n.js, i18n_keys.js, i18n_phrases.js, i18n_locale.js, settings_language.js — translating the interface and nothing else: no messages, logs, code or names
   layout.js, layers.js, host_telegram.js, keyboard_viewport.js, drawer_drag.js — wide or narrow; what lies over a page and how Escape, Back or a close control dismisses it; Telegram's header, Back button and safe areas; a room above the on-screen keyboard; the drawer that follows a finger
   shell_motion.js, motion.js, room_retire.js, page_places.js — the motion between places; when a motion has ended and whether my human asked for less; a room that was left, kept whole but inactive; the scroll positions of what is hidden
   page_icons.js, fluent_glyphs.js, segment_fill.js, ui_hint.js, toast.js — icons as SVG on a field of 20×20 and their paths from the Iconify `fluent` set; the fill that slides to the chosen option of a row; floating hints; short notices
@@ -81,7 +81,7 @@ The page needs no build step, and it is the same in the app, a browser and Docke
 
 All rooms share one WebSocket; durable facts are read over HTTP (§4). Where a message belongs, how a work ended, whether it still lives and what a press achieved, the page learns from the server; its own text, timers and lists prove nothing. A page can outlive the server it came from, so `utils.loadVersion` reads the version from `/api/health` at the start and at each opening of the socket.
 
-**The language.** The interface is written in English, and `i18n.js` translates it on display from this installation's `state/i18n/<tag>.json`; a phrase without a translation stays English. For English, `en.json` there holds only my human's own wordings. `ouroboros/i18n_memory.py` keeps these files and `ouroboros/ui_translation.py` makes the translations (§10 invariant 29).
+**The language.** The interface is written in English, and `i18n.js` translates it on display from this installation's `state/i18n/<tag>.json`; a phrase without a translation stays English. For English, `en.json` there holds only my human's own wordings. `ouroboros/i18n_memory.py` keeps these files and `ouroboros/ui_translation.py` makes the translations (§10 invariant 29). A phrase is looked up without the names, amounts and times in it: a number is a slot, and a phrase that the page filled with `fmt` is known by its template (DEVELOPMENT "Words and values"). Dictionaries made before that also held such names and amounts; `ouroboros/i18n_cleanup.py` takes them out once.
 
 **Links that leave the page.** `i18n.js` looks up the label of an external link in two forms, the current one and the older one that ended in a typed `↗`, also inside a sentence with numbered placeholders. My human's own wording wins over an imported one, and an imported one over a generated one; at a tie the current label wins. The arrow that the page draws replaces a typed arrow at the edge of a label, never one inside the words. No other text is looked up under a second form.
 

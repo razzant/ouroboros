@@ -22,6 +22,7 @@ import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
 import { toneOf } from './helpers/button_html.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -7635,4 +7636,82 @@ test('Web search keeps an unchanged-source approval unknown when its readback an
     await page.press(save);
     assert.deepEqual([page.server.posts.length, page.asked.length, result.textContent], [1, 1, 'Nothing to save.']);
     assert.deepEqual([model.value, page.server.values[MODEL_KEY]], ['gpt-saved', 'gpt-saved']);
+});
+
+test('an MCP server’s name, tools, addresses and skill stand as written on the list and on its page; the phrases around them are asked for', async (t) => {
+    const remote = { id: 'quill_srv', name: 'Settings', enabled: true, transport: 'streamable_http', url: 'https://quill.example/mcp', headers: { 'X-Quill': '***set***' } };
+    const bound = { id: 'quill_own', name: 'Quill', enabled: true, transport: 'stdio', skill: 'quill_skill' };
+    const status = () => response({ enabled: true, sdk_available: true, servers: [remote, bound].map(({ id, skill }) => ({ id, enabled: true, skill, transport: 'stdio', tool_count: 1,
+        listed_at: LISTED_AT, tools: [{ name: 'quill_read', description: 'Reads the notes of Quill' }] })) });
+    // The document that comes back after this test is a bare one: the overlay's translator, which stands for the process, finds no text in it.
+    const back = globalThis.document || {};
+    back.createTreeWalker ??= () => ({ nextNode: () => null });
+    back.documentElement ??= new NodeStub('html');
+    const listed = await open(t, 'tools', { values: { MCP_SERVERS: [remote, bound] }, status });
+    NodeStub.prototype.cloneNode = function () { return new NodeStub(this.tagName); };
+    t.after(() => { delete NodeStub.prototype.cloneNode; });
+    const page = overlayPage(t, { doc: listed.document });
+    listed.window.dispatchEvent(new CustomEvent('ouro:language-changed'));  // the list says its phrases again in this language
+    page.read(listed.container);
+    assert.equal(head(listed.container, 'quill_srv').querySelector('[data-entry-switch]').getAttribute('aria-label'), 'Use Settings', 'a server may be called Settings');
+    const titles = [];
+    for (const id of ['quill_srv', 'quill_own']) {
+        const editor = new NodeStub();
+        const handle = await settingsPageFor(`tools/${id}`).mount(editor, { path: `tools/${id}`, ctx: { ...listed.ctx, setLiteralTitle: (name) => titles.push(name) } });
+        await settle();
+        if (id === 'quill_srv') {
+            const address = editor.querySelector('[data-mcp-field="url"]');
+            address.value = 'https://other.example/mcp';
+            await address.fire('input');
+            assert.match(editor.querySelector('[data-mcp-endpoint-notice]').textContent, /from https:\/\/quill\.example to https:\/\/other\.example\. Saved values of X-Quill stay/);
+        }
+        page.read(editor);
+        assert.equal(editor.querySelector('.mcp-tools-list').querySelector('strong').textContent, 'quill_read');
+        handle?.unmount?.();
+    }
+    assert.deepEqual([...new Set(titles)], ['Settings', 'Quill'], 'the page is titled by the name as written');
+    // Several entries with one ID: their page is titled by that ID, as written too.
+    applyMcpSettings({ MCP_SERVERS: [{ ...remote, id: 'quill_two' }, { ...bound, id: 'quill_two' }] });
+    const twin = new NodeStub();
+    (await settingsPageFor('tools/quill_two').mount(twin, { path: 'tools/quill_two', ctx: { ...listed.ctx, readSettings: async () => null, setLiteralTitle: (name) => titles.push(name) } }))?.unmount?.();
+    page.read(twin);
+    assert.equal(titles.at(-1), 'quill_two');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|other\.example/i.test(key)), []);
+    for (const key of ['Use {server}', 'Address changes from {from} to {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.', 'Tools it offers', 'Discovered tools']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+    assert.ok(asked.some((key) => key.startsWith('The server the skill {skill} declares.')) && asked.some((key) => key.includes('The skill {skill} sets this lifetime')));
+});
+
+test('a key, an account and a model on the Models list and in the search preview stand as written; the sentences around them are asked for', async (t) => {
+    // The document that comes back after this test is a bare one, as in the test above.
+    const back = globalThis.document || {};
+    back.createTreeWalker ??= () => ({ nextNode: () => null });
+    back.documentElement ??= new NodeStub('html');
+    const listed = await open(t, 'models', { values: { OUROBOROS_MODEL: 'claudexor::codex=quill-main', OUROBOROS_MODEL_ACCOUNTS: { main: 'quill@private.test' }, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_SAFETY: '',
+        OUROBOROS_MODEL_VISION: 'openai::Settings', OUROBOROS_MODEL_FALLBACKS: 'openai@quill::quill-2, openai::quill-3',
+        OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'quill', label: 'Quill', enabled: false, api_key: 'sk-q' }] } });
+    NodeStub.prototype.cloneNode = function () { return new NodeStub(this.tagName); };
+    t.after(() => { delete NodeStub.prototype.cloneNode; });
+    const page = overlayPage(t, { doc: listed.document });
+    listed.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });  // the rows are said again in this language
+    await settle();
+    page.read(listed.container);
+    const value = (id) => inside(listed.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]').textContent;
+    assert.deepEqual([value('models:vision'), value('models:safety')], ['Settings', 'quill-main · account quill@private.test · 64K window setting · as Main, via Light'], 'a model may be called Settings');
+    assert.equal(inside(head(listed.container, 'fallback/1'), '.ui-row-meta').textContent, 'OpenAI · Quill is turned off in Accounts; nothing is sent through it.');
+    listed.routes.set('/api/settings?websearch_preview=1', async () => response({ legs: [{ source: 'openai', model: 'quill-search' }, { source: 'deepseek', connection: 'quill' }], unapplied_model: 'quill-old' }));
+    const search = new NodeStub();
+    const handle = await settingsPageFor('models/role/websearch').mount(search, { path: 'models/role/websearch', ctx: listed.ctx });
+    await settle();
+    page.read(search);
+    assert.match(search.querySelector('[data-websearch-preview]').textContent, /^Uses OpenAI, then DeepSeek\. No built-in search serves the saved model quill-old;/);
+    handle?.unmount?.();
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['{key} is turned off in Accounts; nothing is sent through it.', 'account {name}', 'as Main, via Light',
+        'Uses OpenAI, then DeepSeek. No built-in search serves the saved model {saved}; Auto uses the recommended models.', 'OpenAI · {model1}; DeepSeek · connection {key2}. Uses saved account credentials.']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
 });

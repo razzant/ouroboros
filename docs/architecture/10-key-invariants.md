@@ -30,7 +30,7 @@ A **room** is one conversation: Main, where my human talks with me, a Project, w
 
 Three facts are stored apart: that the host refused to continue a work for a technical reason, that the work ran, and that it may run. A refusal keeps the saved work, and proof of one run never permits another. What cannot be read is recorded as a gap, which holds back only what depends on it. A stop of the task, of its tree and of the installation are separate facts too: lifting one leaves the others.
 
-**29. The interface is written in English and translated when it is shown.** No dictionary and no list of languages ships with the code, so an update never collides with a translation. A phrase that code translates itself is marked as done (`data-i18n-skip`), or the display would take it for an English phrase without a translation. The host's own notices are stored in English, a missing phrase stays English, and names and text written by a person or a model are not translated (§3, `ouroboros/i18n_memory.py`).
+**29. The interface is written in English and translated when it is shown.** No dictionary and no list of languages ships with the code, so an update never collides with a translation. A phrase that code translates itself is marked as done (`data-i18n-skip`), or the display would take it for an English phrase without a translation. The host's own notices are stored in English, a missing phrase stays English, and names and text written by a person or a model are not translated. They never enter the dictionary either: a name, an amount, a time or a task id stands beside a phrase or in its slot and never becomes a key (§3, `ouroboros/i18n_memory.py`).
 
 ### Starting work and correcting it
 

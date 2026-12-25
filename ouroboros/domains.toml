@@ -670,6 +670,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/drive_use.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
 "ouroboros/i18n_memory.py" = "D12"
+"ouroboros/i18n_cleanup.py" = "D12"
 "ouroboros/workspace_patch_capture.py" = "D17"
 "ouroboros/workspace_capture_result.py" = "D17"
 "ouroboros/workspace_file_outputs.py" = "D17"

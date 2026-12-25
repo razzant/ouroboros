@@ -52,7 +52,7 @@ export const ROWS = [
         name: 'Work you gave it', meta: 'What a second model reads before a step of your tasks runs.',
         more: 'Outside Cyber Pro Ouroboros cannot lower its own checks; under Cyber Pro it may set them too. Logs can show when this setting skips a check; not every unchecked step has a log entry. Some harmless calls still get checked because of their arguments or where they run.',
         control: { kind: 'strip', options: [
-            { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+            { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
             { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Your work', 'safety level', 'Off', 'Light', 'Full'],
@@ -60,7 +60,7 @@ export const ROWS = [
     { id: 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE', keys: ['OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'], page: 'permissions', fold: false,
         name: 'Its own life', meta: 'What a second model reads before a step it takes on its own, places included.', more: '',
         control: { kind: 'strip', options: [
-            { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+            { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
             { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
             { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' }] },
         aliases: ['Safety Supervisor', 'Safety', 'Consciousness', 'safety level', 'Check consciousness fully'],
