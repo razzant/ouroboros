@@ -1122,12 +1122,13 @@ def handle_tool_calls(
     results, control = (execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
                         if ended_by is None else  # nothing was entered: each call's own settlement
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
+    # A raw control leaves typed, a Stop and a passed deadline at once. A pause, a spent limit, a request to finish (its last
+    # answer reads the batch) and a refusal before its call's effect leave below, after the results.
     if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
             and not isinstance(control, BudgetExceeded)
             and (getattr(control, "control_reason", "") != "finalize_requested" if isinstance(control, ModelWaitInterrupted)
                  else not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a spent limit, a Wrap up (its summary reads the batch) and a refusal before
-        # its call's effect leave below, after the results
+        raise control
     errors = 0
     try:
         errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
