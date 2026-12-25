@@ -100,8 +100,8 @@ function offScreen(t) {
 }
 
 // The reader turned back into history: an upward wheel away from the top edge.
-function readUp(f) {
-    f.messages.scrollTop = 400;
+function readUp(f, top = 400) {
+    f.messages.scrollTop = top;
     for (const handler of f.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -1, target: f.messages, timeStamp: 0 });
 }
 
@@ -2899,7 +2899,7 @@ for (const insideBox of [false, true]) test(`a shared catch-up updates rows afte
         Object.assign(box, { scrollTop: 200, scrollHeight: 1000, clientHeight: 400 });
         document.defaultView = { getComputedStyle: node => ({ overflowY: node === box ? 'auto' : 'visible' }) };
         for (const handler of f.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: 1, target: box, timeStamp: 1000 });
-    } else readUp(f);
+    } else readUp(f, 200);  // within the shorter feed the present leaves
     const place = f.messages.scrollTop;
     recent.release(page(presentRows(905), 'page:fresh', 'before:1'));
     await drain();

@@ -150,7 +150,7 @@ def test_worker_dirty_check_leaves_a_live_writers_old_lock(tmp_path):
         result, _issues = checks.check_uncommitted_changes(_worker_env(repo))
         assert writer.lock.stat().st_ino == inode
         assert writer.finish() == 0, writer.stderr
-    assert result["status"] != "error", result
+    assert result["status"] != checks.UNCHECKED, result
     assert {"seed.txt", "first.txt"} <= set(_git(repo, "ls-files").split())
 
 

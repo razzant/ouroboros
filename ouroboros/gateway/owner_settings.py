@@ -62,6 +62,7 @@ from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.control_actor import PAUSE_AUTHORS
 from ouroboros.gateway._helpers import json_error, request_drive_root
 from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, mark_scalar_inverses, saved_document
+from ouroboros.redaction import saved_key_values
 from ouroboros.safety_config import SUPERVISOR_AXES
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
@@ -1322,6 +1323,7 @@ def _owner_update_settings(
         _config._release_settings_lock(fd)
         if committed is not None:
             _retire_unserved_prior_routes(committed)
+            saved_key_values()  # a key this write brought is hidden in this process's logs from here
 
 
 PRIOR_ROUTE_REFUSAL = (

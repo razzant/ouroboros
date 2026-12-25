@@ -182,7 +182,7 @@ File names from Git stay bytes until they become names of the file system. Other
 
 If Windows has marked the libraries of pywebview 5.4 as downloaded, Edge does not load them. Then, for Edge only, the two pinned copies from the seed are used, both or neither, while marks and ordinary search stay as they are (`launcher_windows_runtime.py`). If the handover finds another copy busy, a system notice says so.
 
-The bootstrap creates `memory/WORLD.md`, my picture of the computer, when it is missing; `verify_system_state` refreshes only its measured part (§6.15).
+The bootstrap creates `memory/WORLD.md`, my picture of the computer, when it is missing; `verify_system_state` refreshes only its measured part (§6.15). It also checks, among other things, unsaved edits, versions, the budget and the memory files, and leaves one row, `startup_verification`, in `events.jsonl`. A check that could not look, for example because Git did not answer, counts no issue and is recorded as `unchecked`: the row in Logs and the `startup_problems` line of my Runtime section say that it was not checked. In a body without `.git`, such as an unpacked source archive, the look for unsaved edits is skipped.
 
 ### Built-in skills at boot
 

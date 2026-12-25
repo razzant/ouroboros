@@ -975,16 +975,16 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
     verb = read_command(command).name
     if verb not in {"/panic", "/restart"}:
         return None
+    if verb == "/panic":  # nothing is loaded for it: a broken module cannot stand between Panic and the exit
+        # ``accepted``: a Panic door's other folder than the one it was built for (#5015)
+        return lambda accepted=None: _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
     from supervisor.message_bus import try_get_bridge
 
-    if (verb == "/restart" and _supervisor_thread and _supervisor_thread.is_alive()
+    if (_supervisor_thread and _supervisor_thread.is_alive()
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
-        if verb == "/panic":  # nothing is loaded before it: a broken module cannot stand between Panic and the exit
-            _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
-            return True
+    def execute():
         if source != "web":
             from ouroboros.server_control import external_owner_binding
             from supervisor.state import load_state

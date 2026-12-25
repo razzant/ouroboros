@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Mapping, MutableMapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional
 
 log = logging.getLogger(__name__)
 KEY = "OUROBOROS_CLAUDE_MODEL_SOURCE"
@@ -149,6 +149,21 @@ def with_cache_options(target: Dict[str, Any]) -> Dict[str, Any]:
     own = rows.get(target.get("resolved_model"))
     listed = list(rows.values()) if own is None else [own]
     return {**target, CACHE_OPTIONS_KEY: [name for name in _CACHE_OPTIONS if listed and all(name in row for row in listed)]}
+
+
+def catalog_with_cache_options(connection: str, read: Callable[[], dict]) -> dict:
+    """Read the selected Claude catalog, remembering options only for the engine that answered.
+
+    Capture the build before the transport read: a restart while it is answering cannot attach
+    the old program's options to the new engine's build.
+    """
+    from ouroboros.gateways.claudexor_metadata import serving_build
+
+    build = serving_build(connection)
+    catalog = read()
+    if build:
+        remember_cache_options(connection, build, catalog)
+    return catalog
 
 
 def remember_cache_options(connection: str, build: Any, catalog: Mapping[str, Any]) -> None:

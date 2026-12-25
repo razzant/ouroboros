@@ -74,6 +74,35 @@ def test_a_stored_no_stays_one_where_a_blank_is_not_and_never_becomes_a_name():
         assert read(key, ["a", "b"]) == ("a, b" if key in COMMA_LISTS else '["a","b"]'), key
 
 
+@pytest.mark.parametrize("no", [False, 0, "false", "No", "0", "off"])
+def test_a_saved_no_is_off_for_helpers_and_for_the_review_of_results(monkeypatch, tmp_path, no):
+    """``ouroboros settings set OUROBOROS_SUBAGENTS_MODE false`` was taken and read as Auto, without a word."""
+    from ouroboros import config as cfg
+
+    keys = ["OUROBOROS_SUBAGENTS_MODE", "OUROBOROS_TASK_REVIEW_MODE"]
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(cfg, "_BOOT_RUNTIME_MODE", "advanced")
+    cfg.SETTINGS_PATH.write_text(json.dumps(dict.fromkeys(keys, no)), encoding="utf-8")
+    saved, environ = cfg.load_settings(), {}
+    cfg.apply_settings_to_env(saved, environ=environ, keys=keys)
+    assert [saved[key] for key in keys] == [environ[key] for key in keys] == ["off", "off"]
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", str(no))  # said by the launch environment
+    assert cfg.get_task_review_mode() == "off"
+    for key in keys:
+        read = cfg._coerce_setting_value
+        assert read(key, no, fallback="a typo") == "off" and read(key, "sometimes", fallback="a typo") == "a typo"
+        assert read(key, "sometimes") == read(key, "true") == "auto"
+        # The switch for helpers hides the launch when blank; the review mode leaves the word to it, as before.
+        assert read(key, None) == read(key, "") == ("auto" if key == "OUROBOROS_SUBAGENTS_MODE" else "")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "required")
+    for saved_text, reads in (("", "required"), (no, "off")):
+        cfg.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_TASK_REVIEW_MODE": saved_text}), encoding="utf-8")
+        assert cfg.load_settings()["OUROBOROS_TASK_REVIEW_MODE"] == reads
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "")
+    assert cfg.get_task_review_mode() == "auto"
+    assert cfg.normalize_safety_mode(no) == ("off" if no == "off" else "full")  # a lower guard is asked for by its own word
+
+
 @pytest.mark.parametrize(("key", "sent", "in_force"), [
     ("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", False, "false"), ("OUROBOROS_NETWORK_PASSWORD", False, None),
     ("OUROBOROS_NETWORK_PASSWORD", 0, None), ("TOTAL_BUDGET", 0.0, "0.0"),
