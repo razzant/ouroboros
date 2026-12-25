@@ -228,7 +228,7 @@ def test_codex_only_preview_and_finish_share_models_agents_and_atomic_settings(o
     assert completed.status_code == 200, completed.text
     saved = onboarding.saved()
     assert saved["OUROBOROS_MODEL"] == saved["OUROBOROS_MODEL_LIGHT"] == model
-    assert not saved["OPENAI_API_KEY"] and not saved["OPENROUTER_API_KEY"]
+    assert not saved.get("OPENAI_API_KEY") and not saved.get("OPENROUTER_API_KEY")
     assert json.loads(saved["OUROBOROS_MODEL_ACCOUNTS"])["main"] == "shared"
     assert json.loads(saved["OUROBOROS_MODEL_CONTEXT_WINDOWS"])["main"] == 1000000
     assert saved[ONBOARDING_COMPLETED_KEY]

@@ -701,7 +701,7 @@ def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str
             return [], {}, typed, str(exc)
     for field in _PROVIDER_FIELDS:
         setting_key = field["settingKey"]
-        if setting_key not in data:  # opened blank and left so, or unknown to this client: what is saved stays; '' clears
+        if setting_key not in data:  # a provider the page neither showed nor was given: what is saved stays; '' clears
             keys[setting_key] = _string(current_settings.get(setting_key))
             continue
         raw_value = data[setting_key]
@@ -733,7 +733,7 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
 
 
 def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, str | None]:
-    """The fields the wizard authors (the full form of flat providers/roles), apart from the read it builds on.
+    """The fields the wizard authors (the flat provider fields it names, every role), apart from the read it builds on.
 
     Requires a remote key or URL, a local model source, or an agent subscription (a pending connection or
     a selected Claudexor model); a local-only setup must route at least one active
@@ -867,8 +867,8 @@ def validate_setup_choices(data: dict, current_settings: dict) -> Tuple[dict, st
         prepared["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] = ""  # goes with the address it was chosen for, as Settings' Remove
     from ouroboros.provider_connections import seed_new_api_surfaces
 
-    seed_new_api_surfaces(effective, current_settings)  # a key new to this install starts on Responses
-    prepared["OPENAI_API_SURFACE"] = effective["OPENAI_API_SURFACE"]
+    if "OPENAI_API_SURFACE" in seed_new_api_surfaces(effective, current_settings):  # a key new to this install starts on Responses
+        prepared["OPENAI_API_SURFACE"] = effective["OPENAI_API_SURFACE"]
     if "OUROBOROS_CONNECTIONS" in prepared:
         prepared["OUROBOROS_CONNECTIONS"] = effective["OUROBOROS_CONNECTIONS"]
     prepared.update(parsed_budget)

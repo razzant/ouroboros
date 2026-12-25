@@ -16,6 +16,7 @@ import {
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY, kindServesModels } from './route_editor_primitives.js';
 import { tierMapKey } from './model_role_values.js';
+import { PROVIDER_CARDS } from './settings_provider_cards.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
 export const AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }));
@@ -163,11 +164,13 @@ export function onboardingSettingsDraft({
     };
 }
 
-/** The draft as setup sends it. A provider field it opened blank and nobody filled is left out: it says nothing about
- *  a key saved meanwhile in another window, and the server keeps what is saved for a field the body does not name. */
-export function withoutUntouchedBlanks(draft, initial, providerFields) {
-    const untouched = new Set(providerFields.filter((field) => !String(draft[field.settingKey] ?? '').trim()
-        && !String(initial[field.stateKey] ?? '').trim()).map((field) => field.settingKey));
+/** The draft as setup sends it. A provider filled neither in it nor in `shown` (the form as it opened, each Start since)
+ *  is left out whole: this page says nothing of a key saved meanwhile in another window, and the server keeps what is
+ *  saved for a field the body does not name. */
+export function withoutUntouchedProviders(draft, shown) {
+    const blank = (key) => [draft, ...shown].every((form) => !String(form[key] ?? '').trim());
+    const untouched = new Set(PROVIDER_CARDS.map((card) => [...card.fields, card.consent].map((field) => field?.settingKey))
+        .filter((keys) => keys.every(blank)).flat());
     return Object.fromEntries(Object.entries(draft).filter(([key]) => !untouched.has(key)));
 }
 

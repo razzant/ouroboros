@@ -336,7 +336,7 @@ def test_prepare_onboarding_settings_accepts_openai_compatible_setup():
 
     assert error is None
     assert prepared["OPENAI_COMPATIBLE_BASE_URL"] == "http://localhost:11434/v1"
-    assert prepared["OPENAI_COMPATIBLE_API_KEY"] == ""
+    assert "OPENAI_COMPATIBLE_API_KEY" not in prepared
     assert prepared["OUROBOROS_MODEL"] == "openai-compatible::llama3"
 
 
@@ -1107,7 +1107,7 @@ def test_onboarding_seeds_a_new_openai_key_on_responses_and_keeps_an_existing_ch
     assert error is None and prepared["OPENAI_API_SURFACE"] == "responses"
     assert derive_provider_profile(prepared) == "openai-responses"
     prepared, error = prepare_onboarding_settings(payload, {"OPENAI_API_KEY": "sk-openai-1234567890"})
-    assert error is None and prepared["OPENAI_API_SURFACE"] == ""
+    assert error is None and "OPENAI_API_SURFACE" not in prepared
     assert derive_provider_profile(prepared) == "openai"
     kept, error = prepare_onboarding_settings(payload, {"OPENAI_API_KEY": "sk-openai-1234567890",
                                                         "OPENAI_API_SURFACE": "responses"})
