@@ -116,7 +116,7 @@ def chat(*, asynchronous=False, **overrides):
     from ouroboros import llm_ollama
 
     kwargs = dict(target=dict(TARGET), messages=copy.deepcopy(MESSAGES), tools=None,
-                  reasoning_effort="high", max_tokens=2048, tool_choice="auto", no_proxy=True)
+                  reasoning_effort="high", max_tokens=2048, tool_choice="auto")
     kwargs.update(overrides)
     from ouroboros.llm_routing import configured_window
     kwargs.setdefault("window", configured_window(kwargs["target"]))

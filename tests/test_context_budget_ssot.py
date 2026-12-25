@@ -126,7 +126,7 @@ def test_call_sites_import_the_ssot_names():
     assert "last_consolidated_offset" not in memory_src and "_AUTOMATIC_CHAT_" not in memory_src
     for retired in ("read_unconsolidated_chat", "summarize_chat", "format_blocks_as_markdown", "era_host_note"):
         assert not hasattr(Memory, retired), retired
-    for kept in ("chat_history", "load_dialogue_blocks", "_durable_dialogue_gaps", "_format_chat_line"):
+    for kept in ("chat_history", "load_dialogue_blocks", "_durable_dialogue_gaps"):
         assert hasattr(Memory, kept), kept  # chat_history still reads them
 
     ctx_src = _src("ouroboros/context.py")

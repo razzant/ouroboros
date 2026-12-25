@@ -856,25 +856,22 @@ def test_a_reply_to_a_card_only_the_card_index_still_names_reaches_its_helper(br
     assert "bot_id" not in facts and b.calls == []  # a token naming no bot
 
 
-def test_panic_names_what_the_map_holds_and_never_waits_on_the_store(bridge, monkeypatch):
-    """Panic's own door keeps its reading: a Reply on it is what this bot's map names, read without the store."""
-    from ouroboros import dialogue_retry
-
-    b = bridge
-    state = _state(b.plugin)
-    state._remember_message(b.api, "", 42, 10, {"direction": "in", "chat_id": 42, "kind": "message",
-                                                "client_message_id": "tg:42:10"})
+def test_panic_reaches_the_host_before_this_bridge_reads_or_writes_anything_about_it(bridge, monkeypatch):
+    """A Reply on it included: neither the message map nor the dialogue store stands before the stop."""
+    b, posted = bridge, []
     monkeypatch.setattr("supervisor.message_bus.accepted_chat_message",
                         lambda *_args, **_kwargs: pytest.fail("Panic reads no accepted row"))
-    panic = {"message_id": 11, "text": "/panic", "chat": {"id": 42}, "from": {"id": 42},
-             "reply_to_message": {"message_id": 10, "from": {"id": 42}}}
-    assert state._owner_ingress_fields(b.api, "", 42, panic, 5) == {"client_message_id": "tg:42:11"}
-    state._remember_message(b.api, "", 42, 101, {"chat_id": 1, "kind": "message", "task_id": "work-1",
-                                                 "pending_row": _PENDING_ROW})
-    monkeypatch.setattr(dialogue_retry, "resolve_pending", lambda *_args: pytest.fail("Panic resolves no pending row"),
-                        raising=False)
-    panic["reply_to_message"] = {"message_id": 101, "from": {"id": 123, "is_bot": True}}
-    assert state._owner_ingress_fields(b.api, "", 42, panic, 5) == {"client_message_id": "tg:42:11"}
+    monkeypatch.setattr(_state(b.plugin), "_reference_state", lambda *_args: pytest.fail("Panic waits for no message map"))
+
+    async def post(_api, path, payload):
+        posted.append((path, payload["text"], payload["client_message_id"]))
+        return 202, {"ok": True}
+
+    monkeypatch.setattr(b.plugin, "_host_post", post)
+    panic = {"update_id": 5, "message": {"message_id": 11, "date": 2_000_000_000, "text": "/panic", "chat": {"id": 42},
+             "from": {"id": 42}, "reply_to_message": {"message_id": 10, "from": {"id": 42}}}}
+    assert asyncio.run(b.plugin._handle_owner_message(b.api, SimpleNamespace(bot_id=""), panic, 5, "full_access", "en")) is True
+    assert posted == [("/chat/inject", "/panic", "tg:42:11")]
 
 
 # --- the owner bot's exact Reply: its Project's own turn, its strict anchor, its refusals ---------------------------
@@ -1842,8 +1839,7 @@ async def _deliver_reply_batch(chain, cursor_path, *updates, on_group=None, mode
     deferred, _lang = await plugin.handle_poll_batch(
         chain.api, client, updates, cursor, binding, client.generation, "42", 20, mode, "en",
         authorize=plugin._authorized_owner, is_panic=plugin._panic_update, panic_is_current=plugin._panic_is_current,
-        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback,
-        starts_work=plugin._starts_owner_work, on_group=on_group,
+        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback, on_group=on_group,
     )
     return deferred, cursor
 
@@ -2097,7 +2093,7 @@ def test_global_control_replies_follow_command_mode_without_an_unproved_project(
 
 
 @pytest.mark.parametrize("hard_exit", [False, True], ids=["cursor-saved", "exit-before-cursor-save"])
-def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_starts(owner_bot, monkeypatch, hard_exit):
+def test_received_owner_panic_waits_for_nothing_and_what_stood_before_it_starts_nothing(owner_bot, monkeypatch, hard_exit):
     from supervisor import message_bus
 
     chain = owner_bot
@@ -2124,7 +2120,7 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
     lookup = message_bus.accepted_chat_message
 
     def accepted(*args):
-        assert sent == ["/panic"]
+        assert sent[1:], "neither the stop nor what it overtook asks the store"
         return lookup(*args)
 
     monkeypatch.setattr(chain.plugin, "_inject", inject)
@@ -2143,19 +2139,18 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
 
     group = {**_owner(58, "A group message"), "chat": {"id": -1001500, "type": "supergroup"}}
     batch = [update(msg, when) for msg in (group, *messages)]
-    waiting = ("info", "A Telegram update is waiting to be delivered again.")
     chain.api.logs.clear()
-    if hard_exit:
-        with pytest.raises(ImmediateExit):
-            asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-        assert sent == ["/panic"] and not path.exists() and logged_before_panic == [[]]
+    with pytest.raises(ImmediateExit if hard_exit else chain.plugin.HostStopping):
+        asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
+    assert sent == ["/panic"] and logged_before_panic == [[]] and len(chain.calls) == 1
+    if hard_exit:  # the process ended before the answer: no file says what became of the Panic
+        path.unlink()
         monkeypatch.setattr(chain.plugin, "_POLL_GENERATION_STARTED", when + 1)
-    else:
-        deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-        assert deferred and sent == ["/panic"] and cursor.offset == 0
-        assert logged_before_panic == [[]] and chain.api.logs.count(waiting) == 1
     deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-    assert not deferred and sent == ["/panic", "Read the earlier note"] and cursor.offset == 67 and spooled == [58]
+    assert not deferred and sent == ["/panic"] and cursor.offset == 67 and spooled == [58]
+    words = chain.plugin._LOCALIZED_TEXTS["en"]
+    assert [(form.get("reply_to_message_id"), form["text"]) for _method, form, _mid in chain.calls[1:]] == [
+        (66, words["before_panic"]), *([(None, words["panic_earlier"])] if hard_exit else [])]
     asyncio.run(_deliver_reply_batch(chain, path, update(_owner(67, "/bg start"), when + 1)))
     assert sent[-1] == "/bg start"  # a later explicit Start still enters the host normally
 
