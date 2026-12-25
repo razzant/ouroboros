@@ -175,7 +175,7 @@ def _with_tariff(request, target: Dict[str, Any], candidate: Dict[str, Any]):
 
 
 class _RecoveryLadderMixin:
-    """Provider-failure classification, one-shot repairs and the send drivers."""
+    """Provider-failure classification, one-shot repairs and the send driver."""
 
     @staticmethod
     def _retry_without_prompt_cache_parameter(
