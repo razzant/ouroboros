@@ -7,6 +7,7 @@ targets retain the same bindings.
 from __future__ import annotations
 
 import logging
+import os
 import pathlib
 
 from typing import TYPE_CHECKING
@@ -474,11 +475,11 @@ def _builtin_tool_availability(name: str, ctx: Any = None) -> tuple[bool, str, s
             return True, "", ""
     if tool in _GITHUB_TOKEN_TOOLS:
         detail = "GITHUB_TOKEN"
-        from ouroboros.tools.github import github_cli_configured, github_token_from_env_or_settings
-
         if tool == "submit_skill_to_hub":
-            configured = bool(github_token_from_env_or_settings())
+            configured = bool(os.environ.get("GITHUB_TOKEN", "").strip())
         else:
+            from ouroboros.tools.github import github_cli_configured
+
             configured = github_cli_configured()
             detail = "GITHUB_TOKEN or configured GitHub CLI"
         if not configured:
