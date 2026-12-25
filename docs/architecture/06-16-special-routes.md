@@ -1,6 +1,6 @@
 # 6.16 Agent Core — Special Routes
 
-My routes with rules of their own.
+Where my calls need special rules.
 
 The words used here are explained in §10 "Words used here". This chapter is about the model servers of my human, among them the built-in model that the host starts itself, about Kimi and Z.ai, and about proxies. How a call is routed, measured and paid for in general is covered in §6.2, how it waits in §6.8, and how context is fitted in §6.6. The **notice** is the part of my context that changes from turn to turn. It travels as a user message at the start of the task.
 
