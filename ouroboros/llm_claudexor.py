@@ -40,7 +40,8 @@ from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
     _PROCESSING_REPLACEMENT, _processing_replacement_key, replacing_processing_repair as replacing_processing_repair,
-    binds_continuations, capability_refusal_text, clear_avoided_profiles, sought_continuation, substitution_fact, send_account)
+    binds_continuations, capability_refusal_text, clear_avoided_profiles, first_refusal_stands, send_account,
+    sought_continuation, substitution_fact)
 from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, model_wait_reason, prepared_call_scope)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
@@ -1362,8 +1363,9 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             parameters = {**parameters, "_processing_submission": "standard"}
     substitution, rotation, capability = SubstitutionBudget(ClaudexorModelError), AccountRotation(), CapabilityRetry()
     all_operations_not_started = True
-    quota_attempt_ids = ()
+    quota_attempt_ids, asks_again = (), None
     for _preparation in range(5 + substitution.redos + rotation.CEILING):
+        first, asks_again = asks_again, None  # the refusal whose very re-ask this pass sends, a repair's never
         invocation = _ModelInvocation(target, payload, parameters, included_only="included_only" in repaired)
         try:
             with prepared_call_scope(retry_preparation or {}) as prepared:
@@ -1379,10 +1381,8 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 if capability.original is not None:
                     substitution.redos = substitution.used  # the correlated operation is the last send
                 if not _processing_failure(result):
-                    if not _typed_denial(invocation, result) and substitution.admit(invocation, result):
-                        # Every later request in this round leaves account selection to the engine.
-                        retry_preparation, parameters = None, {**parameters, "_no_account_preference": True}
-                        payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
+                    if not _typed_denial(invocation, result) and (asks_again := substitution.admit(invocation, result)):
+                        retry_preparation, parameters, payload = rotation.reask(parameters, payload)
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
                 out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
@@ -1399,7 +1399,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             if not strict:
                 updated = capability.refused(invocation, error)
                 if updated is not None:
-                    retry_preparation, payload = None, updated
+                    retry_preparation, payload, asks_again = None, updated, error
                     continue
                 if capability.ends_chain(error):
                     raise
@@ -1423,12 +1423,13 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                 continue
             updated = capability.refused(invocation, error)
             if updated is not None:
-                retry_preparation, payload = None, updated
+                retry_preparation, payload, asks_again = None, updated, error
                 continue
             if capability.ends_chain(error):
                 raise
             if not rotation.refused_call(target, parameters, invocation, error):
                 raise
+            asks_again = error
             retry_preparation, parameters, payload = rotation.reask(parameters, payload)
         except PhysicalAttemptPreparationFailed as error:
             capture = getattr(error, "physical_attempt_capture", None)
@@ -1440,7 +1441,7 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
             if isinstance(cause, ClaudexorModelError):
                 record_quota_refusal(quota_attempt_ids, cause, all_unstarted=all_operations_not_started, preparation=error)
                 raise cause from None
-            capability.unsent(error)
+            first_refusal_stands(first, error, capability)
             raise
         finally:
             _usage_wait.close_unless_abandoned(invocation)  # an owner Pause's abandoned wait: the sender closes it

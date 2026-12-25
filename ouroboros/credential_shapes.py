@@ -86,7 +86,8 @@ RUNTIME_SECRET_FILE_NAMES = frozenset({
 _ENV_FILE_NAME = re.compile(r"\.env(?!elop|i|oy|y)[a-z]*|\.env(?:rc)?[^a-z].*|.+\.env(?:[^a-z].*)?", re.DOTALL)
 _SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".py", ".rb", ".php",
                     ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".md")
-ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist", ".tpl", ".tmpl", ".j2", ".erb", ".d.ts")
+ENV_EXAMPLE_SUFFIXES = (".dist", ".j2", ".erb", ".d.ts", *(mark + word for mark in ".-_" for word in (
+    "example", "sample", "template", "tpl", "tmpl")))
 
 
 def is_env_file_name(name: str) -> bool:

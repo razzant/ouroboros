@@ -1,5 +1,6 @@
 import { fmtInto, tr, withPassiveLookups } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
+import { openModalDialogs } from './ui_helpers.js';
 import { bindDialogFocus } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { shellLayers } from './layers.js';
@@ -70,12 +71,13 @@ export function openConfirmDialog({
     cancelLabel = 'Cancel',
     danger = false,
     // A question over a sheet: `host` is the sheet's own modal (a native modal paints whatever is outside it under it,
-    // inert), where the question mounts; the rest of the host is inert until it is answered. `signal` ends the question
-    // with its owner, as a cancel. `returnFocus` is where focus goes back (a function is read at close, for a control a
-    // repaint may replace), by default the control that asked; `focusCancel` puts the first focus on the safe answer.
+    // inert), where the question mounts, by default the one open now; the rest of the host is inert until it is
+    // answered, and a host that closes ends it. `signal` ends the question with its owner, as a cancel. `returnFocus` is
+    // where focus goes back (a function is read at close, for a control a repaint may replace), by default the control
+    // that asked; `focusCancel` puts the first focus on the safe answer.
     // `layers`: the stack a question over a sheet joins as one more layer over its sheet's (layers.js), so Back closes
     // the question first; a question over the page is no layer, Back finds it as the dialog on top.
-    host = null,
+    host = openModalDialogs(globalThis.document).at(-1) || null,
     layers = host ? shellLayers() : null,
     signal = null,
     returnFocus = undefined,
@@ -144,6 +146,7 @@ export function openConfirmDialog({
         // returns it where Keep it would. Released before the focus returns: then they close the host as before.
         let held = null;  // the question's control that last had the focus
         const hostWays = host ? [
+            ['close', (event) => { if (event.target === host) cancel(); }],
             ['cancel', (event) => { event.preventDefault(); event.stopImmediatePropagation(); cancel(); }],
             ['keydown', (event) => {
                 if (event.key !== 'Escape' || event.isComposing || question.contains(event.target)) return;

@@ -207,7 +207,7 @@ def test_a_change_packet_keeps_the_index_of_the_chapter_it_touches_and_only_name
     touched = "docs/architecture/06-4-self-change-and-review.md"
     index = governance_context(Path(__file__).resolve().parents[1], surface="triad", touched_paths=iter([touched]),
                                usable_window_tokens=0, delivery="packet").navigation.split(cl.PACKET_CHANGE_INDEX, 1)[1]
-    assert re.search(r"(?m)^\d+-\d+ Governance delivery$", index)
+    assert re.search(r"(?m)^\d+-\d+ Subject operation$", index)
     [named] = re.findall(r"(?m)^9\. .*: 09-shutdown-and-process-cleanup\.md\n.*$", index)
     assert "Process custody" not in index and named.split("\n")[1].startswith("10. ")  # the next chapter follows at once
 

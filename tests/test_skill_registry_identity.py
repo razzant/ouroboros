@@ -108,7 +108,7 @@ def test_two_authors_of_one_name_install_beside_each_other_and_update_from_their
     from ouroboros import skill_source_install as installer
 
     drive, registry = shared_name
-    with pytest.raises(installer.SkillInstallError, match='on ClawHub: steipete, lfengwa2. Say whose: steipete/weather') as asked:
+    with pytest.raises(installer.SkillInstallError, match='on ClawHub: clawhub/steipete/weather, clawhub/lfengwa2/weather. Name one') as asked:
         installer.install_item(drive, 'clawhub/weather')
     assert (asked.value.code, asked.value.status) == ('author_needed', 409)
 
@@ -174,7 +174,6 @@ def test_a_rejected_first_update_keeps_whose_it_was(shared_name, monkeypatch):
 def test_a_copy_installed_before_authors_were_recorded_learns_its_author_once(shared_name, monkeypatch):
     from ouroboros import skill_source_install as installer
     from ouroboros.skill_source_catalog import item_detail
-    from ouroboros.skill_sources import source_key
 
     drive, registry = shared_name
     for name in ('weather', 'oc-weather'):
@@ -186,25 +185,21 @@ def test_a_copy_installed_before_authors_were_recorded_learns_its_author_once(sh
     for author in ('steipete', 'lfengwa2'):
         shown = item_detail(drive, f'clawhub/{author}/weather')['item']['installed']
         assert (shown['state'], shown['author_unknown']) == ('installed', True)
-    with pytest.raises(installer.SkillInstallError, match='on ClawHub: steipete, lfengwa2. Say whose: steipete/weather') as asked:
+    with pytest.raises(installer.SkillInstallError, match='on ClawHub: clawhub/steipete/weather, clawhub/lfengwa2/weather. Name one') as asked:
         installer.update_installed(drive, 'weather', mode='replace')
     assert asked.value.code == 'author_needed'
     # Nobody has to guess whose the old copy is to have another author's beside it; its own name alone is still the copy.
     assert installer.install_item(drive, 'clawhub/lfengwa2/weather')['name'] == 'weather-lfengwa2'
-    with pytest.raises(installer.SkillInstallError, match='already exists'):
-        installer.install_item(drive, 'clawhub/oc-weather')
+    for only_one in ('clawhub/oc-weather', 'clawhub/hillstreet-ph/oc-weather'):  # nobody else publishes it: the copy is this one
+        with pytest.raises(installer.SkillInstallError, match='already exists — update oc-weather'):
+            installer.install_item(drive, only_one)
+    assert not (drive / 'skills' / 'clawhub' / 'oc-weather-hillstreet-ph').exists()
     with pytest.raises(installer.SkillInstallError, match='install steipete/notes beside it'):
         installer.update_installed(drive, 'weather', mode='replace', author='steipete/notes')
     assert 'Old.' in text('weather') and 'Old.' in text('oc-weather')
 
-    # Its files came from the registry its record names; an offer of another one under the same source row is not taken for it.
-    here, elsewhere = (source_key({**ROW, 'url': url}) for url in ('https://clawhub.ai/api/v1', 'https://registry.clawhub.ai/api/v1'))
-    with pytest.raises(installer.SkillInstallError, match='came from another registry') as other:
-        installer.update_installed(drive, 'weather', mode='replace', author='steipete', expected_source_key=elsewhere)
-    assert other.value.code == 'another_registry' and 'Old.' in text('weather')
-
     # Whose it is, said by the author's name, by the whole name the refusal quotes or by the catalog's id.
-    assert installer.update_installed(drive, 'weather', mode='replace', author='clawhub/steipete/weather', expected_source_key=here)['name'] == 'weather'
+    assert installer.update_installed(drive, 'weather', mode='replace', author='clawhub/steipete/weather')['name'] == 'weather'
     assert read_install_record(drive, 'weather')['entry'] == 'steipete/weather' and 'weather of steipete' in text('weather')
     registry.asked.clear()
     installer.update_installed(drive, 'weather', mode='replace')
@@ -220,6 +215,44 @@ def test_a_copy_installed_before_authors_were_recorded_learns_its_author_once(sh
         assert installer.update_installed(drive, 'weather', mode='replace')['basis'] == basis
     monkeypatch.setenv('OUROBOROS_SKILL_SOURCES', json.dumps([ROW]))
     assert 'author_unknown' not in item_detail(drive, 'clawhub/steipete/weather')['item']['installed']
+
+
+def test_another_registrys_skill_of_that_name_lands_beside(shared_name, monkeypatch):
+    """Its card offers Install, so the installed copy must not be taken for it, whether that copy's author is on record
+    or not."""
+    from ouroboros import skill_source_install as installer
+
+    drive, _registry_of_two = shared_name
+    monkeypatch.setenv('OUROBOROS_SKILL_SOURCES', json.dumps(
+        [ROW, {**ROW, 'id': 'corp', 'name': 'Corp', 'url': 'https://registry.clawhub.ai/api/v1'}]))
+    _left_by_the_previous_version(drive, 'oc-weather')
+    assert installer.install_item(drive, 'clawhub/steipete/weather')['name'] == 'weather'
+    beside = [installer.install_item(drive, f'corp/{slug}')['name'] for slug in ('hillstreet-ph/oc-weather', 'steipete/weather')]
+    assert beside == ['oc-weather-hillstreet-ph', 'weather-steipete']
+
+
+def test_the_copy_an_update_replaced_can_be_put_back(shared_name):
+    """The page sends the person to Ouroboros for it: he finds the kept files with his own tools, and those of a skill
+    without packages pass, the host's notes left out, as the replacement he reviews and switches to."""
+    import shutil
+
+    from ouroboros import skill_source_install as installer
+    from ouroboros.skill_candidate import prepare_candidate
+    from ouroboros.tool_access import resource_root_path
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    drive, _registry_of_two = shared_name
+    _left_by_the_previous_version(drive, 'weather')
+    installer.update_installed(drive, 'weather', mode='replace', author='lfengwa2')
+    tools = ToolRegistry(repo_dir=drive.parent, drive_root=drive)
+    tools._ctx = ctx = ToolContext(repo_dir=drive.parent, drive_root=drive, task_id='put-back')
+    kept = 'skills/clawhub/.rollback/weather.previous'
+    assert 'SKILL.md' in tools.execute('list_files', {'root': 'runtime_data', 'path': kept})
+    assert 'Old.' in tools.execute('read_file', {'root': 'runtime_data', 'path': f'{kept}/SKILL.md'})
+    shutil.copytree(drive / kept, resource_root_path(ctx, 'task_drive') / 'back',
+                    ignore=shutil.ignore_patterns('.clawhub.json', 'SKILL.openclaw.md'))
+    with prepare_candidate(ctx, 'weather', {'root': 'task_drive', 'path': 'back'}) as replacement:
+        assert 'Old.' in (replacement.skill.skill_dir / 'SKILL.md').read_text(encoding='utf-8')
 
 
 def test_registry_install_and_update_keep_credential_like_payload_files(tmp_path, monkeypatch):

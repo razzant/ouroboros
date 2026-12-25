@@ -146,7 +146,7 @@ Facts about the project for others are in `CODE_OF_CONDUCT.md`, `CITATION.cff`, 
 | `safe_test.py` | runs a command away from the real data and ends its whole process tree; uses only the standard library |
 | `run_tests.py`, `ci_shard_plan.py`, `ci_retry.py` | run the tests, divide them into parts, repeat red ones |
 | `post_merge_check.py`, `post_merge_bisect.py`, `post_merge_window.py`, `post_merge_routing.py` | the check after a merge; its search for the merge that caused a failure, its record of the range and attempt measured, its issues |
-| `browser_select.py`, `browser_ci_scope.py` | name the browser tests that a change touches; tell whether it touches only documents, though today every caller asks for the whole set |
+| `browser_select.py` | names the browser tests that a change touches |
 | `ci_browser_install.py` | installs browsers within a time limit for `ui-browser.yml`, `ui-browser-push.yml`, `change-check.yml`, `docker-ui-smoke` and `e2e-live` |
 | `run_external_review.py`, `contributor_review_evidence.py`, `contributor_session_evidence.py` | ask for a review of the staged change, or with `--contributor` of a branch; build its packet and judgment, and the receipts of its sessions |
 | `run_plan_review.py` | asks the council of `plan_task` about a plan in a data folder of its own |

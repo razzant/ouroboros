@@ -895,7 +895,7 @@ test('Browse Update uses the card provenance and digest, including a cold listin
     } finally { controls.destroy(); }
 });
 
-test('a ClawHub copy of unknown author is updated from the author whose card is pressed, through the page', async (t) => {
+test('a ClawHub copy of unknown author is updated from the author whose card is pressed, once the person says so', async (t) => {
     const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
     const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review' };
     const byAuthor = (author) => entry(registry, 'weather', { id: `clawhub/${author}/weather`, registry_slug: `${author}/weather`,
@@ -913,8 +913,28 @@ test('a ClawHub copy of unknown author is updated from the author whose card is 
         document.getElementById('skills-installed-search').value = '';
         await controls.open('browse');
         await settle();
+        const choose = async (answer, asker = card('clawhub/thcjp/weather').querySelector('[data-browse-action="update"]')) => {
+            void press(asker);
+            await settle();
+            assert.match(document.getElementById('confirm-dialog-body').textContent, /^The author of your copy of weather isn’t recorded/);
+            assert.deepEqual(sent, [], 'the press alone changes nothing');
+            await press(document.body.querySelector(`[data-confirm-${answer}]`));
+            assert.equal(document.getElementById('confirm-dialog-body'), null);
+        };
+        await choose('cancel');
+        // The same from its detail sheet, where people read whose skill it is.
+        await press(card('clawhub/thcjp/weather').querySelector('.skills-card-name'));
+        await choose('cancel', document.body.querySelector('.skills-detail-sheet').querySelector('[data-sheet-action="update"]'));
+        assert.deepEqual(sent, []);
+        await choose('ok');
+        const taken = { mode: 'replace', digest: '', local_digest: 'b'.repeat(64), author: 'thcjp', version: '1.0.0' };
+        assert.deepEqual(sent, [taken]);
+        // From then on the author is on record: a newer version of an unchanged copy goes at the press, unasked.
+        copy.registry_slug = 'thcjp/weather';
+        await controls.open('browse');
+        await settle();
         await press(card('clawhub/thcjp/weather').querySelector('[data-browse-action="update"]'));
-        assert.deepEqual(sent, [{ mode: 'replace', digest: '', local_digest: 'b'.repeat(64), author: 'thcjp', version: '1.0.0', expected_source_key: 'registry-a' }]);
+        assert.deepEqual([sent, document.getElementById('confirm-dialog-body')], [[taken, taken], null]);
     } finally { controls.destroy(); }
 });
 

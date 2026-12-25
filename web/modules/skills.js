@@ -1023,11 +1023,11 @@ export function initSkills(ctx = {}) {
         const update = browseItem ? offeredUpdate(browseItem, skill) : skill.install?.update_available;
         if (update?.digest === undefined) throw new Error(tx('No update is waiting for this skill.'));  // a registry's is ''
         let mode = 'replace';
-        // A copy changed here, or one whose original is unknown, asks what to keep (SPEC §7, A03).
-        if (skill.install?.modified || skill.install?.base_known === false) {
+        // A copy changed here, or one whose original or author is unknown, asks what to keep (SPEC §7, A03).
+        if (skill.install?.modified || skill.install?.base_known === false || update.unsigned) {
             mode = await openUpdateDialog({
                 name, sourceName: installedSourceLabel(skill), update,
-                installedVersion: skill.install.release?.version, currentVersion: skill.version,
+                installedVersion: skill.install.release?.version, currentVersion: skill.version, modified: Boolean(skill.install.modified),
                 baseKnown: skill.install.base_known !== false, editedByOwner: skill.review_gate?.blocking_reason === 'owner_edit',
             });
             if (!mode) return false;
@@ -1039,7 +1039,7 @@ export function initSkills(ctx = {}) {
             }
         }
         // The host refuses when the candidate or the local files changed since this card was read.
-        const result = await skillSourcesApi.updateSkill(name, mode, update.digest, skill.content_hash || '', { author: update.author, version: update.digest ? '' : update.version, sourceKey: update.source_key });
+        const result = await skillSourcesApi.updateSkill(name, mode, update.digest, skill.content_hash || '', { author: update.author, version: update.digest ? '' : update.version });
         const version = versionText(update.version);
         const words = { replace: version ? '{name}: updating to {version}' : '{name}: updating to the newest version', keep: version ? '{name}: you keep your version; {version} isn’t offered again' : '{name}: you keep your version; this version isn’t offered again',
             merge: result?.base_available === false ? '{name}: Ouroboros is merging your changes into the update without the original version — see chat' : '{name}: Ouroboros is updating it and keeping your changes — see chat' };

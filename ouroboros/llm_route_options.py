@@ -84,12 +84,18 @@ def openrouter_host_pins(model: str, messages: Optional[list] = None) -> Dict[st
     return pins
 
 
-def _or_provider_value(raw: Any) -> Dict[str, Any]:
-    """One routing value: a preset name, raw JSON object text, or an object (copied)."""
+ROUTING_RULE_SHAPE = f"must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}), a JSON object, or off for no rule."
+
+
+def routing_rule(raw: Any) -> Optional[Dict[str, Any]]:
+    """One routing value: a preset name, raw JSON object text, or an object (copied); ``{}`` where none is given or a word
+    says so, None for one nobody can use (a brace lost, a preset misspelled, a host's bare name)."""
     if isinstance(raw, dict):
         return copy.deepcopy(raw)
-    raw = str(raw or "").strip()
-    if not raw:
+    if not isinstance(raw, (str, type(None))):
+        return None
+    raw = (raw or "").strip()
+    if raw.lower() in {"", "0", "false", "no", "off", "none", "null"}:
         return {}
     preset = _OR_PROVIDER_PRESETS.get(raw.lower())
     if preset is not None:
@@ -97,15 +103,32 @@ def _or_provider_value(raw: Any) -> Dict[str, Any]:
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
-        return {}
-    return dict(parsed) if isinstance(parsed, dict) else {}
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _or_provider_value(raw: Any) -> Dict[str, Any]:
+    """``routing_rule`` for whoever only describes a route; a request under an unusable one does not leave."""
+    return routing_rule(raw) or {}
+
+
+def unusable_owner_rule(connection_routing: Any = None) -> str:
+    """Why what this rule governs (chat, web search, video) does not leave for OpenRouter while ``OUROBOROS_OR_PROVIDER``,
+    or the connection's own rule, holds what nobody can use, "" otherwise. A save refuses such a value; a launch variable or
+    a hand-edited file can still bring one, and taken for "no rule" it would send my human's words where they may have said
+    never to send them."""
+    where = ("provider_routing of this connection" if routing_rule(connection_routing) is None else
+             "OUROBOROS_OR_PROVIDER" if routing_rule(runtime_setting("OUROBOROS_OR_PROVIDER")) is None else "")
+    return where and (f"The provider rule in {where} can't be read, and it may limit who receives your messages, so no "
+                      f"conversation, web search or video is sent to OpenRouter under it. It {ROUTING_RULE_SHAPE} Correct it "
+                      "in settings.json, or where Ouroboros is launched.")
 
 
 def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
     """Resolve ``OUROBOROS_OR_PROVIDER`` (a preset name or a raw JSON object) into an
     OpenRouter ``provider`` routing dict, with a connection's own ``provider_routing``
     (same vocabulary) merged over it for that connection's requests only.
-    Empty/unset/invalid -> ``{}`` (no routing)."""
+    Empty/unset -> ``{}`` (no routing); so is an unusable value here, and ``unusable_owner_rule`` stops its sends."""
     return {**_or_provider_value(runtime_setting("OUROBOROS_OR_PROVIDER")),
             **_or_provider_value(connection_routing)}
 
@@ -138,7 +161,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     from ouroboros.openrouter_serving_fit import comparison_fields
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.serving_preferences import (
-        attach_mind_layer_shed_context, canonical_route_key, prepare_dispatch_refusal_layers, stamp_refusal_drop_provenance,
+        UNREADABLE, attach_mind_layer_shed_context, canonical_route_key, prepare_dispatch_refusal_layers,
+        stamp_refusal_drop_provenance,
     )
 
     model = str(target.get("resolved_model") or target.get("model") or "").strip().lstrip("~")
@@ -154,6 +178,8 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
         work_opts, work_by = ctx_work_opts, ctx_work_by
     conn_rev, owner_words_opts, standing_opts, work_opts, standing_refused, work_refused = prepare_dispatch_refusal_layers(
         route_model, route_key, target, drive_root=drive_root, work_opts=work_opts, work_by=work_by)
+    if unusable := unusable_owner_rule(target.get("provider_routing")):  # said like a preference nobody could read: a request with it does not leave
+        standing_refused = {"code": UNREADABLE, "message": unusable}
     if not mind:  # the mind's layers may yield at the send: a planned budget never rests on them
         standing_opts, work_opts = None, work_opts if work_by == "owner_words" else None
     # Fast path preserving legacy owner-authored OpenRouter dicts byte-for-byte; its provenance is
