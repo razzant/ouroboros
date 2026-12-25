@@ -24,8 +24,7 @@ from ouroboros.config import (
 from ouroboros.desktop_renderer import Face
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_window_chrome import fit_to_work_area, paint_room
-from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
-from ouroboros.settings_integrity import skill_settings
+from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider, start_settings
 from ouroboros.standalone_page import window_page
 
 # The launcher's own logger: these lines belong in launcher.log next to the
@@ -187,8 +186,8 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
     launcher shows once it is healthy. The onboarding SURFACE is not rendered
     here: the live server serves it (``present_first_run_onboarding``).
     """
-    settings, _provider_defaults_changed, _provider_default_keys = apply_runtime_provider_defaults(
-        skill_settings(load_settings))
+    saved, unread = start_settings(load_settings)
+    settings, _provider_defaults_changed, _provider_default_keys = apply_runtime_provider_defaults(saved)
     # The normalization is APPLIED, not persisted. Startup is a read, and a read that
     # rewrites the file it read is how a normalization becomes an owner decision: the
     # fresh-install case already had to be carved out of this save (it would create
@@ -200,7 +199,7 @@ def prepare_first_run_settings() -> tuple[dict, bool]:
     _apply_settings_to_env(settings)
     from supervisor.state_initialization import reset_status
 
-    if has_startup_ready_provider(settings):
+    if unread or has_startup_ready_provider(settings):  # over settings only not read nothing is set up: the main page says so
         return settings, False
     # Only where the wizard could be due: an interrupted Reset keeps recovery, not the replaced profile's setup.
     return settings, reset_status(_config.DATA_DIR).get("status") != "interrupted"

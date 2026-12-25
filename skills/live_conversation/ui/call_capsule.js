@@ -85,7 +85,7 @@ const ENDINGS = {
     missing_credential: NO_KEY,
     credential: NO_KEY,
     missing_credential_google: NO_KEY,
-    calls_disabled: { words: 'Calls are off — turn on Calls (beta) in Extensions › Skills', action: 'settings', settings: SWITCH },
+    calls_disabled: { words: 'Calls are off — turn on Calls (beta) in Extensions › Skills', calm: true, action: 'settings', settings: SWITCH },
     authentication: { words: 'The voice service refused the key', action: 'settings', settings: KEY },
     rate_limit: { words: 'The voice service says: “{detail}”', bare: 'The voice service asked to slow down', action: 'retry' },
     provider_closed: { words: 'The voice service closed the call: “{detail}”', bare: 'The voice service closed the call', action: 'retry' },

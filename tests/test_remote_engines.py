@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import pathlib
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -2808,4 +2809,25 @@ def test_an_open_invocations_own_facts_are_named_by_the_custody_vocabulary():
     from ouroboros import delegate_pending
 
     assert set(delegate_pending.OPEN_FACT_TYPES) == {custody.CONTAINMENT_FAULT, custody.CONTAINMENT_RESOLVED,
-                                                    custody.REMOTE_START_PHASE}
+                                                    custody.REMOTE_START_PHASE, custody.START_LOOKED_UP}
+
+
+def test_a_forward_whose_record_cannot_be_told_is_not_called_alive(tmp_path, monkeypatch):
+    """The next handshake hands the process on that port the engine's token, so "may still be ours" is not enough: an
+    older release's date in another language keeps the row and its process, and no second forward is opened beside it."""
+    from ouroboros import config, process_custody
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True)
+    try:
+        time.sleep(0.3)  # ps reports a stable command line once the interpreter started
+        purpose, published = remote_engines.tunnel_purpose("vps"), {"connection": "vps", "pid": child.pid}
+        row = process_custody.record_process(tmp_path, pid=child.pid, cmd=["ssh"], purpose=purpose, scope="daemon")
+        assert remote_engines._alive(published)
+        row["fingerprint"] = {"start_time": "четверг, 24 декабря 2026 г. 07:41:59", "cmd_sha256": row["fingerprint"]["cmd_sha256"]}
+        process_custody.ledger_path(tmp_path).write_text(json.dumps(row) + "\n", encoding="utf-8")
+        assert not remote_engines._alive(published)
+        assert process_custody.process_stop_snapshot(tmp_path, {purpose}) == [row]
+    finally:
+        child.kill()
+        child.wait(timeout=10)

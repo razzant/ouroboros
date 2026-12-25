@@ -60,7 +60,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 import uuid
 
 from ouroboros.config import runtime_setting
@@ -257,16 +257,14 @@ def model_has_stated_local_engine(model: str, settings: dict, *, use_local: bool
 
 def _local_engine(use_local: bool, route: dict | None) -> bool:
     """The built-in model, or a route to a server that stated itself a local engine and that this process reaches
-    directly (``net_transport.reaches_directly``, by the send's own no-proxy setting where its check recorded one,
-    ``llm_ollama._gate``, else this process's): only such a send can be cut. Read once per slot."""
+    directly (``net_transport.reaches_directly``): only such a send can be cut. Read once per slot."""
     if use_local or not stated_local_engine(route):
         return use_local
     if str(route.get("provider") or "").strip().lower() == "local":
         return True  # the built-in model, wherever its route is spelled
     from ouroboros.net_transport import reaches_directly
-    from ouroboros.utils import transport_no_proxy
 
-    return reaches_directly(route, route.get("ollama_probe_no_proxy", transport_no_proxy()))
+    return reaches_directly(route)
 
 
 @contextlib.contextmanager
@@ -279,6 +277,40 @@ def slot_wait_notes(note: Callable[[float, bool], None] | None):
         yield
     finally:
         _NOTE.reset(token)
+
+
+def note_wait(started: float, noted: float | None, *said: Any, patient: bool = False) -> float | None:
+    """Give the bound work its note of a wait before a send, unless the last one (``noted``) is younger than the note
+    interval; ``patient``: the first one waits an interval too. Returns when it was last given."""
+    from ouroboros.config import NETWORK_WAIT_NOTE_INTERVAL_SEC
+
+    note, now, since = _NOTE.get(), time.monotonic(), started if patient and noted is None else noted
+    if note is None or (since is not None and now - since < NETWORK_WAIT_NOTE_INTERVAL_SEC):
+        return noted
+    with contextlib.suppress(Exception):  # a note never ends a wait or a send
+        note(now - started, *said)
+    return now
+
+
+def _end_wait_under_pause() -> None:
+    """A send that still waits has started nothing at its provider, so Pause ends its wait, whoever holds it already;
+    an unreadable fence is no Pause and names its gap."""
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+    from ouroboros.owner_pause import RAIL_OWNER_PAUSE, scope_fence
+
+    if fence := scope_fence():
+        raise _PhysicalSendNotStarted(fence["reason"] if fence.get("state") == "unknown" else RAIL_OWNER_PAUSE)
+
+
+def engine_wait_turn(started: float, noted: float | None, code: str, server_engine: str = "") -> float | None:
+    """One more turn of a call's wait for its Claudexor engine, nothing of it sent: Pause ends the wait, and the work
+    is told of a live process at work on that engine after the first turn, of any other silence after a note interval."""
+    _end_wait_under_pause()
+    engine = f"Claudexor engine on {server_engine}" if server_engine else "local Claudexor engine"
+    work = {"runtime_install_in_progress": "being installed", "daemon_starting": "still starting",
+            "daemon_recovery_only": "still starting"}.get(code)
+    return note_wait(started, noted, False, f"The {engine} is {work or 'not answering'}; this request waits for it",
+                     patient=not work)
 
 
 @contextlib.contextmanager
@@ -400,13 +432,8 @@ class _Waiter:
             raise ModelSlotCancelled(f"Model slot wait cancelled before dispatch{self._subject()}; the request was not sent")
         if self.check is not None:
             self.check()
-            from ouroboros.owner_pause import RAIL_OWNER_PAUSE, scope_fence
-            from ouroboros.llm_attempt import _PhysicalSendNotStarted
-
-            # Accounting's executor handoff precedes this queue. A queued waiter has not started provider
-            # work, so Pause still cancels admission; an unreadable fence is no Pause and names its gap.
-            if self.path is not None and (fence := scope_fence()):
-                raise _PhysicalSendNotStarted(fence["reason"] if fence.get("state") == "unknown" else RAIL_OWNER_PAUSE)
+            if self.path is not None:  # accounting's executor handoff precedes this queue
+                _end_wait_under_pause()
         return self.time_left()
 
     def time_left(self):
@@ -425,17 +452,8 @@ class _Waiter:
     def note(self, admitted=False):
         """Tell the bound work that this send waits in line (at once, then at the note interval), and how long it
         waited when it gets its slot."""
-        from ouroboros.config import NETWORK_WAIT_NOTE_INTERVAL_SEC
-
-        note, now = _NOTE.get(), time.monotonic()
-        if note is None or not self.queued or (
-                not admitted and self.noted is not None and now - self.noted < NETWORK_WAIT_NOTE_INTERVAL_SEC):
-            return
-        self.noted = now
-        try:
-            note(now - self.started, admitted)
-        except Exception:  # a note never ends a wait or a send
-            pass
+        if self.queued:
+            self.noted = note_wait(self.started, None if admitted else self.noted, admitted)
 
     def _subject(self):
         return f": model {self.model}" if self.model else ""

@@ -37,6 +37,19 @@ class SkillSourceRow(TypedDict, total=False):
     managed: bool
 
 
+class SkillSourceUnusable(TypedDict):
+    """A saved source this version cannot use, and why. It is used for nothing and can be removed by its ``id``, which
+    names exactly what is saved: once that changed, the removal answers 400. ``saved_id`` is the id it states, ``""`` for
+    none. A saved value that is no list is one such row; removing it clears whatever such value is saved then and brings
+    the default sources back."""
+
+    id: str
+    saved_id: str
+    name: str
+    kind: str
+    error: str
+
+
 class SkillSourceSuggestion(TypedDict, total=False):
     """A repository the build suggests (``OUROBOROS_SKILL_SOURCE_SUGGESTIONS``): Add source can check it;
     nothing is connected and no trust is chosen until the owner adds it. ``connected``: a row reads it."""
@@ -52,12 +65,14 @@ class SkillSourceSuggestion(TypedDict, total=False):
 
 class SkillSourcesResponse(TypedDict):
     """``GET /api/skill-sources``. ``materialized`` is false while the list is derived from the older
-    settings; ``problem`` explains a saved list that does not validate (the derived one is in use);
+    settings; ``problem`` is a sentence when part of a saved list is not in use, and ``unusable`` that part (nothing
+    stands in for it);
     ``suggestions`` is empty unless the build offers some."""
 
     sources: List[SkillSourceRow]
     materialized: bool
     problem: str
+    unusable: NotRequired[List[SkillSourceUnusable]]
     suggestions: List[SkillSourceSuggestion]
 
 
@@ -136,10 +151,12 @@ class MySkillsResponse(TypedDict, total=False):
 
 
 class SkillCatalogItem(TypedDict, total=False):
-    """One skill a source offers. ``id`` is ``<source_id>/<name>``; ``digest`` names the exact release;
+    """One skill a source offers. ``id`` is ``<source_id>/<name>`` (a registry's, whose names several authors share:
+    ``<source_id>/<author>/<name>``); ``digest`` names the exact release;
     ``signals`` null means no data (never zero); ``installed`` null means not installed, else
     ``{state: installed, version, digest, modified, update_available}`` or ``{state: name_taken,
-    source_id, source_name}``. ``updated_at`` is when the release last changed in its source (a git
+    source_id, source_name}``; ``author_unknown`` marks a registry copy installed before authors were recorded, which
+    may be any author's skill of that name. ``updated_at`` is when the release last changed in its source (a git
     source's newest commit touching it, a registry's update time); absent when unknown. ``type``,
     ``needs_keys`` and ``permissions`` are the release manifest's: absent for a pointer entry, whose manifest
     lies in its author's repository and is read only by the detail or the install.
@@ -185,7 +202,7 @@ class SkillCatalogItem(TypedDict, total=False):
     source_key: Optional[str]  # opaque equality key of this item's source view (see SkillCatalogItem); present, null when unknown
     connects: List[str]  # the services a connector connects ("Slack"), [] for none
     icon: Dict[str, str]  # icon_spec: {kind: host, name} or {kind: svg, svg}; {} for the fallback
-    registry_slug: str  # registry hits only
+    registry_slug: str  # registry hits only: ``<author>/<name>``
     registry_stats: Dict[str, Any]  # registry hits only
 
 
@@ -214,7 +231,7 @@ class SkillCatalogSearchResponse(TypedDict, total=False):
 
 
 class SkillCatalogItemDetailResponse(TypedDict, total=False):
-    """``GET /api/skill-catalog/item/{source_id}/{name}``: the detail sheet. ``uses`` lists what the skill
+    """``GET /api/skill-catalog/item/{source_id}/{name:path}``: the detail sheet. ``uses`` lists what the skill
     can use ({kind: permission|key, id, label}); ``about`` is its SKILL.md text (``about_error`` when the
     files could not be read; ``about_truncated`` when clipped at the preview limit)."""
 
@@ -275,12 +292,18 @@ class SkillPublishPreflightRequest(TypedDict, total=False):
 class SkillUpdateRequest(TypedDict, total=False):
     """``POST /api/skills/{skill}/update``: ``mode`` replace | keep | merge, ``digest`` the candidate
     the dialog showed, ``local_digest`` the local revision it showed (a change refuses).
-    ``skip_review`` is the owner's Update without review, only for replace."""
+    ``skip_review`` is the owner's Update without review, only for replace. ``author`` is whose ClawHub skill
+    the copy follows from now on, when its record names none (``author_needed`` lists them); ``version`` is the
+    release a registry's card showed, which names no digest (absent: the newest), and ``expected_source_key`` its
+    ``source_key``: a copy that updates from another registry refuses (``another_registry``)."""
 
     mode: Required[str]
     digest: str
     local_digest: str
     skip_review: bool
+    author: str
+    version: str
+    expected_source_key: str
 
 
 class SkillUpdateResponse(TypedDict, total=False):

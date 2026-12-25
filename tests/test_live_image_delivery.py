@@ -648,7 +648,8 @@ def test_caption_quota_wait_switch_reprepares_pixels_and_identity(live_wait, mon
         response._content = json.dumps(body).encode()
         return response
 
-    monkeypatch.setattr(requests.Session, 'post', post)
+    monkeypatch.setattr(requests, 'post', lambda *args, **kwargs: post(None, *args, **kwargs))
+    monkeypatch.setattr(requests.Session, 'post', post)  # an address reached past a proxy
     raw = pixels(size=(9000, 24))
     url = 'data:image/png;base64,' + base64.b64encode(raw).decode()
     from ouroboros.vision_image_limits import prepare_image_block_for_route

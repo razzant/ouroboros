@@ -28,8 +28,8 @@ def ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None = None) -
     Presence retry, a retry under another id) by the id its own record lives under, with that record's status, or that
     it has no record yet; else that no continuation is recorded. ``data`` is its effective record when already read; a
     work counts as ended when that record has a final status or is its retry's. Empty for a work not ended or unread,
-    when any read fails, and for a focus with no cross-focus catalogue (a place's; a helper's outside its own tree):
-    the refusal stands without it."""
+    when any read fails, and for a focus with no cross-focus catalogue (a place's nothing confirms; a helper's outside
+    its own tree): the refusal stands without it."""
     try:
         return _ended_work_facts(ctx, task_id, data)
     except Exception:
@@ -49,7 +49,7 @@ def _ended_work_facts(ctx: ToolContext, task_id: str, data: dict | None) -> str:
         return load_effective_task_result(root, tid, materialize_artifacts=False)
 
     root, actor = _status_root(ctx), scoped_read_actor(ctx)
-    if actor in {"place", "unverified_place"}:
+    if actor == "unverified_place":
         return ""
     data = read(task_id) if data is None else data
     attempt = str(data.get("task_id") or task_id)  # the effective record is its retry's (``effective_task_result``)
@@ -92,6 +92,7 @@ def _forward_to_worker(
         PEER_RELATION_LABELS, PROVENANCE_INDEPENDENT_TASK, PROVENANCE_PEER_TASK, TASK_MESSAGE_MAX_CHARS,
         write_task_message,
     )
+    from ouroboros.note_signature import note_sender
     from ouroboros.peer_roster import (
         durable_descendant_of, independent_message_target, peer_contribution_admission,
     )
@@ -200,6 +201,7 @@ def _forward_to_worker(
             msg_id=uuid.uuid4().hex,
             relation=relation,
             **({"reply_to": reply_to} if reply_to else {}),
+            **({"sender_origin": note_sender(ctx)} if listed_root is not None else {}),
         )
     except StoreForeign as exc:
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(

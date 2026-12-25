@@ -407,6 +407,43 @@ def test_keeping_and_replacing_one_note_or_naming_a_non_note_is_an_argument_erro
     assert ctx._context_view_receipt["status"] == "applied" and note not in result
 
 
+def test_a_note_is_replaced_by_the_id_its_own_receipt_gave(tmp_path, monkeypatch):
+    """The receipt names the note a fold wrote (``view:...``) and inspect the unit it is now (``unit:...``): the argument
+    takes either, as one note. Named both ways it is still kept or replaced, never both; an id no note has is refused."""
+    ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
+    folded = _fold(tmp_path, monkeypatch, ctx, _source(), "fold-1", keep_last_n=0)
+    receipt_id = _receipt(folded)[0]["note"]
+    view = [*folded, *_turn("later", "read_file")]
+    record_context_view(ctx, view, [])
+    unit_id, = _inspected(ctx, "capsule")
+    assert receipt_id.startswith("view:") and unit_id.startswith("unit:")
+    for arguments, said in (({"expected_view_revision": receipt_id}, "a receipt's view:... id names a note, for replace_note_ids"),
+                            ({"keep_unit_ids": [unit_id], "replace_note_ids": [receipt_id]}, "either kept or replaced"),
+                            ({"keep_unit_ids": [receipt_id], "replace_note_ids": [unit_id]}, "either kept or replaced"),
+                            ({"replace_note_ids": ["view:unseen"]}, "these are not: ['view:unseen']")):
+        assert said in _compact_context(ctx, working_note="Merged.", **arguments)
+        assert ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR" and not ctx._pending_compaction
+    merged = _fold(tmp_path, monkeypatch, ctx, view, "fold-2", keep_last_n=1, replace_note_ids=[receipt_id, unit_id])
+    assert [row["unit_id"] for row in ctx._context_view_receipt["replaced_notes"]["notes"]] == [unit_id]
+    assert "Note written by fold-1." not in json.dumps(merged[:-3]) and "Note written by fold-2." in json.dumps(merged)
+
+
+def test_a_unit_id_names_the_note_and_never_the_copy_restored_beside_it(tmp_path, monkeypatch):
+    """A copy of a still visible note keeps that note's unit id in its own record; replacing the id replaces the note."""
+    ctx = SimpleNamespace(task_id="view-task", drive_root=tmp_path, budget_drive_root=tmp_path, active_context_mode="low",
+                          _active_builtin_tool_result=None)
+    view = _fold(tmp_path, monkeypatch, ctx, _source(), "fold-1", root=tmp_path, keep_last_n=0)
+    record_context_view(ctx, view, [])
+    seen = json.loads(_compact_context(ctx, inspect=True))
+    note, = [row for row in seen["units"] if row["kind"] == "capsule"]
+    ref = {"checkpoint_ref": seen["restore_checkpoint"], "unit_id": note["unit_id"], "raw_sha256": note["raw_sha256"]}
+    view = _fold(tmp_path, monkeypatch, ctx, view, "fold-2", root=tmp_path, working_note="", restore_unit_refs=[ref])
+    record_context_view(ctx, view, [])
+    assert len(_inspected(ctx, "capsule")) == 2 and _inspected(ctx, "capsule")[0] == note["unit_id"]
+    assert "requested" in _compact_context(ctx, working_note="Merged.", keep_last_n=9, replace_note_ids=[note["unit_id"]])
+    assert ctx._pending_compaction["replace_note_ids"] == (note["unit_id"],)
+
+
 @pytest.mark.parametrize("saved", ["before_replace_note_ids", "naming_the_note"])
 def test_a_request_restored_after_a_pause_without_replace_note_ids_names_no_note(tmp_path, monkeypatch, saved):
     """A pending request an earlier release saved has no replace_note_ids: it names none and folds as

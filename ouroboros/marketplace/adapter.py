@@ -20,8 +20,10 @@ from ouroboros.contracts.skill_manifest import (
 from ouroboros.marketplace.clawhub import (
     _coerce_str_list,
     _extract_metadata_openclaw as _extract_metadata_block,
+    skill_name,
 )
 from ouroboros.marketplace.install_specs import install_specs_hash, normalize_install_specs
+from ouroboros.skill_grant_follow import REQUESTED_WHEN_HELD
 from ouroboros.utils import atomic_write_json, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -51,11 +53,8 @@ class AdapterResult:
 
 
 def sanitize_clawhub_slug(slug: str) -> str:
-    cleaned = (slug or "").strip()
-    if not cleaned:
-        return "_clawhub_skill"
-    cleaned = cleaned.replace("/", "__").replace("\\", "__")
-    cleaned = _NAME_SAFE_RE.sub("_", cleaned)
+    """The local name of a registry skill: its own name, without the author in front of it."""
+    cleaned = _NAME_SAFE_RE.sub("_", skill_name(slug).strip())
     cleaned = cleaned.strip("._")
     if not cleaned:
         return "_clawhub_skill"
@@ -297,6 +296,9 @@ def _translate_env_from_settings(
             warnings.append(message)
         else:
             blockers.append(message)
+    if warnings is not None and (held := sorted(REQUESTED_WHEN_HELD.intersection(out))):
+        warnings.append(f"OpenClaw manifest requests {held}, which hold the owner's own tokens. A script or an extension "
+                        "receives them only by the owner's grant and runs without them until then; instructions never do.")
     return out + [key for key in sorted(set(blocked)) if key not in out]
 
 def _render_frontmatter(front: Dict[str, Any]) -> str:

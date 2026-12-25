@@ -535,12 +535,9 @@ def retire_answer_bindings(root: Any, applied: dict[str, dict]) -> None:
 
 
 def _read_registry(drive_root: Any) -> Dict[str, Any]:
-    from ouroboros.utils import read_json_dict
-    path = pathlib.Path(drive_root) / "state" / "terminal_deliveries.json"
-    data = read_json_dict(path) if path.is_file() else {}
-    if data is None:
-        raise ValueError("registry file is malformed or is not an object")
-    return data
+    from ouroboros.utils import read_json_strict
+
+    return read_json_strict(pathlib.Path(drive_root) / "state" / "terminal_deliveries.json") or {}
 
 
 def _delivered_rows(current: Dict[str, Any], *, strict: bool = False) -> List[str]:

@@ -44,7 +44,7 @@ def _record_source(root, *, ingress, owner_surface="unknown", peer=None, client_
                 update_json_locked(path, lambda current: (record if (
                     current.get("record_id") == record["record_id"] if enrichment else
                     str(current.get("time") or "") <= record["time"]) else None),
-                    timeout_sec=.1)
+                    timeout_sec=.1, strict_existing_dict=False)
             publish()
             if not receiver_is_server:
                 from ouroboros.utils import read_json_dict

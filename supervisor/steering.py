@@ -53,57 +53,6 @@ def _notice_row_owed(evt: Dict[str, Any], carrier: str) -> bool:
     return carrier == "system" and not _task_issued(evt)
 
 
-def _presence_target_refused(ctx: Any, evt: Dict[str, Any], task: Dict[str, Any]) -> bool:
-    """A Presence sender's live target must be independent work of its own binding.
-
-    The sender is Presence by the host's stamp on the event or, failing that, by
-    its own live queue row (a delegated descendant's inherited binding authority),
-    so the fence never rests on one producer remembering to stamp the event; a
-    malformed stamp or carrier narrows to nothing. Whose work the target is follows
-    the read/cancel precedence: its canonical record decides, and the live row
-    stands in only for a record without Presence provenance.
-    """
-    from ouroboros.dialogue_provenance import (
-        presence_record_binding, presence_related_work, presence_target_record, presence_task_binding,
-    )
-
-    if "presence_binding_id" in evt:
-        stamp = evt.get("presence_binding_id")
-        binding = stamp.strip() if isinstance(stamp, str) else ""
-    else:
-        running = getattr(ctx, "RUNNING", None)
-        meta = running.get(str(_issuer(evt).get("task_id") or "")) if isinstance(running, dict) else None
-        row = meta.get("task") if isinstance(meta, dict) else None
-        binding = presence_task_binding(row) if isinstance(row, dict) else None
-    if binding is None:
-        return False
-    target = str(evt.get("target_task_id") or task.get("id") or "").strip()
-    record = presence_target_record(ctx.DRIVE_ROOT, target, queue_row=task)
-    if binding and task.get("_inline_presence_author") and presence_record_binding(record) == binding:
-        return False  # the live author of this place's own conversation: place_guard names it to its callers
-    if binding and _delivered_in_conversation(ctx, target, evt.get("sender_origin")):
-        return False  # the work that leads this thread (it has a delivery here): a lineage-scoped note (owner 06.11, 4=A)
-    return not presence_related_work(binding, record)
-
-
-def _delivered_in_conversation(ctx: Any, task_id: str, sender_origin: Any) -> bool:
-    """Whether ``task_id`` has a delivery receipt in the sender's own conversation (its run origin's provider, account,
-    conversation and thread): the host's record that this work wrote there, a thread it rooted or answered, read from
-    the dialogue store and never from the target's say-so."""
-    from ouroboros.presence_bindings import conversation_key
-    from ouroboros.presence_runner import _live_task_rows
-
-    origin = sender_origin if isinstance(sender_origin, dict) else {}
-    if not task_id or not (origin.get("provider") and origin.get("conversation_id")):
-        return False
-    key = conversation_key(str(origin["provider"]), str(origin.get("account_id") or ""), str(origin["conversation_id"]),
-                           str(origin.get("thread_id") or ""))
-    try:
-        return any(row.get("type") == "presence_delivery" for row in _live_task_rows(ctx.DRIVE_ROOT, task_id, key))
-    except Exception:
-        return False  # an unreadable store proves no relation
-
-
 def _refuse_steering_while_cancelling(
     ctx: Any,
     evt: Dict[str, Any],
@@ -348,8 +297,6 @@ def _deliver_steer(evt: Dict[str, Any], ctx: Any) -> Tuple[str, str]:
         refusal = presence_refusal or "target_unknown"
     elif str(task.get("delegation_role") or "") == "subagent":
         refusal = "subagent_target"
-    elif _presence_target_refused(ctx, evt, task):
-        refusal = "presence_work_not_related"
     else:
         refusal = ""
     if refusal:
@@ -581,11 +528,11 @@ def _letter(ctx: Any, debt: Dict[str, Any]) -> str:
     from ouroboros.task_results import load_task_result
 
     root, evt, target, reason = ctx.DRIVE_ROOT, debt["event"], debt["target"], debt["reason"]
-    unknown, place = debt["outcome"] == "unknown", "presence_binding_id" in evt
+    unknown = debt["outcome"] == "unknown"
     if debt["start"]:
         return start_letter(root, evt, reason, debt["detail"], unknown="its admission could not be confirmed" if unknown else "")
     record = load_task_result(root, target) or {}
-    about = (f"from {sender_name(root, debt['teller'])} to {named_work(target, {} if place else record)}, "
+    about = (f"from {sender_name(root, debt['teller'])} to {named_work(target, record)}, "
              f"sent {_sent_at(evt)} UTC,")
     quoted = [address for quote in evt.get("quotes") or []
               if (address := quote_receipt_address(quote.get("source") or {}, quote.get("owner_row") or {}))]
@@ -601,7 +548,7 @@ def _letter(ctx: Any, debt: Dict[str, Any]) -> str:
             "its start is not confirmed yet" if record.get("status") == "requested" else
             "that task did not start" if admission in {"rejected", "not_started"} else reason)
     return (f"Note {about} was not delivered: {ROUTING_REFUSAL_CAUSES.get(reason, reason)}.{said}"
-            + (f" get_task_result({target!r}) shows what became of it." if record and not place else ""))
+            + (f" get_task_result({target!r}) shows what became of it." if record else ""))
 
 
 def _my_humans(work: Dict[str, Any]) -> bool:

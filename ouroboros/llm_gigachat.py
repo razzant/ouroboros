@@ -188,7 +188,7 @@ class _GigaChatLaneMixin:
         base_url = str(target.get("base_url") or "")
         verify = bool(target.get("verify_ssl_certs", True))
         timeout_key = float(timeout) if timeout and timeout > 0 else None
-        from ouroboros.net_transport import extra_ca_bundle
+        from ouroboros.net_transport import extra_ca_bundle, way_out
 
         # The connection and its effective access token are part of the client's identity: an explicit field (empty
         # included) outranks the environment, a named connection isolates itself from it, and the built-in one keeps
@@ -198,7 +198,7 @@ class _GigaChatLaneMixin:
         connection = str(target.get("connection") or "")
         token = gigachat_effective_access_token(target)
         cache_key = (credentials, user, password, scope, base_url, verify, timeout_key, extra_ca_bundle(),
-                     connection, token)
+                     connection, token, way_out(target))
 
         if cache_key not in self._gigachat_clients:
             self._gigachat_clients[cache_key] = _bind_library_requests(
@@ -328,13 +328,8 @@ class _GigaChatLaneMixin:
         max_tokens: int,
         tool_choice: str,
         temperature: Optional[float] = None,
-        no_proxy: bool = False,
         timeout: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        # The gigachat library owns its own httpx transport and proxy handling;
-        # no_proxy (a macOS fork-safety flag for the OpenAI/requests paths) does
-        # not apply here.
-        del no_proxy
         target["requested_reasoning_effort"] = reasoning_effort
 
         client = self._get_gigachat_client(target, timeout=timeout)

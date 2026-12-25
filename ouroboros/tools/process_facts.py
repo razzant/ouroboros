@@ -371,12 +371,9 @@ def _settings_file_bytes(value):
     return value.encode("utf-8")
 
 
-def _materialize_settings_files(ctx, refs, settings, held, kept):
+def _materialize_settings_files(ctx, values, encoded, held, kept):
     from ouroboros.session_scratch_allocation import foreground_settings_scratch
-    from ouroboros.workspace_executor import resolve_process_env
 
-    values, _ = resolve_process_env(None, refs, settings=settings)
-    encoded = {name: _settings_file_bytes(value) for name, value in values.items()}
     workspace = held.enter_context(foreground_settings_scratch(ctx, kept))
     paths = {name: str(workspace / f"setting-{index}") for index, name in enumerate(encoded)}
     masked = [str(workspace.parent), workspace.parent.name]
@@ -451,6 +448,7 @@ def settings_reference_refusal(ctx, name, arguments):
 def _prepare_process_environment(ctx, name, arguments, held, kept):
     """The launch environment of an already authorized (and, through the registry, assessed) call."""
     from ouroboros.config import load_settings, selection_settings
+    from ouroboros.session_scratch import ScratchPlaceRefused
     from ouroboros.workspace_executor import resolve_process_env
 
     if (refusal := settings_reference_refusal(ctx, name, arguments)) is not None:
@@ -465,17 +463,25 @@ def _prepare_process_environment(ctx, name, arguments, held, kept):
         except ValueError as exc:  # the env map's own gap, whatever else the call selects
             return None, _settings_refusal("error", "TOOL_ARG_ERROR", f"TOOL_ARG_ERROR ({name}): {exc}")
         if file_refs:
-            paths, forms = _materialize_settings_files(ctx, file_refs, settings, held, kept)
+            try:
+                values, _ = resolve_process_env(None, file_refs, settings=settings)
+                encoded = {key: _settings_file_bytes(value) for key, value in values.items()}
+            except ValueError:  # its own words may quote the value
+                return None, _settings_refusal("error", "TOOL_ARG_ERROR", (
+                    "SECRET_FILES_INVALID: check the named Settings."))
+            paths, forms = _materialize_settings_files(ctx, values, encoded, held, kept)
             env, masked = {**env, **paths}, tuple(dict.fromkeys((*masked, *forms)))
         return (env, masked), None
     except Exception as exc:
         if not file_refs:
             raise
-        if isinstance(exc, ValueError):
-            return None, _settings_refusal("error", "TOOL_ARG_ERROR", (
-                "SECRET_FILES_INVALID: check the named Settings and local drive."))
+        # Another error's own words may quote the value; the system's text of its number cannot.
+        number = getattr(exc, "errno", None)
+        reason = str(exc) if isinstance(exc, ScratchPlaceRefused) else type(exc).__name__ + (
+            f": {os.strerror(number)}" if isinstance(number, int) else "")
         return None, _settings_refusal("error", "TOOL_ERROR", (
-            "SECRET_FILES_PREPARATION_FAILED: check the named Settings and local drive."))
+            "SECRET_FILES_PREPARATION_FAILED: the command did not run, "
+            f"its private files could not be made ({reason})."))
 
 
 @contextlib.contextmanager

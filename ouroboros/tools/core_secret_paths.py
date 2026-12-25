@@ -26,7 +26,7 @@ from ouroboros.contracts.skill_payload_policy import (
     is_skill_owner_state_alias,
     is_skill_owner_state_target as _is_skill_owner_state_target,
 )
-from ouroboros.credential_shapes import RUNTIME_SECRET_FILE_NAMES
+from ouroboros.credential_shapes import ENV_EXAMPLE_SUFFIXES, RUNTIME_SECRET_FILE_NAMES, is_env_file_name
 
 if TYPE_CHECKING:  # pragma: no cover
     from ouroboros.tools.registry import ToolContext
@@ -83,9 +83,7 @@ def _is_runtime_secret_data_path(norm: str, *, include_owner_state: bool = True,
             normalized_names.add(protected_name)
     if normalized_names & protected_names:
         return True
-    if name.startswith(".env") or name.endswith(".env") or ".env." in name:
-        return True
-    return False
+    return is_env_file_name(name)
 
 
 def _is_runtime_secret_repo_path(norm: str, *, credential_names: bool = True) -> bool:
@@ -98,10 +96,8 @@ def _is_runtime_secret_repo_path(norm: str, *, credential_names: bool = True) ->
         return False
     # A project filename alone does not identify an owner credential store.
     # Match the live dotenv forms, not an ordinary example/template payload.
-    name = pathlib.PurePosixPath(text).name.lower()
-    if name.startswith(".env") or name.endswith(".env") or ".env." in name:
-        return not name.endswith((".example", ".sample", ".template", ".dist"))
-    return False
+    name = pathlib.PurePosixPath(text).name
+    return is_env_file_name(name) and not name.lower().endswith(ENV_EXAMPLE_SUFFIXES)
 
 
 def runtime_data_roots(ctx: ToolContext) -> list[pathlib.Path]:

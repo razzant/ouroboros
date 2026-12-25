@@ -355,9 +355,11 @@ test('#1110 an observed outcome owns the chip while Finalizing states itself bes
     assert.equal(desiredLiveCardPhase(recycled).text, 'Working');
     assert.match(chatSource, /noteObservedEnding\(record, summary\);/);
 
-    // An ending that is no success brings its cause, said only beside that very outcome and only while the wrap-up runs.
+    // An ending that is no success brings its cause, said only beside that very outcome and only while the wrap-up runs;
+    // a fact for Details stays off this line too.
     const cut = { finalizingHold: true };
-    noteObservedEnding(cut, taskTerminalSummary({ status: 'failed', task_phase: 'finalizing', reason_code: 'provider_unavailable' }));
+    noteObservedEnding(cut, taskTerminalSummary({ status: 'failed', task_phase: 'finalizing', reason_code: 'provider_unavailable',
+        outcome_axes: { objective: { warnings: ['receipt_absent'] } } }));
     assert.deepEqual([cut.observedOutcome, observedCauseOf(cut)], ['cancelled', TASK_CAUSE_PHRASES.provider_unavailable]);
     for (const change of [{ finished: true }, { finalizingHold: false }, { observedOutcome: 'done' }]) {
         assert.equal(observedCauseOf({ ...cut, ...change }), '', JSON.stringify(change));
