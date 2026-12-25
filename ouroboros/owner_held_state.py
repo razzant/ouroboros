@@ -72,6 +72,32 @@ def held_copy(row, root):
     return {**copy.deepcopy(body), "_owner_source_root": str(root) if root else ""}
 
 
+def place_clock(row) -> dict:
+    """A place row's own times beside its ``ts``, which its address is built from: ``received``, that very receipt, and
+    ``sent_at`` and ``edited_at`` where its chat told them. One never stands for another; {} for any other row."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.owner_citation import sent_time
+    from ouroboros.presence_history import instant
+
+    if row_provenance(row) != "place":
+        return {}
+    transport = row.get("transport") if isinstance(row.get("transport"), dict) else {}
+    edited = instant((transport.get("message") or {}).get("edited_at"))
+    clock = {"received": str(row.get("ts") or ""), "sent_at": sent_time(row), "edited_at": edited.isoformat() if edited else ""}
+    return {key: when for key, when in clock.items() if when}
+
+
+def ways_back(parts) -> set:
+    """Which parts of a relayed note, its quotes in order and then the note itself, came from a room my human reads (one
+    with no room, from a hidden work, too). Only those open a way back: nobody in a place or a skill's call reads a
+    message to them."""
+    from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    return {at for at, part in enumerate(parts) if HIDDEN_CHAT_ID <= int(
+        (part.get("source") or {}).get("chat_id") or HIDDEN_CHAT_ID) <= OWNER_ROOMS[1]}
+
+
 def owner_source_row(row) -> dict:
     """The held row before local carriage, Reply annotations or corpus reconstruction facts."""
     from ouroboros.answer_facts import REBUILT_ANSWER_STAMP

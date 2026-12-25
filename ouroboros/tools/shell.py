@@ -414,7 +414,7 @@ def _run_one_command(
             # reach the spawn-error handler and overwrite its measured facts.
             undeclared_user_outputs, audit_error = [], type(exc).__name__
         undeclared_note = undeclared_outputs_note(undeclared_user_outputs)
-        registration: Dict[str, bool] = {}  # ``captured_as_found``, read by the finish door (Q10)
+        registration: dict = {}  # ``captured_as_found``, read by the finish door (Q10), and ``outputs_saved``
         artifact_note, artifact_failed, artifact_registered = _register_process_outputs(
             ctx,
             outputs,
@@ -427,7 +427,8 @@ def _run_one_command(
             facts=registration,
         )
         if after_changed != before_changed:  # its repository lists other paths as changed: not a registration only
-            registration.clear()
+            registration.pop("captured_as_found", None)
+        process_meta = {**process_meta, **registration}  # a call that failed to save one output tells which it saved
         artifact_note += f"\n- output baseline unavailable before the run ({baseline_problem}): a registered output may predate it" if baseline_problem and artifact_note else ""
         audit_note = ""
         if cwd_root == "user_files" and not outputs and not undeclared_note:  # one note about one fact
