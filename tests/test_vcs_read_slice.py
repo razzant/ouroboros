@@ -189,7 +189,7 @@ def test_identity_and_history_accept_an_admitted_git_root_alias_but_refuse_subdi
     # would reject it at ingress before either reader reaches the worktree-root comparison.
     monkeypatch.setattr(ctx, "workspace_root", root / "sub")
     for action in ("identity", "log"):
-        assert "repository must name the Git worktree root" in read(ctx, action=action)
+        assert f"{root / 'sub'} is a folder inside the worktree {alias}" in read(ctx, action=action)
 
 
 def test_identity_dirty_uses_the_same_git_config_as_status(world, tmp_path, monkeypatch):
@@ -599,12 +599,15 @@ def test_registered_log_and_show_do_not_invoke_signature_verifier(world, tmp_pat
     ({"action": "identity", "ref": "HEAD"}, "ref='HEAD' does not apply to action=identity; omit ref"),
     ({"action": "status", "ref": 5}, "ref='5' does not apply to action=status; omit ref"),
     ({"action": "log", "base": "HEAD~1", "head": "HEAD"},
-     "base='HEAD~1', head='HEAD': base and head apply to diff and merge_base; for action=log name the revision with ref"),
+     "base='HEAD~1', head='HEAD': base and head apply to diff and merge_base; "
+     "for action=log ref names the one revision it reads, not a range"),
     ({"action": "status", "base": "main"},
      "base='main': base and head apply to diff and merge_base; action=status takes no revision; omit base and head"),
     ({"action": "identity", "head": "HEAD"},
      "head='HEAD': base and head apply to diff and merge_base; action=identity takes no revision; omit base and head"),
-    ({"action": "diff", "head": "HEAD"}, "head='HEAD' compares two trees: diff needs base beside it and staged=false"),
+    ({"action": "diff", "head": "HEAD"}, "head='HEAD' is the second of two trees, and base, the first, is missing"),
+    ({"action": "diff", "base": "HEAD", "head": "HEAD", "staged": True},
+     "staged=true compares with the index and head='HEAD' compares two trees; one call takes one of them"),
     ({"action": "refs", "path": "note.txt"}, "path='note.txt' applies to blame, diff, file, log, show, status; action=refs takes no path"),
     ({"action": "file"}, "action=file requires path (the file's repository-relative path)"),
     ({"action": "merge_base", "base": "HEAD"}, "action=merge_base requires both base and head"),
@@ -637,7 +640,8 @@ def test_every_violated_constraint_of_one_call_is_named_in_one_reply_and_never_t
     text = read(ctx, action="refs", ref="   ")  # the refs filter is not a revision: one problem, not two
     assert "for action=refs the filter is a literal refs/ prefix" in text and "nonempty local Git revision" not in text
     text = read(ctx, action="diff", ref="HEAD", head="HEAD")
-    assert "ref='HEAD' does not apply to action=diff" in text and "head='HEAD' compares two trees" in text, text
+    assert "ref='HEAD' does not apply to action=diff" in text and "base, the first, is missing" in text, text
+    assert "staged=true" not in text, text  # only what this call got wrong
 
 
 def test_the_served_shapes_beside_those_refusals_keep_reading(world):
@@ -674,16 +678,18 @@ def test_show_summarizes_a_commit_like_diff(world):
 
 def test_an_unresolved_revision_names_the_argument_with_gits_whole_answer(world, monkeypatch):
     """Git's "fatal: Needed a single revision" arrives behind the fact the caller can act on (which
-    argument did not resolve, that nothing was read, where to look), with Git's earlier lines kept; a
-    failure that is not Git's answer is not described as an unresolved revision."""
-    _registry, ctx, system, _project = world
+    argument did not resolve, in which repository, that nothing was read, where to look), with Git's earlier
+    lines kept; a failure that is not Git's answer is not described as an unresolved revision."""
+    _registry, ctx, system, project = world
     text = read(ctx, action="show", ref="no-such-revision")
-    assert text.startswith("⚠️ GIT_ERROR: ref='no-such-revision' did not resolve to a commit here (git: "), text
+    assert text.startswith(f"⚠️ GIT_ERROR: ref='no-such-revision' did not resolve to a commit in {project.resolve()} (git: "), text
     assert "); nothing was read; list revisions with action=refs or action=log" in text
-    assert "head='nope' did not resolve to a commit here (git: " in read(ctx, action="merge_base", base="HEAD", head="nope")
+    text = read(ctx, action="log", ref="HEAD~1..HEAD")
+    assert "a..b is a range, not one revision; action=diff compares two" in text and "list revisions" not in text, text
+    assert "head='nope' did not resolve to a commit in " in read(ctx, action="merge_base", base="HEAD", head="nope")
     blob = git(system, "rev-parse", "HEAD:note.txt")
     text = read(ctx, root="system_repo", action="diff", base=blob)
-    assert f"base='{blob}' did not resolve to a tree here (git: " in text, text
+    assert f"base='{blob}' did not resolve to a tree in {system.resolve()} (git: " in text, text
     assert "expected tree type" in text and "Needed a single revision" in text, "every line of Git's answer is kept"
     assert read(ctx, action="show", ref="HEAD").startswith("commit "), "a resolved revision keeps its plain output"
     from ouroboros.tools import vcs_read

@@ -64,11 +64,31 @@ def test_words_and_search_exclude_each_other_and_search_keeps_its_contract(tmp_p
     assert "total=1" in _read(tmp_path, words=["match"])
 
 
-@pytest.mark.parametrize("given", [{"voice": "owner"}, {"order": "oldest"}, {"room_id": "1"}])
-def test_words_parameters_never_reach_the_legacy_reader(tmp_path, given):
+@pytest.mark.parametrize("given, named", [
+    ({"voice": "owner"}, "voice='owner'"), ({"order": "oldest"}, "order='oldest'"), ({"room_id": "1"}, "room_id='1'")])
+def test_words_parameters_never_reach_the_legacy_reader(tmp_path, given, named):
     _say(tmp_path, "2026-11-01T10:00:00Z", "match one")
-    assert "goes with words" in _read(tmp_path, **given)
+    refused = _read(tmp_path, **given)
+    assert f"{named} applies only with words=[…]; without words the latest rows of every room" in refused, refused
+    assert "the text of search can go there" in _read(tmp_path, search="match", **given)
     assert "TOOL_ARG_ERROR" not in _read(tmp_path, words=["match"], **given)
+
+
+def test_a_room_without_words_is_sent_to_its_reader_only_where_the_caller_may_call_it(tmp_path):
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+
+    _say(tmp_path, "2026-11-01T10:00:00Z", "in Main")
+    _say(tmp_path, "2026-11-02T10:00:00Z", "later in Main")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="words-test")
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry.set_context(ctx)
+    call = "memory_read(room_id='1', rows=true)"
+    assert call in registry.execute_result("chat_history", {"room_id": "1"}).text
+    assert "memory_read" not in registry.execute_result("chat_history", {"order": "oldest"}).text
+    named = registry.execute_result("memory_read", {"room_id": "1", "rows": True, "period": {"to": "2026-11-01T23:00:00Z"}})
+    assert named.status == "ok" and "in Main" in named.text and "later" not in named.text, named.text
+    ctx.task_contract = {"disabled_tools": ["memory_read"]}
+    assert "memory_read" not in registry.execute_result("chat_history", {"room_id": "1"}).text
 
 
 @pytest.mark.parametrize("given, said", [

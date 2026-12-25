@@ -175,8 +175,10 @@ def _object(repo: pathlib.Path, ref: str, kind: str, *, field: str = "ref", reje
         # Which argument did not resolve and where to look, with the observed diagnostic: an absent,
         # ambiguous or other-typed object and an unsafe repository read alike from the outside.
         article = "an" if kind[:1] in "aeiou" else "a"
-        raise RuntimeError(f"{field}={ref!r} did not resolve to {article} {kind} here (git: {exc}); nothing was read; "
-                           "list revisions with action=refs or action=log") from exc
+        repair = ("a..b is a range, not one revision; action=diff compares two with base and head" if ".." in ref
+                  else "list revisions with action=refs or action=log")
+        raise RuntimeError(f"{field}={ref!r} did not resolve to {article} {kind} in {repo} (git: {exc}); "
+                           f"nothing was read; {repair}") from exc
     if len(oid) not in (40, 64) or any(c not in "0123456789abcdef" for c in oid):
         raise ValueError("Git did not resolve one exact object")
     return oid
@@ -255,7 +257,7 @@ def _read_worktree_root(repo: pathlib.Path) -> str:
 
     toplevel = _run_read_git(repo, ["rev-parse", "--show-toplevel"])
     if not matches_git_root(repo.resolve(strict=False), pathlib.Path(toplevel).resolve(strict=False)):
-        raise ValueError("repository must name the Git worktree root")
+        raise ValueError(f"Git is read at a worktree's root, and {repo} is a folder inside the worktree {toplevel}")
     return toplevel
 
 
@@ -320,14 +322,17 @@ def _argument_problems(action: str, *, path: str, ref: object, base: object, hea
         problems.append(f"action={action} requires path (the file's repository-relative path)")
     if (given(base) or given(head)) and action not in _PAIR_ACTIONS:
         named = ", ".join(f"{name}={value!r}" for name, value in (("base", base), ("head", head)) if given(value))
-        repair = (f"for action={action} name the revision with ref" if action in _REVISION_ACTIONS
+        repair = (f"for action={action} ref names the one revision it reads, not a range" if action in _REVISION_ACTIONS
                   else "action=refs filters with ref=refs/..." if action == "refs"
                   else f"action={action} takes no revision; omit base and head")
         problems.append(f"{named}: base and head apply to diff and merge_base; {repair}")
     if action == "merge_base" and not (given(base) and given(head)):
         problems.append("action=merge_base requires both base and head")
-    if action == "diff" and given(head) and (not given(base) or staged):
-        problems.append(f"head={head!r} compares two trees: diff needs base beside it and staged=false")
+    if action == "diff" and given(head) and not given(base):
+        problems.append(f"head={head!r} is the second of two trees, and base, the first, is missing (base alone is "
+                        "compared with the worktree; one commit's own change is action=show with ref)")
+    if action == "diff" and given(head) and staged:
+        problems.append(f"staged=true compares with the index and head={head!r} compares two trees; one call takes one of them")
     for name, value, actions in (("staged", staged, {"diff"}), ("stat", stat, _SUMMARY_ACTIONS),
                                  ("name_only", name_only, _SUMMARY_ACTIONS)):
         if value and action not in actions:

@@ -401,7 +401,7 @@ def _chat_history(
         query, room = dialogue_recall.check_arguments(words, search=search, room_id=room_id, voice=voice, order=order,
                                                       filters=filters)
     except ValueError as exc:
-        return argument_refusal(ctx, "TOOL_ARG_ERROR (chat_history)", [str(exc)], effect="Nothing was read.")
+        return argument_refusal(ctx, "TOOL_ARG_ERROR (chat_history)", dialogue_recall.refusal_problems(ctx, exc, words, room_id), effect="Nothing was read.")
     metadata = getattr(ctx, "task_metadata", {}) if isinstance(
         getattr(ctx, "task_metadata", {}), dict
     ) else {}

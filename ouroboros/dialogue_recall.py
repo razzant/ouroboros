@@ -89,11 +89,13 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
     if words is None or words == []:
         if words == []:
             parse(words)  # the empty query's own message
-        given = [name for name, value in (("room_id", room_id), ("voice", voice), ("order", order))
+        given = [f"{name}={value!r}" for name, value in (("room_id", room_id), ("voice", voice), ("order", order))
                  if str(value if value is not None else "").strip()]
         if given:
-            raise ValueError(f"{', '.join(given)} {'go' if len(given) > 1 else 'goes'} with words=[…]; "
-                             "the substring search takes none of them")
+            raise ValueError(f"{', '.join(given)} {'apply' if len(given) > 1 else 'applies'} only with words=[…]"
+                             f"{' (the text of search can go there instead)' if search else ''}; without words the latest "
+                             "rows of every room and speaker are read (offset goes further back), narrowed by search, "
+                             "dates, transport and actor")
         return None, None
     if str(search or ""):
         raise ValueError("words and search exclude each other: words=[…] matches word prefixes within one field, "
@@ -107,6 +109,16 @@ def check_arguments(words: Any, *, search: str = "", room_id: Any = "", voice: s
 
     chat_history_filter(filters or {}, "")
     return query, room
+
+
+def refusal_problems(ctx: Any, refused: ValueError, words: Any, room_id: Any) -> List[str]:
+    """``check_arguments``'s refusal for this caller, with the call that reads one room's rows without ``words``."""
+    from ouroboros.tools.arg_feedback import repair_call_available
+
+    room = str(room_id if room_id is not None else "").strip()
+    return [str(refused)] + (
+        [f"one room's rows without words: memory_read(room_id={room!r}, rows=true), dates in period"]
+        if room and not words and repair_call_available(ctx, "memory_read") else [])
 
 
 def capture_coverage(memory: Any, *, upper: int, imported: Mapping[str, Any], matched: int,

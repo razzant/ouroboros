@@ -30,6 +30,7 @@ from ouroboros.task_results import validate_task_id
 from ouroboros.utils import (
     append_jsonl,
     file_identity,
+    truncate_within_limit,
     utc_now_iso,
 )
 
@@ -199,6 +200,11 @@ def normalize_child_result_disposition_payload(payload: Any) -> Dict[str, str] |
     }
 
 
+def _refused(problem: str) -> str:
+    """``tree_ledger_append``'s refusal of a note: what does not fit, what would, and that no entry was made."""
+    return f"⚠️ TOOL_ARG_ERROR (tree_note): {problem}. Nothing was recorded."
+
+
 def tree_ledger_append(
     root_id: str,
     kind: str,
@@ -220,41 +226,35 @@ def tree_ledger_append(
     try:
         rid = validate_task_id(root_id)
     except ValueError:
-        return "⚠️ TOOL_ARG_ERROR (tree_note): no/invalid task-tree scope (root_task_id missing or malformed)."
+        return _refused("no/invalid task-tree scope (root_task_id missing or malformed)")
     kind_norm = str(kind or "note").strip().lower()
     if kind_norm not in LEDGER_KINDS:
-        return f"⚠️ TOOL_ARG_ERROR (tree_note): kind must be one of {LEDGER_KINDS}"
+        return _refused(f"kind={kind!r} is not one of {', '.join(LEDGER_KINDS)}")
     body = str(text or "").strip()
     if not body:
-        return "⚠️ TOOL_ARG_ERROR (tree_note): text is required"
+        return _refused("text is empty, and it is the note itself")
     if len(body) > _MAX_TEXT_CHARS:
-        return (
-            f"⚠️ TOOL_ARG_ERROR (tree_note): entry exceeds {_MAX_TEXT_CHARS} chars "
-            f"({len(body)}) — a ledger entry is a short coordination note; keep it terse "
-            "and move bulk detail to an artifact."
-        )
+        return _refused(f"text has {len(body)} characters, {len(body) - _MAX_TEXT_CHARS} more than the {_MAX_TEXT_CHARS} "
+                        "of one entry; longer detail can stand in an artifact that the note names")
     payload_out: Dict[str, Any] = {}
     if kind_norm == REVIEW_REQUESTED_KIND:
         normalized_review = normalize_review_request_payload(payload)
         if normalized_review is None:
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): review_requested payload must contain "
-                "exactly evidence_ref (1..1000 chars) and evidence_sha256 (64-char "
-                "lower/upper-case hex). The request is advisory and does not start review."
-            )
+            return _refused(
+                "review_requested payload must contain exactly evidence_ref (1..1000 chars) and evidence_sha256 "
+                "(64-char lower/upper-case hex). The request is advisory and does not start review")
         payload_out = normalized_review
     elif kind_norm == DELEGATION_CONSTRAINT_KIND:
         if not isinstance(payload, dict):
-            return "⚠️ TOOL_ARG_ERROR (tree_note): delegation_constraint requires a structured payload object."
+            return _refused("delegation_constraint requires a payload object whose directive is one of "
+                            + ", ".join(DELEGATION_CONSTRAINT_DIRECTIVES))
         directive = str(payload.get("directive") or "").strip().lower()
         if directive not in DELEGATION_CONSTRAINT_DIRECTIVES:
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): delegation_constraint payload.directive "
-                f"must be one of {DELEGATION_CONSTRAINT_DIRECTIVES}"
-            )
+            return _refused("delegation_constraint payload.directive must be one of "
+                            + ", ".join(DELEGATION_CONSTRAINT_DIRECTIVES))
         scope = payload.get("scope")
         if scope is not None and not isinstance(scope, (str, dict)):
-            return "⚠️ TOOL_ARG_ERROR (tree_note): delegation_constraint payload.scope must be a string or object."
+            return _refused("delegation_constraint payload.scope must be a string or object")
         raw_constraint_id = str(payload.get("constraint_id") or "").strip()
         if not raw_constraint_id:
             seed = "|".join([
@@ -291,10 +291,13 @@ def tree_ledger_append(
             # current-result validation. Generic tree_note cannot bypass it.
             payload_out = normalized
         else:
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): structured payload is supported only for "
-                "delegation_constraint and validated decision contracts."
-            )
+            keys = truncate_within_limit(", ".join(sorted(map(str, payload))), 160)
+            return _refused(
+                f"payload ({keys}) has no type={CHILD_RESULT_DISPOSITION_TYPE!r}, the one payload kind=decision takes; "
+                "a decision about anything but a direct child's result is text alone" if kind_norm == "decision" else
+                f"payload ({keys}) does not go with kind={kind_norm}: that note is text alone, and the host records who "
+                "wrote it. A payload goes with review_requested, delegation_constraint and, about a direct child's "
+                f"result, decision with type={CHILD_RESULT_DISPOSITION_TYPE!r}")
     path = tree_ledger_path(rid, data_root=data_root)
     try:
         # Validated child-result dispositions are the sole disposition authority
@@ -308,10 +311,8 @@ def tree_ledger_append(
             and path.is_file()
             and path.stat().st_size > _MAX_LEDGER_BYTES
         ):
-            return (
-                "⚠️ TOOL_ARG_ERROR (tree_note): the task-tree ledger is full (>2MB) — it is for "
-                "coordination artifacts, not bulk data; summarize or move detail to artifacts."
-            )
+            return _refused("the task-tree ledger is full (>2MB) and takes no more notes of any length, only decisions "
+                            "about a direct child's result; an artifact can hold what the others need")
     except OSError:
         pass
     attention = bool(needs_parent_attention) or kind_norm in ATTENTION_KINDS
