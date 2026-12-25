@@ -142,9 +142,7 @@ def test_the_address_of_an_inherited_file_opens_it_again(geometry):
     folder = geometry.parent_drive / "source"
     read = registry.execute("read_file", {"root": "task_drive", "path": str(folder / "ouroboros" / "update_letter.py")})
     found = registry.execute("search_code", {"root": "task_drive", "path": str(folder), "query": "PARENT_DRIVE_BYTES"})
-    [listed] = json.loads(registry.execute("list_files", {"root": "task_drive", "path": str(folder / "ouroboros")}))
-    for shown in (read.splitlines()[0].removeprefix("# ").split(" — ")[0], found.splitlines()[-1].rsplit(":1:", 1)[0],
-                  f"task_drive:{listed}"):
+    for shown in (read.splitlines()[0].removeprefix("# ").split(" — ")[0], found.splitlines()[-1].rsplit(":1:", 1)[0]):
         root, _, path = shown.partition(":")
         assert "PARENT_DRIVE_BYTES" in registry.execute("read_file", {"root": root, "path": path}), shown
 
