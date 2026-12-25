@@ -709,10 +709,15 @@ def test_project_global_promotion_uses_real_maybe_promote_without_project_scope(
     sealed final under a globalized view (no project scope, initial text or workspace), and the
     only write is the chooser's own request — never the authored backlog."""
     import ouroboros.agent_task_pipeline as pipeline
+    from ouroboros.projects_registry import bind_task_to_project, create_project
 
     monkeypatch.setattr("ouroboros.config.get_post_task_evolution_enabled", lambda: True)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     monkeypatch.setattr("ouroboros.config.get_post_task_evolution_cadence", lambda: "every_n:1")
+    # As in an install: the work is bound to its Project by its id, and the view keeps that id.
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    project = create_project(tmp_path, "proj-1", name="Deck")
+    bind_task_to_project(tmp_path, "task-project", project["id"], project["chat_id"], origin={"absent": "system"})
     decided = []
     monkeypatch.setattr(pte, "_decide_promotion", lambda _env, task, sealed, *_args, **_kwargs: decided.append(
         (task, sealed)) or {"promote": True, "objective": "Improve Ouroboros workspace tool feedback",
@@ -727,6 +732,7 @@ def test_project_global_promotion_uses_real_maybe_promote_without_project_scope(
               "workspace_root": "/tmp/project", "workspace_mode": "external",
               "metadata": {"work_kind": "owner", "workspace_preflight": {"git": {"head": "abc"}}}},
         sealed, object())
+    assert pte.maybe_promote(env, {"id": "task-project", "type": "task"}, sealed, object()) is None, "the work itself is never asked"
 
     [(view, seen)] = decided
     assert seen == sealed  # the run's recorded facts, whole
