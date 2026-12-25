@@ -142,8 +142,10 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # override trigger) and RESULT_VIEW_PARAMS tightening (0 structure drift; 72b81900... before).
     # Rolled for run_command alone: cmd says that no shell reads it (the builtin rule moved there), outputs and scratch
     # say facts instead of orders, timeout_sec names the limit when omitted; 0 structure drift (b8004568... before).
+    # Rolled for run_command.cmd and .scratch: three clauses that decided nothing left, to pay for a fact that came back to
+    # write_file (3cc6ae80... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "3cc6ae80f7d63ae1e2483f75832eea01f0eb7c3fc19ad186de78412139d370b4"
+        "4ba6599e3d6a4e1290ff0042233db73d07f7178c44bf216f20b135d2d1722857"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -164,7 +166,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "6acb1be4446067f671e5e071e3dd65238063648487774962ff667779428df110"
+        "84dc3f089277322253bd704424284f40bb86ad258a1318dd7e26f12c30a5b9e7"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
