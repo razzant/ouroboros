@@ -264,8 +264,9 @@ def batch_member_settlement(exc: BaseException, *, started: bool, skipped: bool 
 def batch_member_text(label: str, reason: str, *, started: bool, before_effect: bool = False) -> str:
     """The result text of a member a control ended (``batch_member_settlement``). Only a never-entered call says its
     handler did not run; an entered one whose control was met before its own effect (``before_effect``: a diagram
-    repair ahead of a message or a question, ``mermaid_repair``) says that effect was not made, and names what it had
-    already kept (``before_effect`` as text: a question's retained materials); any other may have acted."""
+    repair ahead of a message or a question, ``mermaid_repair``; a start a spent work refuses, ``spent_work_refusal``)
+    says that effect was not made, and names what it had already kept (``before_effect`` as text: a question's retained
+    materials); any other may have acted."""
     if not started:
         return f"⚠️ TOOL_ERROR ({label}): NOT STARTED: {reason} ended this batch before the handler was entered."
     if before_effect:

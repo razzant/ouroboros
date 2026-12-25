@@ -776,7 +776,7 @@ def _directory_direct_artifacts(
     retained once there (``_direct_named_evidence``). ``drive_root`` owns the task's store (a version nests deeper)."""
     from ouroboros.headless_status import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING, ARTIFACT_STATUS_READY
     from ouroboros.workspace_patch_capture import _acting_constraint_from_task, _preflight_head_from_task
-    from ouroboros.utils import atomic_write_json, utc_now_iso
+    from ouroboros.utils import atomic_write_json, read_json_strict, utc_now_iso
     from ouroboros.workspace_admission import has_git_metadata
 
     root = work_domain.settle(root)
@@ -792,16 +792,18 @@ def _directory_direct_artifacts(
             or has_git_metadata(root)):
         return None
     from ouroboros.artifacts import (
-        collect_task_artifact_records, merge_artifact_records, artifact_record, registered_task_artifact,
+        _ARTIFACT_MANIFEST, artifact_record, collect_task_artifact_records, merge_artifact_records, task_artifact_dir_path,
     )
 
     # A registration names a top-level store file and carries its own facts: a nested file (an earlier capture's
-    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here.
-    drive = Path(drive_root)
-    captured = [item for item in collect_task_artifact_records(drive, str(task["id"]), measure=False)
-                if "relpath" not in item]
+    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here. A list that
+    # cannot be read, or is damaged, fails this capture: it does not say that the task registered nothing.
+    drive, task_id = Path(drive_root), str(task["id"])
+    listed = read_json_strict(task_artifact_dir_path(drive, task_id, create=False) / _ARTIFACT_MANIFEST) or {}
+    registered = listed.get("artifacts") if isinstance(listed.get("artifacts"), dict) else {}
     records = merge_artifact_records(existing.get("artifacts") or [], [
-        registered_task_artifact(drive, str(task["id"]), item["name"]) or item for item in captured
+        registered.get(item["name"]) or item
+        for item in collect_task_artifact_records(drive, task_id, measure=False) if "relpath" not in item
     ])
     outputs = []
     for item in records:  # a capture's own copies (held, or history now) are no outputs of the folder

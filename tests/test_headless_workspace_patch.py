@@ -22,7 +22,6 @@ import pytest
 from ouroboros.headless import (
     ARTIFACT_STATUS_FAILED,
     ARTIFACT_STATUS_READY_WITH_CHANGES,
-    _incidental_lockfile_excludes,
     build_workspace_patch,
     finalize_task_artifacts,
     task_artifacts_dir,
@@ -30,6 +29,7 @@ from ouroboros.headless import (
 )
 from ouroboros.task_results import write_task_result
 from ouroboros.utils import utc_now_iso
+from ouroboros.workspace_patch_rules import _incidental_lockfile_excludes
 
 
 from tests._headless_cli_shared import (  # noqa: F401  (autouse fixture applies on import)
@@ -1349,11 +1349,12 @@ def test_untracked_diffs_from_one_git_call_keep_the_per_file_bytes(tmp_path, set
     errors, diagnostics = [], []
     with tempfile.TemporaryFile() as patch:
         patch.write(b"tracked")
-        total = capture._append_untracked_patches(root, rels, patch, len(b"tracked"), errors=errors,
-                                                  diagnostics=diagnostics)
+        total, unprinted = capture._append_untracked_patches(root, rels, patch, len(b"tracked"), errors=errors,
+                                                             diagnostics=diagnostics)
         patch.seek(0)
         written = patch.read()
     assert errors == [] and written == b"tracked" + expected and total == len(written)
+    assert sorted(unprinted) == sorted({"vendor/", "folder-link"} & set(rels))  # and these the patch does not hold
     assert b"GIT binary patch" in expected and (b"new file mode 100755" in expected or os.name == "nt")
     if setup == "large_store":
         assert re.search(rb"\nindex 0{8}\.\.[0-9a-f]{8}", expected), "the row abbreviates to 8 hex digits"
