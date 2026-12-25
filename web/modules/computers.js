@@ -8,6 +8,7 @@
  * - `agentComputerOptions`: an agent's own Engine field (OUROBOROS_SUBAGENT_COMPUTERS); a roster row itself never
  *   names an engine. */
 import { apiClient } from './api_client.js';
+import { fmt } from './i18n.js';
 import { controlIcon } from './page_icons.js';
 import { escapeHtmlAttr as esc } from './utils.js';
 
@@ -15,7 +16,8 @@ export const LOCAL = 'local';
 /** The built-in engine's name wherever an engine is named: "This computer" (the host's own name,
  *  `/api/state` `computers.this_computer`, stays the computer's, said where the computer itself is meant). */
 export let THIS_COMPUTER = 'This computer';
-export let MAC_NAME = 'this computer';
+const UNNAMED = 'this computer';
+export let MAC_NAME = UNNAMED;
 export function adoptThisComputer(name) {
     const text = String(name || '').trim();
     if (text) MAC_NAME = text;
@@ -24,8 +26,9 @@ export function adoptThisComputer(name) {
  *  room's state arrives). */
 export const adoptListing = (answer) => { adoptThisComputer(answer?.this_computer); return answer; };
 export const ORDER_SENTENCE = 'Who decides where it runs: a request in chat first, then the agent, then Settings.';
-export const computersLead = () => 'An engine runs Claude Code, Codex, Cursor and subscription models with the sign-ins '
-    + `of its own computer. Models paid by key (OpenRouter) use no engine: Ouroboros calls them from ${MAC_NAME}.`;
+export const computersLead = () => fmt('An engine runs Claude Code, Codex, Cursor and subscription models with the sign-ins '
+    + 'of its own computer. Models paid by key (OpenRouter) use no engine: Ouroboros calls them from {computer}.',
+{ computer: MAC_NAME === UNNAMED ? { own: UNNAMED } : MAC_NAME });
 export const NEW_SESSIONS_KEY = 'OUROBOROS_NEW_SESSIONS_COMPUTER';
 export const AGENT_COMPUTERS_KEY = 'OUROBOROS_SUBAGENT_COMPUTERS';
 export const ENGINE_TRUST_KEY = 'OUROBOROS_ENGINE_TRUST';
@@ -129,18 +132,22 @@ export async function readRemoteEngines({ settings = null, api = apiClient } = {
 export function mainFallbackWords(where, fallbacks) {
     const list = (Array.isArray(fallbacks) ? fallbacks : String(fallbacks || '').split(',')).map((value) => String(value || '').trim()).filter(Boolean);
     const name = (value) => { const model = value.slice(value.lastIndexOf('=') + 1).replace(/^.*::/, ''); return model.slice(model.lastIndexOf('/') + 1) || value; };
-    return list.length ? `If ${where} is unreachable, Main tries: ${list.map(name).join(', ')}.`
-        : `If ${where} is unreachable, Main's next turn is refused (no fallback models set).`;
+    return list.length ? fmt('If {computer} is unreachable, Main tries: {models}.', { computer: where, models: list.map(name).join(', ') })
+        : fmt("If {computer} is unreachable, Main's next turn is refused (no fallback models set).", { computer: where });
 }
 
 /** An agent's own Engine field: As in Settings (none of its own), This Mac, each saved engine; a saved name no engine
- *  has any more stays chosen and says so. */
+ *  has any more stays chosen and says so. An engine's name alone (`authored`) is shown as written, and the words beside
+ *  one are said here. */
 export function agentComputerOptions(computers, saved = '') {
-    const options = [{ value: '', label: `As in Settings · ${computerLabel(computers?.new_sessions, computers)}` },
-        { value: LOCAL, label: THIS_COMPUTER },
-        ...(computers?.engines || []).map((entry) => ({ value: entry.name,
-            label: `${entry.label}${entry.trusted ? '' : ' · needs your trust'}${entry.enabled ? '' : ' · takes no new sessions'}` }))];
-    if (saved && !options.some((option) => option.value === saved)) options.push({ value: saved, label: `${saved} · no longer saved` });
+    const named = (value, engine, words = '') => ({ value, label: fmt(`{engine}${words}`, { engine }), ...(words ? {} : { authored: true }) });
+    const usual = computers?.new_sessions;
+    const options = [{ value: '', label: isLocal(usual) ? `As in Settings · ${THIS_COMPUTER}`
+        : fmt('As in Settings · {engine}', { engine: computerLabel(usual, computers) }) },
+    { value: LOCAL, label: THIS_COMPUTER },
+    ...(computers?.engines || []).map((entry) => named(entry.name, entry.label,
+        `${entry.trusted ? '' : ' · needs your trust'}${entry.enabled ? '' : ' · takes no new sessions'}`))];
+    if (saved && !options.some((option) => option.value === saved)) options.push(named(saved, saved, ' · no longer saved'));
     return options;
 }
 

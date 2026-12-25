@@ -17,7 +17,6 @@ import pytest
 
 from ouroboros import extension_loader
 from ouroboros.contracts.plugin_api import (
-    FORBIDDEN_SKILL_SETTINGS,
     PluginAPI,
     VALID_EXTENSION_PERMISSIONS,
 )
@@ -113,13 +112,15 @@ def test_register_settings_section_lifecycle(tmp_path):
     assert extension_loader.snapshot()["settings_sections"] == []
 
 
-def test_forbidden_extension_settings_carries_repo_secrets():
-    """The forbidden-settings tuple must match the repo-credentials set
-    ``skill_exec`` already refuses to forward."""
-    assert "OPENROUTER_API_KEY" in FORBIDDEN_SKILL_SETTINGS
-    assert "MINIMAX_API_KEY" in FORBIDDEN_SKILL_SETTINGS
-    assert "GITHUB_TOKEN" in FORBIDDEN_SKILL_SETTINGS
-    assert "OUROBOROS_NETWORK_PASSWORD" in FORBIDDEN_SKILL_SETTINGS
+def test_a_setting_whose_secrets_are_masked_needs_a_grant():
+    """What ``GET /api/settings`` masks, a key of its own or one inside a list's rows, a skill reads only with the
+    owner's grant."""
+    from ouroboros.secret_masking import MASKED_SECRET_SETTING_KEYS
+    from ouroboros.settings_launch_inputs import BOUND_LAUNCH_LIST_KEYS
+    from ouroboros.skill_loader import requested_core_setting_keys
+
+    held = {**dict.fromkeys(MASKED_SECRET_SETTING_KEYS, "synthetic"), **{key: [{"id": "row"}] for key in BOUND_LAUNCH_LIST_KEYS}}
+    assert sorted(requested_core_setting_keys(list(held), held)) == sorted(held)
 
 
 def test_valid_permissions_is_closed_set():

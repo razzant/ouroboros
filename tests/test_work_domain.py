@@ -110,7 +110,7 @@ def test_workspace_preflight_observes_mapped_manifests(env, monkeypatch, manifes
     git = {
         ("git", "rev-parse", "--verify", "HEAD^{commit}"): b"1" * 40 + b"\n",
         ("git", "rev-parse", "--abbrev-ref", "HEAD"): b"main\n",
-        ("git", "status", "--porcelain=v1", "--untracked-files=all"): b"?? changed.txt\n",
+        ("git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "--untracked-files=all"): b"?? changed.txt\n",
     }
 
     def executor(argv, *, cwd=None, **_):
@@ -176,7 +176,8 @@ def test_workspace_preflight_observes_mapped_manifests(env, monkeypatch, manifes
     ] if manifests == "linked" else []
     if manifests == "executor-readable":
         expected = [("cat", "--", "/work/app/package.json")]
-    assert calls == [*expected, *git]
+    *first, status = git  # the starting commit before anything that may take long, the status last
+    assert calls == [*first, *expected, status]
 
 
 @posix_host

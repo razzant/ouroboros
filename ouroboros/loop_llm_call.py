@@ -7,6 +7,7 @@ from ouroboros.config import NETWORK_WAIT_BACKOFF_MAX_SEC, get_finalization_grac
 import contextlib
 import pathlib
 import queue
+import re
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -49,13 +50,14 @@ from ouroboros.observability import mark_last_answer, new_call_id, new_execution
 from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost as _normalize_usage_cost
 from ouroboros.llm_routing import _resolver_route
 from ouroboros.qwencloud import qwencloud_refusal
+from ouroboros.redaction import mask_for_log
 from ouroboros.send_clock import main_send_scope
 from ouroboros.task_pacing import main_loop_wire_options, task_chat_conversation_id
 from ouroboros.task_custody import canonical_owner_root
 # Keep the repeat key and reader available here to the round and finalization callers.
 from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY, ProcessingNotStarted, ProviderNotDispatched, answer_on_chain,
                                         TIMEOUT_REPEAT_KEY, _capture_on_chain, _unsent_call, attempt_custody_event_fields, changed_repeat_handover,
-                                        claim_timeout_repeat, exact_repeat_admission, exact_repeat_grant,
+                                        claim_timeout_repeat, connection_failed, exact_repeat_admission, exact_repeat_grant,
                                         http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
                                         outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
@@ -495,6 +497,8 @@ _NON_RETRYABLE_PROVIDER_MARKERS = {
         "prefill", "unsupported", "invalid request", "400",
     ),
 }
+# Parts of names too (``billing_report``): in a sentence only the word itself counts, and none beside a status of the request.
+_BARE_WORDS = frozenset({"billing", "unauthorized", "forbidden"})
 from ouroboros.failure_classification import (
     RECEIVED_SERVER_CODES,
     RETRYABLE_PROVIDER_CODES as _RETRYABLE_PROVIDER_CODES,
@@ -533,7 +537,7 @@ def _exception_provider_message(exc: Exception, safe_error: str = "") -> str:
     if isinstance(exc, ProviderStreamError) and (closed := exc.display_message):
         return closed
     engine = getattr(exc, "problem", None)  # an engine-typed problem's own message is its Logs diagnostic
-    return sanitize_tool_result_for_log(provider_answer(exc).innermost()[1] or str(
+    return mask_for_log(provider_answer(exc).innermost()[1] or str(
         (engine.get("message") if isinstance(engine, dict) else "") or safe_error or "").strip())[:600]
 
 
@@ -623,7 +627,13 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
     # The printout can repeat the rejected input even when the validator stated no sentence of its own.
     printed = "" if answer.validator_echo else safe
-    low = ("\n".join(text for _, text, history in answer.said if not history) or printed).lower()
+    said = "\n".join(text for _, text, history in answer.said if not history)
+    low = (said or printed).lower()
+    # A connection that broke or never opened brought no words of the provider's; and the numbers any failure with an
+    # unknown outcome prints (bytes received, the column where a body was cut off) are no codes.
+    broken = not status_code and not said and (connection_failed(exc) or is_pre_dispatch_transport_failure(exc))
+    if not status_code and not said and outcome_unknown_on_chain(exc):
+        low = re.sub(r"\d+", " ", low)
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
         return LlmErrorClassification("context_overflow", False, status_code, provider_code, basis="typed",
                                       said=(size_refusal(answer, status_code, [provider_code]) or (*[""] * 2, *answer.innermost()))[2:])
@@ -635,6 +645,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         transient = kimi[0] == "provider_transient"
         return LlmErrorClassification(kimi[0], transient, status_code, provider_code, reset_at=reset_at, said=kimi[1:],
                                       retry_after_sec=retry_after if transient else None)
+    bare = _BARE_WORDS if status_code in (400, 404, 422) else ()
     provider_kind = _provider_code_kind(provider_code)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
@@ -642,7 +653,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if provider_kind and (provider_code, provider_kind) != ("400", "bad_request"):
         return LlmErrorClassification(provider_kind, False, status_code, provider_code)
     if (provider_code.lower() in _RETRYABLE_PROVIDER_CODES or status_code == 429
-            or (not status_code and _is_rate_limit_text(low))):
+            or (not status_code and not broken and _is_rate_limit_text(low))):
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if size := size_refusal(answer, status_code, printed=printed):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
@@ -663,10 +674,14 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("bad_request", False, status_code, provider_code)
     if provider_kind:
         return LlmErrorClassification(provider_kind, False, status_code, provider_code, untyped=untyped)
-    for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
-        # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
-        if any(marker in low for marker in markers if not (status_code and marker.isdigit())):
-            return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
+    server_side = status_code == 408 or (status_code is not None and 500 <= status_code <= 599)
+    if not server_side and not broken:  # words name a refusal only where nothing firmer speaks
+        for kind, markers in _NON_RETRYABLE_PROVIDER_MARKERS.items():
+            # A known final status is the status: digits inside a sentence (a count like 4026546) never restate it.
+            if any(not status_code and re.search(rf"\b{marker}\b", low) if marker.isdigit()
+                   else re.search(rf"(?<![_-]){marker}(?![_-])", low) if marker in _BARE_WORDS else marker in low
+                   for marker in markers if marker not in bare):
+                return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
     if status_code in {400, 401, 402, 403, 422}:
         kind = {
             400: "bad_request",
@@ -676,7 +691,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
             422: "bad_request",
         }[status_code]
         return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
-    if status_code == 408 or (status_code is not None and 500 <= status_code <= 599):
+    if server_side:
         return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if status_code is not None and 400 <= status_code <= 499:
         return LlmErrorClassification("provider_error", False, status_code, provider_code)
@@ -735,7 +750,7 @@ def _record_llm_call_error(
     if isinstance(error, ProviderStreamError) and error.stream_403_display_kind:
         display_fields["stream_403_display_kind"] = error.stream_403_display_kind
     display_message = private_batch or policy_words or getattr(error, "display_message", None)
-    display_error = sanitize_tool_result_for_log(display_message) if isinstance(display_message, str) and display_message else safe_error
+    display_error = mask_for_log(display_message if isinstance(display_message, str) and display_message else repr(error))
     custody_fields = attempt_custody_event_fields(error)
     public_custody = {key: value for key, value in custody_fields.items() if key != "provider_error_type"} if private_frame else custody_fields
     tier_conflict = getattr(error, "processing_refusal_conflict", False)
@@ -1032,6 +1047,7 @@ def _record_round_cache_facts(
         "round": round_idx, "model": model, "provider": provider, "billing": (usage.get("cost_evidence") or {}).get("billing"),
         **{key: usage.get(key) for key in ("prompt_tokens", "cached_tokens", "cache_write_tokens", "cost", "cost_final")},
         **({"capacity_input_tokens": usage["capacity_input_tokens"]} if usage.get("capacity_input_tokens") is not None else {}),
+        **({"density_input_tokens": usage["_density_input_tokens"]} if "_density_input_tokens" in usage else {}),  # None: teaches none
         # The native load statement it was dispatched under, a pair (what it binds: context_anchor.record_input_anchor).
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart

@@ -616,6 +616,14 @@ def test_the_pulse_names_each_touched_files_owning_manuals_and_whether_the_chang
     assert ("- ouroboros/core.py: docs/architecture/01-core.md (in this change), docs/DESIGN.md (not in this change); "
             "key invariants that name it: 1, 3") in pulse
     assert "- web/app.js: docs/architecture/03-web.md (not in this change)" in pulse
+    # A rule may be a bold paragraph with a second one below it; a loose line after a
+    # list item, a heading and the text above the first rule belong to none.
+    _write(repo, "docs/architecture/10-key-invariants.md", 1, "# 10. Key Invariants\n\n`core.py` stands above.\n\n"
+           "5. A list item.\n\nA loose line names `core.py`.\n\n**14. One owner.** It owns x.\n\nIts second paragraph names `core.py`.\n\n"
+           "**3. Another.** `tools/core.py` only.\n\n### 10.1 A map\n\n`core.py` again.\n")
+    _git(repo, "add", "docs/architecture/10-key-invariants.md")
+    assert "key invariants that name it: 14\n" in diff_pulse(repo)
+    _git(repo, "checkout", "-q", "HEAD", "--", "docs/architecture/10-key-invariants.md")
     owners = pulse.split("Owning manuals")[1].split("Removed governed prose")[0]
     assert owners.count("\n- ") == 2 and "notes.md" not in owners and "01-core.md:" not in owners  # only declared owners' files
     # Staged, the owners are the index's: a later unstaged manifest edit changes nothing the commit would hold.
@@ -690,6 +698,15 @@ def test_a_change_that_adds_a_runtime_module_says_whether_the_module_directory_i
     assert line.format("ouroboros/fresh.py, supervisor/also.py", "not in this change") in diff_pulse(repo)
     _write(repo, directory, 1, "# 1.1 Module Directory\n\nRows.\n- fresh.py: a new row.\n")
     assert line.format("ouroboros/fresh.py, supervisor/also.py", "in this change") in diff_pulse(repo)
+    # The directory is told in several files: a row in any of them is the directory in the change, named by its file.
+    mind = "docs/architecture/01-2-mind-module-directory.md"
+    _git(repo, "checkout", "-q", "--", directory)
+    _write(repo, mind, 1, "# 1.2 Module Directory: Mind\n\nRows.\n- fresh.py: a new row.\n")
+    _git(repo, "add", "-N", mind)
+    assert line.format("ouroboros/fresh.py, supervisor/also.py", "in this change").replace(directory, mind) in diff_pulse(repo)
+    _git(repo, "rm", "-q", "--cached", mind)
+    (repo / mind).unlink()
+    _write(repo, directory, 1, "# 1.1 Module Directory\n\nRows.\n- fresh.py: a new row.\n")
     # It follows the shown files like its sibling notes: an edit's receipt for another file does not repeat it.
     assert "runtime modules" not in diff_pulse(repo, ["ouroboros/core.py"])
     assert line.format("ouroboros/fresh.py", "in this change") in diff_pulse(repo, ["ouroboros/fresh.py"])

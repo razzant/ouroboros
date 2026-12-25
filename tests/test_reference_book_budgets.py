@@ -27,6 +27,7 @@ import sys
 
 import pytest
 
+from ouroboros.context_layout import design_bible_section
 from ouroboros.reference_books import (
     BOOK_ENTRYPOINTS, UnmeasuredText, body_map, chapters_over_one_read, load_reference_book, ruled_text_sizes,
 )
@@ -43,8 +44,8 @@ def _git(repo: pathlib.Path, *args: str, check: bool = True) -> subprocess.Compl
 
 
 def measures_one_change(environ) -> bool:
-    """A pull request or a push to ``ouroboros`` is one change; a push to ``main`` or
-    ``ouroboros-stable`` spans a whole release, which the pairwise rule cannot attribute."""
+    """The merges after a base on ``ouroboros``, or a local run's own base. Any other push, such as a release tag moved to
+    another commit, spans a whole release, which the pairwise rule cannot attribute."""
     return environ.get("GITHUB_EVENT_NAME") != "push" or environ.get("GITHUB_REF") == "refs/heads/ouroboros"
 
 
@@ -62,9 +63,18 @@ def growth_base(repo: pathlib.Path, ref: str | None) -> str:
     return fork.stdout.decode("ascii").strip() if fork.returncode == 0 else ""
 
 
-def first_requests(ref: str = "") -> dict[str, dict[str, int]]:
-    """The first request of each mode by its parts, as the checkout stands or at ``ref``."""
-    return {f"The first request ({mode.title()})": request_parts(text) for mode, text in first_request_texts(REPO, ref).items()}
+def why_no_base(repo: pathlib.Path, ref: str | None) -> str:
+    """Why ``growth_base`` gave none. A shallow clone can hold the named commit without the way to it, and what a target
+    did since the change left it would then be read as the change's."""
+    ref = (ref or "").strip()
+    if ref and _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False).returncode == 0:
+        return f"this clone holds {ref} without the history between it and HEAD (git fetch --unshallow)"
+    return f"{BASE_REF_ENV} names no base commit this clone holds, so this change cannot be measured"
+
+
+def first_requests(ref: str, modes) -> dict[str, dict[str, int]]:
+    """The first request of each of ``modes`` by its parts, as the checkout stands or at ``ref``."""
+    return {f"The first request ({mode.title()})": request_parts(first_request_texts(REPO, ref)[mode]) for mode in modes}
 
 
 def other_prompts(ref: str = "") -> dict[str, dict[str, int]]:
@@ -87,8 +97,6 @@ def growth_verdict(name: str, base: dict, tip: dict, mode: str, paid: int = 0) -
     by = f"by {after - before} bytes ({before} -> {after})"
     if mode == "approved":
         return True, f"{name} grows {by}; the repository owner allowed it (book-growth label)."
-    if mode == "warn":
-        return True, f"{name} grows {by}; advisory for outside contributors and forks."
     moved = [(tip.get(part, 0) - base.get(part, 0), part) for part in {*base, *tip}]
     moved = [f"{part} {delta:+d}" for delta, part in sorted(moved, key=lambda row: (-abs(row[0]), row[1])) if delta]
     return False, (f"{name} grew {by}: {', '.join(moved[:8])}{f' and {len(moved) - 8} more' if len(moved) > 8 else ''}."
@@ -98,13 +106,14 @@ def growth_verdict(name: str, base: dict, tip: dict, mode: str, paid: int = 0) -
 
 
 def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0) -> None:
-    """Fails on each total of ``measure(ref)`` that grew by more than ``paid(base)``, unless allowed or advisory, and in
+    """Fails on each total of ``measure(ref)`` that grew by more than ``paid(base)`` unless the owner allowed it, and in
     every mode on a side that cannot be measured: an unknown size is never one that fits, and never an absent text."""
     if not measures_one_change(os.environ):
-        pytest.skip("a push to a release branch spans many changes; the rule measures one")
-    base = growth_base(REPO, os.environ.get(BASE_REF_ENV))
+        pytest.skip("a release push spans many changes; the rule measures one")
+    named = os.environ.get(BASE_REF_ENV)
+    base = growth_base(REPO, named)
     if not base:
-        pytest.skip(f"{BASE_REF_ENV} names no base commit this clone holds, so this change cannot be measured")
+        pytest.skip(why_no_base(REPO, named))
     mode = (os.environ.get(MODE_ENV) or "block").strip()
     try:
         after, before, free = measure(""), measure(base), paid(base)
@@ -116,15 +125,18 @@ def _assert_no_unapproved_growth(capsys, path: str, measure, paid=lambda base: 0
         passes, message = growth_verdict(name, before[name], parts, mode, free)
         if message and passes:  # an annotation in the job log; a captured print would never reach it
             with capsys.disabled():
-                print(f"::{'notice' if mode == 'approved' else 'warning'} file={path}::{message}")
+                print(f"::notice file={path}::{message}")
         elif message:
             faults.append(message)
     assert not faults, f"Growth since {base[:12]}:\n" + "\n".join(faults)
 
 
 @pytest.mark.size_ratchet
-def test_a_change_does_not_grow_the_first_request(capsys):
-    _assert_no_unapproved_growth(capsys, "ouroboros/context.py", first_requests)
+@pytest.mark.parametrize("modes", [("low", "max"), ("nano",)], ids=["low-max", "nano"])
+def test_a_change_does_not_grow_the_first_request(capsys, modes):
+    """Two tests, because the check after a merge finds one culprit per name, and one merge of its window may grow Nano
+    alone while another grows only Low and Max."""
+    _assert_no_unapproved_growth(capsys, "ouroboros/context.py", lambda ref: first_requests(ref, modes))
 
 
 @pytest.mark.size_ratchet
@@ -147,7 +159,6 @@ def test_every_book_chapter_fits_one_default_read():
     ({"a": 1000}, {"a": 1001}, "", False, "grew by 1 bytes (1000 -> 1001): a +1."),  # an unknown mode is never a pass
     ({"a": 400, "b": 600}, {"a": 900, "c": 580}, "block", False, "(1000 -> 1480): b -600, c +580, a +500."),
     ({}, {part: 1 for part in "abcdefghij"}, "block", False, "g +1, h +1 and 2 more."),  # a cut list says it is cut
-    ({"a": 1000}, {"a": 1480}, "warn", True, "grows by 480 bytes (1000 -> 1480); advisory"),
     ({"a": 1000}, {"a": 1480}, "approved", True, "grows by 480 bytes (1000 -> 1480); the repository owner allowed it"),
     ({"a": 1000}, {"a": 100, "b": 900}, "block", True, ""),  # what one part gained another paid
 ])
@@ -168,17 +179,19 @@ def a_measured_change(monkeypatch):
 def test_each_mode_of_the_first_request_is_held_by_itself(a_measured_change, monkeypatch, capsys, grown):
     """What one mode saved does not pay for another: Nano carries thirteen tools, so a shorter description it does not
     carry leaves its request as large as it was."""
-    monkeypatch.setattr(sys.modules[__name__], "first_requests", lambda ref="": {
-        mode: {"BIBLE.md": 100 if ref else 101 if mode == grown else 50} for mode in ("low", "max", "nano")})
+    monkeypatch.setattr(sys.modules[__name__], "first_requests", lambda ref="", modes=(): {
+        mode: {"BIBLE.md": 100 if ref else 101 if mode == grown else 50} for mode in modes})
+    mine, other = (("nano",), ("low", "max")) if grown == "nano" else (("low", "max"), ("nano",))
+    test_a_change_does_not_grow_the_first_request(capsys, other)
     with pytest.raises(AssertionError) as red:
-        test_a_change_does_not_grow_the_first_request(capsys)
+        test_a_change_does_not_grow_the_first_request(capsys, mine)
     assert f"{grown} grew by 1 bytes (100 -> 101): BIBLE.md +1." in str(red.value)
     assert [mode for mode in ("low", "max", "nano") if f"{mode} grew" in str(red.value)] == [grown]
 
 
 @pytest.mark.parametrize("unread", ["", "base"], ids=["tip", "base"])
 def test_a_side_that_cannot_be_measured_is_unknown_even_when_growth_is_allowed(a_measured_change, monkeypatch, capsys, unread):
-    def first_requests(ref=""):
+    def first_requests(ref="", modes=()):
         if ref == unread:
             raise UnmeasuredText("abc: no answer")
         return {"The first request (Low)": {"a": 1}}
@@ -186,7 +199,7 @@ def test_a_side_that_cannot_be_measured_is_unknown_even_when_growth_is_allowed(a
     monkeypatch.setenv(MODE_ENV, "approved")
     monkeypatch.setattr(sys.modules[__name__], "first_requests", first_requests)
     with pytest.raises(pytest.fail.Exception, match="unknown: abc: no answer"):
-        test_a_change_does_not_grow_the_first_request(capsys)
+        test_a_change_does_not_grow_the_first_request(capsys, ("low",))
 
 
 def test_words_moved_out_of_system_cost_the_other_prompts_nothing(a_measured_change, tmp_path, monkeypatch, capsys):
@@ -228,7 +241,7 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     """A checkout and ``git archive`` of its commit assemble the same text, letter for letter, though the second is read
     beside one more server of another install (POSIX hosts ask ``pgrep`` and ``ps``; one such pid is 7 bytes). Where they
     part, a fact of this computer entered the measure, and the growth above would be blamed on a change."""
-    first = first_request_texts(REPO)
+    first = first_request_texts(REPO, "")  # the very reading the growth above was judged by
     for program, answer in (("pgrep", "99999"), ("ps", "99999 python3 /elsewhere/ouroboros/server.py")):
         (tmp_path / program).write_text(f"#!/bin/sh\necho '{answer}'\n", encoding="utf-8")
         (tmp_path / program).chmod(0o755)
@@ -237,14 +250,14 @@ def test_one_revision_read_twice_is_the_same_request(tmp_path, monkeypatch):
     second = first_request_texts.__wrapped__(REPO, "" if changed else "HEAD")
     whole = {path: (REPO / path).read_text(encoding="utf-8").strip() for path in ("BIBLE.md", "prompts/SYSTEM.md")}
     whole["the Body Map"] = body_map(*(load_reference_book(REPO, book) for book in ("architecture", "development")))[0].text.strip()
+    whole["the design bible"] = design_bible_section((REPO / "docs/DESIGN.md").read_text(encoding="utf-8")).strip()
     for mode in ("low", "max", "nano"):
         assert first[mode] == second[mode], f"{mode}: read as two requests: {first_difference(first[mode], second[mode])}"
         request = json.loads(first[mode])
         words = "\n".join(text for _role, text in message_texts(request))
         # A text only this reading loses would count as a saving, and could then grow unseen.
         assert [name for name, text in whole.items() if text not in words] == [], f"{mode}: not whole in the measured request"
-        parts = ("## Connections", "## Design bible", "## DESIGN.md (navigation map)")
-        assert [part for part in parts if part not in words] == [] and request["tools"], mode
+        assert "## DESIGN.md (navigation map)" in words and "## Connections" in words and request["tools"], mode
         assert "connections map could not be built" not in words, mode
 
 
@@ -296,271 +309,29 @@ def test_growth_base_is_where_the_change_left_the_named_commit(tmp_path):
     _git(tmp_path, "checkout", "-q", "-b", "change", shas[0])
     _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "mine")
     assert growth_base(tmp_path, shas[1]) == shas[0]  # the target moved on: what it did since is not this change's
+    (tmp_path / ".git" / "shallow").write_text(_git(tmp_path, "rev-parse", "HEAD").stdout.decode(), encoding="utf-8")
+    assert growth_base(tmp_path, shas[1]) == ""  # no way to it in this clone: not measured, and the skip says how to get it
+    assert "without the history" in why_no_base(tmp_path, shas[1]) and "names no base" in why_no_base(tmp_path, "f" * 40)
 
 
 @pytest.mark.parametrize(("environ", "applies"), [
     ({}, True),  # a local run with an explicit base
-    ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/ouroboros-stable"}, False),
+    ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/ouroboros"}, True),
+    ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v7.14.8"}, False),
     ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}, False),
 ])
 def test_the_rule_measures_one_change_not_a_release_range(environ, applies):
     assert measures_one_change(environ) is applies
 
 
-# ------------------------------------------------------ whom the rule binds, from raw events
-
-def _label(event, login, name="book-growth"):
-    return {"event": event, "actor": {"login": login}, "label": {"name": name}}
-
-
-OWNER_ADDS = _label("labeled", "razzant")
-
-
-@pytest.mark.parametrize("repo,event,association,events,mode", [
-    ("razzant/ouroboros", "pull_request", "COLLABORATOR", [], "block"),
-    ("razzant/ouroboros", "pull_request", "OWNER", [], "block"),
-    ("razzant/ouroboros", "pull_request", "MEMBER", [], "block"),
-    ("razzant/ouroboros", "pull_request", "CONTRIBUTOR", [], "warn"),
-    ("razzant/ouroboros", "pull_request", "FIRST_TIME_CONTRIBUTOR", [], "warn"),
-    ("someone/fork", "pull_request", "OWNER", [OWNER_ADDS], "warn"),  # a fork's own CI never blocks
-    ("razzant/ouroboros", "push", "", [], "warn"),  # without a target ref this is not an official-line push
-    ("razzant/ouroboros", "pull_request", "COLLABORATOR", [OWNER_ADDS], "approved"),
-    # Ouroboros's own token can apply the label, but only the repository owner's approves.
-    ("razzant/ouroboros", "pull_request", "COLLABORATOR", [_label("labeled", "ouroboros-agent")], "block"),
-    ("razzant/ouroboros", "pull_request", "COLLABORATOR", None, "block"),  # unreadable label events
-])
-def test_the_growth_mode_is_decided_from_raw_label_events(repo, event, association, events, mode):
-    from scripts.book_growth_mode import decide
-
-    assert decide(repo, "razzant", event, association, events) == mode
-
-
-def test_the_mode_step_reads_events_only_for_a_binding_pull_request_and_fails_closed(tmp_path):
-    from scripts.book_growth_mode import main
-
-    output, calls = tmp_path / "output", []
-    base = {"REPO": "razzant/ouroboros", "OWNER": "razzant", "EVENT": "pull_request",
-            "ASSOCIATION": "COLLABORATOR", "PR_NUMBER": "7", "GITHUB_OUTPUT": str(output)}
-
-    def read(repo, number, token):
-        calls.append((repo, number))
-        return [OWNER_ADDS]
-
-    def unreadable(repo, number, token):
-        raise OSError("403")
-
-    assert main(base, read) == "approved" and calls == [("razzant/ouroboros", "7")]
-    assert main({**base, "ASSOCIATION": "CONTRIBUTOR"}, read) == "warn" and len(calls) == 1
-    assert main(base, unreadable) == "block"
-    assert output.read_text(encoding="utf-8").splitlines() == ["mode=approved", "mode=warn", "mode=block"]
-
-
-@pytest.mark.parametrize("job", ["quick-test", "full-test-runs"])
-def test_both_ci_jobs_feed_the_size_lane_the_decided_mode(job):
-    import yaml
-
-    workflow = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"][job]["steps"]
-    mode = next(step for step in steps if step.get("id") == "book_mode")
-    size = next(step for step in steps if step.get("id") == "tests_size")
-    assert mode["run"] == "python scripts/book_growth_mode.py"
-    assert mode["env"]["SHA"] == "${{ github.sha }}"
-    assert mode["env"]["REF"] == "${{ github.ref }}"
-    assert steps.index(mode) < steps.index(size)
-    assert size["env"][MODE_ENV] == "${{ steps.book_mode.outputs.mode }}"
-    # PR label events for this mode; issue label events for the accepted-failure check.
-    assert workflow["jobs"][job]["permissions"] == {"contents": "read", "pull-requests": "read", "issues": "read"}
-
-
-PUSH_SHA = "a" * 40
-PUSH_ENV = {"REPO": "razzant/ouroboros", "OWNER": "razzant", "EVENT": "push",
-            "SHA": PUSH_SHA, "REF": "refs/heads/ouroboros"}
-API_ROOT = "https://api.github.com/repos/razzant/ouroboros/"
-PULLS_URL = f"{API_ROOT}commits/{PUSH_SHA}/pulls?per_page=100"
-
-
-def _pull(number, *, repo="razzant/ouroboros", target="ouroboros", sha=PUSH_SHA, merged=True):
-    return {"number": number, "state": "closed" if merged else "open",
-            "merged_at": "2026-10-09T09:00:00Z" if merged else None, "merge_commit_sha": sha,
-            "base": {"ref": target, "repo": {"full_name": repo}}}
-
-
-def _events_url(number):
-    return f"{API_ROOT}issues/{number}/events?per_page=100"
-
-
-def _github_pages(monkeypatch, pages):
-    """Serve raw API JSON through the real reader, including any pagination links."""
-    import io
-    import json
-    from scripts import book_growth_mode
-
-    calls = []
-
-    def urlopen(request, timeout):
-        calls.append(request.full_url)
-        assert timeout == 30
-        body, link = pages[request.full_url]
-        response = io.BytesIO(json.dumps(body).encode("utf-8"))
-        response.headers = {"Link": link} if link else {}
-        return response
-
-    monkeypatch.setattr(book_growth_mode.urllib.request, "urlopen", urlopen)
-    return calls
-
-
-@pytest.mark.parametrize(("merged_approved", "reverse"), [
-    pytest.param(False, False, id='unapproved-merge-open-first'),
-    pytest.param(True, True, id='approved-merge-merged-first'),
-])
-def test_push_approval_belongs_to_the_exact_merged_pr(monkeypatch, reverse, merged_approved):
-    from scripts.book_growth_mode import main
-
-    pulls = [_pull(7, merged=False), _pull(8)]
-    if reverse:
-        pulls.reverse()
-    calls = _github_pages(monkeypatch, {
-        PULLS_URL: (pulls, ""),
-        _events_url(7): ([OWNER_ADDS], ""),
-        _events_url(8): ([OWNER_ADDS] if merged_approved else [], ""),
-    })
-    assert main(PUSH_ENV) == ("approved" if merged_approved else "block")
-    assert calls == [PULLS_URL, _events_url(8)]
-
-
-@pytest.mark.parametrize("pulls", [
-    [],  # a direct push has no PR exception
-    [_pull(7, sha="b" * 40)],
-    [{**_pull(7), "state": "closed", "merged_at": None}],  # closed without merging
-], ids=["absent", "wrong-sha", "closed-unmerged"])
-def test_push_rejects_unrelated_approval(monkeypatch, pulls):
-    from scripts.book_growth_mode import main
-
-    calls = _github_pages(monkeypatch, {
-        PULLS_URL: (pulls, ""), _events_url(7): ([OWNER_ADDS], ""),
-    })
-    assert main(PUSH_ENV) == "block"
-    assert calls == [PULLS_URL]
-
-
-@pytest.mark.parametrize(("event", "events", "expected"), [
-    pytest.param("pull_request", [OWNER_ADDS], "approved", id='pull_request-owner'),
-    pytest.param("pull_request", [_label("labeled", "ouroboros-agent")], "block", id='pull_request-non-owner'),
-    pytest.param("pull_request", [OWNER_ADDS, _label("unlabeled", "someone"), _label("labeled", "someone")], "block", id='pull_request-non-owner-reapplied'),
-    pytest.param("pull_request", [OWNER_ADDS, _label("unlabeled", "someone", "other")], "approved", id='pull_request-unrelated-removal'),
-    pytest.param("push", [_label("labeled", "razzant", "other")], "block", id='push-unrelated-label'),
-    pytest.param("push", [OWNER_ADDS, _label("unlabeled", "razzant")], "block", id='push-removed'),
-    pytest.param("push", [_label("labeled", "someone"), _label("unlabeled", "someone"), OWNER_ADDS], "approved", id='push-owner-reapplied'),
-])
-def test_raw_label_history_controls_the_exception(monkeypatch, event, events, expected):
-    from scripts.book_growth_mode import main
-
-    pages = {PULLS_URL: ([_pull(7)], ""), _events_url(7): (events, "")}
-    _github_pages(monkeypatch, pages)
-    env = {**PUSH_ENV, "EVENT": event, "PR_NUMBER": "7", "ASSOCIATION": "COLLABORATOR"}
-    assert main(env) == expected
-
-
-def test_rerunning_the_same_push_uses_current_label_history(monkeypatch):
-    from scripts.book_growth_mode import main
-
-    events = [OWNER_ADDS]
-    calls = _github_pages(monkeypatch, {
-        PULLS_URL: ([_pull(7)], ""), _events_url(7): (events, ""),
-    })
-    assert main(PUSH_ENV) == "approved"
-    events.append(_label("unlabeled", "someone"))
-    assert main(PUSH_ENV) == "block"
-    events.append(_label("labeled", "someone"))
-    assert main(PUSH_ENV) == "block"
-    events.extend([_label("unlabeled", "razzant"), OWNER_ADDS])
-    assert main(PUSH_ENV) == "approved"
-    assert calls == [PULLS_URL, _events_url(7)] * 4
-
-
-@pytest.mark.parametrize("last_event,expected", [
-    (_label("unlabeled", "someone"), "block"),
-    (OWNER_ADDS, "approved"),
-])
-def test_push_reads_all_associated_pr_and_label_event_pages(monkeypatch, last_event, expected):
-    from scripts.book_growth_mode import main
-
-    next_pulls = PULLS_URL + "&page=2"
-    next_events = _events_url(8) + "&page=2"
-    calls = _github_pages(monkeypatch, {
-        PULLS_URL: ([_pull(7, merged=False)], f'<{next_pulls}>; rel="next"'),
-        next_pulls: ([_pull(8)], ""),
-        _events_url(8): ([OWNER_ADDS, _label("unlabeled", "someone")], f'<{next_events}>; rel="next"'),
-        next_events: ([last_event], ""),
-    })
-    assert main(PUSH_ENV) == expected
-    assert calls == [PULLS_URL, next_pulls, _events_url(8), next_events]
-
-
-def test_push_checks_every_matching_pr_instead_of_taking_the_first(monkeypatch):
-    from scripts.book_growth_mode import main
-
-    calls = _github_pages(monkeypatch, {
-        PULLS_URL: ([_pull(7), _pull(8)], ""),
-        _events_url(7): ([], ""), _events_url(8): ([OWNER_ADDS], ""),
-    })
-    assert main(PUSH_ENV) == "approved"
-    assert calls == [PULLS_URL, _events_url(7), _events_url(8)]
-
-
-@pytest.mark.parametrize("failed_endpoint", [PULLS_URL, _events_url(7)])
-def test_unreadable_push_evidence_leaves_growth_strict(monkeypatch, failed_endpoint, capsys):
-    from scripts import book_growth_mode
-
-    pages = {PULLS_URL: ([_pull(7)], ""), _events_url(7): ([OWNER_ADDS], "")}
-    _github_pages(monkeypatch, pages)
-    read = book_growth_mode.urllib.request.urlopen
-
-    def unavailable(request, timeout):
-        if request.full_url == failed_endpoint:
-            raise OSError("unavailable")
-        return read(request, timeout)
-
-    monkeypatch.setattr(book_growth_mode.urllib.request, "urlopen", unavailable)
-    assert book_growth_mode.main(PUSH_ENV) == "block"
-    assert "no exception applied" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("env,expected", [
-    (PUSH_ENV, "block"),
-    ({**PUSH_ENV, "SHA": "", "PR_NUMBER": "7"}, "block"),  # no arbitrary PR-number fallback
-    ({**PUSH_ENV, "REPO": "someone/fork"}, "warn"),
-    ({}, "warn"),
-])
-def test_only_official_development_pushes_are_strict(monkeypatch, env, expected):
-    from scripts.book_growth_mode import main
-
-    calls = _github_pages(monkeypatch, {PULLS_URL: ([], "")})
-    assert main(env) == expected
-    assert calls == ([PULLS_URL] if env == PUSH_ENV else [])
-
-
-@pytest.mark.parametrize("approved,tip,passes", [
-    (False, 101, False), (True, 101, True), (False, 99, True),
-])
-def test_push_mode_reaches_the_size_lane_and_only_growth_fails(monkeypatch, capsys, tmp_path, approved, tip, passes):
-    from scripts.book_growth_mode import main
-
-    _github_pages(monkeypatch, {
-        PULLS_URL: ([_pull(7)], ""), _events_url(7): ([OWNER_ADDS] if approved else [], ""),
-    })
-    output = tmp_path / "step-output"
-    main({**PUSH_ENV, "GITHUB_OUTPUT": str(output)})
-    monkeypatch.setenv(MODE_ENV, output.read_text(encoding="utf-8").strip().removeprefix("mode="))
-    capsys.readouterr()
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
-    monkeypatch.setenv("GITHUB_REF", PUSH_ENV["REF"])
-    consumer = sys.modules[__name__]
-    monkeypatch.setattr(consumer, "growth_base", lambda repo, ref: "base")
-    monkeypatch.setattr(consumer, "other_prompts", lambda ref="": {"The prompts": {"prompts/SAFETY.md": 100 if ref else tip}})
-    monkeypatch.setattr(consumer, "left_system", lambda base: 0)
+@pytest.mark.parametrize("mode,tip,passes", [
+    ("", 101, False), ("block", 101, False), ("warn", 101, False), ("approved", 101, True), ("block", 99, True)])
+def test_only_the_owners_word_lets_a_growth_through_the_lane(a_measured_change, monkeypatch, capsys, mode, tip, passes):
+    monkeypatch.setenv(MODE_ENV, mode)
+    monkeypatch.setattr(sys.modules[__name__], "first_requests", lambda ref, modes: {
+        "The first request (Low)": {"a": 100 if ref else tip}})
     if passes:
-        test_a_change_does_not_grow_the_other_prompts(capsys)
+        test_a_change_does_not_grow_the_first_request(capsys, ("low",))
     else:
         with pytest.raises(AssertionError, match="grew by 1 bytes"):
-            test_a_change_does_not_grow_the_other_prompts(capsys)
+            test_a_change_does_not_grow_the_first_request(capsys, ("low",))

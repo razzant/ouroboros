@@ -1,6 +1,7 @@
 """Author completion is explicit after a hold, with exact bytes and observed work."""
 import hashlib
 import json
+import pathlib
 import queue
 from types import SimpleNamespace
 
@@ -280,12 +281,13 @@ class _WorkerDeath(BaseException):
 
 
 def _after_worker_death(tmp_path, monkeypatch, first, then, *, legacy=False, task_id='author-task', prepare=None,
-                        older_observation=False, after_save=None):
+                        older_observation=False, after_save=None, saved_by_older=None):
     """Attempt 1 answers ``first`` and its worker dies right after the batch's post-batch save. The rolling
     state is frozen as a retry's source (``attach_recovery``) and continued as attempt 2 of ``task_id``
     (the same task, or a new execution id) through the real loop, which answers ``then``. ``legacy`` drops
     the conflict fact from the saved bytes, as a checkpoint written before that fact was carried;
-    ``older_observation`` adds the two keys an older body froze in the completion observation."""
+    ``older_observation`` adds the two keys an older body froze in the completion observation;
+    ``saved_by_older`` is a whole state an older body saved, continued in place of an attempt 1 of this one."""
     from ouroboros import working_checkpoint as wc
     from ouroboros.task_results import write_task_result
     from tests.test_working_checkpoint import _registry
@@ -320,19 +322,23 @@ def _after_worker_death(tmp_path, monkeypatch, first, then, *, legacy=False, tas
             raise _WorkerDeath
         return result
 
-    with monkeypatch.context() as dying:
-        dying.setattr(wc, 'save_or_log', save_then_die)
-        with pytest.raises(_WorkerDeath):
-            attempt(1, first, 'author-task')
     path = wc.checkpoint_path(tmp_path, 'author-task', 1)
-    state = wc.read_working(tmp_path, 'author-task', 1)[1]  # the file is a skeleton over CAS parts
+    if saved_by_older is None:
+        with monkeypatch.context() as dying:
+            dying.setattr(wc, 'save_or_log', save_then_die)
+            with pytest.raises(_WorkerDeath):
+                attempt(1, first, 'author-task')
+        state = wc.read_working(tmp_path, 'author-task', 1)[1]  # the file is a skeleton over CAS parts
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state = saved_by_older
     if legacy:
         state['delivery'].pop('_completion_conflict', None)
     if older_observation:
         delivery = state['delivery']
         for observation in (delivery['_completion_observation'], delivery['_completion_request']['observation']):
             observation.update(owner_directives=1, evidence_fingerprint='f' * 64)
-    if legacy or older_observation:
+    if legacy or older_observation or saved_by_older is not None:
         path.write_text(json.dumps(state), encoding='utf-8')  # a whole legacy state: the reader takes both forms
     if after_save is not None:
         after_save()
@@ -409,6 +415,26 @@ def test_an_observation_saved_with_the_keys_an_older_body_froze_restores_and_dec
     assert trace['task_completion']['action'] == 'stop' and not trace.get('completion_refusals')
 
 
+@pytest.mark.parametrize('sample, then', [
+    ('finish_with_the_code', []), ('finish_with_a_wrong_code', []),
+    ('offered_draft', ['by its hash', 'in full'])])
+def test_a_finish_saved_by_the_body_that_asked_for_the_code_ends_with_its_exact_answer(tmp_path, monkeypatch, sample, then):
+    """``saved_finishes_e210776aa4a.json`` was written by that body itself, dying after a batch: a finish with the copied
+    code, one with a wrong code, and a finish it refused for my human's new words and kept aside as an unselected draft.
+    The first two are taken as they are, whatever the copy says. The draft's hash names no kept answer here; the notice
+    asks for the complete bytes, which stand in the transcript as the author's own call."""
+    saved = json.loads((pathlib.Path(__file__).parent / 'fixtures' / 'saved_finishes_e210776aa4a.json').read_text(
+        encoding='utf-8'))[sample]
+    answer = 'Saved draft.\nExact bytes: ё  \nEnd.'
+    answers = {'by its hash': finish(answer_sha256=hashlib.sha256(answer.encode()).hexdigest()), 'in full': finish(answer)}
+    text, trace, asked, _state = _after_worker_death(tmp_path, monkeypatch, None, [answers[way] for way in then],
+                                                     saved_by_older=saved)
+    assert text == answer and asked == [2] * len(then)
+    assert [row['reason'].split(':')[0] for row in trace.get('completion_refusals') or []][-1:] == (
+        ['selection_unavailable'] if then else [])
+    assert trace['delivery_candidate']['owner_source_current'] is True, 'credited by what its own request carried'
+
+
 def test_a_new_execution_id_takes_the_answer_bytes_but_no_staged_request(tmp_path, monkeypatch):
     """An idle retry continues the transcript and the retained answer (its bytes and its control episode)
     but no request staged by the attempt it replaces: that stop is never published for the new execution,
@@ -444,7 +470,8 @@ def test_observation_precedes_model_response_and_siblings(turn, monkeypatch):
     text, _, trace = run([response, finish('Now considered')])
     assert text == 'Now considered' and len(calls) == 2
     assert seen['owner_source_sha256'] != owner_source_sha256(registry._ctx)
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_input_changed')
+    # The answer is kept with its text and held for one round: nothing is refused.
+    assert 'completion_refusals' not in trace and 'Completion held: new words for this work' in str(calls[1])
 
 
 def test_stop_with_completed_error_sibling_preserves_error_without_more_work(turn):
@@ -536,26 +563,20 @@ def test_child_stop_never_seals_the_parent_root(turn):
     assert trace['task_completion']['action'] == 'stop'
 
 
-@pytest.mark.parametrize('refusal', ['unseen_work', 'invalid_subject', 'new_owner'])
+@pytest.mark.parametrize('refusal', ['unseen_work', 'missing_answer'])
 def test_refused_completion_keeps_the_retained_answer_unselected(tmp_path, refusal):
     from ouroboros.loop_delivery import completion_observation, consume_completion_request
-    from ouroboros.loop_messages import capture_acceptance_observation
     from ouroboros.tools.control_runtime import _finish_task
     from tests.test_acceptance_preparation_loop import _delivery_ctx
 
     trace = {'tool_calls': [], 'reasoning_notes': []}
     registry, ctx = _delivery_ctx(tmp_path, trace)
     candidate = loop._replace_delivery_candidate(registry, ctx, trace, 'Retained work', control='candidate')
-    observed = capture_acceptance_observation(registry._ctx, trace, None)
     registry._ctx._completion_observation = completion_observation(registry._ctx, trace)
     _finish_task(registry._ctx, action='finish', rationale='The retained work answers the request.',
-        answer_sha256='unavailable' if refusal == 'missing_answer' else candidate.content_sha256,
-        acceptance_subject={'owner_source_sha256': 'wrong' if refusal == 'invalid_subject'
-                            else observed['owner_source_sha256']})
+        answer_sha256='unavailable' if refusal == 'missing_answer' else candidate.content_sha256)
     if refusal == 'unseen_work':
         trace['tool_calls'].append({'tool': 'chat_history', 'result': 'New result', 'is_error': False})
-    elif refusal == 'new_owner':
-        registry._ctx._owner_directives = [{'source': 'owner', 'content': 'A new requirement'}]
     assert consume_completion_request(registry, ctx, trace) is False
     assert trace['completion_refusals']
     assert not getattr(registry._ctx, '_completion_selected', None)
@@ -563,19 +584,16 @@ def test_refused_completion_keeps_the_retained_answer_unselected(tmp_path, refus
     assert registry._ctx._delivery_candidate.acceptance_binding['authoritative'] is False
 
 
-# --- #4469: the whole answer a call offered, held for new owner-authority input, stays selectable by its hash ------
+# --- #4469: an answer held for words that reached the work is the kept one, selectable by its hash after reading them ---
 
 def _stage(registry, trace, *, observe=True, **arguments):
-    """Observe like a Main request, then stage one finish_task with that observation's exact owner source."""
+    """Observe like a Main request, then stage one finish_task of its reply (``observe=False``: of the reply before)."""
     from ouroboros.loop_delivery import completion_observation
-    from ouroboros.loop_messages import capture_acceptance_observation
     from ouroboros.tools.control_runtime import _finish_task
 
-    observed = (capture_acceptance_observation(registry._ctx, trace, None) if observe
-                else registry._ctx._acceptance_observation)
-    registry._ctx._completion_observation = completion_observation(registry._ctx, trace)
-    subject = arguments.pop('acceptance_subject', {'owner_source_sha256': observed['owner_source_sha256']})
-    return _finish_task(registry._ctx, action='finish', acceptance_subject=subject, **arguments)
+    if observe:
+        registry._ctx._completion_observation = completion_observation(registry._ctx, trace)
+    return _finish_task(registry._ctx, action='finish', **arguments)
 
 
 def _new_input(registry, tmp_path, mail):
@@ -620,288 +638,109 @@ def _read_new_input(registry, ctx):
                                  getattr(live, '_loop_mailbox_seen_ids', set()), owner_ctx=live)
 
 
-def _held_notice(ctx):
-    return next(row['content'] for row in reversed(ctx.messages) if 'Completion held' in str(row.get('content')))
-
-
-def _held_offer(tmp_path, mail, *, retained=None, quiet=False, answer='Prepared answer', consume_after='stage'):
+@pytest.mark.parametrize('arrival', ['control', 'words', 'press'])
+def test_what_waits_unread_never_refuses_the_selection_it_only_stays_unread(tmp_path, arrival):
+    """The whole answer is kept as the selected one whatever waits unread: the next drain reads it and holds the answer
+    where it must be read first. Nothing asks the model to select again for a fact only the host knows."""
     from ouroboros.loop_delivery import consume_completion_request
-    from ouroboros.loop_messages import capture_acceptance_observation
+    from ouroboros.loop_messages import _pending_owner_input_kinds, owner_source_sha256
+    from ouroboros.owner_mailbox import KIND_OWNER_MODEL, write_owner_message
     from tests.test_acceptance_preparation_loop import _delivery_ctx
 
     trace = {'tool_calls': [], 'reasoning_notes': []}
     registry, ctx = _delivery_ctx(tmp_path, trace)
-    if retained is not None:
-        loop._replace_delivery_candidate(registry, ctx, trace, retained, control='candidate').quiet = quiet
-    if consume_after == 'observe':  # words reach the corpus after the model read, before the tool batch's observation
-        capture_acceptance_observation(registry._ctx, trace)
-        words = _new_input(registry, tmp_path, mail)
-        _read_new_input(registry, ctx)
-        assert 'completion_requested' in _stage(registry, trace, answer=answer, observe=False)
+    _stage(registry, trace, answer='Prepared answer')
+    if arrival == 'control':
+        assert write_owner_message(tmp_path, 'model control', ctx.task_id, kind=KIND_OWNER_MODEL)
+    elif arrival == 'words':
+        _new_input(registry, tmp_path, 'owner')
     else:
-        assert 'completion_requested' in _stage(registry, trace, answer=answer)
-        words = _new_input(registry, tmp_path, mail)
-        if mail == 'owner':
-            _read_new_input(registry, ctx)
-    assert consume_completion_request(registry, ctx, trace) is False
-    return registry, ctx, trace, words
-
-
-@pytest.mark.parametrize('comment, held', [('Use the spruce example.', True), ('', False)])
-def test_a_pending_quiz_answer_holds_the_draft_only_for_its_words(tmp_path, comment, held):
-    """A quiz answer's kind alone cannot tell a comment from a bare press: the typed snapshot does.
-
-    The comment is new owner words, so the held draft stays selectable by its hash. A bare press is an act on
-    the asker's label, not new words, so the completion is still held (the press must be read) but the draft
-    is not offered as if the owner had written it.
-    """
-    from ouroboros.loop_delivery import consume_completion_request
-    from tests.test_acceptance_preparation_loop import _delivery_ctx
-
-    trace = {'tool_calls': [], 'reasoning_notes': []}
-    registry, ctx = _delivery_ctx(tmp_path, trace)
-    assert 'completion_requested' in _stage(registry, trace, answer='Prepared answer')
-    _quiz_input(registry, tmp_path, comment=comment)
-    assert consume_completion_request(registry, ctx, trace) is False
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_input_unread')
-    assert bool(getattr(registry._ctx, '_completion_offered', None)) is held
-
-
-@pytest.mark.parametrize('comment, held', [('Use the spruce example.', True), ('', False)])
-def test_a_drained_quiz_answer_holds_the_draft_only_for_its_words(tmp_path, comment, held):
-    """The same distinction after the drain: the corpus row's typed source decides, not the frame text."""
-    from ouroboros.loop_delivery import consume_completion_request
-    from tests.test_acceptance_preparation_loop import _delivery_ctx
-
-    trace = {'tool_calls': [], 'reasoning_notes': []}
-    registry, ctx = _delivery_ctx(tmp_path, trace)
-    assert 'completion_requested' in _stage(registry, trace, answer='Prepared answer')
-    _quiz_input(registry, tmp_path, comment=comment)
-    _read_new_input(registry, ctx)
-    assert consume_completion_request(registry, ctx, trace) is False
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_input_changed')
-    assert bool(getattr(registry._ctx, '_completion_offered', None)) is held
-
-
-@pytest.mark.parametrize('comment, held', [('Use the spruce example.', True), ('', False)])
-def test_a_quiz_answer_read_before_the_batch_observation_holds_only_its_words(tmp_path, comment, held):
-    """The third ordering: the answer reached the corpus before the batch observation was taken."""
-    from ouroboros.loop_delivery import consume_completion_request
-    from ouroboros.loop_messages import capture_acceptance_observation
-    from tests.test_acceptance_preparation_loop import _delivery_ctx
-
-    trace = {'tool_calls': [], 'reasoning_notes': []}
-    registry, ctx = _delivery_ctx(tmp_path, trace)
-    capture_acceptance_observation(registry._ctx, trace)
-    _quiz_input(registry, tmp_path, comment=comment)
-    _read_new_input(registry, ctx)
-    assert 'completion_requested' in _stage(registry, trace, answer='Prepared answer', observe=False)
-    assert consume_completion_request(registry, ctx, trace) is False
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_source_changed')
-    assert bool(getattr(registry._ctx, '_completion_offered', None)) is held
-
-
-@pytest.mark.parametrize('mail, cause, consume_after', [('owner', 'owner_input_changed', 'stage'),
-    ('ancestor', 'owner_input_unread', 'stage'), ('owner', 'owner_source_changed', 'observe')])
-def test_an_answer_held_for_new_input_is_selected_only_by_a_later_explicit_hash(tmp_path, mail, cause, consume_after):
-    from ouroboros.delivery_facts import DISPLACED_ANSWER_KEY
-    from ouroboros.loop_delivery import consume_completion_request
-
-    sha = hashlib.sha256(b'Prepared answer').hexdigest()
-    registry, ctx, trace, words = _held_offer(tmp_path, mail, consume_after=consume_after)
-    assert trace['completion_refusals'][0]['reason'].startswith(cause)
-    # No send wrote it here (no call's route on record), so a later choice delivers these words as written.
-    offered = {'answer_sha256': sha, 'answer': 'Prepared answer', 'refusal': cause, 'author': {}}
-    assert registry._ctx._completion_offered == offered
-    assert f'kept unselected as answer_sha256={sha}' in _held_notice(ctx)
-    assert getattr(registry._ctx, '_delivery_candidate', None) is None
-    assert not getattr(registry._ctx, '_completion_selected', None), 'nothing selected'
-    assert DISPLACED_ANSWER_KEY not in trace, 'unselected words are never shown'
-    _read_new_input(registry, ctx)
-    assert any(words in str(row.get('content')) for row in ctx.messages)
-    _stage(registry, trace, answer_sha256=sha, acceptance_subject=None)
-    assert consume_completion_request(registry, ctx, trace) is False
-    assert trace['completion_refusals'][-1]['reason'].startswith('selection_requires_source')
-    _stage(registry, trace, answer_sha256='0' * 64)
-    assert consume_completion_request(registry, ctx, trace) is False
-    assert trace['completion_refusals'][-1]['reason'].startswith('selection_unavailable')
-    assert registry._ctx._completion_offered['answer_sha256'] == sha, 'a wrong hash keeps the offer'
-    _stage(registry, trace, answer_sha256=sha)
+        _quiz_input(registry, tmp_path)
     assert consume_completion_request(registry, ctx, trace) is True
-    candidate = registry._ctx._delivery_candidate
-    assert (candidate.full_text, candidate.finalization_control, candidate.quiet) == ('Prepared answer', 'selected', False)
-    assert registry._ctx._completion_offered is None and registry._ctx._completion_selected['answer_sha256'] == sha
-
-
-@pytest.mark.parametrize('choice', ['retained', 'offered', 'collision'])
-def test_a_held_offer_leaves_the_retained_candidate_and_its_silence(tmp_path, choice):
-    from ouroboros.delivery_facts import DISPLACED_ANSWER_KEY
-    from ouroboros.loop_delivery import consume_completion_request
-
-    retained_text = 'Prepared answer' if choice == 'collision' else 'Retained work'
-    registry, ctx, trace, _ = _held_offer(tmp_path, 'owner', retained=retained_text, quiet=True)
-    retained = registry._ctx._delivery_candidate
-    assert (retained.full_text, retained.revision, retained.quiet) == (retained_text, 1, True)
-    assert any(retained.content_sha256 in str(row.get('content')) for row in ctx.messages), 'still offered'
-    assert DISPLACED_ANSWER_KEY not in trace
-    offered = registry._ctx._completion_offered['answer_sha256']
-    if choice == 'collision':
-        assert offered == retained.content_sha256
-        _stage(registry, trace, answer_sha256=offered, acceptance_subject=None)
-        assert consume_completion_request(registry, ctx, trace) is False
-        assert trace['completion_refusals'][-1]['reason'].startswith('selection_requires_source')
-    _stage(registry, trace, answer_sha256=retained.content_sha256 if choice == 'retained' else offered)
-    assert consume_completion_request(registry, ctx, trace) is True
-    selected = registry._ctx._delivery_candidate
-    assert selected.full_text == (
-        retained_text if choice == 'retained' else 'Prepared answer')
-    if choice != 'collision':
-        assert (selected is retained) is (choice == 'retained')
-    assert selected.quiet is False, 'the selection decides silence'
-    assert registry._ctx._completion_offered is None
-
-
-def test_only_a_whole_answer_of_the_held_call_is_offered(tmp_path):
-    """A selection by hash offers nothing new; another cause, a contradictory batch and a malformed subject beside
-    new ancestor mail keep no draft; a later held selection keeps the earlier offer unchanged."""
-    from ouroboros.loop_delivery import consume_completion_request
-    from ouroboros.owner_mailbox import KIND_OWNER_MODEL, KIND_QUIZ_CLOSED, write_owner_message
-    from tests.test_acceptance_preparation_loop import _delivery_ctx
-
-    registry, ctx, trace, _ = _held_offer(tmp_path, 'owner', retained='Retained work')
-    earlier = dict(registry._ctx._completion_offered)
-    _stage(registry, trace, answer_sha256=registry._ctx._delivery_candidate.content_sha256)
-    _new_input(registry, tmp_path, 'owner')
+    assert registry._ctx._delivery_candidate.full_text == 'Prepared answer' and 'completion_refusals' not in trace
+    assert _pending_owner_input_kinds(registry._ctx), 'read by nobody yet'
+    assert registry._ctx._acceptance_ack_source_sha256 == owner_source_sha256(registry._ctx)
     _read_new_input(registry, ctx)
-    assert consume_completion_request(registry, ctx, trace) is False
-    assert 'kept unselected' not in _held_notice(ctx) and registry._ctx._completion_offered == earlier
-    for case in ('unseen_work', 'conflict', 'malformed_subject', 'queue_fence', 'control_only', 'closure_notice'):
-        trace = {'tool_calls': [], 'reasoning_notes': []}
-        registry, ctx = _delivery_ctx(tmp_path / case, trace)
-        if case == 'queue_fence':
-            registry._ctx._task_acceptance_fence_token = 'original-fence'
-        if case == 'malformed_subject':
-            _stage(registry, trace, answer='Draft', acceptance_subject={'owner_source_sha256': 'x', 'extra': 1})
-            _new_input(registry, tmp_path / case, 'ancestor')
-        else:
-            _stage(registry, trace, answer='Draft')
-            if case == 'unseen_work':
-                trace['tool_calls'].append({'tool': 'chat_history', 'result': 'New result', 'is_error': False})
-            elif case == 'conflict':
-                assert 'COMPLETION_CONFLICT' in _stage(registry, trace, answer='Another draft')
-                _new_input(registry, tmp_path / case, 'owner')
-                _read_new_input(registry, ctx)
-            elif case == 'queue_fence':
-                registry._ctx._task_acceptance_fence_token = 'replacement-fence'
-            elif case == 'control_only':
-                assert write_owner_message(ctx.drive_root, 'model control', ctx.task_id, kind=KIND_OWNER_MODEL)
-            elif case == 'closure_notice':
-                assert write_owner_message(ctx.drive_root, 'An old question closed.', ctx.task_id, kind=KIND_QUIZ_CLOSED)
-                _read_new_input(registry, ctx)
-        assert consume_completion_request(registry, ctx, trace) is False, case
-        if case in {'queue_fence', 'control_only', 'closure_notice'}:
-            reason = {'queue_fence': 'queue_generation_changed', 'control_only': 'owner_input_unread',
-                      'closure_notice': 'owner_input_changed'}[case]
-            assert trace['completion_refusals'][-1]['reason'].startswith(reason)
-        assert not getattr(registry._ctx, '_completion_offered', None), case
-        assert 'kept unselected' not in _held_notice(ctx), case
+    assert loop._owner_generation_changed(registry._ctx) is (arrival != 'control')
 
 
-@pytest.mark.parametrize('same_id', [True, False])
-def test_a_held_offer_rides_only_a_same_id_continuation(tmp_path, same_id):
-    from ouroboros.loop_delivery import consume_completion_request
-    from ouroboros.owner_wait import continuation_state, restore_continuation_state
-    from tests.test_acceptance_preparation_loop import _delivery_ctx
-
-    registry, ctx, trace, _ = _held_offer(tmp_path, 'owner')
-    state = json.loads(json.dumps(continuation_state(registry._ctx, ctx.messages, trace, {}, 1, [], set())))
-    trace = {'tool_calls': [], 'reasoning_notes': []}
-    registry, ctx = _delivery_ctx(tmp_path, trace)
-    if not same_id:
-        registry._ctx.task_id = ctx.task_id = 'another-execution'
-    restore_continuation_state(registry, state, ctx.messages, trace, {}, set())
-    _stage(registry, trace, answer_sha256=hashlib.sha256(b'Prepared answer').hexdigest())
-    assert consume_completion_request(registry, ctx, trace) is same_id
-    if same_id:
-        assert registry._ctx._delivery_candidate.full_text == 'Prepared answer'
-    else:
-        assert trace['completion_refusals'][-1]['reason'].startswith('selection_unavailable')
-
-
-@pytest.mark.parametrize('mail', ['owner', 'ancestor'])
-def test_a_loop_selects_the_held_first_answer_by_hash_after_reading_new_mail(turn, tmp_path, mail):
+@pytest.mark.parametrize('mail', ['owner', 'ancestor', 'press'])
+@pytest.mark.parametrize('kept', [False, True], ids=['first', 'over-a-kept-answer'])
+def test_a_loop_selects_the_held_answer_by_hash_after_reading_new_mail(turn, tmp_path, monkeypatch, mail, kept):
+    """Words that come while the finish is generated: the answer is kept, one round reads them, and naming the kept
+    answer's hash alone delivers it, also where it replaced an earlier kept answer. No code is shown to the model or
+    asked of it."""
     registry, calls, notes, run = turn
-    first = 'Answer predating the new input.\nExact bytes: ё.  \nEnd.'
-    sha = hashlib.sha256(first.encode()).hexdigest()
-    written = []
-
-    def subject():
-        return {'owner_source_sha256': registry._ctx._acceptance_observation['owner_source_sha256']}
+    answer = 'Answer predating the new input.\nExact bytes: ё.  \nEnd.'
+    sha = hashlib.sha256(answer.encode()).hexdigest()
+    written, read = [], []
 
     def response():
-        previous = subject()
-        written.append(_new_input(registry, tmp_path, mail))
-        return finish(first, acceptance_subject=previous)
+        if mail == 'press':
+            _quiz_input(registry, tmp_path)
+            written.append('Juniper')
+        else:
+            written.append(_new_input(registry, tmp_path, mail))
+        return finish(answer)
 
     def reconsider():
         assert any(written[0] in str(row.get('content')) for row in calls[-1])
-        assert registry._ctx._delivery_candidate is None and not registry._ctx._completion_selected
-        observed = next(row['content'] for row in reversed(calls[-1])
-                        if str(row.get('content', '')).startswith('[ACCEPTANCE_SUBJECT_OBSERVATION]\n'))
-        assert f'unselected draft answer_sha256={sha}' in observed
-        assert 'set acceptance_subject.owner_source_sha256' in observed
-        fresh = json.loads(observed.splitlines()[1])['owner_source_sha256']
-        assert fresh == subject()['owner_source_sha256']
-        return finish(answer_sha256=sha, acceptance_subject={'owner_source_sha256': fresh})
+        assert registry._ctx._delivery_candidate.full_text == answer and not registry._ctx._completion_selected
+        sent = json.dumps(calls[-1], ensure_ascii=False)
+        assert sha in sent and registry._ctx._completion_observation['owner_source_sha256'] not in sent
+        assert sent.count('Completion held: new words for this work arrived') == 1, 'one hold, said once'
+        assert sent.count(f'The complete answer is retained as {sha}') == 1
+        read.append(registry._ctx._completion_observation['owner_source_sha256'])
+        return finish(answer_sha256=sha)
 
-    # The unmodified baseline refuses the same hash and needs the full bytes on its third model call.
-    text, _, trace = run([response, reconsider, lambda: finish(first, acceptance_subject=subject())])
-    refusals = [item['reason'].split()[0].rstrip(':') for item in trace['completion_refusals']]
-    assert (len(calls), refusals) == (2, ['owner_input_unread'])
-    assert text == first and first not in notes and not trace.get('displaced_answer')
-    assert any(f'kept unselected as answer_sha256={sha}' in str(row.get('content')) for row in calls[1])
+    if kept:
+        hold_first_delivery(monkeypatch)
+    text, _, trace = run([*([{'content': 'An earlier kept answer.'}] if kept else []), response, reconsider])
+    assert len(calls) == 2 + kept and 'completion_refusals' not in trace
+    assert text == answer and answer not in notes, 'a held answer is not shown before it is chosen'
+    assert not loop._owner_generation_changed(registry._ctx)
+    published = trace['delivery_candidate']
+    assert published['owner_source_current'] is True and published['owner_source_sha256'] == read[0], 'its own record says so'
 
 
-@pytest.mark.parametrize('drained', [False, True])
-def test_first_silent_draft_is_not_published_when_a_new_owner_reply_is_owed(turn, tmp_path, drained):
+def test_first_silent_draft_is_not_published_when_a_new_owner_reply_is_owed(turn, tmp_path):
     registry, calls, notes, run = turn
     draft = 'Private first answer, not for progress or delivery.'
     sha = hashlib.sha256(draft.encode()).hexdigest()
     reply = 'I have read your new request.'
     written = []
 
-    def request(**kwargs):
-        return finish(acceptance_subject={'owner_source_sha256':
-                      registry._ctx._acceptance_observation['owner_source_sha256']}, **kwargs)
-
     def first():
         # This test begins after a live reply already satisfied the owner at revision zero (no external send).
         registry._ctx._owner_reply_revision = 0
         written.append(_new_input(registry, tmp_path, 'owner'))
-        if drained:
-            live = registry._ctx
-            _read_new_input(registry, SimpleNamespace(messages=live.messages, drive_root=tmp_path, task_id=live.task_id))
-        return request(answer=draft, silent=True)
+        return finish(draft, silent=True)
+
+    def held():
+        kept = registry._ctx._delivery_candidate
+        assert (kept.full_text, kept.quiet) == (draft, True) and not registry._ctx._completion_selected
 
     def second():
-        assert registry._ctx._delivery_candidate is None and not registry._ctx._completion_selected
+        held()
         assert any(written[0] in str(row.get('content')) for row in calls[-1])
-        assert any(f'kept unselected as answer_sha256={sha}' in str(row.get('content')) for row in calls[-1])
-        return request(answer_sha256=sha, silent=True)
+        assert any(sha in str(row.get('content')) for row in calls[-1])
+        return finish(answer_sha256=sha, silent=True)
 
     def third():
-        assert registry._ctx._delivery_candidate is None and not registry._ctx._completion_selected
-        return request(answer=reply)
+        held()
+        return finish(reply)
 
     text, usage, trace = run([first, second, third])
     assert text == reply and not usage.get('wake_silent') and len(calls) == 3
-    assert trace['completion_refusals'][0]['reason'].startswith('owner_input_changed' if drained else 'owner_input_unread')
-    assert trace['completion_refusals'][1]['reason'].startswith('owner_reply_owed')
+    assert [item['reason'].split(':')[0].split()[0] for item in trace['completion_refusals']] == ['owner_reply_owed']
     assert not any(draft in note for note in notes) and not trace.get('displaced_answer')
 
 
-@pytest.mark.parametrize('silent', [False, True])
-def test_saved_literal_finish_is_only_reselected_after_recovery_reads_new_mail(tmp_path, monkeypatch, silent):
+@pytest.mark.parametrize('action, silent', [('finish', False), ('finish', True), ('stop', False)])
+def test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought(tmp_path, monkeypatch, action, silent):
+    """The worker died after its batch was saved and before its finish was taken, and my human wrote meanwhile. The
+    answer is kept first, as the live batch would have kept it; one round reads the words; the author then names the
+    kept answer's hash. The selection made after reading decides its silence and whether the work stops."""
     from ouroboros.owner_mailbox import write_owner_message
 
     monkeypatch.setenv('OUROBOROS_TASK_REVIEW_MODE', 'off')
@@ -916,7 +755,7 @@ def test_saved_literal_finish_is_only_reselected_after_recovery_reads_new_mail(t
     def first():
         if silent:
             ctxs[-1]._owner_reply_revision = 0  # a prior live reply in this initialized turn
-        return finish(draft, silent=silent)
+        return finish(draft, action=action, silent=silent, **({'rationale': 'Unfinished.'} if action == 'stop' else {}))
 
     def after_save():
         assert write_owner_message(tmp_path, words, 'author-task')
@@ -924,15 +763,16 @@ def test_saved_literal_finish_is_only_reselected_after_recovery_reads_new_mail(t
     def choose():
         live = ctxs[-1]
         content = json.dumps(live.messages, ensure_ascii=False)
-        assert words in content and f'kept unselected as answer_sha256={sha}' in content
+        assert words in content and f'It is kept as answer_sha256={sha}' in content
+        assert live._delivery_candidate.owes_no_selection and not live._delivery_control_required, 'plain prose will do'
+        assert content.index(words) < content.index('new words for this work arrived after this answer was prepared (shown above)')
         assert live._completion_request is None and live._completion_selected is None
-        assert live._delivery_candidate is None
-        return finish(answer_sha256=sha, acceptance_subject={
-            'owner_source_sha256': live._acceptance_observation['owner_source_sha256']})
+        assert (live._delivery_candidate.full_text, live._delivery_candidate.quiet) == (draft, silent)
+        return finish(answer_sha256=sha)
 
     text, trace, asked, state = _after_worker_death(
         tmp_path, monkeypatch, [first], [choose], prepare=prepare, after_save=after_save)
     assert state['delivery']['_completion_request']['answer'] == draft
     assert bool(state['delivery']['_completion_request'].get('wake_silent')) is silent
-    assert text == draft and asked == [1, 2]
+    assert text == draft and asked == [1, 2] and 'task_completion' not in trace
     assert trace['delivery_candidate']['content_sha256'] == sha and 'displaced_answer' not in trace

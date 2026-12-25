@@ -644,12 +644,12 @@ def validate_attach_path(
 def _unstage_sensitive_paths(path: pathlib.Path, git, *, managed: bool, warnings=None) -> list[str]:
     """Unstage credential files after ``git add -A`` and keep them untracked
     via `.git/info/exclude` (local-only — the owner's folder files are never edited).
-    Same two checks the workspace patch and the coop checkpoint apply: the exact
-    credential leaves of `_sensitive_untracked_reason` and the private-key content
+    Same two checks the workspace patch and the coop checkpoint apply: the names of
+    environment files (`_sensitive_untracked_reason`) and the private-key content
     evidence of `pem_private_key_reason`. Effective Cyber keeps PEM findings in
     ``warnings`` without unstaging those bytes. Returns genuinely skipped paths."""
-    from ouroboros.headless import _sensitive_untracked_reason
     from ouroboros.workspace_patch_capture import pem_capture_refusal
+    from ouroboros.workspace_patch_rules import _sensitive_untracked_reason
 
     staged = git("diff", "--cached", "--name-only", "-z", timeout=60, check=True)
     skipped = [

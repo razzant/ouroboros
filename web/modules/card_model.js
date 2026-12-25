@@ -26,7 +26,7 @@ import { renderLiveCardMeta } from './chat_activity.js';
 import { clampWithToggle, releaseClampFade } from './chat_reply_quote.js';
 import { observeLayout } from './capsule.js';
 import { computerMarkHtml } from './computers.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { fmt, tr, translateString, tx } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { RULES_MARK } from './model_list.js';
@@ -125,14 +125,14 @@ export function sendAct(act, target, requestId, body, { ask = (preview) => confi
 }
 
 /**
- * A refused act in the owner's words: `{ words, retry }`. `retry` is true for a 503, whose decision the server saved:
- * the same request id may be sent again. A code this page does not know keeps the server's own words.
+ * A refused act in the owner's words: `{ words, authored, retry }`. `retry` is true for a 503, whose decision the server
+ * saved: the same request id may be sent again. A code this page does not know keeps the server's sentence (`authored`).
  */
 export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
     const known = REFUSAL_WORDS[code];
     const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
-    return { words: known ? tr(key, known) : String(error?.message || error || ''),
+    return { words: known ? tr(key, known) : tx(error?.message || error, '', { said: 'server' }), authored: !known,
         retry: Number(error?.status) === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {
@@ -596,7 +596,7 @@ export function openCardModel(record) {
     // Unified saved-503 retry state on the owning card (`state.pendingRetry`), surviving focus dismissal,
     // repeated 503s, and out-of-order completions (`state.actSeq`), and keeping the original press's view
     // (`origin`) so a replayed historical receipt never overwrites newer published server state (`adoptAnswer`).
-    let transientRefusal = '';
+    let transientRefusal = null;  // `refusalWords` of an act that is not offered again
     function paintRefusal() {
         if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
         if (state.pendingRetry) {
@@ -604,7 +604,7 @@ export function openCardModel(record) {
             retry.hidden = false;
             refusal.hidden = false;
         } else if (transientRefusal) {
-            write(refusalText, transientRefusal);
+            write(refusalText, transientRefusal.words);
             retry.hidden = true;
             refusal.hidden = false;
         } else {
@@ -633,7 +633,7 @@ export function openCardModel(record) {
         busy = true;
         const mySeq = (state.actSeq = (state.actSeq || 0) + 1);
         state.pendingRetry = null;
-        transientRefusal = '';
+        transientRefusal = null;
         const say = modalNotice(sheet?.el, deps.toast);  // named at the press: a tier's answer stands in the sheet it leaves open
         paintRefusal();
         sheet?.el.setAttribute('aria-busy', 'true');
@@ -663,15 +663,15 @@ export function openCardModel(record) {
             if (error?.declined || state.actSeq !== mySeq) return;  // declined or superseded: leave newer state untouched
             const said = refusalWords(error);
             state.pendingRetry = said.retry
-                ? { target: origin.target, action, route, requestId, tier, words: said.words, origin } : null;
+                ? { target: origin.target, action, route, requestId, tier, words: said.words, authored: said.authored, origin } : null;
             if (!closed) {
-                transientRefusal = said.retry ? '' : said.words;
+                transientRefusal = said.retry ? null : said;
                 paintRefusal();
                 sheet?.reposition();
             } else if (said.retry && openPopover?.record === record) {
                 openPopover.sync();  // sheet was already reopened while this saved 503 was in flight
             } else {
-                deps.toast(said.words, 'error');  // its sheet went while the answer was on its way
+                deps.toast(said.words, 'error', { translate: !said.authored || 'server' });  // its sheet went while the answer was on its way
             }
         } finally {
             busy = false;
@@ -841,7 +841,8 @@ export function openCardModel(record) {
             onRoute: pick,
             onPin: (route, pinned) => {
                 const pinSay = modalNotice(sheet?.el, deps.toast);
-                return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error'));
+                return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error',
+                    { translate: error?.status === undefined || 'server' }));
             },
         },
         tier: { onChoose: (tier) => run('processing', null, undefined, tier), view: tierView,

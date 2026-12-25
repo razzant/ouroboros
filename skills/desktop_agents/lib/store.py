@@ -90,6 +90,8 @@ _HOLDER_ROW = (f"SELECT json_object({_ROOM_REF}, 'hold_kind', CASE WHEN {_OPEN_O
                f"ELSE 'unconfirmed' END) FROM corr WHERE ({_CHAT_KEYS}) = ('codex', :sid) AND {_HOLD}")
 # An unclaimed offer still waiting for its watcher's next look is bound to its old turn too.
 # Leave its withdrawal and notice to that watcher. Never pass an in-flight payload claim.
+# :file_id is JSON text: a device or inode can exceed SQLite's integer (Windows, Python 3.12), where binding it raises
+# and extracting it alone rounds it to REAL. Both paths in one json_extract keep every digit.
 _OLD_OFFER = (f"(state = '{UNKNOWN}' OR (:successor AND {_OPEN_OFFER})) AND json_type(data, '$.codex_offer') IS 'true' "
               f"AND json_type(data, '$.pre_send_watermark.steer_turn_id') IS 'text' AND {_STEER_TURN} IS NOT '' "
               f"AND {_DIFFERENT_BODY} AND ((state = '{UNKNOWN}' AND "
@@ -100,9 +102,8 @@ _OLD_OFFER = (f"(state = '{UNKNOWN}' OR (:successor AND {_OPEN_OFFER})) AND json
               "AND json_extract(data, '$.pre_send_watermark.thread') IS :sid "
               "AND :source IS NOT NULL AND json_extract(data, '$.pre_send_watermark.codex_source') IS :source "
               "AND json_extract(data, '$.workspace_path') IS :workspace "
-              "AND :dev IS NOT NULL AND :ino IS NOT NULL "
-              "AND json_extract(data, '$.pre_send_watermark.file[0]') IS :dev "
-              "AND json_extract(data, '$.pre_send_watermark.file[1]') IS :ino "
+              "AND :file_id IS NOT NULL AND json_extract(data, '$.pre_send_watermark.file[0]', "
+              "'$.pre_send_watermark.file[1]') IS :file_id "
               "AND typeof(:boundary) = 'integer' AND json_type(data, '$.pre_send_watermark.offset') IS 'integer' "
               "AND COALESCE(:boundary >= json_extract(data, '$.pre_send_watermark.offset'), 0)))")
 _CODEX_HOLDER_SQL = (f"{_HOLDER_ROW} AND NOT ({_OLD_OFFER}) AND NOT (:steer AND {_DISTINCT_QUEUE}) "
@@ -247,12 +248,13 @@ class Outbox:
                     successor = bool(direct and record.get("codex_offer") is True and mark.get("thread") == sid
                                      and direct == mark.get("live_turn_id") and mark.get("lifecycle") == "busy")
                     file = mark.get("file")
-                    dev, ino = file[:2] if isinstance(file, list) and len(file) == 3 else (None, None)
+                    known = isinstance(file, list) and len(file) == 3 and all(type(part) is int for part in file[:2])
                     held = conn.execute(_CODEX_HOLDER_SQL, {"sid": sid, "body": record.get("body_sha256") or None,
                         "turn": mark.get("live_turn_id") or None, "lifecycle": mark.get("lifecycle") or "",
                         "boundary": mark.get("boundary_offset"), "path": mark.get("path") or None,
                         "workspace": record.get("workspace_path"), "source": mark.get("codex_source"),
-                        "dev": dev, "ino": ino, "now": now_iso(), "steer": bool(direct), "successor": successor,
+                        "file_id": json.dumps(file[:2], separators=(",", ":")) if known else None,
+                        "now": now_iso(), "steer": bool(direct), "successor": successor,
                         "defer": not direct and record.get("delivery") == c.NEXT_TURN}).fetchone()
                     held = json.loads(held[0]) if held else None
                 if held:

@@ -5,10 +5,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createSkillSources, renderSourceRow, sourceHealthHtml, unconfirmedHubRows } from '../modules/skill_sources_view.js';
-import { choiceCardsHtml, trustChoices } from '../modules/skill_dialogs.js';
+import { choiceCardsHtml, firstStartTrustHtml, openAddSourceDialog, sourceViewSentence, trustChoices } from '../modules/skill_dialogs.js';
 import { applyPayload } from '../modules/i18n.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
-import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
 const SOURCES = fixture('skill_sources.json').sources;
@@ -45,6 +47,52 @@ test('Sources keeps a door focused during a pending return read, without taking 
     await pending;
     assert.equal(document.activeElement, elsewhere, 'a late read leaves another focused control alone');
     view.destroy();
+});
+
+test('a row a late catalog draws again keeps the focus on its Official mark', async (t) => {
+    const { mount, document } = setup(t);
+    let finish;
+    const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+        catalog: () => new Promise((resolve) => { finish = resolve; }), installedSkills: () => [] } });
+    const pending = view.show({});
+    const mark = () => mount.querySelector('[data-official-mark]');
+    const first = mark();
+    first.focus();
+    finish(CATALOG);
+    await pending;
+    assert.notEqual(mark(), first, 'the catalog drew the row again');
+    assert.equal(document.activeElement, mark());
+    view.destroy();
+});
+
+test('a saved source this version cannot use stands in the list with its reason, and its one act takes it out', async (t) => {
+    const { mount, document } = setup(t);
+    const unusable = [{ id: '#list', name: 'Saved list of sources', kind: '', error: 'It is <not> a list.' }];
+    const removed = [];
+    const view = createSkillSources({ pane: mount, api: { remove: async (id) => { removed.push(id); } }, host: {
+        sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES, problem: 'Not all of it is in use.', unusable }),
+        catalog: async () => CATALOG, installedSkills: () => [], reloadAll: async () => {}, toast: () => {} } });
+    try {
+        await view.show({});
+        const row = mount.querySelector('[data-source-row="#list"]');
+        assert.equal(row.querySelector('strong').textContent, 'Saved list of sources');
+        assert.equal(row.querySelector('.skills-source-about').textContent, 'It is &lt;not&gt; a list.');  // the stub keeps it escaped
+        assert.deepEqual(['strong', '.skills-source-about'].map((part) => row.querySelector(part).hasAttribute('data-i18n-authored')), [false, true],
+            'the list is named by the program; the reason quotes what was saved');
+        const [remove, ...others] = row.querySelectorAll('button');
+        assert.equal(others.length, 0, 'nothing else can be done with it');
+        assert.equal(remove.textContent, 'Use defaults…', 'the whole list goes back, no one source is removed');
+        const pending = mount.fire('click', { target: remove });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const ok = document.body.querySelector('[data-confirm-ok]');
+        assert.match(ok.closest('[role="dialog"]').textContent, /default sources come back, and what the saved list says now is deleted/);
+        assert.match(ok.closest('[role="dialog"]').textContent, /Go back to the default sources\?/);
+        await ok.closest('[role="dialog"]').parentElement.fire('click', { target: ok });
+        await pending;
+        assert.deepEqual(removed, ['#list']);
+    } finally {
+        view.destroy();
+    }
 });
 
 // Where each footer door leads (#4373 item 8): Made here and the skills folder's own page stay in Extensions (the
@@ -115,7 +163,7 @@ test('Sources translates its Made here sentence on language and dictionary chang
 test('the official hub row carries the Official glyph; the folder row says Folder; counts come from the catalog', (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: FIXTURE_NOW });
     const official = renderSourceRow(source('ouroboros'), { items: items('ouroboros'), health: health('ouroboros') });
-    assert.match(official, /<strong>Ouroboros<\/strong><button type="button" class="skills-mark ui-hit-area"/);
+    assert.match(official, /<strong data-i18n-authored>Ouroboros<\/strong><button type="button" class="skills-mark ui-hit-area"/);
     assert.match(official, /data-official-mark data-official-source="ouroboros"/, 'the row\'s mark is bound to the row itself');
     assert.match(text(official), /github\.com\/razzant\/OuroborosHub at main · 4 skills · read 12 min ago/);
     assert.match(text(official), /The Ouroboros project’s own skills, marked Official by its maintainer\./);
@@ -229,6 +277,7 @@ test('Built in counts the built-in skills installed here, never the catalogue\'s
 test('Sources counts each row from its own read list and Built in from the whole installed list, as reads arrive', async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: FIXTURE_NOW });
     const { mount } = setup(t);
+    orderedText(t);  // an address stands in its own element before the words beside it
     let catalog = async () => { throw new Error('no answer'); };
     let installed = null;
     const view = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
@@ -312,6 +361,25 @@ test('the first-start question names a count only from each hub row\'s own read 
     }
 });
 
+test('Add a source is one layer for both its steps: Back cancels it from either', async (t) => {
+    const layers = shellStack(t);
+    const { document } = setup(t);
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    for (const step of [1, 2]) {
+        const answer = openAddSourceDialog({ api: { probe: async () => ({ found: ['notes', 'plans'], suggested_name: 'Team skills' }),
+            add: () => assert.fail('Back adds nothing') } });
+        if (step === 2) {
+            const typed = { address: 'https://example.com/skills.git', revision: '', subfolder: '' };
+            for (const [name, value] of Object.entries(typed)) dialog().querySelector(`[data-source-${name}]`).value = value;
+            await dialog().querySelector('[data-add-check]').fire('click');
+            assert.ok(dialog().querySelector('[data-add-ok]'), 'the second step is drawn in the same dialog');
+        }
+        assert.deepEqual([layers.size(), layers.get(layers.top())?.el === dialog()], [1, true], `step ${step}`);
+        layers.back('host-back');
+        assert.deepEqual([await answer, dialog(), layers.size()], [null, null, 0], `step ${step}`);
+    }
+});
+
 test('the trust cards say what each choice costs: review sends files to review models, trust hands out keys', () => {
     const [review, trusted] = trustChoices();
     assert.equal(review.label, 'Review each skill before it runs');
@@ -322,4 +390,20 @@ test('the trust cards say what each choice costs: review sends files to review m
     assert.match(html, /role="radiogroup" aria-label="Trust"/);
     assert.match(html, /class="chat-quiz-option chosen" role="radio" aria-checked="true" tabindex="0" data-choice="review"/);
     assert.match(html, /class="chat-quiz-option" role="radio" aria-checked="false" tabindex="-1" data-choice="trusted"/);
+});
+
+test('a source’s name, address, branch and read error stand as written; the row’s own words are asked for', (t) => {
+    const page = overlayPage(t);
+    const quill = { id: 'q', kind: 'git', name: 'Settings', url: 'https://github.com/quill/skills', ref: 'quill-branch', path: 'quill/dir', trust: 'trusted' };
+    const root = page.draw(renderSourceRow(quill, { items: [], health: { state: 'error', error: 'quill did not answer' } })
+        + renderSourceRow({ ...quill, name: 'Quill', confirmed: false }, { items: [], health: { state: 'ready', problems: ['quill/x has no SKILL.md'] } })
+        + firstStartTrustHtml([{ id: 'q', name: 'Settings', trust: 'review' }]) + choiceCardsHtml(trustChoices('Quill'), 'review')
+        + `<p data-view>${sourceViewSentence({ revision: 'quill-branch', subfolder: 'quill/dir' }, 'f'.repeat(40))}</p>`);
+    assert.deepEqual(root.querySelectorAll('.skills-source-main').map((node) => node.querySelector('strong').textContent), ['Settings', 'Quill'], 'a source may be called Settings');
+    assert.equal(root.querySelector('.skills-first-name').querySelector('strong').textContent, 'Settings');
+    assert.equal(root.querySelector('[data-view]').textContent, 'Follows quill-branch (now at fffffff), reading the folder quill/dir.');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['More actions for {source}', '{source}: {setting}. Change', 'Installs without review', 'couldn’t be read: {error}', 'How skills from {source} install',
+        'Trust {source} — install without review', 'Follows {revision} (now at {commit}), reading the folder {folder}.', 'A git repository with skills.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

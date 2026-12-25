@@ -46,6 +46,7 @@ from ouroboros.dialogue_provenance import (dialogue_speaker, is_presence_task, o
                                            reaction_note, render_memory_row, render_row_text, row_author,
                                            wordless_reaction)
 from ouroboros.host_notice import coalesce_wake_host_events, standalone_host_row
+from ouroboros.project_naming import work_shown_name
 
 log = logging.getLogger(__name__)
 
@@ -57,8 +58,8 @@ PLACEHOLDERS = ("reason", "last_wake_ago", "events", "level", "level_line", "wit
                 "running", "max_tasks", "interval", "spend_by_cause", "counted_roots", "places", "previous_wake", "cache_writes")
 LEVEL_LINES = {
     "observe": "On its own it studies, keeps its memory and tells you; it changes nothing outside.",
-    "act": "Also acts on its own: starts work, runs commands, speaks and acts in places. It does not change itself.",
-    "full": "Also its own code, its settings and connecting new places.",
+    "act": "Also acts on its own: starts work, runs commands, speaks and acts in places. Its tools do not change its own code or settings; a command it runs still can.",
+    "full": "Also its own code, its settings and connecting new places, as far as the Access setting allows.",
 }
 _FALLBACK_TEMPLATE = "[Wake-up · {reason}] No request started this turn: it is yours. Previous wake: {previous_wake}. Wake context (last wake {last_wake_ago}): {events}"
 
@@ -479,7 +480,7 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
     status = str(row.get("status") or result.get("status") or "settled")
     cost = result.get("accounted_upper_bound_usd", result.get("cost_usd"))
     cost_text = f", ${float(cost):.2f}" if isinstance(cost, (int, float)) else ""
-    title = _clip_preview(result.get("description") or result.get("text") or row.get("text"), 100)
+    title = _clip_preview(work_shown_name(result) or result.get("description") or result.get("text") or row.get("text"), 100)
     project = str(row.get("project_id") or result.get("project_id") or "")
     where = f" in project {projects.get(project, project)}" if project else ""
     summary = f": {result['wake_summary']}" if result.get("wake_summary") else ""

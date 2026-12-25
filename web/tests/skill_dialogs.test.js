@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    connectSkillTools, createMySkillsDestination, firstStartTrustHtml, sourceProbeWarning, sourceProblemsHtml, sourceTarget, sourceViewSentence,
+    connectSkillTools, createMySkillsDestination, firstStartTrustHtml, openUpdateDialog, sourceProbeWarning, sourceProblemsHtml, sourceTarget, sourceViewSentence,
     updateWithoutReview,
 } from '../modules/skill_dialogs.js';
 import { skillSourcesApi } from '../modules/api_client.js';
 import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 test('rejected update confirms its exact version and sends only that release after literal confirmation', async () => {
     const skill = { name: 'demo', install: { update_rejected: { version: '2.0', digest: 'd'.repeat(64), reason: 'review_blockers' },
@@ -24,6 +25,53 @@ test('rejected update confirms its exact version and sends only that release aft
         assert.deepEqual(calls, decision === true ? [['demo', 'replace', 'd'.repeat(64), '', { skipReview: true }]] : []);
         assert.deepEqual(result, decision === true ? { ok: true } : null);
     }
+});
+
+test('the author chosen with a rejected update is named before its release may run without review', async () => {
+    const asked = [];
+    await updateWithoutReview({ name: 'weather', install: { update_rejected: { version: '2.0', digest: 'd', reason: 'review_blockers', author: 'bob' } } },
+        { dialog: async (model) => { asked.push(model); return false; } });
+    assert.equal(asked[0].title, 'Update weather to 2.0 by bob without review?');
+    assert.match(asked[0].body, /^Update to 2\.0 by bob: its review found problems;/);
+});
+
+test('a changed ClawHub copy is replaced whole or left: no merge is offered, and nothing goes without a literal yes', async () => {
+    for (const [answer, mode] of [[true, 'replace'], [false, null], [undefined, null]]) {
+        const asked = [];
+        assert.equal(await openUpdateDialog({ name: 'weather', update: { version: '2.0', digest: '', author: 'steipete' }, baseKnown: false },
+            { dialog: async (model) => { asked.push(model); return answer; } }), mode);
+        assert.equal(asked[0].title, 'Update weather to v2.0 by steipete?');
+        assert.match(asked[0].body, /^The original files of weather aren’t known.* published by steipete\. Your current copy is kept until the next update; ask Ouroboros if you need anything from it\.$/);
+        assert.equal(asked[0].confirmLabel, 'Replace this copy', 'nobody is told of changes nobody knows of');
+    }
+});
+
+test('before a copy without a recorded author becomes one author\'s, the question says so and what follows', async () => {
+    const body = async (facts) => {
+        const asked = [];
+        await openUpdateDialog({ name: 'weather', sourceName: 'ClawHub', update: { version: '2.0', digest: '', author: 'thcjp', unsigned: true }, installedVersion: '1.0', ...facts },
+            { dialog: async (model) => { asked.push(model); return false; } });
+        return [asked[0].body, asked[0].confirmLabel];
+    };
+    const whose = 'The author of your copy of weather isn’t recorded, and several authors can publish a skill of that name.';
+    const taken = 'You get v2.0 exactly as published by thcjp in ClawHub, and later updates come from this author.';
+    assert.deepEqual(await body({ modified: false }), [`${whose} ${taken} Your current copy is kept until the next update; ask Ouroboros if you need anything from it.`, 'Replace this copy'],
+        'nobody is told of changes there are none of');
+    assert.deepEqual(await body({ modified: true }), [`weather was changed on this computer: its files differ from v1.0 you installed. ${whose} ${taken} Your changed version is kept until the next update; ask Ouroboros if you need anything from it.`, 'Replace my changes']);
+});
+
+// Compare or «what to keep» pressed in the detail sheet: the choice lies in that native modal; Back ends the choice alone.
+test('a choice asked over a sheet lies in it, and the system Back ends the choice and leaves the sheet', async (t) => {
+    const { doc } = overlayPage(t);
+    const sheet = doc.body.appendChild(doc.createElement('dialog'));
+    t.mock.method(sheet, 'matches', () => true);
+    doc.querySelectorAll = () => [sheet];
+    const answer = openUpdateDialog({ name: 'weather', update: { version: '2.0', digest: 'd' } });
+    assert.ok(sheet.querySelector('[role="radiogroup"]'));
+    const back = { type: 'cancel', target: sheet, preventDefault() { this.kept = true; }, stopImmediatePropagation() { this.alone = true; } };
+    for (const heard of sheet.listeners.get('cancel')) heard(back);
+    assert.deepEqual([await answer, back.kept, back.alone, sheet.children.length], [null, true, true, 0]);
+    assert.deepEqual(['cancel', 'close'].map((type) => sheet.listeners.get(type).size), [0, 0], 'the sheet has its own ways out again');
 });
 
 test('owner skip needs a rejected digest and is hidden only for a known different candidate', async () => {
@@ -88,7 +136,7 @@ test('problems are a warning count over the exact reasons, closed on a row and o
     const html = sourceProblemsHtml(['a <b>: c'], { open: true });
     assert.match(html, /^<details class="skills-source-problems" open><summary><span class="ui-status skills-status" data-tone="warn">/);
     assert.match(html, /1 problem<\/span>/);
-    assert.match(html, /<li>a &lt;b&gt;: c<\/li>/);
+    assert.match(html, /<li data-i18n-authored>a &lt;b&gt;: c<\/li>/);
     assert.doesNotMatch(sourceProblemsHtml(['x', 'y']), / open>/);
 });
 
@@ -185,10 +233,10 @@ test('Connect tools: one confirmation names what runs and the servers MCP starts
     assert.equal(alerts[0].body, 'It can’t run them now, so nothing was changed.');
     assert.doesNotMatch(alerts[0].body + alerts[1].body, /review_stale|skill_disabled|chrome_browser|Finish setup/);
     assert.deepEqual(alerts[0].details, { summary: 'What stops it', rows: [
-        { label: 'Reasons', value: "review_stale; server 'chrome_browser': no usable node runtime was found" },
+        { label: 'Reasons', value: "review_stale; server 'chrome_browser': no usable node runtime was found", authored: true },
         { label: 'Next step', value: 'Finish setup.' }] });
-    assert.deepEqual(alerts[1].details.rows, [{ label: 'Reason', value: 'skill_disabled' }]);
-    assert.match(renderConfirmDialogDetails(alerts[0].details), /<summary>What stops it<\/summary>[\s\S]*<dd>review_stale; server &#39;chrome_browser&#39;: no usable node runtime was found<\/dd>/);
+    assert.deepEqual(alerts[1].details.rows, [{ label: 'Reason', value: 'skill_disabled', authored: true }]);
+    assert.match(renderConfirmDialogDetails(alerts[0].details), /<summary>What stops it<\/summary>[\s\S]*<dd data-i18n-authored>review_stale; server &#39;chrome_browser&#39;: no usable node runtime was found<\/dd>/);
     assert.match(alerts[2].body, /added by hand\. Remove or rename that server/);
     assert.equal(alerts[2].details, null);
     const unchanged = await connectSkillTools({ name: 'chrome' }, {
@@ -205,4 +253,32 @@ test('Connect tools: one confirmation names what runs and the servers MCP starts
             return false;
         },
     });
+});
+
+test('a question about tools names a skill, its servers, a command and a refusal as written, and asks only for its own phrases', async (t) => {
+    const page = overlayPage(t);
+    const drawn = [];
+    // The shared dialog's own marks for a question said by its caller (`composed`).
+    const dialog = async (model) => {
+        const mark = model.composed ? ' data-i18n-fmt="confirm"' : '';
+        drawn.push(page.draw(`<h3>${model.title}</h3><p${mark}>${model.body}</p>${renderConfirmDialogDetails(model.details, model.composed)}`));
+        return false;
+    };
+    const server = { id: 'quill_srv', title: 'Settings', change: 'add', executable: { command: '/opt/quill', args: [], cwd: '/srv/quill' } };
+    const preview = { ready: true, changed: true, enables_mcp: true, servers: [server], other_servers: [{ id: 'quill_o', name: 'Quill other' }],
+        grant_note: 'Saved in Settings, not supplied by this skill: QUILL_KEY.' };
+    for (const answer of [preview, { ...preview, ready: false, blockers: ['quill is stale'] },
+        { ...preview, servers: [{ ...server, change: 'conflict', conflict: 'Settings already has server id quill_srv added by hand' }] }]) {
+        await connectSkillTools({ name: 'quill', title: 'Settings' }, { dialog, api: { skillMcpConnectPreview: async () => answer } });
+    }
+    await updateWithoutReview({ name: 'quill', install: { update_rejected: { version: '2.0', digest: 'd', reason: 'review_blockers' } } }, { dialog });
+    await openUpdateDialog({ name: 'quill', sourceName: 'Settings', update: { digest: '', version: '2.0-quill', author: 'quill', unsigned: true }, installedVersion: '1.0' }, { dialog });
+    assert.equal(drawn[0].querySelector('h3').textContent, 'Connect the tools of Settings?', 'a skill may be called Settings');
+    assert.equal(drawn[0].querySelector('dt').textContent, 'Settings', 'and so may its server');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Connect the tools of {skill}?', 'Ouroboros adds {servers} to MCP servers.', 'It turns MCP on.', 'Folder', 'one process per call',
+        'Turning MCP on also starts {n} server previously enabled in Settings: {names}.', '{skill} can’t connect its tools yet', 'What stops it',
+        '{conflict}. Remove or rename that server in Extensions → MCP servers.', 'Update {name} to {version} without review?', 'Update {name} to {version} by {author}?',
+        'The author of your copy of {name} isn’t recorded, and several authors can publish a skill of that name.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

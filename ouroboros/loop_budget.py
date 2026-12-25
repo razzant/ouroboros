@@ -319,6 +319,12 @@ def _check_budget_limits(
             fallback_text=finish_reason,
             reason_code="budget_exhausted",
         )
+    if own := getattr(ctx, "own_view", None):  # priced and never sent: the work goes on in its own view, with its own tools
+        from ouroboros.loop_model_call import publish_rebound_view
+
+        ctx.own_view, (plan, mode, ctx.tool_schemas) = None, own
+        left, shown, ctx.messages[:] = tool_ctx.active_context_mode, ctx.messages[0], plan.reproject_transcript(ctx.messages, mode)
+        publish_rebound_view(ctx.tools, plan, mode, ctx.messages, ctx.tool_schemas, left, shown)
     return None
 
 
@@ -546,6 +552,8 @@ def _handle_budget_exceeded(
     episode: Optional[TransportWaitEpisode] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
     """Apply the physical-attempt dispatch rail without spending a wrap-up call."""
+    from ouroboros.outcomes import selected_final_answer
+
     physical_calls: Optional[int] = None
     try:
         from ouroboros.usage_accounting import usage_breakdown
@@ -640,18 +648,14 @@ def _handle_budget_exceeded(
             candidate_seen.degraded_reason = "budget_exhausted"
             candidate_seen.finalization_control = "budget_stale_rejected"
             _loop()._publish_delivery_candidate(ctx.tools, candidate_seen, ctx.llm_trace)
-    latched = str(ctx.llm_trace.get("best_valid_final_answer") or "").strip()
-    latched_is_current = (
-        latched
-        and len(ctx.llm_trace.get("tool_calls") or [])
-        <= int(ctx.llm_trace.get("best_valid_final_answer_tools") or 0)
-    )
-    if latched_is_current:
+    if latched := selected_final_answer("", ctx.llm_trace).strip():
         ctx.accumulated_usage["_best_effort_extracted"] = True
         if limit_ctx is not None:
-            return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback")
+            return no_call_answer(limit_ctx, ctx.llm_trace, latched, "budget_exhausted", source="budget_latched_fallback", fresh=True)
         return latched, ctx.accumulated_usage, ctx.llm_trace
-    if candidate_seen is not None and limit_ctx is not None:
+    from ouroboros.delivery_seal import words_overtook
+
+    if candidate_seen is not None and not words_overtook(ctx.tools._ctx, candidate_seen):
         return no_call_answer(limit_ctx, ctx.llm_trace, candidate_seen.full_text, "budget_exhausted",
                               source="budget_stale_candidate_preserved")
     message = (

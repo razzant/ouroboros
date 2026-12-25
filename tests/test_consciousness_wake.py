@@ -509,15 +509,21 @@ def test_a_lost_knowledge_journal_is_named_once_and_later_writes_are_seen(tmp_pa
     assert len(later.events) == 1 and returned.revision in later.full_text() and not later.gaps
 
 
-def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines(tmp_path):
+def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines(tmp_path, monkeypatch):
     from ouroboros import knowledge, knowledge_versions
 
     scopes = ("global", "project:fixture-idle", "project:fixture-working")
     targets = [knowledge.resolve_knowledge_address(tmp_path, "baseline", scope) for scope in scopes]
     notes = [knowledge.write_knowledge_note(target, f"# Before: {scope}\n").current
              for scope, target in zip(scopes, targets)]
-    idle = knowledge_versions.journal_path(targets[1])
-    idle.write_bytes(idle.read_bytes()[:-1])
+    idle, position = str(knowledge_versions.journal_path(targets[1])), knowledge_versions._journal_position
+
+    def unreadable(handle, offset):
+        if str(handle.name) == idle:
+            raise OSError("input/output error")
+        return position(handle, offset)
+
+    monkeypatch.setattr(knowledge_versions, "_journal_position", unreadable)
     first = _observe(tmp_path)
     assert first.events == () and len(first.gaps) == 1
     accepted, _task = _bind(tmp_path, first, "wake-partial-baseline")
@@ -530,6 +536,39 @@ def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines
     later = _observe(tmp_path, boundary=accepted)
     assert len(later.events) == 2 and all(note.revision in later.full_text() for note in changed)
     assert all(note.revision not in later.full_text() for note in notes)  # the other shelves did baseline
+
+
+@pytest.mark.parametrize("shortened", [False, True], ids=["the first wake", "after a shortening"])
+@pytest.mark.parametrize("block", [None, 7], ids=["one read", "many reads"])
+def test_old_writes_before_a_torn_row_are_not_news_at_the_next_wake(tmp_path, monkeypatch, shortened, block):
+    """A baseline over a journal whose last row is torn stands at the end of its last whole row: the gap is named, and the
+    next wake reports what was written after it, never the history before it."""
+    from ouroboros import knowledge, knowledge_versions
+
+    if block:
+        monkeypatch.setattr(knowledge_versions, "_TAIL_BLOCK", block)
+    scope = "project:fixture-torn"
+    target = knowledge.resolve_knowledge_address(tmp_path, "torn", scope)
+    note, old = None, []
+    for text in ("# One\n", "# Two\n", "# Three\n"):
+        note = knowledge.write_knowledge_note(target, text, expected_revision=note.revision if note else None).current
+        old.append(note.revision)
+    journal = knowledge_versions.journal_path(target)
+    rows = journal.read_bytes().splitlines(keepends=True)
+    accepted = _bind(tmp_path, _observe(tmp_path), "wake-before")[0] if shortened else None
+    whole = len(b"".join(rows[:2]))
+    journal.write_bytes(b"".join(rows[:2]) + rows[2][:-9])
+
+    observed = _observe(tmp_path, boundary=accepted)
+    assert observed.events == () and observed.boundary["knowledge"][scope]["offset"] == whole
+    assert any(f"bytes {whole}..{journal.stat().st_size}" in gap and "incomplete row pending" in gap for gap in observed.gaps)
+    assert len(observed.gaps) == 1 + shortened
+    committed, _task = _bind(tmp_path, observed, "wake-torn")
+    assert _observe(tmp_path, boundary=committed).events == ()
+    fresh = knowledge.write_knowledge_note(target, "# Four\n", expected_revision=note.revision).current
+    later = _observe(tmp_path, boundary=committed)
+    assert len(later.events) == 1 and fresh.revision in later.full_text()
+    assert not any(revision in later.full_text() for revision in old)
 
 
 def test_every_event_of_the_window_is_observed_without_a_count_cut(tmp_path):
@@ -2738,9 +2777,24 @@ def test_a_project_task_is_an_observed_event_not_a_wake_cause(tmp_path):
     _result(tmp_path, "card-task", ts=since - 100, status="running",
             quizzes={"q1": {"state": "expired_terminal", "asked_at": _iso(since - 50),
                               "question": "Should the audit continue?"}})
+    # Works that share one opening are told apart by the names their cards show: for a run whose name is only its closing
+    # sentence, which the line says anyway, that is what the host calls it.
+    opening = "Work order of the same series, with the same long preamble. " * 4
+    _write(tmp_path, "named", status="completed", ts=_iso(since + 11), updated_at=_iso(since + 11), description=opening,
+           title="Check the backups", suggested_name="Check the backups")
+    _write(tmp_path, "coined", status="completed", ts=_iso(since + 12), updated_at=_iso(since + 12), description=opening,
+           suggested_name="Read the invoices", model_coined_name="Read the invoices")
+    _write(tmp_path, "unnamed", status="completed", ts=_iso(since + 13), updated_at=_iso(since + 13), description=opening,
+           schedule_name="Nightly backups", suggested_name="All three restore.",
+           wake_summary="All three restore. The oldest is from 3 December.")
     observation = _observe(tmp_path, since=since)
     assert observation.trigger == "- wake cause: the scheduled wake time; events never move it, they are listed as observed"
     assert any("finished" in line and "audit completed" in line for line in _lines(observation))
+    for task_id, name in (("named", "Check the backups"), ("coined", "Read the invoices")):
+        [line] = [line for line in _lines(observation) if f"task {task_id} " in line]
+        assert f": {name}" in line and "same long preamble" not in line, line
+    [line] = [line for line in _lines(observation) if "task unnamed " in line]
+    assert ": Nightly backups: All three restore. The oldest" in line, line
     card = observation.outstanding[0]
     assert card.startswith("- owner card q1 on task card-task: Unanswered · task finished")
     text = observation.full_text()
@@ -2791,7 +2845,7 @@ def test_render_substitutes_every_placeholder_and_keeps_every_event(tmp_path, mo
         events=_observe(tmp_path / "empty", since=T0 + 1).full_text())
     assert "no wake since this process started" in quiet and "wake cause: the scheduled wake time" in quiet
     assert "unavailable tools: none" in quiet and "allowance known spend (last 24 h): unknown / 0.00 USD" in quiet
-    assert "Also its own code, its settings and connecting new places." in quiet
+    assert "Also its own code, its settings and connecting new places, as far as the Access setting allows." in quiet
 
 
 def test_render_survives_a_missing_template_and_an_unreadable_task_store(tmp_path):

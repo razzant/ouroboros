@@ -927,13 +927,14 @@ def _perform_supervisor_restart(server,
     if not ok:
         handoff.resume_inline()
         release_agent_restart(str(_AGENT_RESTART.get("request_id") or ""), "restart_refused")
-        try:
-            from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
+        if evolution_restart:  # the campaign waits for its own restart; another work's says nothing of it
+            try:
+                from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
 
-            disable_evolution_projection()
-            pause_evolution_campaign(f"agent restart blocked to protect local changes: {msg}")
-        except Exception:
-            server.log.debug("Failed to pause evolution after blocked agent restart", exc_info=True)
+                disable_evolution_projection()
+                pause_evolution_campaign("restart_refused", msg)
+            except Exception:
+                server.log.debug("Failed to pause evolution after its blocked restart", exc_info=True)
         if st.get("owner_chat_id"):
             body, said = host_notice.phrase("restart_skipped", "Restart skipped: {message}", message=msg)
             ctx.send_with_budget(int(st["owner_chat_id"]), f"⚠️ {body}", role="system", system_type="restart_notice",

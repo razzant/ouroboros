@@ -351,6 +351,7 @@ def test_write_receipts_on_distinguish_future_wait_from_legacy_authorship(tmp_pa
     refused = json.loads(followup._manage_schedules(owner, action="restore", schedule_id=sid, reason="old claim",
                                                    expected_hold_id="not-an-observed-hold"))
     assert not refused["ok"] and refused["status"] == "hold_not_observed" and "note" not in refused
+    assert "this schedule has no hold" in refused["detail"]
     assert refused["schedule"].get("requires_consciousness", False) is (not notify)
 
 

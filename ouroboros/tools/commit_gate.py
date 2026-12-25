@@ -1020,7 +1020,7 @@ def bind_commit_wake(ctx: ToolContext, wake_on: Any, panel: Any) -> None:
         bind_panel(ctx, panel)
 
 
-_AUTHOR_CHOICE = ("When revising, weigh the cost of guarantees you added against the goal. Test options are per call: "
+_AUTHOR_CHOICE = ("When revising, weigh the cost of guarantees you added against the goal. Omitted paths commit the reviewed paths alone; to land another file too, name every path in paths. Test options are per call: "
                   "on author continuation, omitting skip_tests keeps normal pre- and post-commit tests in scope. See "
                   "tests_exhibit.author_request for original choices. test_reason_at points into the review record. ")
 COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_reference and continue_seats to the same "

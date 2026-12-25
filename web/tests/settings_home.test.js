@@ -26,6 +26,7 @@ import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
 import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { KIMI } from '../modules/kimi_code_preset.js';
+import { HOPSCOTCH } from '../modules/hopscotch_preset.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
@@ -198,6 +199,13 @@ test('the Accounts summary counts membership keys separately', () => {
     assert.equal(connections([membership, { id: 'openai', configured: true }]), '1 API key, 1 membership key');
 });
 
+test('search finds the Hopscotch entry behind More providers and opens its page', () => {
+    for (const words of ['Hopscotch', 'Hopscotch key', 'More providers']) {
+        assert.deepEqual(searchSettings(words, searchEntries({ forms: [] })).filter((entry) => entry.id === 'door:hopscotch')
+            .map((hit) => [hit.to, hit.name, hit.where]), [[HOPSCOTCH.path, 'Hopscotch', 'Accounts and keys › More providers']], words);
+    }
+});
+
 test('search finds the one Kimi entry behind More providers by either plan’s words and opens its page', () => {
     const entries = searchEntries({ forms: [] });
     for (const words of ['Kimi', 'Kimi Code', 'membership key', 'Kimi Open Platform', 'PAYG', 'pay as you go', 'Moonshot', 'More providers']) {
@@ -253,6 +261,8 @@ test('a failed start is the card\'s first line: its cause beside it and Restart,
     const failed = { supervisor_ready: false, boot: { phase: 'failed', error: 'Supervisor init failed: queue RPC failed', steps: [] } };
     assert.deepEqual(needRows({ state: failed }), [{ kind: 'start', id: 'start', owner: true, action: 'Restart', run: 'restart',
         text: 'Ouroboros could not finish starting.', note: 'Supervisor init failed: queue RPC failed' }]);
+    const held = { ...failed.boot, error: 'The file is empty.\nExpecting value', steps: [{ name: 'settings', state: 'failed' }] };
+    assert.equal(needRows({ state: { ...failed, boot: held } })[0].note, 'The file is empty.', 'its owner\'s words, without the parser\'s');
     for (const state of [{ supervisor_ready: true, boot: failed.boot }, { supervisor_ready: false, boot: { phase: 'serving', steps: [] } }, null]) {
         assert.deepEqual(needRows({ state }), [], 'readiness outranks the phase, and a start that goes on is no need');
     }

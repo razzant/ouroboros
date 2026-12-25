@@ -35,7 +35,7 @@ from ouroboros.dialogue_read_budget import ReadBudget, within_bytes
 from ouroboros.dialogue_retry import append_progress, append_quietly  # noqa: F401 -- progress/best-effort writer API
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
-from ouroboros.store_capture import can_split_capture, capture
+from ouroboros.store_capture import capture, in_halves
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -688,8 +688,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = (), _placed: Optional[list] = None) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt; dispatch JSON marks them pending.
     A named Project notice replays only identical text, else ``ProjectNoticeConflict``. Other idempotent writes compare content by
-    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored,
-    and a named Stop or Wrap up receipt answers as stored across Restart's session change.
+    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt``, or a child's
+    without its ``terminal_origin``, answers as stored, a named Stop or Wrap up receipt also across Restart's session change.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -728,8 +728,9 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
                 )
             ):
                 aside += ("session_id",)
-            digest = source_row_id(_unstamped(row, *aside))
-            same = {digest, source_row_id(_unstamped(row, *aside, "task_attempt"))} if row.get("delivery_id") else {digest}
+            mark = ("terminal_origin",) if row.get("delegation_role") == "subagent" else ()
+            unsaid = {(), ("task_attempt",), mark, ("task_attempt", *mark)} if row.get("delivery_id") else {()}
+            same = {source_row_id(_unstamped(row, *aside, *keys)) for keys in unsaid}  # the stored row may lack them, not differ
             for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])):
@@ -795,7 +796,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
 
 def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
     """Revise a row's text atomically; keep its allocated span (mapped on export) and other facts, not the old words'
-    writer (``reply_attempt``). A thread held by reference stays so; the stored identity is the revised whole row's."""
+    writer: ``reply_attempt``, and on a child's delivered report ``terminal_origin`` (any other row's is its attempt's
+    ending). A thread held by reference stays so; the stored identity is the revised whole row's."""
     with transaction(root, write=True) as conn:
         existing = conn.execute(f"{_SELECT} WHERE stream=? AND seq=?", (stream, seq)).fetchone()
         if existing is None:
@@ -803,8 +805,8 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
         row = decode(body_text(existing))
         resolve = _parts(conn, thread_references(_thread(row))) if ROW_SHA_KEY in row else None
         if row.get("text") != text:
-            row["text"] = text
-            row.pop("reply_attempt", None)  # no recorded attempt wrote the revised words
+            mark = ("terminal_origin",) if row.get("delivery_id") and row.get("delegation_role") == "subagent" else ()
+            row = {**{key: value for key, value in row.items() if key not in ("reply_attempt", *mark)}, "text": text}
             if resolve is not None:
                 from ouroboros.chat_chain import source_row_id
 
@@ -1005,17 +1007,17 @@ def _records(pages: List[bytes]) -> Iterator[Dict[str, Any]]:
 
 
 def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[bytes]:
-    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter).
-    A page past SQLite's length limit is taken again in halves in the same read; one row past it fails the read."""
-    pages: List[bytes] = []
-    for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size)):
-        try:
-            pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk)))
-        except sqlite3.DataError as exc:
-            if len(chunk) == 1 or not can_split_capture(conn, exc):
-                raise  # the store types it: never an answer without that row, nor from a second snapshot
-            pages += _pages_at(conn, stream, chunk, (len(chunk) + 1) // 2)
-    return pages
+    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: ONE step per ``size`` coordinates (+1 parameter)."""
+    def take(chunk: List[int]) -> bytes:
+        return _page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk))
+
+    return [page for start in range(0, len(seqs), size) for page in in_halves(conn, take, seqs[start:start + size])]
+
+
+def range_pages(conn: sqlite3.Connection, stream: str, lower: int, upper: int) -> List[bytes]:
+    """The rows with ``lower <= seq < upper`` as ``_page`` captures of ``conn``'s read, for ``_records`` after it."""
+    return in_halves(conn, lambda span: _page(conn, "WHERE seq>=? AND seq<? AND stream=?",
+                                              (span.start, span.stop, stream)), range(lower, upper))
 
 
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:

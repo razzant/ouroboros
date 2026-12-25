@@ -40,10 +40,13 @@ from ouroboros.cancel_retry_lineage import (
     CancelIntentLineageIndeterminate as CancelIntentLineageIndeterminate,
     cancel_target_document as _cancel_target_document,
     discharged_retry_latch as _discharged_latch,
+    first_stop_ancestor,
     settled_retry_status,
+    strict_parent_reader,
     validated_retry_chain as _validated_retry_chain,
     validated_retry_root as _validated_retry_root,
 )
+from ouroboros.process_custody import current_custody_session_id
 from ouroboros.utils import append_jsonl, update_json_locked, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -67,6 +70,7 @@ CLAIM_STALE_SEC = 180.0
 
 INTENT_REQUESTED = "requested"
 INTENT_CLAIMED = "claimed"
+_CLAIM_KEYS = ("claim_owner", "claim_pid", "claim_session", "claimed_at")
 
 # Cancel SCOPE: a cascade intent must be re-fed as a cascade, not as a single
 # cancel — a watchdog replay of the root alone would leave descendants live.
@@ -642,60 +646,6 @@ def mark_finalize_control_drained(
     return bool(recorded)
 
 
-def mark_intent_scope(drive_root: Any, task_id: str, scope: str) -> bool:
-    """Widen an EXISTING intent's scope; never mints one. Returns whether it changed.
-
-    The ingress owns minting and scope (owner batch-4 1=A); a watchdog replay
-    reads the recorded shape before custody starts.
-
-    WIDEN-ONLY (GR2-1d): ``single`` → ``cascade`` is the one legal transition.
-    ``cascade`` → ``single`` is refused as a no-op plus a forensic row — a
-    narrowed record would make the watchdog replay the root alone while its
-    descendants kept running, exactly the shape the scope exists to prevent.
-
-    A corrupt projection raises ``CancelIntentProjectionCorrupt``; it cannot
-    certify there is no intent to widen.
-    """
-    try:
-        tid = _valid_task_id(task_id)
-    except ValueError:
-        return False
-    scope_text = str(scope or "").strip()
-    if not scope_text:
-        return False
-    changed: Dict[str, Any] = {}
-    narrowed: Dict[str, Any] = {}
-
-    def _mutate(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        changed.clear()
-        narrowed.clear()
-        intents = _load_intents(current, strict=True)
-        row = intents.get(tid)
-        if not isinstance(row, dict) or str(row.get("scope") or "") == scope_text:
-            return None
-        if str(row.get("scope") or "") == SCOPE_CASCADE:
-            narrowed.update(row)
-            return None
-        intents[tid] = {**row, "scope": scope_text}
-        changed.update(intents[tid])
-        return _encode_intents(intents)
-
-    try:
-        update_json_locked(_intents_path(drive_root), _mutate, strict_existing_dict=True)
-    except ValueError as exc:
-        raise _refuse_corrupt(drive_root, tid, "mark_intent_scope", exc) from exc
-    except Exception:
-        log.debug("cancel-intent scope update failed for %s", task_id, exc_info=True)
-        return False
-    if narrowed:
-        _record_press(drive_root, "scope_narrow_refused", tid, narrowed,
-                      scope=SCOPE_CASCADE, requested_scope=scope_text)
-        return False
-    if changed:
-        _record_press(drive_root, "scope_recorded", tid, changed, scope=scope_text)
-    return bool(changed)
-
-
 def active_intents(
     drive_root: Any, *, disclose_corruption: bool = False, strict: bool = False, include_close: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
@@ -886,9 +836,8 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
     ``claim_refused: True`` so the caller can restore custody and let the real
     owner — or the watchdog, once the claim is ABANDONED — finish.
 
-    An ABANDONED claim (its process is gone, or it aged past ``CLAIM_STALE_SEC``)
-    is taken over and the generation is bumped, which is exactly what makes the
-    old holder's late ``settle``/``release`` a no-op (see ``expected_generation``).
+    An ABANDONED claim is taken over and the generation is bumped, which is exactly what
+    makes the old holder's late ``settle``/``release`` a no-op (see ``expected_generation``).
     Returns None when no active intent exists, or when ``only_if`` rejects the
     current row in this same write: an exact parked Close takes no claim of an
     ordinary Stop that replaced it (``_close_replaced`` keeps its request id).
@@ -921,6 +870,7 @@ def claim_intent(drive_root: Any, task_id: str, *, owner: str,
         row["state"] = INTENT_CLAIMED
         row["claim_owner"] = str(owner or "")
         row["claim_pid"] = int(os.getpid())
+        row["claim_session"] = current_custody_session_id()
         row["claimed_at"] = utc_now_iso()
         row["generation"] = int(row.get("generation") or 0) + 1
         intents[tid] = row
@@ -1016,9 +966,8 @@ def release_claim(
         row = dict(row)
         row["state"] = INTENT_REQUESTED
         row["last_error"] = str(error or "")[:500]
-        row.pop("claim_owner", None)
-        row.pop("claim_pid", None)
-        row.pop("claimed_at", None)
+        for key in _CLAIM_KEYS:
+            row.pop(key, None)
         intents[tid] = row
         released.update(row)
         return _encode_intents(intents)
@@ -1093,9 +1042,8 @@ def settle_intent(
                 released = dict(row)
                 released["state"] = INTENT_REQUESTED
                 released["last_error"] = "cascade settle deferred to postcondition"
-                released.pop("claim_owner", None)
-                released.pop("claim_pid", None)
-                released.pop("claimed_at", None)
+                for key in _CLAIM_KEYS:
+                    released.pop(key, None)
                 intents[tid] = released
                 cascade_deferred["_claim_released"] = True
                 return _encode_intents(intents)
@@ -1203,21 +1151,25 @@ def claim_is_stale(intent: Dict[str, Any], *, now: Optional[float] = None) -> bo
     return (current - claimed_ts) > CLAIM_STALE_SEC
 
 
+def claim_is_ours(intent: Dict[str, Any]) -> bool:
+    """This very server made the claim. Its PID alone does not say so: a container's next server is PID 1 again."""
+    return (intent.get("claim_pid"), intent.get("claim_session")) == (os.getpid(), current_custody_session_id())
+
+
 def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -> bool:
     """Whether a claimed intent has no live owner left.
 
-    ABANDONED (GR3-2) means the claimant pid is provably DEAD, or the claim is
-    age-stale while liveness is UNKNOWN (pid missing/unparseable, or the probe
-    raised). A claimant the probe just proved ALIVE is NEVER abandoned — age
-    alone must not let a second custody steal a live claim and double-settle;
-    the live owner settles or releases, and a genuinely wedged live claimant is
-    the fenced write's problem, not the watchdog's. A demonstrably dead
-    claimant is taken over immediately (waiting out ``CLAIM_STALE_SEC`` would
-    keep a worker slot marked ``reaping`` — skipped by assignment and by the
-    crash detector — for three minutes).
+    ABANDONED (GR3-2) means another server generation made the claim (one server at a time holds a data
+    folder, so that one is gone, whoever bears its pid now), or the claimant pid is provably DEAD, or the
+    claim is age-stale while liveness is UNKNOWN (pid missing/unparseable, or the probe raised). A claimant
+    proved ALIVE is otherwise NEVER abandoned: age alone must not let a second custody steal a live claim
+    and double-settle. A dead one is taken over at once, or its worker slot stays ``reaping``, given no
+    work, for ``CLAIM_STALE_SEC``.
     """
     if not isinstance(intent, dict) or intent.get("state") != INTENT_CLAIMED:
         return False
+    if intent.get("claim_session") != current_custody_session_id():
+        return True
     try:
         pid = int(intent.get("claim_pid") or 0)
     except (TypeError, ValueError):
@@ -1230,22 +1182,18 @@ def claim_is_abandoned(intent: Dict[str, Any], *, now: Optional[float] = None) -
         except Exception:
             log.debug("claim owner liveness probe failed", exc_info=True)
         else:
-            if not alive:
-                return True
-            return False  # probed alive: never abandoned, regardless of age
+            return not alive  # probed alive: never abandoned, regardless of age
     return claim_is_stale(intent, now=now)
 
 
 def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> bool:
-    """Whether OUR fenced claim (pid + request_id + generation) still owns the intent.
+    """Whether OUR fenced claim (``claim_is_ours`` + request_id + generation) still owns the intent.
 
-    The minimal write-fence (GR3-2): cancellation custody re-checks this
-    immediately BEFORE the durable terminal write — after the kill/join window,
-    where a stale-takeover could have re-claimed. A lost claim aborts the
-    publication (the caller restores custody and returns ``failed``); this is
-    deliberately NOT a renewable-lease subsystem. Fail-CLOSED: an unreadable
-    projection cannot prove ownership. A claim-less custody (legacy/no-intent
-    path) passes trivially — capture under the queue lock is its exclusion.
+    The minimal write-fence (GR3-2), deliberately no renewable lease: cancellation custody re-checks this
+    immediately BEFORE the durable terminal write, after the kill/join window, where a stale-takeover could
+    have re-claimed. A lost claim aborts the publication (the caller restores custody and returns ``failed``).
+    Fail-CLOSED: an unreadable projection cannot prove ownership. A claim-less custody (legacy/no-intent
+    path) passes trivially: capture under the queue lock is its exclusion.
     """
     if not isinstance(claim, dict) or not claim.get("request_id"):
         return True
@@ -1257,7 +1205,7 @@ def claim_still_owned(drive_root: Any, task_id: str, claim: Dict[str, Any]) -> b
             row.get("state") == INTENT_CLAIMED
             and str(row.get("request_id") or "") == str(claim.get("request_id") or "")
             and int(row.get("generation") or 0) == int(claim.get("generation") or 0)
-            and int(row.get("claim_pid") or 0) == int(os.getpid())
+            and claim_is_ours(row)
         )
     except Exception:
         log.debug("claim ownership re-check failed for %s", task_id, exc_info=True)
@@ -1337,7 +1285,7 @@ def claimed_cascade(root, txn, tid, claim):
     exact = intents.get(tid) or {}
     latch = claim["cascade_latch"]
     if (exact.get("cascade_latch") != latch or exact.get("scope") != SCOPE_SINGLE
-            or conditional_park_close(exact) or exact.get("claim_pid") != os.getpid()
+            or conditional_park_close(exact) or not claim_is_ours(exact)
             or exact.get("state") != INTENT_CLAIMED or exact.get("task_id") != tid
             or any(exact.get(k) != claim.get(k) for k in ("request_id", "generation"))):
         raise CancelIntentLineageIndeterminate(f"cascade retry lost its exact claim: {tid}")
@@ -1564,9 +1512,9 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
     """An owner Stop with no wrap-up governs ``task_id`` now: its own pending cancel (``cancel_pending``) that
     ``resolve_owner_stop_intent`` finds no graceful intent for. With ``tree_root_id`` also an immediate cascade over
     an ancestor (a graceful cascade or a single Stop does not govern a member): the tree root first, then the
-    host-written parent chain, one strict row read per hop, read only while such a cascade is open for another
-    task. Unknown authority is never "no Stop": an unreadable projection or intent row, an absent, unbindable or
-    cyclic lineage link, or a contended store raises."""
+    host-written parent chain, one strict row read per hop, read only while another intent could govern.
+    Unknown cascade authority is never "no Stop": an unreadable projection or relevant intent row, an absent,
+    unbindable or cyclic lineage link, or a contended store raises."""
     if immediate_stop(drive_root, task_id) is not None:
         return True
     if not tree_root_id:
@@ -1575,26 +1523,21 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
 
 
 def _ancestor_immediate_stop(drive_root, task_id, tree_root_id, intents, unseen):
+    return ancestor_stop_pending(task_id, tree_root_id, intents, unseen, strict_parent_reader(drive_root))
+
+
+def ancestor_stop_pending(task_id: str, tree_root_id: str, intents: dict[str, dict[str, Any]],
+                          unseen: list[str] | None, parent_of: Callable[[str], str], *, wrap_up: bool = False) -> bool:
+    """Resolve a covering Stop from one intent projection and a strict parent reader; ``wrap_up``: a graceful one too."""
     if unseen is None or task_id in unseen:
         raise CancelIntentProjectionCorrupt(f"the cancel intent of {task_id} is unreadable")
-    governing = {tid for tid, row in intents.items()
-                 if str(row.get("scope") or "") == SCOPE_CASCADE and stop_policy(row) != STOP_POLICY_FINALIZE}
-    if not (governing | set(unseen)) - {task_id}:
+    candidates = {tid for tid, row in intents.items()
+                  if tid != task_id and str(row.get("scope") or "") == SCOPE_CASCADE
+                  and (wrap_up or stop_policy(row) != STOP_POLICY_FINALIZE)}
+    candidates.update(unseen)
+    if not candidates:
         return False
-    from ouroboros.task_results import load_task_result
-
-    ancestor, current, seen = tree_root_id if tree_root_id != task_id else "", task_id, {task_id}
-    while True:
-        if ancestor in unseen:
-            raise CancelIntentProjectionCorrupt(f"the cancel intent of {ancestor}, above {task_id}, is unreadable")
-        if ancestor in governing:
-            return True
-        row = load_task_result(drive_root, current, strict=True)
-        if row is None:
-            raise CancelIntentLineageIndeterminate(f"the lineage row of {current} is absent")
-        ancestor = current = str(row.get("parent_task_id") or "").strip()
-        if not ancestor or ancestor == tree_root_id:
-            return False
-        if ancestor in seen:
-            raise CancelIntentLineageIndeterminate(f"the parent chain of {task_id} returns to {ancestor}")
-        seen.add(ancestor)
+    ancestor = first_stop_ancestor(task_id, tree_root_id, candidates, parent_of)
+    if ancestor is not None and ancestor in unseen:
+        raise CancelIntentProjectionCorrupt(f"the cancel intent of {ancestor}, above {task_id}, is unreadable")
+    return ancestor is not None

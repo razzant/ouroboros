@@ -92,7 +92,7 @@ def comparison_fields(target, messages, tools, reply, parameters, *, counts=None
                     reply, limit(), target, routing, input_counts=counted, endpoint_offer=offer)) if reply else None)
 
 
-def dispatch_tariff_reader(target, payload):
+def dispatch_tariff(target, payload):
     """The one endpoint lookup already owed by a raised, explicitly tiered Chat reservation. Others stay cache-only here."""
     from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
     from ouroboros.usage_accounting import current_physical_attempt_context
@@ -110,7 +110,7 @@ def dispatch_tariff_reader(target, payload):
             or not openrouter_endpoint_slug(model) or carries_add_on_charge(payload) or carries_nontext_output(payload)):
         return None
 
-    return functools.partial(_read_endpoint_catalog, model, allow_live_fetch=True)
+    return _read_endpoint_catalog(model, allow_live_fetch=True)
 
 
 def reply_offer(endpoints: Mapping[str, Any], need: int, reply: int, *,

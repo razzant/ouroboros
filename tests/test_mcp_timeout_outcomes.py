@@ -12,7 +12,6 @@ import pytest
 
 from ouroboros import mcp_client
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.tools.tool_result import TOOL_CODE_SPECS
 
 
 @pytest.fixture
@@ -39,7 +38,7 @@ def _assert_unknown(text):
     assert "side effects may already have happened" in text
     assert "remote cancellation is not confirmed" in text
     assert "server-specific status/read" in text
-    assert "before retrying" in text
+    assert "to reconcile the operation before retrying" in text
 
 
 def _trace(result):
@@ -129,7 +128,6 @@ def test_timeout_disclosure_survives_registry_and_status_read(
                 {"tool_result_meta": {**result.meta, "backend_settled": False}},
             ):
                 assert not _prior_tool_allows_quota_continue({**trace, **mismatch}), mismatch
-    assert "reconcile" in TOOL_CODE_SPECS["MCP_TIMEOUT"].recovery
     expected = ["op-667"] if timeout_phase == "after_effect" else []
     assert effects == expected
     assert len(calls) == len(expected)  # No implicit replay after timeout.
@@ -141,6 +139,28 @@ def test_timeout_disclosure_survives_registry_and_status_read(
     assert calls[-1] == ("status", args)
     assert effects == expected
     assert closed_sessions == [True, False] and closed_transports == [True, True]
+
+
+def test_a_server_that_is_down_is_no_alarm_about_what_the_call_may_have_done(monkeypatch, registry):
+    """The connection fails before the call is handed over: the facts say so and nothing warns of an effect."""
+    @asynccontextmanager
+    async def refused(_cfg):
+        raise ConnectionError("All connection attempts failed")
+        yield
+
+    async def list_tools(_cfg, _timeout):
+        return [{"name": "apply", "input_schema": {}}]
+
+    monkeypatch.setattr(mcp_client, "_MCP_SDK_AVAILABLE", True)
+    monkeypatch.setattr(mcp_client, "_transport_factory", refused)
+    manager = _configure({"url": "https://controlled.invalid/mcp"}, monkeypatch)
+    manager._async_list_tools = list_tools
+    assert manager.refresh_server("controlled")["ok"]
+    result = registry.execute_result("mcp_controlled__apply", {})
+    assert (result.status, result.code, result.meta["mcp_call_not_sent"]) == ("error", "MCP_ERROR", True)
+    assert result.meta["operation_outcome"] == "completed_no_effect"
+    assert "All connection attempts failed" in result.text and "outcome is unknown" not in result.text
+    assert result.producer_text is None and not result.host_annotations, "the host added nothing"
 
 
 @pytest.mark.parametrize(("closing", "joined", "answered", "not_sent"), [

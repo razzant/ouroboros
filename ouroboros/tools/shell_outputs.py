@@ -27,6 +27,7 @@ from ouroboros.artifacts import (
     stream_artifact_file,
 )
 from ouroboros.artifact_directories import current_directory_capture, iter_artifact_entries
+from ouroboros.previous_versions import remember_landed
 from ouroboros.runtime_mode_policy import (
     is_protected_runtime_path,
 )
@@ -49,6 +50,7 @@ from ouroboros.tool_access import (
     resource_root_path,
     user_files_path_block_reason,
 )
+from ouroboros.tool_access_user_files import opened_from_chat
 from ouroboros.utils import normalized_path_text, safe_relpath, sanitize_tool_result_for_log
 from ouroboros.workspace_executor import BackendPathNoMatch, executor_ref_from_ctx
 from ouroboros.workspace_executor import map_backend_path_lexical as executor_map_backend_path_lexical
@@ -119,7 +121,7 @@ def _protected_output_source_reason(
 
     try:
         drive = pathlib.Path(getattr(ctx, "drive_root")).resolve(strict=False)
-        if path_is_relative_to(source, drive):
+        if path_is_relative_to(source, drive) and not opened_from_chat(ctx, source):
             if (
                 binding is not None
                 and binding.root == "skill_payload"
@@ -427,24 +429,33 @@ def _snapshot_declared_outputs(
     changed_paths: set[str] | None = None,
     binding: ResolvedResourceBinding | None = None,
     output_context: DockerOutputContext | None = None,
+    unread: List[str] | None = None,
 ) -> Dict[str, tuple[bool, int, str]]:
+    """What each declared output holds before the run. With ``unread`` one that cannot be read is told there and costs
+    the others nothing; without it the first such failure raises."""
     snapshots: Dict[str, tuple[bool, int, str]] = {}
     for raw_item in outputs or []:
         resolved = output_context.paths.get(str(raw_item).strip()) if output_context else None
-        # The static view, as the pre-launch refusal: a tracked file is judged
-        # changed or unchanged only after the run, so it keeps its baseline.
-        source, block_reason = _resolve_declared_output(
-            ctx,
-            str(raw_item or ""),
-            work_dir,
-            cwd_root=cwd_root,
-            changed_paths=changed_paths,
-            binding=binding,
-            judge_changes=False,
-            resolved_output=resolved,
-        )
-        if source is not None and not block_reason:
-            snapshots[str(source)] = _fingerprint_output(source, strict=True, resolved_output=resolved)
+        try:
+            # The static view, as the pre-launch refusal: a tracked file is judged
+            # changed or unchanged only after the run, so it keeps its baseline.
+            source, block_reason = _resolve_declared_output(
+                ctx,
+                str(raw_item or ""),
+                work_dir,
+                cwd_root=cwd_root,
+                changed_paths=changed_paths,
+                binding=binding,
+                judge_changes=False,
+                resolved_output=resolved,
+            )
+            if source is not None and not block_reason:
+                snapshots[str(source)] = _fingerprint_output(source, strict=True, resolved_output=resolved)
+        except Exception as exc:
+            if unread is None:
+                raise
+            named = "" if getattr(exc, "filename", None) else f" ({raw_item})"
+            unread.append(f"{type(exc).__name__}: {exc}{named}")
     return snapshots
 
 
@@ -457,22 +468,26 @@ def _declared_output_baseline(
     binding: ResolvedResourceBinding | None = None,
     output_context: DockerOutputContext | None = None,
 ) -> tuple[Dict[str, tuple[bool, int, str]], str]:
-    """``(baseline, problem)``: a baseline that could not be taken is said before launch.
+    """``(baseline, problem)``: a baseline that could not be taken is said before launch, of one output as of all;
+    the outputs that could be read keep theirs.
 
     Without it registration cannot tell an unchanged existing output from a new one,
     so the problem also rides in the result; no baseline evidence is invented."""
+    unread: List[str] = []
+    baseline: Dict[str, tuple[bool, int, str]] = {}
     try:
-        return _snapshot_declared_outputs(
+        baseline = _snapshot_declared_outputs(
             ctx, outputs, work_dir, cwd_root=cwd_root, changed_paths=changed_paths, binding=binding,
-            output_context=output_context,
-        ), ""
+            output_context=output_context, unread=unread,
+        )
     except Exception as exc:  # noqa: BLE001 — disclosed, never a clean empty baseline
-        problem = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}")[:500]
-    if getattr(ctx, "emit_progress_fn", None):
+        unread.append(f"{type(exc).__name__}: {exc}")
+    problem = "; ".join(sanitize_tool_result_for_log(reason)[:500] for reason in unread)
+    if problem and getattr(ctx, "emit_progress_fn", None):
         # The owner's row states the fact; the exception text rides in the result only.
         ctx.emit_progress_fn("⚠️ Output baseline unavailable: an existing output may be registered "
                              "without proof that this run changed it; details in the tool result.")
-    return {}, problem
+    return baseline, problem
 
 
 def _scan_directory_output_members(
@@ -588,19 +603,20 @@ def _register_process_outputs(
     Optional ``facts`` receives ``captured_as_found`` when the call registered records, no output failed, and every
     record holds the bytes of a file this command found and left unchanged, its stored copy's digest included. A
     directory's stat baseline proves no bytes, and a file already in this task's artifact store (where the host keeps
-    downloads and saved results) is never found."""
+    downloads and saved results) is never found. ``outputs_saved`` names, by its place in ``outputs``, each one that is
+    now a file of the result, beside a missing one too."""
 
     if not outputs:
         return "", False, False
     notes: list[str] = []
     failed = False
     registered = False  # at least one canonical artifact record was actually created or repaired
+    reports = [] if reports is None else reports
     fresh = False  # a registered record holds bytes this command produced or changed, or bytes no digest pins
     for raw_item in outputs:
         text = str(raw_item or "").strip()
         report = {"requested": text, "status": "failed", "records": []}
-        if reports is not None:
-            reports.append(report)
+        reports.append(report)
         try:
             previous = output_context.paths.get(text) if output_context else None
             resolved = resolve_docker_output(output_context.executor, previous.requested, must_exist=True) if previous else None
@@ -634,8 +650,9 @@ def _register_process_outputs(
             continue
         before = (before_outputs or {}).get(str(source), (False, -1, ""))
         after = _fingerprint_output(source, resolved_output=resolved)
-        if changed_only and (str(source) not in (before_outputs or {}) or before == after):
-            notes.append(f"{'unchanged by' if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
+        if changed_only and (str(source) not in (before_outputs or {}) or before == after or not after[0]):
+            known = "unchanged by" if after[0] else "could not be read after"
+            notes.append(f"{known if str(source) in (before_outputs or {}) else 'no pre-run state for'} "
                          f"the failed command, not registered: {text}")
             continue
         # Present-but-unchanged is NOT a failure (a deterministic re-run, or a command that re-verifies
@@ -646,6 +663,8 @@ def _register_process_outputs(
         # a blocking failure.
         unchanged = before[0] and before == after
         if source.is_file():
+            if str(source) in (before_outputs or {}) and not unchanged:
+                remember_landed(ctx, source, after[2])  # this work's own version from here on
             capture = _current_file_capture(ctx, source, after) if unchanged else None
             if capture:
                 report.update(status="saved", records=[capture])
@@ -733,8 +752,10 @@ def _register_process_outputs(
             failed = True
     if not notes:
         return "", False, False
-    if facts is not None and registered and not fresh and not failed:
-        facts["captured_as_found"] = True
+    if facts is not None:
+        facts["outputs_saved"] = [at for at, report in enumerate(reports) if report["records"]]
+        if registered and not fresh and not failed:
+            facts["captured_as_found"] = True
     # Only canonical registration gets ARTIFACT_OUTPUTS; cosmetic unchanged-output
     # notes use ARTIFACT_OUTPUT_NOTE and cannot forge artifact_registered recovery.
     if failed:

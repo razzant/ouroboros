@@ -690,17 +690,17 @@ def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]],
 # builds a page from display views and from full documents and requires the same page.
 DISPLAY_DROPPED: Tuple[str, ...] = (
     "trace_refs", "review_evidence", "artifacts", "result", "trace_summary", "governing_owner_words",
-    "governing_schedule_text", "work_order_room_words", "park_task", "swarm_receipt", "promotion_intent", "held_owner_messages",
-    "_update_quiz_post_answer",
+    "governing_schedule_text", "work_order_room_words", "work_order_room_gaps", "park_task", "swarm_receipt",
+    "promotion_intent", "held_owner_messages", "_update_quiz_post_answer", "governing_owner_words_gaps",
     "verification_ledger", "plan_review_state", "acceptance_debt", "mutation_evidence", "context",
     "continuation_narrative", "origin_message_text", "owner_mailbox", "subagent_availability", "plan_record",
     "review_status", "schedule_admission", "task_acceptance_review_accounting", "review_thread_releases",
     "delegated_result_taken", "payload_release", "read_spans", "admitted_opening_ref",  # the wake reads it whole
     *(f"metadata.{key}" for key in (
-        "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "routing_contract",
-        "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
+        "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "work_order_room_gaps",
+        "routing_contract", "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
         "project_last_task_result", "current_chat", "workspace_preflight", "workspace_copy", "late_answer",
-        "governing_schedule_text")),
+        "governing_schedule_text", "governing_owner_words_gaps")),
 )
 DISPLAY_KEPT: Dict[str, Tuple[str, ...]] = {
     "artifact_bundle": ("status",), "task_contract": ("deadline_at", "capability_ceiling"),

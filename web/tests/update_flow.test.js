@@ -12,8 +12,12 @@ import {
     restartStatusCanSettle,
     statusReadFailed,
 } from '../modules/updates.js';
+import { sayUnsavedCheck } from '../modules/update_announcement.js';
+import { unsavedRequestWords, updateOverReview } from '../modules/update_letter_view.js';
 import { hostLivePage, settingsShows } from '../modules/live_pages.js';
+import { openAddSourceDialog } from '../modules/skill_dialogs.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 
 test('update failure renders the rollback stash disclosure without losing diagnostics', () => {
@@ -189,6 +193,120 @@ test('the panel says a refused stop once, and a refused Restore names its blocke
     assert.equal(toasts().length, 1, 'no timer takes it away');
 });
 
+// The panel's three questions each read first: the update's plan, or the effect on connected computers. A form opened during
+// that read holds what is being typed, and a question mounted now would close it: the older press asks and sends nothing.
+// A field of the page typed in meanwhile takes no turn: the question opens on Cancel, where the next key confirms nothing.
+const LATE_QUESTIONS = {
+    Update: ['/api/update/preflight', (mount) => mount.querySelector('#btn-update-primary')],
+    Replace: ['/api/update/preflight', (mount) => mount.querySelector('#btn-update-replace')],
+    Restore: [`/api/update/remote-impact?target=${'a'.repeat(40)}&engine=1`, (mount) => mount.querySelector('.updates-restore-row').querySelector('button')],
+};
+for (const [name, [read, button]] of Object.entries(LATE_QUESTIONS)) {
+    test(`a late ${name} leaves a form opened after its press as it is typed and sends nothing, and the panel is at rest again; over a field of the page it asks on Cancel`, async (t) => {
+        const { mount, ws, window, document, routes, calls, toasts } = setup(t);
+        const reply = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+        const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+        routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+        routes.set('/api/update/status', reply({ managed: true, update_channel: 'stable', available: true, check_ok: true, safe_to_apply: true,
+            behind: 1, latest_version: '2.0', checked_at: '2026-12-07T00:00:00Z' }));
+        routes.set('/api/git/log', reply({ commits: [{ sha: 'a'.repeat(40), short_sha: 'aaaaaaaaaa', message: 'Earlier' }], tags: [] }));
+        let answer;
+        routes.set(read, () => new Promise((resolve) => { answer = resolve; }));
+        initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+        window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+        await settle();
+        const controls = () => ['#btn-update-primary', '#btn-update-replace'].map((id) => mount.querySelector(id)).map((node) => [node.textContent, node.disabled]);
+        const rest = [['Update to 2.0', false], ['Replace with the official version', false]];
+        assert.deepEqual(controls(), rest);
+        const pressed = button(mount).fire('click');
+        await settle();
+        assert.equal(typeof answer, 'function', 'the press reads before it asks');
+        const added = openAddSourceDialog({ api: {} });
+        const form = document.body.querySelector('[role="dialog"]'), revision = form.querySelector('[data-source-revision]');
+        revision.value = 'release/2.0';
+        revision.focus();
+        const facts = reply({ supported: true, merge_plan: { available: true, kind: 'clean', base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40), local_dirty_count: 0 } });
+        answer(facts);
+        await settle();
+        assert.deepEqual([document.body.querySelector('[role="dialog"]') === form, revision.value, document.activeElement === revision], [true, 'release/2.0', true]);
+        await pressed;
+        assert.deepEqual([controls(), toasts()], [rest, []]);
+        await form.parentElement.fire('click', { target: form.querySelector('[data-dialog-cancel]') });
+        assert.equal(await added, null);
+
+        button(mount).fire('click');
+        await settle();
+        document.body.appendChild(document.createElement('textarea')).focus();
+        answer(facts);
+        await settle();
+        const question = document.body.querySelector('[role="dialog"]'), cancel = question.querySelector('[data-confirm-cancel]');
+        assert.equal(document.activeElement === cancel, true);
+        await question.parentElement.fire('click', { target: cancel });
+        await settle();
+        assert.deepEqual(calls.filter((url) => ['/api/update/apply', '/api/git/rollback'].includes(url)), []);
+    });
+}
+
+test('a commit, a computer, a task and an error on Updates never reach the translator; the words around them do', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { mount, ws, window, document, routes, toasts } = setup(t);
+    const page = overlayPage(t, { doc: document, entries: { 'Your local commits are kept on branch {branch}.': { text: 'Твои коммиты лежат в ветке {branch}.' },
+        'Update available': { text: 'Есть обновление' }, 'Merged over a review FAIL.': { text: 'Влито поверх отказа ревью.' } } });
+    const reply = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
+    const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const sha = 'c'.repeat(40);
+    routes.set('/api/settings', reply({ OUROBOROS_UPDATE_CHANNEL: 'stable' }));
+    let progress = { operation_id: 'op-1', active: false, current_generation: false, outcome: 'not_applied',
+        result: 'failed', reason: 'gate_refused', error: 'Quill holds the lock.', keep_branch: 'quill/keep', concluded_by: 'executor' };
+    routes.set('/api/update/status', () => reply({ managed: true, update_channel: 'stable', check_ok: true, available: true, safe_to_apply: true,
+        official_repo_url: 'https://github.com/quill/fork', current_version: '7.14.0', latest_version: '7.15.0', current_short_sha: 'quillc0de',
+        latest_message: 'Settings', local_changes: 'present', local_changes_base: 'quillba5e', warnings: ['odd_state: Quill is away'],
+        update_tx: { active: false }, update_progress: progress,
+        letter: { state: 'none', text: '', error_text: 'Quill: 503', request: { task_id: 'quill-81c2', status: 'running' } } }));
+    routes.set('/api/git/log', reply({ branch: 'quill/main', sha: 'quillc0de', commits: [{ sha, short_sha: 'cccccccccc', message: 'Settings' }], tags: [] }));
+    routes.set(`/api/update/remote-impact?target=${sha}&engine=1`, reply({ supported: false, lines: ['quill-mac: running sessions stop'],
+        engine: { lines: ['Claudexor 6.6.4 is serving now.'] } }));
+    routes.set('/api/git/rollback', reply({ status: 'ok', message: 'Moved to quill/main' }));
+    initUpdates({ mount, ws, state: { activePage: 'dashboard', dashboardActiveSubtab: 'updates' } });
+    window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    await settle();
+    page.read(mount);
+    const says = (id) => mount.querySelector(id).textContent;
+    assert.match(says('#updates-attempt-text'), /^Quill holds the lock\. Твои коммиты лежат в ветке quill\/keep\.$/);
+    assert.match(says('#updates-hint'), /Warning: odd_state: Quill is away/);
+    assert.match(says('#updates-letter-note'), /\(task quill-81c2\)/);
+    const row = mount.querySelector('.updates-restore-row'), message = row.querySelector('.updates-restore-msg');
+    assert.deepEqual([message.textContent, message.getAttribute('title')], ['Settings', 'Settings'], 'a commit may be called Settings');
+    const pressed = row.querySelector('button').fire('click');
+    await settle();
+    const dialog = document.body.querySelector('[role="dialog"]');
+    page.read(document.body);
+    assert.match(dialog.querySelector('[data-confirm-body]').textContent, /Go back to cccccccccc\?[\s\S]*Connected computers after this change\nquill-mac: running sessions stop/);
+    await dialog.parentElement.fire('click', { target: dialog.querySelector('[data-confirm-ok]') });
+    await pressed;
+    await settle();
+    page.read(document.body);
+    assert.equal(toasts()[0], 'Rollback successful: Moved to quill/main. Server is restarting...');
+    // An attempt of this very server that ended on an error: the hint is that error, as its author wrote it.
+    const owed = updateVerdict({ update_progress: { ...progress, current_generation: true, restart_required: true } });
+    assert.deepEqual([owed.hint, owed.reported], ['Quill holds the lock.', true]);
+    // A commit's row is shown as written, so what the page says of it is said beside its subject.
+    const over = updateOverReview({ landed_over_review: [{ sha: 'quillc0de', subject: 'Settings', outcome: 'review FAIL: Quill said no' }],
+        commits: [{ sha: 'quillba5e', subject: 'Settings', receipt: { review: { observed: 'FAIL' } } }] });
+    assert.deepEqual([over.made[0].value, over.merges[0].value], ['Settings\nOuroboros made it on this computer; review FAIL: Quill said no.', 'Settings\nВлито поверх отказа ревью.']);
+    // Two sentences in one notice: each is asked for by itself, never the pair with its commit and task.
+    sayUnsavedCheck({ available: true, latest_short_sha: 'quillc0de' }, unsavedRequestWords({ status: 'queued', task_id: 'quill-81c2', key: { base_sha: 'quillba5e', target_sha: 'quillc0de' } }));
+    page.read(document.body);
+    // The capsule's sentence is read out by a region the overlay leaves alone, so it is said where it is made.
+    assert.equal(updatePillDetail({}), 'Есть обновление');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|cccc|Settings|Твои/i.test(key)), []);
+    for (const words of ['Recovery', 'Latest', 'Warning: {code}', 'present since {commit}', 'Branch: {branch} @ {commit}', 'Go back to {version}?', 'Exact target',
+        'Connected computers after this change', 'Claudexor {n} is serving now.', 'Rollback successful: {message}. Server is restarting...',
+        'Last failure: {error}', 'A description of {range} was requested (task {task}).',
+        'Ouroboros made it on this computer; {outcome}']) assert.ok(asked.includes(words), words);
+});
+
 test('the main pill says "Update", the word alone; the commit identity is its title (owner Q6=A, 21.11)', () => {
     const qa = { current_version: '6.87.6', latest_version: '6.87.6', current_sha: 'aaaaaaaa00000000', latest_sha: 'bbbbbbbb11111111' };
     assert.equal(updatePillText(qa), 'Update');
@@ -262,11 +380,11 @@ test('Replace outcomes say a restart was requested, never that the version alrea
     const src = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
     const fn = src.slice(src.indexOf('async function replaceWithOfficial'));
     const body = fn.slice(0, fn.indexOf('async function', 10));
-    const toasts = [...body.matchAll(/showToast\(['`]([^'`$]*)/g)].map((match) => match[1]);
+    const toasts = [...body.matchAll(/showToast\((?:fmt\()?['`]([^'`$]*)/g)].map((match) => match[1]);
     assert.deepEqual(toasts, [
         'Recovery needs a restart that could not be requested. Restart Ouroboros to finish.',
         'Restart requested to finish recovery with the official version.',
-        'Recovery failed: ',
+        'Recovery failed: {error}',
     ]);
     assert.ok(toasts.every((text) => !/restored|landed/i.test(text)));
 });

@@ -155,6 +155,7 @@ export const CAUSES = {
     owner_unproven: 'its owning task could not be established',
     not_proven_over: 'the task is not proven over (running, paused or with a live process)',
     run_open: 'a run of the task has not finished', seat_open: 'a reviewer seat still holds it', seat_busy: 'the reviewer seat is busy',
+    run_fate_unknown: 'the engine cannot say what became of a run of the task',
     copy_registered: 'the copy is still registered', copy_present: 'the copy still exists',
     artifacts_not_terminal: 'the task’s files are still being saved', child_drive_mismatch: 'the task record names another folder',
     artifact_source_mismatch: 'a saved artifact differs from its source', not_own_drive: 'the folder is not its task’s own',
@@ -185,28 +186,10 @@ export const CAUSES = {
     populated_gitlink: 'a submodule folder holds contents this copy cannot save',
 };
 /** A code's words from the one map, `''` when it has none. */
-const causeWords = (code) => CAUSES[code] || KEPT_REASONS[code] || '';
+export const causeWords = (code) => CAUSES[code] || KEPT_REASONS[code] || '';
 /** `path`: the folder inside the item its cause names (an item's `cause_path`), said after the cause's words. */
 const reasonWords = (reason, cause = '', path = '') => (cause ? fmt(causeWords(cause) || '{reason} ({cause})', { reason: fmt(KEPT_REASONS[reason] || KEPT_REASONS.other), cause }) : fmt(KEPT_REASONS[reason] || KEPT_REASONS.other))
     + (path ? `: ${path}` : '');
-
-/** A retirer pass's holds in one phrase, in the one map's words: "holding 3 since …: 2 the task has a live owner,
- *  1 you asked to keep it"; a class without words is shown by its name. */
-export function holdsPhrase(fact, now) {
-    const holds = Array.isArray(fact.holds) ? fact.holds.filter((hold) => hold && hold.count > 0) : [];
-    // A hold whose count is unknown (`null`: what it keeps was never listed) is said by its reason alone, never a number.
-    const unknown = Array.isArray(fact.holds) ? fact.holds.filter((hold) => hold && hold.class && hold.count === null) : [];
-    const held = holds.length ? holds.reduce((sum, hold) => sum + hold.count, 0) : (fact.held > 0 ? fact.held : 0);
-    const words = (hold) => (causeWords(hold.class) ? fmt(causeWords(hold.class)) : String(hold.class || '').replace(/_/g, ' '));
-    const parts = unknown.map((hold) => (hold.since ? fmt('held since {when}: {reason}', { when: whenLabel(hold.since, now), reason: words(hold) })
-        : fmt('held: {reason}', { reason: words(hold) })));
-    if (held > 0) {
-        const head = fact.held_since ? fmt('holding {n} since {when}', { n: number(held), when: whenLabel(fact.held_since, now) })
-            : fmt('holding {n}', { n: number(held) });
-        parts.unshift(holds.length ? `${head}: ${holds.map((hold) => `${number(hold.count)} ${words(hold)}`).join(', ')}` : head);
-    }
-    return parts.join(' · ');
-}
 
 /** What happened to the owner's own attempt, kept beside the server's current facts: `notice` outlives a plan the
  *  server replaced, `outdated` and `postUnknown` belong to the plan still shown. A lost answer is never read as nothing
@@ -838,12 +821,12 @@ export function manualConfirmCopy(list, picked, notYet = false) {
         body: `${goes.filter(Boolean).join(' ')} ${fmt(said.kept)}`,
         details: {
             summary: fmt(said.show),
-            rows: facts.rows.map((item) => ({ label: item.name, value: retainedOf(item)
+            rows: facts.rows.map((item) => ({ label: item.name, authored: true, value: retainedOf(item)
                 ? `${sizeWords(item, notYet)} · ${fmt('marked to keep: {words}', { words: item.manual.loss })}` : `${sizeWords(item, notYet)} · ${item.manual.not_proven_saved_count > 0
                     ? fmt('{files} not verified saved', { files: lossWords(lossParts(item.manual)) }) : fmt('no file unsaved')}` })),
         },
         confirmLabel: discardLabel(facts),
-        danger: true,
+        danger: true, composed: true,
     };
 }
 
@@ -991,9 +974,9 @@ export function confirmCopy(free, checked, pooled = []) {
         details: {
             summary: fmt('Show details'),
             rows: [...groups.map((group) => ({ label: fmt(words(group).label), value: `${sizeWords(group, uncounted(free))} · ${unitOf(group, group.count)}` })),
-                ...also.map((item) => ({ label: item.name, value: `${fmt('Temporary environment of the ordinary list')} · ${item.path}` }))],
+                ...also.map((item) => ({ label: item.name, authored: true, value: `${fmt('Temporary environment of the ordinary list')} · ${item.path}` }))],
         },
         confirmLabel: goLabel(free, checked),
-        danger: true,
+        danger: true, composed: true,
     };
 }

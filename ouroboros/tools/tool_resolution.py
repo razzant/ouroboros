@@ -104,14 +104,11 @@ class _DispatchPathNormalization:
 
 
 def _payload_write_paths(name: str, args: Dict[str, Any]) -> List[str]:
-    """Repo paths a write tool will touch, in the spelling its guards must judge.
+    """The paths a write call names, as it spells them: what an omitted root is inferred from and an explicit
+    `user_files` path is checked against. The gates judge the bound targets instead.
 
-    write_file/edit_text carry `path`/`files[]` and were already canonicalized by
-    `_normalize_dispatch_path_args`. apply_patch addresses files inside the patch
-    text (`*** Update File: <path>`) and edit_batch inside `edits[]`, so their
-    paths reach this point RAW and are canonicalized here — otherwise a
-    protected-path gate reads `repo/BIBLE.md` (not a protected-table member)
-    while the write lands on `BIBLE.md`.
+    write_file/edit_text carry `path`/`files[]`; apply_patch addresses files inside the patch text
+    (`*** Update File: <path>`) and edit_batch inside `edits[]`.
     """
 
     paths: List[str] = []
@@ -163,20 +160,10 @@ def body_relative_path(ctx: Any, item: Any, *, own_body_copy: bool) -> str | Non
     return None
 
 
-def protected_repo_write_paths(ctx: Any, name: str, args: Dict[str, Any],
-                               binding: Any, *, workspace_mode: bool,
-                               acting_system_worktree: bool) -> list[str]:
+def protected_repo_write_paths(ctx: Any, binding: Any, *, acting_system_worktree: bool) -> list[str]:
     """Only members of a mixed binding that land on the body reach the protected gate."""
-    if binding is not None:
-        return [rel for item in _binding_items(binding)
-                if (rel := body_relative_path(ctx, item, own_body_copy=acting_system_worktree)) is not None]
-    root = str(args.get("root") or "active_workspace")
-    if (workspace_mode and not acting_system_worktree) or root not in {"active_workspace", "system_repo"}:
-        return []
-    from ouroboros.tool_access import canonical_repo_relative_path
-
-    return [canonical_repo_relative_path(ctx, root, path)
-            for path in _payload_write_paths(name, args)]
+    return [rel for item in _binding_items(binding)
+            if (rel := body_relative_path(ctx, item, own_body_copy=acting_system_worktree)) is not None]
 
 
 def _root_containing_absolute_path(ctx: Any, name: str, text: str) -> str:
@@ -262,6 +249,20 @@ def _normalize_dispatch_path_args_result(
     return replace(result, text="\n\n".join(part for part in (result.text, shared_note) if part))
 
 
+def _respell_paths(name: str, args: Dict[str, Any], respell: Callable[[str], str]) -> None:
+    """Replace, in place, every path a file call carries: its own, those of its items and those of its patch."""
+    holders = [(args, ("path", "dir")), *((item, ("path",)) for items in (args.get("files"), args.get("edits"))
+                                          for item in (items if isinstance(items, list) else []) if isinstance(item, dict))]
+    for holder, keys in holders:
+        for key in keys:
+            if isinstance(holder.get(key), str) and holder[key]:
+                holder[key] = respell(holder[key])
+    if name == "apply_patch" and isinstance(args.get("patch"), str):
+        from ouroboros.tools.edit_ops import normalize_patch_paths
+
+        args["patch"] = normalize_patch_paths(args["patch"], respell)
+
+
 def _normalize_dispatch_paths(
     ctx: Any,
     name: str,
@@ -269,6 +270,7 @@ def _normalize_dispatch_paths(
 ) -> _DispatchPathNormalization:
     """Normalize repo path arguments in place before binding for guards and handlers alike.
 
+    ``~/…`` is first spelled out as the home it names, or it would become a folder called ``~`` in the project.
     Omitted roots infer the permitted containing root. Explicit ``user_files`` paths under the workspace
     get a trailing redirect note for reads, an actionable refusal for writes; ``query_code`` owns its
     external-target contract. Correcting a label grants no authority. A write entry's Safety role is
@@ -276,16 +278,17 @@ def _normalize_dispatch_paths(
     if name not in _PATH_NORMALIZED_TOOLS:
         return _DispatchPathNormalization()
     root_arg = str(args.get("root") or "")
+    from ouroboros.tool_access_reads import shell_on_this_host
+    from ouroboros.tool_access_user_files import spell_out_home
+
+    if shell_on_this_host(ctx):  # a project in a container has a home of its own, never this machine's
+        _respell_paths(name, args, spell_out_home)
     if not root_arg and name in _ROOT_ARG_REPO_WRITE_TOOLS:
-        from ouroboros.tool_access_reads import inferred_outside_root
-        op = _TARGET_BINDING_OPERATIONS[name]
-        paths = _payload_write_paths(name, args)
-        selected = {_root_containing_absolute_path(ctx, name, path) or inferred_outside_root(ctx, path, op) or "active_workspace"
-                    for path in paths}
-        if len(selected) > 1:
-            return _DispatchPathNormalization(text=_MIXED_ROOTS_ERROR, required_root="mixed")
-        if selected and next(iter(selected)) != "active_workspace":
-            args["root"] = root_arg = next(iter(selected))
+        selected, mixed = inferred_file_root(ctx, name, None, _payload_write_paths(name, args))
+        if mixed:
+            return _DispatchPathNormalization(text=mixed, required_root="mixed")
+        if selected != "active_workspace":
+            args["root"] = root_arg = selected
     if not root_arg and name in _ROOT_SELECTED_READ_TOOLS:
         from ouroboros.tool_access_reads import inferred_outside_root
         raw_p = str(args.get("path") or args.get("dir") or "")
@@ -314,17 +317,7 @@ def _normalize_dispatch_paths(
                     checked_entries.add(relative)
                 return relative
 
-            for _key in ("path", "dir"):
-                if isinstance(args.get(_key), str) and args[_key]:
-                    args[_key] = _normalize(args[_key])
-            for entries in (args.get("files"), args.get("edits")):
-                for _f in entries if isinstance(entries, list) else []:
-                    if isinstance(_f, dict) and isinstance(_f.get("path"), str) and _f["path"]:
-                        _f["path"] = _normalize(_f["path"])
-            if name == "apply_patch" and isinstance(args.get("patch"), str):
-                from ouroboros.tools.edit_ops import normalize_patch_paths
-
-                args["patch"] = normalize_patch_paths(args["patch"], _normalize)
+            _respell_paths(name, args, _normalize)
         except Exception:
             pass
         return _DispatchPathNormalization(checked_entries=frozenset(checked_entries))
@@ -364,10 +357,6 @@ def _normalize_dispatch_paths(
         for _key in ("path", "dir"):
             if isinstance(args.get(_key), str) and args[_key]:
                 args[_key] = _registry().normalize_root_relative(workspace, args[_key])
-        if isinstance(args.get("files"), list):
-            for _f in args["files"]:
-                if isinstance(_f, dict) and isinstance(_f.get("path"), str) and _f["path"]:
-                    _f["path"] = _registry().normalize_root_relative(workspace, _f["path"])
     except Exception:
         pass
     return _DispatchPathNormalization(
@@ -387,6 +376,7 @@ def _normalize_dispatch_path_args(ctx: Any, name: str, args: Dict[str, Any]) -> 
 
 _TOOL_ARG_ALIASES: dict[str, dict[str, str]] = {
     "*": {"max_entries": "max_results", "timeout": "timeout_sec"},
+    "manage_schedules": {"id": "schedule_id"},  # its own list calls it ``id``
 }
 
 
@@ -623,7 +613,10 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
         selected = _one(repository)
         repo = selected.target_path
         if not repo.is_dir() or (args.get("repository") and not (repo / ".git").exists()):
-            raise ValueError("repository must name a Git worktree root inside the selected root")
+            seen = ("there is no such folder" if not repo.exists() else "that is not a folder" if not repo.is_dir() else
+                    "that folder holds no .git of its own; status, diff, log and show take such a folder as path")
+            raise ValueError(f"a repository was looked for at {repo}, and {seen}. repository names a Git worktree root "
+                             "inside one of vcs_read's two roots; without it that root itself is read. Nothing was read.")
         path = str(args.get("path") or "")
         if path:
             from ouroboros.tools.vcs_read import repository_entry
@@ -633,12 +626,13 @@ def _build_builtin_target_binding(ctx: Any, name: str, args: dict[str, Any], *, 
             parts = pathlib.PurePosixPath(normalized_path).parts
             if (pathlib.PurePosixPath(normalized_path).is_absolute() or ".." in parts
                     or normalized_path.startswith(":") or not normalized_path.strip()):
-                raise ValueError("path must be a literal repository-relative path")
+                raise ValueError(f"path={path!r} is not a literal path inside {repo}: it is written from that folder, "
+                                 "neither blank nor with '..' or a leading ':'. Nothing was read.")
             # The target is the entry Git reads: matchers that resolve still see a symlink's
             # current referent, ancestry checks see the entry; confinement uses the referent.
             target = pathlib.Path(os.path.normpath(repo / normalized_path))
             if not target.resolve(strict=False).is_relative_to(repo):
-                raise ValueError("path escapes the selected repository")
+                raise ValueError(f"path={path!r} resolves outside {repo}. Nothing was read.")
         else:
             target = repo
         # Preserve the original resource root for Presence grants and relative
@@ -710,24 +704,21 @@ def required_extension_refusal(binding: Any) -> str:
 
 
 def _user_files_binding_reaches_repo(ctx: Any, binding: Any) -> bool:
-    """Whether a ``user_files`` target physically lands inside the Ouroboros repo.
+    """Whether a ``user_files`` target physically lands in what Ouroboros owns: its repository, or the data drive with
+    its settings, memory and state.
 
     ``binding_targets_system_repo`` compares the SELECTED ROOT's base, and
     ``user_files`` resolves to the owner's home (the whole host on a cyber_pro
-    install), which can CONTAIN the repo. A repository path reached under that
-    name therefore answers no there while still being self-repo mutation, so the
+    install), which can CONTAIN both. A path of theirs reached under that name
+    therefore answers no there while still being self-modification, so the
     light gate reads the resolved target instead of the root name. Only
     ``user_files`` needs this: every other root's base is a data/payload
     location the gate already classifies correctly.
     """
-    from ouroboros.tool_access import path_is_relative_to
+    from ouroboros.tool_access_user_files import ouroboros_owns
 
-    repos = {system_repo_dir_for(ctx), pathlib.Path(getattr(ctx, "serving_repo_dir", None) or system_repo_dir_for(ctx))}
-    return any(
-        item.root == "user_files" and item.target_path is not None
-        and any(path_is_relative_to(pathlib.Path(item.target_path), repo) for repo in repos)
-        for item in _binding_items(binding)
-    )
+    return any(item.root == "user_files" and item.target_path is not None
+               and ouroboros_owns(ctx, pathlib.Path(item.target_path)) for item in _binding_items(binding))
 
 
 def _binding_set_is_light_restricted(ctx: Any, binding: Any) -> bool:

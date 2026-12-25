@@ -5,11 +5,16 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    CONNECTORS, browseCardState, categoryCounts, createSkillBrowse, installPolicy, isConnector, matchesQuery, recommendedMissing, renderBrowseCard,
+    CONNECTORS, browseCardState, categoryCounts, createSkillBrowse, installPolicy, isConnector, matchesQuery, offeredUpdate, recommendedMissing, renderBrowseCard,
     shelfItems, sortCatalogItems,
 } from '../modules/skill_browse.js';
 import { domDouble } from './dom_double.js';
+import { overlayPage } from './helpers/overlay_page.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
+import { shellStack } from './helpers/shell_stack.js';
+import { captureSkillQuestion, openCompareDialog, openFirstStartDialog, openSkipReviewDialog } from '../modules/skill_dialogs.js';
+import { openConfirmDialog } from '../modules/confirm_dialog.js';
+import { openSkillDetailSheet } from '../modules/skill_detail_sheet.js';
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/skills_v4/${name}`, import.meta.url), 'utf8'));
 const CATALOG = fixture('skill_catalog.json');
@@ -316,7 +321,7 @@ test('a card: name opens the sheet, Official only on endorsed entries, unknown p
     const community = renderBrowseCard(item('ouroboros-community/whoop-health'), { state: { status: '', action: '' } });
     assert.doesNotMatch(community, /data-official-mark/);
     assert.match(community, /<div class="skills-card-facts">▲ 20 votes · 2 key fields<\/div>/, 'the catalog says nothing of them: what it reads is counted, not called a need');
-    assert.match(community, /Ouroboros Community · by kuznetsoffandrey · updated [^<·]+</);
+    assert.match(community, /<span data-i18n-authored>Ouroboros Community<\/span> · by kuznetsoffandrey · updated [^<·]+</);
     assert.doesNotMatch(renderBrowseCard(item('ouroboros-community/happy_farm'), { state: { status: '', action: '' } }), /updated/,
         'an entry without a date says none');
     assert.match(renderBrowseCard(item('ouroboros-community/old_tool'), { state: { status: '', action: '' } }), />No data</);
@@ -627,6 +632,164 @@ test('a confirmed catalog change keeps the old sheet’s facts and withdraws its
     } finally { browse.destroy(); restore(); }
 });
 
+test('a skill\'s sheet is one layer over the page: Back closes it to the card\'s name, and opened again it is a new one', async (t) => {
+    const layers = shellStack(t);
+    const { doc, pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const browse = createSkillBrowse({ pane, chrome, host: {
+        installedByName: () => new Map(), sources: async () => {}, sourceSnapshot: () => ({ rows: [] }), catalog: async () => CATALOG,
+    }, api: { item: () => new Promise(() => {}) } });
+    try {
+        await browse.show();
+        const name = pane.querySelector('.skills-card-name');
+        for (const opening of ['first', 'second']) {
+            name.focus();
+            name.click();
+            assert.deepEqual([layers.size(), layers.get(layers.top())?.el === doc.body.querySelector('.skills-detail-sheet')], [1, true], opening);
+            layers.back('host-back');
+            assert.deepEqual([doc.body.querySelector('.skills-detail-sheet'), layers.size(), doc.activeElement === name], [null, 0, true], opening);
+        }
+    } finally { browse.destroy(); restore(); }
+});
+
+test('Compare… pressed in a skill\'s sheet asks in that sheet: one Back takes the question, the next the sheet', async (t) => {
+    const layers = shellStack(t);
+    const { doc, pane, chrome, restore } = browseDom();
+    t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
+    const source = { id: 'ouroboros', name: 'Ouroboros', kind: 'hub', part: 'official', trust: 'review', confirmed: true };
+    const here = installed('weather');
+    const elsewhere = { ...here, install: { ...here.install, source: { name: 'Elsewhere', kind: 'git' } } };
+    const answers = [];
+    const browse = createSkillBrowse({ pane, chrome, host: {
+        installedByName: () => new Map([[elsewhere.name, elsewhere]]), sources: async () => {}, sourceSnapshot: () => ({ rows: [source] }),
+        catalog: async () => ({ sources: [source], items: [{ ...item('ouroboros/weather'), source_id: source.id, source_name: source.name }] }),
+        compare: async (other, mine) => { answers.push(await openCompareDialog({ mine, other })); return answers.at(-1); },
+    }, api: { item: () => new Promise(() => {}), install: () => assert.fail('nothing was chosen') } });
+    try {
+        await browse.show();
+        pane.querySelector('.skills-card-name').click();
+        const sheet = doc.body.querySelector('.skills-detail-sheet');
+        const compare = sheet.querySelector('[data-sheet-action="compare"]');
+        compare.focus();
+        compare.click();
+        const question = doc.body.querySelector('.skills-dialog');
+        assert.deepEqual([sheet.contains(question), layers.size(), layers.get(layers.top())?.el === question], [true, 2, true],
+            'drawn in the sheet, over it, and the layer on top');
+        layers.back('host-back');
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual([doc.body.querySelector('.skills-dialog'), layers.size(), layers.get(layers.top())?.el === sheet], [null, 1, true]);
+        assert.deepEqual([answers, sheet.children.some((node) => node.inert), doc.activeElement === compare], [[null], false, true],
+            'left as a cancel, with the sheet live again and the focus on the action that asked');
+        layers.back('host-back');
+        assert.deepEqual([doc.body.querySelector('.skills-detail-sheet'), layers.size()], [null, 0]);
+    } finally { browse.destroy(); restore(); }
+});
+
+test('Skip waits for its own skill sheet, survives its action repaint and never interrupts another skill’s Compare', async (t) => {
+    const layers = shellStack(t);
+    const { doc, restore } = browseDom();
+    t.after(restore);
+    const skipFacts = () => ({ name: 'Alpha' });
+    let finishRead, pending, comparison;
+    const alpha = () => openSkillDetailSheet({ item: { name: 'Alpha' },
+        actionsHtml: '<button data-sheet-action="skip">Skip review</button>',
+        onAction: () => {
+            const ask = captureSkillQuestion();
+            pending = new Promise((resolve) => { finishRead = resolve; }).then((facts) => ask(facts, openSkipReviewDialog));
+        } });
+    const press = (selector) => {
+        const button = doc.body.querySelector(selector);
+        button.focus(); button.click();
+        return button;
+    };
+    const a = alpha();
+    const old = press('[data-sheet-action="skip"]');
+    a.setActions('<button data-sheet-action="skip">Skip review now</button>');
+    assert.equal(old.isConnected, false);
+    const current = doc.body.querySelector('[data-sheet-action="skip"]');
+    current.focus();
+    finishRead(skipFacts());
+    await new Promise(setImmediate);
+    assert.match(doc.body.querySelector('.confirm-dialog h3').textContent, /Skip review for Alpha/);
+    doc.body.querySelector('[data-confirm-ok]').click();
+    assert.equal(await pending, true, 'the real acknowledgement still authorizes the action after a repaint');
+    assert.equal(doc.activeElement, current);
+
+    press('[data-sheet-action="skip"]');
+    a.close();
+    const b = openSkillDetailSheet({ item: { name: 'Beta' }, actionsHtml: '<button data-sheet-action="compare">Compare…</button>',
+        onAction: () => { comparison = openCompareDialog({ mine: { name: 'Beta' } }); } });
+    const compare = press('[data-sheet-action="compare"]');
+    const question = doc.body.querySelector('.skills-dialog');
+    const sheet = compare.closest('dialog');
+    const focused = doc.activeElement;
+    finishRead(skipFacts());
+    assert.equal(await pending, null);
+    assert.deepEqual([layers.size(), layers.get(layers.top()).el, doc.activeElement], [2, question, focused]);
+    assert.equal(sheet.querySelectorAll('[role="dialog"]').length, 1);
+    focused.emit('keydown', { key: 'Escape' });
+    assert.equal(await comparison, null);
+    assert.deepEqual([layers.size(), doc.activeElement === compare, sheet.children.some((node) => node.inert)], [1, true, false]);
+
+    // A valid newer question still settles a previous question through its own cancel path. It leaves no earlier
+    // capture listener or inert owner, including when the older question was the other dialog implementation.
+    compare.click();
+    const replacement = openConfirmDialog({ title: 'Another question' });
+    assert.equal(await comparison, null);
+    assert.equal(sheet.listeners.get('cancel').size, 2, 'only the native sheet and one question listen');
+    layers.back('host-back');
+    assert.equal(await replacement, false);
+    assert.deepEqual([sheet.listeners.get('cancel').size, sheet.children.some((node) => node.inert), doc.activeElement === compare], [1, false, true]);
+    layers.back('host-back');
+    assert.equal(b.closed, true);
+});
+
+// What a sheet asks after a read finds its owner gone on, here to the sheet's Close. That key was meant for the sheet: it
+// answers nothing, and the question's own button still does.
+for (const [what, open, about, confirm, answer] of [
+    ['Skip review', openSkipReviewDialog, { name: 'Alpha' }, '[data-confirm-ok]', true],
+    ['the first-start choice', openFirstStartDialog, [{ id: 'hub', name: 'Example hub', trust: 'trusted' }], '[data-first-ok]', { hub: 'trusted' }],
+]) {
+    test(`${what} asked late in a skill’s sheet takes no key meant for the sheet’s Close`, async (t) => {
+        const { doc, restore } = browseDom();
+        t.after(restore);
+        let finishRead, pending;
+        const sheet = openSkillDetailSheet({ item: { name: 'Alpha' }, actionsHtml: '<button data-sheet-action="ask">Ask</button>',
+            onAction: () => {
+                const ask = captureSkillQuestion();
+                pending = new Promise((resolve) => { finishRead = resolve; }).then(() => ask(about, open));
+            } });
+        const close = doc.body.querySelector('[data-sheet-close]'), asked = () => doc.body.querySelector('[role="dialog"]');
+        doc.body.querySelector('[data-sheet-action="ask"]').click();
+        close.focus();
+        finishRead();
+        await new Promise(setImmediate);
+        const question = asked();
+        doc.activeElement.click();  // what Enter does to a button
+        assert.deepEqual([asked() === question, question.contains(doc.activeElement), sheet.closed], [true, true, false]);
+        question.querySelector(confirm).click();
+        assert.deepEqual([await pending, asked(), doc.activeElement === close], [answer, null, true]);
+        sheet.close();
+    });
+}
+
+test('a newer question supersedes a pending Skills question even after returning to the same sheet', async (t) => {
+    const layers = shellStack(t);
+    const { doc, restore } = browseDom();
+    t.after(restore);
+    const sheet = openSkillDetailSheet({ item: { name: 'Alpha' } });
+    const ask = captureSkillQuestion();  // an earlier action awaits its file facts
+    const compare = openCompareDialog({ mine: { name: 'Alpha' } });
+    layers.back('host-back');
+    assert.equal(await compare, null);
+    const focused = doc.activeElement;
+    assert.equal(ask({ name: 'Alpha' }, openSkipReviewDialog), null);
+    assert.equal(doc.body.querySelector('.confirm-dialog'), null);
+    assert.equal(doc.activeElement === focused, true);
+    assert.equal(layers.size(), 1);
+    sheet.close();
+});
+
 test('Browse binds a completed detail read and an Install click to the drawn offer', async (t) => {
     const { doc, pane, chrome, restore } = browseDom();
     t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
@@ -651,9 +814,10 @@ test('Browse binds a completed detail read and an Install click to the drawn off
         let sheet = freshSheet();
         assert.match(sheet.querySelector('.document-reader-title').textContent, /Weather for you/);
         const button = sheet.querySelector('[data-sheet-action="install"]');
-        resolveDetail({ item: offer, versions: [], about: 'Full description of this release.' });
+        resolveDetail({ item: offer, versions: [{ version: '1.0.0', current: true, note: 'Fixed sync for Quill' }], about: 'Full description of this release.' });
         await new Promise((resolve) => setImmediate(resolve));
         assert.match(sheet.querySelector('[data-sheet-content]').textContent, /Full description of this release/);
+        assert.match(sheet.querySelector('[data-sheet-content]').innerHTML, /current · <span data-i18n-authored>Fixed sync for Quill<\/span>/, 'a note on a release is its author\'s');
         button.click();
         await new Promise((resolve) => setImmediate(resolve));
         assert.deepEqual(installs, [[offer.id, { turnOnWhenReady: true, replace: false, expectedSourceKey: 'origin-a', expectedDigest: offer.digest }]]);
@@ -835,7 +999,7 @@ test('a refresh drops the registry answer it no longer describes, and one still 
     } finally { browse.destroy(); restore(); }
 });
 
-test('a legacy registry copy of unknown origin tied by its source row and full slug only opens Installed', async (t) => {
+test('a registry copy of unknown origin only opens Installed, and one of unknown author learns it on the card', async (t) => {
     const { pane, chrome, restore } = browseDom();
     t.mock.method(globalThis, 'fetch', () => assert.fail('This display test has no network'));
     const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review', confirmed: true };
@@ -845,9 +1009,11 @@ test('a legacy registry copy of unknown origin tied by its source row and full s
     let listing = new Map([[legacy.name, legacy]]);
     const jumps = [];
     const installs = [];
+    const actions = [];
     const browse = createSkillBrowse({ pane, chrome, host: {
         installedByName: () => listing, sources: async () => {}, sourceSnapshot: () => ({ rows: [registry] }),
         catalog: async () => ({ items: [], sources: [registry] }), showInstalled: (name) => jumps.push(name),
+        runInstalledAction: (name, action, { browseItem }) => actions.push([name, action, browseItem]),
     }, api: { search: async () => ({ items: [hit] }), install: async (id) => { installs.push(id); return {}; }, item: () => new Promise(() => {}) } });
     try {
         await browse.show();
@@ -862,5 +1028,53 @@ test('a legacy registry copy of unknown origin tied by its source row and full s
         listing = new Map([[legacy.name, { ...legacy, install: { source: { id: 'other-registry', kind: 'registry' } } }]]);
         browse.repaintStates();
         assert.equal(pane.querySelector('[data-browse-action="installed"]'), null, 'another source row is no tie');
+        // A copy installed before authors were recorded may be this author's: it is never offered as a second one, and
+        // the card is where its author is chosen, by updating it to this one (the page asks first).
+        const offered = (row) => {
+            listing = new Map([[row.name, row]]);
+            browse.repaintStates();
+            return [...pane.querySelectorAll('.skills-card-actions-end [data-browse-action]')].map((node) => node.dataset.browseAction).join();
+        };
+        const facts = { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '2.0.0' } };
+        const unsigned = { ...legacy, name: 'notes', source_key: hit.source_key, registry_slug: 'notes', install: facts };
+        assert.equal(offered(unsigned), 'update');
+        assert.equal(offeredUpdate(hit, unsigned).unsigned, true, 'the offer says that taking it chooses the author');
+        assert.match(pane.querySelector('.marketplace-card').textContent, /Installed · author not recorded/);
+        pane.querySelector('[data-browse-action="update"]').click();
+        assert.deepEqual(actions, [['notes', 'update', hit]]);
+        hit.version = '';  // the registry named no version this time: the choice stands, and takes the newest
+        assert.equal(offered(unsigned), 'update');
+        hit.version = '2.0.0';
+        for (const own of [{ modified: { by: 'owner' } }, { base_known: false, modified: null }]) {
+            assert.equal(offered({ ...unsigned, install: { ...facts, ...own } }), 'update');
+        }
+        assert.equal(offered({ ...unsigned, source_key: 'registry:other' }), 'install', 'another registry under the same id is no tie');
+        assert.equal(offered({ ...unsigned, lifecycle_pending: true, lifecycle_kind: 'update' }), '');
+        // With its author recorded it is that author's: a newer version is offered there, and another author's skill of
+        // that name installs beside it.
+        const signed = { ...unsigned, registry_slug: 'acme/notes', review_status: 'clean', version: '2.0.0' };
+        assert.equal(offered(signed), 'turn_on');
+        assert.equal(offered({ ...signed, version: '1.0.0', install: { ...facts, release: { version: '1.0.0' } } }), 'update');
+        assert.equal(offered({ ...signed, version: '1.0.0', install: { ...facts, modified: { by: 'owner' }, release: { version: '1.0.0' } } }), 'update');
+        assert.equal(offered({ ...signed, install: { ...facts, modified: { by: 'owner' } } }), 'open', 'changed here, and nothing newer');
+        assert.equal(offered({ ...signed, registry_slug: 'someone/notes', install: { ...facts, release: { version: '1.0.0' } } }), 'install');
+        assert.equal(offered({ ...signed, registry_slug: 'Acme/notes' }), 'turn_on', 'the same author in another letter case');
+        assert.deepEqual(offeredUpdate({ ...hit, registry_slug: 'notes' }, { ...unsigned, install: { ...facts, release: { version: '1.0.0' } } }),
+            { version: '2.0.0', digest: '', author: '' }, 'a registry without authors is asked for none');
     } finally { browse.destroy(); restore(); }
+});
+
+test('a card’s row names a skill, a source and an error as written and asks for the phrases around them alone', (t) => {
+    const page = overlayPage(t);
+    const quill = { ...item('ouroboros-community/whoop-health'), name: 'quill', title: 'Settings', owner: 'quill-owner', source_name: 'Quill source' };
+    const states = [browseCardState(quill), browseCardState(quill, { failure: 'quill is offline' }), browseCardState({ ...quill, withdrawn: true }),
+        browseCardState({ ...quill, installed: { state: 'name_taken', source_name: 'Quill other' } }, { listed: false })];
+    const cards = states.map((state) => page.draw(renderBrowseCard(quill, { state })));
+    assert.equal(cards[0].querySelector('.skills-card-name').textContent, 'Settings', 'a skill may be called Settings');
+    assert.match(cards[1].textContent, /Couldn’t install quill from Quill source[\s\S]*quill is offline Nothing was installed\./);
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Couldn’t install {name} from {source}', '{error} Nothing was installed.', 'Withdrawn by {source}', 'You have another “{name}” (from {source})', 'Try again', 'by {owner}']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
 });

@@ -40,7 +40,7 @@ from ouroboros.gateway.task_events import (  # noqa: F401
 # wiring and tests address gateway.tasks.api_task_hurry.
 from ouroboros.gateway.task_hurry import api_task_hurry  # noqa: F401
 from ouroboros.gateway.task_pause import api_task_pause, owner_tree_control_routes  # noqa: F401 -- same split as hurry
-from ouroboros.gateway.task_decision import api_decision_answer  # noqa: F401
+from ouroboros.gateway.task_decision import api_decision_answer, question_response  # noqa: F401
 from ouroboros.gateway.task_archive import (
     chat_media_identity, directory_archives, download_refusal, plain_segments, serve_directory_archive, serve_task_file,
     task_artifact_location, recorded_identity, serve_letter_words, serve_task_source, serve_wrap_up_document,
@@ -84,7 +84,7 @@ from ouroboros.task_status import (
     load_effective_task_result,
     observe_cancellation_target,
 )
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.tool_access import path_is_relative_to, paths_overlap_casefold
 from ouroboros.workspace_preflight import (
     collect_workspace_preflight,
@@ -691,18 +691,13 @@ def _create_task_from_body(request: Request, body: Any, *, host_facts: Optional[
     workspace_preflight_summary: Dict[str, Any] = {}
     if workspace_root:
         metadata["workspace_root"] = str(workspace_root)
+        report: Dict[str, Any] = {"workspace_root": str(workspace_root)}
         try:
-            preflight = collect_workspace_preflight(workspace_root)
-            workspace_preflight_summary = summarize_workspace_preflight(preflight)
-            metadata["workspace_preflight"] = workspace_preflight_summary
-            artifacts.append(write_workspace_preflight_artifact(drive_root, task_id, preflight))
-        except Exception as exc:
-            workspace_preflight_summary = {
-                "schema_version": 1,
-                "workspace_root": str(workspace_root),
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-            metadata["workspace_preflight"] = workspace_preflight_summary
+            collect_workspace_preflight(workspace_root, report)
+            artifacts.append(write_workspace_preflight_artifact(drive_root, task_id, report))
+        except Exception as exc:  # what was measured stays, the starting commit above all: the work's patch needs it
+            report["error"] = f"{type(exc).__name__}: {exc}"
+        workspace_preflight_summary = metadata["workspace_preflight"] = summarize_workspace_preflight(report)
 
     try:
         attachment_authority = attachment_manifest_projection(effective_drive, task_id, attachment_manifest)
@@ -920,6 +915,8 @@ def _task_get_response(request: Request) -> JSONResponse:
             return json_error(str(exc), 400)
         return UTF8JSONResponse({"review_wait": review_wait_view(drive_root, task_id, wait_id)},
                                 headers={"Cache-Control": "no-store"})
+    if (quiz_id := getattr(request, "query_params", {}).get("quiz_id")) is not None:
+        return question_response(drive_root, task_id, quiz_id)
     try:
         data = load_effective_task_result(drive_root, task_id)
         if not data:
@@ -935,7 +932,7 @@ def _task_get_response(request: Request) -> JSONResponse:
     payload = short_gist(public_task_result(data))
     from ouroboros.dialogue_provenance import presence_task_binding
     from ouroboros.gateway.model_routing import result_view
-    from ouroboros.project_completion_facts import detail_ending_facts
+    from ouroboros.project_completion_facts import detail_ending_facts, recorded_attempt
 
     payload.update(detail_ending_facts(drive_root, task_id, data, payload))  # held: finalizing; else the current delivery
     payload.pop("model_routing_result", None)  # the generic open result cannot publish this owner's routing details
@@ -948,17 +945,19 @@ def _task_get_response(request: Request) -> JSONResponse:
     payload["question_rooms"] = addressed_question_rooms(drive_root, task_id, payload.get("owner_quiz"))
     from ouroboros.owner_continue import continuation_offer  # Batch4: a Continue, or its accepted successor
     payload["continuation_offer"] = continuation_offer(data, task_id)
-    from ouroboros.subagent_messages import place_origin, requested_executor_route
+    from ouroboros.subagent_messages import copied_final_delivery_id, place_origin, requested_executor_route
     from ouroboros.task_results import resolve_task_lineage
 
-    # The missed terminal frame and history name the same frozen selection of a child, not a cached display copy, its
-    # lineage read top-level first, then legacy ``metadata``; a root selected no helper executor, whatever its row carries.
-    lineage = resolve_task_lineage(task_id, metadata=data.get("metadata"), **{key: data.get(key) for key in (
-        "root_task_id", "parent_task_id", "delegation_role", "original_task_id", "timeout_retry_from")})
-    if lineage["delegation_role"] == "subagent" and not lineage["is_root_task"] and (selected := requested_executor_route(data)):
-        payload["requested_executor_route"] = selected
-    else:
-        payload.pop("requested_executor_route", None)
+    # A child's missed terminal frame names its frozen selection, as history does, and the own final its result repeats, not
+    # cached display copies. The role reads top-level first, then legacy ``metadata``; a root has neither, whatever it carries.
+    payload.pop("requested_executor_route", None)
+    payload.pop("copied_final_delivery_id", None)
+    lineage = resolve_task_lineage(task_id, metadata=data.get("metadata"), delegation_role=data.get("delegation_role"))
+    if lineage["delegation_role"] == "subagent":  # no root has this role (``resolve_task_lineage``)
+        if selected := requested_executor_route(data):
+            payload["requested_executor_route"] = selected
+        if copied := copied_final_delivery_id(task_id, attempt := recorded_attempt(data), data):
+            payload.update(task_attempt=attempt, copied_final_delivery_id=copied)
     if origin := place_origin(data["metadata"] if isinstance(data.get("metadata"), dict) else {}):
         payload["place_origin"] = origin
     objections = _plan_objections_view(drive_root, task_id, data)  # the host's fold; the browser never re-derives it
@@ -1063,7 +1062,7 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
     # timestamp would defeat the Logs panel's backfill/live dedupe key.
     incident = {"type": kind, "task_id": task_id}
     if detail:
-        incident["error"] = detail
+        incident["error"] = sanitize_tool_result_for_log(detail)
     try:
         from ouroboros.utils import utc_now_iso
 
@@ -1250,7 +1249,6 @@ async def _graceful_stop_acknowledgement(task_id: str, *, cascade: bool, stop_ac
     watchdog replay), and the caller gets the typed pending acknowledgement.
     Stop-now stays available throughout and HARDENS the same intent.
     """
-    import threading
     from supervisor.followup_policy import StopActionConflict
 
     from supervisor.queue import (
@@ -1296,16 +1294,9 @@ async def _graceful_stop_acknowledgement(task_id: str, *, cascade: bool, stop_ac
         )
     if intent.get("already_settled"):
         return json_error("task not found or not active", 404, task_id=task_id)
-    try:
-        from supervisor.owner_stop import begin_graceful_stop
+    from supervisor.owner_stop import kick_graceful_stop
 
-        physical_task_id = str(intent.get("task_id") or task_id)
-        threading.Thread(
-            target=begin_graceful_stop, args=(physical_task_id,),
-            name=f"owner-stop-{physical_task_id[:8]}", daemon=True,
-        ).start()
-    except Exception:
-        log.debug("owner-stop ingress thread failed for %s", task_id, exc_info=True)
+    kick_graceful_stop(str(intent.get("task_id") or task_id))
     return JSONResponse(
         {
             "ok": True,

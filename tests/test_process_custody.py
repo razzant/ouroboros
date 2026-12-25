@@ -163,8 +163,8 @@ def test_spawn_sites_are_custodied_or_allowlisted():
 # function: a second start inside a listed function, a new caller of a listed wrapper (ProcessContainer.spawn, as
 # process_lifeline.py's guardian is) and children a library starts (MCP stdio servers, the Playwright driver, the
 # forkserver) pass unseen. An entry is "<routine>: <name>", a stop the door's routine calls, hands to Panic's attempt
-# or, at worker exit, names as "module.method" in a dispatcher row whose module defines it (checked; that the stop
-# works stays with its owner's tests), or "<fate>: <why>" where no door routine stops it:
+# or names as "module.method" of a module that defines it, in Panic's ``held`` or, at worker exit, in a dispatcher row
+# (checked; that the stop works stays with its owner's tests), or "<fate>: <why>" where no door routine stops it:
 # survives (a recorded decision keeps it), lifeline (it ends with its parent: a POSIX lifeline, the Windows Job),
 # waited (its starter's call or context waits for and ends it), exits (the process ends itself at this door), next
 # start (the next start's custody sweep reaps its row), outside (no server generation starts it).
@@ -178,7 +178,7 @@ _DOOR_ROUTINES = {
     "launcher close": "launcher.py::main._on_closing",
     "launcher reaper": "ouroboros/launcher_server_reaper.py::kill_runtime_orphans",
     "quit engine": "ouroboros/launcher_server_reaper.py::QuitEngineStop._stop",
-    "launcher panic": "ouroboros/launcher_background.py::Background.request_panic",
+    "launcher panic": "ouroboros/launcher_server_reaper.py::request_captured_stops",  # for its window, tray and Android's watch
 }
 _DOORS = {
     "quit": {"teardown", "owned stop", "launcher close", "launcher reaper", "quit engine"},
@@ -257,14 +257,13 @@ _STOPPERS = {
                  "survives: a close that keeps running, a crash, launcher EOF or a direct server's signal keep it"),
         "restart": ("survives: Restart keeps the shared engine (owner 3A, 06.11)",
                     "teardown: _stop_owned_daemon_for_new_pin", "cleanup: _stop_owned_daemon_for_new_pin"),
-        "panic": ("panic: daemon.panic_stop", "panic: get_owned_daemon().stop_outcome",
-                  "panic: stop_ledgered_processes"),
+        "panic": ("panic: daemon.panic_stop", "panic: _daemon_panic_settle", "panic: _retained_daemon_panic_step"),
         "fault": ("survives: the installation's engine outlives a fault; the launcher's crash path spares it",),
     },
     "companion": {
-        "quit": ("teardown: supervisor.stop_all", "launcher reaper: _pl.force_kill_pid"),
+        "quit": ("teardown: supervisor.stop_all", "launcher reaper: stop_recorded_companions"),
         "restart": ("teardown: supervisor.stop_all", "cleanup: panic_kill_all"),
-        "panic": ("panic: panic_kill_all", "launcher reaper: _pl.force_kill_pid"),
+        "panic": ("panic: ouroboros.extension_companion.panic_kill_all", "launcher reaper: stop_recorded_companions"),
         "fault": ("teardown: supervisor.stop_all", "cleanup: panic_kill_all"),
     },
     "local model": {
@@ -277,26 +276,26 @@ _STOPPERS = {
     "maintenance child": {
         "quit": ("teardown: maintenance_child.stop",),
         "restart": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
-        "panic": ("panic: maintenance_child.stop",),
+        "panic": ("panic: ouroboros.maintenance.child.stop",),
         "fault": ("teardown: maintenance_child.stop", "cleanup: stop_background_children"),
     },
     "peer ssh": {
         "quit": ("teardown: stop_owned_work",),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
-        "panic": ("panic: panic_stop_peer_ssh",),
+        "panic": ("panic: ouroboros.peer_ssh.panic_stop_peer_ssh", "panic: _peer_ssh_panic_settle"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "room history reader": {
         "quit": ("teardown: history_reader.stop",),
         "restart": ("teardown: history_reader.stop", "cleanup: stop_background_children"),
-        "panic": ("panic: history_reader.stop",),
+        "panic": ("panic: ouroboros.gateway.history_reader.reader.stop",),
         "fault": ("teardown: history_reader.stop", "cleanup: stop_background_children"),
     },
     "storage count": {
         "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
                  "next start: a direct Windows server leaves it to finish; the next start reaps its session row"),
         "restart": ("cleanup: stop_background_children",),
-        "panic": ("panic: storage_count.stop",),
+        "panic": ("panic: ouroboros.storage.count.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
     },
     "free space": {
@@ -304,14 +303,14 @@ _STOPPERS = {
                  "next start: a direct Windows server leaves a supervised child to finish; boot reaps its session row",
                  "exits: bounded listing and pin Git reads normally end by themselves; listing reads publish to Free, not the ledger"),
         "restart": ("cleanup: stop_background_children",),
-        "panic": ("panic: storage_free.stop",),
+        "panic": ("panic: ouroboros.storage_free.free.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
     },
     "historical audit": {  # no product path starts it since 05.10
         "quit": ("lifeline: a started one ends by its parent lifeline",),
         "restart": ("lifeline: under a launcher, as at Quit",
                     "next start: a direct restart execs the same pid, so its lifeline holds until the sweep"),
-        "panic": ("panic: audit.stop",),
+        "panic": ("panic: ouroboros.startup_historical_audit.audit.stop",),
         "fault": ("lifeline: under a launcher, as at Quit", "next start: a direct fault execs, as at Restart"),
     },
     "restart successor": {
@@ -324,33 +323,34 @@ _STOPPERS = {
         "quit": ("teardown: kill_workers",),
         "restart": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid",
                     "owner restart: ctx.kill_workers"),
-        "panic": ("panic: kill_worker_tree",),
+        "panic": ("panic: request_process_tree_kill",),
         "fault": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid"),
     },
     "event bus": {
         "quit": ("teardown: _shutdown_supervisor_event_bus",),
         "restart": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
-        "panic": ("panic: kill_worker_tree",),  # each multiprocessing child, this manager among them
+        "panic": ("panic: request_process_tree_kill",),  # each multiprocessing child, this manager among them
         "fault": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
     },
     "task service": {
         "quit": ("teardown: stop_owned_work", "owned stop: kill_all_services"),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
-        "panic": ("panic: kill_all_services", "panic: panic_stop_kept",
+        "panic": ("panic: ouroboros.tools.services.kill_all_services", "panic: _kept_services_panic_step",
                   "worker exit: ouroboros.tools.services.kill_all_services"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "executor process": {
         "quit": ("teardown: stop_owned_work",),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
-        "panic": ("panic: kill_all_foreground", "panic: kill_all_services",
+        "panic": ("panic: ouroboros.workspace_executor.kill_all_foreground", "panic: _executors_panic_settle",
+                  "panic: _services_panic_settle",
                   "worker exit: ouroboros.workspace_executor.kill_all_foreground"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "data query": {  # a worker's task tool, in its own group; its env keeps no scope marker for the Panic census
         "quit": ("teardown: stop_owned_work", "teardown: kill_workers"),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
-        "panic": ("panic: kill_worker_tree", "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
+        "panic": ("panic: request_process_tree_kill", "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
                   "exits: a direct Windows server gives it no lifeline; it ends at its query budget (10 s at most) "
                   "or naturally",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
@@ -360,7 +360,7 @@ _STOPPERS = {
     "view job": {  # a worker's capture of one memory view, in its own group; it lives for that one read
         "quit": ("teardown: stop_owned_work", "teardown: kill_workers"),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
-        "panic": ("panic: kill_worker_tree", "worker exit: ouroboros.memory_view_job.stop_jobs",
+        "panic": ("panic: request_process_tree_kill", "worker exit: ouroboros.memory_view_job.stop_jobs",
                   "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
                   "exits: a direct Windows server gives it no lifeline; it ends with its one read, its pipe closed",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
@@ -373,7 +373,7 @@ _STOPPERS = {
                  "next start: a preflight scan the server leaves behind is a session row the next start reaps"),
         "restart": ("waited: as at Quit", "cleanup: stop_owned_work", "cleanup: kill_workers",
                     "next start: as at Quit"),
-        "panic": ("launcher panic: kill_process_tree",
+        "panic": ("launcher panic: _pl.kill_process_tree",
                   "exits: the worker request misses a scan's own session or group; detect ends at its own --timeout, "
                   "a capture at its natural end",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
@@ -383,13 +383,13 @@ _STOPPERS = {
     "tracked command": {
         "quit": ("teardown: stop_owned_work", "owned stop: kill_all_tracked_subprocesses", "teardown: kill_workers"),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
-        "panic": ("panic: kill_all_tracked_subprocesses",
+        "panic": ("panic: ouroboros.tools.shell_process.kill_all_tracked_subprocesses",
                   "worker exit: ouroboros.tools.shell_process.kill_all_tracked_subprocesses"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "remote SSH master": {"quit": ("survives: daemon scope; its retire (Disconnect, a removed row) or Panic ends it",),
                           "restart": ("survives: as at Quit; a next body without remote engines retires it first",),
-                          "fault": ("survives: as at Quit",), "panic": ("panic: panic_scope_census", "panic: _remote_panic_step")},
+                          "fault": ("survives: as at Quit",), "panic": ("panic: _scope_census_panic_step", "panic: _remote_panic_step")},
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),
@@ -397,7 +397,7 @@ _STOPPERS = {
     "server generation": {
         "quit": ("launcher close: stop_agent",),
         "restart": ("exits: it exits 42 and the launcher starts the next generation",),
-        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: kill_process_tree"),
+        "panic": ("exits: it exits 99 from execute_panic_stop", "launcher panic: _pl.kill_process_tree"),
         "fault": ("exits: it exits 1 and the launcher starts it again",),
     },
     "bootstrap command": {
@@ -455,9 +455,9 @@ def _defines(root: pathlib.Path, module: str) -> set:
 
 def _door_calls(root: pathlib.Path, ref: str):
     """What a door routine (``file::qualname``; ``:finally``, the finally around a lifespan's ``yield``) calls, the
-    callables it hands to Panic's ``attempt`` and, for the worker's dispatcher alone, ``module.method`` of each
-    literal (module, method, ...) row whose module defines that method; None when the routine, or that finally,
-    is gone."""
+    callables it hands to Panic's ``attempt``, ``module.method`` of each ``held(module, method)`` and, for the worker's
+    dispatcher alone, of each literal (module, method, ...) row, where the module defines that method; None when the
+    routine, or that finally, is gone."""
     file, _, qualname = ref.partition("::")
     qualname, _, part = qualname.partition(":")
     try:
@@ -477,6 +477,10 @@ def _door_calls(root: pathlib.Path, ref: str):
             calls.add(target := ast.unparse(sub.func))
             if target == "attempt" and len(sub.args) > 1:  # Panic's dispatcher calls what it is handed
                 calls.add(ast.unparse(sub.args[1]))
+            if target == "held":  # Panic asks an owner of this process by its module, without importing it
+                module, method = (ast.literal_eval(arg) for arg in sub.args[:2])
+                if method.split(".")[0] in _defines(root, module):
+                    calls.add(f"{module}.{method}")
         elif rows and isinstance(sub, ast.For) and isinstance(sub.iter, ast.Tuple):  # it looks each pair up, calls it
             for row in sub.iter.elts:
                 module, method, *_ = [getattr(item, "value", None) for item in getattr(row, "elts", ())] + [None, None]
@@ -787,110 +791,20 @@ def test_reaper_keeps_genuine_daemon_and_same_session(tmp_path):
 
 
 @_POSIX_ONLY
-def test_reaper_companion_log_only_does_not_kill(tmp_path):
-    # Default (log-only): companion of an uninstalled skill is NOT killed, but a
-    # process_would_reap event is recorded for the safe first rollout.
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
+@pytest.mark.parametrize("generation", ["current", "earlier"])
+def test_the_sweep_ends_a_companion_only_of_an_earlier_generation(tmp_path, monkeypatch, generation):
+    """The current generation's companions are its supervisor's alone. One a crashed server left has nobody: it ends
+    here whether its skill is on, off or gone, so nothing it holds waits for a start that may never come."""
+    proc = _sleeper(tmp_path, "companion:some_skill:job:42", "daemon")
     try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"other_skill"})  # gone_skill not in the installed set
-        assert proc.pid not in reaped and proc.poll() is None
-        lines = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
-        wr = [json.loads(l) for l in lines if l.strip() and '"process_would_reap"' in l]
-        assert wr, "expected a process_would_reap event"
-        assert wr[-1]["pid"] == proc.pid
-        assert wr[-1]["owner_skill"] == "gone_skill"
-        assert wr[-1]["reason"] == "owner_uninstalled"
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_kills_companion_of_uninstalled_skill_when_enforced(tmp_path):
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
-    try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"other_skill"}, enforce_companion_reap=True)
-        assert proc.pid in reaped
-        _await_dead(proc)
-        assert proc.poll() is not None
+        if generation == "earlier":
+            monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
+        assert reap_orphaned_processes(tmp_path) == ([proc.pid] if generation == "earlier" else [])
+        assert (proc.poll() is None) is (generation == "current")
     finally:
         if proc.poll() is None:
-            proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_empty_live_owner_skills_is_keep_all(tmp_path):
-    # Defense-in-depth: an explicitly EMPTY live_owner_skills is normalized to
-    # unknown (keep-all), NOT "every skill uninstalled" — even under enforce an
-    # empty install set must never mass-reap companions (it can transiently mean
-    # the skills dir was momentarily unreadable).
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
-    try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills=set(), enforce_companion_reap=True)
-        assert proc.pid not in reaped and proc.poll() is None
-        sup = tmp_path / "logs" / "supervisor.jsonl"
-        assert not sup.exists() or '"process_would_reap"' not in sup.read_text(encoding="utf-8")
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_keeps_companion_of_installed_skill_same_session(tmp_path):
-    # Installed (in live set) + same session → kept even under enforce (the live
-    # supervisor owns it; killing would race a wanted process).
-    proc = _sleeper(tmp_path, "companion:live_skill:worker", "daemon")
-    try:
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"live_skill"}, enforce_companion_reap=True)
-        assert proc.pid not in reaped and proc.poll() is None
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_kills_foreign_generation_companion_when_enforced(tmp_path, monkeypatch):
-    # Companion of a STILL-installed skill but from a previous generation is a
-    # stale duplicate (start() always re-spawns a fresh pid) → killed under enforce.
-    proc = _sleeper(tmp_path, "companion:live_skill:worker", "daemon")
-    try:
-        monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"live_skill"}, enforce_companion_reap=True)
-        assert proc.pid in reaped
-        _await_dead(proc)
-        assert proc.poll() is not None
-    finally:
-        if proc.poll() is None:
-            proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_keeps_companion_when_live_set_unknown(tmp_path, monkeypatch):
-    # live_owner_skills=None (could not be computed) → keep, never mass-kill —
-    # even a foreign-generation companion under enforce.
-    proc = _sleeper(tmp_path, "companion:gone_skill:worker", "daemon")
-    try:
-        monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills=None, enforce_companion_reap=True)
-        assert proc.pid not in reaped and proc.poll() is None
-    finally:
-        proc.kill(); proc.wait(timeout=5)
-
-
-@_POSIX_ONLY
-def test_reaper_parses_companion_owner_as_middle_segment(tmp_path, monkeypatch):
-    # Owner is the MIDDLE field; a colon in the companion NAME must not corrupt it.
-    # Foreign generation + enforce: a CORRECT parse → owner "my_skill" (installed)
-    # → reapable as a stale duplicate → KILLED. A wrong parse (empty owner) would
-    # gate out (reapable=False) and survive — so killing here proves the owner was
-    # parsed as the middle segment, not "job:42"/"42".
-    proc = _sleeper(tmp_path, "companion:my_skill:job:42", "daemon")
-    try:
-        monkeypatch.setattr(process_custody, "_SESSION_ID", "next-generation")
-        reaped = reap_orphaned_processes(tmp_path, live_owner_skills={"my_skill"}, enforce_companion_reap=True)
-        assert proc.pid in reaped
-        _await_dead(proc)
-        assert proc.poll() is not None
-    finally:
-        if proc.poll() is None:
-            proc.kill(); proc.wait(timeout=5)
+            proc.kill()
+        proc.wait(timeout=5)
 
 
 @_POSIX_ONLY
@@ -1206,7 +1120,7 @@ def _run_panic_stop(root_str: str) -> None:
     os.setsid()
     root = config.DATA_DIR = pathlib.Path(root_str)
     state.init(root)
-    server_control.execute_panic_stop(None, lambda **kw: None, data_dir=root, panic_exit_code=99, log=logging.getLogger("panic-test"))
+    server_control.execute_panic_stop(None, data_dir=root, panic_exit_code=99, log=logging.getLogger("panic-test"))
 
 
 def _wait_identity_gone(pid: int, birth: str, timeout: float = 10.0) -> bool:
@@ -1352,26 +1266,6 @@ def test_forked_kept_service_lifetime_across_worker_exit(tmp_path, monkeypatch, 
                 with contextlib.suppress(ProcessLookupError):
                     _end(pid, birth)
                 _wait_identity_gone(pid, birth, timeout=5.0)
-
-
-def test_installed_skill_names_is_disk_derived_and_none_on_failure(monkeypatch):
-    # The reaper's owner-set source: disk-derived, and None (keep-all) on failure
-    # OR empty disk — never an empty set() that would look like "all uninstalled".
-    import server
-    import ouroboros.skill_loader as skl
-    from types import SimpleNamespace
-
-    def _raise(*a, **k):
-        raise RuntimeError("boom")
-    monkeypatch.setattr(skl, "discover_skills", _raise)
-    assert server._installed_skill_names() is None  # raise → keep-all
-
-    monkeypatch.setattr(skl, "discover_skills", lambda *a, **k: [])
-    assert server._installed_skill_names() is None  # empty disk → keep-all (not set())
-
-    monkeypatch.setattr(skl, "discover_skills",
-                        lambda *a, **k: [SimpleNamespace(name="alpha"), SimpleNamespace(name="beta")])
-    assert server._installed_skill_names() == {"alpha", "beta"}
 
 
 # --- OB-06: a birth settles identity; ps's date in a pre-upgrade row settles it only with the command ---
@@ -1636,6 +1530,23 @@ def test_what_each_recorded_form_can_tell(tmp_path, monkeypatch, live, recorded,
         assert _told(entry) is (same_command if same_command == another_command else None)
     finally:
         proc.kill(); proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("given_again", [False, True])
+def test_a_service_whose_number_another_process_bears_holds_nothing(tmp_path, given_again):
+    """Windows gives a number again soon. An ended service then showed as running in Background, its Stop stayed
+    unconfirmed and Continue of its task was refused, all over a stranger's process."""
+    from ouroboros import launch_custody
+
+    row = record_process(tmp_path, pid=os.getpid(), cmd="svc", purpose="service:web", scope="task", owner_task_id="t1",
+                         reap_process_group=False)
+    if given_again:
+        birth = row["fingerprint"].get("start_time_boot") or row["fingerprint"]["start_time"]
+        earlier = birth.replace(re.search(r"\d+", birth)[0], "1", 1)
+        ledger = ledger_path(tmp_path)
+        ledger.write_text(ledger.read_text(encoding="utf-8").replace(birth, earlier), encoding="utf-8")
+    held = launch_custody.unsettled_rows(tmp_path, {"t1"})
+    assert [(found["pid"], state) for found, state in held] == ([] if given_again else [(os.getpid(), "live")])
 
 
 @_POSIX_ONLY

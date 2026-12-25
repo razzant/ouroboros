@@ -169,27 +169,27 @@ def test_the_new_module_gate_asks_the_map_row_and_never_a_chapter_edit(monkeypat
 
 # --- chapter reads under the measured first show ---------------------------
 
-def test_a_chapter_read_is_an_ordinary_result_under_the_measured_frame():
-    """Owner Q4: the monolith exempted book chapters from any delivery bound; the
-    books stay whole where they are REQUIRED (the system prompt), while a tool
-    READ of a chapter is a result like any other -- whole when the measured frame
-    holds it, a head+tail range with its exact source when it does not. No path
-    class decides that; the compat renderer invents no cap without a measurement."""
-    from ouroboros.loop_tool_execution import _truncate_tool_result
-    from ouroboros.tool_capabilities import UNTRUNCATED_REPO_READ_PREFIXES, requested_result_view
+def test_a_chapter_read_is_an_ordinary_result_under_the_measured_frame(tmp_path):
+    """The books stay whole where they are REQUIRED (the system prompt), while a
+    tool READ of a chapter is a result like any other -- whole when the measured
+    frame holds it, a head+tail range with its exact source when it does not. No
+    path class decides that."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.tool_capabilities import requested_result_view
     from ouroboros.tool_result_delivery import RECOVER_PAGEABLE, RESULT_VIEW_MARKER
+    from tests._tool_result_delivery_shared import first_show
 
     oversized = "x" * 85_000 + "\nLAST LINE"
     for rel in ("docs/architecture/06-1-loop-tools-and-safety.md", "docs/development/06-rules-by-change-class.md",
                 "docs/reference-books-migration.md"):
         args = {"path": rel}
         assert requested_result_view(args) is None  # a plain read asks for no particular form
-        assert _truncate_tool_result(oversized, "read_file", args) == oversized, rel
-        view = _truncate_tool_result(oversized, "read_file", args, allowance_chars=6_000)
-        assert len(view) < len(oversized) and "LAST LINE" in view and RESULT_VIEW_MARKER in view, rel
-        assert RECOVER_PAGEABLE in view or "FULL_RESULT_SOURCE_UNAVAILABLE" in view
-    # The book-source class still exists as classification (prompts, both books).
-    assert "docs/architecture/" in UNTRUNCATED_REPO_READ_PREFIXES
+        assert first_show(tmp_path, "read_file", oversized, args, window=200_000)["result"] == oversized, rel
+        row = first_show(tmp_path, "read_file", oversized, args, window=20_000)
+        view = row["result"]
+        assert row["result_partial"] is True and len(view) < len(oversized), rel
+        assert "LAST LINE" in view and RESULT_VIEW_MARKER in view and RECOVER_PAGEABLE in view, rel
+        assert read_actor_source_bytes(tmp_path, "first-show", row["result_source_ref"]).decode() == oversized, rel
 
 
 def test_a_chapter_larger_than_its_frame_gets_a_range_never_a_silent_cut(tmp_path):
@@ -198,10 +198,10 @@ def test_a_chapter_larger_than_its_frame_gets_a_range_never_a_silent_cut(tmp_pat
     silent cut, so range delivery stays load-bearing. Whether every chapter fits one
     default read is the size lane's own test (``tests/test_reference_book_budgets.py``);
     here that band's two numbers are pinned to the reader's own."""
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.reference_books import load_reference_book
-    from ouroboros.tool_capabilities import TOOL_RESULT_LIMITS, UNTRUNCATED_REPO_READ_PREFIXES
+    from ouroboros.tool_capabilities import TOOL_RESULT_LIMITS
     from ouroboros.tool_result_delivery import RESULT_VIEW_MARKER
+    from tests._tool_result_delivery_shared import first_show
 
     from ouroboros import reference_books
     from ouroboros.tools.registry import ToolRegistry
@@ -212,11 +212,14 @@ def test_a_chapter_larger_than_its_frame_gets_a_range_never_a_silent_cut(tmp_pat
     assert reference_books.CHAPTER_READ_CHARS == TOOL_RESULT_LIMITS["read_file"]
     chapters = [chapter for book_id in BOOK_ENTRYPOINTS for chapter in load_reference_book(REPO, book_id).chapters]
     for chapter in chapters:
-        assert chapter.source_path.startswith(UNTRUNCATED_REPO_READ_PREFIXES)
+        assert book_path_role(chapter.source_path) == "chapter"
     largest = max(chapters, key=lambda chapter: len(chapter.raw))
     text = largest.raw.decode("utf-8")
-    view = _truncate_tool_result(text, "read_file", {"path": largest.source_path}, allowance_chars=6_000)
-    assert len(view) < len(text) and RESULT_VIEW_MARKER in view
+    row = first_show(tmp_path, "read_file", text, {"path": largest.source_path}, window=20_000)
+    assert row["result_partial"] is True and len(row["result"]) < len(text) and RESULT_VIEW_MARKER in row["result"]
+    (start, end), = row["result_source_view"]["omitted_ranges"]
+    cursor = row["result_source_view"]["read_omitted"]
+    assert (cursor["tool"], cursor["start_char"], cursor["max_chars"]) == ("read_file", start, end - start)
 
 
 # --- the mandatory-read corpus --------------------------------------------
@@ -249,7 +252,7 @@ def test_the_scope_session_governance_map_addresses_chapters():
     maps = governance_context(
         REPO, surface="scope", touched_paths=(), delivery="retrieving",
         checklist_section_text="(scope checklist)").navigation
-    assert "Source: `docs/architecture/10-key-invariants.md`" in maps
+    assert ": docs/architecture/10-key-invariants.md\n" in maps
     # The checklist book arrives as its applicable section plus a pointer to the
     # rest, so the navigation names it without mapping it.
     assert "`docs/CHECKLISTS.md` — the complete checklist book" in maps

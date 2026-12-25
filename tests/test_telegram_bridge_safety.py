@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -148,7 +150,8 @@ def test_slash_messages_are_not_injected(tmp_path, monkeypatch):
     refused, help_reply = FakeTelegramClient.instances[-1].sent
     for chat_id, text in (refused, help_reply):
         assert chat_id == 42 and "Telegram skill's settings" in text
-    assert "strict mode" in refused[1] and "full_access" in help_reply[1]
+    assert "This command" in refused[1] and "strict mode" in refused[1], "a path or a sentence with a slash goes through"
+    assert "full_access" in help_reply[1]
 
 
 @pytest.mark.parametrize("said,strict,safe,full", [
@@ -162,6 +165,17 @@ def test_a_mode_keeps_only_host_commands_from_the_phone(tmp_path, said, strict, 
     """Strict takes no command, safe those that read a state; a path is words in every mode."""
     plugin = _load_plugin(tmp_path)
     assert [plugin._translate_command(said, mode) for mode in ("strict", "safe", "full_access")] == [strict, safe, full]
+
+
+def test_help_names_in_each_mode_exactly_the_commands_it_lets_through(tmp_path):
+    plugin = _load_plugin(tmp_path)
+    words = plugin._LOCALIZED_TEXTS["en"]["help_text"]
+    added = {mode: re.findall(r"`(/[^`]+)`", words.split(f"**{mode}** — ")[1].split("\n")[0])
+             for mode in ("strict", "safe_commands", "full_access")}
+    assert added["strict"] == [] and "/status" in added["safe_commands"] and "/restart" in added["full_access"]
+    for mode in added:
+        passed = [said for said in sum(added.values(), []) if plugin._translate_command(said, mode) == said]
+        assert passed == [said for name in list(added)[:list(added).index(mode) + 1] for said in added[name]]
 
 
 def test_full_access_injects_raw_slash_commands(tmp_path, monkeypatch):
@@ -329,19 +343,20 @@ def _private_or_group(plugin, uid, text, sender=42, chat=42, kind="private"):
 
 def _deliver(plugin, api, client, updates, on_group, *, authorize=None, limit=3):
     """One Telegram batch through the shipped handler and the bridge's own rules; its position is read from the file,
-    as a restarted poller reads it."""
+    as a restarted poller reads it. A confirmed Panic ends the batch."""
     cursor = plugin.PollCursor(Path(api.get_state_dir()) / "poll_offset.json", "https://api.telegram.org")
-    asyncio.run(plugin.handle_poll_batch(
-        api, client, updates, cursor, types.SimpleNamespace(current=lambda _generation: True), 1, "42", limit,
-        "full_access", "en", authorize=authorize or plugin._authorized_owner, is_panic=plugin._panic_update,
-        panic_is_current=plugin._panic_is_current, starts_work=plugin._starts_owner_work, on_group=on_group,
-        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback))
+    with contextlib.suppress(plugin.HostStopping):
+        asyncio.run(plugin.handle_poll_batch(
+            api, client, updates, cursor, types.SimpleNamespace(current=lambda _generation: True), 1, "42", limit,
+            "full_access", "en", authorize=authorize or plugin._authorized_owner, is_panic=plugin._panic_update,
+            panic_is_current=plugin._panic_is_current, on_group=on_group,
+            on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback))
     return cursor
 
 
 def test_an_unreadable_sender_is_logged_by_class_once_and_only_after_the_owners_panic(tmp_path, monkeypatch):
-    """A /panic whose sender id is no number neither hides the owner's own nor puts a log line before it. A start
-    from such an id, held past the limit, does not stop the batch and is settled only on its own turn."""
+    """A /panic whose sender id is no number neither hides the owner's own nor puts a log line before it: that line
+    waits for its own turn, after the next start. The owner's start before their Panic is held, and they are told."""
     plugin = _load_plugin(tmp_path)
     api, client = FakeApi(tmp_path), FakeTelegramClient("token")
     events = api.logs  # one order for the host's commands, the group's turn and the log
@@ -360,15 +375,18 @@ def test_an_unreadable_sender_is_logged_by_class_once_and_only_after_the_owners_
              _private_or_group(plugin, 15, "/panic")]
     report = ("warning", "Telegram update processing failed (ValueError).", {})
 
+    async def call(method, *, data):
+        events.append((method, data["reply_to_message_id"], data["text"]))
+
+    monkeypatch.setattr(client, "call", call)
     cursor = _deliver(plugin, api, client, batch, on_group)
-    assert events == [("host", "/panic", {}), report]  # the owner's Panic also retired the start before it
-    assert cursor.offset == 0 and not cursor.is_replay(batch[3])
-    cursor = _deliver(plugin, api, client, batch, on_group)  # given again for the group that waited
-    assert events[2:] == [("group", 11, {})]
+    assert events == [("host", "/panic", {})] and cursor.offset == 0
+    cursor = _deliver(plugin, api, client, batch, on_group)  # the next start
+    assert events[1:] == [("group", 11, {}), ("sendMessage", 15, plugin._LOCALIZED_TEXTS["en"]["before_panic"]), report]
     assert cursor.offset == 14 and not cursor.is_replay(batch[3])
     cursor = _deliver(plugin, api, client, batch[3:], on_group)
-    assert events[3:] == [report] and cursor.offset == 16
-    assert client.sent == []  # nobody is told: neither the owner nor the unreadable sender
+    assert events[4:] == [report] and cursor.offset == 16
+    assert client.sent == []  # the unreadable sender is told nothing
 
 
 def test_a_panic_lookahead_never_takes_a_token_change_or_a_cancellation_for_nobody(tmp_path):

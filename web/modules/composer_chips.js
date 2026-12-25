@@ -5,9 +5,10 @@
 // own refresh (15 seconds at least), only while a room showing chips is on screen and the page is visible; after a
 // failed read it backs off and the chip shows a muted "—" with the reason in its description. A chip the owner hid is
 // never read. The row stays one line: the chips take the room the host capsules leave, and those that do not fit fold
-// into one "+N" chip whose list holds them.
+// into one "+N" chip whose list holds them. A chip's name translates with the page; what its source answered stays as
+// written, so its accessible name and its description are said here and the page's overlay reads neither.
 import { fetchJson } from './api_client.js';
-import { fmt } from './i18n.js';
+import { fmt, tx, withPassiveLookups } from './i18n.js';
 import { draftPort, getContributions, runContributionAction } from './contributions.js';
 import { setChipOverflow } from './composer_plus.js';
 
@@ -32,11 +33,14 @@ export function chipValue(reply) {
 export function chipFace({ item, value, error }) {
     if (error) {
         return { text: '—', tone: 'muted',
-            title: fmt('{label} could not be read: {reason}', { label: item.label, reason: error }) };
+            title: fmt('{label} could not be read: {reason}', { label: { own: item.label }, reason: error }) };
     }
     return { text: value?.text || '', tone: value?.tone || '',
-        title: value?.title || (value && value.full !== value.text ? value.full : '') || item.title || '' };
+        title: value?.title || (value && value.full !== value.text ? value.full : '') || tx(item.title) };
 }
+
+/** A chip's name with its value, two words to a screen reader too. */
+const spoken = (item, face) => (face.text ? fmt('{label} {value}', { label: { own: item.label }, value: face.text }) : tx(item.label));
 
 /**
  * The page's reader of chip sources over `store` (contributions.js). `watch()` says a room shows chips on screen and
@@ -211,6 +215,7 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
     more.className = 'chat-composer-chip chat-chip-more ui-hit-area';
     more.setAttribute('aria-haspopup', 'menu');
     more.setAttribute('aria-expanded', 'false');
+    more.setAttribute('data-i18n-skip-attrs', '');
     more.hidden = true;
     slot.append(more);
     // The list behind "+N" is the composer's own menu sheet (keyboard, pointer and focus rules of "+").
@@ -221,10 +226,12 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
         button.type = 'button';
         button.className = 'chat-composer-chip ui-hit-area';
         button.dataset.chipKey = key;
+        button.setAttribute('data-i18n-skip-attrs', '');
         for (const part of ['name', 'dot', 'value']) {
             const span = doc.createElement('span');
             span.className = `chat-chip-${part}`;
             if (part === 'dot') span.setAttribute('aria-hidden', 'true');
+            else if (part === 'value') span.setAttribute('data-i18n-authored', '');
             button.append(span);
         }
         // A press keeps the focus where it is (a phone keeps its keyboard), like "+".
@@ -241,8 +248,7 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
         value.hidden = !face.text;
         button.dataset.tone = face.tone;
         button.title = face.title;
-        // The name and the value are separate words to a screen reader too.
-        button.setAttribute('aria-label', face.text ? `${entry.item.label} ${face.text}` : entry.item.label);
+        button.setAttribute('aria-label', spoken(entry.item, face));
     }
 
     /** Show every chip that fits beside the host capsules; the rest fold into "+N". */
@@ -279,17 +285,15 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
         setChipOverflow(composer, roomless ? folded.map((entry) => {
             const face = chipFace(entry);
             return { key: entry.item.key, skill: entry.item.skill, skill_label: entry.item.skill_label,
-                label: face.text ? `${entry.item.label} ${face.text}` : entry.item.label, title: face.title,
-                onSelect: () => act(entry.item.key) };
+                label: spoken(entry.item, face), title: face.title, onSelect: () => act(entry.item.key) };
         }) : []);
         if (!folded.length) delete slot.dataset.folded;
         more.textContent = `+${folded.length}`;
         more.setAttribute('aria-label', fmt('{count} more', { count: folded.length }));
-        more.title = folded.map((entry) => entry.item.label).join(', ');
+        more.title = folded.map((entry) => tx(entry.item.label)).join(', ');
         list.setSections([{ key: 'chips', items: folded.map((entry) => {
             const face = chipFace(entry);
-            return { key: entry.item.key, label: face.text ? `${entry.item.label} ${face.text}` : entry.item.label,
-                title: face.title, onSelect: () => act(entry.item.key) };
+            return { key: `chip:${entry.item.key}`, label: spoken(entry.item, face), title: face.title, onSelect: () => act(entry.item.key) };
         }) }]);
     }
 
@@ -311,6 +315,8 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
     }
 
     const offFeed = feed.onChange(render);
+    const page = doc.defaultView, resay = () => withPassiveLookups(render);  // what the chips said themselves is said again
+    page?.addEventListener?.('ouro:language-changed', resay);
     const stopSeeing = observe(slot, (visible) => {
         if (visible && !release) release = feed.watch();
         else if (!visible && release) { release(); release = null; }
@@ -320,6 +326,7 @@ export function bindComposerChips({ composer, menu, feed = getChipFeed(), notice
 
     return () => {
         offFeed();
+        page?.removeEventListener?.('ouro:language-changed', resay);
         stopSeeing();
         stopSizing();
         release?.();

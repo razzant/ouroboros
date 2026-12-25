@@ -12,6 +12,7 @@ Closes the incident classes with tests:
 
 from __future__ import annotations
 import json
+import os
 import pytest
 from ouroboros import cancel_intents as ci
 from ouroboros import store_import
@@ -543,6 +544,40 @@ def test_a_live_claim_is_never_stolen_and_an_abandoned_one_is(tmp_path):
     store.write_text(json.dumps(data), encoding="utf-8")
     assert ci.claim_is_abandoned(ci.active_intent(tmp_path, "excl1")) is True
 
+@pytest.mark.parametrize("claimed_by", ["an earlier server", "a server of an older release",
+                                        "an earlier server whose pid a stranger bears", "this server"])
+def test_a_claim_of_an_earlier_server_is_taken_over_whoever_bears_its_pid(tmp_path, monkeypatch, claimed_by):
+    """The next server of a container is often PID 1 again, a direct restart keeps its number, and after a reboot any
+    program may bear it: a Stop the server before had begun looked owned by a live process for good, and neither another
+    press nor another restart moved it."""
+    from ouroboros import process_custody
+
+    with monkeypatch.context() as earlier:
+        if claimed_by != "this server":
+            earlier.setattr(process_custody, "_SESSION_ID", "the-generation-before")
+        ci.request_cancel(tmp_path, "samepid")
+        claim = ci.claim_intent(tmp_path, "samepid", owner="custody-1")
+        assert claim["claim_pid"] == os.getpid()
+    if claimed_by == "a server of an older release":  # its rows name no generation; this one always does
+        store = tmp_path / "state" / "cancel_intents.json"
+        data = json.loads(store.read_text(encoding="utf-8"))
+        del data["intents"]["samepid"]["claim_session"]
+        store.write_text(json.dumps(data), encoding="utf-8")
+    if claimed_by == "an earlier server whose pid a stranger bears":
+        store = tmp_path / "state" / "cancel_intents.json"
+        data = json.loads(store.read_text(encoding="utf-8"))
+        data["intents"]["samepid"]["claim_pid"] = os.getppid()
+        store.write_text(json.dumps(data), encoding="utf-8")
+    gone = claimed_by != "this server"
+    assert ci.claim_is_abandoned(ci.active_intent(tmp_path, "samepid")) is gone
+    assert ci.claim_still_owned(tmp_path, "samepid", claim) is not gone, "never both abandoned and ours"
+    taken = ci.claim_intent(tmp_path, "samepid", owner="custody-2")
+    assert (taken["generation"], bool(taken.get("claim_refused"))) == ((2, False) if gone else (1, True))
+    if gone:
+        ci.release_claim(tmp_path, "samepid", request_id=taken["request_id"], expected_generation=2, error="tried")
+        assert not {"claim_pid", "claim_session"} & set(ci.active_intent(tmp_path, "samepid"))
+
+
 def test_stale_claimants_release_and_settle_are_fenced_by_generation(tmp_path):
     """A-F2: ``generation`` is a FENCE, not forensics."""
     ci.request_cancel(tmp_path, "fence1")
@@ -621,28 +656,6 @@ def test_withdraw_intent_retires_only_the_callers_own_withdrawable_row(tmp_path)
                  if row.get("event") == "settled" and row.get("outcome") == "withdrawn"]
     assert [(row["task_id"], row["request_id"], row["generation"], row["detail"]) for row in withdrawn] == [
         ("wd-own", own["request_id"], own["generation"], "resumed")]
-
-def test_mark_intent_scope_is_widen_only(tmp_path):
-    """GR2-1d: single→cascade widens; cascade→single is refused as a no-op plus
-    a forensic row (a narrowed record would replay the root alone)."""
-    original = ci.request_cancel(tmp_path, "w1", source="http_single", stop_action_id="first-press")
-    assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_SINGLE
-    assert ci.mark_intent_scope(tmp_path, "w1", ci.SCOPE_CASCADE) is True
-    assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
-
-    assert ci.mark_intent_scope(tmp_path, "w1", ci.SCOPE_SINGLE) is False
-    assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
-    trail = (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
-    assert "scope_narrow_refused" in trail
-    [changed] = [row for row in map(json.loads, trail.splitlines()) if row.get("event") == "scope_recorded"]
-    assert (changed["task_id"], changed["request_id"], changed["control_id"]) == (
-        "w1", original["request_id"], original["followup_stop"]["control_id"])
-
-    # The re-request path is widen-only too: an explicit single re-request over
-    # a cascade intent must not narrow the recorded shape.
-    again = ci.request_cancel(tmp_path, "w1", scope=ci.SCOPE_SINGLE)
-    assert again["already_requested"] is True
-    assert ci.active_intent(tmp_path, "w1")["scope"] == ci.SCOPE_CASCADE
 
 def test_request_cancel_mints_a_cascade_coordination_intent_over_a_settled_target(tmp_path):
     """GR2-1b (store half): the cascade ingress may mint over a SETTLED root —

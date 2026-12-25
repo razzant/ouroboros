@@ -191,6 +191,7 @@ def test_provider_test_gateway_contract_shape_is_exact():
         "connection": {"type": "string"},
         "api_key_setting": {"enum": ["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]},
         "connection_edit": {"type": "string"},
+        "connections_if_unchanged": {"type": "string"},
         "draft_only": {"type": "boolean"},
     }
     # The published schema represents mappings as objects; Python also pins the flat string values.
@@ -205,7 +206,7 @@ def test_provider_test_gateway_contract_shape_is_exact():
         "error": {"type": "string"},
         "caution": {"type": "string"},
         "code": {"enum": ["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]},
-        "model": {"type": "string"},  # additive: a Kimi Code Test's requested model ID
+        "model": {"type": "string"},  # additive: the model ID a Kimi or Hopscotch Test requested
     }
 
 

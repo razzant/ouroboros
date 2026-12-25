@@ -50,9 +50,9 @@ def _card_path(root: Any, card_id: str) -> pathlib.Path:
     return pathlib.Path(root) / CARDS_DIR / f"{card_id}.json"
 
 
-def _update(path: pathlib.Path, mutate: Any) -> Dict[str, Any]:
+def _update(path: pathlib.Path, mutate: Any, *, strict: bool = True) -> Dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)  # the sidecar lock lives beside the file
-    return update_json_locked(path, mutate)
+    return update_json_locked(path, mutate, strict_existing_dict=strict)
 
 
 def load_card(root: Any, card_id: Any) -> Optional[Dict[str, Any]]:
@@ -509,7 +509,7 @@ def pin_card(root: Any, card_id: str) -> Dict[str, Any]:
             raise CardStoreError("pins_full", f"at most {MAX_PINS} cards can be kept; remove one first")
         return {"pins": [*pins, pin]}
 
-    _update(pathlib.Path(root) / PINS_FILE, mutate)
+    _update(pathlib.Path(root) / PINS_FILE, mutate, strict=False)  # a damaged list of pins starts anew
     return pin
 
 
@@ -525,7 +525,7 @@ def unpin_card(root: Any, card_id: str) -> bool:
         removed.append(True)
         return {"pins": kept}
 
-    _update(pathlib.Path(root) / PINS_FILE, mutate)
+    _update(pathlib.Path(root) / PINS_FILE, mutate, strict=False)  # a damaged list of pins starts anew
     return bool(removed)
 
 

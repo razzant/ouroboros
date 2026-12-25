@@ -15,11 +15,11 @@ Scopes:
   - ``daemon``:  installation-owned processes (e.g. the shared Claudexor daemon)
                  outlive generations — never killed. Skill COMPANIONS also record
                  daemon scope but are the exception: ``reap_orphaned_processes``
-                 reaps them on owner-uninstall or a foreign generation.
+                 ends those of an earlier generation.
 
 This module deliberately lives OUTSIDE platform_layer (primitives-only) and
 adds no policy to the panic layers it complements (``_active_subprocesses``,
-port sweeps, Windows Job Objects all stay).
+Windows Job Objects).
 """
 
 from __future__ import annotations
@@ -169,7 +169,7 @@ def record_process(
 
         measured = _fingerprint_birth(entry, at_spawn=True) if singleton else None
         entry["kernel_birth"] = measured or process_kernel_birth(pid) or ""
-    if not append_jsonl(ledger_path(drive_root), entry):
+    if not append_jsonl(ledger_path(drive_root), entry, ensure_record_boundary=True):
         raise OSError("process custody record could not be written")
     from ouroboros.owned_shutdown import record_ledgered_process
 
@@ -455,53 +455,27 @@ def _read_ledger(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
     return _read_ledger_records(drive_root, strict=False)[1]
 
 
-def stop_proven_companions(drive_root: pathlib.Path, companions: dict, log) -> list:
-    """The launcher's limited close of its recorded companions (``kill_runtime_orphans``, #5015). Their record names
-    a PID, no birth; this ledger's row of that start (same PID and purpose) proves it by measured birth and command,
-    before and after its pin; the stop goes to that pin, never the PID. Others alive: one ``log`` line, left running."""
-    from ouroboros.platform_layer import capture_process_stop_target, request_process_tree_kill
-    try:  # with no companion the ledger is not opened
-        rows, unread = (_limited_ledger_rows(drive_root) if companions else {}), ""
-    except Exception as exc:  # a FIFO, a folder, an oversize or unreadable ledger proves nothing
-        rows, unread = {}, f"process ledger not read: {type(exc).__name__}: {exc}"
-    requests, unconfirmed = [], []
-    for item in companions.values():
-        pid, purpose, why = 0, str(item)[:200], unread or "no matching custody row"
-        try:
-            pid, purpose = int(item.get("pid") or 0), f"companion:{item.get('skill_name')}:{item.get('name')}"
-            row = rows.get((pid, purpose[:200]))  # as ``record_process`` writes it
-            if row is not None and process_fingerprint_matches(row, require_measured=True):
-                why = "its pin failed"
-                target = capture_process_stop_target(pid)
-                if not process_fingerprint_matches(row, require_measured=True):
-                    why = "another identity once pinned"
-                elif (request := request_process_tree_kill(target)).get("requested"):
-                    requests.append(request)
-                    continue
-                else:
-                    why = f"its pin cannot be signalled: {request.get('error', '')}"
-        except Exception as exc:  # a malformed item or a failed measurement: unconfirmed; the others still looked at
-            why = f"{why}: {type(exc).__name__}"
-        try:
-            named = pid <= 0 or pid_is_alive(pid)
-        except Exception:
-            named = True
+def stop_recorded_companions(drive_root: pathlib.Path, log, *, earlier: bool = False, bounded: bool = False) -> List[int]:
+    """End this installation's companions by their ledger rows, each only where its birth proves it, with the group it
+    leads (``signal_recorded``): never a PID or a port some other file names. One that cannot be proven is named in one
+    ``log`` line and left running. The launcher's every close and Panic use it, waiting for nothing; ``earlier`` is a
+    server's start, which ends what an earlier server left and sees it gone, since its own companions take that place.
+    The ledger is read without waiting, one regular file, ``bounded`` within ``LIMITED_LEDGER_CAP`` (#5015)."""
+    readable, rows, _ = _read_ledger_records(pathlib.Path(drive_root), strict=False, cap=LIMITED_LEDGER_CAP if bounded else -1)
+    if not readable:
+        log.warning("Companions left running, if any: the process ledger that names them cannot be read")
+    rows = [row for row in rows if str(row.get("purpose") or "").startswith("companion:") and _fingerprint_matches(row)
+            and not (earlier and str(row.get("session_id") or "") == _SESSION_ID)]
+    asked = [row for row in rows if signal_recorded(row)]
+    deadline = time.monotonic() + (_REAP_CONFIRM_SEC if earlier else 0.0)
+    while any(map(_fingerprint_matches, asked)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    still = list(filter(_fingerprint_matches, asked))
+    for said, named in (("stopped", [r for r in asked if r not in still]), ("asked to end, not seen to", still),
+                        ("left running, not proven this installation's own", [r for r in rows if r not in asked])):
         if named:
-            unconfirmed.append(f"{purpose} pid={pid} ({why})")
-    if unconfirmed:
-        log.warning("Recorded companions left running, not stopped as this installation's own: %s",
-                    "; ".join(unconfirmed))
-    return requests
-
-
-def _limited_ledger_rows(drive_root: pathlib.Path) -> dict:
-    """``(pid, purpose)``: the latest row; read without waiting, one regular file of ``LIMITED_LEDGER_CAP`` at most."""
-    try:
-        snapshot = _ledger_bytes(drive_root, LIMITED_LEDGER_CAP)
-    except FileNotFoundError:
-        return {}
-    latest = {key: row for row, key in map(_ledger_line, snapshot.splitlines()) if key}
-    return {(int(row["pid"]), str(row.get("purpose") or "")): row for row in latest.values()}
+            log.warning("Companions %s: %s", said, "; ".join(f"{row['purpose']} pid={row['pid']}" for row in named))
+    return [int(row["pid"]) for row in asked]
 
 
 def _rewrite_ledger(
@@ -914,7 +888,7 @@ def record_launch_purpose(record: Dict[str, Any]) -> str:
 def record_birth_matches(record: Dict[str, Any]) -> bool:
     """A launch record's leader is still the process it recorded: pid and birth (``canonical_birth`` on both sides).
     Service records and memory-gated command records alike: the command was registered as its gate shim and has
-    exec'd its argv since, so its command hash no longer names it; a birth survives an exec and is not reused."""
+    exec'd its argv since, so its command line no longer names it; a birth survives an exec and is not reused."""
     from ouroboros.process_census import birth_text, canonical_birth
 
     return canonical_birth(birth_text(int(record.get("host_pid") or 0))) == canonical_birth(record.get("host_birth"))
@@ -1335,8 +1309,6 @@ def reap_orphaned_processes(
     drive_root: pathlib.Path,
     *,
     running_task_ids: Optional[Any] = None,
-    live_owner_skills: Optional[set] = None,
-    enforce_companion_reap: bool = False,
     retained_purposes: Optional[set[str]] = None,
 ) -> List[int]:
     """Kill ledgered processes whose owning generation/task is gone.
@@ -1361,30 +1333,11 @@ def reap_orphaned_processes(
         matches. The ledger's drive root and exact recorded process remain the
         provenance; a purpose name alone never rescues a stale/recycled row.
       - skill COMPANIONS (purpose ``companion:<skill>:<name>``, recorded under
-        daemon scope) are the exception to daemon-keep: reap when the owner skill
-        is UNINSTALLED (not in ``live_owner_skills``) OR the entry is from a
-        FOREIGN generation (``CompanionSupervisor.start()`` always re-spawns a
-        fresh pid, so a fingerprint-matching companion from another generation is
-        a stale duplicate that also blocks the re-spawn on a port conflict).
-        Same-session companions are killed only when their owner is uninstalled.
-        ``live_owner_skills`` (installed skill names, disk-derived) is passed in
-        to keep this module policy-free; if None **or empty** the companion
-        clause keeps everything (fail-safe — never mass-kill on missing info; an
-        explicitly empty set is normalized to None below, so no caller can
-        trigger a companion mass-reap by passing an empty install set). Transient
-        not-live states (disabled / review / deps) are ``stop_skill``'s job, not
-        the reaper's. ``enforce_companion_reap=False`` (default) is LOG-ONLY:
-        records a ``process_would_reap`` event instead of killing — a safe first
-        rollout; flip to True to enforce.
+        daemon scope) are the exception to daemon-keep: one of another generation
+        ends, since its supervisor is gone and this one's starts its own. The
+        current generation's are its supervisor's alone (``CompanionSupervisor``).
     """
     drive_root = pathlib.Path(drive_root)
-    # Fail-safe (defense-in-depth): an explicitly EMPTY live_owner_skills means
-    # UNKNOWN (keep-all), NOT "every skill uninstalled". The only production
-    # producer (server._installed_skill_names) already coalesces an empty/failed
-    # discovery to None; normalizing here too guarantees no caller can trigger a
-    # companion mass-reap by handing in an empty set.
-    if live_owner_skills is not None and not live_owner_skills:
-        live_owner_skills = None
     from ouroboros.launch_custody import read_custody
 
     custody = read_custody(drive_root, strict=False)
@@ -1430,44 +1383,7 @@ def reap_orphaned_processes(
             and owner_task
             and owner_task not in running_task_ids
         )
-        # Skill companions (purpose "companion:<skill>:<name>", daemon scope):
-        # reap when the owner skill is uninstalled OR the entry is from a foreign
-        # generation (start() always re-spawns → another generation's companion
-        # is a stale duplicate). Fail-safe: keep when the live set is unknown or
-        # the purpose can't be parsed. Same-session companions are killed only
-        # when their owner is uninstalled; foreign-generation ones always are.
-        if purpose.startswith("companion:"):
-            parts = purpose.split(":", 2)
-            owner_skill = parts[1] if (len(parts) >= 3 and parts[0] == "companion") else ""
-            owner_uninstalled = (
-                bool(owner_skill)
-                and live_owner_skills is not None
-                and owner_skill not in live_owner_skills
-            )
-            reapable = (
-                live_owner_skills is not None
-                and bool(owner_skill)
-                and (owner_uninstalled or not same_session)
-            )
-            if not reapable:
-                survivors.append(entry)
-                continue
-            if not enforce_companion_reap:
-                # First-rollout safety: record the intent, do NOT kill yet.
-                append_jsonl(drive_root / "logs" / "supervisor.jsonl", {
-                    "ts": utc_now_iso(),
-                    "type": "process_would_reap",
-                    "pid": pid,
-                    "pgid": int(entry.get("pgid") or 0),
-                    "purpose": purpose,
-                    "owner_skill": owner_skill,
-                    "reason": "owner_uninstalled" if owner_uninstalled else "foreign_generation",
-                    "stale_session": str(entry.get("session_id") or ""),
-                })
-                survivors.append(entry)
-                continue
-            # enforce → fall through to the kill block below
-        elif scope == "daemon" or (same_session and not task_owner_gone):
+        if (scope == "daemon" and not purpose.startswith("companion:")) or (same_session and not task_owner_gone):
             survivors.append(entry)
             continue
         if launch:

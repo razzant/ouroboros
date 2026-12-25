@@ -33,17 +33,52 @@ def proc_start_ticks(pid: int) -> int:
         return 0
 
 
-def _ps_start(pid: int, env: dict | None = None) -> str:
+def _ps(pid: int, field: str, env: dict | None = None) -> str:
     try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
+        out = subprocess.run(["ps", "-o", field, "-p", str(pid)], capture_output=True, text=True, timeout=5, env=env)
     except Exception:
         return ""
     return (out.stdout or "").strip() if out.returncode == 0 else ""
 
 
+def process_name(pid: int) -> str:
+    """The program a POSIX process runs, to be named to a person: never its arguments, which can hold a key."""
+    return os.path.basename(_ps(pid, "comm="))
+
+
+def set_apart(proc) -> dict[int, str]:
+    """PID and birth of what a held child's POSIX group started outside that group, each still under its starter: once
+    the starter has ended, nothing tells whose it was. Empty where nothing vouches for the group's number, before the
+    look or after it. A Windows Job holds them all."""
+    from ouroboros import platform_layer as platform
+
+    if "_ouroboros_group_held" not in vars(proc) or not retained_child_group(proc, wait=1.0):
+        return {}
+    children, leader = platform._process_children() or {}, proc.pid
+    members = {leader} | {pid for pids in children.values() for pid in pids if platform.process_group_id(pid) == leader}
+    below = {pid for member in members for pid in platform._snapshot_descendants(member, children)}
+    births = {pid: birth for pid in below - members if (birth := platform.process_start_time(pid))}
+    return births if retained_child_group(proc, wait=1.0) else {}
+
+
+def still_running(births: dict[int, str]) -> dict[int, str]:
+    """Those of ``births`` whose PID still bears its birth."""
+    from ouroboros import platform_layer as platform
+
+    return {pid: birth for pid, birth in births.items() if platform.process_start_time(pid) == birth}
+
+
+def end_measured(births: dict[int, str], *, force: bool = False) -> None:
+    """Ask, or ``force``, the end of each process that still bears its birth."""
+    from ouroboros import platform_layer as platform
+
+    for pid in still_running(births):
+        platform.deliver_signal(pid, graceful=not force)
+
+
 def process_start_date(pid: int) -> str:
     """``ps``'s own date of a start, asked in the C locale without ``TZ``: one text whoever asks."""
-    return _ps_start(pid, {**{key: value for key, value in os.environ.items() if key != "TZ"}, "LC_ALL": "C"})
+    return _ps(pid, "lstart=", {**{key: value for key, value in os.environ.items() if key != "TZ"}, "LC_ALL": "C"})
 
 
 def process_start_time_legacy(pid: int) -> str:
@@ -55,7 +90,7 @@ def process_start_time_legacy(pid: int) -> str:
         return ""
     if platform.IS_WINDOWS:
         return platform.process_start_time(pid)
-    return _ps_start(pid) or str(proc_start_ticks(pid) or "")
+    return _ps(pid, "lstart=") or str(proc_start_ticks(pid) or "")
 
 
 def windows_process_observation(pid: int) -> tuple[str | None, bool | None]:
@@ -121,7 +156,7 @@ def observe_child_exit(pid: int, flags: int = 0) -> tuple[int, int]:
     return result.si_pid, (result.si_status << 8 if result.si_code == os.CLD_EXITED else result.si_status)
 
 
-def retained_child_group(proc, *, release: bool = False, kill: bool = False, wait: float = 0.0,
+def retained_child_group(proc, *, release: bool = False, kill: bool = False, term: bool = False, wait: float = 0.0,
                          measured: bool = False, busy: list | None = None,
                          kill_before: float | None = None) -> bool:
     """Use a retained, waitable session leader, never a saved numeric group alone.
@@ -175,6 +210,8 @@ def retained_child_group(proc, *, release: bool = False, kill: bool = False, wai
                 proc._ouroboros_group_held = None if measured else False
             elif kill:
                 return (kill_before is None or monotonic() < kill_before) and platform.kill_process_group_id(proc.pid)
+            elif term:
+                return platform.terminate_process_group_id(proc.pid)
             return True
         except ChildProcessError:
             proc._ouroboros_group_held = False

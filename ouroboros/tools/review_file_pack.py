@@ -432,8 +432,9 @@ def _git_blob_text(repo_dir: Path, spec: str) -> str:
 # (owner decision, F3 Q4 = A: "the same one-line cut with the same disclosure").
 CARRIER_CUT_REASON = (
     "release carrier changed only inside its declared version spans "
-    "(release_sync VERSION_CARRIER_SPANS); the release preflight has already verified "
-    "every carrier against VERSION (version_carrier_desyncs)"
+    "(release_sync VERSION_CARRIER_SPANS); in Ouroboros's own body the release preflight checks the carriers against VERSION "
+    "and README's Version History (release_metadata_findings), and a finding this wave continued past stands under "
+    "'Preflight test execution'"
 )
 
 
@@ -443,8 +444,8 @@ def span_only_release_carriers(
     """The touched release carriers whose reviewed change sits entirely inside
     their declared version spans — the ONE carrier-cut predicate of a packet.
 
-    ``paths`` must name ``VERSION`` (a release bump: the release preflight has
-    verified every carrier against it); otherwise nothing is cut. The pair
+    ``paths`` must name ``VERSION`` (a release bump; the body's release preflight
+    checks every carrier against it); otherwise nothing is cut. The pair
     compared is the packet's OWN reviewed change, HEAD→index (``files`` is that
     reviewed side where the packet has already read it). A carrier edited
     outside its spans, one new or deleted at either end, and a malformed or
@@ -512,9 +513,9 @@ def triad_pack_exclusions(
       entirely inside their declared version spans
       (``span_only_release_carriers`` over the ``release_sync`` carrier SSOT;
       uv.lock's 730 KB root-version bump is the money case). The staged diff
-      carries the complete change and the commit preflight
-      (``version_carrier_desyncs``, ``tools/review.py``) has already verified
-      every staged carrier against VERSION;
+      carries the complete change, and in the body the commit preflight
+      (``release_metadata_findings``, ``commit_admission.py``) checks the
+      staged carriers against VERSION and shows its findings beside it;
     * governance documents whose reviewed text (``files``, as the pack reads
       them) is byte-identical to the copy already inlined in this same prompt's
       governance prefix (``prefix_texts``: path -> the prefix's text) — pure

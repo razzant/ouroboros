@@ -115,7 +115,7 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         if (address.pathname === '/api/chat/history') return address.searchParams.has('around') && around
             ? around(address.searchParams) : historyResponse(address, init);
         if (address.pathname === '/api/decisions' && decide) return decide(JSON.parse(init.body));
-        if (address.pathname.startsWith('/api/tasks/') && detail) return detail(decodeURIComponent(address.pathname.slice(11)));
+        if (address.pathname.startsWith('/api/tasks/') && detail) return detail(decodeURIComponent(address.pathname.slice(11)), address.searchParams);
         if (address.pathname === '/api/state') {
             stateFetches += 1;
             return { ok: true, status: 200, json: async () => census?.() || { active_direct_turns: [] } };
@@ -655,7 +655,7 @@ function returnWithReadingPlace(t, options = {}) {
         feed.scrollTop = before(node);
         for (const fn of feed.listeners.get('wheel') || []) fn({ type: 'wheel', deltaY: -1, target: feed, timeStamp: 0 });
         for (const fn of feed.listeners.get('scroll') || []) fn({ target: feed });
-        nextFrame(); nextFrame();
+        for (let i = 0; i < 15; i++) nextFrame();  // the wheel's motion over: twelve still frames (chat_reading_position.js)
     };
     const live = (n, content) => r.rawWs.emit('chat', { role: 'assistant', chat_id: 2, content, ts: ts(n),
         row_address: `row:2@${ts(n)}#0000000000${n}` });
@@ -953,7 +953,7 @@ test('a state snapshot reaching a room in a hidden window is read again once on 
 function quizRoom(t, chatId, { asked = true, live = false, projectMirror = false } = {}) {
     const question = { quiz_id: 'q-1', task_id: 't-q', question: 'Merge now?', state: 'open',
         options: [{ label: 'Yes' }, { label: 'No' }] };
-    const host = { quiz: { ...question }, posts: [], detailReads: 0, gate: null, fail: 0 };
+    const host = { quiz: { ...question }, posts: [], detailReads: 0, gate: null, fail: 0, lose: 0 };
     const frame = { role: 'assistant', chat_id: chatId, msg_type: 'quiz', task_id: 't-q', text: 'Merge now?', content: 'Merge now?',
         ts: ts(1), quiz: question };
     // `live`: history draws the question as its owner holds it now (gateway/history.py `current_quiz`), as the detail
@@ -967,13 +967,15 @@ function quizRoom(t, chatId, { asked = true, live = false, projectMirror = false
     };
     const decide = async (body) => {
         host.posts.push(body);
+        if (host.lose > 0) { host.lose -= 1; throw new TypeError('the request never reached the host'); }
         if (body.action === 'close' && host.quiz.state === 'open') host.quiz = { ...host.quiz, state: 'closed', closed_reason: 'Closed by the owner.' };
         else if (body.action === 'close' || !answer(body.option_index)) {
             return { ok: false, status: 409, json: async () => ({ ok: false, error: 'quiz_already_answered', ...host.quiz }) };
         }
         return { ok: true, status: 200, json: async () => ({ ok: true, ...host.quiz }) };
     };
-    const detail = async (taskId) => {
+    const detail = async (taskId, query) => {
+        if (query.get('quiz_id') !== 'q-1') return new Promise(() => {});  // the whole task detail never answers
         const read = { ...host.quiz }, gate = host.gate;  // the record as the read finds it, before any delay
         host.detailReads += 1;
         await gate?.promise;
@@ -1768,6 +1770,39 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) {
         assert.deepEqual([host.detailReads, host.posts.length, host.posts[0]?.comment, host.quiz.answered_index],
             [1, 1, 'A deliberate second choice', 1]);
     });
+
+    // An answer that never reached the host, then its one Retry while the question's read is held, within the bound or
+    // past it (`slow`: shortened here): it waits in view and its late open record sends the same answer. The window's own
+    // blur or hide ends it at once, whatever comes with the return, and so does a broken socket: the late record sends nothing.
+    for (const slow of [false, true]) for (const [how, during, said] of [['', () => {}],
+        ['a blur and focus', r => { r.setFocused(false); r.setFocused(true); }, /^Not sent again: you switched away /],
+        ['a hide and show', r => { r.setHidden(true); r.setHidden(false); }, /^Not sent again: you switched away /],
+        ['a socket break', r => r.disconnect(), /^Not sent again: question status could not be confirmed\. /]])
+        test(`${room}: a Retry on a ${slow ? 'slow' : 'pending'} check ${how ? `ends with ${how}` : 'sends the same answer once'}`, async (t) => {
+            const realTimeout = globalThis.setTimeout;
+            if (slow) globalThis.setTimeout = (fn, ms, ...rest) => realTimeout(fn, ms === 15000 ? 40 : ms, ...rest);
+            t.after(() => { globalThis.setTimeout = realTimeout; });
+            const { r, host, card, note, press, hold } = quizRoom(t, chatId);
+            await until(() => r.reads.length === 1);
+            await quiet();
+            card().querySelector('.chat-quiz-comment').value = 'Ship it';
+            host.lose = 1;
+            await press(0);
+            assert.deepEqual([host.posts.length, card().dataset.submission], [1, 'unknown']);
+            const open = hold();
+            card().querySelector('.chat-quiz-retry').click();
+            await new Promise(resolve => realTimeout(resolve, 150));
+            assert.equal(host.posts.length, 1);
+            assert.match(note(), slow ? /^Still checking the question\./ : /^Checking that the question can still be answered/);
+            during(r);
+            if (how) assert.match(note(), said);
+            open(); host.gate = null;
+            await quiet();
+            assert.equal(host.posts.length, how ? 1 : 2);
+            if (how) return;
+            assert.deepEqual(host.posts[1], host.posts[0], 'the same request with the same words');
+            assert.equal(card().dataset.state, 'answered');
+        });
 
     // A press checked after a look-away, then the owner glances at another window (or hides this one) while that check
     // is in flight: the glance cancels nothing. The check began after the press and the host keeps the first answer,

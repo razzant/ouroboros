@@ -43,8 +43,9 @@ def test_tree_ledger_scope_and_attention(monkeypatch, tmp_path):
     att = L.tree_ledger_attention_after("rootA", "")
     assert len(att) == 1 and att[0]["kind"] == "question"
     # bad kind rejected; empty text rejected
-    assert "TOOL_ARG_ERROR" in L.tree_ledger_append("rootA", "bogus", "x")
-    assert "TOOL_ARG_ERROR" in L.tree_ledger_append("rootA", "note", "")
+    assert "TOOL_ARG_ERROR (tree_note): kind='bogus' is not one of contract, " in L.tree_ledger_append("rootA", "bogus", "x")
+    assert "TOOL_ARG_ERROR (tree_note): text is empty. Nothing was recorded." in L.tree_ledger_append("rootA", "note", "")
+    assert "payload object whose directive is one of halt_fanout, " in L.tree_ledger_append("rootA", "delegation_constraint", "x")
     # scope isolation: a different tree has its own ledger
     assert L.tree_ledger_rows("rootB") == []
     # interface_contract is a beacon that ALSO flags parent attention (the shared seam must change)
@@ -187,6 +188,58 @@ def test_constraint_release_addresses_the_emitter_even_when_display_label_and_id
     ledger.tree_ledger_append("root", "decision", "earlier parent override", task_id="root",
                               payload={"constraint_id": "hold", "decision": "overridden", "reason": "legacy"},
                               allow_constraint_override=True)
+    assert ledger.open_delegation_constraints("root") == []
+
+
+def test_a_payload_with_no_place_in_a_note_names_its_keys_and_the_note_that_passes(tmp_path, monkeypatch):
+    """36 of a week's 57 refused notes carried a payload that nobody asked for or a child decision without its type;
+    the refusal named neither."""
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.task_tree import _tree_note
+
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", task_metadata={"root_task_id": "root"})
+    refused = _tree_note(root, "partial_finding", "Half done", payload={"created_by": "scout", "share": "half"})
+    assert "payload (created_by, share) does not go with kind=partial_finding: that note is text alone, which can hold" in refused, refused
+    assert refused.endswith("Nothing was recorded.") and ledger.tree_ledger_rows("root") == []
+    assert _tree_note(root, "partial_finding", "Half done").endswith("entry (9 chars).")
+    for kind in ("partial_finding", "decision"):  # the author's label alone, 15 of the 36: the row names its author anyway
+        kept = _tree_note(root, kind, "Half done", payload={"created_by": "scout"})
+        assert kept.startswith("OK:") and kept.endswith("Its created_by label was not kept: the entry names the task that wrote it.")
+        row = ledger.tree_ledger_rows("root")[-1]
+        assert (row["kind"], row["text"], row["task_id"], "payload" in row) == (kind, "Half done", "root", False)
+    untyped = _tree_note(root, "decision", "Used it", payload={"child_task_id": "c", "disposition": "integrated"})
+    assert "payload (child_task_id, disposition) has no type='child_result_disposition'" in untyped, untyped
+    assert "with child_task_id, disposition and child_result_sha256, or with children, and no other key" in untyped, untyped
+    typed = _tree_note(root, "decision", "Used it", payload={
+        "type": "child_result_disposition", "child_task_id": "c", "disposition": "integrated"})
+    assert "has no type" not in typed and "child_result_sha256" in typed, typed  # the next gap is its own checker's
+
+
+def test_a_new_hold_on_a_lane_is_refused_and_a_saved_one_holds_and_is_released(tmp_path, monkeypatch):
+    """No field of schedule_subagent picks a lane: a new such hold could only stop every helper until it is released."""
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools.control_delegation import effective_delegation_budget
+    from ouroboros.tools.join_ledger import _override_delegation_constraint
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.task_tree import _tree_note, get_tools
+
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", task_metadata={"root_task_id": "root"})
+    payload = {"constraint_id": "lane", "directive": "require_lane", "scope": {"lane": "heavy"}}
+    [note] = [entry.schema for entry in get_tools() if entry.name == "tree_note"]
+    offered = note["parameters"]["properties"]["payload"]["properties"]["directive"]["enum"]
+    refused = _tree_note(root, "delegation_constraint", "Heavy only", payload=payload)
+    assert refused.startswith("⚠️ TOOL_ARG_ERROR (tree_note)") and "require_lane" not in refused and "require_lane" not in offered
+    assert all(word in refused for word in offered) and ledger.open_delegation_constraints("root") == []
+    with monkeypatch.context() as older:  # a body before this one wrote it
+        older.setattr(ledger, "DELEGATION_CONSTRAINT_DIRECTIVES", (*offered, "require_lane"))
+        assert _tree_note(root, "delegation_constraint", "Heavy only", payload=payload).startswith("OK:")
+    held = ledger.open_delegation_constraints("root")
+    assert effective_delegation_budget({}, unresolved_constraints=held, intended_lane="main").reason_code == (
+        "delegation_constraint_require_lane")
+    assert _override_delegation_constraint(root, "lane", "nobody can pick a lane").startswith("OK:")
     assert ledger.open_delegation_constraints("root") == []
 
 

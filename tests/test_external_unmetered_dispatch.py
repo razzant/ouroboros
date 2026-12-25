@@ -18,7 +18,7 @@ from ouroboros import extension_process_runner as extension_runner
 from ouroboros.contracts.skill_manifest import SkillManifest
 from ouroboros.extension_companion import CompanionDescriptor, CompanionSupervisor, init_server_process_pid
 from ouroboros.extension_loader import PluginAPIImpl, _PluginAPIConfig
-from ouroboros.tools.extension_dispatch import dispatch_extension_tool
+from ouroboros.tools.extension_dispatch import _dispatch_extension_tool_result
 from ouroboros.skill_loader import LoadedSkill, compute_content_hash, save_skill_grants
 from ouroboros.tools import shell_process, skill_exec
 from ouroboros.tools.registry import ToolContext
@@ -487,7 +487,8 @@ def test_inprocess_extension_tool_discloses_before_handler(tmp_path, monkeypatch
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_args, **_kwargs: (True, ""))
     monkeypatch.setattr("ouroboros.extension_loader.is_extension_live", lambda *_args, **_kwargs: True)
 
-    assert dispatch_extension_tool(ctx, ext_tool["name"], ext_tool, {}) == "ok"
+    result = _dispatch_extension_tool_result(ctx, ext_tool["name"], ext_tool, {})
+    assert (result.status, result.code, result.text) == ("ok", "OK", "ok")
     assert calls == ["handler"]
     rows = _external_rows(tmp_path)
     assert len(rows) == 1
@@ -511,9 +512,10 @@ def test_inprocess_extension_disclosure_failure_blocks_handler(tmp_path, monkeyp
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("ledger down")),
     )
 
-    result = dispatch_extension_tool(ctx, ext_tool["name"], ext_tool, {})
+    result = _dispatch_extension_tool_result(ctx, ext_tool["name"], ext_tool, {})
 
-    assert "model-cost disclosure failed" in result
+    assert (result.status, result.code) == ("error", "EXTENSION_ERROR")
+    assert "model-cost disclosure failed" in result.text and "physical_dispatch" not in result.meta
     assert calls == []
 
 
@@ -571,7 +573,7 @@ class _SyntheticCompanion:
         self.pid, self.honours_kill = pid, honours_kill
         self.kill_requests, self.exited = 0, threading.Event()
 
-    def request_kill(self, *_args):
+    def request_kill(self, *_args, **_kwargs):
         self.kill_requests += 1
         if self.honours_kill:
             self.exited.set()
@@ -584,44 +586,30 @@ class _SyntheticCompanion:
         return self.poll()
 
 
-def _isolate_companion_platform(monkeypatch, *, windows: bool, honours_kill: list, ledger: dict,
-                                assign_ok: bool = True):
-    """Replace every physical seam: spawn, kill, Panic request, custody, clock and a tracked Job."""
-    spawned, jobs, members = [], {"created": [], "terminated": [], "closed": []}, {}
+def _isolate_companion_platform(monkeypatch, *, windows: bool, honours_kill: list, ledger: dict):
+    """Replace every physical seam: spawn, kill, Panic request, custody and clock. A Windows Job belongs to the real
+    handle (``contained_popen``, ``test_tracked_tree_containment``), so a stand-in has none."""
+    spawned = []
 
     def spawn(*_args, **_kwargs):
         spawned.append(_SyntheticCompanion(20001 + len(spawned), honours_kill[len(spawned)]))
         return spawned[-1]
 
-    def create_job():
-        jobs["created"].append(f"job-{len(jobs['created'])}")
-        return jobs["created"][-1]
-
-    def assign(job, pid):
-        members[job] = next(proc for proc in spawned if proc.pid == pid)
-        return assign_ok
-
     def disclose(*_args, **_kwargs):
         if ledger["down"]:
             raise RuntimeError("ledger down")
 
-    monkeypatch.delenv("OUROBOROS_MANAGED_BY_LAUNCHER", raising=False)
     monkeypatch.setattr(companion_mod, "IS_WINDOWS", windows)
     monkeypatch.setattr(companion_mod.subprocess, "Popen", spawn)
-    monkeypatch.setattr(companion_mod, "create_kill_on_close_job", create_job)
-    monkeypatch.setattr(companion_mod, "assign_pid_to_job", assign)
-    monkeypatch.setattr(companion_mod, "terminate_job", lambda job: jobs["terminated"].append(job)
-                        or members[job].request_kill() or "")
-    monkeypatch.setattr(companion_mod, "close_job", lambda job: jobs["closed"].append(job) or "")
+    monkeypatch.setattr(companion_mod, "kill_pid_tree", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(companion_mod, "kill_process_tree", _SyntheticCompanion.request_kill)
     monkeypatch.setattr(companion_mod, "terminate_process_tree", _SyntheticCompanion.request_kill)
-    monkeypatch.setattr(companion_mod, "request_process_tree_kill", lambda proc, job_handle=None: {
-        "pid": proc.pid, "job": job_handle, "requested": True})
+    monkeypatch.setattr(companion_mod, "request_process_tree_kill", lambda proc: {"pid": proc.pid, "requested": True})
     monkeypatch.setattr(companion_mod, "record_unmetered_external_dispatch", disclose)
     monkeypatch.setattr("ouroboros.process_custody.record_process", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(companion_mod, "time", SimpleNamespace(
         monotonic=itertools.count(0, 10).__next__, sleep=lambda _sec: None))
-    return spawned, jobs
+    return spawned
 
 
 def _synthetic_spawn_env(settings_env):
@@ -642,8 +630,8 @@ def _join_companion_monitors():
 def test_companion_disclosure_failure_settles_confirmed_death(tmp_path, monkeypatch, windows):
     init_server_process_pid()
     ledger = {"down": True}
-    spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[True, True],
-                                                ledger=ledger)
+    spawned = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[True, True],
+                                          ledger=ledger)
     supervisor = CompanionSupervisor(tmp_path)
     descriptor = CompanionDescriptor("alpha", "model-daemon", ["runtime"], tmp_path,
                                      {"OPENROUTER_API_KEY": "test-provider-key"})
@@ -651,7 +639,6 @@ def test_companion_disclosure_failure_settles_confirmed_death(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match="ledger down"):
         supervisor.start(descriptor)
     assert spawned[0].kill_requests == 1 and supervisor.snapshot() == {}
-    assert jobs["closed"] == jobs["created"] == (["job-0"] if windows else [])
 
     ledger["down"] = False  # the ordinary healthy start/already-running/stop path is unaffected
     assert supervisor.start(descriptor) is True
@@ -659,57 +646,29 @@ def test_companion_disclosure_failure_settles_confirmed_death(tmp_path, monkeypa
     assert [proc.pid for proc in spawned] == [20001, 20002]
     supervisor.stop("alpha", "model-daemon")
     _join_companion_monitors()
-    assert supervisor.snapshot() == {}
-    assert jobs["terminated"] == (["job-1"] if windows else [])
-    # Stop and the monitor both observe the death; each Job still closes exactly once.
-    assert jobs["closed"] == jobs["created"] == (["job-0", "job-1"] if windows else [])
+    assert supervisor.snapshot() == {} and spawned[1].kill_requests == 1
 
 
 @pytest.mark.parametrize("windows", [False, True])
 def test_companion_disclosure_failure_retains_unconfirmed_owner_until_death(tmp_path, monkeypatch, windows):
     init_server_process_pid()
-    spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False],
-                                                ledger={"down": True})
+    spawned = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False],
+                                          ledger={"down": True})
     supervisor = CompanionSupervisor(tmp_path)
     descriptor = CompanionDescriptor("alpha", "model-daemon", ["runtime"], tmp_path,
                                      {"OPENROUTER_API_KEY": "test-provider-key"})
     try:
         with pytest.raises(RuntimeError, match="ledger down"):
             supervisor.start(descriptor)
-        with pytest.raises(RuntimeError, match="replacement refused"):
+        with pytest.raises(RuntimeError, match="had not ended yet"):
             supervisor.start(descriptor)  # no second spawn, no false already-running success
         supervisor.stop("alpha", "model-daemon")  # unconfirmed stop keeps the exact owner
         assert len(spawned) == 1 and supervisor.snapshot()["alpha:model-daemon"]["pid"] == 20001
-        assert jobs["closed"] == []
-        assert supervisor.panic_kill_all(request_only=True) == [
-            {"pid": 20001, "job": "job-0" if windows else None, "requested": True}]
+        assert supervisor.panic_kill_all(request_only=True) == [{"pid": 20001, "requested": True}]
     finally:
         spawned[0].exited.set()
     _join_companion_monitors()
     assert supervisor.snapshot() == {}
-    assert jobs["closed"] == jobs["created"] == (["job-0"] if windows else [])
-
-
-@pytest.mark.parametrize("honours_kill", [True, False])
-def test_windows_job_assignment_failure_retires_through_the_same_owner(tmp_path, monkeypatch, honours_kill):
-    init_server_process_pid()
-    spawned, jobs = _isolate_companion_platform(monkeypatch, windows=True, honours_kill=[honours_kill],
-                                                ledger={"down": False}, assign_ok=False)
-    supervisor = CompanionSupervisor(tmp_path)
-    descriptor = CompanionDescriptor("alpha", "daemon", ["runtime"], tmp_path, {})
-    try:
-        with pytest.raises(RuntimeError, match="Windows Job Object"):
-            supervisor.start(descriptor)
-        assert jobs["closed"] == ["job-0"]  # the unattached Job never stands in for a kill
-        assert spawned[0].kill_requests == 1
-        if not honours_kill:
-            with pytest.raises(RuntimeError, match="Job assignment failed.*replacement refused"):
-                supervisor.start(descriptor)
-            assert supervisor.snapshot()["alpha:daemon"]["pid"] == 20001
-    finally:
-        spawned[0].exited.set()
-    _join_companion_monitors()
-    assert supervisor.snapshot() == {} and len(spawned) == 1 and jobs["closed"] == ["job-0"]
 
 
 @pytest.mark.parametrize("windows", [False, True])
@@ -722,13 +681,14 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
     from ouroboros.gateway.extensions import _build_extensions_index
     from tests._extension_loader_shared import _prepare_extension
     from tests._shared import clean_extension_runtime_state
+    from tests.test_companion_tree_stop import card_says
 
     init_server_process_pid()
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     clean_extension_runtime_state()
     ledger = {"down": True}
-    spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False, True],
-                                                ledger=ledger)
+    spawned = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False, True],
+                                          ledger=ledger)
     # Only the spawn env is synthetic (model-capable); the registration and rollback are real.
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env",
                         _synthetic_spawn_env({"OPENROUTER_API_KEY": "test-provider-key"}))
@@ -765,20 +725,20 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
         assert row.get("retained_companions") == {"daemon": "cost disclosure failed"}
         assert failed.get("retained_companions") == row["retained_companions"]
         assert row["health_observations"]["server"]["retained_companions"] == row["retained_companions"]
-        assert "replacement refused" in reconcile(revert=finale == "panic")["load_error"]  # no duplicate spawn
+        assert "had not ended yet" in reconcile(revert=finale == "panic")["load_error"]  # no duplicate spawn
         assert len(spawned) == 1 and supervisor.snapshot()["unmetered:daemon"]["pid"] == 20001
-        assert spawned[0].kill_requests >= 2 and jobs["closed"] == []
+        assert spawned[0].kill_requests >= 2
         if finale == "panic":
             row = listed()
-            assert not row["enabled"] and not row["live_loaded"] and "replacement refused" in row["load_error"]
+            assert not row["enabled"] and not row["live_loaded"]
+            assert card_says(row["load_error"]), "the card keeps its switch by these words"
             assert row["retained_companions"] == {"daemon": "cost disclosure failed"}
-            assert supervisor.panic_kill_all(request_only=True) == [
-                {"pid": 20001, "job": "job-0" if windows else None, "requested": True}]
+            assert supervisor.panic_kill_all(request_only=True) == [{"pid": 20001, "requested": True}]
         spawned[0].exited.set()
         _join_companion_monitors()
         assert supervisor.snapshot() == {}
         row = listed()
-        assert "retained_companions" not in row and "replacement refused" in row["load_error"]
+        assert "retained_companions" not in row and "had not ended yet" in row["load_error"]
         if finale == "retry":
             ledger["down"] = False
             assert reconcile()["action"] == "extension_loaded"
@@ -786,8 +746,6 @@ def test_loader_rollback_keeps_unconfirmed_companion_until_death(tmp_path, monke
             extension_loader.unload_extension("unmetered")
             _join_companion_monitors()
             assert supervisor.snapshot() == {}
-        assert jobs["closed"] == jobs["created"] == (
-            [] if not windows else ["job-0"] if finale == "panic" else ["job-0", "job-1"])
     finally:
         for proc in spawned:
             proc.exited.set()
@@ -811,8 +769,8 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     clean_extension_runtime_state()
     ledger = {"down": False}
-    spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[True, False, True],
-                                                ledger=ledger)
+    spawned = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[True, False, True],
+                                          ledger=ledger)
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env",
                         _synthetic_spawn_env({"OPENROUTER_API_KEY": "test-provider-key"}))
     # Reconcile's health stamp and the journal's would run git through the patched spawn seam.
@@ -880,7 +838,7 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
         assert health["last_observed"]["retained_companions"] == row["retained_companions"]
         failure = health["companion_failures"]["daemon"]
         assert health["last_known_good"] == known_good and (failure["returncode"], failure["restart_failed"]) == (-9, True)
-        assert len(spawned) == 2 and jobs["closed"] == (["job-0"] if windows else [])  # no duplicate spawn
+        assert len(spawned) == 2  # no duplicate spawn
 
         spawned[1].exited.set()  # observed death settles the retained owner; no automatic restart
         _join_companion_monitors()
@@ -900,7 +858,6 @@ def test_reconcile_reports_retained_auto_restart_not_already_running(tmp_path, m
         extension_loader.unload_extension(loaded.name)
         _join_companion_monitors()
         assert supervisor.snapshot() == {} and len(spawned) == 3
-        assert jobs["closed"] == jobs["created"] == (["job-0", "job-1", "job-2"] if windows else [])
     finally:
         # Withdraw restart ownership before forcing the synthetic exits, even if an early assertion fails.
         supervisor.stop_skill(loaded.name)
@@ -926,8 +883,8 @@ def test_an_off_extension_keeps_its_unexited_companion_in_view_until_its_death(t
     init_server_process_pid()
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     clean_extension_runtime_state()
-    spawned, jobs = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False],
-                                                ledger={"down": False})
+    spawned = _isolate_companion_platform(monkeypatch, windows=windows, honours_kill=[False],
+                                          ledger={"down": False})
     monkeypatch.setattr(extension_plugin_api, "companion_spawn_env", _synthetic_spawn_env({}))
     for stamp in ("code_stamp", "fresh_code_stamp"):  # git would run through the patched spawn seam
         monkeypatch.setattr(extension_health, stamp, lambda: ("test", "test-sha"))
@@ -971,7 +928,6 @@ def test_an_off_extension_keeps_its_unexited_companion_in_view_until_its_death(t
         spawned[0].exited.set()  # its observed death settles it; Off restarts nothing
         _join_companion_monitors()
         assert supervisor.snapshot() == {} and len(spawned) == 1 and "retained_companions" not in listed()
-        assert jobs["closed"] == jobs["created"] == (["job-0"] if windows else [])
     finally:
         supervisor.stop_skill(loaded.name)
         for proc in spawned:

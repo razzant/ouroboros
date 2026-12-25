@@ -223,7 +223,7 @@ def test_campaign_keeps_readable_text_when_status_and_actions_grow(subscription_
     if language == "de":
         page.route("**/api/ui/i18n", lambda route: route.fulfill(json={"language": "de", "english": False,
                    "revision": 1, "entries": {key: {"text": text} for key, text in {
-                       "Start campaign…": "Verbesserungskampagne starten…", "Pause": "Kampagne pausieren",
+                       "Start campaign…": "Verbesserungskampagne starten…", "Stop campaign": "Kampagne beenden",
                        "New objective…": "Neues Kampagnenziel festlegen…",
                        "Run review…": "Unabhängige Überprüfung starten…"}.items()}}))
     open_evolution(subscription_ui, history(), state=state)
@@ -246,7 +246,7 @@ def test_campaign_keeps_readable_text_when_status_and_actions_grow(subscription_
         }""")
         assert sizes["main"] >= min(320, sizes["available"]) - 1, sizes
         assert not sizes["outside"] and not sizes["clipped"], sizes
-        # Start, Pause, Run review and the Consciousness pointer: Pause keeps its place and is offered only while a
+        # Start, Stop, Run review and the Consciousness pointer: Stop keeps its place and is offered only while a
         # campaign runs.
         assert sizes["count"] == 4
         assert page.locator("#evo-stop").is_enabled() == running
@@ -287,8 +287,8 @@ OWNER_SIDEBAR = 426
 
 @pytest.mark.parametrize("touch", [False, True])
 def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(subscription_ui, touch):
-    """On a narrow tab body (owner 27.11.2026, #4371 item 1) Start campaign… takes the whole row and Pause and Run
-    review… share the next, half each, so none stands alone; Pause keeps its place while it has nothing to pause. The
+    """On a narrow tab body (owner 27.11.2026, #4371 item 1) Start campaign… takes the whole row and Stop and Run
+    review… share the next, half each, so none stands alone; Stop keeps its place while it has nothing to stop. The
     check under the history starts its own line in every state (checking, saved, failed) and no dot ends the line
     before it, while a failure keeps the dot before Try again. Under a finger a verb keeps the touch minimum and grows
     with a long translation instead of cutting it. A wider body, as the owner's docked desk pane or a tablet's in
@@ -306,7 +306,7 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
 
         def verbs_in_a_row(facts):  # the wide row on any font: the narrow grid puts Start alone across its row
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
-            assert abs(start["y"] - pause["y"]) <= 0.5, ("Pause on Start's row", facts)
+            assert abs(start["y"] - pause["y"]) <= 0.5, ("Stop on Start's row", facts)
             assert abs(start["w"] - start["own"]) <= 1, ("Start at its own width, not across the row", facts)
             # All three keep that row wherever their own widths and the two gaps fit the card's inner width (read in
             # whole pixels); a wider font wraps Run review… to the next row, as the wrapping row always has.
@@ -330,7 +330,7 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
             start, pause, review = (facts["verbs"][key] for key in ("evo-start", "evo-stop", "evo-review"))
             left, right = facts["left"], facts["left"] + facts["available"]
             assert abs(start["x"] - left) <= 1 and abs(start["r"] - right) <= 1, ("Start's own row", facts)
-            assert pause["y"] >= start["b"] and abs(pause["y"] - review["y"]) <= 0.5, ("Pause and Run review share the next row", facts)
+            assert pause["y"] >= start["b"] and abs(pause["y"] - review["y"]) <= 0.5, ("Stop and Run review share the next row", facts)
             assert abs(pause["w"] - review["w"]) <= 1, ("half each", facts)
             assert abs(pause["x"] - left) <= 1 and abs(review["r"] - right) <= 1, ("the two halves span the row", facts)
             return start, pause, review
@@ -350,7 +350,7 @@ def test_a_narrow_card_gives_the_main_action_its_row_and_the_check_its_own_line(
         english = page.evaluate(_NARROW_FACTS)
         assert english["coarse"] == touch, english
         rows(english)
-        assert page.locator("#evo-stop").is_disabled(), "Pause keeps its place while there is nothing to pause"
+        assert page.locator("#evo-stop").is_disabled(), "Stop keeps its place while there is nothing to stop"
         setup_browser.capture(page, f"evolution-narrow-{'touch' if touch else 'mouse'}")
         # Wider: a tablet's docked pane in landscape, and the owner's beside the sidebar he keeps.
         for (width, height), body in [((1180, 820), 474), ((1230, 838), 524)]:
@@ -596,7 +596,7 @@ def until(page, predicate, rounds=200):
 
 
 def test_a_start_the_runtime_applies_late_keeps_pause_and_arrives_with_the_page_poll(subscription_ui):
-    """/api/command only queues a command, so the state read right after a Start can still say off. Pause stays
+    """/api/command only queues a command, so the state read right after a Start can still say off. Stop stays
     offered while the Start is unconfirmed, and the page's own periodic state read brings what the runtime applied."""
     page = subscription_ui["page"]
     answers, commands, reads = {"state": STATE, "command": "queue"}, [], []
@@ -618,7 +618,7 @@ def test_a_start_the_runtime_applies_late_keeps_pause_and_arrives_with_the_page_
     page.clock.install()
     open_evolution(subscription_ui, history(), state=state)
     start, pause, chip = page.locator("#evo-start"), page.locator("#evo-stop"), page.locator("#evo-campaign-chip")
-    # Pause keeps its place: present and inactive while there is nothing to pause.
+    # Stop keeps its place: present and inactive while there is nothing to stop.
     assert (chip.inner_text(), start.is_visible(), pause.is_visible(), pause.is_enabled()) == ("Off", True, True, False)
 
     def send(button, *, confirm=True):
@@ -644,8 +644,8 @@ def test_a_start_the_runtime_applies_late_keeps_pause_and_arrives_with_the_page_
     answers["command"] = "queue"
     send(start)
     assert reads[-1] == "disabled", "the read right after the queued Start still says off"
-    assert chip.inner_text() == "Starting…", "the chip says the unconfirmed Start, never Off beside an offered Pause"
-    assert pause.is_visible() and pause.is_enabled(), "Pause stays offered while the Start is unconfirmed"
+    assert chip.inner_text() == "Starting…", "the chip says the unconfirmed Start, never Off beside an offered Stop"
+    assert pause.is_visible() and pause.is_enabled(), "Stop stays offered while the Start is unconfirmed"
     assert start.is_visible() and start.is_enabled(), "a Start that never applies stays retryable"
     setup_browser.capture(page, "evolution-start-unconfirmed")
 
@@ -667,7 +667,7 @@ def test_a_start_the_runtime_applies_late_keeps_pause_and_arrives_with_the_page_
     setup_browser.capture(page, "evolution-running-retargeted")
 
     send(pause, confirm=False)
-    assert commands[-1] == "/evolve off" and chip.inner_text() == "Running", "the Pause is only queued"
+    assert commands[-1] == "/evolve off" and chip.inner_text() == "Running", "the Stop is only queued"
     poll(STATE)
     page.wait_for_function("() => document.querySelector('#evo-campaign-chip').textContent === 'Off'", timeout=5000)
     assert (start.is_visible(), pause.is_visible(), pause.is_enabled()) == (True, True, False), "off again, and nothing left unconfirmed"
@@ -675,7 +675,7 @@ def test_a_start_the_runtime_applies_late_keeps_pause_and_arrives_with_the_page_
     answers["command"] = "lose"
     send(start)
     assert page.locator(".toast", has_text="Could not send /evolve on").count() >= 1
-    assert pause.is_visible() and pause.is_enabled(), "no answer: the Start may have been queued, so Pause stays"
+    assert pause.is_visible() and pause.is_enabled(), "no answer: the Start may have been queued, so Stop stays"
 
 
 def released_history():

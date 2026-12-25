@@ -25,6 +25,10 @@ test('provider test status uses only the controlled compact vocabulary', () => {
         'Not ready — Enter its key again to test the new address.');
     assert.equal(providerTestNetworkErrorStatus(refusal(400, { error: 'raw upstream text' })), 'Not ready');
     assert.equal(providerTestNetworkErrorStatus(refusal(502, moved)), 'Not ready');
+    const stale = { code: 'launch_rows_changed', error: 'API connections changed. Reload setup before testing the key.' };
+    assert.equal(providerTestNetworkErrorStatus(refusal(409, stale)), `Not tested. ${stale.error}`);
+    assert.equal(providerTestNetworkErrorStatus(refusal(409, { code: 'unrelated', error: 'raw failure' })), 'Not ready');
+    assert.equal(providerTestNetworkErrorStatus(refusal(502, stale)), 'Not ready');
     // A test that reached a server which named no program says so beside its outcome, passed or not.
     const caution = 'Server type not confirmed: Ouroboros cannot tell whether it keeps the whole history.';
     assert.equal(providerTestStatusText({ ok: true, caution }), `Works. ${caution}`);

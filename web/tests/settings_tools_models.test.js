@@ -12,7 +12,7 @@ import { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, r
 import { FALLBACK_KEYS, fallbackEntryOnly, fallbackState } from '../modules/model_role_values.js';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { modelCatalog } from '../modules/model_catalog_store.js';
-import { MODEL_PROCESSING_PREFERENCES_KEY } from '../modules/route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY, apiConnections } from '../modules/route_editor_primitives.js';
 import { STALE_DISCARD, forgetSettingRows, modelNeedsRead, modelWritePending, outcomeLine, readSettings, settingsReadSnapshot, settingsSnapshot } from '../modules/settings_controls.js';
 import { showToast } from '../modules/toast.js';
 import { launchGpuLayers, launchPort } from '../modules/settings_local_model.js';
@@ -22,6 +22,7 @@ import { settingsPageFor } from '../modules/settings_pages.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { NodeStub, orderedText, setup } from './dashboard_dom_fixture.js';
 import { toneOf } from './helpers/button_html.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
@@ -1977,6 +1978,15 @@ test('a route is said in the owner\'s words', () => {
     assert.deepEqual(routeWords('claudexor::codex=gpt-x'), { name: 'gpt-x', mark: 'codex', label: 'Codex',
         source: 'Codex subscription · your accounts in turn' });
     assert.equal(routeWords('anthropic@work::claude-opus').source, 'Anthropic (work) · by API key');
+    // A saved Hopscotch key goes by its label; the manual and unavailable cases keep their previous wording.
+    const main = 'openai-compatible@hopscotch-ab12cd::z-ai/glm-5.3';
+    const source = (row) => routeWords(main, { connections: apiConnections({ OUROBOROS_CONNECTIONS: row ? [{ kind: 'openai-compatible', name: 'hopscotch-ab12cd', ...row }] : [] }) }).source;
+    assert.equal(source({ label: 'Hopscotch', profile: 'hopscotch' }), 'Hopscotch · by API key');
+    assert.equal(source({ label: 'Team', profile: 'hopscotch' }), 'Hopscotch · Team · by API key');
+    assert.equal(source({ label: 'Hopscotch · Team', profile: 'hopscotch' }), 'Hopscotch · Hopscotch · Team · by API key');
+    assert.match(source({ label: 'Team' }), /^OpenAI.* \(hopscotch-ab12cd\) · by API key$/, 'a key typed by hand retains the previous wording');
+    assert.equal(source(), source({ label: 'Team' }));
+    assert.equal(routeWords('anthropic@::claude-opus').source, 'Anthropic () · by API key');
     assert.equal(routeWords('google/gemini-pro').name, 'gemini-pro');
     assert.deepEqual(routeWords('', { follows: 'Light' }), { name: 'Light model', source: '', mark: '', label: '', follows: true });
     assert.equal(routeWords('openai::x', { local: true }).name, 'Local model');
@@ -2765,6 +2775,44 @@ test('a proposed Light window keeps its original guard, while an authored indepe
         assert.deepEqual(page.server.values[win], { light: 96000 }, origin);
         assert.equal(page.server.wire.length, origin === 'authored' ? 2 : 1, origin);
         assert.equal(page.server.values[main], origin === 'authored' ? 'claudexor::claude=next' : 'openai/gpt-main', origin);
+    }
+});
+
+test('a Light pick under Local Main protects windows on the saved network binding', async (t) => {
+    const main = 'OUROBOROS_MODEL', light = 'OUROBOROS_MODEL_LIGHT', safety = 'OUROBOROS_MODEL_SAFETY';
+    const vision = 'OUROBOROS_MODEL_VISION', win = MODEL_CONTEXT_KEY, route = 'openrouter::fixture/own-light';
+    for (const { role, independent, choose } of [{ role: 'light' }, { role: 'safety' },
+        { role: 'safety', independent: true }, { role: 'vision', independent: true, choose: true }]) {
+        const ownSafety = independent && role === 'safety';
+        const page = await mainPage(t, { USE_LOCAL_MAIN: true, LOCAL_MODEL_SOURCE: 'fixture/local',
+            [light]: 'openrouter::fixture/proposed-light', [safety]: ownSafety ? 'openai::fixture/checker' : '',
+            [vision]: 'openai::fixture/vision', [win]: { [role]: 64000 } }, { path: 'models/role/light',
+            meta: { role_models_authored: [main, vision, ...(ownSafety ? [safety] : [])] } });
+        await page.type(route);
+        if (choose) {
+            const window = page.container.querySelector('[data-model-role-context]');
+            window.value = '48000';
+            await window.fire('input', { target: window });
+        }
+        page.elsewhere(win, { [role]: 96000 });
+        await readSettings(); // The second tab's save is visible to the shared reader while this draft is still dirty.
+        await page.save();
+        assert.deepEqual(page.server.values[win], { [role]: 96000, ...(choose && { light: 48000 }) }, role);
+        if (!independent) {
+            assert.equal(page.server.wire.length, 0, role);
+            assert.match(page.result(), /manual window this source change would clear/);
+        } else {
+            assert.equal(page.server.wire.length, 1, role);
+            const sent = page.server.wire[0];
+            assert.equal(sent.if_unchanged[win], `${win}@1`);
+            assert.equal(sent.if_unchanged[main], `${main}@0`);
+            if (choose) {
+                assert.equal(sent.role_options, 'light');
+                assert.deepEqual(sent.settings[win], { light: 48000 });
+            }
+            assert.equal(page.server.values[light], route);
+            assert.match(page.result(), /^Saved/);
+        }
     }
 });
 
@@ -7588,4 +7636,82 @@ test('Web search keeps an unchanged-source approval unknown when its readback an
     await page.press(save);
     assert.deepEqual([page.server.posts.length, page.asked.length, result.textContent], [1, 1, 'Nothing to save.']);
     assert.deepEqual([model.value, page.server.values[MODEL_KEY]], ['gpt-saved', 'gpt-saved']);
+});
+
+test('an MCP server’s name, tools, addresses and skill stand as written on the list and on its page; the phrases around them are asked for', async (t) => {
+    const remote = { id: 'quill_srv', name: 'Settings', enabled: true, transport: 'streamable_http', url: 'https://quill.example/mcp', headers: { 'X-Quill': '***set***' } };
+    const bound = { id: 'quill_own', name: 'Quill', enabled: true, transport: 'stdio', skill: 'quill_skill' };
+    const status = () => response({ enabled: true, sdk_available: true, servers: [remote, bound].map(({ id, skill }) => ({ id, enabled: true, skill, transport: 'stdio', tool_count: 1,
+        listed_at: LISTED_AT, tools: [{ name: 'quill_read', description: 'Reads the notes of Quill' }] })) });
+    // The document that comes back after this test is a bare one: the overlay's translator, which stands for the process, finds no text in it.
+    const back = globalThis.document || {};
+    back.createTreeWalker ??= () => ({ nextNode: () => null });
+    back.documentElement ??= new NodeStub('html');
+    const listed = await open(t, 'tools', { values: { MCP_SERVERS: [remote, bound] }, status });
+    NodeStub.prototype.cloneNode = function () { return new NodeStub(this.tagName); };
+    t.after(() => { delete NodeStub.prototype.cloneNode; });
+    const page = overlayPage(t, { doc: listed.document });
+    listed.window.dispatchEvent(new CustomEvent('ouro:language-changed'));  // the list says its phrases again in this language
+    page.read(listed.container);
+    assert.equal(head(listed.container, 'quill_srv').querySelector('[data-entry-switch]').getAttribute('aria-label'), 'Use Settings', 'a server may be called Settings');
+    const titles = [];
+    for (const id of ['quill_srv', 'quill_own']) {
+        const editor = new NodeStub();
+        const handle = await settingsPageFor(`tools/${id}`).mount(editor, { path: `tools/${id}`, ctx: { ...listed.ctx, setLiteralTitle: (name) => titles.push(name) } });
+        await settle();
+        if (id === 'quill_srv') {
+            const address = editor.querySelector('[data-mcp-field="url"]');
+            address.value = 'https://other.example/mcp';
+            await address.fire('input');
+            assert.match(editor.querySelector('[data-mcp-endpoint-notice]').textContent, /from https:\/\/quill\.example to https:\/\/other\.example\. Saved values of X-Quill stay/);
+        }
+        page.read(editor);
+        assert.equal(editor.querySelector('.mcp-tools-list').querySelector('strong').textContent, 'quill_read');
+        handle?.unmount?.();
+    }
+    assert.deepEqual([...new Set(titles)], ['Settings', 'Quill'], 'the page is titled by the name as written');
+    // Several entries with one ID: their page is titled by that ID, as written too.
+    applyMcpSettings({ MCP_SERVERS: [{ ...remote, id: 'quill_two' }, { ...bound, id: 'quill_two' }] });
+    const twin = new NodeStub();
+    (await settingsPageFor('tools/quill_two').mount(twin, { path: 'tools/quill_two', ctx: { ...listed.ctx, readSettings: async () => null, setLiteralTitle: (name) => titles.push(name) } }))?.unmount?.();
+    page.read(twin);
+    assert.equal(titles.at(-1), 'quill_two');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|other\.example/i.test(key)), []);
+    for (const key of ['Use {server}', 'Address changes from {from} to {to}. Saved values of {names} stay with this server and go to the new address when you Test or Save.', 'Tools it offers', 'Discovered tools']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
+    assert.ok(asked.some((key) => key.startsWith('The server the skill {skill} declares.')) && asked.some((key) => key.includes('The skill {skill} sets this lifetime')));
+});
+
+test('a key, an account and a model on the Models list and in the search preview stand as written; the sentences around them are asked for', async (t) => {
+    // The document that comes back after this test is a bare one, as in the test above.
+    const back = globalThis.document || {};
+    back.createTreeWalker ??= () => ({ nextNode: () => null });
+    back.documentElement ??= new NodeStub('html');
+    const listed = await open(t, 'models', { values: { OUROBOROS_MODEL: 'claudexor::codex=quill-main', OUROBOROS_MODEL_ACCOUNTS: { main: 'quill@private.test' }, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_SAFETY: '',
+        OUROBOROS_MODEL_VISION: 'openai::Settings', OUROBOROS_MODEL_FALLBACKS: 'openai@quill::quill-2, openai::quill-3',
+        OUROBOROS_CONNECTIONS: [{ kind: 'openai', name: 'quill', label: 'Quill', enabled: false, api_key: 'sk-q' }] } });
+    NodeStub.prototype.cloneNode = function () { return new NodeStub(this.tagName); };
+    t.after(() => { delete NodeStub.prototype.cloneNode; });
+    const page = overlayPage(t, { doc: listed.document });
+    listed.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });  // the rows are said again in this language
+    await settle();
+    page.read(listed.container);
+    const value = (id) => inside(listed.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]').textContent;
+    assert.deepEqual([value('models:vision'), value('models:safety')], ['Settings', 'quill-main · account quill@private.test · 64K window setting · as Main, via Light'], 'a model may be called Settings');
+    assert.equal(inside(head(listed.container, 'fallback/1'), '.ui-row-meta').textContent, 'OpenAI · Quill is turned off in Accounts; nothing is sent through it.');
+    listed.routes.set('/api/settings?websearch_preview=1', async () => response({ legs: [{ source: 'openai', model: 'quill-search' }, { source: 'deepseek', connection: 'quill' }], unapplied_model: 'quill-old' }));
+    const search = new NodeStub();
+    const handle = await settingsPageFor('models/role/websearch').mount(search, { path: 'models/role/websearch', ctx: listed.ctx });
+    await settle();
+    page.read(search);
+    assert.match(search.querySelector('[data-websearch-preview]').textContent, /^Uses OpenAI, then DeepSeek\. No built-in search serves the saved model quill-old;/);
+    handle?.unmount?.();
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['{key} is turned off in Accounts; nothing is sent through it.', 'account {name}', 'as Main, via Light',
+        'Uses OpenAI, then DeepSeek. No built-in search serves the saved model {saved}; Auto uses the recommended models.', 'OpenAI · {model1}; DeepSeek · connection {key2}. Uses saved account credentials.']) {
+        assert.ok(asked.includes(key), `${key} is asked for`);
+    }
 });

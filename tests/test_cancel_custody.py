@@ -285,7 +285,7 @@ def test_watchdog_settles_exact_retry_latch_before_cascade_summary(qenv, monkeyp
     current = cascade
     replace_after_summary = case == "replaced-after-summary"
 
-    def owe_summary(_drive, task_id, _row, outcomes, *, intent=None):
+    def owe_summary(_drive, task_id, _row, outcomes, *, intent=None, queued=False):
         nonlocal current, replace_after_summary
         assert task_id == root
         assert load_task_result(drive, physical, strict=True)["status"] == STATUS_CANCELLED
@@ -1523,7 +1523,8 @@ def test_running_retry_keeps_agent_stop_provenance_after_logical_widening(qenv, 
     monkeypatch.setattr(qenv.workers, "get_event_q", lambda *, create=True: bus)
     caller = types.SimpleNamespace(task_id=requester, drive_root=drive, pending_events=[], event_queue=_CaptureQueue(),
                                    task_metadata={"root_task_id": requester, "delegation_role": "root"})
-    assert _cancel_task(caller, root).startswith("Cancel requested:")
+    reply = _cancel_task(caller, root)
+    assert reply.startswith("Cancel requested:") and "helpers" not in reply, "a retry under its own id keeps the single Stop"
     single = ci.active_intent(drive, physical, strict=True)
     who = {"kind": "agent_task", "task_id": requester, "label": "Investigate stale jobs", "reason_omitted": True}
     assert single["source"] == "agent_tool" and not single["requested_by"] and not single["reason"]
@@ -1577,7 +1578,7 @@ def test_busy_running_retry_stop_yields_crash_recovery_to_the_watchdog(qenv, mon
     write_task_result(drive, logical, "interrupted", chat_id=77)
     write_task_result(drive, physical, STATUS_RUNNING, chat_id=77)
     write_task_result(drive, requester, STATUS_RUNNING, title="Inspect pending work")
-    task = {**_root_retry_task(logical), "id": physical, "chat_id": 77, "_attempt": 2}
+    task = {**_root_retry_task(logical), "id": physical, "chat_id": 77, "_attempt": 2, "_worker_crashes": 1}
     if case != "restored-envelope":
         task.update(original_task_id=logical, timeout_retry_from=logical)
     meta = {"task": task, "worker_id": 7, "attempt": 2}

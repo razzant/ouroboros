@@ -6,8 +6,9 @@ import { isDoorId, settingsDoorName } from './settings_pages.js';
 import { doorSignHtml } from './page_icons.js';
 import { CLAUDE_USAGE_NOTICE, rowById } from './settings_rows.js';
 import { errorWords, escapeHtmlAttr, setResult, setRowMeta } from './ui_primitives.js';
+import { fmt, tx } from './i18n.js';
 import { API_CHOICE_PREFIX, connectionParts, optionsOf, parseModelSource, routeChoiceGroups, selectHtml } from './route_editor_primitives.js';
-import { apiRouteParts } from './harness_presentation.js';
+import { apiRouteParts, failureSentence } from './harness_presentation.js';
 
 /** Read the complete custom-key draft, including blank and removed rows. No paint. */
 export function readCustomSecretDraft(root) {
@@ -349,7 +350,7 @@ function savedOutcome(row, value, data = {}) {
         references: Array.isArray(data?.connection_references) ? data.connection_references : [] };
     const ignored = data?.ignored_keys;
     if (row.keys.some((key) => (Array.isArray(ignored) ? ignored.includes(key) : Boolean(ignored && Object.hasOwn(ignored, key))))) {
-        return { ...base, state: 'refused', code: 'ignored_key', message: 'This setting is not changed from here.' };
+        return { ...base, state: 'refused', code: 'ignored_key', message: tx('This setting is not changed from here.') };
     }
     const changes = data?.changes && typeof data.changes === 'object' ? data.changes : null;
     const entries = row.keys.map((key) => changes?.[key] || null);
@@ -383,23 +384,23 @@ function savedOutcome(row, value, data = {}) {
 function failureOutcome(row, value, error) {
     const body = error?.body || error?.payload || {};
     const code = String(body.code || body.reason_code || '');
-    const words = errorWords(error);
+    const words = errorWords(error), said = failureSentence(error);
     const bare = (text) => String(text || '').replace(/[.\s]+$/, '');
     const details = bare(words.details) && bare(words.details) !== bare(words.text) ? words.details : '';
-    const base = { effect: effectOf(row), withheld: '', message: words.text, details, code };
+    const base = { effect: effectOf(row), withheld: '', message: said, details, code };
     if (error?.status === 409 && code === 'settings_changed_elsewhere') return { ...base, state: 'changed_elsewhere',
         code: body.reason_code || code, refusedBeforeWrite: body.saved === false };
     if (settingsWriteFailure(error).unknown) return { ...base, state: 'unknown' };
     if (body.saved !== true) return { ...base, state: 'refused' };
-    const failed = body.post_commit_failed ? `The ${body.post_commit_failed} step failed afterwards.` : words.text;
+    const failed = body.post_commit_failed ? fmt('The {step} step failed afterwards.', { step: body.post_commit_failed }) : said;
     return { ...savedOutcome(row, value, body), state: 'saved_then_failed', message: failed, details: words.details || words.text, code };
 }
 
-const refusal = (row, message, code = 'invalid_value') => ({ state: 'refused', effect: effectOf(row), withheld: '', message, code });
+const refusal = (row, message, code = 'invalid_value') => ({ state: 'refused', effect: effectOf(row), withheld: '', message, code });  // `message` is said already
 const unchanged = (row) => ({ state: 'unchanged', effect: effectOf(row), withheld: '', message: '', code: '' });
 // A declined confirmation cannot retire the fields of an explicit form.
 const declined = (row) => row.codec === 'modelKeys' || row.keepDraftOnDecline
-    ? refusal(row, 'Confirmation was cancelled.', 'confirmation_declined') : unchanged(row);
+    ? refusal(row, tx('Confirmation was cancelled.'), 'confirmation_declined') : unchanged(row);
 
 async function attempt(row, value, call) {
     try { return savedOutcome(row, value, await call()); } catch (error) {
@@ -419,7 +420,7 @@ function ownerResult(result, fallback) {
 
 /** The owner's Access write: every surface writes through the one owner endpoint (it asks in CONFIRMS.raiseAccess). */
 export async function saveRuntimeMode(mode) {
-    return ownerResult(await apiClient.ownerRuntimeMode(mode), 'Runtime mode change failed.');
+    return ownerResult(await apiClient.ownerRuntimeMode(mode), 'Access could not be changed.');
 }
 
 /** Reviewed-skill auto-grant: the desktop's own bridge asks and writes where it exists, else the owner endpoint. */
@@ -459,13 +460,13 @@ async function hostWrite(row, value) {
     const outcome = (snapshot) => {
         HOST_STATES.set(row.codec, snapshot);
         return snapshot?.state === wanted ? { state: 'saved', effect: 'now', withheld: '', new: Boolean(value), message: '', code: '' }
-            : { ...refusal(row, snapshot?.reason || 'This computer did not change it.', 'host_refused'), effect: 'now' };
+            : { ...refusal(row, tx(snapshot?.reason || 'This computer did not change it.'), 'host_refused'), effect: 'now' };
     };
     try { return outcome(await codec.set(Boolean(value))); } catch (error) {
         try {
             const after = outcome(await codec.get());
-            return after.state === 'saved' ? after : { ...after, message: errorWords(error).text };
-        } catch { return { state: 'unknown', effect: 'now', withheld: '', message: errorWords(error).text, code: '' }; }
+            return after.state === 'saved' ? after : { ...after, message: failureSentence(error) };
+        } catch { return { state: 'unknown', effect: 'now', withheld: '', message: failureSentence(error), code: '' }; }
     }
 }
 
@@ -509,7 +510,7 @@ export const WRITERS = {
         try {
             await CODECS[row.codec].write(value, row);
             return { state: 'saved', effect: 'now', withheld: '', new: value, message: '', code: '' };
-        } catch (error) { return { ...refusal(row, errorWords(error).text, 'device_refused'), effect: 'now' }; }
+        } catch (error) { return { ...refusal(row, failureSentence(error), 'device_refused'), effect: 'now' }; }
     },
 };
 // Only these writers' endpoints take `if_unchanged`, so only their rows offer Undo.
@@ -569,7 +570,7 @@ export const CONFIRMS = {
             : `Lower the safety level for ${name} from ${valueWords(row, current)} to ${valueWords(row, next)}?`;
         return ask({ title: 'Lower a safety level',
             body: `${choice}\n\n`
-                + 'Fixed rules still guard protected files at every level, and every step the lower level lets through is recorded.',
+                + 'It changes which steps a second model reads first; what Ouroboros may edit is set by Access. Logs can show when a check is skipped, but not every unchecked step has a log entry.',
             confirmLabel: 'Lower the level', danger: true });
     },
     openNetwork(row, next, current, ask = openConfirmDialog) {
@@ -600,7 +601,7 @@ export const CONFIRMS = {
         ].join('\n\n'), confirmLabel: 'Turn on' });
     },
     removeEntry(row, next, current, ask = openConfirmDialog) {
-        return ask({ title: `Remove ${row?.name || 'this entry'}?`, body: 'It is removed at once. There is no Undo.', confirmLabel: 'Remove', danger: true });
+        return ask({ title: fmt('Remove {name}?', { name: row?.name || { own: 'this entry' } }), body: 'It is removed at once. There is no Undo.', confirmLabel: 'Remove', danger: true });
     },
     // `refused` is the server's empty_review_pool refusal; its sentence says what would be left.
     emptyReviewPool(row, refused, current, ask = openConfirmDialog) {
@@ -732,7 +733,7 @@ async function writeOnce(state, job) {
     if (state.reread && row.codec !== 'modelKeys') {
         // An unknown outcome may still commit (a timed-out worker goes on): read before anything else is sent.
         try { await readSettings(); } catch (error) {
-            return { state: 'unknown', effect: effectOf(row), withheld: '', message: errorWords(error).text, code: '' };
+            return { state: 'unknown', effect: effectOf(row), withheld: '', message: failureSentence(error), code: '' };
         }
         state.reread = false;
         if (showsWrite(lastSettingsRead, state.sent)) settlePair(state, state.sent.pair);
@@ -782,7 +783,7 @@ async function drain(state, first) {
         state.before = null;
         let outcome;
         try { outcome = job.local || await writeOnce(state, job); }
-        catch (error) { outcome = refusal(row, errorWords(error).text); }  // e.g. a codec refused before the request
+        catch (error) { outcome = refusal(row, failureSentence(error)); }  // e.g. a codec refused before the request
         const saved = landed(outcome);
         if ((saved && !outcome.observed) || (row.launchOrigin && outcome.state === 'unchanged')) {
             if (row.writeProjection) {
@@ -949,11 +950,11 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
     const run = async () => {
         if (change === null && id !== null && !confirmed && !(await CONFIRMS.removeEntry(row, null, null, ask))) return unchanged(row);
         let fresh;
-        try { fresh = await readSettings(); } catch (error) { return refusal(row, errorWords(error).text, 'settings_unread'); }
+        try { fresh = await readSettings(); } catch (error) { return refusal(row, failureSentence(error), 'settings_unread'); }
         const read = list(fresh?.[key]), token = fresh?._meta?.tokens?.[key];
         const unsaved = !read && ['', null].includes(fresh?.[key]) && Boolean(token);
         const stored = read || (unsaved ? list(typeof shown === 'function' ? shown() : shown) : null);
-        if (!stored || ((edit || checker) && !token)) return refusal(row, 'This list could not be read.', 'settings_unread');
+        if (!stored || ((edit || checker) && !token)) return refusal(row, tx('This list could not be read.'), 'settings_unread');
         let next = stored.list;
         if (id !== null) {
             const index = stored.list.findIndex((entry) => stored.id(entry) === String(id));
@@ -972,7 +973,7 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
             return observed ? [[name, observed]] : [];
         }));
         if (keys.length > 1 && keys.some((name) => !ifUnchanged[name])) {
-            return refusal(row, 'Reload Settings before saving these values together.', 'settings_unread');
+            return refusal(row, tx('Reload Settings before saving these values together.'), 'settings_unread');
         }
         const body = { ...values, ...(Object.keys(ifUnchanged).length ? { if_unchanged: ifUnchanged } : {}) };
         const value = keys.length === 1 ? values[key] : keys.map((name) => values[name]);
@@ -1003,12 +1004,12 @@ export function writeEntry(key, id, change, { confirmed = false, ask = openConfi
 export function outcomeLine(row, outcome) {
     if (!outcome || outcome.state === 'unchanged') return null;
     const say = (text, tone, more = {}) => ({ text, tone, undo: false, note: '', details: '', ...more });
-    if (outcome.state === 'refused') return say(`Not saved. ${outcome.message}`, 'danger', { details: outcome.details || '' });
+    if (outcome.state === 'refused') return say(fmt('Not saved. {message}', { message: outcome.message }), 'danger', { details: outcome.details || '' });
     if (outcome.state === 'unknown') return say('Not confirmed yet', 'warn');
     if (outcome.state === 'observed') return say('Current choice confirmed. The Save reply was lost.', 'neutral');
     if (outcome.state === 'changed_elsewhere') return say(outcome.code === 'settings_undo_unavailable' ? outcome.message
         : 'Changed on another device. This is the current value.', 'warn');
-    if (outcome.state === 'saved_then_failed') return say(`Saved. ${outcome.message}`, 'warn', { details: outcome.details || '' });
+    if (outcome.state === 'saved_then_failed') return say(fmt('Saved. {message}', { message: outcome.message }), 'warn', { details: outcome.details || '' });
     if (!isTyped(row) && outcome.effect === 'now' && !outcome.message) return null;
     const known = outcome.old !== undefined || Boolean(outcome.unset?.length);
     const parts = ['Saved'];
@@ -1020,15 +1021,11 @@ export function outcomeLine(row, outcome) {
     const undo = known && !outcome.withheld && Boolean(outcome.token) && GUARDED_WRITERS.has(row.writer || 'generic');
     const tone = outcome.message || outcome.effect === 'restart' ? 'warn' : 'ok';
     // A switch has one other value and a restart row says both values in its meta: neither repeats it here. Never spell a secret.
-    if (known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart') {
-        const raw = rawValueWords(row, outcome.old);
-        if (raw !== null) {
-            // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
-            return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: [outcome.details, raw].filter(Boolean).join('\n') });
-        }
-        parts.push(`was ${valueWords(row, outcome.old)}`);
-    }
-    return say(parts.join(' · '), tone, { undo, note: outcome.message || '' });
+    const named = known && !['switch', 'secret'].includes(controlOf(row).kind) && outcome.effect !== 'restart';
+    const raw = named ? rawValueWords(row, outcome.old) : null;
+    if (named && raw === null) parts.push(`was ${valueWords(row, outcome.old)}`);
+    // Details is a pre the overlay never walks. Undo reads the original receipt, not the displayed value.
+    return say(parts.join(' · '), tone, { undo, note: outcome.message || '', details: raw === null ? '' : [outcome.details, raw].filter(Boolean).join('\n') });
 }
 
 /* A form with its own Save (Settings › Models: a role's page, Web search): its row, held while that Save is out, and what it says. */
@@ -1044,17 +1041,17 @@ export function saveWords(outcome, saved = 'Saved') {
     if (outcome.state === 'unchanged') return outcome.partly ? { text: 'Partly saved. The rest was not sent.', tone: 'danger' } : { text: 'Nothing to save.', tone: 'muted' };
     if (outcome.state === 'unknown' && !outcome.partly) return { text: 'Save not confirmed', tone: 'warn', details: outcome.details };
     if (outcome.newerChoice) return { text: 'Saved. Settings now show a different choice. Check it in Settings.', tone: 'warn', details: outcome.message };
-    if (outcome.earlierUnknown) return { text: `This Save was not sent. The earlier Save is still unconfirmed. ${outcome.message}`,
+    if (outcome.earlierUnknown) return { text: fmt('This Save was not sent. The earlier Save is still unconfirmed. {message}', { message: outcome.message }),
         tone: 'warn', details: outcome.details };
-    const line = outcomeLine({ id: 'models', keys: [], control: { kind: 'custom' } }, { ...outcome, old: undefined, withheld: 'structure' });
-    const words = line ? { text: line.note ? `${line.text}. ${line.note}` : line.text, tone: line.tone, details: line.details } : { text: 'Saved', tone: 'ok' };
-    if (outcome.partly) return { ...words, text: `Partly saved. ${words.text.replace(/^Not saved\. /, '')}`, tone: 'danger',
+    const line = outcomeLine({ id: 'models', keys: [], control: { kind: 'custom' } }, { ...outcome, old: undefined, withheld: 'structure' }) || { text: 'Saved', tone: 'ok' };
+    const said = landed(outcome) ? line.text.replace(/^Saved/, saved) : line.text, words = { text: line.note ? fmt('{line}. {message}', { line: { own: said }, message: line.note }) : said, tone: line.tone, details: line.details };
+    if (outcome.partly) return { ...words, text: fmt('Partly saved. {rest}', { rest: outcome.state === 'refused' ? outcome.message : { own: words.text } }), tone: 'danger',
         details: outcome.state === 'unknown' ? outcome.details || '' : words.details };
-    return landed(outcome) && saved !== 'Saved' ? { ...words, text: words.text.replace(/^Saved/, saved) } : words;
+    return words;
 }
 // What a Save says to typing that went on past it (#3345): not saved yet; another device's change under it is said, never shown as the value.
 export const sinceWords = (outcome, typed, words = saveWords(outcome)) => (!typed ? words : outcome.state === 'changed_elsewhere'
-    ? { text: 'Not saved. It changed on another device. Discard changes to see it, or save again.', tone: 'warn' } : { ...words, text: `${words.text.replace(/\.?$/, '.')} Changes made since are not saved yet.` });
+    ? { text: 'Not saved. It changed on another device. Discard changes to see it, or save again.', tone: 'warn' } : { ...words, text: fmt('{line}. Changes made since are not saved yet.', { line: { own: words.text.replace(/\.$/, '') } }) });
 
 const rowDomId = (row) => `setting-${row.id}`;
 const NUMBER_RULE = (min, max) => (min !== null && max !== null ? `Enter a number from ${min} to ${max}.`
@@ -1179,8 +1176,7 @@ function paintResult(result, line) {
     const signature = line ? `${line.tone}|${line.undo}|${line.text}|${line.note}|${line.details}` : '';
     if (!result || (result.dataset.settingLine || '') === signature) return;
     result.dataset.settingLine = signature;
-    const tail = line?.note ? `. ${line.note}` : '';
-    setResult(result, line ? { text: line.undo ? `${line.text} · ` : line.text + tail, tone: line.tone, details: line.details } : {});
+    setResult(result, line ? { ...line, text: line.undo ? `${line.text} · ` : line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text } : {});
     if (!line?.undo) return;
     const doc = result.ownerDocument;
     const undo = doc.createElement('button');
@@ -1190,7 +1186,11 @@ function paintResult(result, line) {
     undo.textContent = 'Undo';
     const disclosure = result.querySelector('details');
     result.insertBefore(undo, disclosure);
-    if (tail) result.insertBefore(doc.createTextNode(tail), disclosure);
+    if (!line.note) return;
+    const warning = doc.createElement('span');  // the server's own words
+    warning.setAttribute('data-i18n-authored', '');
+    warning.textContent = `. ${line.note}`;
+    result.insertBefore(warning, disclosure);
 }
 
 function paintRow(node, row, ctx) {
@@ -1316,7 +1316,7 @@ function commitTyped(row, text, ctx) {
     const parsed = parseTyped(row, text, state.unit);
     if (row.control?.kind === 'secret' && text === '') return Promise.resolve(unchanged(row));
     state.typed = text;  // kept here, not in the page: a refusal after the page is gone restores it
-    if (parsed.refuse) return enqueue(row, { value: undefined, options: {}, local: refusal(row, parsed.refuse) });
+    if (parsed.refuse) return enqueue(row, { value: undefined, options: {}, local: refusal(row, tx(parsed.refuse)) });
     return commitValue(row, parsed.value, ctx);
 }
 
@@ -1327,7 +1327,7 @@ function commitPair(row, inputs, target, { ask }) {
         ? { text: input.value } : state.pairDraft?.[i]);
     state.pairDraft = pair.slice();
     const parsed = parseTyped(row, pair.map((edit) => edit?.text), state.unit);
-    const local = parsed.refuse ? refusal(row, parsed.refuse) : null;
+    const local = parsed.refuse ? refusal(row, tx(parsed.refuse)) : null;
     return enqueue(row, { pair, value: parsed.value, options: { ask }, local });
 }
 

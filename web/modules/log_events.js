@@ -5,7 +5,7 @@ import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_pr
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
     handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, resourceRefusalCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
-import { checkpointHasProgressRow, checkpointLabelFacts, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
+import { checkpointHasProgressRow, checkpointHasWords, checkpointLabelFacts, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
 import { compactModel, displayApiModelTarget, recordedCoordinator, routeEngine, routeIdentity } from './harness_presentation.js';
 import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, admissionRefusalText, executorChip, normalizeTaskTerminalRecord, requestedExecutor } from './executor_card_facts.js';
@@ -139,14 +139,15 @@ function subagentHeadline(role = '', label = '', model = '', { full = false } = 
     return `${cleanRole}${modelPart}${suffix}`;
 }
 
-const SUBAGENT_CARD_LABEL = { scheduled: 'Working', running: 'Working', interrupted: 'Working' };
-
-// A completed child's result is its report, written for its parent: the label says so before the
-// card's preview and over the full text. Another ending's result may be host text: [RESULT] stays.
 export function childReportLabel(childStatus) {
     return ['completed', 'completed_warn'].includes(String(childStatus || '').toLowerCase())
         ? tr('subagent.report_to_parent', 'Report to parent') : '';
 }
+
+// One final of a child's attempt, by the ids the host stamps on the answer and on the notice that copies it (CLIENT_CONTRACT
+// §5). An attempt the row does not state itself proves nothing.
+const childFinalKey = (evt, childId, delivery) => delivery && String(evt.task_id || '') === childId
+    && Number.isSafeInteger(evt.task_attempt) && evt.task_attempt >= 0 ? `${evt.task_attempt}:${delivery}` : '';
 
 // Keep Show full's cause facts separate from its saved report and trace.
 export function childCauseFacts(evt) {
@@ -277,15 +278,12 @@ const toolObservation = (evt, groupId, status) => ({
 });
 
 function describeStartupChecks(checks) {
-    if (!checks || typeof checks !== 'object') return '';
-    const parts = [];
-    for (const [key, value] of Object.entries(checks)) {
-        if (value && typeof value === 'object' && value.status) {
-            parts.push(`${key}:${value.status}`);
-        }
-    }
-    return shortText(parts.join(' | '), 240);
+    return shortText(Object.entries(checks || {}).filter(([, check]) => check?.status)
+        .map(([key, { status }]) => `${key}:${status === 'unchecked' ? 'not checked' : status}`).join(' | '), 240);
 }
+
+/** Start checks that could not look at all (a Git that did not answer): not a problem found, and not a clean start. */
+const uncheckedCount = (evt) => Object.values(evt.checks || {}).filter((check) => check?.status === 'unchecked').length;
 
 // Typed pending-cancel projection (phase A cancel redesign): a durable cancel
 // intent is open and the supervisor teardown has not settled yet. This is NOT a
@@ -986,9 +984,10 @@ function summarizeHostLogEvent(evt, t, view, about, tool) {
             meta: stop.pending ? [stop.pending, ...stop.meta] : stop.meta }), subject: stop.subject, pending: stop.pending };
     }
     if (t === 'startup_verification') {
-        return view(Number(evt.issues_count || 0) > 0 ? 'warn' : 'ok', 'Startup verification', {
+        const unchecked = uncheckedCount(evt);
+        return view(Number(evt.issues_count || 0) > 0 || unchecked ? 'warn' : 'ok', 'Startup verification', {
             body: describeStartupChecks(evt.checks),
-            meta: [`${evt.issues_count || 0} issues`],
+            meta: [`${evt.issues_count || 0} issues`, unchecked ? `${unchecked} not checked` : ''],
         });
     }
 
@@ -1030,7 +1029,7 @@ function summarizeHostLogEvent(evt, t, view, about, tool) {
         return view(['context_fit_low_retry', 'service_finalization_error'].includes(evt.checkpoint_kind) ? 'warn' : 'thinking', taskCheckpointLabel(evt), {
             meta: [evt.model ? compactModel(evt.model) : '', evt.round ? `r${evt.round}` : '',
                 evt.context_tokens ? `~${evt.context_tokens} tok` : '',
-                formatLogMoney(evt.task_cost)],
+                formatLogMoney(evt.task_cost), checkpointHasWords(evt.checkpoint_kind) ? '' : evt.checkpoint_kind],
         });
     }
 
@@ -1298,40 +1297,35 @@ function summarizeChatLiveEventView(evt, known) {
         const note = evt.system_type === 'subagent_terminal_notice' ? { full: '', preview: '' }  // the supervisor's typed notice is recorded fact, never current speech
             : line ? progressText : describeText(hostRowDisplayText({ ...evt, text: progressText.full }), 240, { markdown: true });
         const sid = subagentId(evt);
-        const rawEvent = String(evt.subagent_event || '').toLowerCase();
+        const rawEvent = childEvent(evt);
         const role = String(evt.subagent_role || '').trim();
         const status = String(evt.status || '').trim();
         const resultText = describeText(evt.result || '', 320, { markdown: true });
         const traceText = describeText(evt.trace_summary || '', 320);
         const errorText = describeText(evt.error || '', 220);
         const { detail, lead, failure } = childLineCause(evt);
-        // An ended frame takes its label and phase from its authoritative outcome axes, never from its event name.
-        const event = { cancelled: 'cancelled', error: 'failed', warn: 'completed_warn', done: 'completed' }[severityOf(childOutcome(evt))] || rawEvent;
-        const report = resultText.full ? childReportLabel(event) : '';
-        const fullOutput = [
-            note.full,
-            resultText.full ? `${report ? `## ${report}` : '[RESULT]'}\n${resultText.full}` : '',  // a timeline label line
-            traceText.full ? `[TRACE]\n${traceText.full}` : '',
-            errorText.full ? `[ERROR]\n${errorText.full}` : '',
-        ].filter(Boolean).join('\n\n');
-        // Cancelled is distinct; rejected/interrupted remain notices rather than
-        // red failures. Interrupted is retryable and therefore non-terminal.
-        const phase = event === 'completed' ? 'done'
-            : event === 'completed_warn' ? 'warn'
-                : event === 'cancelled' ? 'cancelled'
-                    : event === 'failed' ? 'error'
-                        : ['rejected', 'interrupted'].includes(event) ? 'warn'
-                            : event === 'scheduled' ? (evt.accepted === true ? 'queued' : 'start')
-                                : 'working';
-        const terminal = ['completed', 'completed_warn', 'failed', 'cancelled', 'rejected'].includes(event);
+        // Outcome axes give a terminal frame its phase. Rejected admission remains a warning and interruption is retryable.
+        const terminal = ['completed', 'completed_warn', 'failed', 'cancelled', 'rejected'].includes(rawEvent);
+        const phase = terminal ? severityOf(childOutcome(evt)) || 'warn' : rawEvent === 'interrupted' ? 'warn'
+            : rawEvent === 'scheduled' ? (evt.accepted === true ? 'queued' : 'start') : 'working';
+        // Only a completed child's result reads as a report to its parent; another ending can carry host text.
+        const reportLabel = resultText.full && terminal && rawEvent !== 'rejected'
+            ? childReportLabel({ done: 'completed', warn: 'completed_warn' }[phase]) : '';
+        // The child's own final. A frame's `report`: whose words they are (the attempt the frame states, the final a host's notice
+        // copies), its labelled parts and which of them the wire cut. What Show full reads belongs to it (chat_history_replay.js).
+        const finalKey = (note.full || resultText.full) && evt.role === 'assistant' && evt.terminal_origin === 'model_final'
+            && childFinalKey(evt, sid, evt.delivery_id);
+        const report = { attempt: evt.task_attempt, copied: childFinalKey(evt, sid, evt.copied_final_delivery_id), preview: resultText.preview,
+            result: resultText.full ? `${reportLabel ? `## ${reportLabel}` : '[RESULT]'}\n${resultText.full}` : '',  // a timeline label line
+            trace: traceText.full ? `[TRACE]\n${traceText.full}` : '',
+            error: errorText.full ? `[ERROR]\n${errorText.full}` : '',
+            resultCut: Boolean(evt.result_truncated), traceCut: Boolean(evt.trace_summary_truncated), errorCut: Boolean(evt.error_truncated) };
+        const fullOutput = [note.full, report.result, report.trace, report.error].filter(Boolean).join('\n\n');
         const terminalCause = terminal ? lead : '';
         // A child's own note carries the same voice fact (the progress branch below): a host
         // note inside the child's turn is a visible row that never claims the card's collapsed
         // line. The lifecycle, result and error frames state no voice, so they keep leading.
         const promoted = terminal || evt.narration === true || evt.narration === undefined;
-        const label = terminal
-            ? taskPresentation(phase).headline
-            : (SUBAGENT_CARD_LABEL[event] || 'Working');
         // The compact activity line describes the child's work/result; review
         // evidence is rendered separately by the owning card's Reviews section.
         const activity = terminal && failure !== undefined && errorText.full ? errorText
@@ -1340,11 +1334,11 @@ function summarizeChatLiveEventView(evt, known) {
         const fullBody = [fullOutput, detail, noticeBody(evt).fullBody].filter(Boolean).join('\n\n');
         return Object.assign(chatView({
             phase,
-            headline: subagentHeadline(role, label, evt.model),
+            headline: subagentHeadline(role),
             body: terminalCause || activity.preview || '',
             fullBody,
             activityPreview: failure?.priority === 0 ? '' : terminalCause || activity.preview || '',
-            activityLead: !terminalCause && activity === resultText ? report : '',
+            activityLead: !terminalCause && activity === resultText ? reportLabel : '',
             visible: true,
             promote: promoted,
             human: promoted,
@@ -1352,13 +1346,15 @@ function summarizeChatLiveEventView(evt, known) {
             // P3: the WS result/trace were capped at 4000 server-side; expose the
             // subagent task id so "show full" can fetch the genuinely-full output.
             fullRef: sid,
-            truncated: Boolean(evt.result_truncated || evt.trace_summary_truncated),
+            truncated: report.resultCut || report.traceCut || report.errorCut,
             // «ТУТ … субагент на codex» — the child's own executor chip.
             chip: executorChip(evt, known),
             model: evt.model,
-            dedupeKey: `subagent:${sid}:${label}:${status}:${storedText.trim() || resultText.full || errorText.full || ''}`,
+            dedupeKey: `subagent:${sid}:${phase}:${status}:${storedText.trim() || resultText.full || errorText.full || ''}`,
         }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined,
             childFailure: terminal ? failure : undefined,
+            ...(finalKey && { finalKey }),
+            ...((report.result || report.trace || report.error) && { report }),
             ...(hostProjection && !terminal && activity === note
                 ? { hostProjection: { ...hostProjection, slot: 'child', tail: fullBody.slice(note.full.length).trimStart() } } : {}) });
     }
@@ -1535,7 +1531,7 @@ function summarizeChatLiveEventView(evt, known) {
 
 export function duplicateLogEventKey(evt) {
     const t = evt.type || evt.event || '';
-    if (t === 'startup_verification') return `${t}:${evt.git_sha || ''}:${evt.issues_count || 0}`;
+    if (t === 'startup_verification') return `${t}:${evt.git_sha || ''}:${evt.issues_count || 0}:${uncheckedCount(evt)}`;
     if (t === 'worker_sha_verify') return `${t}:${evt.expected_sha || ''}:${evt.observed_sha || ''}:${workerShaRelation(evt)}`;
     if (t === 'deps_sync_ok') return `${t}:${evt.reason || ''}:${evt.source || ''}`;
     return '';

@@ -1,10 +1,13 @@
-"""Tell another work: model-authored note plus selected host-held owner quotes."""
+"""Tell another work: a note of my own and, quoted, messages of my human's this work holds or may read."""
 from __future__ import annotations
 
 import logging
 import uuid
 
 log = logging.getLogger(__name__)
+
+# A work of another conversation, or one of this conversation that is queued, paused or at its last close.
+_TAKES_A_QUOTE = ("arrival_target_not_listed", "arrival_target_not_reading")
 
 
 def _teller_room(ctx) -> int:
@@ -56,6 +59,7 @@ def _door_check(ctx, event: dict) -> tuple[str, str]:
 
 
 def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, summary: str = "", arrival: bool | str = False) -> str:
+    from ouroboros.owner_citation import heard_address, quotable_at
     from ouroboros.owner_relay import quote_rows
     from ouroboros.dialogue_provenance import presence_caller_binding
     from ouroboros.note_signature import note_sender
@@ -64,10 +68,11 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
         ISSUER_OWNER_TURN, RETURN_PROMISE, _attach_client_surface, _routing_issuer, send_act,
     )
     from ouroboros.store import StoreError
+    from ouroboros.tools.core_task_mail import ended_work_facts
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, publish_no_effect
     from ouroboros.utils import utc_now_iso
 
-    target, handed = str(task_id or "").strip(), ""
+    target, handed, crossed = str(task_id or "").strip(), "", ""
     if arrival is not False:
         selector = arrival if arrival is True else arrival.strip() if isinstance(arrival, str) else ""
         if not selector or quote or not target:
@@ -81,18 +86,24 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
                 meta={"reason_code": "arrival_effect_unknown"},
                 text=f"TELL_UNCONFIRMED: {target}: handing this message over may or may not have landed ({exc}); "
                      "any recorded recipient remains binding. Retry the same arrival to resolve it. The note was not sent."))
-        if refusal:
+        if refusal in _TAKES_A_QUOTE and (address := heard_address(ctx, selector)):
+            quote, crossed = [address], refusal  # my human's own message still goes there, as a quote of it
+        elif refusal:
             holder = refusal.partition(":")[2]  # this call wrote nothing; what an earlier one did stays with that holder
             return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_REPORTED_FAILURE", meta={"reason_code": refusal},
                 text=f"TELL_REJECTED: {target}: {refusal}. "
-                     + (f"This call wrote nothing; the message stays with {holder}." if holder else "Nothing was delivered.")))
-        handed = f"The message was handed to {target} exactly as captured; a durable write, not proof it was read."
-        if not isinstance(note, str) or not note.strip():
-            return handed
-    quotes, error = quote_rows(ctx, [] if quote is None else quote)
+                     + (f"This call wrote nothing; the message stays with {holder}. Your human's own words can still go to a second work "
+                        "with quote." if holder else "Nothing was delivered.")))
+        else:
+            handed = f"The message was handed to {target} exactly as captured; a durable write, not proof it was read."
+            if not isinstance(note, str) or not note.strip():
+                return handed
+    quotes, error = quote_rows(ctx, [] if quote is None else quote, opened=quotable_at)
     if error or not target or not isinstance(note, str) or (not note.strip() and not quotes):
         return publish_no_effect(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", meta={"reason_code": "QUOTE_NOT_HELD" if error else "argument_invalid"},
-            text=error or "TOOL_ARG_ERROR: tell_task needs a task_id and a note or held owner quote."))
+            text=(f"TELL_REJECTED: {target}: {crossed}. That work takes no message handed over now, only my human's own words; tell it "
+                  f"the rest in your note. Nothing was delivered. {error}{ended_work_facts(ctx, target)}" if crossed else error)
+                 or "TOOL_ARG_ERROR: tell_task needs a task_id and a note or an owner message to quote."))
     relay_id = uuid.uuid4().hex
     # The receipt names ONE quoted message by its own room and id (the first that has an id, else the first's room);
     # every other quoted message gets its own pair's receipt (``steering._steer_receipt``).
@@ -122,8 +133,6 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
         sent = send_act(ctx, event, **({"about_work": target} if replyable else {}))
         reason, detail = str(sent.get("reason") or ""), str(sent.get("detail") or "")
     if reason:
-        from ouroboros.tools.core_task_mail import ended_work_facts
-
         said = f"TELL_REJECTED: {target}: {reason}." + (f" {detail}." if detail else "")
         facts = ended_work_facts(ctx, target)
         if not handed:
@@ -133,6 +142,7 @@ def _tell_task(ctx, task_id: str, note: str = "", quote: list | None = None, sum
             text=f"{handed} Its separate note was not delivered: {said}{facts}",
             meta={"reason_code": reason, "arrival_handed": True}))
     result = ((f"{handed} Its separate note: " if handed else "")
+              + ("That work takes no message handed over now: this one goes there quoted, as your human's own words. " if crossed else "")
               + f"Queued for delivery to {work}; relay_id={relay_id}. {RETURN_PROMISE} "
                 "Nothing to check or send again.")
     if replyable:

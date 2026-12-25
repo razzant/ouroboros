@@ -4,6 +4,7 @@ import inspect
 import os
 import pathlib
 import re
+import sys
 import threading
 import time
 
@@ -16,6 +17,7 @@ from ouroboros.platform_layer import (
     release_exclusive_file_lock,
     unlink_lockfile,
 )
+from ouroboros.process_identity import process_kernel_birth
 
 
 def _steal(lock_path, text="pid=1 ts=stolen\n"):
@@ -246,13 +248,15 @@ def test_owner_aware_lock_keeps_unproven_live_pid_on_both_tiers(tmp_path, monkey
         not platform_layer.IS_WINDOWS, reason="native Windows lock")),
 ])
 def test_other_lock_modes_keep_their_stamp_format(tmp_path, monkeypatch, owner_aware, enforced):
+    """The owner's birth rides after its number, and only where owner-aware recovery has no marker to go by."""
     path = tmp_path / "state.lock"
     _tier(monkeypatch, enforced)
-    metadata = f"pid={os.getpid()} op=test\n"
-    fd = acquire_exclusive_file_lock(path, metadata=metadata, owner_aware_stale=owner_aware, timeout_sec=0)
+    pid, rest = f"pid={os.getpid()}", " op=test\n"
+    fd = acquire_exclusive_file_lock(path, metadata=pid + rest, owner_aware_stale=owner_aware, timeout_sec=0)
     assert fd is not None
     try:
-        assert path.read_text(encoding="utf-8") == metadata
+        birth = f" birth={process_kernel_birth(os.getpid())}" if owner_aware and not sys.platform.startswith("linux") else ""
+        assert path.read_text(encoding="utf-8") == pid + birth + rest
     finally:
         release_exclusive_file_lock(path, fd)
 
@@ -868,17 +872,6 @@ def test_a_lock_whose_identity_cannot_be_read_is_never_a_hold(tmp_path, monkeypa
     lock_path.write_text("pid=1 ts=stranger\n", encoding="utf-8")
     assert refresh_exclusive_file_lock(lock_path, fd) is False
     os.close(fd)
-
-
-def test_pid_is_signalable_is_the_kill_question():
-    """Liveness and ownership are different questions: a pid another user owns
-    (pid 1 on a non-root POSIX host) is ALIVE for a lock owner but NOT signalable,
-    so a cleanup must not try to kill it; our own pid is both; a vanished pid is neither."""
-    assert platform_layer.pid_is_signalable(os.getpid()) is True
-    assert platform_layer.pid_is_signalable(0) is False
-    if not platform_layer.IS_WINDOWS and getattr(os, "geteuid", lambda: 1)() != 0:
-        assert platform_layer.pid_is_alive(1) is True
-        assert platform_layer.pid_is_signalable(1) is False
 
 
 def _windows_kernel_tier(monkeypatch):

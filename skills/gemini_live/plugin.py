@@ -282,7 +282,7 @@ class GeminiSession(JsonSession):
         now = time.monotonic()
         for key, (expiry, _) in tuple(RESUMPTIONS.items()):
             if expiry <= now:
-                del RESUMPTIONS[key]
+                RESUMPTIONS.pop(key, None)  # another call may have dropped it since this look
         self.resume_requested = bool(self.resume_handle)
         if self.resume_requested and (saved := RESUMPTIONS.pop((self.selected.model, self.resume_handle), None)):
             for name, value in saved[1].items():

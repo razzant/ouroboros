@@ -531,7 +531,15 @@ def test_skill_exec_refuses_when_unconfigured(tmp_path, monkeypatch):
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
     ctx = _make_ctx(tmp_path)
     result = skill_exec_mod._handle_skill_exec(ctx, skill="x", script="y")
-    assert "SKILLS_UNAVAILABLE" in result
+    assert "SKILLS_UNAVAILABLE" in result and "skill_search" in result
+
+
+def test_a_refusal_says_where_a_skill_is_looked_up(tmp_path, monkeypatch):
+    monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
+    ctx = _make_ctx(tmp_path)
+    _build_skill(ctx.drive_root / "skills" / "external", "notes")
+    missing = skill_exec_mod._handle_skill_exec(ctx, skill="alpha", script="run.py")
+    assert "no installed skill is named 'alpha'" in missing and "list_skills" in missing
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +550,7 @@ def test_skill_exec_refuses_when_unconfigured(tmp_path, monkeypatch):
 # tests/test_runtime_mode_core.py — covering the positive path.
 # Light still blocks every escalation channel of the runtime_mode axis
 # itself; that is enforced by the chokepoint in
-# ``ouroboros.config.save_settings`` and ``_data_write`` settings.json
+# ``ouroboros.config.save_settings`` and the file tools' settings.json
 # block, exercised in tests/test_runtime_mode_elevation.py.
 # ---------------------------------------------------------------------------
 # Review-status + enable gating
@@ -1810,6 +1818,24 @@ def test_skill_exec_kills_runaway_stdout_output(tmp_path, monkeypatch):
     # Streamed stdout buffer must be close to the cap, not megabytes.
     assert len(payload["stdout"]) <= skill_exec_mod._MAX_STDOUT_BYTES + 1024
     assert payload["output_overflow"] is True
+
+
+def test_output_cut_after_the_script_had_ended_is_called_cut(tmp_path, monkeypatch):
+    """What passes the cap can lie in the pipe when the script exits, and the reader drops it only then."""
+    ended, drain, start = threading.Event(), skill_exec_mod._drain_pipe_with_cap, skill_exec_mod.contained_popen
+
+    def started(*args, **kwargs):
+        proc = start(*args, **kwargs)
+        wait = proc.wait
+        proc.wait = lambda **kw: (wait(**kw), ended.set())[0]  # the watch over the script is over
+        return proc
+
+    monkeypatch.setattr(skill_exec_mod, "contained_popen", started)
+    monkeypatch.setattr(skill_exec_mod, "_drain_pipe_with_cap", lambda *args: ended.wait(60) and drain(*args))
+    code, out, _err, cut = skill_exec_mod._run_skill_subprocess(
+        [sys.executable, "-c", "print('x' * 100, end='')"], cwd=str(tmp_path), env=dict(os.environ), timeout_sec=60,
+        stdout_cap=64, stderr_cap=64)
+    assert (code, out, cut) == (0, b"x" * 64, True)
 
 
 def test_skill_exec_surfaces_wall_clock_timeout(tmp_path, monkeypatch):

@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields, ModelRoutingResult, ModelRoutingResultFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, CallEngineField, ChatHistoryResponse, ChildEndingFields, CompletionLineFields, PeerLetterCardFact, PresenceContact, ProjectEndingFields, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -128,7 +128,8 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields, ProjectEndingFields, CallEngineField):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields,
+                   ChildEndingFields, ProjectEndingFields, CallEngineField):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -290,11 +291,6 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # Closed shape owned by the cost producer; null means ledger unavailable.
     cost_presentation: NotRequired[Optional[CostPresentation]]
     cost_custody: NotRequired[Optional[CostCustody]]  # null if unreadable; beside it, cost_presentation.tracked_amount needs a priced, bounded row: empty or all-unpriced is not a measured zero
-    result: NotRequired[str]
-    result_truncated: NotRequired[bool]  # P3: WS preview was capped; fetch full via task id
-    trace_summary: NotRequired[str]
-    trace_summary_truncated: NotRequired[bool]  # P3: WS preview capped
-    error: NotRequired[str]
     artifact_status: NotRequired[str]
     artifact_bundle: NotRequired[Dict[str, Any]]
     outcome_axes: NotRequired[Dict[str, Any]]
@@ -1069,6 +1065,7 @@ class ProviderTestRequest(TypedDict):
     # The built-in compatible pair under test; absent = the historical resolution (its Clear blanks both addresses).
     api_key_setting: NotRequired[Literal["OPENAI_COMPATIBLE_API_KEY", "OPENAI_API_KEY"]]
     connection_edit: NotRequired[str]  # the edit revision of the saved connection the draft was drawn from
+    connections_if_unchanged: NotRequired[str]  # setup's named-list read token, instead of Settings' connection_edit
     draft_only: NotRequired[bool]  # a named Add draft, never an overlay on a saved connection
 
 
@@ -1077,7 +1074,7 @@ class ProviderTestResponse(TypedDict):
     error: NotRequired[str]
     caution: NotRequired[str]  # the request went to a server that named no program, whatever the outcome
     code: NotRequired[Literal["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]]  # a failed Test's withheld send: consent needed, an address hold, an Ollama to upgrade
-    model: NotRequired[str]  # Kimi profiles: the model ID the Test's request named, whatever the outcome; absent if none was sent or it is unsafe to show (llm_probe._model_label)
+    model: NotRequired[str]  # Kimi and Hopscotch: the ID the Test request named, pass or fail; absent before dispatch or if unsafe to show (llm_probe._model_label)
 
 
 class ExecutorRef(TypedDict, total=False):
@@ -1188,7 +1185,7 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     model_waits: Dict[str, Any]
     review_wait: Optional[Dict[str, Any]]  # opt-in exact live view only: task_id, chat_id, project_id, wait; never stored detail
     task_phase: Literal["finalizing"]  # A root's answer publication, or a child's exact held answer, is still owed; independent of status and Stop.
-    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id
+    question_rooms: Dict[str, QuestionRoom]  # keyed by the exact owner_quiz id; ``?quiz_id=`` answers task_id, owner_wait and that one question in both maps
     # "pending" means "Cancelling…"; running/scheduled stays truthful. Absent when settled or unrequested.
     cancel_state: str
     # Pending intent's recorded reason (owner text or subtree cause); absent if none (GR2-11).
@@ -1210,6 +1207,8 @@ class TaskDetailResponse(CompletionLineFields, ModelRoutingResultFields, total=F
     completion_notice: Dict[str, Any]  # same terminal view as ChatOutbound; absent without recoverable notice facts
     place_origin: Dict[str, Any]  # ChatOutbound.place_origin's shape, from the task's own admitted focus; absent elsewhere
     requested_executor_route: RequestedExecutorRoute  # a child's selection frozen at scheduling (ChatOutbound's); absent if none
+    task_attempt: int  # the attempt this result records, 0 included; always beside copied_final_delivery_id
+    copied_final_delivery_id: str  # an ended child's own final its result repeats (ChildEndingFields'), beside its task_attempt; absent = unproven
     error: str
 
 
@@ -1409,6 +1408,7 @@ class LogTailResponse(TypedDict, total=False):
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
     """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
     role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
+    connections_if_unchanged: str  # with OUROBOROS_CONNECTIONS: bootstrap's read token, stale draft gets 409
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
     OUROBOROS_SUBAGENTS: Dict[str, Any]

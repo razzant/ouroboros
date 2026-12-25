@@ -216,12 +216,23 @@ def test_a_surface_with_no_checklist_section_says_so_instead_of_claiming_one(rep
             "section are inlined above.") in supplied.navigation
 
 
-def test_an_unreadable_tier_one_document_is_named_not_silently_skipped(repo):
-    (repo / "BIBLE.md").unlink()
+@pytest.mark.parametrize("state", ["missing", "blank", "not text"])
+def test_an_unreadable_tier_one_document_is_named_and_not_counted_as_carried(repo, monkeypatch, state):
+    from ouroboros.tools import review
+    from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
+
+    monkeypatch.setattr(review, "_REPO_ROOT", repo)
+    assert "P1 Continuity." in triad_api_messages("the packet", 0, TRIAD_USER_TURN)[1]
+    bible = repo / "BIBLE.md"
+    bible.unlink() if state == "missing" else bible.write_bytes(b" \n" if state == "blank" else b"\xff\xfe")
     context = _context(repo)
 
-    assert "[⚠️ OMISSION:" in context.stable_inline
-    assert "BIBLE.md" in _paths(context, "inline", tier=1)
+    assert "[⚠️ OMISSION: BIBLE.md" in context.stable_inline
+    row = next(row for row in context.manifest if row["path"] == "BIBLE.md")
+    assert (row["disposition"], row["chars"]) == ("navigation", 0) and "could not be loaded" in row["reason"]
+    assert "docs/CHECKLISTS_ARCHIVE.md" in _paths(context, "inline", tier=1)  # its neighbour is carried as before
+    [system, _user], carried = triad_api_messages("the packet", 0, TRIAD_USER_TURN)
+    assert carried == "" and "(BIBLE.md could not be loaded)" in "".join(block["text"] for block in system["content"])
 
 
 # --- tier 2 -------------------------------------------------------------------
@@ -236,18 +247,16 @@ def test_design_is_inline_only_when_a_touched_path_is_under_web(repo):
     assert "The design system for web/ work." not in core.selected_inline
 
 
-def test_development_chapters_are_selected_by_exact_file_name(repo):
+def test_development_sections_are_selected_by_exact_file_name(repo):
     context = _context(repo, touched_paths=["ouroboros/project_dialogue.py"])
 
     inline = _paths(context, "inline", tier=2)
-    assert "docs/development/01-naming.md" in inline
+    assert "docs/development/01-naming.md#Naming rules" in inline and "docs/development/01-naming.md" not in inline
     # A longer name that merely CONTAINS the touched basename is not a mention.
-    assert "docs/development/02-substrings.md" in _paths(context, "navigation", tier=2)
-    assert "docs/development/06-widgets.md" in _paths(context, "navigation", tier=2)
+    assert not any(path.startswith(("docs/development/02-substrings.md", "docs/development/06-widgets.md")) for path in inline)
     naming = next(row for row in context.manifest
-                  if row["path"] == "docs/development/01-naming.md")
-    # One touched file, mentioned twice — a full path and its basename in the
-    # same sentence are one mention, not two.
+                  if row["path"] == "docs/development/01-naming.md#Naming rules")
+    # One touched file, mentioned twice: by its path and by its name alone.
     assert naming["reason"] == "mentions 1 touched file(s), 2 time(s)"
 
 
@@ -286,7 +295,7 @@ def test_change_class_rules_are_admitted_protocol_then_design_then_relevance(rep
     # 01-naming mentions its touched file twice, 06-widgets mentions one once.
     assert _paths(context, "inline", tier=2) == [
         REVIEW_PROTOCOL_CHAPTER, "docs/DESIGN.md",
-        "docs/development/01-naming.md", "docs/development/06-widgets.md"]
+        "docs/development/01-naming.md#Naming rules", "docs/development/06-widgets.md#Widgets rules"]
 
 
 def test_the_share_budget_bounds_the_selection_and_names_the_rest(repo):
@@ -541,9 +550,8 @@ def test_the_real_tree_gives_a_packet_body_reviewer_every_key_invariant():
 
     real = pathlib.Path(__file__).resolve().parents[1]
     text = (real / BODY_INVARIANTS_CHAPTER).read_bytes().decode("utf-8")
-    first_subheading = text.index("\n#", 1)
-    numbered = [line for line in text[:first_subheading].splitlines() if line[:1].isdigit()]
-    assert len(numbered) > 10  # the invariants live before the first subheading
+    numbered = [line for line in text.splitlines() if line.removeprefix("**").partition(". ")[0].isdigit()]
+    assert len(numbered) > 10  # every rule opens with its number, whichever heading it stands under
     context = governance_context(real, surface="commit", touched_paths=["ouroboros/review.py"],
                                  usable_window_tokens=200_000, delivery="packet")
     assert context.inline_whole_documents[BODY_INVARIANTS_CHAPTER] == text

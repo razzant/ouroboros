@@ -283,7 +283,7 @@ def test_count_only_compact_context_answers_authored_note_required_and_advertise
     assert "authored_note_required" in result and "working_note" in result
     assert ctx._active_builtin_tool_result.status == "error"
     assert ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR"
-    assert "no helper summarizes for you" in description.lower()
+    assert "no helper summarizes for me" in description.lower()
     assert "summaries without a note" not in description.lower()
     assert "raw evidence remains retrievable" in description.lower()
     assert "no information is lost" not in description.lower()

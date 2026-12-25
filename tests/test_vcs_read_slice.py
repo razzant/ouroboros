@@ -189,7 +189,9 @@ def test_identity_and_history_accept_an_admitted_git_root_alias_but_refuse_subdi
     # would reject it at ingress before either reader reaches the worktree-root comparison.
     monkeypatch.setattr(ctx, "workspace_root", root / "sub")
     for action in ("identity", "log"):
-        assert "repository must name the Git worktree root" in read(ctx, action=action)
+        assert f"{root / 'sub'} is a folder inside the Git worktree {alias}: action=status" in read(ctx, action=action)
+    for action in ("status", "diff"):  # the two the refusal names do read there
+        read_ok(ctx, action=action)
 
 
 def test_identity_dirty_uses_the_same_git_config_as_status(world, tmp_path, monkeypatch):
@@ -250,6 +252,34 @@ def test_status_keeps_both_columns_of_its_first_row(world, change, row):
     assert registry.execute("vcs_read", {"action": "status"}).startswith("VCS target:")  # a clean tree has no row
 
 
+def test_a_name_is_read_as_it_is_written(world):
+    """Git gave a Russian name as digits, "\\320\\276\\321\\202", and a summary cut it in the middle of them: whoever read
+    it could not open the file."""
+    registry, _ctx, _system, project = world
+    git(project, "config", "core.quotePath", "true")  # as Git does unasked
+    (project / "папка").mkdir()
+    for name in ("отчёт.md", "план на март.md", "папка/смета.csv"):
+        (project / name).write_text("one\n", encoding="utf-8")
+    (project / "фото.bin").write_bytes(b"\x00one")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "three files")
+    for name in ("отчёт.md", "план на март.md"):
+        (project / name).write_text("two\n", encoding="utf-8")
+    (project / "папка" / "смета.csv").unlink()
+    (project / "фото.bin").write_bytes(b"\x00two")
+    (project / "новый.txt").write_text("one\n", encoding="utf-8")
+    shown = registry.execute("vcs_read", {"action": "status"})
+    assert shown.split("\n\n")[0].split("\n") == [
+        " M отчёт.md", " D папка/смета.csv", ' M "план на март.md"', " M фото.bin", "?? новый.txt"], shown  # a space is still quoted
+    for tool, call, line in (
+            ("vcs_read", {"action": "diff"}, "+++ b/отчёт.md"), ("vcs_read", {"action": "diff", "stat": True}, " отчёт.md "),
+            ("vcs_read", {"action": "diff", "name_only": True}, "папка/смета.csv\nплан на март.md\nфото.bin"),
+            ("vcs_read", {"action": "show"}, "+++ b/папка/смета.csv"), ("vcs_read", {"action": "show", "stat": True}, " отчёт.md "),
+            ("vcs_read", {"action": "show", "name_only": True}, "план на март.md"), ("vcs_revert", {"sha": "HEAD"}, " отчёт.md ")):
+        shown = registry.execute(tool, call)
+        assert line in shown and "\\3" not in shown, shown
+
+
 def test_historical_protected_file_blocks_file_blame_show_and_diff(world):
     _registry, ctx, _system, project = world
     secret = project / "private" / "secret.txt"
@@ -307,7 +337,14 @@ def test_hostile_git_env_and_repo_helpers_cannot_execute_or_write(world, monkeyp
     git(project, "config", "diff.external", command)
     git(project, "config", "core.pager", command)
     git(project, "config", "core.fsmonitor", command)
-    (project / "note.txt").write_text("changed\n", encoding="utf-8")
+    (project / "note.txt").write_text("changed\n", encoding="utf-8", newline="\n")
+    for command in ("diff", "status"):  # Git alone starts what the project's settings name
+        git(project, command)
+        assert marker.exists(), command
+        marker.unlink()
+    assert "+changed" in read_ok(ctx, action="diff") and "note.txt" in read_ok(ctx, action="diff", name_only=True)
+    assert "note.txt" in read_ok(ctx, action="diff", stat=True) and " M note.txt" in read_ok(ctx, action="status")
+    assert not marker.exists()
     monkeypatch.setenv("GIT_DIR", str(project / "missing-git-dir"))
     monkeypatch.setenv("GIT_PAGER", command)
     monkeypatch.setenv("GIT_EXTERNAL_DIFF", command)
@@ -586,18 +623,21 @@ def test_registered_log_and_show_do_not_invoke_signature_verifier(world, tmp_pat
 
 
 @pytest.mark.parametrize("args, named", [
-    ({"action": "status", "staged": True}, "staged=true applies only to diff; for action=status omit staged"),
-    ({"action": "log", "stat": True}, "stat=true applies only to diff and show; for action=log omit stat"),
-    ({"action": "diff", "ref": "HEAD"}, "ref='HEAD' does not apply to action=diff; diff takes base and head"),
-    ({"action": "identity", "ref": "HEAD"}, "ref='HEAD' does not apply to action=identity; omit ref"),
-    ({"action": "status", "ref": 5}, "ref='5' does not apply to action=status; omit ref"),
+    ({"action": "status", "staged": True}, "staged=true applies only to diff; action=status takes no staged"),
+    ({"action": "log", "stat": True}, "stat=true applies only to diff and show; action=log takes no stat"),
+    ({"action": "diff", "ref": "HEAD"}, "ref='HEAD' does not apply to action=diff; diff compares base with the worktree, or with head; one commit's own change"),
+    ({"action": "identity", "ref": "HEAD"}, "ref='HEAD' does not apply to action=identity; action=identity takes no revision"),
+    ({"action": "status", "ref": 5}, "ref='5' does not apply to action=status; action=status takes no revision"),
     ({"action": "log", "base": "HEAD~1", "head": "HEAD"},
-     "base='HEAD~1', head='HEAD': base and head apply to diff and merge_base; for action=log name the revision with ref"),
+     "base='HEAD~1', head='HEAD': base and head apply to diff and merge_base; "
+     "for action=log ref names the one revision it reads, not a range"),
     ({"action": "status", "base": "main"},
-     "base='main': base and head apply to diff and merge_base; action=status takes no revision; omit base and head"),
+     "base='main': base and head apply to diff and merge_base; action=status takes no revision. Nothing"),
     ({"action": "identity", "head": "HEAD"},
-     "head='HEAD': base and head apply to diff and merge_base; action=identity takes no revision; omit base and head"),
-    ({"action": "diff", "head": "HEAD"}, "head='HEAD' compares two trees: diff needs base beside it and staged=false"),
+     "head='HEAD': base and head apply to diff and merge_base; action=identity takes no revision"),
+    ({"action": "diff", "head": "HEAD"}, "head='HEAD' is the second of two trees, and base, the first, is missing"),
+    ({"action": "diff", "base": "HEAD", "head": "HEAD", "staged": True},
+     "staged=true compares with the index and head='HEAD' compares two trees; one call takes one of them"),
     ({"action": "refs", "path": "note.txt"}, "path='note.txt' applies to blame, diff, file, log, show, status; action=refs takes no path"),
     ({"action": "file"}, "action=file requires path (the file's repository-relative path)"),
     ({"action": "merge_base", "base": "HEAD"}, "action=merge_base requires both base and head"),
@@ -608,7 +648,7 @@ def test_registered_log_and_show_do_not_invoke_signature_verifier(world, tmp_pat
     ({"action": "log", "ref": ["HEAD"]}, "ref=['HEAD']: a local Git revision, written as text"),
     # Presence, not truthiness: a falsey value that is not text was said, so it is named, not served as omitted.
     ({"action": "status", "base": False},
-     "base=False: base and head apply to diff and merge_base; action=status takes no revision; omit base and head"),
+     "base=False: base and head apply to diff and merge_base; action=status takes no revision"),
     ({"action": "refs", "ref": []}, "ref=[]: for action=refs the filter is a literal refs/ prefix, e.g. refs/heads/"),
     ({"action": "diff", "base": 0.0}, "base=0.0: a local Git revision, written as text"),
     ({"action": "log", "ref": {}}, "ref={}: a local Git revision, written as text"),
@@ -626,11 +666,12 @@ def test_every_violated_constraint_of_one_call_is_named_in_one_reply_and_never_t
     _registry, ctx, _system, _project = world
     text = read(ctx, action="status", stat=True, max_count=0)
     assert ("max_count=0: an integer from 1 to 200 (the number of commits log reads); "
-            "stat=true applies only to diff and show; for action=status omit stat") in text, text
+            "stat=true applies only to diff and show; action=status takes no stat") in text, text
     text = read(ctx, action="refs", ref="   ")  # the refs filter is not a revision: one problem, not two
     assert "for action=refs the filter is a literal refs/ prefix" in text and "nonempty local Git revision" not in text
     text = read(ctx, action="diff", ref="HEAD", head="HEAD")
-    assert "ref='HEAD' does not apply to action=diff" in text and "head='HEAD' compares two trees" in text, text
+    assert "ref='HEAD' does not apply to action=diff" in text and "base, the first, is missing" in text, text
+    assert "staged" not in text, text  # only what this call got wrong
 
 
 def test_the_served_shapes_beside_those_refusals_keep_reading(world):
@@ -639,6 +680,7 @@ def test_the_served_shapes_beside_those_refusals_keep_reading(world):
     _registry, ctx, system, _project = world
     head = git(system, "rev-parse", "HEAD")
     for args in ({"action": "diff", "stat": True}, {"action": "diff", "staged": True, "name_only": True},
+                 {"action": "diff", "base": "HEAD"}, {"action": "diff", "base": "HEAD", "staged": True},
                  {"action": "diff", "base": "HEAD", "head": "HEAD", "path": "note.txt"}, {"action": "show"},
                  {"action": "show", "path": "note.txt", "ref": "HEAD"}, {"action": "log", "ref": "HEAD", "max_count": 1},
                  {"action": "log", "path": "note.txt"}, {"action": "refs", "ref": "refs/heads/"},
@@ -667,16 +709,18 @@ def test_show_summarizes_a_commit_like_diff(world):
 
 def test_an_unresolved_revision_names_the_argument_with_gits_whole_answer(world, monkeypatch):
     """Git's "fatal: Needed a single revision" arrives behind the fact the caller can act on (which
-    argument did not resolve, that nothing was read, where to look), with Git's earlier lines kept; a
-    failure that is not Git's answer is not described as an unresolved revision."""
-    _registry, ctx, system, _project = world
+    argument did not resolve, in which repository, that nothing was read, where to look), with Git's earlier
+    lines kept; a failure that is not Git's answer is not described as an unresolved revision."""
+    _registry, ctx, system, project = world
     text = read(ctx, action="show", ref="no-such-revision")
-    assert text.startswith("⚠️ GIT_ERROR: ref='no-such-revision' did not resolve to a commit here (git: "), text
-    assert "); nothing was read; list revisions with action=refs or action=log" in text
-    assert "head='nope' did not resolve to a commit here (git: " in read(ctx, action="merge_base", base="HEAD", head="nope")
+    assert text.startswith(f"⚠️ GIT_ERROR: ref='no-such-revision' did not resolve to a commit in {project.resolve()} (git: "), text
+    assert "); nothing was read; vcs_read with action=refs or action=log lists this repository's revisions" in text
+    text = read(ctx, action="log", ref="HEAD~1..HEAD")
+    assert "a..b is a range, where one revision is read: a log goes back from one" in text, text
+    assert "head='nope' did not resolve to a commit in " in read(ctx, action="merge_base", base="HEAD", head="nope")
     blob = git(system, "rev-parse", "HEAD:note.txt")
     text = read(ctx, root="system_repo", action="diff", base=blob)
-    assert f"base='{blob}' did not resolve to a tree here (git: " in text, text
+    assert f"base='{blob}' did not resolve to a tree in {system.resolve()} (git: " in text, text
     assert "expected tree type" in text and "Needed a single revision" in text, "every line of Git's answer is kept"
     assert read(ctx, action="show", ref="HEAD").startswith("commit "), "a resolved revision keeps its plain output"
     from ouroboros.tools import vcs_read

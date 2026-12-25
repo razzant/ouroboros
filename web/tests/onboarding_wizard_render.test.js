@@ -19,6 +19,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
+import { overlaid } from './helpers/overlay_page.js';
+
 // The SAME bootstrap the server injects into the page (`build_setup_bootstrap`
 // on an empty settings document); tests/test_onboarding_wizard.py pins the
 // fixture byte-for-byte against the live Python contract, so the wizard here
@@ -489,7 +491,7 @@ test('wizard renders and submits the edited owner draft on Finish', { timeout: 3
             OUROBOROS_MODEL_FALLBACKS: 'test/owner-fallback',
             TOTAL_BUDGET: 15.5,
             OUROBOROS_PER_TASK_COST_USD: 5.25,
-            OUROBOROS_RUNTIME_MODE: 'advanced',
+            OUROBOROS_RUNTIME_MODE: undefined,  // shown and not changed here: the server keeps what is saved
             subscriptionsConnected: false,
             skipSubscriptionPresets: false,
             consciousness: true,  // the step's position rides the one completion request (owner decision 2026-11-20)
@@ -1569,6 +1571,66 @@ test('before Start the summary says once how AI/ML API routes requests, for a fl
     }
 });
 
+// Hopscotch is added in Settings. Setup offers no entry of it, keeps a saved key, and never asks its catalog as a server of the owner's own.
+test('setup has no Hopscotch entry, and a saved Hopscotch key beside a manual server leaves the model loader to that server', async () => {
+    const base_url = 'https://api.hopscotchlabs.ai/v1';
+    const connections = [{ kind: 'openai-compatible', name: 'hopscotch-ab12cd', label: 'Team', profile: 'hopscotch', base_url, api_key: '***' },
+        { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'https://lab.invalid/v1', api_key: '***' }];
+    const at = (step, initial = {}) => ({ ...BOOTSTRAP, stepOrder: [step, ...BOOTSTRAP.stepOrder.filter((each) => each !== step)],
+        initialState: { ...BOOTSTRAP.initialState, ...initial } });
+    const html = (doc) => doc.getElementById('root').innerHTML;
+    await withWizard(at('accounts'), 'hopscotch-first-run', ({ doc }) => {
+        assert.match(html(doc), /data-connection-preset="kimi/, 'the entries of the first run are drawn');
+        assert.doesNotMatch(html(doc), /hopscotch/i);
+    });
+    const asked = [];
+    const fetch = async (url, init = {}) => {
+        if (String(url) === '/api/openai-compatible/models') asked.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ models: [] }), text: async () => '{}' };
+    };
+    await withWizard(at('models', { freshInstall: false, connections }), 'hopscotch-beside-manual', async ({ doc }) => {
+        const [, options] = html(doc).match(/id="compatible-model-source">(.*?)<\/select>/);
+        assert.deepEqual([...options.matchAll(/value="([^"]*)"/g)].map(([, value]) => value), ['openai-compatible@lab']);
+        doc.getElementById('compatible-model-source').value = 'openai-compatible@lab';
+        await doc.getElementById('load-compatible-models').fire('click');
+        for (let i = 0; i < 20 && !asked.length; i += 1) await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(asked, [{ baseUrl: 'https://lab.invalid/v1', apiKey: '***', connection: 'lab' }]);
+    }, { fetch });
+});
+
+test('reopened Hopscotch wizard Summary names saved Main and reviewer from the same key', async () => {
+    const { Stub } = await import('./helpers/settings_dom.js');
+    const main = 'openai-compatible@hopscotch-team::z-ai/glm-5.3';
+    const reviews = [main, `${main}-flash`, `${main}-preview`, 'openai-compatible@manual::z-ai/glm-5.3',
+        'openai-compatible@membership::k3.1-pro', 'openrouter::some/other-reviewer'];
+    const availableSubagents = { enabled: true, items: reviews.map((target_id, i) => ({ subagent_id: `reviewer-${i}`,
+        enabled: true, review_eligible: true, effort: i % 2 ? '' : 'none', route: { kind: 'api_model', target_id } })) };
+    const bootstrap = { ...BOOTSTRAP, stepOrder: ['summary'], initialState: { ...BOOTSTRAP.initialState,
+        freshInstall: false, mainModel: main, automaticModels: [], availableSubagents,
+        connections: [
+            { kind: 'openai-compatible', name: 'hopscotch-team', label: 'Team', profile: 'hopscotch',
+                base_url: 'https://api.hopscotchlabs.ai/v1', api_key: '***' },
+            { kind: 'openai-compatible', name: 'manual', label: 'Manual',
+                base_url: 'https://api.hopscotchlabs.ai/v1', api_key: '***' },
+            { kind: 'openai-compatible', name: 'membership', label: 'Review', profile: 'kimi-code',
+                base_url: 'https://api.kimi.ai/coding/v1', api_key: '***' },
+        ] } };
+    await withWizard(bootstrap, 'hopscotch-reviewer-summary', ({ doc }) => {
+        const summary = [...doc.getElementById('root').querySelectorAll('.summary-kv')];
+        const value = (label) => summary.find((row) => row.querySelector('strong')?.textContent.trim() === label)
+            ?.querySelector('span')?.textContent.trim() || '';
+        assert.equal(value('Main model'), 'Hopscotch · Team · z-ai/glm-5.3');
+        const reviewers = value('Reviewers');
+        for (const expected of ['Hopscotch · Team · z-ai/glm-5.3 · Requested effort: None',
+            'Hopscotch · Team · z-ai/glm-5.3-flash · Requested effort: Auto',
+            'Hopscotch · Team · z-ai/glm-5.3-preview · Effort: none',
+            'openai-compatible@manual::z-ai/glm-5.3 · Effort: Auto',
+            'Review · membership key · k3.1-pro · Effort:', 'openrouter::some/other-reviewer · Effort:']) {
+            assert.ok(reviewers.includes(expected), expected);
+        }
+    }, { prepare(doc) { const root = new Stub('div'), byId = doc.getElementById; doc.getElementById = (id) => (id === 'root' ? root : byId(id)); } });
+});
+
 // Audit 05.11 item 13: with a subscription, Summary says what an exhausted quota does. A set Fallback continues the
 // work before any wait (PR #1443); without one the work waits for the reset. A model row names its source in words.
 test('Summary says what an exhausted subscription quota does, with and without a Fallback', async () => {
@@ -1608,7 +1670,16 @@ test('Summary says what an exhausted subscription quota does, with and without a
         }, { fetch });
         return { html, budget, mind };
     };
+    const [account] = subscription.status.profiles.profiles;
+    account.profile.display_name = 'Quill';
+    subscription.status.quota = [];
+    subscription.status.quota_absences = [{ subject: { harness: account.profile.harness_id, subject_id: account.profile.profile_id }, reason: 'refresh_failed', detail: 'quill: HTTP 500' }];
     const waits = await summary('quota-without-fallback', '');
+    // An account's own name and the engine's words beside it are never asked of the translator; the card's words are.
+    const { page, asked } = overlaid(() => waits.budget.match(/<h3>Subscription quota<\/h3>[^]*?<p/)[0].slice(0, -2));
+    assert.deepEqual([page.querySelector('strong').textContent, page.querySelector('.subscription-quota-row').textContent],
+        ['Quill', 'QuillUsage refresh failed · quill: HTTP 500']);
+    assert.deepEqual(asked, ['Subscription quota', 'Usage refresh failed', 'Usage unavailable']);
     const quotaNote = ({ budget }) => budget.match(/<h3>Subscription quota<\/h3>[^]*?<p class="field-note">([^<]+)<\/p>/)?.[1];
     const quotaSummary = ({ html }) => html.match(/<strong>When quota runs out<\/strong><span>([^<]+)<\/span>/)?.[1];
     assert.ok(quotaNote(waits), 'the Budget step shows a quota explanation');
@@ -2093,16 +2164,29 @@ test(`${query}: roster and limits match the Main and Light saved by Start`, asyn
 for (const [query, kept, refusal] of [
     ['shipped-main', { mainModel: SHIPPED.main }, 'Main uses OpenRouter, which has no configured access in this setup.'],
     ['blank-main', { mainModel: '' }, 'Confirm the Main model before starting Ouroboros.'],
+    ['hopscotch-off', { freshInstall: false, mainModel: 'openai-compatible@hopscotch-test::z-ai/glm-5.3', connections: [
+        { kind: 'openai-compatible', name: 'hopscotch-test', label: 'Team', profile: 'hopscotch', base_url: 'https://api.hopscotchlabs.ai/v1', enabled: false },
+        { kind: 'openai-compatible', name: 'lab', base_url: 'https://lab.invalid/v1' },
+    ] }, 'Main uses Hopscotch · Team, which has no configured access in this setup.'],
     ['local-main', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'all' }, ''],
+    ['local-main-in-settings', { mainModel: SHIPPED.main, localSource: '/models/local-test.gguf', localRoutingMode: 'saved' }, ''],
 ]) {
 test(`${query}: Review & start keeps Main as the owner left it, and only Start judges its access`, async () => {
     const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
     const initialState = { ...BOOTSTRAP.initialState, ...kept,
         automaticModels: BOOTSTRAP.initialState.automaticModels.filter((key) => key !== 'mainModel') };
-    await withWizard({ ...BOOTSTRAP, initialState }, `kept-${query}`, async ({ doc }) => {
+    const contract = { ...BOOTSTRAP.contract, localRoutingModes: [...BOOTSTRAP.contract.localRoutingModes,  // the row a mixture made in Settings adds
+        { value: 'saved', buttonLabel: 'As in Settings', label: 'As set in Settings', flags: [true, false, false, false] }] };
+    await withWizard({ ...BOOTSTRAP, contract, initialState }, `kept-${query}`, async ({ doc }) => {
         const el = (id) => doc.getElementById(id);
         const click = async (id) => { el(id).fire('click'); await settle(); };
         await settle();
+        if (query === 'hopscotch-off') {
+            await click('next-btn'); // an ordinary Continue reaches Models, where the same source is named
+            assert.equal(el('root').querySelector('.wizard-error').firstElementChild.textContent, refusal);
+            assert.equal(el('next-btn').disabled, true);
+            await click('back-btn');
+        }
         await click('quick-start-btn');
         assert.match(el('root').innerHTML, /data-consciousness-step/, 'Review & start left Accounts');
         await click('next-btn');
@@ -2467,11 +2551,30 @@ test('an unsupported subscription Main is named by its record, never by its raw 
     }, { fetch });
 });
 
+test('the server\'s sentence about a failed preview is marked as its own in the error line; the page\'s is not', async () => {
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const setup = keptSetup((draft) => offeredFor(draft, TEST_MODEL));
+    const refused = { ok: false, error: 'quill is not prepared', code: 'preview_failed', detail: 'quill is not prepared' };
+    const fetch = async (url, init = {}) => (String(url) === '/api/onboarding/subagents/preview'
+        ? { ok: false, status: 503, json: async () => refused, text: async () => JSON.stringify(refused) } : setup.fetch(url, init));
+    await withWizard(BOOTSTRAP, 'marked-preview-refusal', async ({ doc }) => {
+        const line = doc.getElementById('root').querySelector('.wizard-error').firstElementChild, marks = [];
+        line.toggleAttribute = (name, on) => marks.push([name, on]);
+        await settle();
+        doc.getElementById('quick-start-btn').fire('click');
+        await settle();
+        assert.deepEqual([line.textContent, marks.at(-1)], ['quill is not prepared', ['data-i18n-server', true]]);
+        doc.getElementById('next-btn').fire('click');
+        await settle();
+        assert.deepEqual(marks.at(-1), ['data-i18n-server', false]);
+    }, { fetch, location: setup.location });
+});
+
 // PR #1560: walk the real wizard from Accounts to the completion POST. A fresh Z.ai-only
 // setup saves the provider's image-capable Vision; an owner's edit and an existing
 // install's saved value, blank included, are what gets saved instead.
 async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, revisit = false,
-    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [] } = {}) {
+    localMode = '', revisitInputs = {}, revisitLocalMode = '', shortcut = false, previews = [], prepare, onAccounts, tests = [], providerReply, again } = {}) {
     const posted = [];
     const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
     let connected = false;
@@ -2480,8 +2583,11 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
         if (String(url) === '/api/onboarding/complete') {
             posted.push(JSON.parse(init.body));
             body = { ok: true, runtime_mode: 'advanced', restart_required: false };
+            if (again && posted.length === 1) return { ok: false, status: 500, json: async () => ({ ok: false, saved: true, post_commit_failed: 'supervisor start', error: 'late' }) };
         } else if (String(url) === '/api/providers/test') {
-            tests.push(JSON.parse(init.body));
+            const request = JSON.parse(init.body);
+            tests.push(request);
+            if (providerReply) return providerReply(request);
             body = { ok: true };
         } else if (String(url) === '/api/onboarding/subagents/preview') {
             const payload = JSON.parse(init.body);
@@ -2538,9 +2644,14 @@ async function finishFromAccounts(bootstrap, query, { inputs = {}, models = {}, 
             if (shortcut) assert.match(doc.getElementById('root').innerHTML, /Start Ouroboros/, 'then Summary');
         }
         for (let step = 0; step < (shortcut ? 1 : bootstrap.stepOrder.length - 1); step += 1) await click('next-btn');   // … → Start Ouroboros.
+        if (again) {  // that Start was saved but answered an error: back to Accounts, these inputs, and Start once more
+            for (let step = 1; step < bootstrap.stepOrder.length; step += 1) await click('back-btn');
+            type(again);
+            for (let step = 0; step < bootstrap.stepOrder.length; step += 1) await click('next-btn');
+        }
     }, { fetch, location, prepare });
-    assert.equal(posted.length, 1, 'the walk reached the completion POST');
-    return posted[0];
+    assert.equal(posted.length, again ? 2 : 1, 'the walk reached the completion POST');
+    return again ? posted : posted[0];
 }
 
 const ZAI_KEY = 'zai-test-key-not-a-secret';
@@ -2570,6 +2681,20 @@ test('a reopened wizard saves an existing install\'s Vision as it was, blank or 
         const body = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, `zai-existing-${saved || 'blank'}`);
         assert.equal(body.OUROBOROS_MODEL_VISION, saved);
     }
+});
+
+test('Start leaves out the blank fields of a provider this page did not change; one cleared, or typed for an earlier Start, goes', async () => {
+    const saved = BOOTSTRAP.secretPlaceholder;
+    // The API choice an OpenAI key left behind when it was removed says nothing about a key added since in another window.
+    const initialState = { ...BOOTSTRAP.initialState, openrouterKey: saved, anthropicKey: saved, openaiApiSurface: 'responses', automaticModels: [] };
+    const bodies = await finishFromAccounts({ ...BOOTSTRAP, freshInstall: false, initialState }, 'untouched-blanks',
+        { inputs: { 'anthropic-key': '', 'zai-key': ZAI_KEY }, again: { 'zai-key': '' } });
+    const sent = bodies.map((body) => Object.fromEntries(BOOTSTRAP.contract.providerFields.map(({ settingKey }) => settingKey)
+        .filter((key) => key in body).map((key) => [key, body[key]])));
+    const first = { OPENROUTER_API_KEY: saved, OPENAI_API_SURFACE: 'responses', ANTHROPIC_API_KEY: '', ZAI_API_KEY: ZAI_KEY, ZAI_PLAN: '' };
+    assert.deepEqual(sent, [first, { ...first, ZAI_API_KEY: '' }]);
+    const others = ['OUROBOROS_RUNTIME_MODE', 'TOTAL_BUDGET', 'OUROBOROS_PER_TASK_COST_USD', 'OUROBOROS_SKILLS_REPO_PATH'];
+    assert.deepEqual(bodies.map((body) => others.filter((key) => key in body)), [[], []], 'nor the access and the limits it only showed');
 });
 
 test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {
@@ -2719,11 +2844,14 @@ const STORED = ['a1b2c3d4e5f60718293a4b5c', 'b2c3d4e5f60718293a4b5c6d'];  // ine
 
 /** One walk of the wizard over a built-in and a named compatible key. `first` and `second` are what a person does to both on the
  *  visit before Next and the one after Back: tick the box (`true`), clear it (`false`), retype the address (`'address'`) or nothing. */
-async function consentWalk(query, { stored = false, first, second, back = true, test = false }) {
+async function consentWalk(query, { stored = false, first, second, back = true, test = false,
+    named = {}, providerReply, legacy = false }) {
     const { Stub } = await import('./helpers/settings_dom.js');
     const { NodeStub } = await import('./dashboard_dom_fixture.js');
-    const row = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: LAB_ROW, ...(stored ? { continue_unconfirmed: STORED[1] } : {}) };
+    const row = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: LAB_ROW,
+        ...(stored ? { continue_unconfirmed: STORED[1] } : {}), ...named };
     const initialState = { ...BOOTSTRAP.initialState, freshInstall: false, compatibleBaseUrl: LAB, connections: [row], automaticModels: [],
+        connections_if_unchanged: legacy ? undefined : 'lab-read-token',
         mainModel: 'openai-compatible::lab-model', compatibleContinueUnconfirmed: stored ? STORED[0] : '' };
     const proto = NodeStub.prototype;
     const kept = Object.fromEntries(['value', 'lastElementChild', 'insertAdjacentHTML', 'getBoundingClientRect'].map((key) => [key, Object.getOwnPropertyDescriptor(proto, key)]));
@@ -2737,7 +2865,7 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
     globalThis.Element = NodeStub;  // the editor asks whether a press landed on an element
     const seen = { ticked: [], offered: [], tests: [] };  // the boxes on return, as [built-in, named]; what each Test sent
     try {
-        const body = await finishFromAccounts({ ...BOOTSTRAP, initialState }, query, { revisit: back, tests: seen.tests,
+        const body = await finishFromAccounts({ ...BOOTSTRAP, initialState }, query, { revisit: back, tests: seen.tests, providerReply,
             prepare(doc) { const root = new Stub('div'), byId = doc.getElementById; doc.getElementById = (id) => (id === 'root' ? root : byId(id)); },
             async onAccounts(doc, visit) {
                 const root = doc.getElementById('root'), panel = root.querySelector('[data-settings-panel="providers"]');
@@ -2753,6 +2881,7 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
                 }
                 if (test && visit === (back ? 2 : 1)) {
                     for (const each of rows) { await panel.fire('click', { target: each.querySelector('[data-connection-test]') }); await settle(); }
+                    seen.testStatus = rows.map((each) => each.querySelector('[data-connection-test-status]').textContent);
                 }
             } });
         return { body, ...seen };
@@ -2763,11 +2892,11 @@ async function consentWalk(query, { stored = false, first, second, back = true, 
 }
 
 test('Back keeps the last visible consent choice of the built-in and a named compatible key: Start sends exactly it', async () => {
-    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
+    const lab = (body) => [body.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED ?? 'left out', body.OUROBOROS_CONNECTIONS.find((row) => row.name === 'lab').continue_unconfirmed ?? ''];
     const cases = [  // [what happens, stored, before Next, after Back, the boxes ticked on return, what Start sends]
         ['given in the first setup', false, true, undefined, [], [LAB, LAB_ROW], false],
         ['given, kept across Back', false, true, undefined, [true, true], [LAB, LAB_ROW]],
-        ['given, then cleared after Back', false, true, false, [true, true], ['', '']],
+        ['given, then cleared after Back', false, true, false, [true, true], ['left out', '']],
         ['given only after Back', false, undefined, true, [false, false], [LAB, LAB_ROW]],
         ['given, then the address retyped after Back', false, true, 'address', [true, true], ['', '']],
         ['a stored one withdrawn, kept across Back', true, false, undefined, [false, false], ['', '']],
@@ -2778,6 +2907,7 @@ test('Back keeps the last visible consent choice of the built-in and a named com
     ];
     for (const [what, stored, first, second, ticked, sent, back = true] of cases) {
         const walked = await consentWalk(`consent-back-${what.replace(/\W+/g, '-')}`, { stored, first, second, back });
+        assert.equal(walked.body.connections_if_unchanged, 'lab-read-token');
         assert.deepEqual([walked.ticked, lab(walked.body)], [ticked, sent], what);
     }
     const withdrawn = await consentWalk('consent-back-offered', { stored: true, first: false });
@@ -2797,6 +2927,23 @@ test('a Test in setup adds to what is stored only what its box differs in, whate
     for (const [what, stored, first, second, adds, back = true] of cases) {
         const { tests } = await consentWalk(`consent-test-${what.replace(/\W+/g, '-')}`, { stored, first, second, back, test: true });
         assert.deepEqual([tests[0].overrides.OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED, tests[1].overrides.continue_unconfirmed], adds, what);
+        assert.deepEqual(tests.map((request) => request.connections_if_unchanged), [undefined, 'lab-read-token'], what);
+    }
+});
+
+test('reopened setup sends its bootstrap revision when testing the saved Hopscotch key and explains a stale Test', async () => {
+    const error = 'API connections changed. Reload setup before testing the key.';
+    for (const legacy of [false, true]) {
+        const { tests, testStatus } = await consentWalk(`setup-hopscotch-test-${legacy}`, { test: true, legacy,
+            named: { label: 'Hopscotch team', profile: 'hopscotch', base_url: 'https://api.hopscotchlabs.ai/v1', api_key: '***' },
+            providerReply: (request) => request.connections_if_unchanged
+                ? Response.json({ code: 'launch_rows_changed', error }, { status: 409 }) : Response.json({ ok: true }),
+        });
+        assert.equal(tests.length, 2, 'one Test per press, including the rendered built-in control');
+        assert.equal(tests[0].connections_if_unchanged, undefined);
+        assert.deepEqual(tests[1], { provider_id: 'openai-compatible', connection: 'lab', overrides: { profile: 'hopscotch' },
+            ...(legacy ? {} : { connections_if_unchanged: 'lab-read-token' }) });
+        assert.deepEqual(testStatus, ['Works', legacy ? 'Works' : `Not tested. ${error}`]);
     }
 });
 

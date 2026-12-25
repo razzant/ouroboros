@@ -619,7 +619,7 @@ def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], 
     """Drop carried choices only where the stored network binding moves, including through Light to Safety."""
     from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_ROLE_SETTINGS,
                                        _parse_model_list, normalize_model_role_options)
-    from ouroboros.provider_models import parse_model_route
+    from ouroboros.provider_models import parse_model_route, subscription_binding_mismatch
     from ouroboros.route_choice import following_route
     from ouroboros.settings_launch_inputs import has_role_map_layer, write_role_map_edits
 
@@ -627,12 +627,20 @@ def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], 
         route = parse_model_route(model, use_local=False)
         return route.kind, route.connection, _source(model) if route.kind == "claudexor" else ""
 
-    def route(role, settings):
-        return binding(following_route(role, read=settings.get)[0])
+    def model_of(role, settings):
+        return following_route(role, read=settings.get)[0]
 
-    moved = [role for role in ("main", *FOLLOWING_ROLES) if route(role, before) != route(role, after)]
-    old_chain, new_chain = ([binding(model) for model in _parse_model_list(settings.get(MODEL_ROLE_SETTINGS["fallback"]))]
-                            for settings in (before, after))
+    def drops_account(old_model, new_model):
+        """Whether an account saved for ``old_model`` may not name one for ``new_model``: a subscription's never
+        crosses, and an API role's dormant one reaches only what a send takes unconfigured (This Mac, not Claude)."""
+        old, new = (parse_model_route(model, use_local=False) for model in (old_model, new_model))
+        return old.kind == "claudexor" or (new.kind == "claudexor" and bool(subscription_binding_mismatch(new, old)))
+
+    moved = [role for role in ("main", *FOLLOWING_ROLES)
+             if binding(model_of(role, before)) != binding(model_of(role, after))]
+    old_models, new_models = (_parse_model_list(settings.get(MODEL_ROLE_SETTINGS["fallback"]))
+                              for settings in (before, after))
+    old_chain, new_chain = ([binding(model) for model in models] for models in (old_models, new_models))
     positions = [i for i in range(max(len(old_chain), len(new_chain))) if old_chain[i:i + 1] != new_chain[i:i + 1]]
     cleared = {}
     for key, label in ((MODEL_ACCOUNTS_KEY, "account"), (MODEL_CONTEXT_WINDOWS_KEY, "manual window")):
@@ -643,12 +651,13 @@ def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], 
         chosen = explicit_options.get(key)
         empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
         edits = {role: empty for role in moved if chosen not in ("", role) and new.get(role) and new[role] == old.get(role)
-                 and (key != MODEL_ACCOUNTS_KEY or route(role, before)[0] == "claudexor")}
+                 and (key != MODEL_ACCOUNTS_KEY or drops_account(model_of(role, before), model_of(role, after)))}
         if positions and chosen not in ("", "fallback"):
             previous, kept = old.get("fallback", []), list(new.get("fallback", []))
             for i in positions:
                 if (i < len(kept) and kept[i] and kept[i:i + 1] == previous[i:i + 1]
-                        and (key != MODEL_ACCOUNTS_KEY or (i < len(old_chain) and old_chain[i][0] == "claudexor"))):
+                        and (key != MODEL_ACCOUNTS_KEY or drops_account(
+                            *(models[i] if i < len(models) else "" for models in (old_models, new_models))))):
                     kept[i] = empty
                     edits["fallback"] = kept
         if edits:

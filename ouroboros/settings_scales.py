@@ -209,7 +209,8 @@ def resolve_prompt_cache_ttl(stored: Any = None) -> str:
     Validated like ``resolve_effort``: an unknown value falls back to the shipped default.
     Consumed ONLY by the finalizer (``llm.LLMClient._normalize_payload_cache_ttl``), by
     ``review_helpers.cached_prompt_blocks`` (its marker gets stamped to the same value anyway),
-    by ``effort_evidence.session_prompt_cache_ttl_request`` for native session starts,
+    by ``effort_evidence.session_prompt_cache_ttl_request`` for native session starts, by
+    ``claudexor_model_source.cache_choices`` for model requests to Claude Code (no marker carries it there),
     and by ``usage_accounting._reservation_cost`` as the payload-free admission fallback
     (payload-carrying sites use the finalizer's applied TTL) — never by per-builder marking
     sites (docs/DEVELOPMENT.md cache-friendliness invariant)."""
@@ -233,12 +234,25 @@ def normalize_runtime_mode(value: Any) -> str:
     return text if text in VALID_RUNTIME_MODES else default_val
 
 
+def mode_word(value: Any) -> str:
+    """The word a closed choice was given; a stored "no" (``false``, ``no``, ``0``) says ``off``, a blank says nothing."""
+    text = "" if value is None else str(value).strip().lower()
+    return "off" if text in {"false", "no", "0"} else text
+
+
 VALID_SUBAGENTS_MODES = ("off", "auto", "swarm")
+VALID_TASK_REVIEW_MODES = ("off", "auto", "required")
 
 
 def normalize_subagents_mode(value: Any) -> str:
-    text = str(value or "").strip().lower()
+    text = mode_word(value)
     return text if text in VALID_SUBAGENTS_MODES else str(SETTINGS_DEFAULTS["OUROBOROS_SUBAGENTS_MODE"])
+
+
+def normalize_task_review_mode(value: Any) -> str:
+    """A blank stays one: nobody chose it, so what the launch says still counts."""
+    text = mode_word(value)
+    return text if not text or text in VALID_TASK_REVIEW_MODES else str(SETTINGS_DEFAULTS["OUROBOROS_TASK_REVIEW_MODE"])
 
 
 VALID_SAFETY_MODES = ("full", "light", "off")

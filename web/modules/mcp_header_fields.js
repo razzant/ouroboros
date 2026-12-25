@@ -14,6 +14,7 @@
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { bindSecretReveal } from './settings_secrets.js';
 import { revealNewRow } from './ui_helpers.js';
+import { fmt } from './i18n.js';
 
 export const HEADER_PLACEHOLDER = '***set***';
 const rowsByServer = new WeakMap();
@@ -138,10 +139,10 @@ function untouchedLegacy(row) {
 function keptValueProblem(row, server, savedIdentity) {
     if (!keepsSavedValue(row)) return '';
     if (folded(row.name) !== folded(row.savedName)) {
-        return `The saved value belongs to header ${row.savedName}. Restore that name, or enter a new value.`;
+        return fmt('The saved value belongs to header {header}. Restore that name, or enter a new value.', { header: row.savedName });
     }
     if (savedIdentity && !sameServer(server, savedIdentity)) {
-        return `The saved value belongs to server ${savedIdentity}. Restore its Server ID, or enter the value again.`;
+        return fmt('The saved value belongs to server {server}. Restore its Server ID, or enter the value again.', { server: savedIdentity });
     }
     return '';
 }
@@ -291,7 +292,7 @@ export function bindHeaderFields(card, { server, savedIdentity, onChange, render
             savedLabel: () => {
                 const header = folded(name.value) !== folded(row.savedName) ? row.savedName : '';
                 const owner = savedIdentity && !sameServer(server, savedIdentity) ? savedIdentity : '';
-                return header || owner ? `Saved value for ${[header, owner].filter(Boolean).join(' on ')}` : '';
+                return !header && !owner ? '' : fmt(header && owner ? 'Saved value for {header} on {server}' : 'Saved value for {name}', { header, server: owner, name: header || owner });
             },
             identityInputs: [name, ...['id', 'name'].map((field) => card.querySelector(`[data-mcp-field="${field}"]`)).filter(Boolean)],
         });
@@ -336,7 +337,7 @@ export function validateHeaderFields(card, server, savedIdentity = '') {
         const valueInput = node?.querySelector('[data-mcp-header-field="value"]');
         const name = String(row.name), key = folded(name);
         let error = !NAME.test(name) ? 'Enter one HTTP header name (letters, digits or token punctuation).' : '';
-        if (!error && seen.has(key)) error = `This name repeats header ${seen.get(key)}; keep one.`;
+        if (!error && seen.has(key)) error = fmt('This name repeats header {header}; keep one.', { header: seen.get(key) });
         seen.set(key, name);
         if (error) errors.push({ input: nameInput, message: error });
         const kept = keptValueProblem(row, server, savedIdentity);

@@ -21,11 +21,12 @@ other answer, because the horizon a round nearly ran under is evidence, but it
 adopts no turn state, runs no tool call, and is replaced by a NEW operation
 that names no account, so the engine's own ranking decides where every redo
 lands. Some rounds are refused outright instead: a pin names ONE account, an
-already admitted candidate is bound to exact bytes a redo would change, and a
+account that answers so twice has no sibling the engine could choose, and a
 caller with no time or no send left cannot pay for another ask. A strict
-single-send round spent its send on the mismatched answer. When no redo is
-left, the typed `model_substituted` refusal reaches the caller, whose
-configured fallback chain owns what happens next.
+single-send round spent its send on the mismatched answer. The check a round
+binds to its sends judges a redo like any send. When no redo is left, the
+typed `model_substituted` refusal reaches the caller, whose configured
+fallback chain owns what happens next.
 
 The budget is its own counter, never the transport's no-start preparation
 loop: a repair fixes a request that was never sent, while a redo spends a
@@ -287,25 +288,27 @@ def sought_continuation(messages: Any) -> str:
                                     for message in reversed(messages or ())) else ""
 
 
-def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = None,
+def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = None, work: Any = None,
                  consume: bool = False) -> tuple[dict, dict]:
     """``(account, identity)`` of the next send of ``target``: what the engine is asked for, and the exact account its
     evidence binds (``{}``: none). The send and every rebind ask this one question.
 
     A pin stays a pin. On Auto the order is the last answer of this model in ``messages`` (the conversation's
-    account), else the account an Auto ``plan`` was built on (``plan_account``), else none; it is named as
-    ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
+    account), else the account an Auto ``plan`` was built on (``plan_account``), else the account that answered the
+    last Auto call of ``work`` on this route (``answered_on_auto``; ``work`` carries its plan too), else none; it is
+    named as ``preferredProfileId``, a preference the engine may overrule, never a pin. The account that just failed is
     preferred by nothing (read here; ``consume`` spends it, which only a dispatch does), nor after a redo or re-ask
     (``_no_account_preference``); a correlated retry is built without this function and names no account.
     A preferred profile without a fingerprint stays advice; only a complete route is an identity.
     A role's pin belongs to its configured source on its engine (``model_role_option`` with the actual send model).
     """
+    from ouroboros.llm_observability import answered_on_auto
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
 
     override = parameters.get("model_account_override")
     if override is not None and not isinstance(override, str):
         raise ValueError("model_account_override must be a profile name, empty Auto, or None")
-    role = parameters.get("model_role", "")
+    role, plan = parameters.get("model_role", ""), getattr(work, "context_fit_plan", plan)
     pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
         MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
     avoided = avoided_account_profiles(target, parameters, consume=consume)
@@ -317,7 +320,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
         return {"mode": "pin", "profileId": pin}, (_identity(held) if (held or {}).get("credentialProfileId") == pin else {})
     route = {} if parameters.get("_no_account_preference") else (
         answered if answered is not None else {} if getattr(plan, "account_pin", "")
-        else plan_account(plan, target, role, require_window_proof=False))
+        else plan_account(plan, target, role, require_window_proof=False) or answered_on_auto(work, target, role))
     profile = str(route.get("credentialProfileId") or "")
     if not profile or profile in avoided:
         return {"mode": "auto"}, {}
@@ -496,23 +499,18 @@ def substitution_fact(result: dict) -> dict | None:
     return {"requested": requested, "observed": observed} if requested and observed else None
 
 
-def _redo_allowed(payload: dict, *, identical: bool = False) -> str:
+def _redo_allowed(payload: dict) -> str:
     """Empty when the same round may be asked again, else why it may not be.
 
     A pin names ONE account, so re-asking it is the same account and the same
-    answer; the caller's configured model fallback owns that case. An admitted
-    candidate is bound to exact bytes, and a redo sends no account preference,
-    so re-asking would break that admission instead of honoring it. An
-    ``identical`` resend keeps those bytes, and every physical send re-runs the
-    bound predicate before dispatch, so the admission judges that send itself.
+    answer; the caller's configured model fallback owns that case. The check a
+    round binds to its sends runs before each of them, so it judges the new ask
+    itself; one it refuses ends as the first refusal (``first_refusal_stands``).
     """
     from ouroboros.llm_attempt import physical_attempt_headroom
-    from ouroboros.usage_accounting import current_physical_attempt_predicate
 
     if (payload.get("account") or {}).get("mode") == "pin":
         return "pinned_account"
-    if current_physical_attempt_predicate() is not None and not identical:
-        return "admitted_candidate"
     from ouroboros.model_wait import dispatch_deadline_remaining_sec
 
     remaining = dispatch_deadline_remaining_sec()
@@ -582,10 +580,10 @@ class SubstitutionBudget:
             usage["claudexor"]["substituted"] = copy.deepcopy(self.discarded)
         return message, usage
 
-    def admit(self, invocation: Any, result: dict) -> bool:
-        """True once this substituted generation is discarded and the round re-asked.
+    def admit(self, invocation: Any, result: dict) -> Exception | None:
+        """The refusal this substituted generation is discarded with, once the round may be re-asked.
 
-        False leaves an ordinary answer untouched; a round that may not be
+        None leaves an ordinary answer untouched; a round that may not be
         re-asked raises instead, so the other model's answer never becomes the
         caller's — whatever the reason the redo is unavailable.
         """
@@ -593,19 +591,21 @@ class SubstitutionBudget:
 
         fact = substitution_fact(result)
         if fact is None:
-            return False
+            return None
+        account = str((result.get("route") or {}).get("credentialProfileId") or "")
+        again = account and any(row["account"] == account for row in self.discarded)
         reason = _redo_allowed(invocation.payload) or (
-            "" if self.used < self.redos else "redos_exhausted")
+            "" if self.used < self.redos and not again else "redos_exhausted")
         if not reason and single_physical_send_active():
             reason = "send_budget_spent"
         self.used += 1
-        account = str((result.get("route") or {}).get("credentialProfileId") or "")
         self.discarded.append({**fact, "account": account, "disposition": reason or "redo"})
         custody = _discard(invocation, fact, result, reason or "redo", self.used, self.redos)
         self.discarded[-1]["result_custody"] = custody
+        refusal = _refusal(self, invocation, fact, result, reason or "admitted_candidate", self.used - 1)
         if reason:
-            raise _refusal(self, invocation, fact, result, reason, self.used - 1)
-        return True
+            raise refusal
+        return refusal
 
 
 def _refusal(budget: "SubstitutionBudget", invocation: Any, fact: dict,
@@ -640,13 +640,13 @@ class AccountRotation:
     def refused_call(self, target: dict, parameters: dict, invocation: Any, error: Any) -> bool:
         """Record one refusal; True only when this call may ask the engine again.
 
-        A refusal that reaches the caller leaves its account unpreferred for the next
-        matching dispatch; a re-ask names no account, so it remembers nothing.
+        A refusal leaves its account unpreferred for the next matching dispatch;
+        the answer of another account clears that.
         """
         from ouroboros.model_wait import model_wait_reason
 
+        remember_failed_profile(target, parameters, error)
         if model_wait_reason(error) not in {"quota", "auth_quota"}:
-            remember_failed_profile(target, parameters, error)
             return False
         account = str((error.route or {}).get("credentialProfileId") or "")
         repeated = account in self.refused
@@ -666,10 +666,8 @@ class AccountRotation:
             "ts": utc_now_iso(), "type": "model_account_rotation", "task_id": invocation.task_id,
             "model_role": invocation.role, "operation_id": invocation.operation_id, "account": account,
             "disposition": stop or "reask", "refused_accounts": list(self.refused)})
-        if stop:
-            remember_failed_profile(target, parameters, error)
-            error.account_rotation = {"refused_accounts": list(self.refused), "stop": stop,
-                                      "pool_exhausted": stop == "pool_exhausted"}
+        error.account_rotation = {"refused_accounts": list(self.refused), "stop": stop or "admitted_candidate",
+                                  "pool_exhausted": stop == "pool_exhausted"}
         return not stop
 
     @staticmethod
@@ -801,7 +799,7 @@ class CapabilityRetry:
                 and not payload.get("retryOfOperationId")
                 and (payload.get("account") or {}).get("mode") == "auto"
                 and invocation.operation_id and context.get("operationId") == invocation.operation_id
-                and not _redo_allowed(payload, identical=True)):
+                and not _redo_allowed(payload)):
             self.original = error
             return {**copy.deepcopy(payload), "account": {"mode": "auto"},
                     "retryOfOperationId": invocation.operation_id}
@@ -811,17 +809,6 @@ class CapabilityRetry:
     def ends_chain(self, error: Any) -> bool:
         """After the correlated operation, or for a capability refusal, nothing re-asks."""
         return self.original is not None or error.code == "model_capability_refused"
-
-    def unsent(self, failure: Any) -> None:
-        """A correlated send the round's bound check refused (an exact admitted candidate
-        is not this request) ends as the original refusal, like an invalid correlation.
-        Only that exact class: Stop, Pause and deadline subclasses stay their own control."""
-        from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
-
-        if self.original is not None and type(failure) is PhysicalAttemptPreconditionFailed:
-            self.original.ledger_attempt_ids = list(dict.fromkeys(
-                [*self.attempts, *([failure.attempt_id] if failure.attempt_id else [])]))
-            raise self.original from None
 
     @staticmethod
     def announce(invocation: Any, error: Any) -> None:
@@ -833,6 +820,19 @@ class CapabilityRetry:
             usage["ledger_attempt_ids"] = list(dict.fromkeys(
                 [*self.attempts, *usage.get("ledger_attempt_ids", [])]))
         return message, usage
+
+
+def first_refusal_stands(first: Any, failure: Any, capability: CapabilityRetry) -> None:
+    """A new ask that the round's own check refused ends as ``first``, the refusal that asked for it: a forced last answer
+    may leave only as it was admitted, and without its account it is another request. Only that exact class: Stop, Pause
+    and deadline subclasses stay their own control."""
+    from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed
+
+    if first is None or type(failure) is not PhysicalAttemptPreconditionFailed:
+        return
+    if first is capability.original:
+        first.ledger_attempt_ids = list(dict.fromkeys(filter(None, [*capability.attempts, failure.attempt_id])))
+    raise first from None
 
 
 def _enqueue_owner_route_notice(*, root: Any, delivery_id: str, text: str,

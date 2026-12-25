@@ -4,18 +4,17 @@ from __future__ import annotations
 from ouroboros.memory_view_job import canonical_view
 import errno
 import json
+import os
 import re
 from dataclasses import make_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 from ouroboros import (context, context_budget, context_fit, context_view_facts, held_notes, knowledge, knowledge_versions,
-                       memory_floor, memory_view, memory_view_events)
-from ouroboros.agent import Env, _restore_saved_clocks
-from ouroboros.memory import Memory
+                       memory_floor, memory_view, memory_view_events, own_time_seed)
+from ouroboros.agent import _restore_saved_clocks
 from ouroboros.memory_view_events import CARRIED_NAMES, CARRIED_PLACE_REVISION
 from ouroboros.owner_wait import checkpoint_owner_wait, continuation_state, load_owner_wait, set_owner_wait
 from ouroboros.projects_registry import create_project
@@ -25,40 +24,11 @@ from ouroboros.tools.knowledge import _knowledge_read
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.tool_context import ToolContext
 from tests import _memory_view_synthetic as synthetic
+from tests._held_notes_world import HEADING, RESERVE, TASK, _blocks, _core, _held, _plan, _route, _write
+from tests._held_notes_world import world as world
 from tests._live_world import host_world as host_world
 
-HEADING = "## Held knowledge notes"
-QUEUE_FACT = {"note": "Queue observation unavailable; current capacity is unknown."}
-TASK = {"id": "held-note-turn", "chat_id": 1, "type": "task", "text": "Newest owner assignment."}
-RESERVE = 4096
 PARTS = "## Body map (parts and addresses)"  # the Body Map at its parts, as a frame the window lowered shows it
-
-
-@pytest.fixture
-def world(tmp_path, monkeypatch):
-    repo, data = tmp_path / "repo", tmp_path / "data"
-    files = {
-        "prompts/SYSTEM.md": "I am Ouroboros.",
-        "BIBLE.md": "The complete constitution.",
-        "docs/ARCHITECTURE.md": "# Body\n\nBody orientation.\n\n## Chapters\n\n- [Runtime](architecture/runtime.md)\n",
-        "docs/architecture/runtime.md": "# Runtime\n\nRuntime orientation.\n\n## Full mechanism\n\n" + "Book text. " * 20_000,
-        "docs/DEVELOPMENT.md": "# Engineering\n\nEngineering orientation.\n\n## Chapters\n\n- [Change](development/change.md)\n",
-        "docs/development/change.md": "# Change\n\nChange orientation.\n\n## Full procedure\n\n" + "Handbook. " * 3_500,
-    }
-    for path, text in files.items():
-        file = repo / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_bytes(text.encode("utf-8"))
-    memory = Memory(drive_root=data, repo_dir=repo)
-    memory.ensure_files()
-    monkeypatch.setattr(context, "utc_now_iso", lambda: "2026-11-18T20:00:00Z")
-    monkeypatch.setattr(context, "build_health_invariants", lambda *_a, **_kw: "")
-    monkeypatch.setattr("ouroboros.context_runtime_facts.disk_view", lambda *_a, **_kw: {})
-    # The queue's dated observation is process-wide: another test's snapshot must not put its age into a request.
-    monkeypatch.setattr(context, "_queue_context_fact", lambda _task: QUEUE_FACT)
-    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
-    monkeypatch.setattr(context_fit, "main_output_reserve_tokens", lambda **_kw: RESERVE)
-    return Env(repo_dir=repo, drive_root=data), memory
 
 
 def _heavy_map(world):
@@ -71,31 +41,6 @@ def _heavy_map(world):
          + "\n\n## Full mechanism\n\nThe mechanism.\n").encode("utf-8"))
 
 
-def _write(world, topic, head, *, claims=("room:1",), scope="global", revision=None, **metadata):
-    source = {"type": "note", **metadata, **({"claims": list(claims)} if claims else {})}
-    address = knowledge.resolve_knowledge_address(world[0].drive_root, topic, scope)
-    content = "---\n" + yaml.safe_dump(source) + "---\n" + head
-    result = knowledge.write_knowledge_note(address, content, writer="turn", expected_revision=revision)
-    assert result.ok, result.status
-    return result.current
-
-
-def _core(world, task=TASK, ctx=None):
-    return context._capture_context_core(*world, task, None, ctx)
-
-
-def _route(window, **_kwargs):
-    evidence = SimpleNamespace(route_fp="held-note-fixture", status="asserted" if window else "unprobeable",
-                               stale=False, window_tokens=window)
-    return {"provider": "test", "model": "fixture"}, evidence
-
-
-def _plan(world, window=0, *, mode="max", task=TASK, ctx=None, core=None, resolver=None, tool_schemas=None):
-    return context_fit.build_context_fit_plan(
-        world[0], core if core is not None else _core(world, task, ctx), task, preferred_mode=mode,
-        route_resolver=resolver or (lambda *_a, **_kw: _route(window)), tool_schemas=tool_schemas)
-
-
 def _rebind(monkeypatch, ctx, plan, messages, window, *, tool_schemas=()):
     from ouroboros.loop_model_call import _rebind_context_fit_plan
 
@@ -104,14 +49,6 @@ def _rebind(monkeypatch, ctx, plan, messages, window, *, tool_schemas=()):
         start_mode=plan.initial_mode, tool_schemas=list(tool_schemas), preferred_mode=plan.preferred_mode)
     assert rebound.initial_mode == mode
     return rebound
-
-
-def _blocks(plan, mode=None):
-    return plan.messages_for(mode or plan.initial_mode)[0]["content"]
-
-
-def _held(plan, mode=None):
-    return _blocks(plan, mode)[-1]["text"].partition(HEADING)[2]
 
 
 def _cuts(plan, mode=None):
@@ -1237,7 +1174,7 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
                                                 "parameters": {"type": "object"}}}]
     sent = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
     core = booked(replace(_core(world, TASK, sent), development_required=True), world[0].repo_dir.parent,
-                  headings=600, body="Its practice. " * 10)
+                  headings=600, body="Its practice. " * 10, development_title="Habits")  # as long as the later title
     first = _plan(world, 65_000 if mismatch == "outlined_index" else window, mode="low", ctx=sent, core=core,
                   tool_schemas=saved)
     accepted = first
@@ -1255,7 +1192,7 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
     reader = original["reader"]
     source = read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode()
     old_block = state["context_observations"]["_last_context_observation"]["messages"][0]["content"][0]["text"]
-    assert reader in old_block and "`docs/development/<name>.md`:\nchange: Change" in old_block  # the parts: folder, name, title
+    assert reader in old_block and "`docs/development/<name>.md`:\nchange: Habits" in old_block  # the parts: folder, name, title
     assert "Mechanism 599: its facts" in source
     assert source.startswith("## Body map\n") and PARTS in old_block
 
@@ -1309,15 +1246,15 @@ def test_a_cold_return_replays_the_body_map_parts_it_sent_beside_whole_heads_and
         assert reader not in block and updated["reader"] in block
         assert "`docs/development/<name>.md`:\nchange: Rework" in block  # the current parts, still short
         current_map = read_actor_source_bytes(core.section_root, core.section_task_id, updated["source_ref"]).decode()
-        assert current_map.startswith("## Body map\n") and "- Rework: `docs/development/change.md`" in current_map
+        assert current_map.startswith("## Body map\n") and "`docs/development/<name>.md`:\nchange: Rework" in current_map
         assert ("Mechanism 611: its facts" in current_map) is (mismatch == "changed_chapter")
         tool_registry = ToolRegistry(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root)
         tool_registry._ctx.task_id = TASK["id"]
-        assert "- Rework: `docs/development/change.md`" in tool_registry.execute(
+        assert "\tchange: Rework" in tool_registry.execute(  # behind the reader's line number
             "read_file", {"root": "artifact_store", "path": updated["source_ref"]["path"]})
         assert read_actor_source_bytes(core.section_root, core.section_task_id, original["source_ref"]).decode() == source
     else:
-        assert map_rows(plan) == originals and reader in block and "`docs/development/<name>.md`:\nchange: Change" in block
+        assert map_rows(plan) == originals and reader in block and "`docs/development/<name>.md`:\nchange: Habits" in block
     payload = "\n".join(part["text"] for part in resumed[0]["content"])  # the restored request's whole system row
     assert "A held note. " * 1_500 in payload and "Another held note. " * 1_500 in payload  # both heads, whole
     notices = [row["content"] for row in resumed if "The tool set changed since this task's last request" in str(
@@ -1995,3 +1932,454 @@ def test_reprojection_voice_and_cold_resume_keep_held_rows_and_refresh_unrelated
     assert _blocks(wider)[-1]["text"].count("Protected overview before the wait.") == 1
     _restore_saved_clocks(cold, TASK, {"messages": messages})  # saved before held notes existed
     assert not _held(_plan(world, 150_000, ctx=cold))
+
+
+# ---- the start that opens a Project room no note claims (``held_notes.room_opening``) --------------------------------
+
+NO_CLAIM = "[Host: No active global note claims "
+
+
+@pytest.fixture
+def door(world, monkeypatch):
+    """My human's doors over this world, each up to the task its worker is handed: New Project's handler, words typed in
+    the web composer (its acceptance, the intake, the lane's first step), and ``start_task`` from such a turn, through
+    the supervisor's admission into the real queue. A note claims another room: this install uses claims."""
+    import asyncio
+    import queue as thread_queue
+
+    import server
+    from ouroboros.gateway.projects import api_projects_create
+    from ouroboros.tools.control import _start_task
+    from supervisor import message_bus, queue, worker_chat_lane, workers
+    from tests._dialogue import confirm_first_use
+    from tests._web_chat import _web_bridge
+    from tests.conversation_carrier_support import dispatched_tasks, isolate_lane_pool
+
+    root, offset = world[0].drive_root, [0]
+    confirm_first_use(root)
+    _write(world, "elsewhere", "Another room's working fact.", claims=("room:990001",))
+    bridge, _echoes = _web_bridge(root, monkeypatch)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    owner = {"owner_id": 1, "owner_chat_id": 1}
+
+    def new_project(name):
+        async def body():
+            return {"name": name, "no_folder": True}
+
+        state = SimpleNamespace(drive_root=root, repo_dir=world[0].repo_dir)
+        response = asyncio.run(api_projects_create(SimpleNamespace(app=SimpleNamespace(state=state), json=body)))
+        assert response.status_code == 200, response.body
+        return json.loads(response.body)["project"]
+
+    def say(text, project=None):
+        room = project or {"id": "", "chat_id": 1}
+        [spare] = isolate_lane_pool(monkeypatch, root, event_q=thread_queue.Queue())
+        assert workers.open_repo_writer_admission()
+        intake = SimpleNamespace(
+            DRIVE_ROOT=root, RUNNING=workers.RUNNING, PENDING=workers.PENDING, BUDGET_ROOT_FENCES={},
+            load_state=lambda: dict(owner), update_state=lambda change: change(dict(owner)),
+            consciousness=SimpleNamespace(), send_with_budget=lambda *_a, **_kw: None,
+            handle_chat_direct=worker_chat_lane.handle_chat_direct)
+        bridge.ui_send(text, sender_session_id="window", client_message_id=f"typed-{offset[0]}",
+                       chat_id=room["chat_id"], project_id=room["id"])
+        offset[0] = server._process_bridge_updates(bridge, offset[0], intake)
+        [task] = dispatched_tasks(spare)
+        return worker_chat_lane.prepare_conversation_task(SimpleNamespace(), task, root)
+
+    def start(turn, **where):
+        events = []
+        asking = SimpleNamespace(
+            pending_events=events, event_queue=None, drive_root=root, current_chat_id=turn["chat_id"], task_id=turn["id"],
+            project_id=turn.get("project_id") or "", task_metadata=turn["metadata"], is_direct_chat=True)
+        said = _start_task(asking, "Read the survey.", title="Spring survey", workspace="none", **where)
+        assert said.startswith("Queued to start: separate task"), said
+        [event] = events
+        held = queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)
+        assert held["status"] == "reserved", held
+        outcome = workers.promote_chat_to_task(event, SimpleNamespace(
+            enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **_kw: True, load_state=lambda: dict(owner)))
+        assert outcome["status"] == "scheduled", outcome
+        return next(row for row in queue.PENDING if row["id"] == event["task_id"])
+
+    return SimpleNamespace(root=root, new_project=new_project, say=say, start=start)
+
+
+def _told(world, task, room=None, *, window=0, mode="max", ctx=None):
+    """The host's lines on an unclaimed room in the request this task's start sends; ``room``: the one it starts in,
+    so a silent start is silent there and not in Main."""
+    ctx = ctx or _scheduler(world, task["id"], task.get("metadata") or {})
+    ctx.context_fit_plan = _plan(world, window, mode=mode, task=task, ctx=ctx)
+    assert room is None or ctx.context_fit_plan.core.memory_view.spec.room_id == str(room["chat_id"])
+    return [line for block in _blocks(ctx.context_fit_plan) for line in block["text"].splitlines() if NO_CLAIM in line]
+
+
+def _unclaimed(room):
+    return f"{NO_CLAIM}room:{room['chat_id']} at this start.]"
+
+
+def _tail(ctx, rows, room):
+    """An ordinary round's tail of the work ``_told`` started in ``room``, before a route is measured: whether it
+    appended to ``rows`` (``held_note_relay``)."""
+    from ouroboros import held_note_relay
+
+    ctx.current_chat_id = int(room["chat_id"])
+    return held_note_relay.append_round_changes(
+        SimpleNamespace(tools=SimpleNamespace(_ctx=ctx), tool_schemas=None, round_idx=1), rows)
+
+
+def test_the_first_words_typed_in_a_room_are_told_that_no_note_claims_it(world, door, monkeypatch):
+    from ouroboros.start_lease import CARRY, part_kind
+
+    project = door.new_project("Spring survey")
+    first = door.say("Start here.", project)
+    with monkeypatch.context() as tight:  # whole in a frame that keeps nothing it can move
+        tight.setattr(context_budget, "OWNER_LOW_TARGET_TOKENS", 1_000)
+        tight.setattr(context_budget, "OWNER_NANO_TARGET_TOKENS", 1_000)
+        for mode in ("low", "nano"):
+            ctx = _scheduler(world, first["id"], first["metadata"])
+            assert _told(world, first, window=300_000, mode=mode, ctx=ctx) == [_unclaimed(project)]
+            assert ctx.context_fit_plan.initial_mode == mode
+    asked, listing = [], knowledge.inventory_knowledge
+    with monkeypatch.context() as spy:
+        spy.setattr(knowledge, "inventory_knowledge",
+                    lambda *a, **kw: asked.append(kw.get("gaps")) or listing(*a, **kw))
+        ctx = _scheduler(world, first["id"], first["metadata"])
+        assert _told(world, first, ctx=ctx) == [_unclaimed(project)]
+        assert _held(ctx.context_fit_plan) == f"\n\n{_unclaimed(project)}", "under the held notes' own heading"
+        assert not _tail(ctx, [], project)
+        assert asked.count([]) == 1, "one listing serves the line, the held heads and the first tail"
+        asked.clear()
+        # The room's next words, and a work its first turn starts from those same first words, open nothing.
+        assert not _told(world, door.start(first, project_id=project["id"]), project)
+        assert not _told(world, door.say("And the autumn one.", project), project)
+        assert asked.count([]) == 2, "one such listing in every start: a skipped folder is unknown to its tail too"
+    [part] = [part for part in ctx.context_fit_plan.core.dynamic_sections
+              if getattr(part, "section_id", "") == held_notes.UNCLAIMED_ROOM]
+    assert part_kind(part) == CARRY, "a note this work writes for the room never makes its kept start stale"
+
+
+def test_a_start_my_human_ordered_is_told_of_the_room_it_registers_and_my_own_is_not(world, door, monkeypatch):
+    from ouroboros.agent_task_pipeline import _store_task_result
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.task_results import load_task_result
+    from supervisor import queue
+    from supervisor.continuation_admission import _prepare_project_room, _successor_task
+
+    words = "Open a room for the spring survey."
+    asked = door.say(words)
+    assert not _told(world, asked), "a turn in Main opens no room"
+    made = door.start(asked, project_name="Spring survey")
+    assert _told(world, made) == [_unclaimed(made)]
+    # My own start, from a wake or declared in my human's turn, integrates the room it registers as theirs does, but
+    # the choice of a note for that room was its opener's to make in the same act.
+    monkeypatch.setattr("ouroboros.tools.control_routing.own_time_on", lambda _ctx: True)
+    for name, turn, declared in (("From a wake", {**asked, "metadata": dict(OWN_WAKE)}, {}),
+                                 ("Declared mine", asked, {"mine": True})):
+        own = door.start(turn, project_name=name, **declared)
+        assert own["metadata"]["initiator"] == "consciousness" and "_room_made" not in own, name
+        assert not _told(world, own, own), name
+
+    # A witness of another registration under this room's number is not this one's.
+    assert not _told(world, {**made, "_room_made": {**made["_room_made"], "routing_incarnation": "another"}}, made)
+    # Work started into a room something else registered opens nothing: this one again, or one that stood empty.
+    empty = door.new_project("Left empty")
+    assert not _told(world, door.start(asked, project_id=made["project_id"]), made)
+    assert not _told(world, door.start(asked, project_id=empty["id"]), empty)
+    # Nor does a move, into that empty room or into one the move itself registers (Turn into project).
+    for room, name in ((empty["id"], ""), ("autumn-survey", "Autumn survey")):
+        moving = door.start(asked)
+        place = move_task_to_project(door.root, moving["id"], room, name=name, initiated_by="owner",
+                                     origin={"ref": asked["origin_message_ref"], "text": words},
+                                     basis=placement_basis(door.root, moving["id"], room),
+                                     running=queue.RUNNING, pending=queue.PENDING)
+        [moved] = [row for row in queue.PENDING if row["id"] == moving["id"]]
+        assert moved["project_id"] == room and place["reason"] == ("created" if name else "attached")
+        assert not _told(world, moved, place)
+    # Nor a Continue of the work that opened its room, there still.
+    _store_task_result(world[0], made, "Read.", {"rounds": 1, "cost": 0}, {"tool_calls": [], "reasoning_notes": []})
+    stored = load_task_result(door.root, made["id"])
+    host, there = SimpleNamespace(DRIVE_ROOT=door.root), {key: made[key] for key in ("chat_id", "project_id")}
+    again = _successor_task(host, made["id"], stored, {"successor_task_id": "continued", **there},
+                            {"cause": "context_overflow"}, owner_sources(door.root, stored, made["id"]), {})
+    again["_project_admission"] = _prepare_project_room(host, made["id"], again)
+    assert not _told(world, again, made)
+
+
+def test_a_restart_before_the_first_request_keeps_the_order_the_room_was_opened_by(world, door):
+    from supervisor import queue
+
+    queue.init(door.root)  # this process's own queue: what it saves is its own to restore
+    made = door.start(door.say("Open a room for the spring survey."), project_name="Spring survey")
+    queue.RUNNING.clear()  # the turn that asked for it is over
+    assert queue.persist_queue_snapshot(reason="before the restart") is True
+    queue.PENDING.clear()
+    assert queue.restore_pending_from_snapshot() == 1
+    [back] = queue.PENDING
+    assert back is not made and _told(world, back) == [_unclaimed(made)]
+
+
+def test_a_room_registered_long_ago_is_never_called_new_and_opens_only_with_my_humans_first_words(world, door, monkeypatch):
+    """Being empty opens nothing. My human's first words there do, and since nothing tells a room left unused from one
+    made just now, the line gives neither its age nor its maker."""
+    from ouroboros import projects_registry
+
+    with monkeypatch.context() as then:
+        then.setattr(projects_registry, "utc_now_iso", lambda: "2026-03-02T10:00:00+00:00")
+        worked, unused = door.new_project("Worked in first"), door.new_project("Left unused")
+    assert not _told(world, door.start(door.say("Look into it."), project_id=worked["id"]), worked)
+    assert not _told(world, door.say("How is it going?", worked), worked), "a room with work in it is established"
+    assert _told(world, door.say("Is anyone here?", unused)) == [_unclaimed(unused)]
+
+
+def _claiming(world, topic, claim, **recorded):
+    """A note that names ``claim``; ``recorded=False``: authored outside the note writer, so no record holds it."""
+    if recorded.get("recorded", True):
+        return _write(world, topic, "Held.", claims=(claim,))
+    path = knowledge.resolve_knowledge_address(world[0].drive_root, topic, "global").path
+    return path.write_text(f"---\ntype: note\nclaims: ['{claim}']\n---\nHeld.", encoding="utf-8")
+
+
+def _archive(world, topic):
+    address = knowledge.resolve_knowledge_address(world[0].drive_root, topic, "global")
+    result = knowledge.write_knowledge_note(address, "", writer="turn", mode="archive", reason="Done.",
+                                            expected_revision=knowledge.read_knowledge_note(address).revision)
+    assert result.ok, result.status
+
+
+def _elsewhere(world, *claims):
+    """The door's one claim goes: its note claims ``claims`` instead, or is archived."""
+    if not claims:
+        return _archive(world, "elsewhere")
+    address = knowledge.resolve_knowledge_address(world[0].drive_root, "elsewhere", "global")
+    return _write(world, "elsewhere", "Another fact.", claims=claims, revision=knowledge.read_knowledge_note(address).revision)
+
+
+def _seeded(world):
+    """A fresh install's shelf: the one note its first accepted Start of consciousness writes, by its real writer."""
+    knowledge.resolve_knowledge_address(world[0].drive_root, "elsewhere", "global").path.unlink()
+    seed = knowledge.resolve_knowledge_address(world[0].drive_root, own_time_seed.TOPIC, "global")
+    assert own_time_seed._write(seed, "synthetic-installation") == (own_time_seed.WRITTEN, "")
+    assert knowledge.active_claims(world[0].drive_root) == {"wake": [seed]}
+
+
+@pytest.mark.parametrize("arrange", [
+    pytest.param(lambda world, _room: _seeded(world), id="a fresh install, its seed alone"),
+    pytest.param(lambda world, _room: _elsewhere(world, "wake"), id="no room is claimed anywhere"),
+    pytest.param(lambda world, _room: (_elsewhere(world, "wake"), _claiming(world, "by-hand", "room:990001", recorded=False)),
+                 id="the only room claim was never recorded"),
+    pytest.param(lambda world, room: (_claiming(world, "survey", room), _archive(world, "survey")),
+                 id="the note that named it is archived"),
+])
+def test_a_room_opened_where_notes_claim_anything_is_told_that_none_claims_it(world, door, arrange):
+    """No earlier claim of any room is needed, and an archived note's text claims nothing."""
+    project = door.new_project("Spring survey")
+    first = door.say("Start here.", project)
+    arrange(world, f"room:{project['chat_id']}")
+    assert _told(world, first) == [_unclaimed(project)]
+
+
+@pytest.mark.parametrize("arrange", [
+    pytest.param(lambda world, room: _claiming(world, "survey", room), id="a note claims it"),
+    pytest.param(lambda world, room: _claiming(world, "survey", room, recorded=False), id="a note names it, unrecorded"),
+    pytest.param(lambda world, _room: _elsewhere(world), id="nothing is claimed here"),
+    pytest.param(lambda world, _room: knowledge.resolve_knowledge_address(world[0].drive_root, "torn", "global").path.write_bytes(
+        b"---\nclaims: [\xff\n---\nTorn."), id="a note could not be read"),
+    pytest.param(lambda world, _room: knowledge.resolve_knowledge_address(world[0].drive_root, "torn", "global").path.write_bytes(
+        b"---\nclaims: [\n---\nTorn."), id="a note's metadata does not parse"),
+    pytest.param(lambda world, _room: knowledge_versions.claim_record_path(
+        knowledge.resolve_knowledge_address(world[0].drive_root, "elsewhere", "global").shelf, "elsewhere").write_bytes(b"{not json"),
+        id="the only claim's record could not be read"),
+])
+def test_an_opened_room_hears_nothing_where_a_note_names_it_nothing_is_claimed_or_a_source_is_unread(world, door, arrange):
+    project = door.new_project("Spring survey")
+    first = door.say("Start here.", project)
+    arrange(world, f"room:{project['chat_id']}")
+    assert not _told(world, first, project)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder its owner may be refused")
+def test_a_folder_the_opening_starts_listing_skipped_is_unknown_and_its_next_tail_reads_it(world, door):
+    project = door.new_project("Spring survey")
+    first = door.say("Start here.", project)
+    note = _claiming(world, "surveys/spring", f"room:{project['chat_id']}")
+    hidden, rows = note.address.path.parent, []
+    ctx = _scheduler(world, first["id"], first["metadata"])
+    hidden.chmod(0)
+    try:
+        assert not _told(world, first, project, ctx=ctx) and "elsewhere" in _blocks(ctx.context_fit_plan)[-1]["text"]
+        assert not _tail(ctx, rows, project), "a folder still skipped says nothing of a head this view never held"
+    finally:
+        hidden.chmod(0o755)
+    # Nothing was published since: the stamp this start read at still stands, its partial reading does not.
+    assert _tail(ctx, rows, project)
+    assert f'- note "surveys/spring" at {note.revision}: whole head, now held here' in rows[-1]["content"]
+    assert not _tail(ctx, rows, project)
+    again = _scheduler(world, first["id"], first["metadata"])
+    assert not _told(world, first, ctx=again) and "surveys/spring" in _held(again.context_fit_plan)
+
+
+def test_no_helper_wake_presence_or_declared_request_of_an_opened_room_carries_the_line(world, door):
+    project = door.new_project("Spring survey")
+    first = door.say("Start here.", project)
+    carried = {**first["metadata"], CARRIED_NAMES: [f"room:{project['chat_id']}"]}
+    child = {**first, "delegation_role": "subagent", "metadata": carried}
+    others = {"child": child, "nanny": {**child, "configured_subagent": {"route": {"kind": "agent_session"}}},
+              "declared": {**child, "configured_subagent": {"route": {"kind": "api_model"}},
+                           "task_contract": {"objective": "Judge the survey", "input_sources": "declared"}},
+              "wake": {**first, "metadata": {**first["metadata"], **OWN_WAKE}},
+              "Presence": {**first, "_presence_turn": True}}
+    for role, task in others.items():
+        assert not _told(world, task, project), role
+    assert not _told(world, {**first, "memory_view": {"room_id": "1"}}, {"chat_id": 1}), "a view of another room"
+    assert _told(world, first) == [_unclaimed(project)]
+
+
+def test_a_shelf_that_moved_meanwhile_and_a_work_that_returns_are_told_nothing(world, door, monkeypatch):
+    project = door.new_project("Spring survey")
+    first = door.say("Start here.", project)
+    claims, pending = knowledge.active_claims, [f"room:{project['chat_id']}"]
+
+    def then_claimed(*args, **kwargs):  # another writer claims the room after the listing, before the comparison
+        found = claims(*args, **kwargs)
+        if pending:
+            _claiming(world, "survey", pending.pop())
+        return found
+
+    with monkeypatch.context() as meanwhile:
+        meanwhile.setattr(knowledge, "active_claims", then_claimed)
+        assert not _told(world, first, project) and not pending
+    knowledge.resolve_knowledge_address(door.root, "survey", "global").path.unlink()
+
+    sent = _scheduler(world, first["id"], first["metadata"])
+    assert _told(world, first, ctx=sent) == [_unclaimed(project)]
+    sent.active_context_mode = sent.context_fit_plan.initial_mode
+    saved = json.loads(json.dumps(continuation_state(
+        sent, sent.context_fit_plan.messages_for(sent.active_context_mode), {}, {}, 1, [], set())))
+    back = _scheduler(world, first["id"], first["metadata"])
+    back.model_wait_context = None
+    _restore_saved_clocks(back, first, saved)  # as a Resume starts it, its first request kept as it was sent
+    assert not _told(world, first, project, ctx=back)
+
+
+def test_a_listing_asked_for_its_gaps_holds_the_ordinary_rows_and_names_only_what_it_could_not_open(world, monkeypatch):
+    address = _write(world, "elsewhere", "Another fact.").address
+    _write(world, "surveys/spring", "In a folder.", claims=())
+    for folder in (".hidden", "named.md", "surveys/deep"):
+        (address.shelf / folder).mkdir(parents=True)
+        (address.shelf / folder / "inside.md").write_text("Inside.", encoding="utf-8")
+    outside = world[0].drive_root / "outside"
+    outside.mkdir()
+    (outside / "linked.md").write_text("Behind a link.", encoding="utf-8")
+    if os.name != "nt":
+        (address.shelf / "linked").symlink_to(outside, target_is_directory=True)
+    gaps, ordinary = [], knowledge.inventory_knowledge(address, navigation=True)
+    assert knowledge.inventory_knowledge(address, navigation=True, gaps=gaps) == ordinary and gaps == []
+    assert {"elsewhere", "surveys/spring", "surveys/deep/inside"} <= {row["topic"] for row in ordinary}
+
+    denied, failed = PermissionError(errno.EACCES, "refused"), OSError(errno.EIO, "the disk failed")
+    for error, strict, raised in ((denied, False, False), (denied, True, True), (failed, False, True)):
+        monkeypatch.setattr(knowledge.os, "walk", lambda _top, *, onerror, error=error: onerror(error) or iter(()))
+        if raised:
+            with pytest.raises(type(error)):
+                knowledge.inventory_knowledge(address, navigation=True, strict=strict, gaps=gaps)
+        else:
+            assert knowledge.inventory_knowledge(address, navigation=True, gaps=gaps) == ()
+    assert gaps == [denied]
+
+
+# ---- the note an accepted start was linked to (``held_notes.chosen_note_unheld``) --------------------------------------
+
+def _linked_start(world, door):
+    """A start that registered its room with ``survey`` chosen for it, waiting for its worker: its queue row carries the
+    choice its admission confirmed (``_opening_claim``)."""
+    made = door.start(door.say("Open a room for the spring survey."), project_name="Spring survey")
+    note = _claiming(world, "survey", f"room:{made['chat_id']}")
+    return {**made, "_opening_claim": {"topic": "survey", "chat_id": made["chat_id"]}}, note
+
+
+def _first_request(world, task):
+    """What the worker would send for ``task``, and the refusal that ends it unsent, if any."""
+    messages, cap = context.build_llm_messages(*world, task, ctx=_scheduler(world, task["id"], task["metadata"]),
+                                               route_resolver=lambda *_a, **_kw: _route(0))
+    return json.dumps(messages, ensure_ascii=False), cap.get("authority_source_unavailable")
+
+
+def _unclaim(note):
+    left = knowledge.write_knowledge_note(note.address, "---\ntype: note\nclaims: []\n---\nHeld.", writer="turn",
+                                          expected_revision=note.revision)
+    assert left.ok, left.status
+
+
+@pytest.mark.parametrize("meanwhile", [
+    pytest.param(lambda _world, note: _unclaim(note), id="its claim was withdrawn"),
+    pytest.param(lambda world, note: (_write(world, "hub", "See [it](survey.md).", claims=note.metadata["claims"]),
+                                      _unclaim(note)), id="only another held head links it now"),
+    pytest.param(lambda world, _note: _archive(world, "survey"), id="it was archived"),
+    pytest.param(lambda _world, note: note.address.path.write_bytes(b"---\nclaims: [\xff\n---\nTorn."), id="it cannot be read"),
+])
+def test_a_start_whose_chosen_note_left_its_room_while_it_waited_sends_nothing_and_restores_nothing(world, door, meanwhile):
+    made, note = _linked_start(world, door)
+    request, refusal = _first_request(world, made)
+    assert refusal is None and "Held." in request
+    meanwhile(world, note)
+    record = knowledge_versions.claim_record_path(note.address.shelf, "survey")
+    stands = note.address.path.read_bytes(), record.read_bytes()
+
+    _request, refusal = _first_request(world, made)
+
+    assert refusal["reason_code"] == "authority_source_unavailable"
+    assert refusal["source"] == {"kind": "knowledge_note", "path": "memory/knowledge/survey.md"}
+    assert f"does not hold that note in room:{made['chat_id']}" in refusal["detail"]
+    assert f"start_task(project_id={made['project_id']!r})" in refusal["detail"], "the way on names the room"
+    assert (note.address.path.read_bytes(), record.read_bytes()) == stands, "a withdrawn link is never written again"
+
+
+def test_a_chosen_note_edited_while_its_start_waited_goes_with_the_head_it_has_now(world, door):
+    made, note = _linked_start(world, door)
+    _write(world, "survey", "The survey moved to May.", claims=(f"room:{made['chat_id']}",), revision=note.revision)
+    request, refusal = _first_request(world, made)
+    assert refusal is None and "The survey moved to May." in request
+
+
+def test_a_chosen_note_another_name_still_holds_is_not_held_by_the_room_it_was_chosen_for(world, door):
+    """A start from a place carries that place's name beside its room. A note that claimed both stays held by the
+    place, with the page its head links, once its claim of the room is withdrawn; the choice was the room's."""
+    made, note = _linked_start(world, door)
+    room, head = f"room:{made['chat_id']}", "Held. See [pilots](pilots.md)."
+    made = {**made, "metadata": {**made["metadata"], "focus": {"place_id": "team-place", "room_chat_id": 789}}}
+    _write(world, "pilots", "Ask the pilots before noon.", claims=())
+    both = _write(world, "survey", head, claims=(room, "place:team-place"), revision=note.revision)
+    assert f"Matched claims: '{room}', 'place:team-place'\n" in _held(_plan(world, task=made))
+    assert _first_request(world, made)[1] is None, "the room's own claim is there: the start goes"
+
+    _write(world, "survey", head, claims=("place:team-place",), revision=both.revision)
+
+    held, refusal = _held(_plan(world, task=made)), _first_request(world, made)[1]
+    assert "Matched claims: 'place:team-place'\n" in held and "Ask the pilots before noon." in held
+    assert refusal and f"does not hold that note in {room}" in refusal["detail"]
+
+
+def test_only_a_start_with_no_saved_work_in_the_chosen_room_is_held_to_the_choice(world, door):
+    """A start that ended before its first request saved nothing: its retry sends that request, so it is held to the
+    choice too. Saved work is not, a withdrawn link being ordinary by then, nor is a helper, a work that moved to
+    another room or one started without a choice."""
+    from ouroboros.working_checkpoint import attach_recovery
+
+    made, note = _linked_start(world, door)
+    _unclaim(note)
+
+    def unheld(task):
+        return held_notes.chosen_note_unheld(task, _core(world, task, _scheduler(world, task["id"], task["metadata"])))
+
+    crashed = {**made, "_attempt": 2}  # as the supervisor queues it again
+    assert not attach_recovery(door.root, crashed, source_task_id=made["id"], from_attempt=1, cause="worker_crash")
+    assert unheld(made) and unheld(crashed)
+    for case, task in {
+        "a retry of saved work": {**crashed, "_working_recovery": {"from_attempt": 1}},
+        "a return from a wait": {**made, "_owner_wait_resume": {"wait_id": "w"}},
+        "a helper": {**made, "delegation_role": "subagent"},
+        "moved since": {**made, "_opening_claim": {"topic": "survey", "chat_id": 990001}},
+        "no choice": {key: value for key, value in made.items() if key != "_opening_claim"},
+    }.items():
+        assert unheld(task) == {}, case

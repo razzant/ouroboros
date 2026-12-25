@@ -32,7 +32,6 @@ _MOVED_OWNERS = {
     "_BINARY_EXTENSIONS": git_plumbing,
     "_acquire_git_lock": git_plumbing,
     "_binding_repo_rel": git_plumbing,
-    "_binding_targets_system_repo": git_plumbing,
     "_current_runtime_mode": git_plumbing,
     "_ensure_gitignore": git_plumbing,
     "_protected_paths_block_message": git_plumbing,
@@ -56,10 +55,7 @@ _MOVED_OWNERS = {
     "_evolution_publication_stopped_result": git_evolution,
     "_preserve_evolution_orphan": git_evolution,
     "_record_evolution_commit_receipt": git_evolution,
-    "_CONTENT_OMITTED_PREFIX": git_repo_edit,
-    "_check_shrink_guard": git_repo_edit,
     "_repo_write": git_repo_edit,
-    "_str_replace_editor": git_repo_edit,
     "_binding_relative_path": git_vcs_ops,
     "_ff_pull": git_vcs_ops,
     "_git_diff": git_vcs_ops,
@@ -152,8 +148,11 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # says reviewers are told an earlier run's result, not PASSED. That sentence is the only change from 6cb2ada7….
     # An official update's resolution no longer needs the full suite (owner, 2026-12-23): full_tests in both aliases says
     # what it tests instead. That description is the only change from 010e62d5….
+    # R4 (2026-12-25): both aliases' opening says the two calls, what each takes and which paths, and leaves the panel rule
+    # to reviewers and reason; preflight_reviewer, author_disposition and continue_seats say their own facts once. Words
+    # only, the structure is unchanged from b43f96b9….
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "b43f96b9260306d6c07cac593eed25c8e7a3d3280d5884e7c47c8cfc7087fb54"
+        "e6f4bd3fc84f0509ee3a2d5e8ba54d58659f45783876ed354a4da2261e7aab21"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

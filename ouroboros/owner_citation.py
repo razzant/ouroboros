@@ -16,6 +16,8 @@ from ouroboros.store import StoreError
 OWNER_EVIDENCE = "owner_evidence"  # ``call_tool``'s own key, beside the target's arguments
 SHOWN = "shown_owner_row"  # a source of Safety's bundle outside ``owner_words.OWNER_SOURCES``: it answers no card
 _SHOWN_CHARS = 64 * 1024  # what the shown rows may take of one check's request
+_NOT_THEIRS = ("that row is not my human's own message or answer (another author's, a program's, a post of my own, a forward, an "
+               "imported earlier message, speech heard in a call, or an account its place does not confirm as theirs)")
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -40,7 +42,7 @@ def _accounts(ctx: Any) -> Mapping[str, Any]:
 
 
 def _by_them(root: Any, events: list[tuple[Mapping[str, Any], Iterable[tuple[str, str]]]],
-             accounts: Mapping[str, Any]) -> List[bool | str]:
+             accounts: Mapping[str, Any], posts: Any = None) -> List[bool | str]:
     """Which of these events of one connected chat are their own, in their order: by an account that chat confirms now, by no
     program, no other author's words, and no post of mine that its connector heard as that account's (``another_hand``)."""
     from ouroboros.place_arrivals import another_hand
@@ -49,7 +51,7 @@ def _by_them(root: Any, events: list[tuple[Mapping[str, Any], Iterable[tuple[str
 
     own = [owner_confirmed_row({**event, "historical_import": None}, accounts) and not sent_by_program(event)
            and not forwarded_message(_mapping(event.get("transport")).get("message")) for event, _ in events]
-    others = iter(another_hand(root, [item for item, theirs in zip(events, own) if theirs]))
+    others = iter(another_hand(root, [item for item, theirs in zip(events, own) if theirs], posts))
     result = []
     for theirs in own:
         mark = next(others) if theirs else True
@@ -63,9 +65,11 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
     row by the account its place confirms now, never a program's, a post of mine, a forward or a secret's outcome) and what
     the chat stored of that message since (``message_now``). Speech heard in a call is a recognition, not their written word."""
     from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
+    from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.held_notes import tool_restriction
     from ouroboros.owner_relay import owner_text, quotable_owner_row
     from ouroboros.place_arrivals import RevisionReadBound, message_now
+    from ouroboros.place_message_recent import since_it_was_sent
     from ouroboros.presence_message_facts import posted_via_app, sent_by_program
     from ouroboros.tool_access import canonical_data_root
 
@@ -73,7 +77,7 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
     try:
         room = str(parse_address(address)["chat_id"])
     except ValueError as exc:
-        return None, False, f"{exc}, as memory_read shows it"
+        return None, False, str(exc)
     read = {"room_id": room, "rows": True, "from": address, "to": address}
     if tool_restriction(ctx, "memory_read", read) != (read, ""):
         return None, False, "this work may not read that row with memory_read"
@@ -81,18 +85,21 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None) -> 
         row, found = resolve_row(root, address)
         if row is None:
             return None, False, f"no stored row has that address ({found['status']})"
-        told = message_now(root, row, found["seq"], cache)
+        if row_provenance(row) == "place" and not str(row.get("text") or "").strip():  # a bare photo is no stranger's for that
+            return None, False, "that message holds no words, only a file or a gesture"
+        if row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row):
+            return None, False, _NOT_THEIRS
+        linked, posts = (None if cache is not None else since_it_was_sent(root, row, found["seq"])) or (None, None)
+        told = message_now(root, row, found["seq"], cache, linked)
         # The original tells whose a message is, also when a later edit forgets to say so.
         now, words, original, names = told or (row, str(row.get("text") or "").strip(), None, ())
-        own, first, last = _by_them(root, [(row, names), (original or now, names), (now, names)], accounts) if told else (True, True, True)
+        own, first, last = _by_them(root, [(row, names), (original or now, names), (now, names)], accounts, posts) if told else (True, True, True)
     except RevisionReadBound:
         return None, False, "the linked revisions exceed the addressed read bound; the standing words are unverified"
     except (StoreError, OSError) as exc:
         return None, False, f"that room's history cannot be read now ({type(exc).__name__}); try again"
-    if (row.get("source") == "live_call" or not quotable_owner_row(row, root, accounts=accounts) or sent_by_program(row)
-            or not (own and first)):
-        return None, False, ("that row is not my human's own message or answer (another author's, a program's, a post of my own, a "
-                             "forward, speech heard in a call, or an account its place does not confirm as theirs)")
+    if not (own and first):
+        return None, False, _NOT_THEIRS
     if words != str(row.get("text") or "").strip() or not last:  # nor when another hand put their old words back
         return None, False, f"that message was changed or deleted later, by {format_address(row_address(now))}"
     if gap := next((mark for mark in (own, first, last) if isinstance(mark, str)), ""):
@@ -110,6 +117,144 @@ def row_at(ctx: Any, address: str) -> Tuple[Optional[Dict[str, Any]], str]:
         return None, ("an app posted that message for their account, and nothing stored proves that they wrote it; "
                       "call_tool's owner_evidence can still show it to Safety")
     return row, refusal
+
+
+def event_address(root: Any, event: Any) -> str:
+    """The address of the stored message a place event is; "" when none is found. ``row_at`` alone proves whose it is and
+    that it still stands, when an act names it."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.presence_runner import presence_chat_id
+
+    told = event if isinstance(event, Mapping) else vars(event)
+    try:
+        rows = dialogue_store.rows_by_client_id(root, str(told.get("source_event_id") or ""),
+                                                chat_id=presence_chat_id(str(told.get("conversation_key") or "")))
+    except (StoreError, OSError):
+        return ""
+    return next((format_address(row_address(entry.row)) for entry in rows if entry.row.get("direction") == "in"), "")
+
+
+def heard_address(ctx: Any, selector: Any = True) -> str:
+    """The address of a message that reached this place's turn: the one that opened it, or a later one by its
+    ``source_event_id``; "" where the turn is no place's."""
+    from ouroboros.tool_access import canonical_data_root
+
+    event = _mapping(_mapping(_mapping(getattr(ctx, "task_metadata", None)).get("presence")).get("event"))
+    named = {} if selector is True else {"source_event_id": selector}
+    return event_address(canonical_data_root(ctx), {**event, **named}) if event and getattr(ctx, "drive_root", None) else ""
+
+
+def opening_address(ctx: Any) -> List[str]:
+    """``heard_address`` of the message that opened this turn, where it is my human's words now: its frame shows the words
+    alone, and ``tell_task`` passes them to another work by their address."""
+    from ouroboros.owner_words import place_confirmed_words
+    from ouroboros.presence_context import focus_owner_now
+
+    presence = _mapping(_mapping(getattr(ctx, "task_metadata", None)).get("presence"))
+    message = _mapping(presence.get("event")).get("message")
+    if not (message is not None and place_confirmed_words(focus_owner_now(ctx), presence.get("observed_text"), message)):
+        return []
+    return [address] if (address := heard_address(ctx)) else []
+
+
+def sent_time(row: Mapping[str, Any]) -> str:
+    """When a place's message was written, where its chat told that: a late or imported one is no fresh word. "" for any
+    other row, and for an older one kept without its route."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.place_arrivals import writing_key
+
+    return (writing_key(row)[0] or "") if row_provenance(row) == "place" and _mapping(row.get("transport")) else ""
+
+
+def _answers(row: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a place's message answers, under its own author. Its room is named: another room's work reads this. So are its
+    author and words as they were, by their digest: a message edited between two answers to it, or two that came with no
+    id, are two questions, and every later reader pairs by this name. A passage selected in it is this message's own
+    (``excerpt``, as a Reply in the app keeps it): "yes" to the second of two questions is no answer to the first."""
+    from ouroboros.owner_relay import SOURCE_AVAILABLE
+    from ouroboros.presence_message_facts import reply_target, reply_word_field
+    from ouroboros.utils import sha256_text
+
+    message = _mapping(_mapping(row.get("transport")).get("message"))
+    target, quote = reply_target(message, room=f"room {row.get('chat_id')}"), _mapping(message.get("quote"))
+    selected, at = quote.get("text"), quote.get("position")
+    picks = isinstance(selected, str) and bool(selected.strip())
+    if not (target and (target["text"] or picks)):
+        return target
+    words = target["text"]
+    target["address"] += f", as it read then (#{sha256_text(json.dumps([target['author'], words]))[:12]})"
+    if not picks or reply_word_field(_mapping(message.get("reply_to_message"))) is None:
+        return target  # a passage that came without its message stands as that, by its author's label
+    wire, picked = words.encode("utf-16-le"), selected.encode("utf-16-le")
+    if not (type(at) is int and at >= 0 and wire[2 * at:2 * at + len(picked)] == picked):  # not told, or they do not stand there
+        first = words.find(selected)
+        at = len(words[:first].encode("utf-16-le")) // 2 if first >= 0 > words.find(selected, first + 1) else None
+    return {**target, "excerpt": {"text": selected, "start_utf16": at}, SOURCE_AVAILABLE: True}
+
+
+def _sent_files(root: Any, row: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The files of a place's message as saved uploads, the one form a quote's files take (its card, their delivery, a
+    helper, a Continue): one copy per content however often it is quoted, and a new one beside a copy somebody edited
+    since. One that is gone or never came is named."""
+    from ouroboros.artifacts import copy_artifact_file, held_attachment_manifest
+    from ouroboros.chat_uploads import measure_upload, safe_upload_name, store_upload, unavailable_ref, uploads_dir
+    from ouroboros.presence_message_facts import unreceived_attachments
+
+    try:
+        held = held_attachment_manifest((root,), str(row.get("task_id") or ""), row)
+    except (OSError, ValueError, TypeError):
+        held = [{"label": "files whose record cannot be read"}]
+    files = []
+    for item in held:
+        try:
+            upload = f"{item['sha256'][:32]}_{safe_upload_name(item['label'])}"
+            if not (uploads_dir(root) / upload).exists():
+                copy_artifact_file(item["abs_path"], uploads_dir(root) / upload, expected=item)
+            ref = measure_upload(upload, root)
+            files.append(ref if ref["sha256"] == item["sha256"] else store_upload(item["abs_path"], item["label"], data_dir=root)[1])
+        except (KeyError, OSError, ValueError):
+            files.append(unavailable_ref(item.get("label")))
+    missed = unreceived_attachments(_mapping(row.get("transport")).get("message"))
+    return [*files, *(unavailable_ref(item["name"] or "a file that did not arrive") for item in missed)]
+
+
+def quotable_at(ctx: Any, handles: Iterable[Any], held: Dict[str, Any]) -> Tuple[Optional[List[str]], str]:
+    """``(handles, "")`` for ``tell_task``'s quote: beside the rows this run holds (``held``), any message or press of my
+    human's it may read, by its address (``row_at``), joined to ``held`` with what a place's message answers and its files.
+    Else ``(None, why)``. An answer to a question card stays with the work that received it: a link to one must let no
+    call through unread (``_corpus_item``)."""
+    from ouroboros.answer_facts import answered_card_source
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.dialogue_store import ROW_SHA_KEY
+    from ouroboros.owner_held_state import held_copy, owner_row_identity
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.tool_access import canonical_data_root
+
+    named, root = [], canonical_data_root(ctx)
+    for handle in handles:
+        address = handle if isinstance(handle, str) and handle in held else ""
+        if not address:
+            if not is_address(handle):
+                return None, (f"QUOTE_NOT_HELD: {handle!r} is neither one of owner_quote_handles nor the row address of a message "
+                              f"of my human's, as memory_read shows it. Listed now: "
+                              + json.dumps(list(dict.fromkeys([*held, *opening_address(ctx)])), ensure_ascii=False))
+            row, refusal = row_at(ctx, handle)
+            if row is not None and answered_card_source(row, root)[0]:
+                row, refusal = None, ("that row answers a question card, and only the work that received the answer quotes it; "
+                                      "tell it in your note")
+            if row is None:
+                return None, f"QUOTE_NOT_HELD: {handle}: {refusal}."
+            address = owner_row_address(row)
+            held.setdefault(address, held_copy(row, root))
+        named.append(address)
+        row = held[address]
+        if row_provenance(row) == "place" and row.get("_owner_source_root") in (None, "", str(root)):
+            answers = None if row.get("_owner_reply_target") else _answers(row)
+            files = [] if row.get("attachments") else _sent_files(root, row)
+            held[address] = {**row, **({"_owner_reply_target": answers} if answers else {}),  # the row keeps its own identity
+                             **({ROW_SHA_KEY: owner_row_identity(row)["row_sha256"], "attachments": files} if files else {})}
+    return named, ""
 
 
 def evidence_refusal(ctx: Any, address: Any) -> Any:
@@ -138,8 +283,6 @@ def _corpus_item(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any =
     (``safety_records.owner_card_matches``)."""
     from ouroboros.answer_facts import answered_card_source, is_answered_card
     from ouroboros.dialogue_provenance import row_provenance
-    from ouroboros.place_arrivals import writing_key
-    from ouroboros.presence_message_facts import reply_target
     from ouroboros.safety_evidence import held_owner_source
     from ouroboros.tool_access import canonical_data_root
 
@@ -147,10 +290,9 @@ def _corpus_item(ctx: Any, address: str, row: Mapping[str, Any], accounts: Any =
     item = held_owner_source(address, row, root, {}, carried={"carried": True}, accounts=accounts)
     if row_provenance(row) == "place":
         # When it was written, by the key that orders what followed it, and what it answers.
-        sent, _ = writing_key(row)
-        if not sent and item.get("ts"):
+        told = {"ts": sent_time(row), "reply_to": _answers(row)}
+        if not told["ts"] and item.get("ts"):
             item["received"] = item.pop("ts")
-        told = {"ts": sent, "reply_to": reply_target(_mapping(row.get("transport")).get("message"))}
         item.update(source="place_owner", **{key: value for key, value in told.items() if value})
     if is_answered_card(item.get("reply_to")):
         item["reply_to"] = {**item["reply_to"], "address": address}

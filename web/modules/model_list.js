@@ -131,7 +131,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             parts.push(rowMarkup(key, said, { selected: here, ...options,
                 extra: availabilityTag(said), pin: store.isPinned(route) }));
         };
-        const note = (words) => parts.push(`<p class="chat-model-note" role="presentation">${esc(words)}</p>`);
+        const note = (words, literal = false) => parts.push(`<p class="chat-model-note" role="presentation"${literal ? ' data-i18n-authored' : ''}>${esc(words)}</p>`);
         const section = (words, literal = false) => parts.push(`<p class="chat-model-section" role="presentation"${literal ? ' data-i18n-skip' : ''}>${esc(words)}</p>`);
         const listRows = (found) => {
             found.slice(0, LIST_ROWS).forEach((entry) => add(entry.route));
@@ -156,7 +156,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             const leading = lead?.();
             // Its own class: `chat-model-note` is the list's passing word (a read in flight, nothing to offer).
             if (leading) parts.push(`<p class="chat-model-lead" role="presentation" data-i18n-skip>${esc(leading)}</p>`);
-            // A section heads only rows it adds: a pin already shown above (Main's own model) adds none.
+            // A section heads only rows it adds. Main's row above is no model row, so a pin of Main's own model stands here too.
             const pins = store.pins().filter((route) => !shown.has(routeKey(route)));
             if (pins.length) { section(tr('model.section.pinned', 'Pinned')); pins.forEach((route) => add(route)); }
             const recent = recents().filter((route) => !shown.has(routeKey(route)));
@@ -218,7 +218,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (status.failed) note('The model catalog could not be read; earlier suggestions are kept.');
             else if (gaps.length) note(fmt('Could not read every list: {sources}.', { sources: gaps.map(sourceName).join(', ') }));
         }
-        if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem);
+        if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem, true);  // a read's own error text
         // A state read that changes nothing here writes nothing: the list keeps its scroll and its active row. The rows
         // scroll under the field that drives them and are never a Tab stop of their own (Tab leaves for the tier), even
         // where an engine would stop on a scroller whose rows hold none.

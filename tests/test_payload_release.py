@@ -229,6 +229,23 @@ def test_raw_test_streams_may_go_but_only_by_the_authors_exact_choice(finished):
     assert _propose(root, files=[{"path": stream, "role": "the run's full stdout", "loss": "its exact log"}])["ok"]
 
 
+def test_a_persons_earlier_version_may_go_by_the_same_exact_choice(finished):
+    """The bytes are the person's, not a record of the work: a presentation rewritten every day must have a way out."""
+    root, store_dir, _ = finished
+    kept = "source_handles/previous_versions/fix-" + "0" * 16 + ".PATCH"  # a person's own patch is no record of the work
+    (store_dir / kept).parent.mkdir(parents=True, exist_ok=True)
+    (store_dir / kept).write_bytes(b"p" * 90_000)
+    rows, answer = [{"path": kept, "role": "the patch before the change", "loss": "its former text"}], {"result": ["task_result"]}
+    # A message that changed one file has no report and no method; beside a snapshot of the work both are still asked for.
+    mixed = _propose(root, files=[*rows, {"path": SNAP, "role": "snapshot", "loss": "the measurement"}], retained=answer)
+    assert {row["path"] for row in mixed["refused"]} == {"retained.report", "retained.method"}, mixed
+    assert _propose(root, files=rows, retained={})["error"] == "PROPOSAL_REFUSED"
+    assert _propose(root, files=rows, retained=answer)["ok"]
+    owner = _ready(root)
+    _choose(owner, root)
+    assert _outcome(owner, root) == ("deleting", None, None) and not (store_dir / kept).exists()
+
+
 def _material(store_dir, data: bytes, *, digest=None, mode=0o444):
     sha = digest or hashlib.sha256(data).hexdigest()
     rel = f"source_handles/tool_results/result-material-{sha[:16]}-{sha}.bin"

@@ -11,7 +11,11 @@ the real resolution order, and it asserts the pre-state it relies on by name so 
 polluted worker fails there, not as a downstream 200/404.
 """
 
+import base64
+import concurrent.futures
 import contextlib
+import json
+import logging
 import os
 import pathlib
 import re
@@ -48,8 +52,8 @@ def _make_client(monkeypatch, password: str = "secret") -> TestClient:
 
 def test_configured_password_resolution_env_over_settings_then_empty():
     """The ONE resolution pin, on the PURE resolver: env wins over settings, a blank env
-    falls through to settings, a missing/blank/unreadable settings value is the empty
-    password. It reads neither os.environ nor a module attribute, so neither polluter
+    falls through to settings, a missing or blank settings value is the empty password and
+    settings that cannot be read are no answer. It reads neither os.environ nor a module attribute, so neither polluter
     class (a leaked daemon re-applying settings to the environment; a started-and-never-
     stopped patch of the module wrapper on the same xdist worker — the macos-latest
     rc.11 red: the wrapper answered '' with settings patched to a password) can reach it."""
@@ -65,18 +69,20 @@ def test_configured_password_resolution_env_over_settings_then_empty():
     def _unreadable():
         raise RuntimeError("settings unreadable")
 
-    assert resolve(None, _unreadable) == ""
+    assert resolve("from-env", _unreadable) == "from-env"
+    with pytest.raises(RuntimeError, match="settings unreadable"):
+        resolve(None, _unreadable)
 
 
-def test_wrapper_reads_the_environment_then_the_settings_loader(monkeypatch):
+def test_wrapper_reads_the_environment_then_the_saved_password(monkeypatch):
     """The wrapper hands the pure resolver the live environment value and the module's
-    settings loader — pinned through the resolver seam, immune to a leaked patch."""
+    document reader — pinned through the resolver seam, immune to a leaked patch."""
     key = server_auth.NETWORK_PASSWORD_KEY
     seen = []
     monkeypatch.setattr(server_auth, "resolve_network_password", lambda env, loader: seen.append((env, loader)) or "r")
     monkeypatch.setenv(key, "env-value")
     assert server_auth.get_configured_network_password() == "r"
-    assert seen == [("env-value", server_auth.load_settings)]
+    assert seen == [("env-value", server_auth._saved_password)]
 
 
 def test_validate_network_auth_configuration_allows_open_bind_without_password(monkeypatch):
@@ -273,7 +279,7 @@ def test_a_held_settings_read_leaves_the_loop_serving_and_admits_its_request_whe
             assert release.wait(10), "the test never released the held read"
         return {}
 
-    monkeypatch.setattr(server_auth, "load_settings", settings)
+    monkeypatch.setattr(server_auth, "_saved_password", settings)
     loop_threads: list[int] = []
 
     async def echo(websocket):
@@ -387,10 +393,11 @@ def test_a_selected_interfaces_sign_in_page_is_read_off_the_loop(monkeypatch, tm
     assert threads == ["auth-gate-reader", "auth-gate-reader"], threads
 
 
-def test_a_password_in_the_environment_takes_no_settings_read_and_no_reader(monkeypatch):
+def test_a_password_in_the_environment_takes_no_settings_read_and_waits_for_no_reader(monkeypatch):
+    """Nothing the gate hands its reader for such a scope is waited for: here the reader never answers."""
     monkeypatch.setenv(server_auth.NETWORK_PASSWORD_KEY, " env-secret ")
-    monkeypatch.setattr(server_auth, "load_settings", lambda: pytest.fail("the environment's password read settings"))
-    monkeypatch.setattr(server_auth._READER, "submit", lambda read: pytest.fail("the environment's password waited"))
+    monkeypatch.setattr(server_auth, "_saved_password", lambda: pytest.fail("the environment's password read settings"))
+    monkeypatch.setattr(server_auth._READER, "submit", lambda read: concurrent.futures.Future())
     app = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]))
     with TestClient(app) as remote:
         assert remote.get("/api/secret").status_code == 401
@@ -414,8 +421,7 @@ def test_the_environment_is_read_once_so_a_cleared_password_sends_no_settings_re
             return " env-secret " if len(reads) == 1 else default
 
     monkeypatch.setattr(server_auth, "os", SimpleNamespace(environ=_ClearedAfterOneRead(), chmod=os.chmod))
-    monkeypatch.setattr(server_auth, "load_settings", lambda: pytest.fail("settings read after the env decided"))
-    monkeypatch.setattr(server_auth._READER, "submit", lambda read: pytest.fail("the environment's password waited"))
+    monkeypatch.setattr(server_auth, "_saved_password", lambda: pytest.fail("settings read after the env decided"))
     app = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]))
     with TestClient(app) as remote:
         assert remote.get("/api/secret", headers={"x-ouroboros-password": "env-secret"}).status_code == 200
@@ -483,3 +489,200 @@ def test_concurrent_first_uses_read_or_create_one_session_key(monkeypatch, tmp_p
         keys = list(pool.map(lambda _n: server_auth._auth_secret(), range(4)))
     assert len(set(keys)) == 1
     assert (tmp_path / "state" / "auth_secret.key").read_text(encoding="utf-8").strip() == keys[0].hex()
+
+
+STRANGER, THIS_COMPUTER = ("203.0.113.9", 5000), ("127.0.0.1", 5000)
+
+
+class _Install:
+    """One data root. ``start`` is a new server over it: it knows only what the files say."""
+
+    def __init__(self, monkeypatch, root):
+        from ouroboros import config
+
+        self._patch, self.root, self.settings = monkeypatch, root, root / "settings.json"
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        monkeypatch.setattr(config, "SETTINGS_PATH", self.settings)
+        monkeypatch.setattr(config, "load_settings", lambda **_: pytest.fail("the gate needs one saved key, not all settings"))
+        monkeypatch.delenv(server_auth.NETWORK_PASSWORD_KEY, raising=False)
+        monkeypatch.setattr(server_auth, "_START_ANSWER", None)
+
+    def save(self, password):
+        self.settings.write_text(json.dumps({server_auth.NETWORK_PASSWORD_KEY: password}, ensure_ascii=False), encoding="utf-8")
+
+    @contextlib.contextmanager
+    def start(self, peer=STRANGER):
+        self._patch.setattr(server_auth, "_auth_secret_cache", None)
+        self._patch.setattr(server_auth, "_START_ANSWER", None)
+        gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]))
+        with TestClient(gate, client=peer) as client:
+            yield client
+
+
+@pytest.fixture()
+def install(monkeypatch, tmp_path):
+    return _Install(monkeypatch, tmp_path)
+
+
+def _damage(install):
+    install.settings.write_bytes(install.settings.read_bytes()[:-3])
+
+
+def _put_a_folder_there(install):  # every platform refuses to open it as a file
+    install.settings.unlink()
+    install.settings.mkdir()
+
+
+def _refuse_to_open_it(install):  # the file is whole, and the system does not hand it over
+    opened = pathlib.Path.open
+    install._patch.setattr(pathlib.Path, "open", lambda self, *args, **how: (_ for _ in ()).throw(PermissionError(13, "in use"))
+                           if self == install.settings else opened(self, *args, **how))
+
+
+def _ask(client, **headers):
+    return client.get("/api/secret", headers={name.replace("_", "-"): value for name, value in headers.items()}).status_code
+
+
+def _move_to_a_volume_that_is_away(install):
+    if os.name == "nt":
+        pytest.skip("making a link needs a privilege there")
+    install.settings.unlink()
+    install.settings.symlink_to(install.root / "away" / install.settings.name)
+
+
+def _left(install):
+    """The settings file and whatever lies beside it, without opening any of it."""
+    found = [install.root / name for name in sorted(os.listdir(install.root)) if name.startswith("settings")]
+    return [(path.name, os.lstat(path).st_mode, os.lstat(path).st_size, os.lstat(path).st_mtime_ns) for path in found]
+
+
+@pytest.mark.parametrize("spoil", [_damage, _put_a_folder_there, _refuse_to_open_it, _move_to_a_volume_that_is_away])
+def test_settings_that_cannot_be_read_let_nobody_new_in(install, spoil):
+    """Settings that cannot be read are not an install without a password. A running server goes by the answer it heard:
+    whoever is signed in stays (Panic is theirs), the same password signs in. The next start has heard none: nobody
+    enters from the network, this computer stays in, and the file is left as it is."""
+    install.save("secret")
+    with install.start() as visitor:
+        assert _ask(visitor) == 401
+        assert visitor.post("/auth/login", json={"password": "secret"}).status_code == 200
+        session = f"{server_auth.AUTH_COOKIE_NAME}={visitor.cookies[server_auth.AUTH_COOKIE_NAME]}"
+        spoil(install)
+        left = _left(install)
+        visitor.cookies.clear()
+        tries = ({"cookie": session}, {"x_ouroboros_password": "secret"}, {"x_ouroboros_password": "wrong"}, {})
+        assert [_ask(visitor, **with_it) for with_it in tries] == [200, 200, 401, 401]
+    with install.start() as visitor:
+        assert [_ask(visitor, **with_it) for with_it in tries] == [401] * 4, "the door opened to the network"
+    with install.start(THIS_COMPUTER) as local:
+        assert _ask(local) == 200
+    assert _left(install) == left, "the file was touched"
+
+
+def test_the_door_is_right_again_as_soon_as_the_settings_are_read(install):
+    """An install without a password: closed at a start that could not read that, open once it is read and as long as
+    this server runs, whatever becomes of the file then."""
+    install.settings.write_text("{", encoding="utf-8")
+    with install.start() as visitor:
+        assert _ask(visitor) == 401
+        install.save("")
+        assert _ask(visitor) == 200
+        _damage(install)
+        assert _ask(visitor) == 200
+        install.save("first")
+        assert [_ask(visitor), _ask(visitor, x_ouroboros_password="first")] == [401, 200]
+        install.save("second")
+        assert _ask(visitor, x_ouroboros_password="second") == 200
+        _damage(install)
+        assert [_ask(visitor, x_ouroboros_password=word) for word in ("first", "second")] == [401, 200]
+
+
+def test_a_server_nobody_visited_yet_goes_by_what_its_start_read(install):
+    """The Settings page shows the start's line again and keeps nothing: it could land after a newer answer."""
+    install.save("secret")
+    with install.start() as visitor:
+        assert server_auth.get_network_auth_startup_warning("0.0.0.0") is None
+        install.save("typed later")
+        assert server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
+        _damage(install)
+        assert [_ask(visitor, x_ouroboros_password=word) for word in ("secret", "typed later")] == [200, 401]
+
+
+def test_a_start_over_unread_settings_says_so_and_never_that_no_password_is_configured(install, caplog):
+    said = lambda: [r.message for r in caplog.records if r.levelno >= logging.WARNING and r.name == server_auth.log.name]  # noqa: E731
+    install.save("")
+    assert "without OUROBOROS_NETWORK_PASSWORD" in server_auth.get_network_auth_startup_warning("0.0.0.0")
+    assert not said(), "a healthy start has nothing to say about reading"
+    _damage(install)
+    assert server_auth.get_network_auth_startup_warning("0.0.0.0") == server_auth.SIGN_IN_CLOSED
+    # The Settings page of a running server claims nothing of its door: the gate may have heard an answer before.
+    assert len(said()) == 1 and server_auth.get_network_auth_startup_warning("0.0.0.0", shown=True) is None
+    with install.start() as visitor:
+        assert [_ask(visitor) for _ in range(3)] == [401] * 3
+    assert len(said()) == 2, "once when it begins, not at every request"
+
+
+def test_the_closed_page_is_the_builtin_one_whatever_interface_is_chosen(install, tmp_path):
+    """A chosen interface's own sign-in page knows nothing of it: it would ask for a password nothing can check."""
+    from ouroboros.server_web import resolve_web_dir
+
+    install.settings.write_text("{", encoding="utf-8")
+    own = SimpleNamespace(custom_page=lambda _name: "<p>my own sign-in</p>", appearance_meta=lambda _headers: "",
+                          builtin_dir=resolve_web_dir(pathlib.Path(server_auth.__file__).resolve().parents[1]))
+    gate = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/secret", endpoint=_ok)]), served_ui=own)
+    with TestClient(gate, client=STRANGER, follow_redirects=False) as visitor:
+        for path in ("/", "/auth/login"):
+            page = visitor.get(path, headers={"accept": "text/html"})
+            assert server_auth.SIGN_IN_CLOSED in page.text and "my own sign-in" not in page.text, path
+        install.save("secret")
+        assert "my own sign-in" in visitor.get("/auth/login", headers={"accept": "text/html"}).text
+
+
+def test_a_closed_door_says_how_to_open_it(install, monkeypatch):
+    """The page, the form's address, a program and the start's line give one reason; a password from the environment or a
+    repaired file opens the door."""
+    install.settings.write_text("{", encoding="utf-8")
+    with install.start() as visitor:
+        page = visitor.get("/api/secret", headers={"accept": "text/html"})
+        tries = [visitor.post("/auth/login", json={"password": word}) for word in ("", "secret")]
+        assert page.status_code == 401 and server_auth.SIGN_IN_CLOSED in page.text
+        assert 'name="password"' not in page.text, "a field nothing could check"
+        assert server_auth.SIGN_IN_CLOSED in visitor.get("/auth/login").text
+        assert visitor.get("/api/secret").json()["error"] == server_auth.SIGN_IN_CLOSED
+        assert [(t.status_code, t.json()["error"]) for t in tries] == [(401, server_auth.SIGN_IN_CLOSED)] * 2
+    assert server_auth.get_network_auth_startup_warning("0.0.0.0") == server_auth.SIGN_IN_CLOSED
+    with install.start(THIS_COMPUTER) as local:
+        assert _ask(local) == 200
+    monkeypatch.setenv(server_auth.NETWORK_PASSWORD_KEY, "from-env")
+    with install.start() as visitor:
+        assert (_ask(visitor), _ask(visitor, x_ouroboros_password="from-env")) == (401, 200)
+    monkeypatch.delenv(server_auth.NETWORK_PASSWORD_KEY)
+    install.save("repaired")
+    with install.start() as visitor:
+        assert (_ask(visitor), _ask(visitor, x_ouroboros_password="repaired")) == (401, 200)
+
+
+def test_a_session_an_earlier_version_signed_still_opens(install, monkeypatch):
+    """The value below was minted by the version before the gate held digests (e210776aa4a), with this key."""
+    earlier = "1893456000.29fa2ca921d4ab5722fd665240b29498c2d265f09ca58cd903eb8090adbf731e"
+    (install.root / "state").mkdir()
+    (install.root / "state" / "auth_secret.key").write_text("01" * 32 + "\n", encoding="utf-8")
+    monkeypatch.setattr(server_auth, "time", SimpleNamespace(time=lambda: 1893456100))
+    install.save("secret")
+    with install.start() as visitor:
+        assert _ask(visitor, cookie=f"{server_auth.AUTH_COOKIE_NAME}={earlier}") == 200
+    install.save("changed")
+    with install.start() as visitor:
+        assert _ask(visitor, cookie=f"{server_auth.AUTH_COOKIE_NAME}={earlier}") == 401
+
+
+def test_a_password_in_any_script_signs_in_by_every_door(install):
+    install.save("пароль ключ")
+    basic = base64.b64encode(":пароль ключ".encode()).decode()
+    with install.start() as visitor:
+        typed = "пароль ключ".encode()
+        assert _ask(visitor, x_ouroboros_password=typed) == _ask(visitor, authorization=b"Bearer " + typed) == 200
+        assert _ask(visitor, authorization=f"Basic {basic}") == 200
+        assert _ask(visitor, x_ouroboros_password="пароль".encode()) == 401
+        assert visitor.post("/auth/login", data={"password": "пороль"}).status_code == 401
+        assert visitor.post("/auth/login", data={"password": "пароль ключ"}, follow_redirects=False).status_code == 303
+        assert _ask(visitor) == 200

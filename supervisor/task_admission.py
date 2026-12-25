@@ -382,15 +382,16 @@ PRESTART_PROOF = "returned_before_body"  # the carried copy of a pre-body return
 SEED_RETURN = "_seed_return"  # D5: a returning stop gave back a turn cut before its first save; carried by value
 
 
-def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
+def seed_returnable(root: Any, task: dict, attempt: int, *, strict: bool = False) -> bool:
     """A text turn of the conversation lane cut before its first model call (D5). Every tool batch and answer
     follows a model call, which the usage ledger records apart from the working file: zero recorded calls is the positive
     proof that nothing took effect, a lost file included. No working file (a saved turn returns from it), park, owed or
     delivered final or Stop, and a non-terminal result complete it; a later attempt, continuation, wake, call,
-    child or any unreadable fact keeps the interrupted path."""
+    child or any unreadable fact keeps the interrupted path. ``strict`` raises a read that failed, for a start to ask again."""
     from ouroboros.consciousness_authority import wake_cause
+    from ouroboros.utils import JsonDamaged
     from ouroboros.working_checkpoint import checkpoint_path, final_answer_registered, live_park
-    from supervisor.restart_retention import _cancel_intent_active
+    from supervisor import queue, restart_retention as retention
 
     task_id, root = str(task.get("id") or ""), pathlib.Path(root)
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -402,15 +403,23 @@ def seed_returnable(root: Any, task: dict, attempt: int) -> bool:
         stored = load_task_result(root, task_id, strict=True) or {}
         if not stored or stored.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED} or (
                 checkpoint_path(root, task_id, attempt).is_file() or live_park(root, task_id, attempt)
-                or final_answer_registered(root, task_id) or _cancel_intent_active(root, task_id)):
+                or final_answer_registered(root, task_id, strict=strict) or retention._cancel_intent_active(root, task_id)):
             return False
-        from supervisor import queue
-        cost = queue.reconstruct_task_cost(task_id, fields=True, drive_root=root)
+        cost = queue.reconstruct_task_cost(task_id, fields=True, drive_root=root, strict=strict)
         return (cost.get("cost_accounting_status") == "available" and not cost.get("ledger_integrity_degraded")
                 and int(cost.get("total_rounds") or 0) == 0)
-    except Exception:
+    except Exception as exc:
+        if strict and not isinstance(exc, JsonDamaged):
+            raise
         log.warning("Return of %s before its first model call is unprovable; interrupted path", task_id, exc_info=True)
         return False
+
+
+def _stored_row(task: dict) -> dict:
+    from supervisor import queue
+
+    return load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
+                            str(task.get("id") or ""), strict=True) or {}
 
 
 def _seed_unsent(task: dict, seed: dict, stored: Optional[dict]) -> dict:
@@ -419,11 +428,7 @@ def _seed_unsent(task: dict, seed: dict, stored: Optional[dict]) -> dict:
     if (not task.get("_is_direct_chat") or governing_continuation(task) or type(attempt) is not int
             or seed.get("from_attempt") != attempt - 1):
         return {}
-    if stored is None:
-        from supervisor import queue
-
-        stored = load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
-                                  str(task.get("id") or ""), strict=True) or {}
+    stored = _stored_row(task) if stored is None else stored
     marked, recorded = stored.get("admitted_dispatch_attempt"), stored.get("task_attempt")
     if (not stored or stored.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
             or stored.get("admission_outcome") == "never_admitted"
@@ -445,21 +450,22 @@ def prestart_returned_unsent(task: dict, stored: Optional[dict] = None) -> dict:
     unproven; an unreadable result raises and the caller keeps its hold. Restore,
     hold revalidation and Resume read the same evidence; readability grants no Resume.
     A turn a returning stop gave back before its first working save carries its own
-    proof on the row (``SEED_RETURN``, D5), valid until the attempt it gave back launches.
+    proof on the row (``SEED_RETURN``, D5), valid until the attempt it gave back launches,
+    and a pooled body whose first model call the limit refused, its own (``returned_uncalled``).
     """
     from ouroboros.project_admission import host_unscoped
 
     if isinstance(task.get(SEED_RETURN), dict):  # D5: a turn given back before its first save; its own proof
         return _seed_unsent(task, task[SEED_RETURN], stored)
+    if task.get("admitted_dispatch") == "possible":
+        from supervisor.restart_returns import returned_uncalled
+
+        return returned_uncalled(task, stored)
     if (not task.get("_is_direct_chat") or not host_unscoped(task) or governing_continuation(task)
             or type(task.get("_attempt")) is not int or task["_attempt"] != 1 or "admitted_dispatch" in task
             or task.get("original_task_id") or task.get("timeout_retry_from")):
         return {}
-    if stored is None:
-        from supervisor import queue
-
-        stored = load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
-                                  str(task.get("id") or ""), strict=True) or {}
+    stored = _stored_row(task) if stored is None else stored
     if (stored.get("status") != STATUS_SCHEDULED or stored.get("started_at") or stored.get("task_attempt") is not None
             or stored.get("admission_outcome") == "never_admitted"
             or "admitted_dispatch" in stored or "admitted_dispatch_attempt" in stored):
@@ -1195,16 +1201,15 @@ def scheduled_admission_rejection(
         )
         extra = {}
     else:
-        lifecycle = str(admitted.get("_acceptance_fence_status") or "active")
-        detail = (
-            "Subagent not scheduled: the root task is in its atomic task-acceptance "
-            f"phase ({lifecycle}); admission is closed until an explicit revision round."
-        )
-        reason = "task_acceptance_fence"
+        from ouroboros.project_dialogue import ROUTING_REFUSAL_CAUSES
+
+        cause = str(admitted.get("_admission_detail") or ROUTING_REFUSAL_CAUSES.get(reason) or reason)
+        detail = ("Subagent admission not confirmed: the queue did not confirm that it saved it, and may still hold it."
+                  if reason == "restart_admission_unconfirmed" else f"Subagent not scheduled: {cause}.")
         extra = {
             "acceptance_fence_token": str(admitted.get("_acceptance_fence_token") or ""),
-            "acceptance_fence_status": lifecycle,
-        }
+            "acceptance_fence_status": str(admitted.get("_acceptance_fence_status") or "active"),
+        } if reason == "task_acceptance_fence" else {}
     return {
         "detail": detail,
         "reason_code": reason,

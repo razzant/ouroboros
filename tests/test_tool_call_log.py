@@ -49,6 +49,42 @@ def test_start_is_durable_before_the_handler_and_the_settlement_shares_its_ident
     assert (live_start["ts"], live_start["invocation_id"]) == (start["ts"], start["invocation_id"])
 
 
+def test_a_short_result_is_masked_in_its_row_like_a_long_one(tmp_path):
+    """The mind receives what the tool answered; the row people read carries no key, however short the answer."""
+    answered = "https://a:b@x.io"
+    registry = _Registry(tmp_path, lambda *_a: ToolResult(status="ok", code="OK", text=answered))
+    result, logs = _call(registry, tmp_path)
+    assert result["result"] == answered
+    assert _rows(logs / "tools.jsonl")[-1]["result_preview"] == "https://***REDACTED***:***REDACTED***@x.io"
+
+
+@pytest.mark.parametrize("ends", ["answers", "fails", "raises"])
+def test_a_failed_calls_rows_hide_a_key_saved_in_settings(tmp_path, monkeypatch, ends):
+    """A skill's error quotes the address it asked, key and all, and no rule knows this key by its form. An ordinary
+    answer keeps its words: one of them can be a setting too."""
+    from ouroboros import redaction
+
+    monkeypatch.setattr(redaction, "configured_secret_values", lambda: ("0a1b2c3d4e5f6071",))
+    said = "403 for https://weather.example/now?appid=0a1b2c3d4e5f6071"
+
+    def handler(_name, _args):
+        if ends == "raises":
+            raise ConnectionError(said)
+        status, code = ("ok", "OK") if ends == "answers" else ("error", "EXTENSION_ERROR")
+        return ToolResult(status=status, code=code, text=said)
+
+    registry = _Registry(tmp_path, handler)
+    result, logs = _call(registry, tmp_path)
+    assert said in result["result"]  # the mind receives what the tool said
+    rows = [_rows(logs / "tools.jsonl")[-1]["result_preview"]]
+    rows += [frame["result_preview"] for frame in registry.frames if frame.get("type") == "tool_call_finished"]
+    if ends == "raises":
+        rows += [row["error"] for row in _rows(logs / "events.jsonl") if row["type"] == "tool_error"]
+        assert len(rows) >= 2
+    shown = said if ends == "answers" else said.replace("0a1b2c3d4e5f6071", "***")
+    assert all(shown in row for row in rows), rows
+
+
 def test_a_works_calls_of_one_skill_are_known_by_their_dispatch_records(tmp_path):
     """On the canonical drive, for a forked work too, whatever the logs hold. A broken record or a stray file is no call."""
     from ouroboros.extension_surface_names import extension_name_prefix, extension_surface_name
@@ -601,7 +637,7 @@ def test_the_recent_tools_header_counts_calls_not_rows(tmp_path):
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "tools.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     [tools] = [s for s in Memory(drive_root=tmp_path).recent_activity_sections("t") if s.startswith("## Recent tools")]
-    assert "newest 20 of 30 matching calls in the window (10 rendered, 20 scanned for review markers)" in tools.splitlines()[0]
+    assert "newest 20 of 30 matching calls in the window (10 rendered; of the 10 before them only: a commit call that did not end well, a refused review, a commit kept with failed tests)" in tools.splitlines()[0]
     assert tools.count("✓ read_file path=") == 10
 
 

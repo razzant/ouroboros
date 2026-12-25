@@ -236,6 +236,8 @@ def test_acting_protected_write_follows_the_one_rule(tmp_path, monkeypatch, mode
     out = reg.execute("write_file", {"root": "active_workspace", "path": "ouroboros/safety.py", "content": "x\n"})
     assert ("CORE_PROTECTION_BLOCKED" in out) is not written, out
     assert (worktree / "ouroboros" / "safety.py").exists() is written, out
+    if not written:  # the mode admits the path; what is missing is the grant its parent gives
+        assert "this helper has no grant for it" in out and "protected_paths_grant=true" in out and "Switch to" not in out, out
 
 
 def test_protected_write_guard_covers_redundant_root_prefix(tmp_path, monkeypatch):
@@ -1144,12 +1146,22 @@ def test_a_folder_inside_a_repository_is_refused_with_the_workspace_code_naming_
     for surface in ("external_workspace", "self_worktree"):
         constraint, _root, _mode, detail = admit(surface, proj / "sub")
         assert constraint["mode"] == "local_readonly_subagent"
-        assert detail == ("Subagent rejected: invalid external workspace: "
-                          f"workspace_root must be the git worktree root: {proj.resolve()}")
+        assert detail.startswith("Subagent rejected: invalid external workspace: "
+                                 f"workspace_root must be the git worktree root: {proj.resolve()}. ")
+        # What works is named by the argument this surface reads, and it does work.
+        argument = "write_root" if surface == "external_workspace" else "workspace_root"
+        assert f"{argument}={proj.resolve()}, " in detail and detail.endswith("with the subfolder named in its objective.")
         assert detail.reason_code == "subagent_workspace_unprepared"
     assert admit("external_workspace", proj)[3] == ""
     stale = admit("external_workspace", proj, base_sha="0" * 40)[3]
     assert "base_sha is stale" in stale and getattr(stale, "reason_code", None) is None
+    # A home under Git holds Ouroboros's own folders: its root can never be taken, so it is not offered.
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "trip").mkdir()
+    for surface in ("external_workspace", "self_worktree"):
+        home = admit(surface, tmp_path / "trip")[3]
+        assert "so no writing child takes it; a repository of its own (git init) makes the folder a root." in home, home
+        assert f"_root={tmp_path.resolve()}," not in home
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "false")
     disabled = admit("external_workspace", proj)[3]
     assert "are disabled here" in disabled and getattr(disabled, "reason_code", None) is None
@@ -1378,7 +1390,7 @@ def test_no_workspace_acting_integrate_blocked(tmp_path):
 
 def test_acting_subagent_reads_parent_visible_settings(tmp_path):
     # Read reach follows the parent; the independent write surface is unchanged.
-    from ouroboros.tools.core import _data_read
+    from tests._file_tools import data_read as _data_read
     repo = tmp_path / "repo"; repo.mkdir()
     drive = tmp_path / "data"; drive.mkdir()
     (drive / "settings.json").write_text('{"OPENAI_API_KEY": "sk-secret-xyz"}', encoding="utf-8")
@@ -1616,8 +1628,8 @@ def test_schedule_subagent_publishes_the_depth_request_and_the_handler_accepts_i
     assert row["default"] == 0
     # Absolute from the root, and telemetry rather than a cap: both semantics
     # have to be readable by the model that fills the field in.
-    assert "absolute nesting depth from root=0" in row["description"]
-    assert "never changes configured caps" in row["description"]
+    assert "counted from the root as 0" in row["description"]
+    assert "It is only recorded and changes no limit" in row["description"]
     # The handler's closed keyword set DERIVES from the same schema.
     assert "requested_depth" in control.schedule_subagent_param_names()
     assert "requested_depth" not in control.HIDDEN_LEGACY_SCHEDULE_PARAMS

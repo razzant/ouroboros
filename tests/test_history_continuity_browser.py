@@ -1212,7 +1212,7 @@ def test_scrollbar_drag_released_away_stays_when_last_question_copy_remains_visi
                 route.fulfill(response=response, json={**response.json(), **census})
 
             page.route(lambda url: urlsplit(url).path == '/api/state', state_read)
-            page.route('**/api/tasks/retire-task', lambda route: route.fulfill(json={
+            page.route('**/api/tasks/retire-task*', lambda route: route.fulfill(json={
                 'task_id': 'retire-task', 'project_id': 'retire-room',
                 'question_rooms': {'retire-q': {'state': 'known', 'chat_id': 12, 'project_id': 'retire-room'}},
                 'owner_quiz': {'retire-q': {**question, 'state': 'open', 'asked_at': question['ts']}}}))

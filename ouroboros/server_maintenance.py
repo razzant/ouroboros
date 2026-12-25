@@ -21,23 +21,6 @@ from ouroboros.utils import utc_now_iso
 from supervisor import schedule_watch
 
 
-def _installed_skill_names():
-    """Disk-derived skill owners for companion reaping; unknown means KEEP.
-    Reload timing and failed discovery must never mass-reap live companions."""
-    try:
-        from ouroboros.config import get_skills_repo_path
-        from ouroboros.skill_loader import discover_skills
-
-        names = {s.name for s in discover_skills(DATA_DIR, repo_path=get_skills_repo_path())}
-        # An EMPTY result is None ("unknown"), NOT "everything uninstalled":
-        # discover_skills returns [] when the skills dir is momentarily unavailable,
-        # and an enforced reap over that would mass-kill live companions.
-        return names or None
-    except Exception:
-        log.debug("Could not compute installed skill names for custody reaper", exc_info=True)
-        return None
-
-
 _LAST_CANCEL_INTENT_SWEEP = [0.0]
 _CANCEL_INTENT_SWEEP_LOCK = threading.Lock()
 _DELIVERY_SWEEP_LOCK = threading.Lock()
@@ -527,7 +510,6 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
 
             reap_orphaned_processes(
                 DATA_DIR, running_task_ids=_live_task_ids,
-                live_owner_skills=_installed_skill_names(),
                 retained_purposes={CUSTODY_PURPOSE},
             )
 
@@ -1037,8 +1019,7 @@ def _startup_custody_sweep() -> None:
         from ouroboros.process_custody import reap_orphaned_processes
 
         reaped = reap_orphaned_processes(
-            DATA_DIR, live_owner_skills=_installed_skill_names(),
-            running_task_ids=_live_task_ids,
+            DATA_DIR, running_task_ids=_live_task_ids,
             retained_purposes={CUSTODY_PURPOSE},
         )
         if reaped:

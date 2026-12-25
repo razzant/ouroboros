@@ -536,7 +536,22 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     bounded = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(rows[1]), "to": addr(rows[2])})
     assert len(bounded.split("\n")) == 4
     missing = _memory_read(ctx_for(tmp_path), rows=True, **{"from": "row:1@" + ts(9) + "#" + "a" * 12})
-    assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing
+    assert "TOOL_ARG_ERROR" in missing and "row_missing" in missing and "period={from, to}" in missing
+    wrong = _memory_read(ctx_for(tmp_path), rows=True, **{"from": addr(rows[1])[:-12] + "a" * 12})
+    assert "TOOL_ARG_ERROR" in wrong and "row_mismatch" in wrong and addr(rows[1]) not in wrong  # it may be another room's
+    for period in ({"date_from": ts(4)}, {"from": ts(4), "until": ts(4)}):  # chat_history's names, or a made-up one
+        refused = _memory_read(ctx_for(tmp_path), rows=True, period=period)
+        assert "TOOL_ARG_ERROR" in refused and f"it takes no {[*period][-1]}" in refused and "message" not in refused
+    # A bound, a period or a task asks for rows without rows=true; blank fillers still read the room's records.
+    assert _memory_read(ctx_for(tmp_path), **{"from": addr(rows[1]), "to": addr(rows[2])}) == bounded
+    dated = _memory_read(ctx_for(tmp_path), period={"from": ts(4), "to": ts(5)})
+    assert dated == _memory_read(ctx_for(tmp_path), rows=True, period={"from": ts(4), "to": ts(5)}) and "; rows; period" in dated
+    records = _memory_read(ctx_for(tmp_path))
+    assert _memory_read(ctx_for(tmp_path), task_id=" ", period={"from": "", "to": " "}, **{"from": "", "to": ""}) == records
+    # An explicit false, another reading or a room that holds no rows stands, and the answer says so.
+    for other in ({"rows": False}, {"after_seq": 1}, {"room_id": "*"}, {"room_id": "legacy"}):
+        kept = _memory_read(ctx_for(tmp_path), period={"from": ts(4)}, **other)
+        assert kept.endswith("\nperiod ignored: only rows=true takes them") and "; rows" not in kept.split("\n")[0]
 
 
 @pytest.mark.parametrize("host_card", [False, True], ids=["task-card", "host-card"])
@@ -1169,18 +1184,16 @@ CHILD_META = {"delegation_role": "subagent", "parent_task_id": "root0001", "root
 
 
 def test_both_child_sets_read_write_knowledge_mark_and_draft_but_neither_writes_identity():
-    from ouroboros.tool_capabilities import (
-        ACTING_SUBAGENT_TOOL_NAMES, COGNITIVE_MEMORY_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES,
-    )
+    from ouroboros.tool_capabilities import ACTING_SUBAGENT_TOOL_NAMES, LOCAL_READONLY_SUBAGENT_TOOL_NAMES
 
-    memory_names = COGNITIVE_MEMORY_TOOL_NAMES | {"chronicle_write"}
     child_memory = {"knowledge_read", "knowledge_list", "knowledge_write", "memory_read", "memory_mark", "chat_history",
                     "chronicle_write"}
+    memory_names = child_memory | {"update_identity", "update_world", "update_scratchpad"}
     # Parity: a read-only and an acting child hold the same memory tools; chat_history is new for acting.
     # chronicle_write publishes only the child's drafts (tests/test_child_chronicle_drafts.py).
     assert LOCAL_READONLY_SUBAGENT_TOOL_NAMES & memory_names == child_memory
     assert ACTING_SUBAGENT_TOOL_NAMES & memory_names == child_memory
-    for name in ("update_identity", "update_scratchpad"):
+    for name in ("update_identity", "update_world", "update_scratchpad"):
         assert name not in LOCAL_READONLY_SUBAGENT_TOOL_NAMES and name not in ACTING_SUBAGENT_TOOL_NAMES
 
 

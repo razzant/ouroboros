@@ -144,7 +144,7 @@ def test_evolve_off_settles_its_named_operation(host, monkeypatch):  # noqa: F81
     inbound, reply = dialogue_test.log_rows(host.root / "logs/chat.jsonl")
     assert reply["origin_message_ref"]["client_message_id"] == inbound["client_message_id"] == "evolve-off"
     assert reply["task_terminal_status"] == "completed"
-    phrase = "Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start"
+    phrase = "Evolution campaign: stopped. Ouroboros starts no new one by itself until you start a campaign."
     assert reply["text"] == f"🧬 {phrase}"
     assert reply["notice"] == {"code": "evolution_campaign_off", "template": phrase, "values": {}}
     view = client.get("/chat/operations/23:evolve-off", headers=_headers())

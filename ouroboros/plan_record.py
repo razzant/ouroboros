@@ -40,7 +40,7 @@ import re
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
-from ouroboros.review_execution_projection import plan_reply_model, plan_request_model
+from ouroboros.review_execution_projection import plan_reply_model, plan_request_model, seat_marks
 from ouroboros.store import StoreError
 from ouroboros.task_result_schema import require_writable_task_result_schema, stamp_task_result_schema
 from ouroboros.task_store import patch_document, read_document
@@ -386,7 +386,7 @@ def open_objections(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any
 
 def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Per seat: its last offered revision (the newest ask marked dispatched), the ask
-    it last answered, and its latest prose."""
+    it last answered, and its latest prose (``reply_ref`` names its exact source once ``_fit`` moved it out)."""
     views: Dict[str, Dict[str, Any]] = {}
     for ask in record.get("asks") or []:
         for participant in ask.get("participants") or []:
@@ -394,7 +394,7 @@ def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             view = views.setdefault(seat, {"seat_id": seat, "model": str(participant.get("model") or ""),
                                            "owner_marked": bool(participant.get("owner_marked")),
                                            "last_seen_revision": None, "last_seen_ask": "", "last_answered_ask": "",
-                                           "latest_prose": "", "status": ""})
+                                           "latest_prose": "", "prose_inline": True, "reply_ref": None, "status": ""})
             view["model"] = str(participant.get("model") or view["model"])
             view["request_model"] = plan_request_model(participant)
             view["status"] = str(participant.get("status") or "")
@@ -403,6 +403,7 @@ def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             if participant.get("status") == "answered" and isinstance(participant.get("reply"), dict):
                 view["last_answered_ask"] = str(ask.get("ask_id") or "")
                 view["latest_prose"] = str(participant["reply"].get("prose") or "")
+                view["prose_inline"], view["reply_ref"] = participant["reply"].get("prose_inline", True), participant.get("reply_ref")
                 view["reply_model"] = plan_reply_model(participant.get("route"), participant)
     return views
 
@@ -667,9 +668,9 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "owner_marked", "status", "dispatched", "executions",
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
-                                                               "room_delivery", "room_read_coverage")},
+                                                               "room_delivery", "room_read_coverage", "books_left_out")},
                                     "request_model": plan_request_model(p),
-                                    "awaits_dispatch": awaits_dispatch(p),
+                                    "awaits_dispatch": awaits_dispatch(p), **seat_marks(p),
                                     **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}
                                        if recorded_send_hold(p) else {}),
                                     **({"settlement_deferred": True} if p.get("settlement_deferred") else {}),
@@ -1097,7 +1098,7 @@ _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at
                       "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
                       "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
                       "host_file_read_attestation", "capability_delta", "continuation_return_lost", "settlement_deferred",
-                      "review_turn_id", "review_thread_receipt", HELD_BEFORE_SEND)
+                      "review_turn_id", "review_thread_receipt", "ledger_owed", HELD_BEFORE_SEND)
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,
@@ -1215,10 +1216,10 @@ def release_ask_completion(root: Any, task_id: str, ask_id: str, retry_key: str 
     _update_plan_record(root, task_id, release)
 
 
-def collection_pending(value: Any) -> bool:
-    """Body-only collection selector, not a plan verdict or a loose-reader proof.
-    Unknown record/participant shapes stay selectable. No sources or liveness are
-    read here: the collector validates the record and checks its task's end."""
+def reply_pending(value: Any) -> bool:
+    """A seat's reply may still arrive: what holds an ended task's drive and reviewer threads.
+    Unknown record/participant shapes count. Body-only, not a plan verdict or a loose-reader
+    proof: no sources or liveness are read here."""
     if value is None or value == {}:
         return False
     if not isinstance(value, dict) or value.get("schema_version") != PLAN_RECORD_VERSION:
@@ -1231,9 +1232,23 @@ def collection_pending(value: Any) -> bool:
     )
 
 
+def collection_pending(value: Any) -> bool:
+    """Body-only collection selector: a reply still pending, or a revision owed to the intention ledger
+    (``ledger_owed``). That debt alone holds no resource: its repair needs only this row, and a ledger
+    without the ask's record may never take it. The collector validates the record and checks its task's end."""
+    return reply_pending(value) or any(owed_participants(value or {}))
+
+
 def pending_participants(record: Mapping[str, Any]) -> Iterable[tuple[Dict[str, Any], Dict[str, Any]]]:
     """``(ask, participant)`` pairs still pending, oldest first."""
     for ask in record.get("asks") or []:
         for participant in ask.get("participants") or []:
             if participant.get("status") == "pending":
                 yield ask, participant
+
+
+def owed_participants(record: Mapping[str, Any]) -> Iterable[tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(ask, participant)`` pairs a free collection still has work for, oldest first: a pending seat, or a settled one
+    whose outcome the intention ledger refused (``ledger_owed``)."""
+    return ((ask, p) for ask in record.get("asks") or [] for p in ask.get("participants") or []
+            if p.get("status") == "pending" or p.get("ledger_owed"))

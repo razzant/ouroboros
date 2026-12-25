@@ -32,6 +32,7 @@ import logging
 import pathlib
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -45,6 +46,7 @@ from ouroboros.gateway.owner_settings import (
     settings_document_mutation,
     unsaved_error,
 )
+from ouroboros.i18n_cleanup import for_export, host_spells
 from ouroboros.ui_language import LANGUAGE_NOT_CHOSEN, SETTING_KEY, is_english, normalize_language_tag, words_tag
 
 log = logging.getLogger(__name__)
@@ -154,6 +156,7 @@ def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
         "plural_categories": doc.get("plural_categories") if doc else None,
         "entries": _readable(doc["entries"]) if doc else {},
         "stats": memory.stats(doc, source_hashes=_source_hashes(), pending=pending),
+        "cleaned": doc.get("cleaned") if doc else None,
         "updated_at": str(doc.get("updated_at") or "") if doc else "",
         "memory_error": error,
         "languages": memory.list_languages(drive_root),
@@ -162,9 +165,14 @@ def memory_payload(drive_root: pathlib.Path, tag: str) -> Dict[str, Any]:
 
 
 async def api_ui_i18n_get(request: Request) -> JSONResponse:
+    from ouroboros.server_liveness import held_reason
+
     drive_root = request_drive_root(request)
     try:
-        return JSONResponse(memory_payload(drive_root, memory.current_language()))
+        tag = memory.current_language()
+        if tag == LANGUAGE_NOT_CHOSEN and held_reason(request.app.state):  # the choice cannot be read: this window's last one
+            tag = normalize_language_tag(request.headers.get("x-ouroboros-language", "")) or tag
+        return JSONResponse(memory_payload(drive_root, tag))
     except Exception as exc:  # a read must answer; the error is the payload
         log.warning("ui i18n read failed", exc_info=True)
         return JSONResponse({**memory_payload(drive_root, LANGUAGE_NOT_CHOSEN), "memory_error": str(exc)})
@@ -279,6 +287,11 @@ async def api_ui_i18n_language_post(request: Request) -> JSONResponse:
     return await _run_settings_writer(_language_post_sync, request, body)
 
 
+def _said_here(item: Dict[str, Any]) -> bool:
+    context = item.get("context")
+    return isinstance(context, dict) and context.get("said") == "server"
+
+
 async def api_ui_i18n_missing_post(request: Request) -> JSONResponse:
     body = await request_json_or(request, None)
     if not isinstance(body, dict):
@@ -295,6 +308,9 @@ async def api_ui_i18n_missing_post(request: Request) -> JSONResponse:
     if is_english(tag):
         return JSONResponse({"accepted": 0, "dropped": len(items), "pending": 0})
     cleaned = [item for item in items[:MAX_MISSING_ITEMS] if isinstance(item, dict)]
+    if any(map(_said_here, cleaned)):  # an answer of this server may hold somebody's name: only what the host spells whole is bought
+        cleaned = await run_in_threadpool(
+            lambda: [item for item in cleaned if not _said_here(item) or host_spells(str(item.get("key") or ""))])
     result = memory.record_missing(drive_root, tag, cleaned)
     result["dropped"] += len(items) - len(cleaned)
     if result["accepted"]:
@@ -346,6 +362,10 @@ async def api_ui_i18n_export_get(request: Request) -> JSONResponse:
         return json_error(f"the stored memory is malformed: {exc}", 409, code="memory_invalid")
     if doc is None:
         return json_error(f"no translation memory exists for {tag}", 404, code="no_memory", language=tag)
+    try:
+        doc = await run_sync_to_completion(for_export, doc)
+    except OSError as exc:  # whose words an older dictionary holds is unknown: not handed out unchecked
+        return json_error(f"the memory could not be checked for names and amounts: {exc}", 503, code="memory_busy")
     return JSONResponse(doc, headers={"Content-Disposition": f'attachment; filename="ouroboros-i18n-{tag}.json"'})
 
 

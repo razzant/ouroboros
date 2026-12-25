@@ -39,8 +39,7 @@ def test_loop_execution_imports_from_capabilities():
     source = inspect.getsource(lte)
     assert "from ouroboros.tool_capabilities import" in source
     # Must NOT have local frozenset definitions for these sets
-    for name in ("READ_ONLY_PARALLEL_TOOLS", "STATEFUL_BROWSER_TOOLS",
-                 "_UNTRUNCATED_TOOL_RESULTS", "_UNTRUNCATED_REPO_READ_PATHS"):
+    for name in ("READ_ONLY_PARALLEL_TOOLS", "STATEFUL_BROWSER_TOOLS"):
         # Check there's no local `X = frozenset({` pattern
         pattern = rf'^{re.escape(name)}\s*[:=]\s*frozenset'
         assert not re.search(pattern, source, re.MULTILINE), (
@@ -52,18 +51,13 @@ def test_capabilities_sets_are_frozensets():
     """All exported sets must be frozensets (immutable)."""
     from ouroboros.tool_capabilities import (
         CORE_TOOL_NAMES, META_TOOL_NAMES, READ_ONLY_PARALLEL_TOOLS,
-        PARALLEL_SAFE_ENQUEUE_TOOLS,
-        STATEFUL_BROWSER_TOOLS, UNTRUNCATED_TOOL_RESULTS,
-        UNTRUNCATED_REPO_READ_PATHS,
+        STATEFUL_BROWSER_TOOLS,
     )
     for name, obj in [
         ("CORE_TOOL_NAMES", CORE_TOOL_NAMES),
         ("META_TOOL_NAMES", META_TOOL_NAMES),
         ("READ_ONLY_PARALLEL_TOOLS", READ_ONLY_PARALLEL_TOOLS),
-        ("PARALLEL_SAFE_ENQUEUE_TOOLS", PARALLEL_SAFE_ENQUEUE_TOOLS),
         ("STATEFUL_BROWSER_TOOLS", STATEFUL_BROWSER_TOOLS),
-        ("UNTRUNCATED_TOOL_RESULTS", UNTRUNCATED_TOOL_RESULTS),
-        ("UNTRUNCATED_REPO_READ_PATHS", UNTRUNCATED_REPO_READ_PATHS),
     ]:
         assert isinstance(obj, frozenset), f"{name} must be a frozenset"
 
@@ -273,15 +267,15 @@ def test_the_inert_class_is_its_closed_names_and_the_older_sets_keep_their_membe
     assert not any(name.startswith(("ext_", "mcp_")) for name in cap.INERT_READ_TOOLS), "extension and MCP calls run alone"
     effects = (cap.OBSERVE_WORLD_MUTATION_TOOLS | cap.FOREGROUND_MUTATIVE_TOOLS | cap.REVIEWED_MUTATIVE_TOOLS
                | cap.COMPLETION_RECEIPT_TOOLS | cap.OWNER_DELIVERY_TOOL_NAMES | cap.STATEFUL_BROWSER_TOOLS
-               | cap.OWN_FORM_TOOL_NAMES | cap.PARALLEL_SAFE_ENQUEUE_TOOLS)
+               | cap.OWN_FORM_TOOL_NAMES)
     assert not cap.INERT_READ_TOOLS & effects, cap.INERT_READ_TOOLS & effects
-    assert len(cap.READ_ONLY_PARALLEL_TOOLS) == 18 and cap.PARALLEL_SAFE_ENQUEUE_TOOLS == {"schedule_subagent"}
+    assert len(cap.READ_ONLY_PARALLEL_TOOLS) == 18
     assert cap.LEGACY_POOL_TOOLS == {  # history as frozen 21.11.2026, never the live sets above
         "inspect_harness", "inspect_subagent", "read_file", "list_files", "read_archive", "search_code", "query_code",
         "query_data", "recent_tasks", "web_search", "chat_history", "vcs_read", "service_status", "service_logs",
         "get_task_result", "list_projects", "memory_read", "search_ui_translations", "schedule_subagent"}
-    assert cap.PURE_READ_TOOLS - cap.READ_ONLY_PARALLEL_TOOLS == {
-        "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read"}
+    assert cap.PURE_READ_TOOLS == cap.READ_ONLY_PARALLEL_TOOLS | cap.INERT_READ_TOOLS | {
+        "inspect_route", "browse_page", "view_image", "github_read"}
 
 
 def test_every_inert_read_is_an_unchecked_silent_call_by_its_real_declarations(tmp_path):
@@ -584,10 +578,9 @@ def test_discovery_uses_ssot_not_registry_core_names():
     assert "tool_policy" in source, (
         "tool_discovery.py must import from tool_policy for SSOT-aware non-core listing"
     )
-    # Must NOT call _registry.list_non_core_tools() — that uses the registry's own set
-    assert "_registry.list_non_core_tools()" not in source, (
-        "tool_discovery.py must not call _registry.list_non_core_tools() — "
-        "that uses registry.py's local CORE_TOOL_NAMES, not the SSOT"
+    # Must NOT read the registry facade's historical CORE_TOOL_NAMES: it knows no pin and no Nano
+    assert "CORE_TOOL_NAMES" not in source, (
+        "tool_discovery.py must not read CORE_TOOL_NAMES: which schemas a task starts with is tool_policy's to say"
     )
 
 
@@ -606,8 +599,7 @@ def test_enable_tools_distinguishes_policy_hidden_from_missing(tmp_path):
             task_constraint=TaskConstraint(mode="local_readonly_subagent", allow_enable=False),
         )
     )
-    td.set_registry(registry)
-    out = td._enable_tools(registry._ctx, tools="write_file, definitely_not_a_tool")
+    out = td.enable_tools(registry, registry._ctx, "write_file, definitely_not_a_tool", None)
     assert "Hidden by policy" in out
     assert "write_file — hidden by the read-only subagent profile" in out
     assert "❌ Not found: definitely_not_a_tool" in out
@@ -627,8 +619,7 @@ def test_enable_tools_distinguishes_policy_hidden_from_missing(tmp_path):
             workspace_root=workspace, workspace_mode="external",
         )
     )
-    td.set_registry(ws_registry)
-    out = td._enable_tools(ws_registry._ctx, tools="commit_reviewed")
+    out = td.enable_tools(ws_registry, ws_registry._ctx, "commit_reviewed", None)
     assert "hidden by" not in out.lower()
     assert ws_registry.get_schema_by_name("commit_reviewed") is not None
 
@@ -742,10 +733,11 @@ def test_discovery_lists_the_callable_catalog_in_every_mode(mode):
 
     tmp = pathlib.Path(tempfile.mkdtemp())
     registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
-    td.set_registry(registry)
     ctx = ToolContext(repo_dir=tmp, drive_root=tmp, active_context_mode=mode)
     registry.set_context(ctx)
-    output = td._list_available_tools(ctx, namespace="builtin")
+    unbound = registry.execute_result("list_available_tools", {"namespace": "builtin"})
+    assert (unbound.status, unbound.code) == ("unavailable", "LEGACY_UNAVAILABLE")  # no loop bound this catalog
+    output = td.list_available_tools(registry, ctx, None, "builtin")
 
     names = [s["function"]["name"] for s in registry.schemas()]
     assert names
@@ -764,8 +756,8 @@ def test_burst_absorb_clause_states_the_prefix_write_cost():
     registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
     descriptions = {s["function"]["name"]: s["function"]["description"] for s in initial_tool_schemas(registry)}
     description = descriptions["schedule_subagent"]
-    assert "Same-round starts overlap" in description
-    assert "Either input risks a full cold prefix write" in description
+    assert "Helpers started in one round work at the same time" in description
+    assert "each may pay for its whole first request" in description
     assert "With mode=any_terminal it returns as soon as the FIRST child finishes" in descriptions["wait_tasks"]
 
 

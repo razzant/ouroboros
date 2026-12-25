@@ -67,7 +67,7 @@ META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolutio
 KWARG_CALLS = {"with_notice", "boot_outcome_notice"}
 NOTICE_PAIRS = {"phrase", "composed", "owed_notice_parts", "_hold_notice", "settings_change_notice", "lifecycle_progress_notice",
                 "routing_refusal_notice", "_restart_intake_refusal", "environment_review_notice", "boot_notice",
-                "restart_notice"}
+                "restart_notice", "nano_notice"}
 TEMPLATE_CARRIERS = {"notice": None, "fields": None, "notice_meta": None, "with_notice": None,
                      "phrase": 1, "command_line": 3, "ConversationRefusal": 1, "composed": None, "clause": 0}
 # A clause of a notice's lines (host_notice.clause) is checked like a composed part: a mark or a slot holding a
@@ -81,6 +81,10 @@ TEMPLATE_FRAGMENTS = {
         1, "Fixed input-limit or context-window clause; the measured limit is a slot."),
     ("ouroboros/agent_dispatch.py", "_context_capacity_terminal", "subject"): (
         1, "Closed opening for a start with or without the handbook or an input reference."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "counted"): (1, "Two fixed clauses of the spent allowance; its amounts are slots."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "limit"): (1, "Closed: its or a spending limit."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "outcome"): (1, "Closed: paused or pausing, the branch's own condition."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "then"): (1, "Closed: due or next check."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "book"): (1, "Fixed required-book suffix or empty."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "why"): (1, "Closed _LOW_START_WHY causes; model is a slot."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "why.replace('{model}', 'this route')"): (
@@ -212,7 +216,7 @@ PROGRESS_SITES = {
     "ouroboros/tools/plan_ask.py": (1, "plan ask progress line"),
     "ouroboros/tools/review_admission.py": (1, "review admission probe lines"),
     "ouroboros/tools/review_collection.py": (1, "review collection progress line"),
-    "ouroboros/tools/search.py": (4, "web search progress lines"),
+    "ouroboros/tools/search.py": (2, "the OpenAI stream's own search-started line and _search_progress, which carries every attempt, fallback and outcome line"),
     "ouroboros/tools/services.py": (1, "service advice progress line"),
     "ouroboros/tools/shell_outputs.py": (1, "output baseline warning line"),
     "ouroboros/tools/skill_publish.py": (2, "skill publish progress lines"),
@@ -1240,7 +1244,7 @@ HOST_ROW_CLASSES = {
     "historical_retirement_notice": ("runtime_state", 1),  # old reviewer sessions and minted registrations, once
     "host_progress": ("card_row", 2),  # a task's own host progress: merge receipts + the body's delegated-run feed (delegate_feed.publisher)
     "initialization_notice": ("not_started", 1),
-    "low_start_notice": ("runtime_state", 1),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B)
+    "low_start_notice": ("runtime_state", 2),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B); once per window's Nano (owner, 23.12)
     "managed_update_notice": ("runtime_state", 2),  # boot stash and repo-writer hold; a refused Resume answers its own door
     "model_capability_notice": ("runtime_state", 1),
     "owner_pause_notice": ("card_row", 1),

@@ -868,33 +868,33 @@ class SettingsDocumentUnknown(RuntimeError):
 
 
 def read_settings_json_strict(settings_path: Path, *, behind_writer: bool = False) -> dict | None:
-    """``read_settings_json_verified`` that tells absent from unknown: ``None`` only for a file that does not exist;
-    an unreadable, undecodable or non-object document (JSON ``null`` included) raises ``SettingsDocumentUnknown``
-    after the same single read behind the writer's lock. A pin keeps its typed ``SettingsIntegrityError``."""
+    """``read_settings_json_verified`` that tells absent from unknown: ``None`` only for a file that is proven not to
+    exist (a link whose volume is away exists); an unreadable, undecodable or non-object document (JSON ``null``
+    included) raises ``SettingsDocumentUnknown`` with its cause, after the same single read behind the writer's lock.
+    A pin keeps its typed ``SettingsIntegrityError``."""
+    from ouroboros.installation_stop import confirm_absent
+
     pinned = bool(expected_settings_sha256())
-    if pinned:
-        value = read_settings_json_verified(settings_path)  # under a pin an absent file is already typed
-    else:
-        try:
+    try:
+        if pinned:
+            value = read_settings_json_verified(settings_path)  # under a pin an absent file is already typed
+        else:
             with settings_path.open("rb") as handle:
-                raw = handle.read()
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            if behind_writer:
-                return _strict_behind_the_writer(settings_path)
-            raise SettingsDocumentUnknown("settings document is unreadable") from exc
+                value = json.loads(handle.read().decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("settings document is not an object")
+        return value
+    except FileNotFoundError as exc:
         try:
-            value = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if behind_writer:
-                return _strict_behind_the_writer(settings_path)
-            raise SettingsDocumentUnknown("settings document is not valid JSON") from exc
-    if not isinstance(value, dict):
+            confirm_absent(settings_path)
+            return None
+        except OSError:
+            raise SettingsDocumentUnknown("settings document is there and was not found") from exc
+    except (OSError, ValueError) as exc:
         if behind_writer and not pinned:
             return _strict_behind_the_writer(settings_path)
-        raise SettingsDocumentUnknown("settings document is not an object")
-    return value
+        raise SettingsDocumentUnknown("settings document is unreadable" if isinstance(exc, OSError) else str(exc) if type(
+            exc) is ValueError else "settings document is not valid JSON") from exc
 
 
 def _strict_behind_the_writer(settings_path: Path) -> dict | None:

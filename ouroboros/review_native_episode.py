@@ -51,6 +51,7 @@ from ouroboros._usage_response import usage_reply_unfinished, usage_reply_usabil
 from ouroboros.review_dispatch import bind_api_review_paid_stamp, invoke_late_review_paid_stamp
 from ouroboros.review_verdict_extraction import canonicalize_session_verdict
 from ouroboros.review_native_images import NativeReviewImages, staged_image_registry
+from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.triad_review import request_output_shape
 from ouroboros.delegate_custody_usage import observe_failed_review_send
 from ouroboros.usage_accounting import (
@@ -751,7 +752,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         chat = getattr(self.llm, "chat", None)
         if not callable(chat):
             raise ReviewRouteUnavailable(
-                "native tool-round episode needs a synchronous chat transport",
+                "native tool-round episode needs a client with an ordinary chat call",
                 code="api_chat_unavailable")
         deadline_at = str(getattr(request, "deadline_at", "") or "")
         max_tokens = int(request.max_tokens or slot.max_tokens)
@@ -1508,6 +1509,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             deadline_at=getattr(self.assignment.request, "deadline_at", "") or "",
             transport_timeout_sec=getattr(self.assignment.slot, "transport_timeout_sec", None),
             shape=request_output_shape(self.assignment.request),
+            parts=tuple(contract_parts(self.assignment.request, self.assignment.slot)),
+            severity_policy=(self.assignment.request.policy or {}).get("severity_policy"),
         )
         usage = dict(self._episode_usage)
         deltas: List[Dict[str, Any]] = list(self._episode_deltas)

@@ -4,6 +4,7 @@ import { compatibleEndpoint, connectionParts, isLocalFilesystemSource, namedConn
 import { PROVIDER_CARDS } from './settings_provider_cards.js';
 import { connectionRows } from './settings_connections.js';
 import { fetchJson } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { createScopedModelCatalog, readDraftCatalog } from './settings_catalog.js';
 
 const localIdentityKeys = ['LOCAL_MODEL_SOURCE', 'LOCAL_MODEL_FILENAME', 'LOCAL_MODEL_PORT'];
@@ -75,7 +76,7 @@ export function createOnboardingCatalog({ draftSettings, providerFields, support
         allowed: () => access !== null && access === identity(draftSettings()),
         readApi(url, init) {
             const query = new URLSearchParams(url.split('?')[1]);
-            if (!query.has('provider_id') || access !== identity(draftSettings())) throw new Error('The model source has changed.');
+            if (!query.has('provider_id') || access !== identity(draftSettings())) throw new Error(tx('The model source has changed.'));
             return fetchJson(`/api/onboarding/model-catalog?${query}`, { ...init, method: 'POST',
                 headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftSettings()) });
         },
@@ -122,7 +123,7 @@ export function bindCompatibleModelLoader(draftSettings, adopt) {
     button.addEventListener('click', async () => {
         const source = select.value;
         const name = source.split('@')[1] || '';
-        const row = name ? (draftSettings().OUROBOROS_CONNECTIONS || []).find((entry) => entry.kind === 'openai-compatible' && entry.name === name) : null;
+        const row = name ? connectionRows(draftSettings().OUROBOROS_CONNECTIONS).find((entry) => entry.kind === 'openai-compatible' && entry.name === name) : null;
         // The built-in source sends the one pair the draft reaches, naming whose key a kept one is.
         const { baseUrl, apiKey, apiKeySetting } = name ? { baseUrl: row?.base_url, apiKey: row?.api_key || '' }
             : compatibleEndpoint(draftSettings());
@@ -142,7 +143,7 @@ export function bindCompatibleModelLoader(draftSettings, adopt) {
                 ? `${models.length} model${models.length === 1 ? '' : 's'} listed for this server. Choose one in its role below.`
                 : 'No models listed. You can type a model ID below.';
         } catch (error) {
-            if (button.isConnected && select.value === source) status.textContent = `Could not load models: ${error.message}. You can type a model ID below.`;
+            if (button.isConnected && select.value === source) status.textContent = fmt('Could not load models: {error}. You can type a model ID below.', { error: error.message });
         } finally {
             if (button.isConnected) button.disabled = false;
         }

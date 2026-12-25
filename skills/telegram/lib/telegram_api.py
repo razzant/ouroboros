@@ -37,7 +37,7 @@ _NOT_MODIFIED_PREFIX = "bad request: message is not modified"
 # ordinary form goes. Denied access (401, 403) and flood control (429) say nothing about the form.
 _RICH_REFUSALS = frozenset({400, 404, 405, 413, 415, 422})
 # A failure before any request byte could reach Telegram: connecting, a proxy's refused tunnel, a pool wait.
-_UNSENT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+UNSENT_FAILURES = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
 
 
 def _too_large(limit: int) -> str:
@@ -812,8 +812,12 @@ class TelegramClient:
         return _TELEGRAM_TEXT_LIMIT - _u16len(self.origin_prefix("HTML"))
 
     async def media_caption(self, chat_id: int, caption: str) -> str:
-        """Reserve the origin in Telegram's 1024-unit caption; spill full text once before a format fallback."""
-        if self.origin_label and _u16len(self.origin_prefix("HTML") + markdown_to_telegram_html(caption)) > 1024:
+        """The caption its media carries. Telegram takes 1024 units of it as shown, its origin's line included: a longer
+        one goes whole as its own message first, once, ahead of any format fallback."""
+        text_first = _u16len(_telegram_html_to_plain(self.origin_prefix("HTML") + markdown_to_telegram_html(caption))) > 1024
+        if (journal := OUTBOUND_JOURNAL.get()) is not None:
+            text_first = journal.text_goes_first(chat_id, text_first)
+        if text_first:
             await self.send_message(chat_id, caption)
             return ""
         return caption
@@ -918,12 +922,12 @@ class TelegramClient:
                 return await client.post(f"{self.api_base}/{method_text}", data=data, files=files)
         except httpx.TimeoutException as exc:
             raise self._failed(TelegramTransportError(f"Telegram API timed out during {safe_method}.",
-                                                      unsent=isinstance(exc, _UNSENT_FAILURES),
+                                                      unsent=isinstance(exc, UNSENT_FAILURES),
                                                       cause=type(exc).__name__)) from None
         except httpx.HTTPError as exc:
             raise self._failed(TelegramTransportError(
                 f"Telegram API transport failed during {safe_method} ({type(exc).__name__}).",
-                unsent=isinstance(exc, _UNSENT_FAILURES), cause=type(exc).__name__,
+                unsent=isinstance(exc, UNSENT_FAILURES), cause=type(exc).__name__,
             )) from None
 
     async def raw_request(self, method: str, *, data: Optional[dict] = None, files: Optional[dict] = None,
@@ -1200,11 +1204,16 @@ class TelegramClient:
             return 0
 
     async def answer_callback_query(self, callback_query_id: str, *, text: str = "") -> None:
-        """Acknowledge a callback query from an inline button press."""
+        """Acknowledge a callback query from an inline button press. One Telegram holds too old for it (a press asked
+        again after a wait) costs its toast only, never what follows the press."""
         data: dict = {"callback_query_id": callback_query_id}
         if text:
             data["text"] = text
-        await self.call("answerCallbackQuery", data=data, timeout=10)
+        try:
+            await self.call("answerCallbackQuery", data=data, timeout=10)
+        except TelegramRequestRejected as exc:
+            if exc.status_code != 400:
+                raise
 
     async def download_photo(self, file_id: str) -> tuple[str, str]:
         file_path, content = await self._get_file_bytes(file_id)
@@ -1320,12 +1329,13 @@ _MENU_TEXTS_EN = {
         "• `/status` — Request live system status (if allowed)\n"
         "• `/panic` — Emergency stop for the bound owner, in every mode\n"
         "• `/help` — Show this friendly usage guide\n\n"
-        "In Ouroboros, open the Telegram skill's settings to choose a command mode.\n"
-        "• **strict** — allow only `/menu`, `/help`, `/language` and owner `/panic`\n"
-        "• **safe_commands** — allow status monitoring\n"
-        "• **full_access** — allow status + background loop start/stop"
+        "In Ouroboros, open the Telegram skill's settings to choose a command mode. "
+        "`/menu`, `/language`, `/help` and the owner's `/panic` work in every mode.\n"
+        "• **strict** — no other commands\n"
+        "• **safe_commands** — `/status` and `/bg status` too\n"
+        "• **full_access** — also `/bg on`, `/bg off`, `/evolve`, `/review` and `/restart`"
     ),
-    "slash_blocked_strict": "⛔ Slash commands are not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
+    "slash_blocked_strict": "⛔ This command is not allowed in strict mode. Use `/menu` to see available options, or change the mode in the Telegram skill's settings.",
     "slash_blocked_mode": "⛔ This command is not allowed in the current mode. Use `/menu` to see available options.",
     "not_authorized": "Not authorized",
     "updating_status": "Updating status metrics...",
@@ -1362,8 +1372,13 @@ _MENU_TEXTS_EN = {
     "cmd_review": "Run a self-review",
     "cmd_restart": "Restart the agent",
     "cmd_panic": "Emergency stop",
-    "panic_earlier": "An earlier Panic message was not executed again. Its previous outcome is unknown.",
+    "panic_earlier": "An earlier Panic did not stop this start; what became of it is unknown. To stop now, send /panic again.",
     "panic_unconfirmed": "Panic was not confirmed and will not be retried. Check Ouroboros on the host computer.",
+    "panic_waits": "Not stopped yet: Ouroboros has not taken this Panic. It is asked again every second, and you will see "
+                   "here when it has. If you can, stop Ouroboros on its computer.",
+    "panic_taken": "Ouroboros has taken this Panic and is stopping.",
+    "message_waits": "Ouroboros is not taking messages right now. What you sent waits here and goes in as soon as it can.",
+    "before_panic": "What you sent before this Panic may not have been done. If you still want it, send it again.",
     "finish_on_computer": "{label}: finish this on the computer running Ouroboros (Extensions › Skills › {skill}). "
                           "The sign-in returns to that computer, so a phone that cannot reach it cannot finish it.",
     "open_mcp_server": "{label}: on the computer running Ouroboros, open Extensions › MCP servers › {server}.",

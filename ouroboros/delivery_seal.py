@@ -144,7 +144,7 @@ def _end_task_acceptance_fence(ctx: Any, *, outcome: str, admission_locked: bool
 
         def owner_mail_pending() -> bool:
             return _owner_signal_pending(
-                getattr(ctx, "_acceptance_observation_incoming", None), getattr(ctx, "drive_root", None),
+                getattr(ctx, "_loop_incoming_messages", None), getattr(ctx, "drive_root", None),
                 str(getattr(ctx, "task_id", "") or ""), getattr(ctx, "_loop_mailbox_seen_ids", None),
                 getattr(ctx, "task_attempt", None) or 1, owner_authority_only=True,
             )
@@ -193,40 +193,32 @@ def _release_for_owner_followup(ctx: Any, llm_trace: Dict[str, Any], *, admissio
     return released
 
 
+def acknowledge_shown_words(ctx: Any, observation: Any) -> None:
+    """An answer accepted now has read my human's words up to the version its own request carried: ``observation``, frozen
+    before that request was sent (``loop_delivery.completion_observation``). The corpus as it stands at acceptance could
+    count words no request has carried yet. The host knows this; the model is never asked to repeat it. The kept answer
+    takes the mark too, for when it is the one chosen again; an answer that replaces it takes its own."""
+    shown = observation.get("owner_source_sha256") if isinstance(observation, dict) else ""
+    if shown:
+        ctx._acceptance_ack_source_sha256 = str(shown)
+        if (kept := getattr(ctx, "_delivery_candidate", None)) is not None:
+            kept.owner_source_sha256, kept.overtaken = str(shown), False
+
+
 def _owner_generation_changed(ctx: Any) -> bool:
-    """Whether the owner wrote since the retained answer's source: direct and queue-owned
-    generations, read without closing the seal."""
-    from ouroboros.loop_messages import owner_source_sha256, queue_inspection_unknown
+    """Whether my human's words moved since the version the retained answer has read. Words still unread are the drains'
+    and the seal's to find: the queue's fence is open only inside one ``seal_author_stop``."""
+    from ouroboros.loop_messages import owner_source_sha256
 
     known_source = (getattr(ctx, "_acceptance_ack_source_sha256", "")
                     or getattr(getattr(ctx, "_delivery_candidate", None), "owner_source_sha256", ""))
-    if known_source and known_source != owner_source_sha256(ctx):
-        return True
-    expected_owner = getattr(ctx, "_task_acceptance_owner_generation", None)
-    admission_agent = getattr(ctx, "owner_message_admission_agent", None)
-    if (
-        expected_owner is not None
-        and admission_agent is not None
-        and int(getattr(admission_agent, "_owner_message_generation", 0) or 0)
-        != int(expected_owner)
-    ):
-        return True
-    expected_queue = getattr(ctx, "_task_acceptance_fence_generation", None)
-    token = getattr(ctx, "_task_acceptance_fence_token", None)
-    inspect = getattr(ctx, "inspect_acceptance_fence", None)
-    if expected_queue is None or token is None or not callable(inspect):
-        return False
-    try:
-        state = inspect(token=str(token))
-        return bool(
-            isinstance(state, dict)
-            and int(state.get("owner_message_generation") or 0) != int(expected_queue)
-        )
-    except Exception as exc:
-        # Unknown queue state is not evidence that a new message arrived; the
-        # inspection failure is disclosed by the shared stamp.
-        queue_inspection_unknown(ctx, exc)
-        return False
+    return bool(known_source) and known_source != owner_source_sha256(ctx)
+
+
+def words_overtook(ctx: Any, answer: Any) -> bool:
+    """Whether words for this work arrived that its kept ``answer`` has not read. My human's own move the hash; a row
+    carried to a helper and files decided move none, so the drain that showed them marks the answer."""
+    return answer.overtaken or _owner_generation_changed(ctx)
 
 
 def seal_author_stop(ctx: Any, task_id: str, llm_trace: Dict[str, Any]) -> bool:

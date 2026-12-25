@@ -63,6 +63,7 @@ class InstalledSkill(TypedDict, total=False):
     live_loaded: bool
     live_reason: str
     retained_companions: Dict[str, str]  # registered names awaiting confirmed exit, with supervisor reasons
+    left_running: Dict[str, str]  # PID to program: what a companion had set apart from itself and its stop left running
     process: str  # "", server or worker
     server_reconcile: str
     health_regressed: bool
@@ -443,7 +444,8 @@ class ClawHubPreviewResponse(TypedDict):
 
 class MarketplaceInstallRequest(TypedDict):
     """``POST /api/marketplace/clawhub/install``. Installing reviews the skill unless ``auto_review``
-    is false; an existing skill is replaced only with ``overwrite``."""
+    is false; an existing skill is replaced only with ``overwrite``. ``slug`` is ``<author>/<name>``; a name alone
+    is enough while one author publishes it, else 409 names them."""
 
     slug: str
     version: NotRequired[str]
@@ -452,9 +454,11 @@ class MarketplaceInstallRequest(TypedDict):
 
 
 class MarketplaceUpdateRequest(TypedDict, total=False):
-    """``POST /api/marketplace/clawhub/update/{name}``."""
+    """``POST /api/marketplace/clawhub/update/{name}``. ``author`` is whose skill a copy follows from now on, when its
+    record names none."""
 
     version: str
+    author: str
 
 
 class MarketplaceInstallResponse(TypedDict, total=False):
@@ -464,6 +468,7 @@ class MarketplaceInstallResponse(TypedDict, total=False):
     ok: Required[bool]
     sanitized_name: str
     error: Optional[str]
+    code: str  # of a refusal: author_needed, another_author, name_taken, ...
     target_dir: str
     summary: Optional[MarketplaceSkillSummary]
     archive: Dict[str, Any]  # {sha256, size_bytes, version}
@@ -1374,6 +1379,7 @@ class CostBreakdownResponse(TypedDict, total=False):
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
     route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
+    route_preferences_error: str  # they exist and cannot be read, so nothing is sent through OpenRouter: what to do
 
 
 class CostProjectDaysResponse(TypedDict):
@@ -1397,6 +1403,7 @@ class CostBreakdownUnavailableResponse(TypedDict):
     error: str  # "Physical-attempt accounting unavailable"
     accounting: CostAccountingUnavailable
     route_preferences: NotRequired[List[Dict[str, Any]]]
+    route_preferences_error: NotRequired[str]
     project_days: NotRequired[ProjectDaysUnavailable]
 
 

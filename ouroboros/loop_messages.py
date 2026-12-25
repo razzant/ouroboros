@@ -12,8 +12,6 @@ from ouroboros.config import runtime_setting
 import copy
 import hashlib
 import logging
-from contextlib import nullcontext
-from dataclasses import dataclass, field
 import json
 import pathlib
 import queue
@@ -21,7 +19,6 @@ import time
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros.llm import LLMClient
-from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
 from ouroboros.llm_observability import emit_main_live_log
 from ouroboros.utils import sanitize_tool_result_for_log
@@ -29,15 +26,6 @@ from ouroboros.utils import sanitize_tool_result_for_log
 
 log = logging.getLogger("ouroboros.loop")
 
-# Closed set of typed source-acknowledgement refusals (never model prose).
-ACK_OWNER_INPUT_UNREAD = "owner_input_unread"
-ACK_SOURCE_NOT_OBSERVED = "source_not_observed"
-ACK_OWNER_SOURCE_CHANGED = "owner_source_changed"
-ACK_QUEUE_GENERATION_CHANGED = "queue_generation_changed"
-# Not a refusal: a queue fact could not be read, so only known facts were compared.
-ACK_QUEUE_STATE_UNKNOWN = "queue_state_unknown"
-# The four facts a source selector renders and an acknowledgement compares.
-OBSERVATION_FACTS = ("owner_source_sha256", "owner_generation", "fence_token", "queue_generation")
 
 
 def _loop():
@@ -425,7 +413,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 _loop()._record_owner_directive(
                     ctx, source=str(row["source"]), content=row.get("content"), words=row.get("words"),
                     msg_id=str(row.get("msg_id") or ""),
-                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "basis", "cited", "pressed") if row.get(key)}, **accepted_answer_stamp(row, retained=True),
+                    origin={**{key: row[key] for key in (*ROW_IDS[1:], *SCHEDULE_ITEM_IDS, COPY_EVENT, COPY_WORDS, "ts", "received", "sent_at", "edited_at", "basis", "cited", "pressed") if row.get(key)}, **accepted_answer_stamp(row, retained=True),
                             **({"mail_kind": mail_kind} if mail_kind else {}),
                             **({"delivered": delivered} if (delivered := verified_delivery(row)) else {})},
                     reply_to=row.get("reply_to") if isinstance(row.get("reply_to"), dict) else None, carried=True,
@@ -561,49 +549,6 @@ def work_reply_finish_hold(tools: Any, messages: List[Dict[str, Any]], content: 
     return True
 
 
-def queue_inspection_unknown(ctx: Any, exc: BaseException) -> Dict[str, Any]:
-    """The one typed stamp for a queue inspection that could not be read.
-
-    Unknown queue state is not evidence that a new message arrived; the stamp is
-    disclosed on the execution trace and returned for the caller's own record.
-    """
-    mark = {"status": "unknown", "reason": "queue_inspection_failed", "error_type": type(exc).__name__}
-    trace = getattr(ctx, "_execution_trace", None)
-    if isinstance(trace, dict):
-        trace.setdefault("review_decision", {})["admission_inspection"] = mark
-    return mark
-
-
-def _acceptance_observation_state(ctx: Any) -> Dict[str, Any]:
-    """Current ingress facts; the queue still owns the final compare-and-seal.
-
-    The local facts are always computed. An inspect failure is caught HERE:
-    ``queue_generation`` stays ``None`` and the state carries the non-rendered
-    ``admission_inspection`` mark (the ``tool_count`` convention — it never
-    changes the rendered selector row's bytes).
-    """
-    agent = getattr(ctx, "owner_message_admission_agent", None)
-    token = getattr(ctx, "_task_acceptance_fence_token", None)
-    inspect = getattr(ctx, "inspect_acceptance_fence", None)
-    state: Any = {}
-    unknown = None
-    if token is not None and callable(inspect):
-        try:
-            state = inspect(token=str(token))
-        except Exception as exc:
-            unknown = queue_inspection_unknown(ctx, exc)
-    facts = {
-        "owner_source_sha256": owner_source_sha256(ctx),
-        "owner_row_count": len(getattr(ctx, "_owner_directives", None) or ()),  # private: distinguish dialogue from a fence change
-        "owner_generation": int(getattr(agent, "_owner_message_generation", 0) or 0) if agent else None,
-        "fence_token": token,
-        "queue_generation": int(state.get("owner_message_generation") or 0) if isinstance(state, dict) and state else None,
-    }
-    if unknown is not None:
-        facts["admission_inspection"] = unknown
-    return facts
-
-
 def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     """Typed kinds of drained mailbox entries carrying owner authority (excluding passive carriage, context-only task
     mail, and note-only ``tell_task`` relays — matching the ordinary drain's owner-corpus boundary)."""
@@ -620,238 +565,52 @@ def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     return kinds
 
 
-def _pending_owner_input(ctx: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
-    """Unread owner-authority input as ``(direct kinds, entries)``, one peek over a COPY of the seen-set.
-
-    The entries are exactly the ones ``owner_authority_kinds`` counts (the round top performs the real drain),
-    so a caller can ask what they carry without a second read of the mailbox.
-    """
+def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
+    """Unread owner-authority input an answer accepted now has not read (``ids``: the entries' ids instead of their
+    kinds): a peek over a COPY of the seen-set (the round top performs the real drain)."""
     from ouroboros.owner_mailbox import drain_owner_entries
 
-    incoming = getattr(ctx, "_acceptance_observation_incoming", None)
+    incoming = getattr(ctx, "_loop_incoming_messages", None)
     direct = ["direct_incoming"] if incoming is not None and not incoming.empty() else []
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if drive_root is None or not task_id:
-        return direct, []
+        return direct
     entries = [entry for entry in drain_owner_entries(
         pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
         getattr(ctx, "task_attempt", None) or 1) if owner_authority_kinds([entry])]
-    return direct, entries
-
-
-def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
-    """Unread owner-authority input a source acknowledgement must not hide (``ids``: the entries' ids instead of their
-    kinds): a peek over a COPY of the seen-set (the round top performs the real drain)."""
-    direct, entries = _pending_owner_input(ctx)
     return direct + ([str(entry.get("msg_id") or "") for entry in entries] if ids
                      else owner_authority_kinds(entries))
-
-
-def _pending_quiz_comment(entry: Dict[str, Any]) -> bool:
-    """A typed comment in an answered quiz; neither the asking task's label nor a secret-form outcome."""
-    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER
-    from ouroboros.owner_quiz import secret_outcome_block
-
-    if entry.get("kind") != KIND_QUIZ_ANSWER or secret_outcome_block(entry) is not None:
-        return False
-    delivery = entry.get("quiz_delivery")
-    block = delivery.get("answer_snapshot") if isinstance(delivery, dict) else None
-    return isinstance(block, dict) and isinstance(block.get("comment"), str) and bool(block["comment"].strip())
-
-
-def capture_acceptance_observation(
-    ctx: Any, llm_trace: Dict[str, Any], incoming_messages: Any = None,
-) -> Dict[str, Any]:
-    """Call after ingress drain, immediately before Main sees the current turn.
-
-    No source is acknowledged here. A later Main decision must name these exact
-    retained bytes; arrivals during the model call remain unread ingress and
-    yield ``{}``. An unknown queue state yields the full local observation: a
-    good observation is never clobbered by a failed re-capture.
-    """
-    from ouroboros.loop_transport import _owner_signal_pending
-
-    lock = getattr(ctx, "owner_message_admission_lock", None)
-    with lock if lock is not None else nullcontext():
-        observation: Dict[str, Any] = {}
-        if not _owner_signal_pending(
-            incoming_messages, getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or ""),
-            getattr(ctx, "_loop_mailbox_seen_ids", None), getattr(ctx, "task_attempt", None) or 1,
-            owner_authority_only=True,
-        ):
-            observation = _acceptance_observation_state(ctx)
-            observation["tool_count"] = len(llm_trace.get("tool_calls") or [])
-        ctx._acceptance_observation = observation
-        ctx._acceptance_observation_incoming = incoming_messages
-        return dict(observation)
-
-
-@dataclass(frozen=True)
-class AcceptanceAck:
-    """Typed outcome of one owner-source acknowledgement; truthy iff ``ok``.
-
-    ``cause`` is one of the closed ``ACK_*`` refusals (empty when ok); ``unknown``
-    is ``ACK_QUEUE_STATE_UNKNOWN`` when a queue fact could not be read (never a
-    refusal); ``facts`` carries the observed and current facts and, for a
-    refusal, what differed.
-    """
-
-    ok: bool
-    cause: str = ""
-    unknown: str = ""
-    facts: Dict[str, Any] = field(default_factory=dict)
-
-    def __bool__(self) -> bool:
-        return self.ok
-
-
-def _observation_facts(observation: Any) -> Dict[str, Any]:
-    observation = observation if isinstance(observation, dict) else {}
-    return {key: observation.get(key) for key in OBSERVATION_FACTS}
-
-
-def _record_acceptance_source_ack(ctx: Any, ack: AcceptanceAck, *, observed: Any, current: Any) -> AcceptanceAck:
-    """One durable worker-side row per acknowledgement, independent of supervisor lag."""
-    from ouroboros import task_pacing
-    from ouroboros.utils import append_jsonl, utc_now_iso
-
-    marks = [row.get("admission_inspection") for row in (observed, current)
-             if isinstance(row, dict) and isinstance(row.get("admission_inspection"), dict)]
-    meta = getattr(ctx, "_current_llm_call_meta", None)
-    row = {
-        "ts": utc_now_iso(), "type": "acceptance_source_ack",
-        "task_id": str(getattr(ctx, "task_id", "") or ""),
-        "round": meta.get("round") if isinstance(meta, dict) else None,
-        "ok": ack.ok, "cause": ack.cause, "unknown": ack.unknown,
-        "error_type": str(marks[0].get("error_type") or "") if marks else "",
-        "observed": _observation_facts(observed), "current": _observation_facts(current),
-        "pending_kinds": list(ack.facts.get("pending_kinds") or []),
-        "pending_quiz_comment": bool(ack.facts.get("pending_quiz_comment")),
-    }
-    try:
-        append_jsonl(task_pacing.acceptance_timing_events_path(ctx), row)
-    except Exception:
-        log.warning("acceptance_source_ack row could not be written for %s", row["task_id"], exc_info=True)
-    ctx._acceptance_source_ack = ack
-    return ack
-
-
-@timed_phase("source_ack")
-def acknowledge_acceptance_observation(ctx: Any, source_sha256: str) -> AcceptanceAck:
-    """Advance only consumed ingress, never criteria or the review verdict.
-
-    A pre-check over KNOWN facts: an unknown queue state is disclosed, never read
-    as a change, and the fence generation advances only from a known value — the
-    queue's compare-and-seal at ``end`` stays the single fail-closed authority.
-    """
-    observed = getattr(ctx, "_acceptance_observation", None)
-    observed = observed if isinstance(observed, dict) else {}
-    facts: Dict[str, Any] = {"named": source_sha256, "observed": _observation_facts(observed)}
-
-    def refuse(cause: str, **detail: Any) -> AcceptanceAck:
-        return AcceptanceAck(False, cause, "", {**facts, **detail})
-
-    if observed.get("owner_source_sha256") != source_sha256:
-        ack = refuse(ACK_SOURCE_NOT_OBSERVED, latest_observed_sha256=str(observed.get("owner_source_sha256") or ""))
-        return _record_acceptance_source_ack(ctx, ack, observed=observed, current=None)
-    direct, pending_entries = _pending_owner_input(ctx)
-    if direct or pending_entries:
-        pending = direct + owner_authority_kinds(pending_entries)
-        return _record_acceptance_source_ack(
-            ctx, refuse(ACK_OWNER_INPUT_UNREAD, pending_kinds=pending,
-                        pending_quiz_comment=any(map(_pending_quiz_comment, pending_entries))),
-            observed=observed, current=None)
-    current = _acceptance_observation_state(ctx)
-    facts["current"] = _observation_facts(current)
-    unknown = ACK_QUEUE_STATE_UNKNOWN if any(
-        isinstance(row.get("admission_inspection"), dict) for row in (observed, current)) else ""
-
-    def known_differ(key: str) -> bool:
-        return current[key] is not None and observed.get(key) is not None and current[key] != observed.get(key)
-
-    if current["owner_source_sha256"] != observed["owner_source_sha256"] or known_differ("owner_generation"):
-        ack = refuse(ACK_OWNER_SOURCE_CHANGED)
-    elif current["fence_token"] != observed.get("fence_token") or known_differ("queue_generation"):
-        ack = refuse(ACK_QUEUE_GENERATION_CHANGED)
-    else:
-        ctx._acceptance_ack_source_sha256 = source_sha256
-        ctx._task_acceptance_owner_generation = current["owner_generation"]
-        if current["queue_generation"] is not None:
-            ctx._task_acceptance_fence_generation = current["queue_generation"]
-        ack = AcceptanceAck(True, "", unknown, facts)
-    return _record_acceptance_source_ack(ctx, ack, observed=observed, current=current)
-
-
-def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
-    """Fresh exact-source selector for Main, not another semantic classifier."""
-    if not observation:
-        return ""
-    candidate = getattr(ctx, "_delivery_candidate", None)
-    retained = (
-        "The retained complete answer remains available. " if candidate is not None
-        else "When selecting a completion, use this source selector. "
-    )
-    # ``tool_count`` stays on the stored observation (delivery bounds material
-    # tool indices with it) but changes every round, and the unknown-queue mark
-    # is a host fact; rendering either would rewrite this message's bytes and
-    # break prompt caches that reuse only a byte-prefix of the previous request
-    # (issue #906).
-    facts = {key: value for key, value in observation.items() if key in OBSERVATION_FACTS}
-    offer = getattr(ctx, "_completion_offered", None) or {}
-    draft_hash = offer.get("answer_sha256")
-    return (
-        "[ACCEPTANCE_SUBJECT_OBSERVATION]\n"
-        + json.dumps(facts, ensure_ascii=False, sort_keys=True)
-        + "\n" + retained + "In your ordinary decision, "
-        "use acceptance_subject.owner_source_sha256 above to acknowledge this exact source. "
-        "Keep effective_criteria/material_tool_indices when the subject is unchanged; "
-        "supply complete effective_criteria or exact material_tool_indices when it changed, "
-        "even if the answer text is unchanged. New read-only observations can matter. "
-        "Raw owner messages stay evidence; their count is not a change in requirements. "
-        "While a review is running, answer status questions through send_user_message "
-        "and keep the retained deliverable; a short progress reply is not its replacement. "
-        "This observation supersedes an earlier source selector, not the owner's words."
-        + (f" Read the new input before choosing the unselected draft answer_sha256={draft_hash}. "
-           "To keep it, use that hash and set acceptance_subject.owner_source_sha256 to the owner_source_sha256 "
-           "shown above, even if the same hash is also shown as retained. Or give a complete revised answer."
-           if draft_hash else "")
-    )
-
-
-def prepare_acceptance_observation(ctx: Any, trace: dict, incoming: Any, messages: list) -> None:
-    """Capture the owner-source facts every round; while delivery control asks Main to select a
-    completion, or one-shot facts returned its answer (it may still select one), append them when they
-    changed (earlier rows stay for prefix caching)."""
-    from ouroboros.delivery_facts import noted
-
-    observed = capture_acceptance_observation(ctx, trace, incoming)
-    if not (getattr(ctx, "_delivery_control_required", False) or getattr(ctx, "_completion_offered", None)
-            or noted(getattr(ctx, "_delivery_candidate", None))):
-        return
-    note = acceptance_observation_prompt(ctx, observed)
-    if not note:
-        return
-    latest = next((row for row in reversed(messages) if row.get("acceptance_observation")), None)
-    if isinstance(latest, dict) and latest.get("content") == note:
-        return  # the transcript already ends its observation history with these exact facts
-    messages.append({"role": "user", "content": note, "acceptance_observation": True})
 
 
 def _latch_final_answer_marker(llm_trace: Dict[str, Any], content: str | None) -> None:
     """Anytime capture of an explicit FINAL ANSWER marker; marker-only, never mined prose. The
     tool-call count stamp keeps the stale-answer invariant: later grounding invalidates this
-    fallback unless the model emits a newer marker."""
+    fallback unless the model emits a newer marker. New words for the work void it where they are read."""
     from ouroboros.outcomes import FINAL_ANSWER_MARKER, extract_final_answer
 
     text = content or ""
     answer = extract_final_answer(text)
-    if not answer:
-        if any(line.strip().startswith(FINAL_ANSWER_MARKER) for line in text.splitlines()):
-            llm_trace.pop("best_valid_final_answer", None)
-            llm_trace.pop("best_valid_final_answer_tools", None)
-        return
-    llm_trace["best_valid_final_answer"] = answer
-    llm_trace["best_valid_final_answer_tools"] = len(llm_trace.get("tool_calls") or [])
+    if answer:
+        llm_trace["best_valid_final_answer"] = answer
+        llm_trace["best_valid_final_answer_tools"] = len(llm_trace.get("tool_calls") or [])
+    elif any(line.strip().startswith(FINAL_ANSWER_MARKER) for line in text.splitlines()):
+        void_final_answer_latch(llm_trace)
+
+
+def void_final_answer_latch(llm_trace: Any) -> None:
+    """The latched FINAL ANSWER no longer answers this work: every reader finds none."""
+    for key in ("best_valid_final_answer", "best_valid_final_answer_tools") if isinstance(llm_trace, dict) else ():
+        llm_trace.pop(key, None)
+
+
+def void_unread_answers(ctx: Any) -> None:
+    """A drain showed new words for this work, or my human's files decided now: neither its recovered draft, its latched
+    FINAL ANSWER nor its kept answer has read them. The next prose without the line may be reminded of it again, and a
+    choice to finish over a running review was made for the older answer alone."""
+    ctx._recovered_tool_draft, ctx._final_marker_nudged, ctx._acceptance_pending_review_choice = None, False, ""
+    void_final_answer_latch(getattr(ctx, "_execution_trace", None))
+    if (kept := getattr(ctx, "_delivery_candidate", None)) is not None:
+        kept.overtaken = True
 
 
 def _visible_round_text(content: Any, *, strip: bool = True) -> str:
@@ -1562,9 +1321,9 @@ def seal_refused_retry(ctx: Any, disposition: Any) -> None:
     from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
     from ouroboros.context_budget import REFUSED_RETRY_ROOM_TOKENS
     from ouroboros.transcript_prefix import ATTEMPT_PREFIX_KEY
-
+    from ouroboros.window_learning import NANO_STEP_KEY
     usage, measurement = ctx.accumulated_usage, getattr(disposition, "measurement", None)
-    if usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx:
+    if usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx and NANO_STEP_KEY not in usage:  # its last step is such a retry too
         return
     end, refusal = _unsent_facts_row(ctx.messages, usage, ctx.round_idx), size_refusal(usage, ctx.round_idx) or {}
     own = refusal.get("route_fp") and refusal["route_fp"] == getattr(measurement, "route_fp", None)

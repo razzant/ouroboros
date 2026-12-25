@@ -1,5 +1,6 @@
 """Unit tests for the context_layout doc-layout SSOT (low/max)."""
 
+import re
 from pathlib import Path
 
 from ouroboros import context_layout as cl
@@ -116,49 +117,43 @@ def test_the_real_architecture_book_navigation_exposes_all_h4_groups():
     book = load_reference_book(repo, "architecture")
     m = cl.book_navigation(book)
 
-    assert "## 6.1 Agent Core — Loop, Tools & Safety (navigation map)" in m
-    assert "Source: `docs/architecture/06-1-loop-tools-and-safety.md`" in m
-    assert "Source: `docs/architecture/06-5-planning-memory-and-skills.md`" in m
-    assert "Source: `docs/architecture/06-6-context-fitting-and-caching.md`" in m
-    # A composed-book offset is never a locator; the read instruction is stated
-    # once, over the physical Source paths.
-    assert 'read_file(root="system_repo", path=...)' in m
+    # A composed-book offset is never a locator: each chapter stands with its physical path.
+    assert "6.1 Agent Core — Loop, Tools & Safety: docs/architecture/06-1-loop-tools-and-safety.md\n" in m
+    for name in ("06-13-my-own-life", "06-5-planning-memory-and-skills", "06-6-context-fitting-and-caching"):
+        assert f": docs/architecture/{name}.md\n" in m
     assert m.count("Full text is NOT inlined") == 0
 
-    tool_children = (
+    core_sections = (
         "Web access mechanisms (three distinct paths — do not conflate)",
         "Vision and local image evidence",
         "Background consciousness and Evolution",
     )
-    planning_children = (
+    planning_sections = (
         "Plan construction and review",
         "Deep self-review",
         "Post-task work",
-        "Durable memory and project focus",
     )
-    context_children = ("Context fitting, retry, and compaction", "Prompt caching")
-    for title in (*tool_children, *planning_children, *context_children):
-        assert f"    - {title} — lines " in m, title
+    context_sections = ("What stands in view at a start", "Prompt caching", "The memory view")
 
-    def _range(indent: str, title: str) -> tuple[int, int]:
-        prefix = f"{indent}- {title} — lines "
-        row = next(line for line in m.splitlines() if line.startswith(prefix))
-        start, end = row.removeprefix(prefix).split("-", 1)
-        return int(start), int(end)
+    def _range(title: str) -> tuple[int, int]:
+        row = re.search(rf"(?m)^(\d+)-(\d+) {re.escape(title)}$", m)
+        assert row, title
+        return int(row[1]), int(row[2])
 
+    assert all(_range(title) for title in (*core_sections, *planning_sections, *context_sections))
     for parent_title, children in (
-        ("Tool capability and execution", tool_children),
-        ("Planning, deep review, post-task work, memory", planning_children),
+        ("The three context modes", ("Temporary Low", "The two kinds of Nano")),
+        ("MCP and browser-facing external tools", ("MCP servers", "My own browser")),
     ):
-        parent_start, parent_end = _range("  ", parent_title)
-        child_ranges = [_range("    ", title) for title in children]
+        parent_start, parent_end = _range(parent_title)
+        child_ranges = [_range(title) for title in children]
         assert all(parent_start < start <= end <= parent_end for start, end in child_ranges)
         assert parent_end == child_ranges[-1][1]
 
     # Those ranges address the chapter file, so they resolve there and nowhere
     # else: the entrypoint has one section and cannot answer for them.
     chapter = next(c for c in book.chapters if c.source_path.endswith("06-1-loop-tools-and-safety.md"))
-    start, end = _range("  ", "Tool capability and execution")
+    start, end = _range("Tool capability and execution")
     lines = chapter.text.split("\n")
     assert lines[start - 1].startswith("### Tool capability and execution")
     assert end <= len(lines)
@@ -175,20 +170,59 @@ def test_a_packet_index_says_the_reference_atlas_is_not_there_in_one_line():
                                  b"- [Core](architecture/01-core.md)\n- [The web](architecture/02-web.md)\n\n"
                                  b"## Reference Atlas\n\n- [DESIGN.md](DESIGN.md) \xe2\x80\x94 how the screens look.\n\n"
                                  b"## See also\n\nA closing word.\n"),
-        "docs/architecture/01-core.md": b"# Core\n\nWhat the core gives me.\n\n### Loop\n\nA.\n",
-        "docs/architecture/02-web.md": b"# Web\n\nWhat the web gives me.\n\n## Pages\n\nC.\n",
+        "docs/architecture/01-core.md": b"# Core\n\nWhat the core gives me.\n\n### Loop\n\nA.\n\n#### Rounds\n\nB.\n\n### Stop\n\nC.\n",
+        "docs/architecture/02-web.md": b"# Web\n\nWhat the web gives me.\n",
     }
     book = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
-    packet = cl.book_navigation(book, instructions=False)
+    packet = cl.book_navigation(book, instructions=False, lines_of=())
+    # a change's packet: a chapter this reader can neither open nor ask for is one line
+    assert packet.endswith("\nCore: 01-core.md\nWeb (listed as The web): 02-web.md")
+    # a chapter the change touches keeps its introduction and its ranges, which place a hunk; so does every chapter in
+    # a plan's packet, whose participant asks the author for the lines he lacks
+    core = "Core: 01-core.md\nWhat the core gives me.\n5-12 Loop\n9-12 Rounds\n13-15 Stop\nWeb (listed as The web): 02-web.md"
+    assert cl.book_navigation(book, instructions=False, lines_of=["docs/architecture/01-core.md"]).endswith(core)
+    whole = f"{core}\nWhat the web gives me.\n1-3 (no headings)"  # a chapter without headings says how long it is
+    assert cl.book_navigation(book, instructions=False).endswith(whole)
     assert packet.startswith("# Body\n\nThe map; the Reference Atlas below lists the rest.\n\n## Chapters\n\n"
                              f"{cl.PACKET_ATLAS}\n## See also\n\nA closing word.\n")
     assert "DESIGN.md" not in packet and packet.count(cl.PACKET_ATLAS) == 1
-    with_tools = cl.book_navigation(book)
+    with_tools = cl.book_navigation(book)  # the same index with every range, whole paths and the Atlas: it can open them
+    paths = {"01-core.md": "docs/architecture/01-core.md", "02-web.md": "docs/architecture/02-web.md"}
+    assert with_tools.endswith(f"\n\n{cl.CHAPTER_FILES}\n" + re.sub("|".join(paths), lambda name: paths[name[0]], whole))
     assert "how the screens look." in with_tools and cl.PACKET_ATLAS not in with_tools
     del files["docs/ARCHITECTURE.md"]  # a book without an Atlas gains no such line
     files["docs/ARCHITECTURE.md"] = b"# Body\n\nThe map.\n\n## Chapters\n\n- [Core](architecture/01-core.md)\n- [The web](architecture/02-web.md)\n"
     plain = load_reference_book(Path("unused"), "architecture", lambda path: files[path])
     assert cl.PACKET_ATLAS not in cl.book_navigation(plain, instructions=False)
+
+
+def test_a_change_packet_keeps_the_index_of_the_chapter_it_touches_and_only_names_the_rest():
+    """The real books through the reviewer's own caller; the touched paths may come as an iterator."""
+    from ouroboros.tools.governance_context import governance_context
+
+    touched = "docs/architecture/06-4-self-change-and-review.md"
+    index = governance_context(Path(__file__).resolve().parents[1], surface="triad", touched_paths=iter([touched]),
+                               usable_window_tokens=0, delivery="packet").navigation.split(cl.PACKET_CHANGE_INDEX, 1)[1]
+    assert re.search(r"(?m)^\d+-\d+ Subject operation$", index)
+    [named] = re.findall(r"(?m)^9\. .*: 09-shutdown-and-process-cleanup\.md\n.*$", index)
+    assert "Process custody" not in index and named.split("\n")[1].startswith("10. ")  # the next chapter follows at once
+
+
+def test_the_words_of_the_index_bind_only_the_reviews_that_read_it(monkeypatch):
+    """A result's packet carries no index of the books, so an edit of the index's words must not make a paid result
+    review unknown; the reviews of a change and of a skill, which read them, are asked anew."""
+    from ouroboros.tools import governance_context as gov
+    from ouroboros.tools.review_result import RESULT_LAYER
+
+    def material():
+        return {layer: gov.navigation_material(layer, gov.PACKET_DELIVERY) for layer in (gov.BODY_LAYER, gov.SKILL_LAYER, RESULT_LAYER)}
+
+    before = material()
+    assert before[RESULT_LAYER][-3:] == [cl.PACKET_INDEX, cl.PACKET_CHAPTER_DIR.format(folder="⟨folder⟩"), cl.PACKET_ATLAS]
+    monkeypatch.setattr(cl, "PACKET_CHANGE_INDEX", "Another legend.")
+    after = material()
+    assert after[RESULT_LAYER] == before[RESULT_LAYER]
+    assert all(after[layer] != before[layer] for layer in (gov.BODY_LAYER, gov.SKILL_LAYER))
 
 
 def test_a_legacy_revision_navigates_as_the_single_source_it_is():
@@ -234,9 +268,9 @@ def test_reference_doc_sections_carry_one_body_map_and_the_handbook_only_when_re
 
 
 def test_a_packet_index_states_its_notation_once_and_keeps_an_annotated_chapter_list():
-    """A tool-less packet's index of the real books states PACKET_INDEX once (the governance navigation adds it) and
-    no per-heading "lines" wording; a book whose Chapters list carries prose beside a link keeps the overview form,
-    which keeps that prose."""
+    """The index of the real books, for a packet and for a seat with tools, states PACKET_INDEX once (the governance
+    navigation adds it) and no per-heading "lines" wording; a book whose Chapters list carries prose beside a link keeps
+    the overview form, which keeps that prose."""
     import dataclasses
     import pathlib
 
@@ -251,7 +285,8 @@ def test_a_packet_index_states_its_notation_once_and_keeps_an_annotated_chapter_
     assert packet.navigation.count(PACKET_INDEX) == 1 and " — lines " not in packet.navigation.split(PACKET_INDEX)[1]
     retrieving = governance_context(root, surface="triad", touched_paths=["web/modules/chat.js"],
                                     usable_window_tokens=200_000, delivery="retrieving", checklist_section_text="x")
-    assert PACKET_INDEX not in retrieving.navigation and " — lines " in retrieving.navigation
+    assert retrieving.navigation.count(PACKET_INDEX) == 1 and " — lines " not in book_navigation(load_reference_book(root, "architecture"))
+    assert re.search(r"(?m)^\d+-\d+ Subject operation$", retrieving.navigation)
     book = load_reference_book(root, "architecture")
     entry = book.entrypoint
     annotated = entry.raw.replace(b"(architecture/02-startup-onboarding-flow.md)",

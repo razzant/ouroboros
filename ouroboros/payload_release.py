@@ -45,11 +45,13 @@ log = logging.getLogger(__name__)
 FLAG = "payload_offers"  # the store's derived flag over it (``store.FLAG_COLUMNS``: ``has_payload_offer``)
 MARK = "+payload-"  # staging and trash entry names: '<task>+payload-<offer>-<op>'; '+' is in no task id
 RETAINED_ROLES = ("report", "method", "result")
+KEPT_VERSIONS = "source_handles/previous_versions/"  # what a person's own file held before a change: no record of a work
 TASK_RESULT_REF = "task_result"  # the task's own answer as the retained result
 MAX_FILES = 200
 # Always protected, whatever an author says: model inputs and outputs, history, review, memory, manifests,
 # summaries and patches, chat media and attachments; every ``source_handles`` subtree but raw QA
-# (``test-evidence``, its run records and source recipe excluded) and a proven result-material copy.
+# (``test-evidence``, its run records and source recipe excluded), a proven result-material copy and what a person's
+# own file held before a change (``previous_versions``).
 _PROTECTED_TOP = frozenset({"chat_media", "attachments"})
 _PROTECTED_NAMES = frozenset({".artifact_manifest.json", ".artifact_manifest.json.lock", ".scratch_manifest.json",
                               "verification_receipts.jsonl", "verification_ledger.json", "memory_export.json",
@@ -70,6 +72,8 @@ def protected(rel: str) -> str:
     canonical name is protected in every subtree. Result-material names also need a verified immutable digest."""
     parts = pathlib.PurePosixPath(rel).parts
     name = parts[-1] if parts else ""
+    if rel.startswith(KEPT_VERSIONS) and len(parts) == 3:  # a person's own file, whatever its name says
+        return ""
     if (name in _PROTECTED_NAMES or name.endswith("manifest.json") or name.endswith(".patch")
             or (name.startswith("subagent_patch_verdict_") and name.endswith(".json"))):
         return "protected_record"
@@ -105,7 +109,7 @@ def _protected_object(store: pathlib.Path, rel: str) -> str:
     try:
         parts[0] = spelling(0, (*_PROTECTED_TOP, "source_handles"))
         if parts[0] == "source_handles" and len(parts) > 1:
-            parts[1] = spelling(1, ("test-evidence", "tool_results"))
+            parts[1] = spelling(1, ("test-evidence", "tool_results", "previous_versions"))
         name = parts[-1]
         candidates = set(_PROTECTED_NAMES)
         if parts[:2] == ["source_handles", "test-evidence"]:
@@ -117,7 +121,8 @@ def _protected_object(store: pathlib.Path, rel: str) -> str:
         prefix = "subagent_patch_verdict_"
         if lower.startswith(prefix) and lower.endswith(".json"):
             candidates.add(prefix + name[len(prefix):-5] + ".json")
-        parts[-1] = spelling(len(parts) - 1, candidates)
+        if not "/".join(parts).startswith(KEPT_VERSIONS):  # there a file keeps the name its person gave it
+            parts[-1] = spelling(len(parts) - 1, candidates)
         canonical = "/".join(parts)
         return protected(canonical) or ("noncanonical_path" if canonical != rel else "")
     except OSError:
@@ -272,14 +277,21 @@ def _proposed_files(store: pathlib.Path, files: List[Any], refused: List[Dict[st
     return rows
 
 
+def _needed_roles(files: Any) -> Tuple[str, ...]:
+    """What must stay named beside these files. A message that corrected a letter has no report and no method, and a
+    former version of the letter proves nothing of either: there the result is enough."""
+    only_versions = all(str(row.get("path") or "").startswith(KEPT_VERSIONS) for row in files)
+    return ("result",) if files and only_versions else RETAINED_ROLES
+
+
 def _retained_refs(store: pathlib.Path, document: Dict[str, Any], retained: Any, released: set,
-                   refused: List[Dict[str, str]], names: dict) -> List[Dict[str, Any]]:
+                   refused: List[Dict[str, str]], names: dict, needed: Tuple[str, ...]) -> List[Dict[str, Any]]:
     kept: List[Dict[str, Any]] = []
     refs = retained if isinstance(retained, dict) else {}
     for role in RETAINED_ROLES:
         named = refs.get(role)
         named = [named] if isinstance(named, str) else named if isinstance(named, list) else []
-        if not named:
+        if not named and role in needed:
             refused.append({"path": f"retained.{role}", "reason": "retained_ref_required"})
         for raw in named:
             if role == "result" and raw == TASK_RESULT_REF:
@@ -336,7 +348,8 @@ def propose(root: Any, task_id: str, files: Any, retained: Any, consequence: Any
     refused: List[Dict[str, str]] = []
     names = {}
     rows = _proposed_files(store, files, refused, names)
-    kept = _retained_refs(store, document, retained, _positions(rows) | set(released_files(document)), refused, names)
+    kept = _retained_refs(store, document, retained, _positions(rows) | set(released_files(document)), refused, names,
+                          _needed_roles(rows))
     summary = _words(consequence)
     if not summary:
         refused.append({"path": "consequence", "reason": "consequence_required"})
@@ -400,7 +413,7 @@ def _verify(store: pathlib.Path, document: Dict[str, Any], record: Dict[str, Any
                 return "proposal_unreadable"
     if any(not row.get("role") or not row.get("loss") for row in offer["files"]):
         return "proposal_unreadable"
-    if not set(RETAINED_ROLES) <= {ref.get("role") for ref in offer["retained"]}:
+    if not set(_needed_roles(offer["files"])) <= {ref.get("role") for ref in offer["retained"]}:
         return "proposal_unreadable"
     conflict = _conflict(store, {**offer, "id": pid}, record)
     if conflict:
@@ -534,10 +547,10 @@ def free_group(root: Any, live: Callable[[str], Any], group: Dict[str, Any], mak
 
 def _hold_line(root: Any, task_id: str, reads: Any, held: contextlib.ExitStack) -> str:
     """Hold, beside the task's own custody (Keep's lock, ``gate``), the custody of every other row its line proof
-    read before the queue (``tree_hold``'s signed reads: root, retries, Continue successors), the lock
+    read before the queue (``tree_hold``'s signed reads: root, retries, Continue successors), with the lock
     ``owner_continue.claim_on_predecessor`` takes, each without waiting; then those reads must be unchanged.
     An unsigned or unreadable row proves nothing. A refusal records and moves nothing."""
-    from ouroboros.task_custody import task_custody_lock
+    from ouroboros.owner_keep import hold_ended
     from supervisor.task_ownership import BUSY, UNCHANGED
 
     rows = set(reads.rows)
@@ -546,7 +559,7 @@ def _hold_line(root: Any, task_id: str, reads: Any, held: contextlib.ExitStack) 
         return "continuation_unverified"
     try:
         for member in sorted(rows - {task_id}):
-            if not held.enter_context(task_custody_lock(root, member, timeout_sec=0)):
+            if not hold_ended(held, root, member):
                 return "custody_busy"
     except ValueError:
         return "continuation_unverified"

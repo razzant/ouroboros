@@ -191,6 +191,23 @@ def _late_imports_keep_the_real_clock():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _this_process_knows_its_own_birth():
+    """A process keeps its own birth from the system's first answer, and on Windows its first lock asks. Each test starts
+    with the real answer known, so neither a guard that denies process calls nor a fake reader meets that question."""
+    from ouroboros.process_identity import own_kernel_birth
+
+    own_kernel_birth()
+
+
+@pytest.fixture(autouse=True)
+def _no_earlier_tests_keys_hide_words_here():
+    """A process keeps the keys it last read from Settings, to hide them in its logs: an earlier test's made-up key can be
+    an ordinary word in this one's."""
+    if (redaction := sys.modules.get("ouroboros.redaction")) is not None:
+        redaction._LOG_KEYS = (), frozenset()
+
+
 # Product modules that bind, at their first import, a name some tests replace at its source: ``remote_engines``
 # names ``gateways.claudexor.ClaudexorGateway`` as a base in a class statement, and four Host Service door modules
 # import ``host_service._authenticated``; ``park_confirmation`` imports ``task_results.write_task_result``. A first
@@ -988,8 +1005,8 @@ def _launcher_no_real_network(request):
     assert not attempts, f"Launcher test tried real network I/O, even if caught: {attempts}"
 
 
-# The server generation a launcher start publishes (launcher.py's import-time values are all None).
-_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output")
+# The process fields a launcher start publishes. The optional told address uses the same reset semantics.
+_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output", "_generation_at", "_told_host")
 _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher first: no patch of ours restores it
 
 
@@ -1835,7 +1852,7 @@ def _fail_if_the_password_resolver_leaked(item):
         return
     server_auth.get_configured_network_password = _PRISTINE_PASSWORD_RESOLVER or (
         lambda: server_auth.resolve_network_password(
-            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth.load_settings))
+            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth._saved_password))
     pytest.fail(f"{item.nodeid} left ouroboros.server_auth.get_configured_network_password patched "
                 f"({type(current).__name__}); a started patch was never stopped", pytrace=False)
 

@@ -71,8 +71,7 @@ def test_an_answer_whose_evidence_changed_while_its_diagram_was_repaired_is_rest
     restated = "The answer, restated on the new evidence."
     text, _usage, trace = turn.run([{"content": _REJECTED}, finish(answer=restated)])
     assert (text, world.calls, len(turn.calls)) == (restated, [[0]], 2)
-    assert any(note.startswith("Delivery evidence changed after the answer was retained")
-               for note in trace["reasoning_notes"])
+    assert "this work's evidence changed after this answer was prepared" in json.dumps(turn.calls[1], ensure_ascii=False)
     assert f"retained as {sha(_FIXED)}" in json.dumps(turn.calls[1], ensure_ascii=False)  # kept, as repaired
 
 
@@ -828,7 +827,7 @@ def test_a_new_execution_of_a_lost_worker_shows_what_the_repair_row_of_the_task_
     task: dict = {"id": "successor-task"}
     assert wc.attach_recovery(turn.root, task, source_task_id="author-task", from_attempt=1, cause="worker_crash")
     successor = runner(turn.root, monkeypatch, task_id="successor-task")
-    successor.registry._ctx.task_id, successor.registry._ctx.task_attempt = "successor-task", 1
+    successor.registry._ctx.task_id, successor.registry._ctx.task_attempt = "successor-task", 2
     successor.registry._ctx.working_recovery = task["_working_recovery"]
     # the scripted loop cannot rebuild the context core a route rebind needs (as ``_resume_cold``)
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))

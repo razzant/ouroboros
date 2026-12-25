@@ -170,9 +170,6 @@ W3A_TRIAD_RED = json.dumps([{
 }])
 
 
-_OWNER_SOURCE_RE = re.compile(r'"owner_source_sha256": "([0-9a-f]{64})"')
-
-
 def _completion_step(full_answer: str, *, answer_form: str):
     """Select complete bytes or an offered answer hash after host feedback (shared with wave 5 and
     the waiting-controls browser test; the acceptance loop that first used it retired)."""
@@ -188,9 +185,6 @@ def _completion_step(full_answer: str, *, answer_form: str):
             assert selector in re.findall(r"(?:retained as |answer_sha256=)([0-9a-f]{64})", text), (
                 "The complete answer must be offered before selecting its hash", selector)
             arguments["answer_sha256"] = selector
-        found = _OWNER_SOURCE_RE.findall(text)
-        if found:
-            arguments["acceptance_subject"] = {"owner_source_sha256": found[-1]}
         return {"tool": "finish_task", "arguments": arguments}
     return step
 

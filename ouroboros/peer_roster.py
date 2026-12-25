@@ -790,7 +790,7 @@ def _render_wait(wait: Dict[str, Any]) -> str:
     return f"{_WAIT_LABELS.get(str(wait.get('kind')), str(wait.get('kind')))} ({', '.join(details)})"
 
 
-_ROSTER_GUIDE = (" tell_task(task_id, note, quote) carries your note as context and selected held owner messages as exact "
+_ROSTER_GUIDE = (" tell_task(task_id, note, quote) carries your note as context and owner messages by address as exact "
                  "owner words with attachments. "
                  "A live direct conversation uses the direct chat lane. origin is the host-recorded provenance "
                  "(owner_ingress=true: an owner message started it; initiator=consciousness: a background wake), "

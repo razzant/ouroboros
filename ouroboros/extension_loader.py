@@ -30,7 +30,7 @@ from ouroboros.contracts.plugin_api import (
 from ouroboros.deployment_extensions import change_refusal, discloses_failure, failure_words
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.extension_contributions import stage_contributions
-from ouroboros.extension_companion import CompanionDescriptor, get_global_supervisor, is_server_process  # noqa: F401
+from ouroboros.extension_companion import CompanionDescriptor, CompanionRefused, get_global_supervisor, is_server_process  # noqa: F401
 from ouroboros.extension_ui_validation import (
     _assert_ws_message_type,  # noqa: F401
     WIDGET_FRAME_MAX_HEIGHT,  # noqa: F401
@@ -38,7 +38,7 @@ from ouroboros.extension_ui_validation import (
     validate_settings_schema as _validate_settings_schema,  # noqa: F401
     validate_ui_render as _validate_ui_render,  # noqa: F401
 )
-from ouroboros.extension_isolated_deps import _isolated_python_site_dirs, async_isolated_site_dirs_scope, invalidate_import_caches, isolated_site_dirs_scope, is_skill_cache_path  # noqa: F401
+from ouroboros.extension_isolated_deps import expose_isolated_packages, invalidate_import_caches, one_handler
 from ouroboros.extension_child_catalog import (
     _out_of_process_handler_proxy,  # noqa: F401
     _stage_out_of_process_surfaces,
@@ -139,7 +139,6 @@ def _publish_out_of_process_registration(
     state_dir: pathlib.Path,
     settings_reader: Callable[[], Dict[str, Any]],
     granted_keys: Sequence[str],
-    dependency_site_dirs_enabled: bool,
     current_hash: str | None = None,
     expected_generation: str | None = None,
     plugin_api_generation: str = "",
@@ -198,7 +197,6 @@ def _publish_out_of_process_registration(
         companion_processes=list(getattr(skill.manifest, "companion_processes", []) or []),
         skill_dir=skill.skill_dir,
         runtime_skill_dir=skill.skill_dir,
-        dependency_site_dirs_enabled=dependency_site_dirs_enabled,
         plugin_api_generation=plugin_api_generation or negotiation.generation,
         loaded_skill=skill,
     ))
@@ -420,7 +418,7 @@ def reconcile_extension(
             )
         except Exception as exc:  # an unexpected raise must still revert enable + record
             log.error("extension %s reconcile load raised", skill_name, exc_info=discloses_failure(skill_name))
-            err = f"skill {skill_name!r} load failure: {failure_words(skill_name, exc)}"
+            err = _load_failure(skill_name, exc)
         if err:
             record_load_failure(skill_name, subject, err)
             state.update(reason="load_error", load_error=err, action="extension_load_error",
@@ -543,7 +541,6 @@ def ensure_companions_running(
                 state_dir=state_dir,
                 settings_reader=settings_reader,
                 granted_keys=list(grant_status.get("granted_keys") or []),
-                dependency_site_dirs_enabled=bool(auto_specs),
                 expected_generation=observed_generation, repo_path=resolved_repo_path,
             )
         except ExtensionStaleRecoveryError as exc:
@@ -561,7 +558,7 @@ def ensure_companions_running(
             if disposed:
                 try:
                     record_load_failure(skill_name, skill,
-                                        f"skill {skill_name!r} companion recovery failure: {failure_words(skill_name, exc)}")
+                                        _load_failure(skill_name, exc, "companion recovery"))
                     after = runtime_state_for_skill_name(skill_name, drive_root, repo_path=resolved_repo_path)
                     after.update(action="extension_load_error", companions={"action": "recovery_failed"})
                     _finalize_extension_reconcile(after, drive_root, skill, reason="companion_recovery_failed")
@@ -572,6 +569,12 @@ def ensure_companions_running(
                                 exc_info=discloses_failure(skill_name))
             raise
     return {"action": "started_missing" if started == missing else "start_deferred", "started": started, "missing": missing}
+
+
+def _load_failure(name: str, exc: BaseException, what: str = "load") -> str:
+    """The words a failed load is recorded with; a companion's refused start is already the sentence its card shows."""
+    plain = isinstance(exc, CompanionRefused)
+    return ("" if plain else f"skill {name!r} {what} failure: ") + failure_words(name, exc, typed=not plain)
 
 
 def load_extension(
@@ -711,7 +714,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
                     state_dir=state_dir,
                     settings_reader=settings_reader,
                     granted_keys=granted_core,
-                    dependency_site_dirs_enabled=bool(auto_specs),
                     current_hash=current_hash,
                     plugin_api_generation=negotiation.generation, repo_path=repo_path,
                     runtime_identity=runtime_identity,
@@ -723,7 +725,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
         except Exception as exc:
             unload_extension(skill.name)
             log.error("extension %s failed to catalog out-of-process", skill.name, exc_info=discloses_failure(skill.name))
-            return f"skill {skill.name!r} out-of-process catalog failure: {failure_words(skill.name, exc)}"
+            return _load_failure(skill.name, exc, "out-of-process catalog")
     module_key = _module_key(skill.name)
     api: Optional[PluginAPIImpl] = None
     try:
@@ -743,7 +745,10 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             return f"skill {skill.name!r}: importlib could not build spec"
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_key] = module
-        with isolated_site_dirs_scope(skill.skill_dir, enabled=bool(auto_specs)):
+        if auto_specs and current_execution_mode() is ExecutionMode.OUT_OF_PROCESS:
+            # Never taken off again: only in the process of one call, where the host sent this skill above.
+            expose_isolated_packages(skill.skill_dir)
+        with one_handler(skill.skill_dir):
             spec.loader.exec_module(module)
             register = getattr(module, "register", None)
             if not callable(register):
@@ -765,7 +770,6 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
                 companion_processes=list(getattr(skill.manifest, "companion_processes", []) or []),
                 skill_dir=skill.skill_dir,
                 runtime_skill_dir=staged_import_root / "skill",
-                dependency_site_dirs_enabled=bool(auto_specs),
                 plugin_api_generation=negotiation.generation,
                 loaded_skill=skill,
             ))
@@ -801,7 +805,7 @@ def _load_extension_locked(skill, settings_reader, *, drive_root, skills, repo_p
             api._abort_registration()
         unload_extension(skill.name)
         log.error("extension %s failed to load", skill.name, exc_info=discloses_failure(skill.name))
-        return f"skill {skill.name!r} load failure: {failure_words(skill.name, exc)}"
+        return _load_failure(skill.name, exc)
     return None
 
 

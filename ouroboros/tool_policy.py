@@ -654,17 +654,6 @@ def request_tool_schema_selection(
     return ToolSchemaRequest("pending", selection)
 
 
-def list_non_core_tools(
-    registry: ToolSchemaProvider, context_mode: str = "max",
-    schema_names: Iterable[str] | None = None,
-) -> List[Dict[str, Any]]:
-    """The permitted tools a task starts without schemas for: Nano's unselected ones, unpinned MCP servers'."""
-    canonical = registry.schemas()
-    resident = [schema["function"]["name"]
-                for schema in initial_tool_schemas(registry, context_mode=context_mode, schema_names=schema_names)]
-    return [row for row in compact_tool_catalog(canonical, schema_names=resident) if row["residency"] == "not_loaded"]
-
-
 BUILTIN_NAMESPACE = "builtin"
 # A name-miss answer lists the addressed namespace inline up to this many tools;
 # a larger one gets its count and the discovery call that lists it completely.

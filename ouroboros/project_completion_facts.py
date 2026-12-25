@@ -129,11 +129,16 @@ def matches_result_attempt(row, attempt):
     return True  # a legacy unnumbered carrier can still display the task's result
 
 
+def _child_words(row) -> bool:
+    """A child's own answer row, its end saved with it or not: no progress line, no host's notice."""
+    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
+            and not row.get("is_progress") and not row.get("system_type"))
+
+
 def _child_report(row) -> bool:
     """A child's own final as it was saved with its end: its words, status and ordinal, or no ordinal, publish one
     attempt; its lineage says only who wrote it (CLIENT_CONTRACT §5, #4549). Words saved without an end are not one."""
-    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
-            and bool(row.get("task_terminal_status")) and not row.get("is_progress") and not row.get("system_type"))
+    return _child_words(row) and bool(row.get("task_terminal_status"))
 
 
 def matches_history_attempt(row, attempt):
@@ -776,9 +781,13 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
 
 
 def apply_current_ending(row: dict, facts: dict) -> None:
-    """Backfill current metadata without replacing a same-attempt publication's notice."""
+    """Backfill current metadata without replacing a same-attempt publication's notice or an answer's own origin. A child's
+    words saved before such rows named their author take none from its result, as their replay (``send_with_budget``)."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    if _child_words(row) or (row.get("role") == "assistant" and row.get("terminal_origin")):
+        # Who wrote these words, as their row was saved, whatever ended the attempt.
+        facts = {key: value for key, value in facts.items() if key != "terminal_origin"}
     if facts.get("suggested_name") and not facts.get("own_time_title"):
         row.pop("own_time_title", None)  # absence in the selected name supersedes an earlier stamp
     if row.get("msg_type"):  # a links, media or card row owns its own heading and is never a convertible task card

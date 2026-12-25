@@ -28,9 +28,11 @@ cached snapshots, without network and without writing (the Skills list read stay
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import pathlib
+import stat
 import threading
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -308,40 +310,52 @@ def parse_hub_tree(root: pathlib.Path) -> Dict[str, Any]:
 
 
 def _skill_folders(root: pathlib.Path, problems: List[str]) -> Iterable[pathlib.Path]:
+    """The skill folders of a tree: the root itself, else its folders up to two levels down, then ``.agents/skills``.
+    A folder that cannot be read is a named problem, never an empty one, and costs its neighbours nothing."""
+    from ouroboros.skill_loader import _mode
     from ouroboros.skill_sources import standard_skill_dirs
 
-    def has_manifest(path: pathlib.Path) -> bool:
-        return (path / "SKILL.md").is_file() or (path / "skill.json").is_file()
+    named: set[pathlib.Path] = set()
 
-    def listed(folder: pathlib.Path) -> List[pathlib.Path]:  # unreadable: a named problem, never an empty folder
+    def read(folder: pathlib.Path, reading: Callable[[], Any]) -> Any:
         try:
-            return sorted(p for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
+            return reading()
         except OSError as exc:
-            problems.append(f"{folder.relative_to(root).as_posix()}: could not be read ({exc.strerror or exc})")
-            return []
+            if not named & {folder, root}:  # once each, and nothing under a root that is itself closed
+                named.add(folder)
+                name = "this folder" if folder == root else folder.relative_to(root).as_posix()
+                problems.append(f"{name}: could not be read ({exc.strerror or exc})")
+            return None
+
+    def has_manifest(folder: pathlib.Path) -> bool:
+        return bool(read(folder, lambda: any(stat.S_ISREG(_mode(folder / name)) for name in ("SKILL.md", "skill.json"))))
+
+    def listed(folder: pathlib.Path) -> List[pathlib.Path]:
+        found = read(folder, lambda: sorted(p for p in folder.iterdir() if not p.name.startswith(".")))
+        return [p for p in found or [] if stat.S_ISDIR(read(p, functools.partial(_mode, p)) or 0)]
+
+    def skills_in(folder: pathlib.Path) -> List[pathlib.Path]:
+        return [child for child in listed(folder) if has_manifest(child)]
 
     if has_manifest(root):
         yield root
         return
-    for child in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        if child.name in _SKIP_DIRS:
-            continue
-        nested = [child] if has_manifest(child) else sorted(
-            p for p in child.iterdir() if p.is_dir() and not p.name.startswith(".") and has_manifest(p))
-        yield from nested
-    yield from standard_skill_dirs(root, listdir=listed)
+    for child in listed(root):
+        if child.name not in _SKIP_DIRS:
+            yield from [child] if has_manifest(child) else skills_in(child)
+    yield from standard_skill_dirs(root, skills_in=skills_in)
 
 
 def parse_plain_tree(root: pathlib.Path, *, repo_name: str = "",
                      digest_of: Optional[Callable[..., str]] = None) -> Dict[str, Any]:
     """Snapshot of a plain skills repository or folder: every folder with a manifest is a skill, the first
     folder of a name wins and a later one is a problem naming both paths (``digest_of`` reads each release)."""
-    from ouroboros.skill_loader import _sanitize_skill_name
+    from ouroboros.skill_loader import _no_folder, _sanitize_skill_name
 
     entries: List[Dict[str, Any]] = []
     problems: List[str] = []
     seen: Dict[str, str] = {}
-    if not root.is_dir():
+    if _no_folder(root):
         return {"format": "plain", "entries": [], "categories": [], "official": {}, "problems": ["folder is missing"]}
     for folder in _skill_folders(root, problems):
         manifest = read_manifest(folder)
@@ -576,6 +590,7 @@ def items_for(row: Dict[str, Any], snapshot: Optional[Dict[str, Any]]) -> List[D
 
 
 def _registry_page_items(row: Dict[str, Any], page: Dict[str, Any]) -> List[Dict[str, Any]]:
+    from ouroboros.marketplace.clawhub import skill_name
     from ouroboros.skill_loader import _sanitize_skill_name
     from ouroboros.skill_sources import source_key
 
@@ -584,13 +599,13 @@ def _registry_page_items(row: Dict[str, Any], page: Dict[str, Any]) -> List[Dict
     for summary in page.get("results") or []:
         if summary.is_plugin:
             continue
-        # The registry's own name for people titles the card (its summary falls back to the slug when it has none);
-        # the id, name and slug stay what install and search take.
-        display = str(summary.display_name or "").strip()
+        # The registry's own name for people titles the card (its summary falls back to the skill's name when it has
+        # none); the id and slug, author included, stay what install and search take.
+        display, name = str(summary.display_name or "").strip(), skill_name(summary.slug)
         out.append({
             "id": f"{row['id']}/{summary.slug}", "source_id": row["id"], "source_name": row["name"],
-            "trust": row["trust"], "name": _sanitize_skill_name(summary.slug.split("/")[-1]),
-            **({"title": display} if display and display != summary.slug else {}),
+            "trust": row["trust"], "name": _sanitize_skill_name(name),
+            **({"title": display} if display and display not in (name, summary.slug) else {}),
             "registry_slug": summary.slug, "description": summary.summary or summary.description,
             "category": [], "version": summary.latest_version, "digest": "", "official": False,
             "recommended": False, "signals": None, "withdrawn": None, "type": "",
@@ -1028,7 +1043,7 @@ def _record_source_fields(record: Dict[str, Any], skill_dir: Any, *,
         from ouroboros.marketplace.provenance import read_provenance
 
         # The record's ``entry`` is the full registry slug, but the installer wrote payload and
-        # provenance under the sanitized local name (``acme/notes`` lands as ``acme__notes``): read
+        # provenance under the sanitized local name (``acme/notes`` lands as ``notes``): read
         # the provenance under the actual local name this copy is loaded under, never the raw slug
         # and never a namesake record. The recorded source is the ClawHub provider label (`clawhub`),
         # not the user-assigned Sources row id: a custom registry row (any id) with the same provider
@@ -1174,12 +1189,15 @@ def catalog_view(drive_root: pathlib.Path, *, rows: Optional[List[Dict[str, Any]
 
 def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, Any]], *,
                              drive_root: Optional[pathlib.Path] = None) -> None:
-    """Match a registry item (``clawhub/<slug>``) by its provenance ``source_key`` and full ``entry``
-    slug, never by foreign-bucket leaf names (ClawHub auto-dedupes namespaced/colliding local folders)."""
+    """Match a registry item (``clawhub/<author>/<name>``) by its provenance ``source_key`` and full ``entry``
+    slug, never by foreign-bucket leaf names (ClawHub auto-dedupes namespaced/colliding local folders). A copy
+    installed before authors were recorded fits every author's skill of its name and says so (``author_unknown``)."""
+    from ouroboros.marketplace.clawhub import may_be_same_skill
+
     slug = str(item.get("registry_slug") or "").strip().lower()
     if not slug:
         return
-    for current in index.values():
+    for current in sorted(index.values(), key=lambda held: "/" not in str((held.get("record") or {}).get("entry") or "")):
         record = current.get("record")
         if not record:
             continue
@@ -1188,7 +1206,7 @@ def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, An
                                                         local_name=local_name, drive_root=drive_root))
         if key is None or key != item.get("source_key"):
             continue
-        if str(record.get("entry") or "").strip().lower() != slug:
+        if not may_be_same_skill(record.get("entry"), slug):
             continue
         release = record.get("release") or {}
         if local_name:
@@ -1201,6 +1219,7 @@ def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, An
             "update_available": bool(item.get("version") and release.get("version")
                                      and release.get("version") != item.get("version")),
             "source_key": key,
+            **({"author_unknown": True} if str(record["entry"]).strip().lower() != slug else {}),
         }
         return
 
@@ -1208,12 +1227,14 @@ def _join_registry_installed(item: Dict[str, Any], index: Dict[str, Dict[str, An
 def registry_item_detail(drive_root: pathlib.Path, row: Dict[str, Any], slug: str, *,
                          max_about_chars: int = _MAX_ABOUT_CHARS, network_allowed: bool = True) -> Dict[str, Any]:
     """Detail preview for a registry item (ClawHub ``<source>/<slug>``)."""
-    from ouroboros.marketplace.clawhub import ClawHubNotFoundError, _detail_summary
+    from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded, ClawHubNotFoundError, _detail_summary
 
     if not network_allowed:
         raise PermissionError(f"Reading {row['name']} details requires network access (allowed_resources.network=false).")
     try:
         summary = _detail_summary(slug, registry_url=row.get("url") or None, timeout_sec=15, merge_skill_detail=True)
+    except ClawHubAuthorNeeded as exc:
+        raise exc.under(row["id"]) from None
     except ClawHubNotFoundError:
         raise LookupError(f"{slug!r} is not in {row['name']}") from None
     built = _registry_page_items(row, {"results": [summary]})
@@ -1332,7 +1353,7 @@ def entry_payload_dir(drive_root: pathlib.Path, row: Dict[str, Any], snapshot: D
 
 def item_detail(drive_root: pathlib.Path, item_id: str, *, rows: Optional[List[Dict[str, Any]]] = None,
                 repo_dir: Optional[pathlib.Path] = None, network_allowed: bool = True) -> Dict[str, Any]:
-    """``GET /api/skill-catalog/item/{source_id}/{name}``: the detail sheet data."""
+    """``GET /api/skill-catalog/item/{source_id}/{name:path}``: the detail sheet data."""
     row, item, snapshot = find_item(drive_root, item_id, rows=rows, repo_dir=repo_dir, network_allowed=network_allowed)
     if row["kind"] == "registry":
         return registry_item_detail(drive_root, row, str(item.get("registry_slug") or ""),

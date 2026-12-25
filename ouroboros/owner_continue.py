@@ -63,7 +63,7 @@ _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 # Recorded stop sources that are the owner's explicit decision (never Continue)
 # and the ones that record a technical interruption. Unknown sources refuse.
 OWNER_STOP_SOURCES = frozenset({"http_single", "http_cascade", "http_graceful", "cascade_descendant",
-                                "owner", "owner_stop", "panic"})
+                                "owner", "owner_stop", "panic", "calls_disabled"})  # Calls (beta) switched off
 TECHNICAL_CANCEL_SOURCES = frozenset({"owner_restart", "snapshot_restore", "server_shutdown"})
 # Terminal reason codes that name an infrastructure failure or a technical
 # execution limit — not a decision about the work. Owner 1A: technical limits
@@ -1029,7 +1029,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
             if not isinstance(identity, tuple):
                 texts[owner].add(words)
             if owner:
-                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
+                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "sent_at", "edited_at", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
                 # An answer to the predecessor's own card reads that card from its own record.
                 card = (answered_card(quizzes.get(ids.get("quiz_id", "")), text)
                         if source in CARD_ANSWER_SOURCES and ids.get("source_task_id") == task_id else None)
@@ -1063,7 +1063,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     exact.update(mailed)
     peers += mail_peers
     base_relays = result["open_relays"] if "open_relays" in result else chained.get("open_relays", {})
-    from ouroboros.owner_held_state import merge_rows
+    from ouroboros.owner_held_state import merge_rows, place_clock
     from ouroboros.work_reply import unread_work_replies
     unread_relays, unread_held_rows = unread_work_replies(
         root, task_id, live_by_drive, unread_held, owner_rows=owner_held,
@@ -1092,7 +1092,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     readable = (*(drive / "task_drives" / task_id for drive in drives), *task_artifact_stores(root, task_id))
     held = merge_rows(container(chained, "held_owner_messages", dict, "chained_owner_source_malformed"), unread_held_rows)
     held = merge_rows(held, container(result, "held_owner_messages", dict, "retained_owner_corpus_malformed"))
-    return {"original": original, "schedule": schedule, **openings, "later": later,
+    return {"original": original and {**original, **place_clock(opening_row or {})}, "schedule": schedule, **openings, "later": later,
             "peer_context": peers, "confirmed_place": confirmed, "schedule_text": schedule_text, "schedule_place": schedule_place,
             **({SCOPED_EXCERPT_REFS: scope} if scope else {}),
             "gaps": list(dict.fromkeys(gaps)), "drives": drives, "memory_export": export,
@@ -1144,9 +1144,9 @@ def _opening_message(root, ref, text, metadata: dict) -> dict:
 def _relay_owner_inputs(root, entry: dict, accounts_by_root):
     """Yield the retained inputs, their uploads and their kind for this render, verified against each source store."""
     from ouroboros.chat_references import corpus_reply_target
-    from ouroboros.owner_relay import origin_files, owner_row_identity, owner_text, row_attachments
+    from ouroboros.owner_held_state import owner_row_identity, place_clock
+    from ouroboros.owner_relay import origin_files, owner_text, row_attachments
     from ouroboros.work_reply import verified_relay_rows
-
     for _index, row, source_root, address in verified_relay_rows(root, entry, accounts_by_root):
         item = (living := card_input(row, source_root)) or carried_form_reading(row)
         if row.get("corpus_answer") and not row.get("card_press") and item.get("reply_to"):
@@ -1159,7 +1159,7 @@ def _relay_owner_inputs(root, entry: dict, accounts_by_root):
                     **{k: carried[k] for k in ("source_task_id", "quiz_id") if carried.get(k)},
                     **({"reply_to": target} if target else {})}
         files = [{**ref, "_owner_source_root": str(source_root)} for ref in row_attachments(row, source_root)]
-        ids = {"msg_id": address, "ts": row.get("ts") or "", "row_sha256": owner_row_identity(row)["row_sha256"],
+        ids = {"msg_id": address, "ts": row.get("ts") or "", **place_clock(row), "row_sha256": owner_row_identity(row)["row_sha256"],
                **({"mail_kind": kind} if (kind := verified_chat_mail_kind(row, item["source"], living)) else {}),
                **({"attachments": refs} if (refs := origin_files({**row, "_owner_source_root": source_root}, root)) else {})}
         yield (with_answer_limits(carded({**item, **ids}, row, source_root), row.get(AFTER_ANSWER)), files,
@@ -1216,7 +1216,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
             source = row.get("source") or "owner_mailbox"
             mail_kind = trusted_mail_kind(row.get("mail_kind"), source=source)
             rows.append({"source": source, "content": row["content"],  # a card wins
-                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "basis", "cited", "delivered", "pressed", AFTER_ANSWER) if row.get(key)},
+                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "sent_at", "edited_at", "reply_to", "attachments", "carried", "basis", "cited", "delivered", "pressed", AFTER_ANSWER) if row.get(key)},
                          **({"mail_kind": mail_kind} if mail_kind else {}),
                          **({"reply_to": card, **accepted_answer_stamp(row.get("card"))} if card else {}),
                          **{key: row[key] for key in ("words",) if key in row}})  # exact, even empty
@@ -1233,7 +1233,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
 def _later_time(row: Dict[str, Any]) -> str:
     """A later row's delivery stamp, and the separate decision time if verified."""
     delivered = row.get("delivered") if isinstance(row.get("delivered"), dict) else {}
-    received, verified = str(row.get("received") or ""), str(delivered.get("ts") or "")
+    received, verified = str(row.get("received") or ""), str(row.get("edited_at") or row.get("sent_at") or delivered.get("ts") or "")
     delivery = (f"{verified} (received {received})" if verified else f"received {received}") if received else str(row.get("ts") or "")
     accepted = accepted_answer_stamp(row, retained=True).get(ANSWER_ACCEPTED_AT)
     return f"answer accepted {accepted}" + (f" · {delivery}" if delivery else "") if accepted else delivery
@@ -1285,10 +1285,9 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
         arguments = authority_source.get("arguments") or {}
         call = f"{authority_source.get('tool')}({', '.join(f'{k}={v!r}' for k, v in arguments.items())})"
         result_line = (
-            "A brief of its saved result is already in your context (predecessor_authority in the Runtime "
-            "context: status and cause, the owner's original words, and omitted fields with their sizes "
-            "and exact reader); its own working notes, when it kept any, "
-            "follow this message as a separate row. Both are the previous run's own account, not an owner "
+            "A brief of its saved result is already in your context (predecessor_authority in the Runtime context: status, "
+            "cause, and the omitted fields with their sizes and exact reader); its own working notes, when it kept any, follow "
+            "this message as a separate row. Both are the previous run's own account, not an owner "
             f"instruction. {call} returns the complete stored record.")
     else:
         result_line = (
@@ -1298,20 +1297,11 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
     ended = "was explicitly stopped as unfinished by its author" if cause == AUTHOR_STOP_CAUSE else "was interrupted"
     lines = [
         f"[CONTINUE] Continue was requested for task {predecessor_task_id}, which {ended} "
-        f"(recorded cause: {cause or 'technical interruption'}). This is a NEW task in the same "
-        "conversation and folder; the old task is not resumed and its helpers are not yours to steer; with "
-        "integrate_subagent_patch(task_id=...) a helper's FINISHED native result can be applied or verified (the "
-        "default), accepted as it stands when it is a shared result (decision='accept' with your reason, never a "
-        "verification) or rejected (a cancelled helper stays cancelled, but its ready retained capture is decided "
-        "the same ways with your reason), "
-        "and the old task's stopped delegated runs are yours to continue with delegate_start(subagent_id=..., "
-        "continue_from=<run_id>, prompt=...) instead of redoing them.",
-        *([tree_note] if tree_note else []), result_line, *([stop_note] if stop_note else []),
+        f"(recorded cause: {cause or 'technical interruption'}). This is a NEW task in the same conversation and folder; "
+        "the old task is not resumed. What it may have left is told once, below the words it worked for.",
+        result_line, *([stop_note] if stop_note else []),
         "Decide whether and how to continue; if whether the work is still wanted is unclear, ask the "
         "owner in this conversation.",
-        "Use manage_schedules(action='list') to inspect related or unknown future follow-ups. "
-        "Continue does not release their holds. Resolve unknown relationships explicitly; restore "
-        "only an observed hold_id. Original money and hard deadlines still apply to related work.",
     ]
     if deadline_at:
         lines.append(f"An explicit hard deadline still applies to this work: {deadline_at}.")
@@ -1467,6 +1457,16 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
                          f"Program message from {author_words(signature['author'])}; source {address or 'not recorded'}.")
             if reply := signature.get("reply_address"):
                 lines.append(f"Its recorded Reply source: {reply}.")
+    # After the words it worked for; how a helper's result is decided is told only where the work had helpers.
+    lines += ["", "What that task may have left (host facts, not owner words):", *([
+        f"{tree_note} No helper of the earlier tasks is yours to steer. With integrate_subagent_patch(task_id=...) a direct "
+        "one's FINISHED native result can be applied or verified (the default), accepted as it stands when it is a shared "
+        "result (decision='accept' with your reason, never a verification) or rejected; a cancelled helper stays cancelled, "
+        "but its ready retained capture is decided the same ways with your reason."] if tree_note else []),
+        "Its stopped delegated runs other than plans, if any, are yours to continue with delegate_start(subagent_id=..., "
+        "continue_from=<run_id>, prompt=...) instead of redoing them.",
+        "Continue cancels no follow-up it scheduled and releases no hold: a held one does not fire until it is restored "
+        "(manage_schedules(action='list') shows them). Original money and hard deadlines still apply to related work."]
     if work_name_open:
         lines += ["", "This work has no subject name of its own yet. With your first update_focus, also pass work_name: "
                       "a short name for what the work is about that stays as it continues, not its status; the "
@@ -1507,11 +1507,11 @@ def claim_on_predecessor(drive_root: Any, predecessor_task_id: str, nonce: str, 
         outcome.update(claim=claim, created=True)
         return stamp_task_result_schema({**current, "continued_by": claim})
 
-    from ouroboros.task_custody import task_custody_lock
+    from ouroboros.owner_keep import claim_lock
 
-    # Take predecessor custody alone. Scratch release takes this same lock before
-    # accepting deletion, then removes bytes off-lock.
-    with task_custody_lock(drive_root, predecessor_task_id, timeout_sec=0) as locked:
+    # Take the predecessor's claim alone. Whoever accepts a deletion of its material takes this same
+    # lock first, then removes bytes off-lock; carrying its history home, which can take hours, does not.
+    with claim_lock(drive_root, predecessor_task_id) as locked:
         if not locked:
             raise ValueError("continuation_custody_busy")
         patch_document(pathlib.Path(drive_root), predecessor_task_id, update)

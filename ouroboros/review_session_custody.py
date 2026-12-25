@@ -478,14 +478,16 @@ def _legacy_capture(root: Any, entry: Any, invocation: Any, successor: Any, chec
 
 
 def _recover_recorded_review_start(root: Any, gateway: Any, record: dict, token: str) -> tuple[Any, dict]:
-    """Reuse the keyed lookup with the credit start's original store as its read scope, not as proof of admission."""
+    """Reuse the keyed lookup with the credit start's original store as its read scope, not as proof of admission. A
+    gateway that proves no store now (its descriptor moved under it) is sent nothing: a later read attaches again."""
     from ouroboros.delegate_accepted import recover
 
     expected = (record.get("daemon_store_id") or record.get("handshake_store_id")) if (
         "creditApproval" in (record.get("request") or {})) else None
-    mismatch = {"lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
-    if expected and (serving := getattr(gateway, "store_identity", "")) and serving != expected:
-        return None, mismatch
+    retained = {"invocation_id": token, "task_id": str(record.get("task_id") or ""), "action": "invocation_retained"}
+    mismatch = {**retained, "lookup": "store_mismatch", "reason": "accepted_start_store_mismatch"}
+    if expected and (serving := getattr(gateway, "store_identity", "")) != expected:
+        return None, mismatch if serving else {**retained, "lookup": "unavailable", "reason": "accepted_start_unavailable"}
     held, read = recover(root, gateway, {**record, "invocation_id": token, **(
         {"daemon_store_id": expected} if expected else {})})
     return (None, mismatch) if expected and read.get("bound_elsewhere") else (held, read)
@@ -1250,13 +1252,16 @@ def collected_session_answer(root, gateway, request, slot, operation_id, run_id,
     whole final wins, its earlier answer looked for where none was kept. A final it kept as its gap is read again beside
     its whole earlier answer (``full_session_answer``); while that read fails for now, only it is owed. ``digest`` names
     the checkpoint whose earlier answer the caller may owe once the pair cannot settle, including one just written
-    from this attach-only read."""
+    from this attach-only read. Without a ``gateway`` (``review_state_custody.retained_plan_final``) ``detail`` carries
+    the whole final itself: nothing is asked or left owed, and beside it stands only what the checkpoint's own look
+    found, else the earlier answer's transport gap, never ``{}`` (none exists)."""
     from types import SimpleNamespace
 
     from ouroboros.delegate_output import _resolve_full_primary_output, _without_earlier_output, earlier_output_read
     from ouroboros.review_verdict_extraction import successful_ask_answer
 
     binding, digest, owed = owed_session_read(root, request, slot, operation_id, run_id, invocation, wait)
+    owed = "" if gateway is None else owed
     observed = detail.get("primaryOutput")
     retried = (session_earlier_evidence(earlier_output_read(gateway, run_id, detail, timeout_sec=timeout_sec))
                if owed == "earlier" else None)
@@ -1268,6 +1273,10 @@ def collected_session_answer(root, gateway, request, slot, operation_id, run_id,
     if checkpoint is not None and (checkpoint["run_id"], checkpoint["invocation_id"]) != (run_id, invocation.get("invocation_id")):
         raise ValueError("session answer checkpoint belongs to another invocation")
     recorded = (checkpoint or {}).get("earlier_assistant_output")
+    if gateway is None:
+        earlier = ({key: value for key, value in recorded.items() if not key.startswith("official_final_")}
+                   if isinstance(recorded, dict) else {"unknown": "no_transport", "retry": "transient"})
+        return complete_session_primary_text(observed), earlier, bool(successful_ask_answer(detail, run_id)), digest
     if not isinstance(recorded, dict) or recorded.get("retry") == "transient":
         recorded = retried  # no look kept, or one failed for now: the owed look above, else a fresh one below
     if checkpoint is not None and checkpoint["text"]:

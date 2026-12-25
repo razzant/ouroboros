@@ -27,7 +27,8 @@ import tempfile
 import threading
 from contextlib import ExitStack
 from hashlib import sha256
-from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
+from datetime import datetime
+from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ouroboros import work_domain
 from ouroboros.delegate_named_evidence import _held_named_evidence as _held_named_evidence, workspace_evidence_exclusions
@@ -41,12 +42,16 @@ from ouroboros.headless_status import (
 )
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.workspace_patch_rules import (
+    SCRATCH_EXCLUSION,
+    WAL_INDEX_EXCLUSION,
     _INCIDENTAL_LOCKFILE_REASON, _LOCKFILE_METADATA_BYTES,
     _PATCH_EXCLUDE_RULES_VERSION,
     _PATCH_MAX_UNTRACKED_FILE_BYTES,
     _incidental_lockfile_excludes,
     _patch_exclude_reason,
     _sensitive_untracked_reason,
+    left_out_rows,
+    standing_environments,
 )
 
 
@@ -57,6 +62,7 @@ from ouroboros.workspace_patch_rules import (
 # imports this (headless is the lower-level module).
 SCRATCH_MANIFEST_NAME = ".scratch_manifest.json"
 _GIT_UNBORN_HEAD = "(unborn)"
+_LEFT_OUT_SHOWN = 50  # skipped files one stored result row names; the manifest holds every one
 _PATCH_FILE_REFERENCE_BYTES = 50 * 1024 * 1024
 
 
@@ -76,6 +82,37 @@ def _evidence_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     """The manifest's compact row for a retained (or unretained) evidence folder."""
     return {**{key: summary[key] for key in ("status", "evidence_dir", "summary_path", "error", "retained_bytes") if key in summary},
             "files": len(summary.get("files") or []), "gaps": len(summary.get("gaps") or [])}
+
+
+def _changed_since(root: pathlib.Path, started_at: Any) -> Callable[[str], bool]:
+    """Whether a file of the folder changed after the task began: a person's own old ``.env`` is not its doing. Unknown
+    says yes: no start on record, or a folder of another domain, where every look is a call of its own."""
+    try:
+        began = 0.0 if work_domain.managed() else datetime.fromisoformat(str(started_at)).timestamp()
+    except ValueError:
+        began = 0.0
+
+    def changed(rel: str) -> bool:
+        try:
+            seen = os.lstat(root / rel)
+            return max(seen.st_mtime, seen.st_ctime) >= began  # a copy can keep the date of its source
+        except OSError:
+            return True
+
+    return changed if began else lambda _rel: True
+
+
+def _publish_manifest(manifest: Dict[str, Any], path: pathlib.Path, root: pathlib.Path, task: Dict[str, Any]) -> Dict[str, Any]:
+    """The written manifest's artifact row: successful and failed manifests both carry the measured identity of the
+    bytes we publish, and for the person's card the files of this task that its result does not hold (``left_out``)."""
+    from ouroboros.artifacts import stream_artifact_file
+
+    atomic_write_json(path, manifest, trailing_newline=True)
+    left_out = left_out_rows(manifest, (row.get("path") for row in manifest.get("file_output_changes") or ()),
+                             made=_changed_since(root, task.get("started_at")))
+    return {"kind": "workspace_patch_manifest", "name": path.name, "path": str(path),
+            **stream_artifact_file(path), "workspace_root": str(root),
+            **({"left_out": left_out[:_LEFT_OUT_SHOWN], "left_out_total": len(left_out)} if left_out else {})}
 
 
 def write_workspace_patch_artifacts(
@@ -98,12 +135,6 @@ def write_workspace_patch_artifacts(
     patch_path = artifact_dir / "workspace.patch"
     manifest_path = artifact_dir / "workspace_patch.json"
 
-    def publish_manifest(manifest):
-        # Successful and failed manifests both carry the measured identity of the bytes we publish.
-        atomic_write_json(manifest_path, manifest, trailing_newline=True)
-        return {"kind": "workspace_patch_manifest", "name": manifest_path.name, "path": str(manifest_path),
-                **stream_artifact_file(manifest_path), "workspace_root": str(root)}
-
     errors: List[Dict[str, Any]] = []
     diagnostics: List[Dict[str, Any]] = []
     excluded: List[Dict[str, str]] = []
@@ -123,7 +154,7 @@ def write_workspace_patch_artifacts(
         }])
         manifest.update(base_provenance="unknown", note=manifest["errors"][0]["message"])
         patch_path.unlink(missing_ok=True)
-        return [publish_manifest(manifest)], manifest
+        return [_publish_manifest(manifest, manifest_path, root, task)], manifest
     base_ref, base_head, base_is_empty_tree = _workspace_patch_base(
         root,
         errors,
@@ -147,6 +178,7 @@ def write_workspace_patch_artifacts(
     # A tracked WAL index (committed beside its database, or staged in a copy) is shared memory as an
     # untracked one is: never diffed, and never named for an integration to stage over the target's own.
     untracked = _git_path_list(["git", "ls-files", "-z", "--others", "--exclude-standard"], root, errors)
+    environments = standing_environments(root, [*untracked, *selected_files])
     tracked_names = set(changed_tracked)
     wal_candidates = tracked_names | (selected_files & set(untracked)) | (selected_files & base_sizes.keys())
     wal_indexes = {rel: reason for rel in sorted(wal_candidates) if (reason := _wal_index_reason(root, rel))}
@@ -195,13 +227,15 @@ def write_workspace_patch_artifacts(
     untracked = [rel for rel in untracked if rel not in held]
     # Batch git's binary verdicts, preserving per-file policy order without one process per path.
     # Empty files may need a second batch for their attribute verdict (#1241).
-    binary_verdicts = untracked_binary_verdicts(root, binary_verdict_candidates(root, untracked), warnings=diagnostics)
+    binary_verdicts = untracked_binary_verdicts(
+        root, binary_verdict_candidates(root, untracked, environments), warnings=diagnostics)
     for rel in untracked:
         if _is_declared_scratch(root, rel, *scratch):
-            excluded.append({"path": rel, "reason": "declared ephemeral scratch (v6.52.2)"})
+            excluded.append({"path": rel, "reason": SCRATCH_EXCLUSION})
             continue
         reason = untracked_capture_veto_reason(
-            root, rel, file_outputs=file_output_paths, warnings=diagnostics, binary_verdicts=binary_verdicts)
+            root, rel, file_outputs=file_output_paths, warnings=diagnostics, binary_verdicts=binary_verdicts,
+            environments=environments)
         if reason:
             records = sensitive if _sensitive_untracked_reason(rel) else excluded
             records.append({"path": rel, "reason": reason})
@@ -209,7 +243,7 @@ def write_workspace_patch_artifacts(
             included_untracked.append(rel)
     captured_inputs: List[str] = []
     for rel in sorted(set(file_input_paths) | git_received):
-        if rel not in base_sizes and (reason := _patch_exclude_reason(rel)):
+        if rel not in base_sizes and (reason := _patch_exclude_reason(rel, environments)):
             excluded.append({"path": rel, "reason": reason})
         elif reason := _sensitive_untracked_reason(rel) or pem_capture_refusal(root, rel, warnings=diagnostics):
             sensitive.append({"path": rel, "reason": reason})
@@ -288,11 +322,13 @@ def write_workspace_patch_artifacts(
             tracked_pathspec = ["--", ".", *(f":(exclude,literal){rel}" for rel in exclusions)] if exclusions else ["--"]
             tracked_excluded.extend({"path": rel, "reason": _INCIDENTAL_LOCKFILE_REASON} for rel in sorted(tracked_lock_excludes))
             scope = ["--no-ext-diff", "--no-textconv", "--no-color", diff_base, *tracked_pathspec]
-            diffstat = _git_stdout(["git", "diff", "--stat", *scope], root, errors=errors, env=env)
+            diffstat = _git_stdout(["git", "-c", "core.quotePath=false", "diff", "--stat", *scope], root, errors=errors, env=env)
             total_size += _append_git_output(["git", "diff", "--binary", *scope], root, fh, allow_rc={0},
                                              errors=errors, diagnostics=diagnostics, env=env)
-            total_size = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
-                                                   diagnostics=diagnostics)
+            total_size, unprinted = _append_untracked_patches(root, included_untracked, fh, total_size, errors=errors,
+                                                              diagnostics=diagnostics)
+            excluded.extend({"path": rel, "reason": _unprinted_reason(root, rel)} for rel in unprinted)
+            included_untracked = [rel for rel in included_untracked if rel not in unprinted]
     head_errors: List[Dict[str, Any]] = []
     current_head = _git_stdout(["git", "rev-parse", "--verify", "HEAD"], root, allow_rc={0}, errors=head_errors).strip()
     # Only isolated copies keep HEAD fixed to their provisioned baseline.
@@ -371,7 +407,7 @@ def write_workspace_patch_artifacts(
         # Where this capture retained the evidence folder, or why not; absent when a run owns it or nothing is new.
         **({"named_evidence": _evidence_summary(named_evidence)} if named_evidence is not None else {}),
     }
-    artifacts = [publish_manifest(manifest)]
+    artifacts = [_publish_manifest(manifest, manifest_path, root, task)]
     if total_size:  # Failure and file-only results have no text patch.
         artifacts.insert(0, {"kind": "workspace_patch", "name": patch_path.name, "path": str(patch_path),
                              "size": total_size, "sha256": digest, "workspace_root": str(root)})
@@ -709,15 +745,27 @@ def _write_patch_separator(fh: BinaryIO) -> int:
 _NEW_FILE_DIFF = ("--binary", "--no-ext-diff", "--no-textconv", "--no-color")
 
 
+def _unprinted_reason(root: pathlib.Path, rel: str) -> str:
+    """Why a new entry that no rule keeps out is not in the patch all the same."""
+    try:
+        what = work_domain.kind(root / rel)
+    except OSError:
+        what = ""
+    return {"dir": "a folder with a Git repository of its own: no patch carries it",
+            "link": "a link to a folder: this patch does not carry it"}.get(what, "gone or unreadable when the patch was made")
+
+
 def _append_untracked_patches(root: pathlib.Path, rels: Sequence[str], fh: BinaryIO, total: int, *,
-                              errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> int:
+                              errors: List[Dict[str, Any]], diagnostics: List[Dict[str, Any]]) -> Tuple[int, List[str]]:
     """Append each untracked path's new-file diff in ``rels`` order, a separator before each once anything precedes
     it: the bytes ``git diff --no-index -- <null> <path>`` prints path by path. One index diff prints the regular
     files where it can (``_new_file_spans``); a path it did not print as a new file (a link, a folder such as an
     untracked nested repository, a path gone since the listing, or every path where the batch cannot run) keeps that
     per-path command, whose meaning there an index diff does not share: it follows a link to a folder and compares
     ``<folder>/null``, and prints nothing for a path it cannot open. The batch's bytes wait beside the patch, on its
-    volume. Returns the running total; after a recorded error nothing more is written (the capture publishes none)."""
+    volume. Returns the running total and the paths nothing was printed for, which the patch does not hold; after a
+    recorded error nothing more is written (the capture publishes none)."""
+    unprinted: List[str] = []
     regular = [rel for rel in rels if _regular_file(root / rel)]
     name = getattr(fh, "name", None)
     with tempfile.TemporaryFile(dir=os.path.dirname(name) if isinstance(name, str) and os.path.isabs(name) else None) as batch:
@@ -730,9 +778,12 @@ def _append_untracked_patches(root: pathlib.Path, rels: Sequence[str], fh: Binar
             if rel in spans:
                 total += _copy_span(batch, fh, *spans[rel])
             else:
-                total += _append_git_output(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, rel], root,
-                                            fh, allow_rc={0, 1}, errors=errors, diagnostics=diagnostics)
-    return total
+                printed = _append_git_output(["git", "diff", "--no-index", *_NEW_FILE_DIFF, "--", os.devnull, rel], root,
+                                             fh, allow_rc={0, 1}, errors=errors, diagnostics=diagnostics)
+                total += printed
+                if not printed:
+                    unprinted.append(rel)
+    return total, unprinted
 
 
 def _regular_file(path: pathlib.Path) -> bool:
@@ -899,7 +950,7 @@ def _wal_index_reason(root: pathlib.Path, rel: str) -> str:
     """A SQLite WAL index never enters a capture: no raw reader opens it (``store.is_wal_index``:
     its bytes are shared memory under the holders' locks), and a copy of its database rebuilds its
     own from the log at the first open. It is excluded before any read, the PEM head included."""
-    return "SQLite WAL index (shared memory a database copy rebuilds from its log)" if work_domain.is_wal_index(root / rel) else ""
+    return WAL_INDEX_EXCLUSION if work_domain.is_wal_index(root / rel) else ""
 
 
 def _untracked_blob_exclude_reason(root: pathlib.Path, rel: str, *, file_outputs: Optional[List[str]] = None,
@@ -943,7 +994,7 @@ def _untracked_blob_exclude_reason(root: pathlib.Path, rel: str, *, file_outputs
     return ""
 
 
-def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str]) -> List[str]:
+def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str], environments: Iterable[str] = ()) -> List[str]:
     """The untracked paths that still need git's binary verdict.
 
     The per-file predicate decides the dotenv policy, the name rules, the PEM head
@@ -956,7 +1007,7 @@ def binary_verdict_candidates(root: pathlib.Path, rels: Sequence[str]) -> List[s
     unrestricted = mode_has_unrestricted_agency(get_runtime_mode())
     out: List[str] = []
     for rel in rels:
-        if (not rel or _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel)
+        if (not rel or _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
                 or _wal_index_reason(root, rel)):
             continue
         try:
@@ -1050,24 +1101,23 @@ def untracked_binary_verdicts(root: pathlib.Path, rels: Sequence[str], *, warnin
 
 
 def untracked_capture_veto_reason(root: pathlib.Path, rel: str, *, file_outputs: Optional[List[str]] = None,
-                                  warnings=None, binary_verdicts: Optional[Dict[str, bool]] = None) -> str:
+                                  warnings=None, binary_verdicts: Optional[Dict[str, bool]] = None,
+                                  environments: Iterable[str] = ()) -> str:
     """Classify an untracked file for Git, file-reference transfer, or exclusion.
 
-    The delegated-run baseline snapshot
-    (``subagent_worktrees.provision_execution_snapshot``) asks the SAME three
-    checks, in the SAME order, that ``write_workspace_patch_artifacts`` applies
-    to untracked files: the dotenv spellings and exact credential leaves first,
-    then the static junk rules, then the blob veto, which reads the head bytes
-    for a PEM private-key header before the size cap and the binary check. One
-    combined predicate here so the snapshot and the patch cannot drift apart
-    about eligibility.
+    In order: the environment-file spellings, the tools' own folders and junk names, then the
+    blob veto, which reads the head bytes for a PEM private-key header before the size cap and
+    the binary check. A delegated run's result commit asks none of this: it carries what the
+    copy's Git does not ignore (``subagent_worktrees.snapshot_commit``).
     Returns the human-readable patch exclusion reason, or "" for a Git input.
     ``file_outputs`` receives eligible binary/large files which use file
-    artifacts rather than Git blobs; credential/junk exclusions never enter it.
+    artifacts rather than Git blobs; an excluded file never enters it.
     ``binary_verdicts`` comes from one :func:`untracked_binary_verdicts` batch over
-    the whole inventory (``None`` = per-file git verdict, see the blob check).
+    the whole inventory (``None`` = per-file git verdict, see the blob check), and
+    ``environments`` from one ``standing_environments`` over it.
     """
-    reason = _sensitive_untracked_reason(rel) or _patch_exclude_reason(rel) or _wal_index_reason(root, rel)
+    reason = (_sensitive_untracked_reason(rel) or _patch_exclude_reason(rel, environments)
+              or _wal_index_reason(root, rel))
     if reason:
         return reason
     return _untracked_blob_exclude_reason(root, rel, file_outputs=file_outputs, warnings=warnings,

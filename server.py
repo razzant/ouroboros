@@ -93,7 +93,6 @@ from ouroboros.server_event_consumers import rotate_worker_event_journals, start
 from ouroboros.server_maintenance import (  # noqa: F401
     bind_body_lifespan,
     _startup_worker_pids,
-    _installed_skill_names,
     _periodic_supervisor_maintenance,
     _prune_delegated_snapshots,
     _prune_worktrees,
@@ -180,9 +179,8 @@ from ouroboros.server_runtime import (
     has_startup_ready_provider,
     needs_local_model_autostart,
     setup_remote_if_configured,
-    start_ws_heartbeat,
+    start_settings, start_ws_heartbeat,
 )
-from ouroboros.settings_integrity import skill_settings
 
 _supervisor_ready = threading.Event()  # a live generation finished init: the API's `supervisor_ready`
 # Init reached ready or `_supervisor_error`. Stop before init is deliberately no outcome:
@@ -217,9 +215,9 @@ def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: 
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
-    """Start the supervisor once when runtime providers become available."""
+    """Start the supervisor once when runtime providers become available; a failed boot begins nothing until a restart."""
     global _supervisor_thread, _supervisor_error, _bootstrap_ok, _supervisor_starts
-    if not has_startup_ready_provider(settings):
+    if not has_startup_ready_provider(settings) or BOOT.phase() == "failed":
         return False
     with _readiness_lock:  # the live check, this generation's claim on readiness and its start: one step (#5136)
         if ((_supervisor_thread and _supervisor_thread.is_alive()) or _exit_signalled.is_set()
@@ -343,7 +341,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         # chat record, state update or reply; an external transport's Panic goes to its door
         # (``PanicIngress``: a positively bound pair, or a slot observed free) and never registers anyone.
         if panic and not is_external_transport:
-            _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
+            _execute_panic_stop(ctx.consciousness)
             return offset  # Never drain another already-queued message after Panic.
         from supervisor.state import StateUnavailable, control_value
 
@@ -355,7 +353,7 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         ext_known, owner_ext_id, bound_pair = external_owner_binding(st)
         bound_owner = external_identity_present and ext_known and owner_ext_id is not None and bound_pair == (user_id, chat_id)
         if panic and bound_owner:
-            _execute_panic_stop(ctx.consciousness, ctx.kill_workers)
+            _execute_panic_stop(ctx.consciousness)
             return offset
         # A task's owner binding and the owner's zone match the bridge's positive identities, not the display defaults above.
         bound_external_owner = is_external_transport and bound_owner and all(type(value) is int and value > 0 for value in (sender_id, conversation_id))
@@ -528,20 +526,20 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
             _managed_update_active = bool(active_update_tx())
         except Exception:
             _managed_update_active = False
-        block = _has_active_evolution_transaction() or _managed_update_active
-        policy = "rescue_and_block" if block else "rescue_and_reset"
+        evolving = _has_active_evolution_transaction()
+        policy = "rescue_and_block" if evolving or _managed_update_active else "rescue_and_reset"
         from ouroboros.server_restart import _noticed_bootstrap  # its failure, not a deferral, is told
         ok, msg = _safe_restart_serialized(
             _noticed_bootstrap(git_ops_module.safe_restart),
             reason="bootstrap",
             unsynced_policy=policy,
         )
-        if not ok and policy == "rescue_and_block":
+        if not ok and evolving:  # an unfinished update blocks this reset too, and says nothing of the campaign
             try:
                 from supervisor.evolution_lifecycle import disable_evolution_projection, pause_evolution_campaign
 
                 disable_evolution_projection()
-                pause_evolution_campaign(f"bootstrap blocked to protect active evolution transaction: {msg}")
+                pause_evolution_campaign("startup_refused", msg)
             except Exception:
                 log.debug("Failed to pause evolution after blocked bootstrap", exc_info=True)
         return ok, msg
@@ -968,8 +966,8 @@ def _boot_managed_update_tasks(body_stop: threading.Event | None = None) -> bool
         return False
 
 
-def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
-    _execute_panic_stop_impl(consciousness, kill_workers_fn, data_dir=DATA_DIR if data_dir is None else data_dir,
+def _execute_panic_stop(consciousness, data_dir=None) -> None:
+    _execute_panic_stop_impl(consciousness, data_dir=DATA_DIR if data_dir is None else data_dir,
                              panic_exit_code=PANIC_EXIT_CODE, log=log)  # the accepting door's folder, end to end (#5015)
 
 def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
@@ -977,18 +975,16 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
     verb = read_command(command).name
     if verb not in {"/panic", "/restart"}:
         return None
+    if verb == "/panic":  # nothing is loaded for it: a broken module cannot stand between Panic and the exit
+        # ``accepted``: a Panic door's other folder than the one it was built for (#5015)
+        return lambda accepted=None: _execute_panic_stop(_consciousness, data_dir if accepted is None else accepted)
     from supervisor.message_bus import try_get_bridge
 
-    if (verb == "/restart" and _supervisor_thread and _supervisor_thread.is_alive()
+    if (_supervisor_thread and _supervisor_thread.is_alive()
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
-        from supervisor import workers
-
-        if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir if accepted is None else accepted)
-            return True
+    def execute():
         if source != "web":
             from ouroboros.server_control import external_owner_binding
             from supervisor.state import load_state
@@ -1007,7 +1003,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
                 bridge.enqueue_local_message(command, source=source, user_id=user_id,
                                              chat_id=chat_id, **(send_kwargs or {}))
             return True
-        from supervisor import state, git_ops
+        from supervisor import state, git_ops, workers
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
@@ -1086,28 +1082,28 @@ async def lifespan(app):
     if live:  # an imported ASGI app is admitted here; main() already settled the same pre-serve step
         admit_data_root(lifespan_drive_root)
         server_boot.prepare_process_scope(lifespan_drive_root)
-    held_reset = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
-    if held_reset:
-        settings, _, _ = apply_runtime_provider_defaults(load_settings())
-    else:
-        _event_loop = asyncio.get_running_loop()
-        ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
-        # Only an ordinary settings read persists the two compatibility upgrades. Boot
-        # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
-        # The two normalizations are read-side: every reader applies the vocabulary
-        # through config.normalize_settings_raw; readers that need a route re-derive
-        # the provider defaults (task-start projection, Settings GET, onboarding and
-        # the context-fit route resolver). Boot must not be a second author of those defaults.
-        # Like the wizard, readiness takes operator input, not a previous projection.
-        settings, _, _ = apply_runtime_provider_defaults(
-            skill_settings(lambda: load_settings(migrate=True)))
+    _event_loop = asyncio.get_running_loop()
+    ws_heartbeat_task = start_ws_heartbeat(_event_loop, _set_ws_event_loop, _has_ws_clients, broadcast_ws)
+    held = live and server_boot.hold_interrupted_reset(lifespan_drive_root, BOOT)
+    # Only an ordinary settings read persists the two compatibility upgrades. Boot
+    # applies the provider defaults in-process, as launcher_onboarding.prepare_first_run_settings does.
+    # The two normalizations are read-side: every reader applies the vocabulary
+    # through config.normalize_settings_raw; readers that need a route re-derive
+    # the provider defaults (task-start projection, Settings GET, onboarding and
+    # the context-fit route resolver). Boot must not be a second author of those defaults.
+    # Like the wizard, readiness takes operator input, not a previous projection.
+    saved, unread = (load_settings(), "") if held else start_settings(partial(load_settings, migrate=True))
+    settings, _, _ = apply_runtime_provider_defaults(saved)
+    if unread and live:
+        held = server_boot.hold_boot(lifespan_drive_root, BOOT, "settings", unread)
     _apply_settings_to_env(settings)
     served_ui.apply(app, settings)  # the saved UI choice and process-local restart facts, before serving
     # Pin boot-time runtime-mode after env apply; save_settings compares to this owner baseline.
     from ouroboros.config import initialize_runtime_mode_baseline
     initialize_runtime_mode_baseline()
-    if held_reset:
+    if held:
         yield  # keep the owner controls available, with no store, old queue, supervisor or first-run setup
+        ws_heartbeat_task.cancel()
         return
     has_local = needs_local_model_autostart(settings)
 
@@ -1219,7 +1215,8 @@ async def lifespan(app):
             settings, local_model=has_local, boot_managed_update=lambda: _boot_managed_update_tasks(body_stop), warm_daemon=live,
             body_stop=body_stop,
             update_check=(body_stop, _restart_requested, _owner_restart_requested, _exit_signalled) if live else None)),  # the 6 h check
-        ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(lifespan_drive_root, boot))),
+        ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(
+            lifespan_drive_root, boot, startup_owner_command=_startup_owner_command))),
         ("peer_door", lambda: live and server_boot.on_loop(_event_loop, server_boot.serve_peer_door(lifespan_drive_root, boot, supervisor_ready_event=_supervisor_ready, repo_dir=REPO_DIR))),
         ("review_jobs", lambda: live and server_boot.reconcile_review_jobs(lifespan_drive_root)),
         ("extensions", _extensions),
@@ -1452,11 +1449,11 @@ def main() -> int:
     except SettingsIntegrityError as refusal:
         log.error("Server not started: settings verification failed: %s", refusal)
         return 2
-    try:
-        saved_host = str(load_settings().get("OUROBOROS_SERVER_HOST") or "").strip()
+    env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
+    try:  # with a start's patience: a refusal of a few seconds must not bind this server to another address
+        saved_host = "" if env_host else str(start_settings(load_settings)[0].get("OUROBOROS_SERVER_HOST") or "").strip()
     except Exception:
         saved_host = ""
-    env_host = os.environ.get("OUROBOROS_SERVER_HOST", "").strip()
     default_host = (reset_launch and reset_launch.boot_host) or env_host or saved_host or DEFAULT_HOST
     args = parse_server_args(default_host, DEFAULT_PORT)
     host_source = "cli" if args.host_explicit else (

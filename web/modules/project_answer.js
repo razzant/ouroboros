@@ -36,7 +36,7 @@ export function foldHides(words, row) {
     return [...words.getClientRects()].some(rect => rect.height && rect.bottom > edge);
 }
 
-// Host-stamped Project lifecycle rows (§3 Main rows), live and replayed alike:
+// Host-stamped Project lifecycle rows (§3.1 Main rows), live and replayed alike:
 // a mirrored final answer is an ordinary assistant message, the rest System text.
 export function appendProjectRow(addMessage, msg, text, opts) {
     const a = msg.completion_answer;

@@ -28,7 +28,7 @@ from ouroboros.finalization_timing import (  # noqa: F401 — compatibility expo
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
 )
-from ouroboros.redaction import RedactionResult, redact_call_record, redact_projection
+from ouroboros.redaction import RedactionResult, mask_for_log, projected_text, redact_call_record, redact_projection
 from ouroboros.utils import (
     atomic_write_json,
     extract_trailing_json_object,
@@ -1326,7 +1326,7 @@ def persist_physical_candidate(
 
 
 def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
-    """Best-effort salvage of the last persisted assistant text for a task.
+    """Best-effort salvage of the last persisted assistant text for a task, or the answer its ``finish_task`` call gave.
 
     Used by the supervisor kill path: when a worker is hard-killed at the
     deadline, every LLM round was already persisted as an ``llm_*_response``
@@ -1367,6 +1367,9 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             except (OSError, ValueError):
                 continue
             message = payload.get("message") if isinstance(payload, dict) else None
+            from ouroboros.loop_completion_schema import answer_in_finish_call
+            if (answer := answer_in_finish_call(message)) != "":
+                return answer or ""  # it chose to say nothing, and no older text speaks for it
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()
             if not text or _is_delivery_control_payload(text):
@@ -1572,19 +1575,18 @@ def salvaged_output_note(
 
 
 class SecretRedactingLogFilter(logging.Filter):
-    """Mask secret-shaped values in every line of a stdlib logging handler.
-    Root loggers propagate third-party INFO lines verbatim — httpx printed the
-    full Telegram bot token inside its request-URL line every poll cycle.
-    Reuses the projection redaction SSOT (``redaction``: token patterns incl. bot tokens, URL
-    credentials, provider keys); any redaction failure keeps the original
-    record rather than dropping the log line (v6.70.0)."""
+    """Mask the keys saved in Settings and secret-shaped values in all a log record says: message, exception and stack.
+    Logging itself would add the last two after this filter, so the exception is turned into its cached text here, where
+    every formatter finds it; ``exc_info`` stays live for an error tracker. A rule that fails costs no log line."""
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            message = record.getMessage()
-            redacted = str(redact_projection(message).value)
-            if redacted != message:
-                record.msg = redacted
-                record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            for name, text in (("msg", record.getMessage()), ("exc_text", record.exc_text), ("stack_info", record.stack_info)):
+                if text and (redacted := mask_for_log(text, projected_text)) != text:
+                    setattr(record, name, redacted)
+                    if name == "msg":
+                        record.args = ()
         except Exception:
             pass
         return True

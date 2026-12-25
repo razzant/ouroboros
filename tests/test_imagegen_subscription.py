@@ -805,7 +805,7 @@ def test_recovery_cas_loser_requires_durable_accounting_before_whole_ack(
             if racing_state == "abandoned":
                 usage.terminalize_abandoned_attempt(reservation, reason="late_owner_terminal")
             elif racing_state == "terminal" and receipt == "released":
-                checked(release_pre_dispatch_attempt(reservation, ProviderNotDispatched("never started")),
+                checked(release_pre_dispatch_attempt(reservation, ProviderNotDispatched("never started")) == "released",
                         "the racing release did not commit")
             elif racing_state == "terminal":
                 usage.settle_attempt(reservation, {"input_tokens": 10, "output_tokens": 20})

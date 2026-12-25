@@ -13,6 +13,7 @@ from __future__ import annotations
 from tests import _dialogue as dialogue_test
 
 import json
+import os
 import pathlib
 import asyncio
 
@@ -319,6 +320,16 @@ def test_api_extensions_index_lists_extension_skills(tmp_path, monkeypatch):
         _stop_patches(patches)
 
 
+def test_the_server_opens_to_extensions_the_methods_that_the_contract_names(tmp_path):
+    """A method named by the contract alone would register and then answer 405."""
+    from ouroboros.contracts.plugin_api import VALID_EXTENSION_ROUTE_METHODS
+    from ouroboros.gateway.router import collect_routes
+
+    (dispatch,) = [route for route in collect_routes(data_dir=tmp_path)
+                   if getattr(route, "path", "") == "/api/extensions/{skill}/{rest:path}"]
+    assert set(dispatch.methods) == VALID_EXTENSION_ROUTE_METHODS
+
+
 def test_retired_presence_runtime_is_absent_from_cards_and_routes(tmp_path, monkeypatch):
     skills_root = tmp_path / "skills"
     _write_ext(
@@ -417,6 +428,7 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
     import ouroboros.skill_review_runner as skill_review_runner
     import ouroboros.tools.github as github_tools
     from ouroboros import extension_companion as companion
+    from ouroboros.platform_layer import process_start_time
 
     drive_root = tmp_path / "drive"
     roots = drive_root / "skills"
@@ -428,6 +440,8 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
         retiring=waiting["beta"], death_known=False,
         descriptor=SimpleNamespace(skill_name="alpha", name="beta", skill_dir=str(skill_dir.resolve())),
     )
+    supervisor._left_apart["alpha"] = {os.getpid(): process_start_time(os.getpid())}  # whose of the two?
+    assert supervisor.left_running("alpha")
     monkeypatch.setattr(companion, "is_server_process", lambda: True)
     monkeypatch.setattr(companion, "_GLOBAL_SUPERVISOR", supervisor)
 
@@ -458,7 +472,7 @@ def test_extensions_index_collision_row_skips_lifecycle_projections(
         }
     by_source = {row["source"]: row for row in rows}
     assert by_source["clawhub"]["retained_companions"] == waiting
-    assert "retained_companions" not in by_source["external"]
+    assert "retained_companions" not in by_source["external"] and all("left_running" not in row for row in rows)
     assert len({row["collision_row_id"] for row in rows}) == 2
     supervisor._runtimes.clear()  # the monitor proved exit; no durable state is needed to refresh
     settled = extensions_api._build_extensions_index(drive_root, repo_path="")["skills"]
@@ -540,6 +554,10 @@ def test_extensions_index_rows_carry_publication_receipt_fields(tmp_path, monkey
         assert row["manifest_file"] == "SKILL.md"  # a parsed manifest names itself, apart from the payload hash
         assert row["published"] is None
         assert row["published_malformed"] is False
+        assert "left_running" not in row
+        with monkeypatch.context() as patch:  # what a stopped companion had set apart is this row's while it runs
+            patch.setattr("ouroboros.extension_liveness.left_running", lambda name: {"812": "node"} if name == "alpha" else {})
+            assert _row()["left_running"] == {"812": "node"}
 
         write_publication_record(drive_root, "alpha", published)
         row = _row()

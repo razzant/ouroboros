@@ -601,7 +601,7 @@ _QUEUE_FACTS = ("_attempt", "_budget_pause", "_budget_pause_resume", "_working_r
                 "_budget_pause_hold", "_resume_selection", "_continuation_prepared", "queued_at", "priority",
                 "_queue_seq", "root_task_id", "drive_root", "budget_drive_root", "detached_at", "detached_by",
                 "_execution_handoff_sec", "_execution_consumed_sec", "execution_timeout_sec", "admitted_dispatch",
-                "budget_resumed_at", "owner_model", "owner_processing", "_seed_return", "_project_scope_none")
+                "budget_resumed_at", "owner_model", "owner_processing", "_seed_return", "_project_scope_none", "_worker_crashes")
 # What the durable row the turn's own start wrote holds of its built task (``agent._persist_running_record``).
 _STORED_FIELDS = ("chat_id", "actor_id", "project_id", "workspace_root", "workspace_mode", "memory_mode",
                   "task_contract", "metadata", "origin_message_ref", "origin_message_text", "model",
@@ -746,6 +746,14 @@ def owner_resume_lift(task: dict[str, Any], drive_root: Any) -> dict[str, Any]:
         return {"ok": False, "error": "grant_not_recorded", "detail": str(exc)[:200]}
     lift_allowance(task, lift)
     return {}
+
+
+def allowance_lift_line(ctx: Any) -> str:
+    """What a return says of the owner's own Resume that took this turn off its producer allowance; "" while none did (#2566)."""
+    lift = (getattr(ctx, "task_metadata", None) or {}).get("producer_allowance_lifted")
+    return (f"\nThe owner's own Resume moved this turn off its ${float(lift.get('ceiling_usd') or 0):.2f} "
+            "producer allowance: it runs on the ordinary project budget now. Its tree cap, the shared Total "
+            "budget and its deadline still bind, and the spend so far still counts.") if isinstance(lift, Mapping) else ""
 
 
 def lift_live_allowance(ctx: Any, lift: Any) -> None:
@@ -1034,8 +1042,8 @@ def _authorized_continuation(task: Mapping[str, Any]) -> bool:
     if isinstance(handoff, Mapping):
         return bool(handoff.get("restart_transaction_id"))
     recovery = task.get("_working_recovery")
-    if isinstance(recovery, Mapping):
-        return str(recovery.get("cause") or "") != "worker_crash"
+    if isinstance(recovery, Mapping):  # beside a counted crash a failed relay can have kept an earlier return's source
+        return str(recovery.get("cause") or "") != "worker_crash" and not task.get("_worker_crashes")
     return bool(task.get("budget_resumed_at")) and int(task.get("_attempt") or 1) == 1
 
 
@@ -1126,11 +1134,7 @@ class _SavedCarrier:
                 messages.append({"role": "assistant", "content": ready.full_text})
                 unsent = "\nYour answer above stood ready when the application stopped. It was not sent."
         note = reentry_note(self.binding, ctx, parked_by=self.parked_by, observation=observation) + unsent
-        lift = (getattr(ctx, "task_metadata", None) or {}).get("producer_allowance_lifted")
-        if isinstance(lift, Mapping):  # said, not implied (#2566)
-            note += (f"\nThe owner's own Resume moved this turn off its ${float(lift.get('ceiling_usd') or 0):.2f} "
-                     "producer allowance: it runs on the ordinary project budget now. Its tree cap, the shared Total "
-                     "budget and its deadline still bind, and the spend so far still counts.")
+        note += allowance_lift_line(ctx)
         messages.append({"role": "user", "content": note})
         record_reentry_contribution(ctx, messages[-1], observation)
         self.binding.restored = False

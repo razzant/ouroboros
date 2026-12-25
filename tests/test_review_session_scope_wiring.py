@@ -876,23 +876,14 @@ def test_the_brief_of_a_three_file_change_on_the_real_tree_is_measured(tmp_path)
         print(f"  {name:32s} {chars:>9,}")
     assert manifest["brief_chars"] == len(task)
     assert without_diff == manifest["brief_chars"] - sections["diff_slot"]
-    # Measured without the diff slot (2026-10-08): 207,462 on packet B's tree,
-    # 210,553 on the integrated PR-3 tree, whose canon adds the BIBLE review
-    # paragraph and the Coupling questions section (the retired scope brief
-    # alone measured 209,106). The ceiling keeps about the same headroom for the
-    # next index growth (~23K), not a rounding of the measurement.
-    # The engine facts/lifecycle merge (2026-10-08) adds 161 index chars inside this headroom.
-    # The review/swarm/nanny merge (2026-10-22) measures 237,439: its ~20 new modules
-    # grew the repository index past the old 234,000 ceiling; same headroom again.
-    # The 7.12.0 cut (2026-11-22) measures 260,956: 258,964 at the 7.12.0 release merge, then about 2K more
-    # repository index from the modules merged since (#3756, #3981 and others); same headroom again.
-    # After composing DESIGN's whole bible (including the palette and recipes), the same subject measures 267,969.
-    # Keep the ~23K allowance, not the previous tree's ceiling. The excerpt must actually have been selected.
-    # Splitting chapter 6 into five files with openings and §10.2 (2026-11-26) measure 295,181 (285,414 before):
-    # five chapter maps and the openings in the navigation, the closed roads in the inlined invariants.
-    # With the resident Body Map (2026-11-27) the same subject measures 299,375: the Reference Atlas back in the
-    # retrieving navigation, and the constitution, checklist and closed-road lines this change adds, inlined.
-    assert without_diff < 320_000, without_diff
+    # The limit is the measurement without the diff slot plus three percent, so that a growth is seen while it is small.
+    # Whoever raises it says here what grew. 207,462 characters on 2026-10-08; 260,956 on 2026-11-22 with the new modules in
+    # the repository index; 299,375 on 2026-11-27 with chapter 6 in five files, their openings and the closed roads; 339,114
+    # on 2026-12-25 with both books told in whole sentences: 9K more key invariants, 5K more review protocol, 4K more
+    # navigation, 8K more of the handbook. Whole matched chapters and an index that repeated every title measured 467,429.
+    assert without_diff < 349_000, without_diff
+    assert [row["path"] for row in manifest["governance_manifest"] if row["disposition"] == "inline" and "#" not in row["path"]
+            and row["path"].startswith("docs/development/")] == ["docs/development/05-review-and-commit-protocol.md"]
     assert any(row["path"] == "docs/DESIGN.md#Design bible" and row["disposition"] == "inline"
                for row in manifest["governance_manifest"])
     assert sections["repository_index"] > 20_000          # the index really ran

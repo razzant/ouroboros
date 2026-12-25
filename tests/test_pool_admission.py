@@ -324,7 +324,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
     machine(monkeypatch, 9, pressure=True, calls=calls)
     for tid in ("child", "stopped"):
         write_task_result(assigning.root, tid, "scheduled")
-        workers.PENDING.append(child(tid))
+        workers.PENDING.append({**child(tid), "admitted_dispatch": "none"})
     for _tick in range(3):
         workers.assign_tasks()
     assert not assigning.created and [row["id"] for row in workers.PENDING] == ["child", "stopped"]
@@ -342,6 +342,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
                next(row for row in owner if row.startswith("memory_admission: ")))
     cancel_intents.request_cancel(assigning.root, "stopped", reason="owner stop while it waited")
     workers.assign_tasks()
+    queue.drive_cancel_intent_scope("stopped")  # its Stop's own custody ends it, not the pass
     assert [row["id"] for row in workers.PENDING] == ["child"] and not assigning.created
     assert load_task_result(assigning.root, "stopped")["status"] == "cancelled", "Stop ended a waiting row"
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)

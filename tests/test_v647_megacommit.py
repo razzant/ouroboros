@@ -308,30 +308,43 @@ def test_depth_reservation_admits():
     assert _depth_reservation_admits("R", "P", [t(f"d{i}", "ROOT") for i in range(12)], running, 6) is False
 
 
-def test_ensure_cooperative_shared_root_mints_git_tree(monkeypatch):
+def _cooperative_work(tmp_path, monkeypatch, work_id):
+    """A running work with its first record stored, and an empty place for new projects."""
+    from ouroboros.task_results import write_task_result
+
+    projects, data, repo = (tmp_path / name for name in ("projects", "data", "repo"))
+    repo.mkdir()
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects))
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    write_task_result(data, work_id, "running", root_task_id=work_id)
+    return types.SimpleNamespace(repo_dir=str(repo), drive_root=data, task_id=work_id, task_constraint=None,
+                                 is_workspace_mode=lambda: False, is_direct_chat=False), projects, data
+
+
+def _kept_address(data, work_id):
+    from ouroboros.task_store import read_document
+    from ouroboros.tools.control_delegation import COOPERATIVE_WORKSPACE
+
+    return read_document(data, work_id).get(COOPERATIVE_WORKSPACE)
+
+
+def test_ensure_cooperative_shared_root_mints_git_tree(tmp_path, monkeypatch):
     from ouroboros.tools import control_delegation as CD
 
-    projects_root = Path(tempfile.mkdtemp()) / "coop_projects"
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects_root))
-    CD._COOP_SHARED_ROOTS.clear()
-    ctx = types.SimpleNamespace(repo_dir=str(Path(tempfile.mkdtemp())), task_id="root-1")
+    ctx, _projects, data = _cooperative_work(tmp_path, monkeypatch, "root-1")
     path = CD.ensure_cooperative_shared_root(ctx, "root-1")
     assert not path.startswith("⚠️"), path
     assert (Path(path) / ".git").exists()  # a real git tree was minted
     head = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     assert head  # has the seed commit
-    # cached: a second call returns the SAME tree (one shared tree per task-tree)
-    assert CD.ensure_cooperative_shared_root(ctx, "root-1") == path
+    # a second call returns the SAME tree (one shared tree per work), by the address on the work's record
+    assert CD.ensure_cooperative_shared_root(ctx, "root-1") == path == _kept_address(data, "root-1")
 
 
-def test_resolve_cooperative_write_root_routes_flat_parent(monkeypatch):
+def test_resolve_cooperative_write_root_routes_flat_parent(tmp_path, monkeypatch):
     from ouroboros.tools import control_delegation as CD
 
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(Path(tempfile.mkdtemp()) / "p"))
-    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
-    CD._COOP_SHARED_ROOTS.clear()
-    ctx = types.SimpleNamespace(repo_dir=str(Path(tempfile.mkdtemp())), task_id="r2", task_constraint=None,
-                                is_workspace_mode=lambda: False, is_direct_chat=False)
+    ctx, _projects, _data = _cooperative_work(tmp_path, monkeypatch, "r2")
     eff, profile, err = CD.resolve_cooperative_write_root(ctx, "external_workspace", "", "", {"root_task_id": "r2"})
     assert err == "" and eff and (Path(eff) / ".git").exists()
     # an explicit write_root is passed through untouched
@@ -339,54 +352,46 @@ def test_resolve_cooperative_write_root_routes_flat_parent(monkeypatch):
     assert err2 == "" and eff2 == "/some/dir"
 
 
-def test_cooperative_tree_is_registered_only_after_one_childs_checks(tmp_path, monkeypatch):
+def test_cooperative_tree_is_kept_only_after_one_childs_checks(tmp_path, monkeypatch):
     """Both directions with an ordinary double for one child's checks: a refusal that needs no folder creates
-    no tree; a refusal in a fresh tree removes it unregistered; a pass registers it; a registered tree stays
+    no tree; a refusal in a fresh tree removes it and keeps no address; a pass keeps it; a kept tree stays
     shared, unchecked again before a mint, whatever a later child's check answers."""
     from ouroboros.tools import control_delegation as CD
 
-    projects = tmp_path / "projects"
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects))
-    CD._COOP_SHARED_ROOTS.clear()
-    (tmp_path / "repo").mkdir()
-    ctx = types.SimpleNamespace(repo_dir=str(tmp_path / "repo"), task_id="root-3")
+    ctx, projects, data = _cooperative_work(tmp_path, monkeypatch, "root-3")
     asked = []
 
     def admit(answer):
         return lambda root: asked.append(root) or answer(root)
 
     assert CD.ensure_cooperative_shared_root(ctx, "root-3", admit(lambda root: root or "⚠️ caller")) == "⚠️ caller"
-    assert asked == [""] and not projects.exists() and CD._COOP_SHARED_ROOTS == {}
+    assert asked == [""] and not projects.exists() and _kept_address(data, "root-3") is None
     refused = CD.ensure_cooperative_shared_root(ctx, "root-3", admit(lambda root: root and "⚠️ child"))
     fresh = asked[-1]
     assert refused == "⚠️ child" and asked[1:] == ["", fresh] and fresh.startswith(str(projects))
-    assert not Path(fresh).exists() and CD._COOP_SHARED_ROOTS == {}
+    assert not Path(fresh).exists() and _kept_address(data, "root-3") is None
     shared = CD.ensure_cooperative_shared_root(ctx, "root-3", admit(lambda root: ""))
-    assert (Path(shared) / ".git").is_dir() and CD._COOP_SHARED_ROOTS == {"root-3": shared}
+    assert (Path(shared) / ".git").is_dir() and _kept_address(data, "root-3") == shared
     del asked[:]
     assert CD.ensure_cooperative_shared_root(ctx, "root-3", admit(lambda root: "⚠️ later child")) == "⚠️ later child"
-    assert asked == [shared] and Path(shared).is_dir() and CD._COOP_SHARED_ROOTS == {"root-3": shared}
+    assert asked == [shared] and Path(shared).is_dir() and _kept_address(data, "root-3") == shared
 
 
 def test_named_notes_of_a_cooperative_child_are_checked_before_its_shared_tree_exists_and_in_it(tmp_path, monkeypatch):
     """A flat parent's external_workspace child with knowledge_notes, through schedule_subagent. A fictitious
     missing note is refused before anything is prepared: no shared tree, no child drive, no event. A child
     refused in the fresh tree leaves none behind. An accepted child's reader is checked in that very tree, with
-    the acting profile, before the tree is registered for the next wave."""
+    the acting profile, before its address is kept for the next wave."""
     from ouroboros import delegate_readonly_inputs, genesis_project, subagent_work_order
     from ouroboros.knowledge import resolve_knowledge_address, write_knowledge_note
     from ouroboros.tool_access import active_tool_profile
-    from ouroboros.tools import control, control_delegation as CD, control_scheduling
+    from ouroboros.tools import control, control_scheduling
     from ouroboros.tools.registry import ToolContext
     from tests._shared import configure_test_subagent
 
-    projects, data = tmp_path / "projects", tmp_path / "data"
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects))
-    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
-    CD._COOP_SHARED_ROOTS.clear()
+    _ctx, projects, data = _cooperative_work(tmp_path, monkeypatch, "flat-root")
     assert write_knowledge_note(resolve_knowledge_address(data, "alpha-plan", "global"), "Alpha head.\n").ok
     selected = configure_test_subagent(monkeypatch)
-    (tmp_path / "repo").mkdir()
     ctx = ToolContext(repo_dir=tmp_path / "repo", drive_root=data)
     ctx.task_id, ctx.pending_events = "flat-root", []
     prepared, minted, readers = [], [], []
@@ -399,7 +404,7 @@ def test_named_notes_of_a_cooperative_child_are_checked_before_its_shared_tree_e
     def recipient(*args, **kwargs):
         reader = bind(*args, **kwargs)
         readers.append((str(reader.workspace_root), reader.workspace_mode, active_tool_profile(reader),
-                        dict(CD._COOP_SHARED_ROOTS)))
+                        _kept_address(data, "flat-root")))
         return reader
 
     monkeypatch.setattr(delegate_readonly_inputs, "receiving_reader", recipient)
@@ -418,14 +423,15 @@ def test_named_notes_of_a_cooperative_child_are_checked_before_its_shared_tree_e
         refusing.setattr(subagent_work_order, "resolve_named_notes", refuse_in_tree)
         refused = control._schedule_task(ctx, **base, knowledge_notes=[{"topic": "alpha-plan"}])
     assert "refused in the child's folder" in refused and [readers[0][0]] == [handle.path for handle in minted]
-    assert not Path(readers[0][0]).exists() and CD._COOP_SHARED_ROOTS == {} and prepared == ctx.pending_events == []
+    assert not Path(readers[0][0]).exists() and prepared == ctx.pending_events == []
+    assert _kept_address(data, "flat-root") is None
     readers.clear()
     queued = control._schedule_task(ctx, **base, knowledge_notes=[{"topic": "alpha-plan"}, {"topic": "alpha-plan"}])
     [event] = ctx.pending_events
     tree = event["task_constraint"]["write_root"]
-    assert "queued" in queued and readers == [(tree, "external_workspace", "acting_subagent", {})], (queued, readers)
-    assert CD._COOP_SHARED_ROOTS == {"flat-root": tree} and event["knowledge_notes"] == [{"topic": "alpha-plan",
-                                                                                           "scope": "global"}]
+    assert "queued" in queued and readers == [(tree, "external_workspace", "acting_subagent", None)], (queued, readers)
+    assert _kept_address(data, "flat-root") == tree
+    assert event["knowledge_notes"] == [{"topic": "alpha-plan", "scope": "global"}]
     # Checked twice (before the tree, then in it), the repeat is still said once.
     assert sum("knowledge_notes 2" in line for line in queued.splitlines()) == 1, queued
 

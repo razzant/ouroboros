@@ -224,6 +224,7 @@ class SetupInitialState(TypedDict):
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     retainedTier: NotRequired[RetainedTier]  # the old tier the map above holds as filled on the saved routes
     role_tiers_if_unchanged: NotRequired[str]  # the web bootstrap's token of that map: sent back with the draft
+    connections_if_unchanged: NotRequired[str]  # the Settings read token of the named connection list
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
     localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
     launchBackedConnections: List[str]  # ids of shown named keys the launch OUROBOROS_CONNECTIONS supplies: Turn off only
@@ -260,7 +261,8 @@ class SetupBootstrap(TypedDict):
 class OnboardingBootstrapResponse(TypedDict):
     """``GET /api/onboarding/bootstrap``: a read that writes nothing. ``ready`` is the readiness
     ``GET /api/onboarding`` answers with 204; setup completes through ``POST /api/onboarding/complete``.
-    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup."""
+    A boot held for an interrupted Reset instead answers 409 ``reset_interrupted`` and serves no setup; so do settings
+    that are there and cannot be read (409 ``settings_unreadable``)."""
 
     ready: bool
     bootstrap: SetupBootstrap
@@ -335,7 +337,7 @@ class _MainMemoryBudgetCounts(TypedDict, total=False):
 
 
 class MainMemoryBudgetResponse(_MainMemoryBudgetCounts, total=False):
-    """``GET /api/settings?main_memory_budget=1`` (§6.6): the read-only compact Main Nano budget.
+    """``GET /api/settings?main_memory_budget=1`` (§6.12): the read-only compact Main Nano budget.
 
     ``reference`` names the verified template/vocabulary family on success. The internal measurement of a
     pending edit adds ``pending`` only on exact in-process measurement; the Settings GET accepts no edits.
@@ -993,8 +995,9 @@ class FileBrowserListResponse(TypedDict):
 
 
 class FileBrowserReadResponse(TypedDict):
-    """``GET /api/files/read``: text is capped (256 KiB or 120,000 characters, ``truncated``);
-    an image or PDF carries ``media_type`` and a ``content_url`` instead of text."""
+    """``GET /api/files/read``. ``truncated``: ``content`` is for viewing and never to be written back: it is not the whole
+    file or not surely its text; ``read_only`` names why (absent on older cores). An image or PDF carries
+    ``media_type`` and a ``content_url`` instead of text."""
 
     root_path: str
     path: str
@@ -1006,6 +1009,9 @@ class FileBrowserReadResponse(TypedDict):
     is_pdf: bool
     content: str
     truncated: bool
+    # Text only. size: more than 256 KiB or 120,000 characters, the rest left out; encoding: it holds a NUL, or bytes
+    # that are not UTF-8 and stand in ``content`` as U+FFFD. Empty: ``content`` is the file, byte for byte.
+    read_only: NotRequired[List[Literal["size", "encoding"]]]
     media_type: NotRequired[str]
     content_url: NotRequired[str]  # /api/files/content?path=...
 
@@ -1016,17 +1022,22 @@ class FileMkdirRequest(TypedDict):
 
 
 class FileWriteRequest(TypedDict):
-    """Writes unconditionally, so repeating it is safe. ``create: true`` allows a new file."""
+    """Writes ``content`` as sent, in UTF-8 with its own line breaks, over whatever is there: repeating it is safe, and
+    the file keeps its mode. ``create: true`` allows a new file but claims no free name; ``upload`` does. ``expected``
+    is the text the edit began from: a file that holds neither it nor ``content`` by now stays as it is (409)."""
 
     path: str
     content: str
     create: NotRequired[bool]
+    expected: NotRequired[str]
 
 
 class FilePathRequest(TypedDict):
-    """``POST /api/files/delete``: a directory is deleted recursively; a repeat answers 404."""
+    """``POST /api/files/delete``: a directory is deleted recursively, of a link only the link; a repeat answers 404.
+    ``type`` is what the list showed (``symlink`` for a link): an entry that is another kind by now is not deleted (409)."""
 
     path: str
+    type: NotRequired[Literal["dir", "file", "symlink"]]
 
 
 class FileTransferRequest(TypedDict):
@@ -1054,10 +1065,11 @@ class FileChangeResponse(TypedDict, total=False):
 
 
 class FilePathExistsResponse(TypedDict):
-    """A 409 from mkdir, transfer or upload; the original error stays available to legacy readers."""
+    """A 409 from mkdir, transfer or upload, or of a write whose ``expected`` text is no longer there (``file_changed``);
+    the original error stays available to legacy readers."""
 
     error: str
-    code: Literal["path_already_exists"]
+    code: Literal["path_already_exists", "file_changed"]
     name: str  # literal destination leaf
 
 

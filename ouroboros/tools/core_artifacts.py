@@ -7,6 +7,7 @@ wire shapes; ``supervisor.message_bus`` re-validates through the same functions.
 from __future__ import annotations
 
 import base64
+import json
 import mimetypes
 import pathlib
 import uuid
@@ -22,6 +23,11 @@ from ouroboros.utils import path_for_prose
 _MAX_PHOTO_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
+def _refused(ctx: ToolContext, text: str) -> str:
+    """A delivery refused for what the call named, before anything was sent: a corrected call repairs it."""
+    return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
+
+
 def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.Path], str]:
     """The file a delivery verb names, or its published refusal. A relative path means the active workspace
     (read_file's default root), never the process cwd, and refuses without one; absolute and ``~`` stay as is."""
@@ -31,16 +37,14 @@ def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.P
             from ouroboros.tools.registry import active_repo_dir_for
             fp = pathlib.Path(active_repo_dir_for(ctx)).expanduser() / fp
         except Exception as e:
-            text = f"⚠️ Relative file path {file_path!r} has no active workspace to resolve against: {e}. Name the file by its absolute path."
-            return None, _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=text))
+            return None, _refused(ctx, f"⚠️ Relative file path {file_path!r} has no active workspace to resolve against: {e}. Name the file by its absolute path.")
     return fp.resolve(), ""
 
 
 def _file_not_found(ctx: ToolContext, file_path: str, fp: pathlib.Path) -> str:
     """A delivery miss; a relative request also names the workspace file it looked for."""
     where = "" if pathlib.Path(file_path).expanduser().is_absolute() else f" (resolved: {path_for_prose(str(fp))})"
-    text = f"⚠️ File not found: {path_for_prose(file_path)}{where}"
-    return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=text))
+    return _refused(ctx, f"⚠️ File not found: {path_for_prose(file_path)}{where}")
 
 
 def _detect_image_mime(data: bytes) -> str:
@@ -72,7 +76,7 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
         if not fp.exists():
             return _file_not_found(ctx, file_path, fp)
         if fp.stat().st_size > _MAX_PHOTO_FILE_BYTES:
-            return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_PHOTO_FILE_BYTES} bytes."))
+            return _refused(ctx, f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_PHOTO_FILE_BYTES} bytes.")
         try:
             raw = fp.read_bytes()
             mime, name = _detect_image_mime(raw), fp.name
@@ -82,15 +86,15 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
     elif image_base64:
         if image_base64 == "__last_screenshot__":
             if not ctx.browser_state.last_screenshot_b64:
-                return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ No screenshot stored. Take one first with browse_page(output='screenshot')."))
+                return _refused(ctx, "⚠️ No screenshot stored. Take one first with browse_page(output='screenshot').")
             actual_b64, name = ctx.browser_state.last_screenshot_b64, "last browser screenshot"
         else:
             actual_b64 = image_base64
     else:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Provide either file_path or image_base64."))
+        return _refused(ctx, "⚠️ Provide either file_path or image_base64.")
 
     if not actual_b64 or len(actual_b64) < 100:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Image data is empty or too short."))
+        return _refused(ctx, "⚠️ Image data is empty or too short.")
 
     from ouroboros.tools.owner_delivery import (
         deliver_owner_event,
@@ -131,7 +135,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
     if chat_id is None or chat_id == "":
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text="⚠️ No active chat — cannot send video."))
     if not file_path:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Provide a file_path."))
+        return _refused(ctx, "⚠️ Provide a file_path.")
 
     fp, refusal = _delivery_path(ctx, file_path)
     if fp is None:
@@ -139,7 +143,7 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
     if not fp.exists():
         return _file_not_found(ctx, file_path, fp)
     if fp.stat().st_size > _MAX_VIDEO_FILE_BYTES:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_VIDEO_FILE_BYTES} bytes."))
+        return _refused(ctx, f"⚠️ File too large ({fp.stat().st_size} bytes). Max: {_MAX_VIDEO_FILE_BYTES} bytes.")
 
     try:
         raw = fp.read_bytes()
@@ -180,7 +184,7 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
     if chat_id is None or chat_id == "":
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text="⚠️ No active chat — cannot send file."))
     if not file_path:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Provide a file_path."))
+        return _refused(ctx, "⚠️ Provide a file_path.")
 
     fp, refusal = _delivery_path(ctx, file_path)
     if fp is None:
@@ -276,6 +280,16 @@ class QuizValidationError(ValueError):
         self.code = code
 
 
+def _options_as_sent(options: Any) -> Any:
+    """The options as the list they are: a list sent as its own JSON text has that one meaning, and nothing is no option."""
+    if isinstance(options, str):
+        try:
+            options = json.loads(options)
+        except ValueError:
+            pass
+    return options or []
+
+
 def validate_quiz_payload(
     question: Any, options: Any, stake: Any, assumption: Any,
     *, wait_for_answer: bool = False, max_wait_minutes: Any = None, task: Optional[dict] = None,
@@ -296,35 +310,27 @@ def validate_quiz_payload(
     label, which is button text, has a bound, and an over-long label refuses
     the card instead of being sliced.
     """
+    problems: List[tuple[str, str]] = []  # all of them at once: each further refusal costs the asker a round
     q_text = str(question or "").strip()
     if not q_text:
-        raise QuizValidationError("QUIZ_QUESTION_INVALID", "question must be non-empty.")
-    if options is None:
+        problems.append(("QUIZ_QUESTION_INVALID", "question is empty"))
+    options = _options_as_sent(options)
+    if not isinstance(options, list):
+        problems.append(("QUIZ_OPTIONS_INVALID", f"options is {type(options).__name__}, not a list of "
+                         "{label, detail, recommended}; leave it out for an open question"))
         options = []
-    if not isinstance(options, list) or len(options) > _MAX_QUIZ_OPTIONS:
-        raise QuizValidationError(
-            "QUIZ_OPTIONS_INVALID",
-            f"provide at most {_MAX_QUIZ_OPTIONS} options.",
-        )
+    if len(options) > _MAX_QUIZ_OPTIONS:
+        problems.append(("QUIZ_OPTIONS_INVALID", f"options has {len(options)} rows, a card holds at most {_MAX_QUIZ_OPTIONS}"))
     cleaned: List[Dict[str, Any]] = []
-    for item in options:
-        if isinstance(item, str):
-            item = {"label": item}
-        if not isinstance(item, dict):
-            raise QuizValidationError(
-                "QUIZ_OPTIONS_INVALID", "each option needs a label."
-            )
+    for number, item in enumerate(options, 1):
+        item = {"label": item} if isinstance(item, str) else item if isinstance(item, dict) else {}
         label = str(item.get("label") or "").strip()
-        detail = str(item.get("detail") or "").strip()
+        detail = str(item.get("detail") or item.get("description") or "").strip()  # the same words under another name
         if not label:
-            raise QuizValidationError(
-                "QUIZ_OPTIONS_INVALID", "each option needs a non-empty label."
-            )
-        if len(label) > _MAX_QUIZ_LABEL_CHARS:
-            raise QuizValidationError(
-                "QUIZ_OPTIONS_INVALID",
-                f"option labels must be at most {_MAX_QUIZ_LABEL_CHARS} characters.",
-            )
+            problems.append(("QUIZ_OPTIONS_INVALID", f"option {number} has no label"))
+        elif len(label) > _MAX_QUIZ_LABEL_CHARS:
+            problems.append(("QUIZ_OPTIONS_INVALID", f"option {number}: its label has {len(label)} characters, a button "
+                             f"holds at most {_MAX_QUIZ_LABEL_CHARS}; shorten it and put the rest into detail"))
         option: Dict[str, Any] = {"label": label}
         if detail:
             option["detail"] = detail
@@ -334,17 +340,20 @@ def validate_quiz_payload(
     if sum(1 for option in cleaned if option.get("recommended")) > 1:
         # One recommendation: the durable record keeps one index, so every surface
         # (live card, replay, Telegram, parent frame) must be able to show the same one.
-        raise QuizValidationError("QUIZ_RECOMMENDED_INVALID", "mark at most one option as recommended.")
+        problems.append(("QUIZ_RECOMMENDED_INVALID", "more than one option is marked recommended; mark at most one"))
     assumption_text = str(assumption or "").strip()
     if not isinstance(wait_for_answer, bool):
-        raise QuizValidationError("QUIZ_WAIT_INVALID", "wait_for_answer must be a boolean.")
-    if not assumption_text and not wait_for_answer:
-        raise QuizValidationError(
-            "QUIZ_ASSUMPTION_REQUIRED",
-            "state the assumption you continue under until the owner answers "
-            "(what you do meanwhile, for example your recommended option).",
-        )
-    bound = _validate_wait_bound(max_wait_minutes, wait_for_answer=wait_for_answer, task=task)
+        problems.append(("QUIZ_WAIT_INVALID", "wait_for_answer must be true or false"))
+    elif not assumption_text and not wait_for_answer:
+        problems.append(("QUIZ_ASSUMPTION_REQUIRED", "assumption is empty: say there what you do until the answer comes, "
+                         "for example your recommended option (only a root task can wait instead: wait_for_answer=true)"))
+    bound = None
+    try:
+        bound = _validate_wait_bound(max_wait_minutes, wait_for_answer=wait_for_answer is True, task=task)
+    except QuizValidationError as exc:
+        problems.append((exc.code, str(exc)))
+    if problems:
+        raise QuizValidationError(problems[0][0], "; ".join(text.rstrip(".") for _, text in problems) + ".")
     return {
         "question": q_text,
         "options": cleaned,
@@ -362,72 +371,48 @@ ESCALATE_TOOL_SCHEMA: Dict[str, Any] = {
     "description": (
         (
             'Escalate one decision outside my authority, or one my human asked me to ask, to the nearest mind '
-            'that holds it: my human by card, a parent task by mailbox; within my authority I decide.\n\n'
+            'that holds it: my human by card, a parent task by mailbox; within my authority I decide. A call takes '
+            'question, options (0-6 rows of {label, detail, recommended}, none for an open question) and '
+            'assumption, or wait_for_answer=true.\n\n'
             'Before asking: what did whoever set this work ask, in their words, and which condition, limit or '
             "doubt here is mine, a helper's or a reviewer's? What rests on a real fault, limit or boundary "
             'stays; the rest is mine to drop, and I act, naming the risk.\n\n'
             'The card stands alone, later, outside the room: explain the work, the fork, who raised it and its '
             'consequences in ordinary words, never bare IDs or names. Quote available words verbatim, disclose '
-            'missing wording and label my interpretation. Offer 0-6 real alternatives (none for an open '
-            'question): my working proposal is one, a substantive position I or a helper set aside is one at '
-            'its strongest with its cost and why I set it aside, and I mark my recommendation. By default I '
-            'state my assumption and keep working; I wait only when the next step is irreversible, costly to '
-            'redo or blocked without the answer. A plain clarification ends this turn; a waited question keeps '
-            'it live. One card frames a shared cause for all affected works, named. I use an applicable answer '
-            "already in view without asking again and keep my open cards consistent with it; another work's "
-            'open card may already ask this. Before finishing I close, with a reason, only my unanswered '
-            'questions whose answer can no longer matter. From Presence work in a place conversation the card '
-            'goes privately to Main: in a private chat with my human I tell them there, before any wait, what I '
-            'asked and where; in a shared place I judge what suits that audience.'
+            'missing wording and label my interpretation. Offer real alternatives: my working proposal is one, a '
+            'substantive position I or a helper set aside is one at its strongest with its cost and why I set it '
+            'aside, and I mark my recommendation. By default I state my assumption and keep working; I wait only '
+            'when the next step is irreversible, costly to redo or blocked without the answer. A clarification '
+            'asked in my plain reply ends this turn; a waited question keeps it live. One card frames a shared '
+            'cause for all affected works, named. I use an applicable answer already in view without asking again '
+            "and keep my open cards consistent with it; another work's open card may already ask this. Before "
+            'finishing I close, with a reason, only my unanswered questions whose answer can no longer matter. '
+            'From Presence work in a place conversation the card goes privately to Main: in a private chat with '
+            'my human I tell them there, before any wait, what I asked and where; in a shared place I judge what '
+            'suits that audience.'
         )
     ),
     "parameters": {"type": "object", "properties": {
         "reply_to": REPLY_TO_SCHEMA,
-        "request_id": {"type": "string", "description": "Root cards only, max 128 chars: reuse after uncertain delivery with identical fields; change key to wait again. Retained Presence asks go privately to Main, deduping identical asks from this work when key omitted; elsewhere omission mints a card. Parent mail ignores key: on ESCALATE_UNWRITTEN, check arrival before resending."},
-        "action": {"type": "string", "enum": ["ask", "close"], "default": "ask", "description": (
-            "ask (default) sends a question; close retires one, with quiz_id and a reason. Closure records "
-            "my decision, never my human's approval.")},
-        "quiz_id": {"type": "string", "description": "Existing question to close; used only with action=close."},
-        "question_task_id": {"type": "string", "description": "Question author for action=close; defaults to this task. Your own, a recorded Continue/retry predecessor's, or an already finished task's question may be closed; another live task's may not."},
-        "reason": {"type": "string", "description": "Required explanation shown beside an explicitly closed question. Silence or task completion is not approval."},
+        "request_id": {"type": "string", "description": "For a card to my human: a key of my own, at most 128 characters. After an uncertain delivery I send the same fields under the same key, and no second card appears. Without a key every call makes a new card, except that an identical question from Presence work joins its first one."},
+        "action": {"type": "string", "enum": ["ask", "close"], "default": "ask", "description": "ask sends a question; close retires one, with quiz_id and a reason. Closing records my decision, never my human's approval."},
+        "quiz_id": {"type": "string", "description": "With action=close: the question to close."},
+        "question_task_id": {"type": "string", "description": "With action=close: the task that asked, if not this one. I may close a question of my own, of the work this one continues or retries, or of a task that has finished; not another live task's."},
+        "reason": {"type": "string", "description": "With action=close, required: why it is closed. My human reads it beside the question."},
         "materials": {"type": "array", "items": {"type": "object", "properties": {
-            "task_id": {"type": "string", "description": "Artifact's owning task; defaults to this task. Your task, descendants and recorded Continue/retry predecessors are supported."},
-            "name": {"type": "string", "description": "Exact registered artifact name from the task result inventory; never a filesystem path."},
-        }, "required": ["name"], "additionalProperties": False}, "description": "Existing artifacts needed to answer this question. Selected bytes are retained before publication; no automatic report attachment."},
-        "question": {"type": "string", "description": (
-            "The self-contained explanation of one decision, in the reader's language. "
-            "Markdown renders in chat. No quiz-specific character limit.")},
+            "task_id": {"type": "string", "description": "The task that has the artifact; this one if omitted. Also a helper's, or that of the work this one continues or retries."},
+            "name": {"type": "string", "description": "Exact artifact name as that task's result lists it, never a path."},
+        }, "required": ["name"], "additionalProperties": False}, "description": "Artifacts my human needs in order to answer. The question keeps a copy of each as it is now; no report is attached by itself."},
+        "question": {"type": "string", "description": "The decision, explained so that it can be read alone, in the reader's language. Markdown is rendered. Its length has no limit of its own."},
         "options": {"type": "array", "items": {"type": "object", "properties": {
-            "label": {"type": "string", "description": (
-                "Short name of the choice, understandable to the reader on a button "
-                "(max 120 characters).")},
-            "detail": {"type": "string", "description": (
-                "What choosing this option changes for the human: what they gain and what "
-                "they give up, including any relevant cost, delay or lost capability (optional).")},
-            "recommended": {"type": "boolean", "description": (
-                "True on the one option you recommend; omitted or false otherwise.")},
-        }, "required": ["label"]}, "description": (
-            "Optional 0-6 mutually exclusive alternatives for this decision; omit for an open "
-            "question answered in the human's own words.")},
-        "stake": {"type": "string", "description": (
-            "What depends on this decision for the human or the work (optional).")},
-        "assumption": {"type": "string", "description": (
-            "What you will do while the question remains unanswered. Required when continuing "
-            "without a wait; may be empty when wait_for_answer=true. It is your assumption, "
-            "not the human's answer.")},
-        "wait_for_answer": {"type": "boolean", "default": False, "description": (
-            "Live roots: wait for addressed owner input before another model round. Waiting keeps "
-            "this work alive with what it holds — its browser, task-session connections, services "
-            "and, when it holds one, its folder's lane — until the answer, the wait bound, a restart or "
-            "another ending. My wait starts after this tool batch, without model calls; my waiting questions "
-            "share one wait. The first incoming message ends it, even from another sender; only my human's "
-            "answer answers the question. Default false: the card stays answerable while the work goes on "
-            "under its stated assumption. Either way the card stays answerable from Main after the task ends, "
-            "and a late answer still arrives.")},
-        "max_wait_minutes": {"type": "integer", "description": (
-            "Optional positive whole-minute bound for wait_for_answer, within the task's "
-            "existing lifetime limit. On expiry, resume with a system notice; the card stays "
-            "answerable. Silence is not an answer.")},
+            "label": {"type": "string", "description": "The choice in a few words, as its button shows it (at most 120 characters)."},
+            "detail": {"type": "string", "description": "What this choice changes for my human: what they gain and what they give up, with any cost, delay or lost capability."},
+            "recommended": {"type": "boolean", "description": "true on the one option I recommend."},
+        }, "required": ["label"]}, "description": "Choices that exclude each other. My human can always answer in their own words instead, so no option is needed for that."},
+        "stake": {"type": "string", "description": "What depends on this decision for my human or the work."},
+        "assumption": {"type": "string", "description": "What I do until the answer comes. Required unless wait_for_answer=true. It is my assumption, not my human's answer."},
+        "wait_for_answer": {"type": "boolean", "default": False, "description": "true, in a live root task only: after this batch of calls the work waits, without model calls. It stays alive with what it holds (its browser, task-session connections, services and, when it holds one, its folder's lane) until the answer, the wait bound, a restart or another ending. My waiting questions share one wait. The first incoming message ends it, even from another sender; only my human's answer answers the question. Waited for or not, the card stays answerable from Main after the task ends, and a late answer still arrives."},
+        "max_wait_minutes": {"type": "integer", "description": "With wait_for_answer: the longest wait in whole minutes, within the task's own time limit; omitted, only that limit binds. When it runs out the work goes on with a notice. Silence is not an answer."},
     }},
 }
 
@@ -643,8 +628,9 @@ def _escalate(
     except QuizValidationError as exc:
         # Typed, and it says what did NOT happen: a refusal that only restates the rule is retried unchanged.
         return argument_refusal(ctx, exc.code, [str(exc)], effect="The quiz was not sent.")
-    ignored_bound = (" max_wait_minutes ignored: it applies only to wait_for_answer=true."
-                     if max_wait_minutes is not None and not wait_for_answer else "")
+    notes = ((" max_wait_minutes ignored: it applies only to wait_for_answer=true."
+              if max_wait_minutes is not None and not wait_for_answer else "")
+             + (" options came as text; the list written in it was read." if isinstance(options, str) and payload["options"] else ""))
     task_id = str(getattr(ctx, "task_id", "") or "").strip()
     if not task_id:
         return "⚠️ ESCALATE_UNAVAILABLE: escalate requires an active task context."
@@ -665,7 +651,9 @@ def _escalate(
     wait_owner = callable(getattr(ctx, "owner_wait_callback", None)) or (
         origin is not None and callable(getattr(ctx, "review_wait_callback", None)))
     if wait_for_answer and (parent_task_id or not wait_owner):
-        return "⚠️ ESCALATE_UNAVAILABLE: required owner waiting needs a root task with a live continuation owner."
+        return ("⚠️ ESCALATE_UNAVAILABLE: the quiz was not sent: only a live root task can wait for its answer"
+                + (", and this is a helper, whose question goes to its parent" if parent_task_id else "")
+                + ". Send it without wait_for_answer and say in assumption what you do meanwhile.")
     if wait_for_answer:
         from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 
@@ -778,10 +766,10 @@ def _escalate(
         return (f"OK: escalated to parent task {parent_task_id}; continuing under "
                 f"assumption: {payload['assumption']}"
                 + ("\n" + reply_instruction(reply_to) if reply_to else "")
-                + (f" ({ignored_bound.strip().rstrip('.')})" if ignored_bound else ""))
+                + (f" ({notes.strip().rstrip('.')})" if notes else ""))
 
     # Root task: the owner gets a typed quiz card.
-    from ouroboros.owner_quiz import asked_or_full, record_asked
+    from ouroboros.owner_quiz import _QUIZ_CAP, asked_or_full, record_asked
 
     fingerprint = ""
     if origin is not None or request_id:
@@ -839,18 +827,15 @@ def _escalate(
     )
     if asked.get("refused"):
         if asked["refused"] in {"request_id_conflict", "wait_ended"}:
-            problem = ("The previous wait ended; use a new request_id to wait again"
-                       if asked["refused"] == "wait_ended" else "request_id already names different question fields")
+            problem = ("The previous wait ended; use a new request_id to wait again" if asked["refused"] == "wait_ended"
+                       else "this request_id already names a question with other fields; a new question needs its own")
             return argument_refusal(ctx, "QUIZ_REQUEST_CONFLICT", [problem],
                                     effect="The original question is unchanged; no new question or wait was selected.")
         if asked["refused"] == "owner_questions_unavailable":
             return _questions_unavailable(ctx, "The current-question address could not be registered")
-        if wait_for_answer:
-            return ("⚠️ ESCALATE_UNAVAILABLE: the task already has the maximum number "
-                    "of open owner questions. No default answer or wait was selected.")
-        return ("⚠️ ESCALATE_UNAVAILABLE: this task already has the maximum "
-                "number of unanswered owner questions open; proceed under your "
-                f"stated assumption: {payload['assumption']}")
+        return (f"⚠️ ESCALATE_UNAVAILABLE: the quiz was not sent: this task may keep {_QUIZ_CAP} unanswered questions and has "
+                "them. Closing one that no longer matters (action=close) makes room. "
+                + ("No wait was selected." if wait_for_answer else f"Meanwhile your assumption stands: {payload['assumption']}"))
     from ouroboros.tools.owner_delivery import deliver_owner_event, show_record
 
     if asked.get("state") != "open":
@@ -894,11 +879,21 @@ def _escalate(
         return (f"OK: quiz {quiz_id} {delivered}; {limit}, "
                 "preserving its live browser and releasing active execution capacity. "
                 "Any incoming mail or an owner hurry request ends the wait; only an owner answer "
-                "answers the question. Other mail leaves the card open. Stop and task deadlines still apply." + show)
+                "answers the question. Other mail leaves the card open. Stop and task deadlines still apply." + notes + show)
     return (f"OK: quiz {quiz_id} {delivered}; continuing under assumption: "
             f"{payload['assumption']}. The answer (if any) arrives as an owner "
             "quiz answer in a later round; the card stays answerable after this "
-            f"task ends — a later answer reaches this chat as an ordinary owner message.{ignored_bound}{show}")
+            f"task ends — a later answer reaches this chat as an ordinary owner message.{notes}{show}")
+
+
+_CLOSE_REFUSALS = {  # what each refusal of ``owner_quiz.record_closed`` says to the mind that asked for the closing
+    "close_reason_required": "reason is empty; your human reads it beside the closed question",
+    "quiz_not_found": "the task that question_task_id names (this one if omitted) has no question with this quiz_id",
+    "quiz_closed": "it is already closed",
+    "quiz_already_answered": "it is already answered",
+    "question_not_owned": "another live task asked it, so only that task or your human can close it",
+    "secret_save_in_progress": "a secret entered on its card is being saved now",
+}
 
 
 def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_task_id: str) -> str:
@@ -914,7 +909,8 @@ def _close_owner_question(ctx: ToolContext, quiz_id: str, reason: str, question_
     source_task = str(question_task_id or task_id)
     outcome = record_closed(root, source_task, quiz_id=quiz_id, reason=reason, actor_task_id=task_id)
     if not outcome.get("ok"):
-        return argument_refusal(ctx, "QUIZ_CLOSE_REFUSED", [str(outcome.get("error"))], effect="The question remains unchanged.")
+        error = str(outcome.get("error"))
+        return argument_refusal(ctx, "QUIZ_CLOSE_REFUSED", [_CLOSE_REFUSALS.get(error, error)], effect="The question remains unchanged.")
     block = outcome["block"]
     if source_task == task_id and getattr(ctx, "_owner_wait_requested", "") == str(quiz_id):
         # A model may ask and explicitly close within the same tool batch;

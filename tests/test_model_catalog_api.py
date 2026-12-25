@@ -53,7 +53,7 @@ def test_model_catalog_tags_provider_values(monkeypatch):
         }[provider_id]
         return [model_catalog_api._build_model_catalog_entry(provider_id, provider_label, model_id, model_id)]
 
-    async def fake_gigachat(_credentials, _scope, _base_url, _verify, _user="", _password=""):
+    async def fake_gigachat(_target):
         return [model_catalog_api._build_model_catalog_entry("gigachat", "GigaChat", "giga-pro", "giga-pro")]
 
     monkeypatch.setattr(model_catalog_api, "_fetch_openrouter_model_catalog", fake_openrouter)
@@ -950,6 +950,27 @@ def test_a_draft_read_binds_a_kept_key_to_its_own_saved_row_or_pair(monkeypatch,
     assert moved == asked and "https://elsewhere.example/v1" not in [call[2] for call in moved]
 
 
+def test_a_setup_draft_can_list_models_for_a_disabled_hopscotch_key_with_padded_identity(monkeypatch, tmp_path):
+    from ouroboros.gateway.secret_rows import mask_connections
+    from ouroboros.hopscotch import BASE_URL
+
+    key, provider = "sk-kept-hopscotch-fixture-1234567890", "openai-compatible@own"
+    row = {"kind": " openai-compatible ", "name": " own ", "profile": "hopscotch",
+           "api_key": key, "base_url": BASE_URL, "enabled": False}
+    saved = {"OUROBOROS_CONNECTIONS": [row]}
+    [masked] = mask_connections([row])
+    draft_row = {**masked, "kind": "openai-compatible", "name": "own", "enabled": True}
+    response, asked = _draft_catalog(monkeypatch, tmp_path, saved, {"OUROBOROS_CONNECTIONS": [draft_row]}, provider=provider)
+    assert response.status_code == 200 and response.json()["errors"] == []
+    assert [item["value"] for item in response.json()["items"]] == [f"{provider}::served"]
+    assert asked == [("openai-compatible", key, BASE_URL, False)]
+
+    moved = {**draft_row, "base_url": "https://elsewhere.example/v1"}
+    response, asked = _draft_catalog(monkeypatch, tmp_path, saved, {"OUROBOROS_CONNECTIONS": [moved]}, provider=provider)
+    assert response.status_code == 400 and asked == []
+    assert not row["enabled"] and not (tmp_path / "settings.json").exists()
+
+
 def test_the_shown_price_is_the_catalog_row_fetch_openrouter_pricing_reads():
     from unittest.mock import MagicMock, patch
     from ouroboros.gateway.management_contracts import ModelPrice
@@ -1515,3 +1536,77 @@ def test_named_connections_only_list_overrides_the_global_provider_pin(public_en
 def test_the_processing_read_takes_no_catalog_parameter_even_empty(public_endpoints, query):
     status, answer = _processing("vendor/tier-model", **query)
     assert status == 400 and "processing_model" in answer["error"]
+
+
+@pytest.mark.parametrize("door", ["saved list", "draft list", "test discovery"])
+def test_a_model_list_of_this_computer_is_read_past_the_proxy_that_the_others_need(monkeypatch, door):
+    """Behind a proxy Settings lists the models of a server on this computer (Ollama, LM Studio), as Main sends to it:
+    directly, whatever ``NO_PROXY`` says. A provider beyond the proxy is still read through it, by the same client, and
+    a ``NO_PROXY`` server directly. Real loopback sockets: the server and the proxy each list one model, their own."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Lists(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.asked.append(self.path)
+            body = json.dumps({"data": [{"id": self.server.model}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    servers = []
+    for model in ("own-model", "far-model"):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Lists)
+        server.model, server.asked = model, []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+    own, proxy = servers
+    resolve, here = socket.getaddrinfo, ("localhost", "runner.lan")  # its LAN name too
+
+    def getaddrinfo(host, *args, **kwargs):  # an event loop asks for the name in bytes
+        name = host.decode() if isinstance(host, bytes) else host
+        return resolve("127.0.0.1" if name in here else host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    for name in ("HTTP_PROXY", "ALL_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_port}")
+    monkeypatch.setenv("NO_PROXY", "runner.lan")
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input", lambda *_a, **_k: None)
+    monkeypatch.setattr(model_catalog_api, "_subscription_model_catalog", lambda *_a: {"items": [], "errors": []})
+    addresses = {f"http://{host}:{own.server_port}/v1": "own-model" for host in (*here, "127.0.0.1")}
+    addresses["http://gateway.invalid/v1"] = "far-model"
+    rows = [{"kind": "openai-compatible", "name": f"row{index}", "base_url": base, "api_key": "k"}
+            for index, base in enumerate(addresses)]
+    settings = {"OUROBOROS_CONNECTIONS": rows}
+
+    async def draft(base_url):
+        async def body():
+            return {"baseUrl": base_url, "apiKey": "k"}
+        answer = await model_catalog_api.api_openai_compatible_models(SimpleNamespace(json=body))
+        return json.loads(answer.body).get("models")
+
+    try:
+        if door == "saved list":
+            payload = asyncio.run(model_catalog_api.catalog_payload(settings))
+            assert payload["errors"] == []
+            listed = {item["provider_id"]: item["id"] for item in payload["items"]}
+            assert [listed[f"openai-compatible@{row['name']}"] for row in rows] == list(addresses.values())
+        elif door == "draft list":
+            assert [asyncio.run(draft(base)) for base in addresses] == [[model] for model in addresses.values()]
+        else:
+            found = [model_catalog_api._discover_provider_test_model(f"openai-compatible@{row['name']}", settings)
+                     for row in rows]
+            assert [value.partition("::")[2] for value in found] == list(addresses.values())
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    assert own.asked == ["/v1/models"] * 3 and proxy.asked == ["http://gateway.invalid/v1/models"]

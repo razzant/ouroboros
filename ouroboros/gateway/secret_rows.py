@@ -13,9 +13,9 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Callable, Dict
 
-from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
-from ouroboros import qwencloud
-from ouroboros.compatible_profiles import key_move_profile
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS, ollama_keep_alive
+from ouroboros import hopscotch, qwencloud
+from ouroboros.compatible_profiles import key_move_profile, profile_of
 from ouroboros.secret_masking import (
     MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret,
     mask_mcp_url, mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
@@ -162,8 +162,13 @@ def mask_connections(rows: Any) -> list:
         if isinstance(row, dict):
             clone = dict(row)
             for field, flat in _secret_fields(clone):
-                if str(clone.get(field) or ""):
-                    clone[field] = mask_settings_secret(flat, clone[field])
+                if value := str(clone.get(field) or ""):
+                    # Mask the key the compatible client sends. Padding can otherwise shrink a
+                    # placeholder on read-back or make a short key look long enough to show.
+                    if flat == PROVIDER_KINDS["openai-compatible"].flat_key("api_key"):
+                        # Keep the legacy echo for blank-filled keys. The new Hopscotch form reads them as unset.
+                        value = value.strip() or ("" if profile_of(row) == hopscotch.PROFILE else "***")
+                    clone[field] = mask_settings_secret(flat, value)
             out.append(clone)
     return out
 
@@ -338,6 +343,12 @@ def _compared_row(key: str, row: dict) -> dict:
         compared = {**canonical_row(row), "enabled": row.get("enabled", True),
                     "kind": str(row.get("kind") or "").strip(), "name": str(row.get("name") or "").strip(),
                     CONSENT_FIELD: consent_token(row.get(CONSENT_FIELD)) or None}
+        if compared["kind"] == "openai-compatible":
+            # Outer padding affects neither the key nor the address the editor/runtime use.
+            for field in ("api_key", "base_url"):
+                if isinstance(value := compared.get(field), str):
+                    compared[field] = value.strip()
+            compared["ollama_keep_alive"] = ollama_keep_alive(row.get("ollama_keep_alive"))
         if compared["kind"] == "gigachat" and isinstance(value := compared.get("verify_ssl_certs"), (bool, str)):
             # GigaChat's route reads these known spellings alike; the editor posts a string for a JSON bool.
             if (word := str(value).strip().lower()) in ("0", "false", "no", "off"):

@@ -12,6 +12,7 @@ import pytest
 import supervisor.git_ops as git_ops
 import supervisor.update_merge as update_merge
 from ouroboros.dialogue_store import THREAD_FORMAT
+from tests._file_tools import repo_write
 
 
 def _git(repo, *args):
@@ -181,13 +182,16 @@ def test_materialize_projects_version_to_target_and_pins_m0(tmp_path, monkeypatc
         assert update_merge._merge_head_sha() == plan["target_sha"]
         if path.endswith("unreadable"):
             assert result["reason"] == "unknown_assisted_state" and not enqueued
-            assert update_merge.read_update_tx() == {**before, "assisted_recovery_hold": "git_unverified"}
+            held = update_merge.read_update_tx()
+            assert held.pop("resolution_tree")  # what this start saw of the merge is kept, though it is not counted
+            assert held == {**before, "assisted_recovery_hold": "git_unverified"}
             assert _git(repo, "show", ":VERSION").stdout == "2.0.0\n"
             assert not _supervisor_events(tmp_path, "managed_update_rescue_captured")
             assert not update_merge.authorized_assisted_task("resolver", _authority_metadata(before))
             result = update_merge.finalize_managed_update_on_boot()
             assert "assisted_recovery_hold" not in update_merge.read_update_tx()
-        assert result["resumed"] and result["resolution_attempts"] == 2
+        # The held start projected VERSION itself, so the next one finds the merge further along and is the first again.
+        assert result["resumed"] and result["resolution_attempts"] == (1 if path.endswith("unreadable") else 2)
         saved = update_merge.read_update_tx()
         assert saved["conflict_paths"] == enqueued[0]["conflict_paths"] == []
         m0 = saved["m0_tree"]
@@ -615,7 +619,6 @@ def test_managed_update_tool_gate_fails_closed_when_state_is_unavailable(monkeyp
 
 
 def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, monkeypatch):
-    from ouroboros.tools import git as git_tool
     from ouroboros.tools.registry import ToolContext
 
     repo, head = _init_repo(tmp_path)
@@ -627,7 +630,7 @@ def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, mo
     }
     metadata = _authority_metadata(tx_data)
     update_merge.write_update_tx(tx_data)
-    monkeypatch.setattr(git_tool, "_current_runtime_mode", lambda: "advanced")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
 
     authorized = ToolContext(
         repo_dir=repo,
@@ -641,8 +644,8 @@ def test_authorized_resolver_can_edit_any_conflicting_official_file(tmp_path, mo
         task_id="unrelated-task",
     )
 
-    result = git_tool._repo_write(authorized, path="BIBLE.md", content="reconciled\n")
-    blocked = git_tool._repo_write(other, path="BIBLE.md", content="unrelated\n")
+    result = repo_write(authorized, path="BIBLE.md", content="reconciled\n")
+    blocked = repo_write(other, path="BIBLE.md", content="unrelated\n")
 
     assert "Written 1 file" in result
     assert (repo / "BIBLE.md").read_text(encoding="utf-8") == "reconciled\n"
@@ -1748,6 +1751,42 @@ def test_boot_cap_rollback_rescues_before_reset(tmp_path, monkeypatch):
     rolled = _supervisor_events(tmp_path, "managed_update_rolled_back")
     assert rolled and rolled[-1]["rescue_path"] == str(rescue_dirs[0])
     assert rolled[-1]["reason"] == "assisted_resolution_expired"
+
+
+def test_boot_counts_only_the_starts_that_brought_a_merge_nothing(tmp_path, monkeypatch):
+    """My human closes the app every evening while I merge an update with their own changes. A start that finds the merge
+    further along, or waiting for money, is the first again; the fourth start used to roll it back, paid work and all.
+    A merge that stands still is still given up after three."""
+    from supervisor import workers
+
+    repo, _head, plan, _tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda current: "resolver")
+    _stub_worker_gates(monkeypatch)
+
+    def starts(times):
+        return [update_merge.finalize_managed_update_on_boot().get("resolution_attempts") for _ in range(times)]
+
+    for evening in range(4):
+        (repo / "a.txt").write_text(f"resolved as far as step {evening}\n", encoding="utf-8")
+        assert starts(1) == [1]
+    assert starts(2) == [2, 3]
+    for pause in ({"status": "paused_before_dispatch", "continuation": "working"}, {"reason": "budget", "checkpoint": {"pause_id": "p"}}):
+        with monkeypatch.context() as money:  # both rows the queue keeps for it: refused before its first call, stopped in mid-work
+            money.setattr(workers, "PENDING", [{"id": "resolver", "_budget_pause": pause}, {"id": "another"}])
+            assert starts(1) == [1]
+    with monkeypatch.context() as own:  # my human's own Pause rides the same marker, and is no wait for money
+        own.setattr(workers, "PENDING", [{"id": "resolver", "_budget_pause": {"reason": "owner", "checkpoint": {"pause_id": "p"}}}])
+        assert starts(2) == [2, 3]
+    (repo / "a.txt").write_text("resolved further, then paused by my human\n", encoding="utf-8")
+    with monkeypatch.context() as paused:  # a start under a Pause is not counted, and keeps what it saw of the progress
+        paused.setattr(update_merge, "assisted_owner_control", lambda *_args: "pause")
+        assert starts(1) == [None]
+    assert starts(3) == [1, 2, 3]
+    with monkeypatch.context() as unread:  # a full disk: the state of the merge could not be taken, so nothing is given up
+        unread.setattr(update_merge, "worktree_snapshot_tree", lambda *_args: ("", "No space left on device"))
+        assert starts(1) == [3]
+    assert update_merge.finalize_managed_update_on_boot()["rolled_back"] is True
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == plan["base_sha"]
 
 
 def test_boot_keeps_an_assisted_merge_resolved_to_ours(tmp_path, monkeypatch):

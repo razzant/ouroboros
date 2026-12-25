@@ -188,8 +188,12 @@ def test_independent_group_obligation_survives_leader_exit(tmp_path, monkeypatch
     assert _selected(tmp_path) == ["live"]
 
 
-def test_task_marker_on_windows_does_not_enter_the_singleton_path(tmp_path, monkeypatch, observed):
+@pytest.mark.parametrize("holder,expected", [(WINDOWS, ["live"]), ("win-filetime:133485408000000002", [])])
+def test_task_marker_on_windows_does_not_enter_the_singleton_path(tmp_path, monkeypatch, observed, holder, expected):
+    """The row answers by the birth of whoever bears its number now, read natively: a stranger there is no service."""
     monkeypatch.setattr(pc, "IS_WINDOWS", True)
+    monkeypatch.setattr(pc, "pid_is_zombie", lambda _pid: False)
+    monkeypatch.setattr(pc, "process_start_time", lambda _pid: holder)
 
     def unexpected(*args, **kwargs):
         pytest.fail("Windows launch entered POSIX census or singleton observation")
@@ -200,7 +204,7 @@ def test_task_marker_on_windows_does_not_enter_the_singleton_path(tmp_path, monk
     assert process_census.is_launch_marker(marker)
     _legacy(tmp_path, "service:test", scope_marker=marker, pgid=0, scope_birth=WINDOWS,
             fingerprint={"start_time": WINDOWS})
-    assert _selected(tmp_path) == ["live"]
+    assert _selected(tmp_path) == expected
 
 
 def test_relative_writer_address_needs_a_known_base(tmp_path, monkeypatch):

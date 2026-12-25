@@ -51,7 +51,7 @@ export function languageBlockHtml({ onboarding = false } = {}) {
                     <div class="settings-rows">
                         <div class="ui-row settings-row" data-setting-row="appearance:translations" data-kind="custom" data-wide>
                             <p class="ui-row-title">Translations</p>
-                            <div class="ui-row-meta"><span>The light model writes them and they are kept with this installation. A label without one stays English.</span></div>
+                            <div class="ui-row-meta"><span>The light model writes them and they are kept with this installation. A label without one stays English.</span> <span data-i18n-cleaned data-i18n-skip hidden></span></div>
                             <div class="ui-row-actions">
                                 <button type="button" class="btn btn-default btn-sm" data-i18n-import>Import JSON…</button>
                                 <input type="file" accept="application/json,.json" data-i18n-import-file hidden>
@@ -152,6 +152,18 @@ export function languageOptions({ payload = null, navigatorLanguages = [], curre
     return rows;
 }
 
+const exportedKey = (tag) => `ouro.i18n.exported.${tag}`;
+const NOTE_MS = 30 * 864e5;  // time for whoever shares the file to come by; then the line goes by itself, on every device
+/** What stands beside Export after this dictionary lost the values it once held (i18n_cleanup.py): an earlier file still
+ *  holds them. For a month, or until the owner exports from this browser (`exportedSince`: the cleaning it came after). */
+export function earlierExportNote(payload, exportedSince = '', now = Date.now()) {
+    const { at = '', removed = 0 } = payload?.cleaned || {};
+    const day = Date.parse(at);
+    return removed > 0 && now - day < NOTE_MS && exportedSince !== at
+        ? fmt('A file exported before this update ({date}) may hold names, addresses and amounts from your screens. Export again before you share one.',
+            { date: { own: new Date(day).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) } }) : '';
+}
+
 /** The status line under the control, pure. */
 export function describeStatus(payload) {
     if (!payload) return '';
@@ -237,6 +249,7 @@ export function bindLanguageSettings(page, {
     const importButton = root.querySelector('[data-i18n-import]');
     const importFile = root.querySelector('[data-i18n-import-file]');
     const exportButton = root.querySelector('[data-i18n-export]');
+    const cleaned = root.querySelector('[data-i18n-cleaned]');
     const regenerateButton = root.querySelector('[data-i18n-regenerate]');
     let payload = null;
     let busy = false;
@@ -265,6 +278,12 @@ export function bindLanguageSettings(page, {
         setStatus(staged ? fmt('Will be applied when setup finishes: {language}', { language: staged }) : describeStatus(payload));
         for (const button of [exportButton, regenerateButton]) {
             if (button) button.disabled = !payload || payload.english;
+        }
+        if (cleaned) {
+            let since = '';
+            try { since = localStorage.getItem(exportedKey(payload?.language)) || ''; } catch { /* blocked storage: the note stays */ }
+            cleaned.textContent = earlierExportNote(payload, since);
+            cleaned.hidden = !cleaned.textContent;
         }
     }
 
@@ -297,8 +316,9 @@ export function bindLanguageSettings(page, {
         try {
             const fresh = await client.uiI18n();
             const held = currentPayload();
-            // A read that answers after a newer revision of the same language landed is not applied over it.
-            const older = held && fresh && held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0);
+            // Over it is applied neither a read of an older revision of the same language nor one that could not read the file.
+            const older = held && fresh && (fresh.memory_error
+                || (held.language === fresh.language && Number(fresh.revision || 0) < Number(held.revision || 0)));
             if (!older) applyPayload(fresh);
             payload = currentPayload() || fresh;
             render();
@@ -364,15 +384,21 @@ export function bindLanguageSettings(page, {
             const text = await file.text();
             const doc = JSON.parse(text);
             const result = await client.importI18n(doc);
-            toast(`Imported ${result?.result?.added ?? 0} new and replaced ${result?.result?.replaced ?? 0} translations.`, 'success');
+            toast(fmt('Imported {added} new and replaced {replaced} translations.', { added: result?.result?.added ?? 0, replaced: result?.result?.replaced ?? 0 }), 'success');
             await reload();
         } catch (error) {
-            toast(error?.body?.error || error?.message || 'The file is not a valid translation memory.', 'error');
+            const said = error?.body?.error || error?.message;  // it may quote the file: the server tells its own sentence from that
+            toast(said || 'The file is not a valid translation memory.', 'error', { translate: !said || 'server' });
         } finally {
             if (importFile) importFile.value = '';
         }
     };
-    const onExport = () => { if (payload && !payload.english) openUrl(client.exportI18nUrl(payload.language)); };
+    const onExport = () => {
+        if (!payload || payload.english) return;
+        openUrl(client.exportI18nUrl(payload.language));
+        try { localStorage.setItem(exportedKey(payload.language), payload.cleaned?.at || ''); } catch { /* the note stays */ }
+        render();
+    };
     const onRegenerate = async () => {
         if (!payload || payload.english || busy) return;
         busy = true;

@@ -651,7 +651,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
     checkout = ("the checkout is eligible for release after capture and evidence retention; custody may defer cleanup" if not unsaved else
                 f"the copy's checkout is KEPT until then: {len(unsaved)} path(s) in it could not be saved in the "
                 f"result (Git repositories or checked-out submodules inside it, or folders Git could not open): "
-                f"{', '.join(unsaved[:8])}. A submodule's own commits live in its separate Git directory "
+                f"{', '.join(unsaved)}. A submodule's own commits live in its separate Git directory "
                 "(`git -C <submodule> rev-parse --absolute-git-dir`), which goes with the copy, and apply never moves "
                 "a submodule pointer: save what you need from execution_root and those directories before you decide")
     block: Dict[str, Any] = {
@@ -752,8 +752,8 @@ def _write_result_commit_artifacts(entry: _RunCustody, snapshot: Dict[str, Any],
         added = [path for meta, path in rows if meta[4] == "A"]
         changed = [path for meta, path in rows if meta[4] != "A"]
         baseline_entries = {path: f"{meta[0][1:]} {meta[2]}" for meta, path in rows if meta[4] != "A"}
-        diffstat = _git_env(clone, "diff-tree", "-r", "--stat", "--no-renames", base, result["result_sha"],
-                            env=env).stdout.decode("utf-8", "replace").strip()
+        diffstat = _git_env(clone, "-c", "core.quotePath=false", "diff-tree", "-r", "--stat", "--no-renames", base,
+                            result["result_sha"], env=env).stdout.decode("utf-8", "backslashreplace").strip()
         # Each new file held out of C under the evidence folder, in the reason every reader of an
         # exclusion knows (format_patch_exclusions counts it as evidence, never a lost deliverable).
         held = sorted(set(_nul_paths(_git_env(clone, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
@@ -849,8 +849,8 @@ def _legacy_recapture_gap(drive: Any, entry: _RunCustody, record: Dict[str, Any]
     present copy to the run's own ended generation (``copy_generation_hold``), retained file results hold the bytes
     they name, and that copy, captured again the same way into scratch, yields the same manifest (every decision input:
     patch bytes, root, base, file results with modes and preimages, exclusions; ``baseline_entries``, ``capture_kind``,
-    never emitted by the older writer, stay absent; 7.11's rules label 3 and its two renamed exclusion reasons pass
-    too). Nothing is written over them."""
+    never emitted by the older writer, stay absent; the rules' version and the words of a reason decide nothing,
+    ``legacy_manifest_mismatch``). Nothing is written over them."""
     import tempfile
     from ouroboros.delegate_continuation import copy_generation_hold
     from ouroboros.workspace_file_outputs import file_output_changes, verify_retained_outputs, verify_unapplied_file_artifacts

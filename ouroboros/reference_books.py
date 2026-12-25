@@ -304,7 +304,7 @@ def overview_book(
 
 
 BODY_MAP_ATLAS = "Reference Atlas"
-BODY_MAP_READER = 'Each `Source:` path and Atlas address reads with `read_file(root="system_repo", path=...)`.'
+BODY_MAP_READER = 'Each chapter and Atlas address reads with `read_file(root="system_repo", path=...)`, a listed name for `<name>`.'
 #: What stands in the reader's place for an actor whose capability ceiling cannot follow the addresses (BIBLE P1: a
 #: disclosure names a source its reader can resolve, or says that it cannot).
 BODY_MAP_NO_READER = ("This task's capability ceiling holds no reader for these addresses: they say where each "
@@ -378,12 +378,24 @@ def _under_folders(entries: Iterable[tuple[str, str]]) -> list[str]:
     return rows
 
 
+def _title_beyond_name(chapter: MarkdownSource) -> str:
+    """What a chapter's title adds to its file's own name: nothing, the list after its first ``, `` or ``: ``, or all of it."""
+    title = chapter.headings[0].title
+    name = posixpath.splitext(posixpath.basename(chapter.source_path))[0].lstrip("0123456789-").replace("-", " ")
+    for mark in (", ", ": "):
+        opening, _, rest = title.partition(mark)
+        if opening.lower().replace("&", "and") == name:
+            return rest
+    return title
+
+
 def body_map(architecture: ReferenceBook, development: ReferenceBook | None = None, *,
              readable: bool = True) -> tuple[BookView, str]:
     """The resident Body Map and its parts-and-addresses form (BIBLE P1), both rendered from the book sources.
 
     The Map is the Architecture entrypoint's authored introduction, each chapter's title, physical path and
-    authored opening, the Reference Atlas and the Development chapters by title and path. It carries no line
+    authored opening, the Reference Atlas and the Development chapters by name under their folder
+    (``_under_folders``), each with what its title says beyond the name (``_title_beyond_name``). It carries no line
     number, count or release version, so an edit inside a chapter's body or a release leaves its bytes alone;
     the file on disk keeps its version header (``release_sync``). The second value is what stands when a
     physical window cannot hold the Map: every chapter of both books by title and every Atlas address, each
@@ -399,14 +411,14 @@ def body_map(architecture: ReferenceBook, development: ReferenceBook | None = No
     entry = architecture.entrypoint
     chapters = [chapter for book in (architecture, development) if book is not None and not book.legacy
                 for chapter in book.chapters]
-    handbook = [] if development is None or development.legacy else [
-        f"- {chapter.headings[0].title}: `{chapter.source_path}`" for chapter in development.chapters]
+    handbook = [] if development is None or development.legacy else _under_folders(
+        (chapter.source_path, _title_beyond_name(chapter)) for chapter in development.chapters)
     atlas = _atlas_rows(entry)
     rows = ["## Body map", entry.text_at(_preamble(entry)).strip(), BODY_MAP_READER if readable else BODY_MAP_NO_READER]
     refs = [_ref(architecture, entry, _preamble(entry))]
     for chapter in architecture.chapters:
         opening = _preamble(chapter)
-        rows.append(f"### {chapter.headings[0].title}\nSource: `{chapter.source_path}`\n{chapter.text_at(opening).strip()}")
+        rows.append(f"### {chapter.headings[0].title}\n`{chapter.source_path}`\n{chapter.text_at(opening).strip()}")
         refs.extend((_ref(architecture, chapter, chapter.headings[0].span), _ref(architecture, chapter, opening)))
     if atlas:
         rows.append(f"### {BODY_MAP_ATLAS}\n" + "\n".join(text for text, _paths in atlas))
@@ -451,23 +463,21 @@ def read_book_section(book: ReferenceBook, title: str) -> BookView:
 # --------------------------------------------------------------------------- text balance
 # What each text weighs here, against HEAD and against the contribution base: a measurement, never a gate (BIBLE P3 c5).
 #
-# The size rule has two totals, and only the size lane measures them (``tests/test_reference_book_budgets.py``): the first
-# request a mind is sent, and the prompts that request does not carry, together. BIBLE.md, ``prompts/SYSTEM.md`` and the
-# rendered Body Map are parts of the first request with no limit of their own: what one gains is paid by text of any part
-# that all three modes carry. The size of each is shown here, beside the books' and the large standalone documents', which
-# are read on demand and stand under no rule but one: a book chapter fits one default ``read_file``.
+# The size rule has two totals (``SIZE_RULE``), and only the size lane measures them
+# (``tests/test_reference_book_budgets.py``). BIBLE.md, ``prompts/SYSTEM.md`` and the rendered Body Map are parts of the
+# first with no limit of their own. The size of each is shown here, beside the books' and the large standalone documents',
+# which are read on demand and stand under no rule but one: a book chapter fits one default ``read_file``.
 # A text has three states in a revision: absent (a fact), there but unreadable (``UnmeasuredText``: unknown, never
 # absent and never smaller) and measured. The Map of an earlier side is that revision's books rendered by the running
 # code: a comparison of sources.
 
 SIZE_RULE = (
-    "Two totals end no larger than at a change's base. One is the first request a mind is sent (messages and tools[] of a "
-    "small task), in Low, Max and Nano each. The other is the prompts it does not carry (every prompts/*.md but SYSTEM.md), "
-    "taken together; it may still grow by what SYSTEM.md lost in the same change. BIBLE.md, SYSTEM.md, the Body Map and the "
-    "design bible and headings of DESIGN.md stand in all three modes, so a sentence added there is paid by obsolete or "
-    "repeated text that leaves something all three carry: a tool whose schema Nano does not load does not count. Never pay "
-    "with a fact (DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first request (CONTRIBUTING "
-    "\"Verify the Change\"). The owner's book-growth label can allow a growth; local commits are not blocked."
+    "Two totals may not grow over a change's base: the first request of a task (messages and tools[]), in Low, Max and "
+    "Nano each, and the prompts it does not carry, together, which may grow by what SYSTEM.md lost. BIBLE.md, SYSTEM.md, "
+    "the Body Map and the design bible and headings of DESIGN.md stand in all three modes: a sentence there is paid in "
+    "each mode with obsolete or repeated text that mode carries (Nano loads few tool schemas), never with a fact "
+    "(DEVELOPMENT \"Paying down a size cap\"). Only the size lane measures the first request (CONTRIBUTING \"Verify the "
+    "Change\"). The owner's book-growth label allows a growth; local commits are not blocked."
 )
 # One default ``read_file``: its line window (the tool's ``max_lines`` default) and its result limit in characters
 # (``tool_capabilities.TOOL_RESULT_LIMITS``), both pinned to their owners by ``tests/test_reference_book_readers.py``.
@@ -779,8 +789,10 @@ def _texts_of(paths: list[str] | None) -> list[tuple[str, Callable[..., dict[str
     the Body Map whenever a book source is touched, the books, the standalone documents."""
     books = list(BOOK_ENTRYPOINTS) if paths is None else sorted(
         {book_id for book_id, entry in BOOK_ENTRYPOINTS.items() for path in paths if book_entrypoint_for(path) == entry})
-    texts = list(RULED_TEXTS) if paths is None else sorted({ruled_text_of(path) for path in paths} - {""})
-    return ([(text_id, ruled_text_sizes, True) for text_id in texts]
+    texts = set(RULED_TEXTS) if paths is None else {ruled_text_of(path) for path in paths}
+    if texts & {"system", "prompts"}:  # words that moved between them are seen leaving one and arriving in the other
+        texts |= {"system", "prompts"}
+    return ([(text_id, ruled_text_sizes, True) for text_id in RULED_TEXTS if text_id in texts]
             + ([(BODY_MAP_TEXT, body_map_sizes, True)] if books else [])
             + [(book_id, book_source_sizes, False) for book_id in books]
             + [(path, standalone_sizes, False) for path in STANDALONE_DOCS if paths is None or path in paths])

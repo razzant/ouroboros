@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import os
 import threading
 import time
@@ -296,8 +295,8 @@ def test_reads_never_renew_and_copied_tokens_cannot_control_a_mount(env):
     assert client.get(lease['base_url'] + 'data.bin').status_code == 200
     assert gate.widget_assets._leases[lease['token']].expires == before
     with TestClient(gate, client=('192.0.2.9', 12345)) as other:
-        other.cookies.set(server_auth.AUTH_COOKIE_NAME, server_auth._session_value('fixture-password',
-                          issued_at=int(time.time()) - 10))
+        other.cookies.set(server_auth.AUTH_COOKIE_NAME, server_auth._session_value(
+                          server_auth.password_digest('fixture-password'), issued_at=int(time.time()) - 10))
         assert other.get('/api/widgets').status_code == 200
         assert other.post('/api/widgets/asset-leases/renew', json={'token': lease['token']}).status_code == 409
         assert other.post('/api/widgets/asset-leases/revoke', json={'token': lease['token']}).status_code == 200
@@ -634,7 +633,7 @@ def test_an_older_read_never_lands_after_a_newer_password_so_an_old_lease_cannot
     applied: list[str] = []
     changed = gate.widget_assets.password_changed
     monkeypatch.setattr(gate.widget_assets, "password_changed", lambda epoch: (applied.append(epoch), changed(epoch)))
-    epoch = {name: hashlib.sha256(name.encode()).hexdigest() for name in ("fixture-password", "rotated-password")}
+    epoch = {name: server_auth.password_digest(name) for name in ("fixture-password", "rotated-password")}
     with TestClient(gate, client=("192.0.2.8", 54321)) as other, ThreadPoolExecutor(max_workers=2) as pool:
         older = pool.submit(other.get, "/api/widgets", headers={"x-ouroboros-password": "fixture-password"})
         try:

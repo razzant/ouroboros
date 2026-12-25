@@ -62,6 +62,7 @@ from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.control_actor import PAUSE_AUTHORS
 from ouroboros.gateway._helpers import json_error, request_drive_root
 from ouroboros.gateway.owner_authorship import changed_keys, in_force, landed_document, mark_scalar_inverses, saved_document
+from ouroboros.redaction import saved_key_values
 from ouroboros.safety_config import SUPERVISOR_AXES
 from ouroboros.settings_integrity import (
     SettingsDocumentUnknown, SettingsIntegrityError, read_settings_json_strict, read_settings_json_verified,
@@ -143,8 +144,8 @@ class SettingsDocumentUnreadable(SettingsPreconditionFailed, SettingsDocumentUnk
 
 
 UNREADABLE_SETTINGS_REFUSAL = (
-    "settings.json exists but could not be read as a settings document, so a write would replace what "
-    "it holds; nothing was written. Repair or move the file, then try again."
+    "Ouroboros could not read settings.json, so nothing was saved: saving would overwrite what it holds. Repair the file or "
+    "restore a copy of it, then try again. Do not move or delete it: the keys and the network password are in it."
 )
 
 
@@ -1287,7 +1288,7 @@ def _owner_update_settings(
             with _config._settings_integrity.settings_publication_boundary(
                 drive_root if drive_root is not None else _config.DATA_DIR
             ):
-                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write))
+                write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write), fsync=True)
                 committed = to_write
                 if boundary is not None:
                     boundary.commit()
@@ -1322,6 +1323,7 @@ def _owner_update_settings(
         _config._release_settings_lock(fd)
         if committed is not None:
             _retire_unserved_prior_routes(committed)
+            saved_key_values()  # a key this write brought is hidden in this process's logs from here
 
 
 PRIOR_ROUTE_REFUSAL = (

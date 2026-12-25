@@ -12,6 +12,9 @@ no slot; owner mail and controls wake it as they wake any sleep. A meaningful
 leaf wake resumes the task with a NEW round whose transcript carries the wake
 receipt: materially new input, so the unknown request itself is never
 re-transmitted (owner-ratified doctrine revision; see docs/ARCHITECTURE.md).
+The hold names wakes the lost round read, with or without saved acknowledgement.
+On replay (including a crash copy), it checks any questions against current
+custody: a question that may still need an answer can end the hold.
 Control wakes (Stop, deadline, finalize_now) exit through the existing unknown
 no-resend terminal with zero further provider calls.
 
@@ -44,6 +47,7 @@ from ouroboros.delegate_supervision import (
     supervision_checkpoint,
     write_unknown_hold,
 )
+from ouroboros.delegate_supervision_state import merge_cursor
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -145,6 +149,78 @@ def _unknown_attempt_id() -> str:
         return ""
 
 
+def _acknowledge(ctx: Any, delivered: Any) -> bool:
+    """Whether the wakes ``delivered`` names were acknowledged within the hold's bounded attempts."""
+    for _ in range(_ACK_ATTEMPTS):
+        try:
+            if acknowledge_pending_wake(ctx, delivered):
+                return True
+        except Exception:
+            # An ack exception is an ack failure, never a loop escape: the
+            # outer finally would clear the latch and cleanup would cancel
+            # the healthy leaf — the original incident (final-pair sol #4).
+            log.debug("wake ack attempt raised", exc_info=True)
+        time.sleep(1.0)
+    return False
+
+
+def _may_still_ask(ctx: Any, run_id: str, pending: Dict[str, Any]) -> bool:
+    """Whether a question this pending wake showed, or counted but had no room for, may still wait for its answer.
+
+    The ids it recorded are history. Only custody's own later look at the run that asked (``observe_run``: every
+    question then open, or the run's end) proves one answered or expired. No such look, a run it does not hold for
+    this task and a record it cannot read prove nothing. The wake's own read may cut rows and leave only their count
+    (``interactions_omitted``), no id: any question its run still lists may be one of them. The rows custody lists
+    beside it (``questions``) are never cut."""
+    wake = pending.get("payload") or {}
+    try:
+        from ouroboros import model_sleep
+
+        # Each question with the sequence a proving look must be past: this read's own; any (-1) if custody listed it.
+        asked = {(run_id, iid): wake.get("last_seq") for iid in pending.get("interaction_ids") or ()}
+        for row in wake.get("questions") or ():
+            for iid in row["pending_interaction_ids"]:
+                asked.setdefault((row["run_id"], iid), -1)
+        if wake.get("interactions_omitted"):
+            asked[run_id, ""] = wake.get("last_seq")  # the cut rows of this run, by no id
+        runs = model_sleep._owned_runs(ctx) if asked else {}
+        for (asker, iid), shown in asked.items():
+            still_open = runs[asker].pending_interaction_ids
+            if runs[asker].observation_seq <= shown or (iid in still_open if iid else still_open):
+                return True
+        return False
+    except Exception:
+        log.debug("A read wake's questions are not proved closed", exc_info=True)
+        return True
+
+
+def repeats_before_hold(ctx: Any, view: dict) -> bool:
+    """A read wake or its crash copy repeats only if no question may still need attention."""
+    hold, pending = view.get("unknown_provider_hold") or {}, view.get("pending_wake") or {}
+    copied, read_before = pending.get("replayed_wake_id"), hold.get("read_wakes")
+    if not hold.get("run_id"):
+        return False
+    if not isinstance(read_before, dict):
+        return bool(copied)  # A legacy hold without read identities proves no crash copy new.
+    run_id = str(view.get("run_id") or "")
+    named = read_before.get(run_id)
+    return bool(named and named in (pending.get("wake_id"), copied) and not _may_still_ask(ctx, run_id, pending))
+
+
+def _settle_read_wakes(ctx: Any, runs: Dict[str, Any]) -> Dict[str, Any]:
+    """Wakes the lost round read whole, excluding controls. Retry ACK only for wakes without outstanding questions."""
+    read, acknowledge = {}, []
+    for run_id, wake_id in (getattr(ctx, "_shown_wakes", None) or {}).items():
+        pending = (runs.get(run_id) or {}).get("pending_wake") or {}
+        if pending.get("wake_id") == wake_id and not _wake_is_control(pending.get("payload") or {}):
+            read[run_id] = pending
+            if not _may_still_ask(ctx, run_id, pending):
+                acknowledge.append({"supervision_wake_id": wake_id})
+    if acknowledge:
+        _acknowledge(ctx, acknowledge)
+    return read
+
+
 def latch_after_unknown(
     tools: Any, *, error_kind: str, drive_logs: pathlib.Path, task_id: str,
     emit_progress: Any, transport_episode: Any = None,
@@ -165,17 +241,29 @@ def latch_after_unknown(
     run_id = run_ids[0]
     try:
         prior = read_unknown_hold(ctx)
-    except UnknownHoldUnreadable:
+        saved = supervision_checkpoint(ctx)["runs"]
+    except (UnknownHoldUnreadable, OSError, ValueError):
         return False  # Unknown checkpoints cannot be replaced with an empty run map.
+    read, told = _settle_read_wakes(ctx, saved), {}
+    for wake in read.values():
+        told = merge_cursor(told, {}, wake.get("coordination_cursor") or {})
+    # Read identity stays stable; whether a question is still open is checked when the wake replays.
+    read_wakes = {}
+    for held in run_ids:
+        wake = read.get(held) or (saved.get(held) or {}).get("last_acknowledged_wake") or {}
+        read_wakes[held] = "" if _wake_is_control(wake.get("payload") or {}) else str(wake.get("wake_id") or "")
     attempt_id = _unknown_attempt_id()
     hold = {
         "run_ids": run_ids,
         "run_id": run_id,
         "entered_at": utc_now_iso(),
         "hold_cycles": int(prior.get("hold_cycles") or 0) + 1,
+        # A saved ACK and a wholly shown wake whose ACK failed are equal evidence of reading.
+        "read_wakes": read_wakes,
         **({"unknown_attempt_id": attempt_id} if attempt_id else {}),
     }
-    write_unknown_hold(ctx, run_id, hold)
+    # In the same write, what those wakes told of the children: one left pending has not committed it (``merge_cursor``).
+    write_unknown_hold(ctx, run_id, hold, **({"coordination_cursor": told} if told else {}))
     if transport_episode is not None:
         from ouroboros.loop_transport import emit_network_wait_event
 
@@ -430,19 +518,7 @@ def hold_step(
     if payload is None:
         return _exit_terminal("wake_source_unreadable")
     _append_wake_receipt(messages, payload, run_id, attempt_id)
-    acked = False
-    for _ in range(_ACK_ATTEMPTS):
-        try:
-            if acknowledge_pending_wake(ctx, payload):
-                acked = True
-                break
-        except Exception:
-            # An ack exception is an ack failure, never a loop escape: the
-            # outer finally would clear the latch and cleanup would cancel
-            # the healthy leaf — the original incident (final-pair sol #4).
-            log.debug("wake ack attempt raised", exc_info=True)
-        time.sleep(1.0)
-    if not acked:
+    if not _acknowledge(ctx, payload):
         # One wake = one dispatch: an unacknowledged wake would replay into the
         # next request verbatim — a resend in disguise. Fail closed instead.
         if messages and str(messages[-1].get("content") or "").startswith(

@@ -14,7 +14,6 @@ from tests.test_memory_low_start import _plan, _room
 
 
 @pytest.mark.parametrize("kind,reason", [
-    ("ws_initializing", "⚠️ System is still initializing. Please wait a moment and try again."),
     ("ws_store_busy", "⚠️ Your message was not saved: the dialogue store is busy. Please send it again."),
     ("ws_quote_unavailable", "The quoted message is unavailable. Retry or clear the quote."),
     ("ws_quote_not_authored", "This message has no text you can quote. Clear the quote or select another passage."),
@@ -66,10 +65,7 @@ def test_model_choice_refusal_uses_its_actual_producer_and_keeps_reason_code(cas
         assert frame["content"] == "Custom refusal" and "notice" not in frame
 
 
-def test_the_default_socket_refusal_and_an_untyped_reason():
-    frame = json.loads(ws._initialization_notice())
-    assert frame["notice"]["code"] == "ws_initializing"
-    assert frame["content"] == "⚠️ System is still initializing. Please wait a moment and try again."
+def test_an_untyped_reason_carries_no_translatable_notice():
     reason = "⚠️ Startup failed before the chat could accept messages. (boom)"
     frame = json.loads(ws._initialization_notice(reason=reason))
     assert frame["content"] == reason and "notice" not in frame
@@ -86,7 +82,7 @@ def test_passive_refusal_templates_are_enqueued_as_the_text_keys_the_reader_uses
 
     monkeypatch.setattr(i18n_memory, "record_missing", record)
     expected = (*ws.WS_NOTICE_TEMPLATES.values(), *composer_cognition.MODEL_CHOICE_NOTICE_TEMPLATES.values(),
-                *server_liveness.BOOT_NOTICE_TEMPLATES.values())
+                *server_liveness.BOOT_NOTICE_TEMPLATES.values(), *server_liveness.HELD_WORDS.values())
     assert ui_translation.enqueue_catalog(tmp_path, "ru", prefixes=("notice.ws", "notice.boot")) == len(expected)
     assert offered == {i18n_memory.key_text(text): text for text in expected}
 

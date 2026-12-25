@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { UPDATE_TOAST_SEEN_KEY } from '../modules/update_announcement.js';
+import { UPDATE_TOAST_SEEN_KEY, updatesPageShows } from '../modules/update_announcement.js';
 import { announceableTarget, announcementUnread, arrivalReading, assistedUpdatePhase, bindUpdateRefreshEvents, checkFailureReason, checkOutcome, dismissUpdateAttempt, initUpdateStatus, RECOVERY_RETRY, shareLocalRestart, unfinishedRecovery, UP_TO_DATE_MS, updateAttemptView, updatePillWord, updateReadTicket } from '../modules/update_status.js';
 import { appendHtml, installDomDouble } from './dom_double.js';
 import { fluentIcon } from '../modules/page_icons.js';
@@ -238,7 +238,7 @@ test('a refused stop is told once: its own sentence says what became of the work
     const view = updateAttemptView(refused);
     assert.equal(view.text, error);
     assert.deepEqual(view.details.find((row) => row.label === 'Blocked by'),
-        { label: 'Blocked by', value: 'custody_service:4242 (service:web): did not end' });
+        { label: 'Blocked by', value: 'custody_service:4242 (service:web): did not end', authored: true });
     // Without that sentence the general words are all the person has.
     assert.equal(updateAttemptView({ ...refused, error: '' }).text,
         'Running work may have been interrupted. Ouroboros needs a restart before updates can continue.');
@@ -3595,5 +3595,128 @@ test('an ordinary page notice survives deferred update holds, peer yield, replac
         dispose();
         assert.deepEqual([updateToastsIn(env.doc).length, allToasts()], [0, [ordinary]], 'controller disposal keeps ordinary notice');
         ordinary.dispose();
+    });
+});
+
+// The open Updates page and the arrival's record (#5441). The page's word is given by hand here: the real page says it,
+// under both lists, in update_read_order.test.js.
+const pageShows = (target) => updatesPageShows({ offer: () => ({ target, channel: 'development' }), measure: () => ({ visible: true }), watch() {} });
+const pageOffersNothing = () => updatesPageShows({ offer: () => ({}), watch() {} });
+const pageLeft = () => updatesPageShows(null);
+
+test('an offer the Updates page showed is taken before the claims still waiting, though the page is left first: no toast here, after a reload or in another window', async () => {
+    const [shaA, shaB, shaC] = ['a', 'b', 'c'].map((letter) => letter.repeat(40));
+    const stored = new Map();
+    await withIndicator(async ({ env, show, idb }) => {
+        idb.held = true;
+        await show(verifiedOffer(shaA, { checked_at: 't1' }));
+        await show(verifiedOffer(shaB, { checked_at: 't2' }));
+        assert.equal(idb.queue.length, 2, 'the claims of the build before and of this one wait for their transactions');
+        pageShows(shaB);
+        pageLeft();
+        await settle();
+        while (idb.queue.length) await idb.step();
+        assert.equal(updateToastsIn(env.doc).length, 0);
+        assert.deepEqual(recordIn(stored), { seen: [shaB], channels: { development: shaB } }, 'only the build that was shown');
+    }, { stored });
+    await withIndicator(async ({ env, show, idb }) => {
+        await show(verifiedOffer(shaB, { checked_at: 't3' }));
+        assert.deepEqual([updateToastsIn(env.doc).length, idb.writes], [0, 0]);
+        await show(verifiedOffer(shaC, { checked_at: 't4' }));
+        assert.equal(updateToastsIn(env.doc).length, 1, 'the next build has its own');
+    }, { stored });
+});
+
+test('a shown build survives a waiting claim reading all 32 older builds, on the same channel or after switching back', async () => {
+    const [shaB, shaC, shaS] = ['b', 'c', '5'].map((letter) => letter.repeat(40));
+    const old = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(40, '0'));
+    for (const changedChannel of [false, true]) {
+        const stored = new Map([[UPDATE_TOAST_SEEN_KEY, seenRecord(old, { development: old.at(-1) })]]);
+        await withIndicator(async ({ env, show, idb }) => {
+            const toasts = () => updateToastsIn(env.doc).length;
+            idb.held = true;
+            await show(verifiedOffer(changedChannel ? shaS : shaB, { update_channel: changedChannel ? 'stable' : 'development', checked_at: 't1' }));
+            pageShows(shaB);
+            pageLeft();
+            await settle();
+            assert.equal(idb.queue.length, 2, 'the toast claim reads before the page recording can write');
+            await idb.step();
+            assert.equal(toasts(), changedChannel ? 1 : 0, 'only a build the page did not show may announce');
+            const before = [idb.transactions, idb.writes];
+            await show(verifiedOffer(shaB, { checked_at: 't2' }));
+            assert.deepEqual([toasts(), idb.transactions, idb.writes], [0, ...before], 'the local Development association held without another read');
+            await idb.step();
+            assert.deepEqual(recordIn(stored), changedChannel
+                ? { seen: [...old.slice(2), shaS, shaB], channels: { development: shaB, stable: shaS } }
+                : { seen: [...old.slice(1), shaB], channels: { development: shaB } });
+            idb.held = false;
+            for (const [at, sha] of old.entries()) {
+                await show(verifiedOffer(sha, { checked_at: `t3-${String(at).padStart(2, '0')}` }));
+                assert.equal(toasts(), 0, `previous build ${at + 1} stays quiet`);
+            }
+            await show(verifiedOffer(shaC, { checked_at: 't4' }));
+            assert.equal(toasts(), 1, 'a new build still announces');
+        }, { stored });
+    }
+});
+
+test('over the open Updates page no arrival toast stands or mounts: a held focus lands on the capsule, and a build the page did not show is still due after it', async () => {
+    const [shaA, shaB, shaC] = ['a', 'b', 'c'].map((letter) => letter.repeat(40));
+    await withIndicator(async ({ env, show, pill, settings, stored, idb, dispose }) => {
+        const toasts = () => updateToastsIn(env.doc).length;
+        await show(verifiedOffer(shaA, { checked_at: 't1' }));
+        updateToastsIn(env.doc)[0].querySelector('.toast-action').focus();
+        pageOffersNothing();
+        await settle();
+        assert.equal(toasts(), 0);
+        assert.equal(env.doc.activeElement, pill());
+        // B's claim is asked in Main and decided over the page while that still loads: nothing is shown or recorded.
+        pageLeft();
+        idb.held = true;
+        await show(verifiedOffer(shaB, { checked_at: 't2' }));
+        pageOffersNothing();
+        await idb.step();
+        assert.deepEqual([toasts(), recordIn(stored).seen, idb.queue.length], [0, [shaA], 0]);
+        pageLeft();
+        await settle();
+        await idb.step();
+        assert.deepEqual([toasts(), recordIn(stored).seen], [1, [shaA, shaB]], 'asked again once the page is left');
+        settings.focus();
+        pageShows(shaB);
+        await settle();
+        assert.deepEqual([toasts(), idb.queue.length], [0, 0], 'a build already announced is not written again');
+        assert.equal(env.doc.activeElement, settings, 'focus elsewhere is left alone');
+        dispose();
+        pageShows(shaC);
+        await settle();
+        assert.equal(idb.queue.length, 0, 'a disposed row hears nothing');
+    });
+});
+
+test('an offer the Updates page painted under a blocking surface is recorded at that surface\'s end, though the row itself waits for nothing; a column held for want of room hides nothing of the page', async () => {
+    const [shaA, shaB] = ['a', 'b'].map((letter) => letter.repeat(40));
+    await withIndicator(async ({ env, stored }) => {
+        env.doc.documentElement = env.el('html');
+        appendHtml(env.doc.body, '<div aria-modal="true" id="question"></div>');
+        const question = env.doc.getElementById('question');
+        let sight, measures = 0;
+        const page = {
+            offer: () => ({ target: shaA, channel: 'development' }),
+            measure: () => { measures += 1; return { visible: true }; },
+            watch: (next) => { sight = next; },
+        };
+        updatesPageShows(page);
+        await settle();
+        assert.deepEqual([recordIn(stored).seen, sight?.covers, measures], [[], [question], 0], 'wait for the modal without a hit test');
+        question.remove();
+        updatesPageShows(page);  // the page's observer reports the modal left (exercised in update_read_order.test.js)
+        await settle();
+        assert.deepEqual([recordIn(stored), sight, measures], [{ seen: [shaA], channels: { development: shaA } }, null, 1]);
+        const foreign = showToast('Foreign notice', 'warn', { ttl: 0, haptic: false });
+        foreign.parentElement.toggleAttribute('data-held', true);
+        pageShows(shaB);
+        await settle();
+        assert.deepEqual(recordIn(stored).seen, [shaA, shaB]);
+        foreign.dispose();
     });
 });

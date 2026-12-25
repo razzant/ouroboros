@@ -22,6 +22,7 @@ from supervisor.message_bus import coerce_chat_identity  # noqa: F401 -- worker_
 from ouroboros.config import DATA_DIR, REPO_DIR as CONFIG_REPO_DIR, WORKER_SPAWN_GRACE_SEC
 from ouroboros.depth_evidence import parse_task_depth
 from ouroboros.model_wait import record_execution_close, stamp_execution_handoff
+from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.review_owner_custody import (
     reconcile_confirmed_dead_review_owners as _reconcile_review_owners,
 )
@@ -297,6 +298,7 @@ WORKERS: Dict[int, Worker] = {}
 PENDING: List[Dict[str, Any]] = []
 RUNNING: Dict[str, Dict[str, Any]] = {}
 QUEUE_SEQ_COUNTER_REF: Dict[str, int] = {"value": 0}
+STOP_OWED: set = set()  # queued rows this pass left to their Stop's own custody: no candidates (``_drop_cancelled_pending``)
 
 # Shared queue lock; queue.py owns the canonical definition.
 from supervisor.queue import _queue_lock
@@ -935,12 +937,11 @@ def _retry_claim_matches(task: Any, intent: Any) -> bool:
     """Prove that a refused claim is this process's exact marker claim."""
     if not _retry_claim_identity(task, intent):
         return False
+    from ouroboros.cancel_intents import claim_is_ours
+
     raw = task.get(_TERMINALIZATION_RETRY_FIELD)
     try:
-        return (
-            int(raw.get("claim_generation")) == int(intent.get("generation"))
-            and int(raw.get("claim_pid")) == int(intent.get("claim_pid")) == os.getpid()
-        )
+        return int(raw.get("claim_generation")) == int(intent.get("generation")) and claim_is_ours(intent)
     except (TypeError, ValueError, OverflowError):
         return False
 
@@ -1059,8 +1060,7 @@ def _attach_retry_event_state(task: Dict[str, Any], event_published: Optional[bo
 
 def _make_terminalization_retry_task(
     task: Dict[str, Any], task_id: str, *, reason: str, status: str, trigger: str,
-    reconcile_delegate_custody: bool = True, claim: Optional[Dict[str, Any]] = None,
-    event_published: Optional[bool] = None, stop_source: str = "",
+    reconcile_delegate_custody: bool = True, stop_source: str = "",
 ) -> Dict[str, Any]:
     """Copy a killed task into durable, non-dispatchable terminalization custody."""
     retry = dict(task) if isinstance(task, dict) else {}
@@ -1082,22 +1082,19 @@ def _make_terminalization_retry_task(
         "trigger": str(trigger or "terminalization_retry").strip() or "terminalization_retry",
         "reconcile_delegate_custody": bool(reconcile_delegate_custody),
     }
-    if event_published:
-        retry_spec["event_published"] = True
     if stop_source:
         retry_spec["stop_source"] = str(stop_source)
     retry[_TERMINALIZATION_RETRY_FIELD] = retry_spec
-    return _attach_retry_event_state(_attach_retry_claim(retry, claim), event_published)
+    return retry
 
 
 def _retain_terminalization_retry_task(
     task: Dict[str, Any], task_id: str, *, reason: str, status: str, trigger: str,
-    reconcile_delegate_custody: bool = True, claim: Optional[Dict[str, Any]] = None,
-    event_published: Optional[bool] = None, stop_source: str = "",
+    reconcile_delegate_custody: bool = True, stop_source: str = "",
 ) -> Dict[str, Any]:
     """Return retry custody without replacing an existing stronger marker."""
     if isinstance(task, dict) and isinstance(task.get(_TERMINALIZATION_RETRY_FIELD), dict):
-        return _attach_retry_event_state(_attach_retry_claim(task, claim), event_published)
+        return dict(task)
     return _make_terminalization_retry_task(
         task,
         task_id,
@@ -1105,8 +1102,6 @@ def _retain_terminalization_retry_task(
         status=status,
         trigger=trigger,
         reconcile_delegate_custody=reconcile_delegate_custody,
-        claim=claim,
-        event_published=event_published,
         stop_source=stop_source,
     )
 
@@ -1448,7 +1443,10 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
     """Kill, join and close the doomed slots' processes (an inline executor's pseudo-slot: a cooperative stop)."""
     for w in doomed:
         if w.proc.pid:
-            kill_worker_tree(w.proc.pid)
+            # A dead worker's number may be a stranger's by now. Windows gives it to nobody while its handle is
+            # held here, and there it still leads to what that worker left.
+            if IS_WINDOWS or w.proc.is_alive():
+                kill_worker_tree(w.proc.pid)
         elif w.proc.is_alive():
             w.proc.terminate()
     for w in doomed:
@@ -1826,305 +1824,20 @@ def _persist_pending_terminalization_retries(task_ids: List[str]) -> None:
         )
 
 
-def _read_pending_cancel_intents(
-    active_intents: Any, assignment: Dict[str, bool],
-) -> Optional[Dict[str, Dict[str, Any]]]:
-    """Read the live cancel projection, preserving authority failure."""
-    try:
-        current = active_intents(DRIVE_ROOT, strict=True)
-    except Exception:
-        assignment["safe"] = False
-        log.error(
-            "Cancel-intent authority became unreadable during pending cleanup; "
-            "assignment is blocked",
-            exc_info=True,
-        )
-        return None
-    if not isinstance(current, dict):
-        assignment["safe"] = False
-        log.error(
-            "Cancel-intent authority returned a non-object projection; "
-            "assignment is blocked",
-        )
-        return None
-    return current
-
-
-def _settle_cancelled_pending_row(
-    task: Dict[str, Any],
-    task_id: str,
-    marker: Optional[Dict[str, Any]],
-    current_intents: Dict[str, Dict[str, Any]],
-    *,
-    pending_tail: List[Dict[str, Any]],
-    survivors: List[Dict[str, Any]],
-    dropped: List[str],
-    terminalization_retry_ids: List[str],
-    assignment: Dict[str, bool],
-    active_intents: Any,
-    claim_intent: Any,
-    release_claim: Any,
-    settle_intent: Any,
-    intent_outcome_fields: Any,
-    write_task_result: Any,
-    status_cancelled: str,
-) -> bool:
-    """Settle one pre-assignment cancellation; return True to abort the pass.
-
-    The caller holds ``_queue_lock`` and owns the ordered pending partition.
-    Keeping those containers explicit preserves the existing whole-pass abort
-    semantics without giving this leaf a second queue owner.
-    """
-
-    def _release_pending_claim(claim: Dict[str, Any], error: str) -> bool:
-        """Prove that this drop's claim is no longer live after a failed step."""
-        request_id = str(claim.get("request_id") or "")
-        if not request_id:
-            return True
-        try:
-            if release_claim is not None and release_claim(
-                DRIVE_ROOT, task_id, error=error,
-                expected_generation=claim.get("generation"), request_id=request_id, observed_intent=claim,
-            ):
-                return True
-        except Exception:
-            log.warning("pending-drop claim release failed for %s", task_id, exc_info=True)
-        if active_intents is None:
-            return False
-        current = _read_pending_cancel_intents(active_intents, assignment)
-        if current is None:
-            return False
-        current = current.get(task_id)
-        if not isinstance(current, dict) or current.get("state") != "claimed":
-            return True
-        # A changed live claim belongs to another custody owner; it is not proof
-        # that this drop released its own claim.
-        return False
-
-    def _pending_claim_is_ours(claim: Dict[str, Any]) -> bool:
-        """Allow publication only while an unresolved claim is still ours."""
-        if not claim or not claim.get("request_id") or active_intents is None:
-            return False
-        current = _read_pending_cancel_intents(active_intents, assignment)
-        if current is None:
-            return False
-        current = current.get(task_id)
-        try:
-            return bool(
-                isinstance(current, dict)
-                and current.get("state") == "claimed"
-                and str(current.get("request_id") or "") == str(claim.get("request_id") or "")
-                and int(current.get("generation") or 0) == int(claim.get("generation") or 0)
-                and int(current.get("claim_pid") or 0) == os.getpid()
-                and str(current.get("claim_owner") or "") == "pending_drop"
-            )
-        except (TypeError, ValueError, OverflowError):
-            return False
-
-    def _pending_claim_is_released(claim: Dict[str, Any]) -> bool:
-        """Observe that a failed settle already removed the claim."""
-        if not claim or not claim.get("request_id") or active_intents is None:
-            return not claim or not claim.get("request_id")
-        current = _read_pending_cancel_intents(active_intents, assignment)
-        if current is None:
-            return False
-        current = current.get(task_id)
-        return not (isinstance(current, dict) and current.get("state") == "claimed")
-
-    # AR2-2 settle-owner unity: claim before writing. A marker may carry the
-    # exact claim that this same pending-drop process still owns; recognize
-    # that fenced refusal instead of dropping its custody.
-    claim: Dict[str, Any] = {}
-    if task_id in current_intents:
-        if claim_intent is None:
-            survivors.append(task)
-            return False
-        try:
-            claim = claim_intent(DRIVE_ROOT, task_id, owner="pending_drop") or {}
-        except Exception:
-            # A raised claim write/read is not evidence that another custody
-            # owner won. Retain this row and stop the pass so a transiently
-            # unreadable projection cannot lose queue custody or dispatch it.
-            assignment["safe"] = False
-            log.error(
-                "Pending-drop claim authority is unreadable for %s; "
-                "assignment is blocked",
-                task_id,
-                exc_info=True,
-            )
-            survivors.append(task)
-            survivors.extend(pending_tail)
-            return True
-        if not isinstance(claim, dict):
-            assignment["safe"] = False
-            log.error(
-                "Pending-drop claim returned a non-object for %s; "
-                "assignment is blocked",
-                task_id,
-            )
-            survivors.append(task)
-            survivors.extend(pending_tail)
-            return True
-        if claim.get("claim_refused"):
-            if marker is not None and _retry_claim_matches(task, claim):
-                pass
-            elif marker is not None:
-                survivors.append(task)
-                return False
-            else:
-                # A different live custody owner is waiting for the queue lock
-                # this pass holds. Keep the row for that owner and abort dispatch.
-                assignment["safe"] = False
-                survivors.append(task)
-                survivors.extend(pending_tail)
-                return True
-    if task_id in current_intents and not claim:
-        # The projection may have changed after the snapshot. Without an owned
-        # claim this drop cannot fence its settle, so defer the whole pass.
-        assignment["safe"] = False
-        log.info(
-            "Pending cancellation custody changed during claim for %s; "
-            "deferring the assignment pass",
-            task_id,
-        )
-        survivors.append(task)
-        survivors.extend(pending_tail)
-        return True
-    intent = claim or current_intents.get(task_id) or {}
-    try:
-        cost_fields = reconstruct_task_cost(task_id, fields=True)
-    except Exception:
-        cost_fields = {
-            "cost_accounting_status": "unavailable",
-            "cost_final": False,
-            # ABI-3: honest name only — nothing emits the retired alias.
-            "accounted_upper_bound_usd": None,
-        }
-    try:
-        from supervisor.cancel_publication import queued_address
-        stored = write_task_result(
-            DRIVE_ROOT, task_id, status_cancelled, _cancel_observed=True,
-            strict_existing_dict=True,
-            result=("Cancelled before this continuation started." if int(task.get("_attempt") or 1) > 1
-                    else "Cancelled before start."), **cost_fields,
-            **intent_outcome_fields(intent),
-            _field_projector=lambda existing, patch: {**queued_address(task, existing), **patch},
-        ) or {}
-        stored_status = str(stored.get("status") or "").strip()
-        if not stored_status:
-            raise ValueError("cancel result writer returned no durable status")
-    except Exception:
-        log.debug("Failed to finalize cancelled pending task %s", task_id, exc_info=True)
-        released = _release_pending_claim(claim, "pending-drop persistence failed")
-        if released:
-            dropped.append(task_id)
-        else:
-            survivors.append(_retain_terminalization_retry_task(
-                task, task_id,
-                reason="Cancelled pending task result is not durable and its claim needs recovery.",
-                status=status_cancelled, trigger="pending_cancel_result",
-                reconcile_delegate_custody=False, claim=claim,
-            ))
-            terminalization_retry_ids.append(task_id)
-        return False
-    intent_present = task_id in current_intents
-    # Presence of an active projection is the custody fact; availability of the
-    # settle helper cannot turn a live claim into a settled one.
-    intent_settled = not intent_present
-    claim_released = intent_settled
-    if intent_present and settle_intent is not None:
-        try:
-            # The durable scope is re-read by settle_intent; cascade refusal may
-            # auto-release this exact claim and is handled as replayable below.
-            settled_row = settle_intent(
-                DRIVE_ROOT, task_id,
-                outcome=("cancelled" if stored_status == status_cancelled else "already_settled"),
-                detail=("dropped before assignment" if stored_status == status_cancelled else stored_status),
-                expected_generation=claim.get("generation"),
-                request_id=str(claim.get("request_id") or ""),
-            )
-            intent_settled = settled_row is not None
-        except Exception:
-            intent_settled = False
-            log.debug("Failed to settle cancel intent for pending %s", task_id, exc_info=True)
-        if not intent_settled:
-            claim_released = _pending_claim_is_released(claim)
-    raw_marker = task.get(_TERMINALIZATION_RETRY_FIELD)
-    event_already_published = bool(
-        isinstance(raw_marker, dict) and raw_marker.get("event_published")
-    )
-    claim_unresolved = not intent_settled and not claim_released
-    event_published = event_already_published
-    can_publish = not claim_unresolved or _pending_claim_is_ours(claim)
-    if can_publish and not event_already_published:
-        try:
-            event_published = bool(
-                _emit_task_done_terminal(task, task_id, stored_status, cost_fields=cost_fields)
-            )
-        except Exception:
-            event_published = False
-            log.warning(
-                "Failed to emit terminal task_done for cancelled pending task %s",
-                task_id, exc_info=True,
-            )
-    if claim_unresolved and can_publish:
-        claim_released = _release_pending_claim(
-            claim, "pending-drop intent settlement failed",
-        )
-        claim_unresolved = not intent_settled and not claim_released
-    if claim_unresolved:
-        survivors.append(_retain_terminalization_retry_task(
-            task, task_id,
-            reason="Cancelled pending task has an unresolved intent claim.",
-            status=status_cancelled, trigger="pending_cancel_intent",
-            reconcile_delegate_custody=False, claim=claim,
-            event_published=event_published,
-        ))
-        terminalization_retry_ids.append(task_id)
-    elif event_published:
-        dropped.append(task_id)
-    else:
-        survivors.append(_retain_terminalization_retry_task(
-            task, task_id,
-            reason="Cancelled pending task has an unpublished terminal event.",
-            status=status_cancelled, trigger="pending_cancel_event",
-            reconcile_delegate_custody=False, claim=claim,
-            event_published=False,
-        ))
-        terminalization_retry_ids.append(task_id)
-    return False
-
-
 def _drop_cancelled_pending() -> bool:
-    """Remove pending tasks cancelled/finished between scheduling and assignment
-    so a cancelled subagent never actually starts. Caller holds _queue_lock.
+    """Take finished rows out of the queue and keep stopped ones from ever starting. Caller holds _queue_lock.
 
-    The pre-assignment consult of the durable cancel-intent projection (phase A):
-    a task with an active intent (or a legacy ``cancel_requested`` latch file) is
-    settled as ``cancelled`` with a reconstructed — usually confirmed pre-start
-    zero — cost, never assigned to a worker.  Return ``False`` when the
-    projection cannot be read authoritatively; the caller must then abort the
-    assignment pass before selecting a worker.
-
-    It settles under the SAME rules ``cancel_task_custody`` follows, because it
-    cannot call custody (the caller already holds ``_queue_lock``, which custody
-    takes): the STORED status decides the outcome (a task that completed keeps
-    its result), a durable write that FAILS leaves the intent active for the
-    watchdog instead of publishing a cancellation that was never persisted, and
-    the intent's ``requested_by`` stamps ``parent_decision`` at the OUTCOME — a
-    parent whose reminder is silenced by that field would otherwise keep nagging
-    about a child it cancelled itself.
+    A task with an active cancel intent stays queued and is no candidate (``STOP_OWED``): its Stop's own custody
+    (``task_lifecycle.cancel_task_custody``) takes the row and ends it off this lock. Ending one takes a cost read and
+    store writes, up to tens of seconds on a busy disk, and no message, launch or other Stop moved meanwhile. So does
+    the ``cancel_requested`` latch of an older release, whose intent the start mints. ``False``: the projection cannot
+    be read authoritatively, and the caller aborts the pass.
     """
+    STOP_OWED.clear()
     if not PENDING:
         return True
     try:
-        from ouroboros.task_results import (
-            _TRULY_TERMINAL_STATUSES,
-            STATUS_CANCEL_REQUESTED,
-            STATUS_CANCELLED,
-            write_task_result,
-        )
-        from supervisor.ended_work_helpers import closes_only_parked_row
+        from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
         from supervisor.restart_retention import conserve_unreadable_pending
         from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
     except Exception:
@@ -2133,13 +1846,10 @@ def _drop_cancelled_pending() -> bool:
             exc_info=True,
         )
         return False
-    assignment = {"safe": True}
     try:
-        from ouroboros.cancel_intents import (
-            active_intents, claim_intent, release_claim, settle_intent,
-        )
-        # One projection read per pass; only this pass's own settlement moves it again.
-        current_intents = active_intents(DRIVE_ROOT, strict=True)
+        from ouroboros.cancel_intents import active_intents
+
+        current_intents = active_intents(DRIVE_ROOT, strict=True)  # one projection read per pass
         if not isinstance(current_intents, dict):
             raise TypeError("cancel-intent authority returned a non-object projection")
     except Exception:
@@ -2148,17 +1858,10 @@ def _drop_cancelled_pending() -> bool:
             exc_info=True,
         )
         return False
-    try:
-        from supervisor.task_lifecycle import _intent_outcome_fields
-    except Exception:
-        def _intent_outcome_fields(_intent):  # type: ignore[misc]
-            return {}
-
-
     survivors: List[Dict[str, Any]] = []
     dropped: List[str] = []
     terminalization_retry_ids: List[str] = []
-    hold_state_changed = False
+    safe, hold_state_changed = True, False
     pending_rows = list(PENDING)
     # One status read per pass, never a task body per row per tick (Q held). A row a
     # store failure leaves unknown keeps every branch the unreadable authority takes below.
@@ -2166,21 +1869,13 @@ def _drop_cancelled_pending() -> bool:
 
     stored_status = statuses(DRIVE_ROOT, [str(row.get("id") or "") for row in pending_rows
                                           if isinstance(row, dict) and row.get("id")])
-    intents_moved = False
     for index, t in enumerate(pending_rows):
-        if not assignment["safe"]:
-            survivors.extend(pending_rows[index:])
-            break
         tid = str(t.get("id") or "") if isinstance(t, dict) else ""
         authority_hold = bool(
             isinstance(t, dict)
             and isinstance(t.get(_CANCEL_INTENT_AUTHORITY_HOLD_FIELD), dict)
         )
-        marker = _terminalization_retry_spec(t)
-        marker_trigger = str((t.get(_TERMINALIZATION_RETRY_FIELD) or {}).get("trigger") or "") if isinstance(t, dict) else ""
-        # Existing shutdown custody owns its outcome.  Only the cancellation
-        # markers below may re-enter this drop path to recover an intent claim.
-        if marker is not None and not marker_trigger.startswith("pending_cancel"):
+        if _terminalization_retry_spec(t) is not None:  # the retry behind this pass owns what is left of its ending
             survivors.append(t)
             continue
         answer = stored_status.get(tid) if tid else None
@@ -2193,7 +1888,7 @@ def _drop_cancelled_pending() -> bool:
                 survivors.append(t)
                 continue
             if authority_hold:
-                assignment["safe"] = False
+                safe = False
                 log.error(
                     "Pending cancel-authority hold remains: task-result authority "
                     "is unreadable for %s",
@@ -2201,7 +1896,7 @@ def _drop_cancelled_pending() -> bool:
                 )
                 survivors.extend(pending_rows[index:])
                 break
-            if marker is not None or not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
+            if not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
                 # Saved pauses and accepted Project work keep their same row;
                 # each continuation's existing hold remains its authority. An
                 # admission held for its receipt stays unknown, never failed here.
@@ -2215,18 +1910,9 @@ def _drop_cancelled_pending() -> bool:
                 ))
                 terminalization_retry_ids.append(tid)
             continue
-        if intents_moved:
-            intents_moved = False
-            current_intents = _read_pending_cancel_intents(active_intents, assignment)
-            if current_intents is None:
-                # Keep this row and every row not yet examined.  The caller will
-                # abort the assignment pass; no ordinary pending row may cross the
-                # dispatch boundary while cancellation authority is unknown.
-                survivors.extend(pending_rows[index:])
-                break
         if authority_hold:
             if not tid:
-                assignment["safe"] = False
+                safe = False
                 survivors.extend(pending_rows[index:])
                 break
             hold_state_changed = True
@@ -2238,41 +1924,11 @@ def _drop_cancelled_pending() -> bool:
             # falls through into the ordinary cancellation-custody path below.
             t = dict(t)
             t.pop(_CANCEL_INTENT_AUTHORITY_HOLD_FIELD, None)
-        if marker is not None and not (
-            status == STATUS_CANCEL_REQUESTED
-            or (current_intents is not None and tid in current_intents)
-        ):
+        if tid in current_intents or tid and status == STATUS_CANCEL_REQUESTED:
             survivors.append(t)
+            STOP_OWED.add(tid)
             continue
-        if closes_only_parked_row(current_intents.get(tid)):
-            survivors.append(t)  # its settlement rechecks the row and captures off Q (``ended_work_helpers``)
-            continue
-        if tid and (
-            status == STATUS_CANCEL_REQUESTED or tid in current_intents
-        ):
-            abort_assignment = _settle_cancelled_pending_row(
-                t,
-                tid,
-                marker,
-                current_intents,
-                pending_tail=pending_rows[index + 1:],
-                survivors=survivors,
-                dropped=dropped,
-                terminalization_retry_ids=terminalization_retry_ids,
-                assignment=assignment,
-                active_intents=active_intents,
-                claim_intent=claim_intent,
-                release_claim=release_claim,
-                settle_intent=settle_intent,
-                intent_outcome_fields=_intent_outcome_fields,
-                write_task_result=write_task_result,
-                status_cancelled=STATUS_CANCELLED,
-            )
-            if abort_assignment:
-                break
-            intents_moved = True
-            continue
-        if status in _TRULY_TERMINAL_STATUSES and marker is None:
+        if status in _TRULY_TERMINAL_STATUSES:
             dropped.append(tid)
             continue
         survivors.append(t)
@@ -2296,14 +1952,14 @@ def _drop_cancelled_pending() -> bool:
             # any terminal side effects are monotonic and will be observed on
             # the next pass.
             PENDING[:] = pending_rows
-            assignment["safe"] = False
+            safe = False
     if dropped:
         append_jsonl(
             DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {"ts": utc_now_iso(), "type": "pending_cancelled_dropped", "task_ids": dropped},
         )
     _persist_pending_terminalization_retries(terminalization_retry_ids)
-    return bool(assignment["safe"])
+    return safe
 
 
 def _normalize_pending_task_depth(task: Dict[str, Any]) -> str:

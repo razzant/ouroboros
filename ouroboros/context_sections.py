@@ -126,7 +126,7 @@ def _navigation_views(address, overview, *, whole: bool, global_capture: Optiona
                                      inventory=rows if address.scope == "global" else None)
     held_notes.pin_publication(address, global_capture)
     rows = inventory_knowledge(address, navigation=True, known_note=overview, bodies=global_capture.get("bodies"),
-                               body_claims=global_capture.get("names", ()),
+                               body_claims=global_capture.get("names", ()), gaps=global_capture.get("gaps"),
                                **({"strict": True} if global_capture.get("read_only") else {}))
     if held_rows:
         # Keep the referenced rows alongside the current addresses, in shelf order.
@@ -994,7 +994,7 @@ def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: p
     if not (state.latest_attempt() or state.earlier_open_obligations(repo_key) or stale[0]):
         return ""
     operative = continuity_status_lines(state, repo_dir, stale)
-    full = [format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
+    full = ['## Review Continuity', format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
             *earlier_obligation_lines(state, repo_key, 120)]
     return HostSection('review_continuity', '\n'.join(full),
                        '\n'.join([*operative, 'Historical review ledger: review_status().']))

@@ -776,7 +776,7 @@ def _directory_direct_artifacts(
     retained once there (``_direct_named_evidence``). ``drive_root`` owns the task's store (a version nests deeper)."""
     from ouroboros.headless_status import ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_MISSING, ARTIFACT_STATUS_READY
     from ouroboros.workspace_patch_capture import _acting_constraint_from_task, _preflight_head_from_task
-    from ouroboros.utils import atomic_write_json, utc_now_iso
+    from ouroboros.utils import atomic_write_json, read_json_strict, utc_now_iso
     from ouroboros.workspace_admission import has_git_metadata
 
     root = work_domain.settle(root)
@@ -791,18 +791,20 @@ def _directory_direct_artifacts(
             or (constraint and constraint.base_sha) or _preflight_head_from_task(task)
             or has_git_metadata(root)):
         return None
-    from ouroboros.artifacts import (
-        collect_task_artifact_records, merge_artifact_records, artifact_record, registered_task_artifact,
-    )
+    from ouroboros.artifacts import _ARTIFACT_MANIFEST, artifact_record, merge_artifact_records, task_artifact_dir_path
+    from ouroboros.store import is_wal_index
 
     # A registration names a top-level store file and carries its own facts: a nested file (an earlier capture's
-    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here.
-    drive = Path(drive_root)
-    captured = [item for item in collect_task_artifact_records(drive, str(task["id"]), measure=False)
-                if "relpath" not in item]
+    # version, held copies or evidence) is never an output, so no capture is hashed or looked up again here. A list that
+    # cannot be read, or is damaged, fails this capture: it does not say that the task registered nothing. A file there
+    # is taken unopened: one that cannot be read now stays named, and its held copy says why it failed.
+    store = task_artifact_dir_path(Path(drive_root), str(task["id"]), create=False)
+    listed = read_json_strict(store / _ARTIFACT_MANIFEST) or {}
+    registered = listed.get("artifacts") if isinstance(listed.get("artifacts"), dict) else {}
+    there = {entry.name for entry in (os.scandir(store) if registered else ())
+             if entry.is_file(follow_symlinks=False) and not is_wal_index(entry.path)}
     records = merge_artifact_records(existing.get("artifacts") or [], [
-        registered_task_artifact(drive, str(task["id"]), item["name"]) or item for item in captured
-    ])
+        row for name, row in registered.items() if name in there])
     outputs = []
     for item in records:  # a capture's own copies (held, or history now) are no outputs of the folder
         source = str(item.get("source_path") or "")
@@ -839,7 +841,7 @@ def _directory_direct_artifacts(
     return [*outputs, *copies, artifact_record(path, kind="workspace_patch_manifest")], manifest
 
 
-def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, include_preamble=True, versions=None):
+def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, versions=None):
     """Retain known native file postimages in an ordinary folder, without inventorying it.
 
     Called only after successful writes. Capture cannot undo those effects, so a
@@ -889,8 +891,7 @@ def capture_known_workspace_outputs(ctx, workspace_root, paths, *, source_tool, 
             unavailable.append(f"{relative}: {type(exc).__name__}: {exc}")
     notes = ([f"{source_tool}: Git ignores these written paths, so no workspace patch carries them; their bytes are "
               "retained here. Files are on disk but NOT committed."] if git_root else
-             [f"{source_tool}: changes are already on disk in the selected folder; no separate patch apply is needed."]
-             if include_preamble else [])
+             [f"{source_tool}: changes are already on disk in the selected folder; no separate patch apply is needed."])
     if captured:
         notes.append("Retained file outputs: " + "; ".join(captured))
     if removed:

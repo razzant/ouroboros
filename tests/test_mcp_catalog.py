@@ -11,9 +11,11 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros import config, mcp_catalog, mcp_client, mcp_oauth, server_boot, tool_effects
+from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tool_policy import format_capability_omissions
-from tests._mcp_loopback import loopback  # noqa: F401 -- the HTTP fixture of a real answer
+from tests._mcp_loopback import loopback, refuses  # noqa: F401 -- the HTTP fixture of a real answer
+from tests._mcp_task_harness import raw_server
 
 
 @pytest.fixture(autouse=True)
@@ -871,7 +873,6 @@ def call_with(manager, outcome):
 @pytest.mark.parametrize("answered", [False, True])
 def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind, answered):
     from ouroboros.store import StoreBusy
-    from ouroboros.tools.tool_result import TOOL_CODE_SPECS
 
     manager = publisher()
     assert manager.refresh_server("demo")["published"]
@@ -886,10 +887,10 @@ def test_call_receipt_distinguishes_a_failed_follow_up_from_an_unsent_call(kind,
     if answered:
         assert (result.status, result.code) == ("error", "MCP_ERROR")
         assert result.meta["mcp_server_answered"] is True and result.meta["operation_outcome"] == "unknown"
-        assert "server answered the tool call" in result.text and "Reconcile the original operation" in result.text
+        assert "server answered the tool call" in result.text
+        assert "Reconcile the original operation before repeating it." in result.text
         assert "send_links place mcp-server/demo" in result.host_annotations[0]
         assert "Nothing ran" not in result.text and "try again" not in result.text and "sign_in_reason" not in result.meta
-        assert "inspect" in TOOL_CODE_SPECS[result.code].recovery
     elif kind == "auth":
         assert result.code == "MCP_AUTH_REQUIRED" and result.meta["sign_in_reason"] == "token_rejected"
 
@@ -1040,52 +1041,6 @@ def test_a_local_refusal_or_interruption_leaves_the_record_and_a_transport_failu
     assert call_now() == failing  # and an open series keeps its start
 
 
-RAW_SERVER = r'''import json, sys, time
-slow = 0  # a "slow_listing" call's seconds: the SDK's output-schema listing after it takes that long
-for line in sys.stdin:
-    request = json.loads(line)
-    if "id" not in request:
-        continue
-    reply = {"jsonrpc": "2.0", "id": request["id"]}
-    if request["method"] == "initialize":
-        reply["result"] = {"protocolVersion": request["params"]["protocolVersion"],
-                           "capabilities": {"tools": {}}, "serverInfo": {"name": "raw", "version": "1"}}
-    elif request["method"] == "tools/list":
-        if slow:
-            open(__file__ + ".listed", "w").close()
-            time.sleep(slow)
-        reply["result"] = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}},
-                                    {"name": "typed", "inputSchema": {"type": "object"},
-                                     "outputSchema": {"type": "object", "required": ["value"]}}]}
-    elif request["method"] == "tools/call":
-        mode = request["params"]["arguments"]["mode"]
-        if mode == "disconnect":
-            break
-        if mode == "protocol":
-            reply["error"] = {"code": request["params"]["arguments"].get("code", -32602),
-                              "message": "raw server: invalid params"}
-        elif mode == "invalid_result":  # the call's id with a result the SDK cannot parse
-            reply["result"] = {"content": [{"type": "text", "text": {"wrong": "type"}}]}
-        else:
-            slow = request["params"]["arguments"].get("seconds", 0) if mode == "slow_listing" else 0
-            reply["result"] = {"content": [{"type": "text", "text": mode}], "isError": mode == "tool_error"}
-            if mode == "bad_output":
-                reply["result"]["structuredContent"] = {}
-    else:
-        reply["result"] = {}
-    print(json.dumps(reply), flush=True)
-'''
-
-
-def raw_server(tmp_path, **extra):
-    import sys
-
-    script = tmp_path / "raw_server.py"
-    script.write_text(RAW_SERVER, encoding="utf-8")
-    return {"id": "demo", "enabled": True, "transport": "stdio", "command": sys.executable, "args": [str(script)],
-            **extra}
-
-
 def test_a_server_that_answered_is_answering_even_with_an_error_and_a_closed_connection_is_not(tmp_path):
     manager = mcp_client.MCPManager()
     manager.reconfigure({"MCP_ENABLED": True, "MCP_TOOL_TIMEOUT_SEC": 20, "MCP_SERVERS": [raw_server(tmp_path)]})
@@ -1115,6 +1070,7 @@ def test_a_task_session_server_answering_with_a_json_rpc_error_is_answering(tmp_
             # the closed session rather than the server.
             refused = call(registry, "ping", {"mode": "protocol", "code": -32000}, server_id="demo")
             assert refused.code == "MCP_ERROR" and "invalid params" in refused.text
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # answered: nothing is owed
             assert call_now()["ok"] is True
             assert call(registry, "ping", {"mode": "disconnect"}, server_id="demo").code == "MCP_ERROR"
             assert call_now()["ok"] is False
@@ -1138,6 +1094,7 @@ def test_a_task_session_answer_stays_one_when_the_sdks_listing_after_it_runs_out
             assert any("answered the tool call" in note and "before repeating it" in note
                        for note in late.host_annotations)
             assert late.meta["mcp_server_answered"] is True and late.meta["mcp_call_not_sent"] is False
+            assert not load_task_result(tmp_path, "root").get("launch_handoffs")  # the request is over
             assert late.meta["operation_outcome"] == "unknown"
             assert call_now()["ok"] is True  # its session closed on the deadline; the server had answered first
     finally:
@@ -1169,34 +1126,16 @@ def test_an_answer_stays_one_when_the_sdks_output_schema_listing_runs_out_of_tim
     assert call_now()["ok"] is True  # but the server had answered the call itself
 
 
-def test_an_http_404_to_the_calls_post_is_no_answer_though_the_sdk_raises_an_error_for_it(loopback):  # noqa: F811
-    expired = threading.Event()
-
-    def expire(app):
-        async def route(scope, receive, send):
-            if not expired.is_set() or scope.get("type") != "http" or scope.get("method") != "POST":
-                return await app(scope, receive, send)
-            events = []
-            while not events or events[-1].get("more_body"):
-                events.append(await receive())
-            if json.loads(b"".join(event.get("body", b"") for event in events)).get("method") == "tools/call":
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b"session expired"})
-                return
-
-            async def replay():
-                return events.pop(0) if events else await receive()
-            return await app(scope, replay, send)
-        return route
-
-    _app, url = loopback("http", {}, wrap=expire)
+def test_an_http_404_to_the_calls_post_is_no_answer(loopback):  # noqa: F811
+    expired = threading.Event()  # the server lost the session: its POST answers 404 with no JSON-RPC message
+    _app, url = loopback("http", {}, wrap=refuses(404, "session expired", when=expired.is_set))
     manager = mcp_client.MCPManager()
     manager.reconfigure(settings(url=url, transport="streamable_http"))
     assert manager.refresh_server("demo")["ok"]
     assert manager._call_tool_result("mcp_demo__echo", {"text": "live"}).status == "ok" and call_now()["ok"] is True
-    expired.set()  # the server lost the session: its POST answers 404 with no JSON-RPC message
+    expired.set()
     lost = manager._call_tool_result("mcp_demo__echo", {"text": "expired"})
-    assert lost.code == "MCP_ERROR" and "Session terminated" in lost.text  # the SDK's own error for that id
+    assert lost.code == "MCP_ERROR" and "HTTP 404 Not Found, Retry-After: 60: session expired" in lost.text
     assert call_now()["ok"] is False
 
 
@@ -1211,20 +1150,8 @@ def test_an_http_404_at_the_end_of_a_same_origin_redirect_is_no_answer_either(lo
                 await send({"type": "http.response.start", "status": status, "headers": [(b"location", b"/mcp")]})
                 await send({"type": "http.response.body", "body": b""})
                 return
-            if not expired.is_set() or scope.get("type") != "http" or scope.get("method") != "POST":
-                return await app(scope, receive, send)
-            events = []
-            while not events or events[-1].get("more_body"):
-                events.append(await receive())
-            if json.loads(b"".join(event.get("body", b"") for event in events)).get("method") == "tools/call":
-                reached.append((scope["path"], dict(scope["headers"]).get(b"x-api-key")))
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                await send({"type": "http.response.body", "body": b"session expired"})
-                return
-
-            async def replay():
-                return events.pop(0) if events else await receive()
-            return await app(scope, replay, send)
+            await refused(scope, receive, send)
+        refused = refuses(404, "session expired", when=expired.is_set, seen=reached)(app)
         return route
 
     _app, url = loopback("http", header, wrap=alias)
@@ -1234,8 +1161,9 @@ def test_an_http_404_at_the_end_of_a_same_origin_redirect_is_no_answer_either(lo
     assert manager._call_tool_result("mcp_demo__echo", {"text": "live"}).status == "ok" and call_now()["ok"] is True
     expired.set()
     lost = manager._call_tool_result("mcp_demo__echo", {"text": "expired"})
-    assert reached == [("/mcp", b"synthetic-alias-key" if key else None)]  # the redirected POST, its header as sent
-    assert lost.code == "MCP_ERROR" and "Session terminated" in lost.text and call_now()["ok"] is False
+    [(path, headers)] = reached  # the redirected POST, its header as sent
+    assert (path, headers.get(b"x-api-key")) == ("/mcp", b"synthetic-alias-key" if key else None)
+    assert lost.code == "MCP_ERROR" and "HTTP 404 Not Found" in lost.text and call_now()["ok"] is False
 
 
 @pytest.mark.parametrize("mode, answered", [("protocol", True), ("invalid_result", True), ("good", True),

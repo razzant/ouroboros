@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
-from typing import Any, Collection, Dict, Set
+from typing import Any, Collection, Dict, Optional, Set
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -87,16 +87,17 @@ async def _start_job(kind: str, target: str, message: str, work: Any, after: Any
 def _sources_payload(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Dict[str, Any]:
     from ouroboros.config import load_settings
     from ouroboros.skill_source_catalog import snapshot_for
-    from ouroboros.skill_sources import SOURCES_SETTING, load_sources, source_suggestions, sources_problem
+    from ouroboros.skill_sources import SOURCES_SETTING, load_sources, source_suggestions, sources_problem, unusable_sources
 
     settings = load_settings()
-    rows = load_sources(settings)
+    rows, unusable = load_sources(settings), unusable_sources(settings)
     out = []
     for row in rows:
         _snapshot, status = snapshot_for(drive_root, row, repo_dir=repo_dir)
         out.append({**row, **status})
-    return {"sources": out, "materialized": settings.get(SOURCES_SETTING) not in (None, "", []),
-            "problem": sources_problem(settings), "suggestions": source_suggestions(settings, rows)}
+    return {"sources": out, "materialized": settings.get(SOURCES_SETTING) not in (None, ""),
+            "problem": sources_problem(unusable), "unusable": unusable,
+            "suggestions": source_suggestions(settings, rows)}
 
 
 def _location(body: Dict[str, Any]) -> Dict[str, str]:
@@ -122,21 +123,25 @@ async def api_skill_source_probe(request: Request) -> JSONResponse:
     return JSONResponse(await asyncio.to_thread(probe_source, request_drive_root(request), **location))
 
 
-def _write_sources(request: Request, change: Any, audit: Dict[str, Any], *, folder_edits: Collection[str] = (),
-                   remove_folder: bool = False) -> JSONResponse:
+def _write_sources(request: Request, audit: Dict[str, Any], change: Any = None, *, remove: Optional[str] = None,
+                   folder_edits: Collection[str] = ()) -> JSONResponse:
+    """``change`` of the rows in use answers ``(rows, the touched id)``; ``remove`` takes one saved source out."""
     from ouroboros.gateway.owner_settings import owner_audit
-    from ouroboros.skill_sources import SkillSourceError, load_sources, save_sources
+    from ouroboros.skill_sources import SkillSourceError, change_sources, source_by_id
+
+    touched = ""
+
+    def changed(rows: Any) -> Any:
+        nonlocal touched
+        rows, touched = change(rows)
+        return rows
 
     try:
-        rows, touched = change(load_sources())
-        saved = save_sources(rows, folder_edits=folder_edits, remove_folder=remove_folder)
+        saved = change_sources(changed if change else None, remove=remove, folder_edits=folder_edits)
     except SkillSourceError as exc:
         return JSONResponse({"ok": False, "code": "invalid_source", "error": str(exc)}, status_code=400)
     owner_audit(request, "skill_sources", audit)
-    payload: Dict[str, Any] = {"ok": True, "sources": saved}
-    if touched is not None:
-        payload["source"] = next((row for row in saved if row["id"] == touched), None) or {}
-    return JSONResponse(payload)
+    return JSONResponse({"ok": True, "sources": saved, **({"source": source_by_id(saved, touched) or {}} if touched else {})})
 
 
 async def _settings_write(request: Request, fn: Any) -> JSONResponse:
@@ -166,7 +171,7 @@ async def api_skill_source_add(request: Request) -> JSONResponse:
         return rows, row["id"]
 
     response = await _settings_write(request, lambda req: _write_sources(
-        req, change, {"change": "add", "kind": kind, "trust": trust}))
+        req, {"change": "add", "kind": kind, "trust": trust}, change))
     _refresh_after_change(drive_root, response)
     return response
 
@@ -201,18 +206,14 @@ async def api_skill_source_change(request: Request) -> JSONResponse:
     changes = {key: body.get(key) for key in ("name", "trust", "confirmed") if key in body}
     folder_edits = tuple(key for key, value in changes.items() if value is not None) if source_id == LOCAL_ID else ()
     return await _settings_write(request, lambda req: _write_sources(
-        req, lambda rows: (with_changed_source(rows, source_id, **changes), source_id),
-        {"change": "edit", "source": source_id, **{k: v for k, v in changes.items() if k != "name"}},
-        folder_edits=folder_edits))
+        req, {"change": "edit", "source": source_id, **{k: v for k, v in changes.items() if k != "name"}},
+        lambda rows: (with_changed_source(rows, source_id, **changes), source_id), folder_edits=folder_edits))
 
 
 async def api_skill_source_remove(request: Request) -> JSONResponse:
-    from ouroboros.skill_sources import LOCAL_ID, without_source
-
     source_id = str(request.path_params.get("source_id") or "")
     return await _settings_write(request, lambda req: _write_sources(
-        req, lambda rows: (without_source(rows, source_id), None), {"change": "remove", "source": source_id},
-        remove_folder=source_id == LOCAL_ID))
+        req, {"change": "remove", "source": source_id}, remove=source_id))
 
 
 async def api_skill_source_refresh(request: Request) -> JSONResponse:
@@ -293,6 +294,7 @@ async def api_skill_catalog_search(request: Request) -> JSONResponse:
 
 
 async def api_skill_catalog_item(request: Request) -> JSONResponse:
+    from ouroboros.marketplace.clawhub import ClawHubAuthorNeeded
     from ouroboros.skill_source_catalog import item_detail
 
     item_id = f"{request.path_params.get('source_id') or ''}/{request.path_params.get('name') or ''}"
@@ -301,6 +303,8 @@ async def api_skill_catalog_item(request: Request) -> JSONResponse:
                                                     repo_dir=request_repo_dir(request)))
     except LookupError as exc:
         return json_error(str(exc), 404)
+    except ClawHubAuthorNeeded as exc:
+        return json_error(str(exc), 409)
     except Exception as exc:
         return json_exception(exc, context="skill catalog item read failed")
 
@@ -370,6 +374,7 @@ async def api_skill_update(request: Request) -> JSONResponse:
     drive_root, repo_dir = request_drive_root(request), request_repo_dir(request)
     kwargs = {"mode": mode, "digest": str(body.get("digest") or ""),
               "local_digest": str(body.get("local_digest") or ""), "skip_review": skip_review,
+              "author": str(body.get("author") or ""), "version": str(body.get("version") or ""),
               "actor": "owner", "repo_dir": repo_dir}
     if mode != "replace":
         try:
@@ -449,7 +454,7 @@ def skill_source_routes() -> list[Route]:
         Route("/api/skill-sources/{source_id}/refresh", endpoint=api_skill_source_refresh, methods=["POST"]),
         Route("/api/skill-catalog", endpoint=api_skill_catalog, methods=["GET"]),
         Route("/api/skill-catalog/search", endpoint=api_skill_catalog_search, methods=["GET"]),
-        Route("/api/skill-catalog/item/{source_id}/{name}", endpoint=api_skill_catalog_item, methods=["GET"]),
+        Route("/api/skill-catalog/item/{source_id}/{name:path}", endpoint=api_skill_catalog_item, methods=["GET"]),
         Route("/api/skill-catalog/install", endpoint=api_skill_catalog_install, methods=["POST"]),
         Route("/api/skills/{skill}/update", endpoint=api_skill_update, methods=["POST"]),
         Route("/api/skills/{skill}/uninstall", endpoint=api_skill_uninstall, methods=["POST"]),

@@ -495,19 +495,22 @@ def current_cognitive_route_and_billing(
     task: Optional[Mapping[str, Any]] = None, *, ctx: Any = None,
 ) -> tuple[str, str]:
     """Resolve the caller's current cognitive route and billing basis for nanny supervision."""
+    from ouroboros.route_choice import following_route, opening_role
     from ouroboros.supervisor_route import cognitive_parent_context
     ctx = cognitive_parent_context(ctx, task)
     task_map = task if isinstance(task, Mapping) else {}
     meta = task_map.get("task_metadata") if isinstance(task_map.get("task_metadata"), Mapping) else (
         getattr(ctx, "task_metadata", None) if isinstance(getattr(ctx, "task_metadata", None), Mapping) else {}
     )
+    # Before a work's route is open (its first context is built then) its role names it: a wake's is Consciousness.
+    role_model, role_local = following_route(opening_role(ctx))
     model = str(
         getattr(ctx, "active_model_override", "")
         or getattr(ctx, "active_model", "")
         or getattr(ctx, "task_model_override", "")
         or task_map.get("model")
         or meta.get("model")
-        or runtime_setting("OUROBOROS_MODEL", "")
+        or role_model
         or ""
     ).strip()
     for candidate in (
@@ -521,7 +524,7 @@ def current_cognitive_route_and_billing(
             use_local = bool(candidate)
             break
     else:
-        use_local = str(runtime_setting("USE_LOCAL_MAIN", "") or "").strip().lower() in ("true", "1")
+        use_local = role_local
     return cognitive_route_billing_basis(model, use_local=use_local, ctx=ctx)
 
 
@@ -531,14 +534,11 @@ def subagent_supervision_fact_line(
     """Dynamic-tier fact for nanny supervision when the visible catalog has an Agent-session row."""
     try:
         visible = current_model_visible_subagent_catalog() if catalog is None else catalog
-        rows = visible.get("rows") if isinstance(visible, Mapping) else None
-        if not isinstance(rows, list) or not any(
-            isinstance(row, Mapping) and row.get("route_class") == "Agent session" for row in rows
-        ):
+        if not any(row.get("route_class") == "Agent session" for row in visible.get("rows") or ()):
             return ""
         route_label, billing = current_cognitive_route_and_billing(task, ctx=ctx)
         return (
-            f"An Agent-session row also creates a supervising child on {route_label}; "
+            f"schedule_subagent on an Agent-session row creates a supervising child on {route_label}; "
             f"its calls bill as {billing}; the row named as supervisor replaces that route."
         )
     except Exception:
@@ -1546,7 +1546,7 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
             if first is True:
                 params.update(inherited)
                 params["_after_initial_refusal"] = refused
-        if not prompt and not params.get("_initial_bootstrap"):
+        if not (prompt or params.get("_initial_bootstrap") or params.get("continue_from")):  # a continuation replaces nothing
             from ouroboros import delegate_custody as custody
             from ouroboros.delegate_recovery import unsettled_start_ids
 

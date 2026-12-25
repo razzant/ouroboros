@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import time
 from contextlib import contextmanager
 from functools import partial
 from typing import Any
@@ -27,9 +28,11 @@ def returned_ids(receipt: dict) -> set[str]:
 def return_read_gap(exc: Exception) -> bool:
     """The selected return's policy: a store that did not answer is not evidence of absence."""
     from ouroboros.store import StoreError
+    from ouroboros.usage_ledger import UsageLockUnavailable
     from supervisor.schedule_occurrence import unanswered_read
 
-    return isinstance(exc, StoreError) or unanswered_read(exc)
+    return (isinstance(exc, StoreError) or unanswered_read(exc)
+            or isinstance(exc, UsageLockUnavailable) and exc.reason == "contention")  # the money store's own word for busy
 
 
 def require_return_read_answer(exc: Exception) -> bool:
@@ -39,26 +42,56 @@ def require_return_read_answer(exc: Exception) -> bool:
     return False
 
 
-def _retry_return_read(waiting, task_id, operation, /, *args, **kwargs):
-    """Retry one selected boot return's unanswered observation, never a freeze or a queue effect."""
-    try:
-        return operation(*args, **kwargs)
-    except Exception as exc:
-        if not return_read_gap(exc) or (waiting is not None and not waiting(
-                "unreadable", f"saved work task:{task_id}: {exc}")):
-            raise
-    return operation(*args, **kwargs)
+RESTORE_PATIENCE_SEC = 25.0  # how long one start asks again about interrupted work before it gives any up; a last pause may add to it
 
 
-def return_reader(waiting, task_id):
+class RestoreStopped(Exception):
+    """The start was stopped while it asked again: nothing is decided about that work."""
+
+
+def patience_until() -> float:
+    return time.monotonic() + RESTORE_PATIENCE_SEC
+
+
+def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
+    """Ask an unanswered observation again, never a freeze or a queue effect: once for a selected boot return
+    (``until`` 0), whose second failure keeps the queue; for a start's other work, all of it together, until then.
+    A damaged file is no passing failure there."""
+    from ouroboros.utils import JsonDamaged
+
+    looks = 0
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except Exception as exc:
+            looks += 1
+            exc.saved_work = task_id  # for the words of a start that ends over it (``unread_work_words``)
+            over = time.monotonic() >= until if until and waiting is not None else looks > 1
+            if over or not return_read_gap(exc) or until and isinstance(exc, JsonDamaged):
+                raise
+            if waiting is not None and not waiting("saved_work", f"saved work task:{task_id}: {exc}"):
+                if until:
+                    raise RestoreStopped(task_id) from exc
+                raise
+
+
+def unread_work_words(exc: Exception) -> str:
+    """What a start that one named work's unread record ended says; ``""`` for any other failure. The queue is whole
+    then: whoever put a backup in its place would lose the newer work in it. No path: ``/api/health`` tells it to anybody."""
+    work, cause = getattr(exc, "saved_work", ""), getattr(exc, "strerror", "") or type(exc).__name__
+    return work and (f"What Ouroboros saved about one work ({work}) could not be read ({cause}). The saved task queue is whole, "
+                     "so do not replace it. Make sure Ouroboros can read its data folder (the log names the file), then restart Ouroboros.")
+
+
+def return_reader(waiting, task_id, until=0.0):
     """A per-row reader for boot assessment off Q; the callback owns wait and stop policy."""
-    return partial(_retry_return_read, waiting, task_id)
+    return partial(_retry_return_read, waiting, task_id, until)
 
 
 def read_selected_return_result(read, root, task_id):
     from ouroboros.store import acquisition_budget
     with acquisition_budget(0):  # Late admission under Q: one immediate retry, no wait callback.
-        return _retry_return_read(None, task_id, read, root, task_id, strict=True)
+        return _retry_return_read(None, task_id, 0.0, read, root, task_id, strict=True)
 
 
 def update_list_taken() -> bool:
@@ -124,11 +157,41 @@ def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
     return row
 
 
+def returned_uncalled(task: dict, stored: dict | None) -> dict:
+    """The proof that a pooled task's one launch came back without a model call: the limit refused its body's first
+    (``events_budget._handle_budget_pause``). While that pause stands on the row it is the proof itself; a Resume, or a
+    stop's hold after it, carries it beside that launch's mark and start, and the next launch writes others. It does not
+    say that nothing was done: a session a helper had sent out before is found again by its own start receipt."""
+    from ouroboros.budget_pause import BUDGET_HOLD_KEY
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.task_results import STATUS_SCHEDULED
+    from ouroboros.work_stop import SELECTION_KEY
+    from supervisor.task_admission import PRESTART_PROOF, _stored_row
+
+    hold = task.get(BUDGET_HOLD_KEY) if isinstance(task.get(BUDGET_HOLD_KEY), dict) else {}
+    pause = task.get("_budget_pause") or hold.get("replaced_fence_pause") or {}
+    standing = (pause.get("status") == "paused_before_dispatch" and pause.get("replay_safe") is True
+                and pause.get("physical_calls") == 0)
+    resumed = SELECTION_KEY in task or task.get("budget_resumed_at")
+    if (not (standing or hold or resumed) or governing_continuation(task) or (task.get("_attempt") or 1) != 1
+            or task.get("original_task_id") or task.get("timeout_retry_from")):
+        return {}
+    stored = _stored_row(task) if stored is None else stored
+    limit = stored.get("resource_limit") if isinstance(stored.get("resource_limit"), dict) else {}
+    carried, launch = limit.get(PRESTART_PROOF), {"dispatch_mark": stored.get("admitted_dispatch_mark") or "",
+                                                  "started_at": stored.get("started_at") or ""}
+    if (stored.get("status") != STATUS_SCHEDULED or stored.get("admission_outcome") == "never_admitted"
+            or not (standing or launch["dispatch_mark"] and isinstance(carried, dict)
+                    and all(carried.get(key) == value for key, value in launch.items()))):
+        return {}
+    return {"replay_safe": True, "physical_calls": 0, **launch}
+
+
 def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
                        proof: dict | None = None, persist_result: bool = True) -> dict:
     """Boot after a holding stop: accepted, never-started work waits for Resume at any age.
 
-    ``proof``: a lane turn's pre-body return (``task_admission.prestart_returned_unsent``); this hold
+    ``proof``: a return that did nothing yet (``task_admission.prestart_returned_unsent``); this hold
     replaces the result's record of it, so the hold carries it by value. An unreadable
     proof keeps only the queue hold: its result must survive until recheck/Resume."""
     from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row

@@ -66,6 +66,22 @@ def test_a_roomy_window_holds_max_and_names_the_measured_parts(monkeypatch):
     assert "; marks in view 0" in line and "drafts awaiting" not in line and "reduced forms" not in line
 
 
+def test_a_story_whose_conversations_could_not_be_read_gives_way_like_any_other(monkeypatch):
+    """The story is drawn over an unread dialogue too, so a window it does not fit takes its shorter forms and the same
+    mode as with the whole view, never a lower one and never a refused start."""
+    core = _core()
+    whole = core.memory_view
+    short = dataclasses.replace(whole, conversations=(), room={"room_id": "room01", "label": "Main"}, store_status={
+        "state": "dialogue_unreadable", "reason": "StoreBusy: busy", "held": ["marks", "story"]})
+    window = _crowded_window(_fact(_start(core, 2_000_000, monkeypatch)))
+    for tight, mode in ((window, "low"), (window // 2, "nano")):
+        plans = [_start(dataclasses.replace(core, memory_view=canonical_view(view)), tight, monkeypatch) for view in (whole, short)]
+        assert [plan.initial_mode for plan in plans] == [mode, mode]
+        steps = [plan.projection(mode).memory_facts["floor"]["steps"] for plan in plans]
+        # The unread room weighs less, so no more of the story goes than there.
+        assert steps[1] and all(step.startswith("F5") and 0 < taken <= steps[0][step] for step, taken in steps[1].items())
+
+
 def test_the_measure_reads_each_host_section_by_whose_part_and_adds_up(monkeypatch):
     """The split by whose part reads the host's sections by id (``memory_floor.max_room_fact``): knowledge, the source
     registry, scratchpad and held note heads are mine; runtime facts, skills (their lines and always-in-context bodies,

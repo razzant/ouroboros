@@ -52,7 +52,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        startWhenMissing = saved == null;
+        boolean toStatus = saved == null && getIntent().getBooleanExtra("status", false);  // from a Stop's own notice
+        startWhenMissing = saved == null && !toStatus;
         if (saved != null) pendingDownload = saved.getString("pending_download");
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -69,7 +70,7 @@ public final class MainActivity extends Activity {
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         title = new TextView(this); title.setText("Ouroboros"); title.setTextSize(15);
         title.setTextColor(android.graphics.Color.WHITE); title.setPadding(dp(16), 0, 0, 0);
-        title.setOnClickListener(v -> showStatus());
+        title.setOnClickListener(v -> showStatus(false));
         menu = new Button(this); menu.setText("⋮"); menu.setTextSize(23);
         menu.setTextColor(android.graphics.Color.WHITE); menu.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         menu.setContentDescription("Application menu");
@@ -87,10 +88,8 @@ public final class MainActivity extends Activity {
                         status.setVisibility(View.VISIBLE); status.setText("Starting the core…");
                         startForegroundService(new Intent(this, CoreService.class).setAction("start")); break;
                     case 2: if (loaded && web != null) web.reload(); check(true); break;
-                    case 3: showStatus(); break;
-                    case 4:
-                        startWhenMissing = false;
-                        startForegroundService(new Intent(this, CoreService.class).setAction("panic")); break;
+                    case 3: showStatus(false); break;
+                    case 4: stopAgent(); break;
                     case 5: showAccessSetup(); break;
                     case 6: requestAssistantRole(); break;
                     default: return false;
@@ -195,7 +194,8 @@ public final class MainActivity extends Activity {
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
-        startForegroundService(new Intent(this, CoreService.class).setAction("status"));
+        if (toStatus) showStatus(true);  // after a Stop nothing is held in the foreground, unless none stands (there)
+        else startForegroundService(new Intent(this, CoreService.class).setAction("status"));
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::goBack);
@@ -408,24 +408,39 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void showStatus() {
+    private void stopAgent() {
+        startWhenMissing = false;
+        startForegroundService(new Intent(this, CoreService.class).setAction("panic"));
+    }
+
+    /** {@code unconfirmed}: from the notice of a Stop that no core confirmed. What stands of it is said before anything
+     *  else, since a core that still answers tells only how it works, and it can be pressed again until that core ends. */
+    private void showStatus(boolean unconfirmed) {
         io.execute(() -> {
-            String text;
-            try {
+            String stop = unconfirmed ? RuntimeClient.standingStop() : "", text = stop;
+            boolean stands = stop != null && !stop.isEmpty(), answers = false;
+            if (!stands) try {
                 JSONObject state = RuntimeClient.request("/api/state", "GET");
                 text = "Core: " + RuntimeClient.baseUrl() + "\nWorkers: "
                         + state.optInt("workers_alive") + "/" + state.optInt("workers_total")
                         + "\nMode: " + state.optString("runtime_mode")
                         + "\nPending: " + state.optInt("pending_count")
                         + "\nActive tasks: " + state.optInt("running_count");
+                answers = true;
             } catch (Exception error) {
                 try { text = RuntimeClient.control("status", "owner"); }
                 catch (Exception controlError) { text = "Start unavailable: " + controlError.getMessage(); }
             }
             final String message = text;
+            final boolean again = unconfirmed && !(stands && stop.startsWith(RuntimeClient.ENDED));
+            final boolean serves = unconfirmed && answers && stop != null;  // no Stop stands, and the core goes on
             runOnUiThread(() -> {
-                if (!isDestroyed()) new AlertDialog.Builder(this).setTitle("Ouroboros")
-                        .setMessage(message).setPositiveButton("Close", null).show();
+                if (isDestroyed()) return;
+                AlertDialog.Builder window = new AlertDialog.Builder(this).setTitle("Ouroboros")
+                        .setMessage(message).setPositiveButton("Close", null);
+                if (again) window.setNegativeButton("Stop agent", (dialog, which) -> stopAgent());
+                if (serves && visible) startForegroundService(new Intent(this, CoreService.class).setAction("status"));
+                window.show();
             });
         });
     }

@@ -14,7 +14,7 @@ that publication fact; an open one is asked again unread, ``open_again``) and fi
 (``prepare_letter_reply``) and a sender's answer to a question (``answer_refusal``); a letter itself meets that
 reading once, as its prepared operation (``check_peer_assignment``). My human's words never leave on their own
 (``takes_no_live_input``). The sender sees the state, a published question and only the answer admitted for its link
-(``letter_result``), or that such words are held now and why (``stamp_hold``); its Stop reads the state alone
+(``disclosed_letter_result``), or that such words are held now and why (``stamp_hold``); its Stop reads the state alone
 (``letter_state_only``); never the room, the events, my human's questions or a final that was not admitted. Work a
 letter began keeps its link and agent author in what it starts (``CARRIED``), spends only that letter's money
 (``related_money``) and starts no separately billed work (``separate_work_refusal``).
@@ -630,9 +630,9 @@ def occasion_place(metadata: Any) -> str:
 
 ASSIGNMENT_TOOL = "delegate_to_ouroboros"
 ASSIGNMENT_EFFECT = ("host fact: this letter assigns work to the linked Ouroboros behind place_id, over link_id. Once "
-                     "accepted it starts ordinary work there at once, paid from that installation's budget up to "
-                     "cost_ceiling_usd when set (else its own per-work limit), and its text reaches that installation "
-                     "as the assignment's words.")
+                     "accepted it starts ordinary work there at once, paid from that installation's budget up to the "
+                     "lesser of cost_ceiling_usd, when set, and its own per-work limit, and its text reaches that "
+                     "installation as the assignment's words.")
 
 
 def check_peer_assignment(ctx: Any, *, place_id: str, link_id: str, letter: Mapping[str, Any]) -> tuple[bool, str]:

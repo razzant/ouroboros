@@ -1,4 +1,4 @@
-"""The additive v16 tail heads are disposable read aids, not a second chat history."""
+"""The additive tail heads are disposable read aids, not a second chat history."""
 import json
 import sqlite3
 from contextlib import closing, contextmanager
@@ -11,6 +11,8 @@ from ouroboros import maintenance, maintenance_jobs, memory_inventory as invento
 from ouroboros.chronicle_store import ChronicleStore, capture
 from ouroboros.platform_layer import kernel_file_locks_enforced
 from tests import _memory_inventory_shared as shared
+
+META = inventory._META_VERSION  # the facts' version a writer stores now; a prefix of another is another source
 
 
 def _sql(chronicle, statement, params=()):
@@ -62,12 +64,12 @@ def filled(tmp_path):
     assert _job(tmp_path) == {"state": "done", "items": 10}
     chronicle = ChronicleStore(tmp_path)
     tail = chronicle.tail_state()
-    assert tail["source"]["meta"] == 16 and tail["complete"]
+    assert tail["source"]["meta"] == META and tail["complete"]
     return chronicle, tail
 
 
 def _without_heads(chronicle):
-    # Model the parent body: its six fields, v16 source and complete tail already exist.
+    # Model the parent body: its six fields, source and complete tail already exist.
     # A trigger on tail_rows would otherwise survive removing just the additive table.
     for name, in _sql(chronicle, "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='tail_rows' "
                       "AND instr(lower(sql), 'tail_heads') > 0"):
@@ -89,7 +91,7 @@ _R4_PAGE = (f"SELECT CAST(group_concat({_R4_FRAME}, char(30)) FILTER (WHERE term
 _ALL = (-(1 << 63), 1_000)  # after, size: every stored row in one page
 
 
-def _r4_page(chronicle, texts, meta=16):
+def _r4_page(chronicle, texts, meta=META):
     """The page the R4 reader frames from the stored rows with the R4 head ``texts`` (``{pos: text}``), held in a
     connection-local table that stands in for ``tail_heads``."""
     with closing(sqlite3.connect(chronicle.index_path, isolation_level=None)) as db:
@@ -369,7 +371,7 @@ def test_head_page_extracts_whole_metadata_only_for_missing_heads_and_terminals(
     assert chronicle.publish([], scan_state={"probe": 1}).ok
     rows = [[pos, seq, f"{pos:064x}", None, {"task_id": "t", "body": str(pos) * 8192},
              "completed" if pos == 3 else None] for pos, seq in enumerate((2, 6, 4, 8, 10))]
-    source = {"meta": 16}
+    source = {"meta": META}
     state = {"source": source, "complete": True, "upper": 11, "anchor": rows[-1][1:3]}
     assert chronicle.extend_tail(None, rows, state, replace=True)
     _sql(chronicle, "DELETE FROM tail_heads WHERE pos=2")  # an ordinary row from the old writer
@@ -410,7 +412,7 @@ def test_stored_head_frames_are_the_r4_page_bytes(tmp_path, writer):
     shas, addresses = {2: 'q"\\\n\x01é\x7f\u2028' + "c" * 40}, {0: ["archive.jsonl", 12], 2: ['odd\x1f".jsonl', 4]}
     rows = [[pos, seq, shas.get(pos, f"{pos:064x}"), addresses.get(pos), metas[pos], "completed" if pos == 4 else None]
             for pos, seq in enumerate((20, 10, 40, 30, 50, 60))]
-    state = {"source": {"meta": 16}, "complete": True, "upper": 81, "anchor": [80, "7" * 64]}
+    state = {"source": {"meta": META}, "complete": True, "upper": 81, "anchor": [80, "7" * 64]}
     assert chronicle.extend_tail(None, rows, state, replace=True)
     for stored in ((6, 70, "6" * 64, '[ "imp\\u043ert.jsonl" , 7 ]', '{"task_id": "imp\\u043ert", "chat_id": 7}'),
                    (7, 80, "7" * 64, None, '{"chat_id":7,  "task_id":"Infinity"}')):
@@ -426,7 +428,7 @@ def test_stored_head_frames_are_the_r4_page_bytes(tmp_path, writer):
     assert _head_positions(chronicle) == framed  # a real NaN reads whole; a string spelling one does not
     assert {pos for pos, in _sql(chronicle, "SELECT pos FROM tail_heads WHERE instr(head, char(31))")} == framed - {2}
 
-    page, = _sql(chronicle, heads.HEAD_PAGE_SQL, (*_ALL, 16, heads.HEAD_FORMAT))
+    page, = _sql(chronicle, heads.HEAD_PAGE_SQL, (*_ALL, META, heads.HEAD_FORMAT))
     full, = _sql(chronicle, chronicle_pages.TAIL_PAGE_SQL.format(terminal=""), _ALL)
     assert page == _r4_page(chronicle, _stored_texts(chronicle, framed)) and page[1:] == full[1:]
     # On every SQLite the framed rows decode by themselves: expect their grouping inputs from the stored rows.
@@ -487,7 +489,7 @@ def test_only_metadata_spelling_a_nonfinite_number_is_decoded_for_it(tmp_path, m
         return finite(text)
 
     monkeypatch.setattr(heads, "_finite", observe)
-    state = {"source": {"meta": 16}, "complete": True, "upper": 5, "anchor": rows[-1][1:3]}
+    state = {"source": {"meta": META}, "complete": True, "upper": 5, "anchor": rows[-1][1:3]}
     assert chronicle.extend_tail(None, rows, state, replace=True)
     assert decoded == [heads._dumps(meta) for meta in metas[1:]] and _head_positions(chronicle) == {0, 1, 2}
 
@@ -668,8 +670,10 @@ def test_mixed_head_page_warms_only_top_level_tasks_and_keeps_grouping_keys(tmp_
     stamp = "2026-09-04T00:00:00Z"
     normal = {**inventory.row_meta(shared.msg(stamp, "Words", source="web", client_message_id="typed",
                                                task_id="007🟩", parent_task_id=7, root_task_id=False,
-                                               transport={"provider": "telegram"}, presence_provenance="legacy stamp")),
+                                               transport={"provider": "telegram"}, presence_provenance="legacy stamp",
+                                               client_surface={"channel": "api_command"}, version_of={"address": "row:1@x#y"})),
               "quiet_finish": 1}
+    assert normal["client_surface"] and normal["version_of"], "facts of a heading: read of the whole row, in no head"
     quiz_row = shared.msg(stamp, "Host frame", direction="system", type="quiz_answer",
                           source="owner_quiz_answer", task_id="quiz",
                           quiz={"state": "answered", "comment": "Words on the card"})
@@ -689,7 +693,7 @@ def test_mixed_head_page_warms_only_top_level_tasks_and_keeps_grouping_keys(tmp_
     addresses = {0: ["archive.jsonl", 12], 4: ['odd\x1f".jsonl', 4]}
     rows = [[pos, seq, f"{pos:064x}", addresses.get(pos), metas[pos], "completed" if pos == 7 else None]
             for pos, seq in enumerate((20, 10, 40, 30, 60, 50, 70, 80))]
-    source = {"meta": 16}
+    source = {"meta": META}
     state = {"source": source, "complete": True, "upper": 81, "anchor": rows[-1][1:3]}
     assert chronicle.extend_tail(None, rows, state, replace=True)
     _sql(chronicle, "DELETE FROM tail_heads WHERE pos IN (5,6)")  # rows appended by a previous writer
@@ -772,7 +776,7 @@ def test_malformed_owner_key_retries_the_view_with_full_rows(filled, monkeypatch
 def test_tail_writer_and_whole_decoder_keep_legacy_nonfinite_semantics(tmp_path):
     chronicle = ChronicleStore(tmp_path)
     assert chronicle.publish([], scan_state={"probe": 1}).ok
-    source = {"meta": 16}
+    source = {"meta": META}
     normal = [0, 1, "a" * 64, None, {"task_id": "synthetic"}, None]
     reply = {"legacy": [float("nan"), float("inf"), float("-inf")]}
     legacy = [1, 2, "b" * 64, None, {"reply_to": reply, "task_id": float("inf"), "root_task_id": float("nan")}, None]

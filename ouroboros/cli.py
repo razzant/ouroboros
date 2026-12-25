@@ -148,8 +148,7 @@ class OuroborosHTTPClient:
             with open_url(req, timeout=timeout) as resp:
                 yield from _parse_sse_lines(resp)
         except urllib.error.HTTPError as exc:
-            raw = _read_http_error(exc, self.base_url)
-            raise CLIError(f"HTTP {exc.code}: {raw}") from exc
+            raise _http_error(exc, self.base_url) from exc
         except urllib.error.URLError as exc:
             raise ConnectionCLIError(f"cannot stream from Ouroboros server at {self.base_url}: {exc}") from exc
         except (TimeoutError, ConnectionError, http.client.HTTPException) as exc:
@@ -323,9 +322,7 @@ def _run_command(args: argparse.Namespace) -> int:
                 value.strip() and not pathlib.Path(value.strip()).is_absolute() for value in (workspace, *args.attach)):
             raise CLIError("Could not verify the newly started server for caller-relative paths. Use absolute "
                            "paths for --workspace and --attach; no task was sent.")
-    disabled_tools = []
-    for raw in args.disable_tools or []:
-        disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
+    disabled_tools = [part.strip() for raw in args.disable_tools or [] for part in str(raw or "").split(",") if part.strip()]
     body = {
         "description": prompt,
         "title": getattr(args, "title", "") or "",
@@ -351,28 +348,32 @@ def _run_command(args: argparse.Namespace) -> int:
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise CLIError(f"task creation did not return task_id: {created}")
+    from ouroboros.cli_receipts import NOT_ATTACHED, rejected_files
+    if rejected := rejected_files(created):
+        print(NOT_ATTACHED + ", ".join(rejected), file=sys.stderr)
+    if args.jsonl and (args.detach or args.no_stream):
+        print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
+    elif args.detach:
+        print(task_id)
     if args.detach:
-        if args.jsonl:
-            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
-        else:
-            print(task_id)
         return 0
-    timeout = float(args.timeout or 0)
-    wait_timeout = _deadline_wait_timeout(timeout)
-    if args.no_stream:
-        if args.jsonl:
-            print(json_dumps_utf8({"type": "task_created", "task_id": task_id, "data": created}, ensure_ascii=False))
-        result = _wait_task(client, task_id, timeout_sec=wait_timeout)
-    else:
-        _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
-        result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
-    result = _await_cost_finality(client, task_id, result)
+    wait_timeout = _deadline_wait_timeout(float(args.timeout or 0))
+    try:
+        if args.no_stream:
+            result = _wait_task(client, task_id, timeout_sec=wait_timeout)
+        else:
+            _watch_task(client, task_id, jsonl=args.jsonl, quiet=args.quiet, timeout_sec=wait_timeout)
+            result = client.request("GET", f"/api/tasks/{urllib.parse.quote(task_id)}")
+    except (CLIError, KeyboardInterrupt) as exc:
+        exc.task_id = task_id  # type: ignore[attr-defined]
+        raise
+    if args.jsonl or result_json_out:  # these two show the cost; an answer does not wait for it
+        result = _await_cost_finality(client, task_id, result)
     exit_code = 0 if _is_terminal_success(result) else 1
     if not args.jsonl:
         from ouroboros.task_finalization import provider_terminal_body, terminal_notice_text
 
-        notice = terminal_notice_text(result)
-        if notice:
+        if notice := terminal_notice_text(result):
             print(provider_terminal_body("", notice), file=sys.stderr)
     undelivered: List[str] = []
 
@@ -395,8 +396,12 @@ def _run_command(args: argparse.Namespace) -> int:
     elif not args.patch:
         print(str(result.get("result") or ""))
     elif patch is not None:
-        text = patch.decode("utf-8", errors="replace")
-        print(text, end="" if text.endswith("\n") else "\n")
+        sys.stdout.buffer.write(patch if patch.endswith(b"\n") else patch + b"\n")  # its files may be in any encoding
+        sys.stdout.flush()
+    from ouroboros.cli_rooms import safe_text
+    from ouroboros.workspace_patch_rules import left_out_line
+    if not args.jsonl and (left_out := left_out_line(result)):
+        print(safe_text(left_out) + ". These files are still in the folder.", file=sys.stderr)
     for problem in undelivered:
         print(f"error: {problem} (task {task_id})", file=sys.stderr)
     return 1 if undelivered else exit_code
@@ -815,8 +820,7 @@ def _skills_command(args: argparse.Namespace) -> int:
 
 
 def _marketplace_command(args: argparse.Namespace) -> int:
-    client = _client(args)
-    hub = args.hub
+    client, hub = _client(args), args.hub
     query, slug, name = (getattr(args, key, "") or "" for key in ("query", "slug", "name"))
     if hub == "clawhub":
         paths = {
@@ -848,8 +852,8 @@ def _marketplace_command(args: argparse.Namespace) -> int:
     body: dict = {}
     if args.marketplace_command == "install":
         body = {"slug": slug} if hub == "clawhub" else {"id": slug}
-    elif args.marketplace_command == "update" and hub != "clawhub":
-        body = {"mode": "replace"}
+    elif args.marketplace_command == "update":
+        body = {**({} if hub == "clawhub" else {"mode": "replace"}), **({"author": args.author} if args.author else {})}
     _print_json(client.request(method, paths[args.marketplace_command], body if method == "POST" else None))
     return 0
 
@@ -1083,6 +1087,7 @@ def _add_marketplace_parser(subparsers: argparse._SubParsersAction) -> None:
         sub.add_parser(verb).add_argument("slug")
     for verb in ("update", "uninstall"):
         sub.add_parser(verb).add_argument("name")
+    sub.choices["update"].add_argument("--author", default="", help="ClawHub: whose skill a copy without a recorded author follows")
 
 
 def _add_local_model_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -1508,11 +1513,7 @@ def _await_cost_finality(
     # Wait ONLY when the result EXPLICITLY says cost is still partial. A record
     # without the checkpoint fields (older results, minimal test fixtures) has
     # nothing to wait for and reads immediately.
-    pending = (
-        result.get("cost_final") is False
-        or result.get("cost_with_children_partial") is True
-    )
-    if not pending:
+    if result.get("cost_final") is not False and result.get("cost_with_children_partial") is not True:
         return result
     deadline = time.time() + max(0.0, float(grace_sec))
     latest = result
@@ -1573,7 +1574,7 @@ def _terminal_available() -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    argv = sys.argv[1:] if argv is None else argv
+    console, argv = argv is None, sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
     command = getattr(args, "func", _interactive_command if not argv and _terminal_available() else None)
     if command is None:
@@ -1581,20 +1582,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         return int(command(args))
-    except PatchCLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except TaskTimeoutCLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except CLIError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+    except (CLIError, KeyboardInterrupt) as exc:
+        print("" if (stopped := isinstance(exc, KeyboardInterrupt)) else f"error: {exc}", file=sys.stderr)
+        answer = getattr(exc, "payload", None) or {}  # a start the server could not confirm names its task
+        if left := getattr(exc, "task_id", "") or (answer.get("status") == "unconfirmed" and answer.get("task_id")):
+            print(f"The task may be running. Look before you send it again: ouroboros tasks show {left}\n"
+                  f"To stop it: ouroboros tasks cancel {left}", file=sys.stderr)
+        if stopped and console:  # dies of the signal, all said above: a shell ends a loop of commands only then, not at 130
+            sys.excepthook = lambda *_: None
+            raise
+        return 130 if stopped else 1 if isinstance(exc, (PatchCLIError, TaskTimeoutCLIError)) else 2
 
 
 if __name__ == "__main__":
-    # ``python -m ouroboros.cli`` (as the app's command runs it) makes this file ``__main__``, a second copy of each
-    # class here; the canonical module's ``main`` catches what its helpers raise (``cli_local_http``, ``cli_peer``).
-    from ouroboros.cli import main as canonical_main
+    from ouroboros.cli import main as canonical_main  # its classes are the ones its helpers raise; this file's are a copy
 
     sys.exit(canonical_main())
