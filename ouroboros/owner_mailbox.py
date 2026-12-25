@@ -142,8 +142,8 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     the next settlement holds). Never held across a copy: a publisher's custody lock is a
     different lock, so a long copy-back never blocks a sender. ``admit`` is a check run
     INSIDE the lock before the write (a remote author's intake fact): False writes nothing.
-    A False from the append itself is NOT write-free: bytes of a torn row may have landed. They stay
-    as they are, and the record boundary keeps the next row from being glued onto them. ``once`` (a reminder
+    A False from the append itself is NOT write-free: a whole row may have landed. Half a row is blanked, one a power
+    cut left stays, and the record boundary keeps the next row from being glued onto it. ``once`` (a reminder
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
     it, settles a repeat before ``admit``. For a model wait, a held row cannot settle a repeat while a torn tail
     withholds the drain: if still admitted, append the same command on a new boundary, never amend the earlier bytes.

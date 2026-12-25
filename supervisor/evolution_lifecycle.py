@@ -207,7 +207,7 @@ def enqueue_evolution_task_if_needed() -> None:
     # pause once; entry points already refuse new starts up front.
     block = q.evolution_block_reason()
     if block:
-        q.pause_evolution_campaign("blocked in light runtime mode")
+        q.pause_evolution_campaign("Access was Light")
         q.disable_evolution_projection()
         q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
                            role="system", system_type="evolution_notice")
@@ -277,7 +277,7 @@ def enqueue_evolution_task_if_needed() -> None:
             if transaction.get("admission_refused", {}).get("reason") != reason:
                 log.warning("evolution cycle %s was not admitted (%s); retrying on the next pass", tid, reason)
             return
-        q.pause_evolution_campaign(f"admission_refused:{reason}")
+        q.pause_evolution_campaign(f"its next cycle was not admitted ({reason})")
         q.disable_evolution_projection()
         q.send_with_budget(  # the admission's code and detail are the notice's details (DESIGN principle 7)
             int(owner_chat_id), fixed_source("evolution_admission_refused"),
@@ -475,8 +475,8 @@ def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
 
     RESUMABLE: a later ``/evolve start`` resumes the SAME campaign in place
     (start_evolution_campaign treats ``paused`` as resumable). Used by the system
-    breakers (light mode, a refused consciousness admission, blocked bootstrap or
-    restart) — NOT by an owner stop. For an owner stop use
+    breakers (light mode, a refused consciousness admission, a blocked bootstrap or
+    its own restart) — NOT by an owner stop. For an owner stop use
     ``complete_evolution_campaign`` (terminal).
     """
     from supervisor import state
