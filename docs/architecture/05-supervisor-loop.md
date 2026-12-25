@@ -13,7 +13,7 @@ Where to look first:
 
 ### Tick and locks
 
-The supervisor is one thread of the server. Each pass of its loop, a **tick**, takes these steps in order:
+The supervisor (`server.py::_run_supervisor()`) is one thread of the server. Each pass of its loop, a **tick**, takes these steps in order:
 
 1. It moves event journals that have grown too large into the archive.
 2. It checks that the event bus is alive and then finds workers that died. The bus comes first, because without it a silent worker proves nothing.
