@@ -726,7 +726,7 @@ test('where several wait a press opens their list: a row for each one counted, o
 
 test('a host that sends no text of Main\'s own question leaves a row that says when it was asked and leads to it', async t => {
     const revealed = [];
-    const main = mainPage(t, { revealQuestion: async (...args) => { revealed.push(args.slice(0, 2)); } });
+    const main = mainPage(t, { revealQuestion: async (task, quiz) => { if (task) revealed.push([task, quiz]); } });
     main.feed.scrollTop = 100 * ROW;
     const own = (id, ts) => ({ task_id: 'main-task', quiz_id: id, chat_id: 1, native: true, quiz_state: 'open', ...(ts ? { ts } : {}) });
     main.waiting.snapshot(census({ questions: [own('dated', '2020-01-01T09:00:00Z'), own('undated')] }));
@@ -2508,6 +2508,7 @@ test('an off-window question mounts at its own date (Project) or opens through i
         ts: '2020-01-01T11:00:00Z', question: 'Main\'s own?' };
     let main = null;
     main = mainPage(t, { revealQuestion: async (taskId, quizId, options) => {
+        if (!taskId) return false;  // the list opening: no question, only an end to an older reveal
         revealed.push([taskId, quizId, options]);
         await turn();
         main.card(native);
@@ -2536,6 +2537,36 @@ test('an off-window question mounts at its own date (Project) or opens through i
     await main.choose('Question project?');
     assert.deepEqual([main.calls.mounted.length, revealed.length], [1, 1], 'a copy already in the feed is only scrolled to');
     assert.equal(copy.parentNode.getBoundingClientRect().top, 72);
+});
+
+test('a question still being read does not land once the list is opened again', async t => {
+    const native = { task_id: 'main-task', quiz_id: 'q-native', chat_id: 1, native: true, quiz_state: 'open',
+        ts: '2020-01-01T11:00:00Z', question: 'Main\'s own?' };
+    const reads = [], landed = [];
+    let navigation = 0;
+    // The question owner's rule (chat_decision.js revealQuestion): the newest one voids the older, one naming no question too.
+    const main = mainPage(t, { revealQuestion: async taskId => {
+        const mine = ++navigation;
+        if (!taskId) return false;
+        await new Promise(resolve => reads.push(resolve));
+        if (mine !== navigation) return false;
+        landed.push(taskId);
+        return true;
+    } });
+    main.feed.scrollTop = 100 * ROW;
+    main.waiting.snapshot(census({ questions: [question('q1'), native] }));
+    const pick = async () => { await main.press(); main.rows().at(-1).click(); await turn(); };
+    await pick();
+    assert.deepEqual([reads.length, main.sheet()], [1, null]);
+    await main.press();
+    reads[0]();
+    await turn();
+    assert.deepEqual([landed, main.rows().length], [[], 2], 'the open list keeps the reader');
+    await main.press();
+    await pick();
+    reads[1]();
+    await turn();
+    assert.deepEqual(landed, ['main-task'], 'the choice made last is the one that lands');
 });
 
 test('an independently mounted Main question does not renew a pill landing the reader cancelled', async t => {

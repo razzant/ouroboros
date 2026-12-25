@@ -661,6 +661,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         all.at(to % all.length)?.focus();
     }
     function openList() {
+        void revealQuestion('', '');  // the reader chooses again: a question still being read no longer lands over the list
         let fade = null;
         sheet = openSheet({ anchor: pill, label: 'What waits for you', name: 'waiting-sheet', parts: [rows], returnFocus: pill,
             paint: () => paintList(targets()), start: () => rows.querySelector('button'),
