@@ -539,9 +539,9 @@ def unvoted_words(usage: Any) -> str:
 def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
     """A short reason a failed seat's durable row keeps before its raw evidence can be pruned.
 
-    Codes come from producers or structural status, never error-text matching; the cause is the
-    producer's own words (redacted and bounded), never an invented sentence. Existing typed facts
-    win; a seat that answered, or whose answer may still arrive, gains nothing.
+    Codes come from producers or structural status, never error-text matching; the cause is the producer's
+    own words (redacted and bounded), or the fact that its answer came back empty, never an invented
+    sentence. Existing typed facts win; a seat that answered, or whose answer may still arrive, gains nothing.
     """
     code, cause = str(row.get("failure_code") or ""), str(row.get("reported_cause") or "")
     status, state = str(row.get("status") or ""), str(row.get("operation_state") or "")
