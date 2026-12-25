@@ -229,12 +229,12 @@ def test_a_writer_named_a_folder_inside_git_is_answered_by_the_call_and_every_la
 def test_an_omitted_write_root_is_the_folder_its_description_names(start_registry, monkeypatch, tmp_path, parent):
     """Omitted, a shared writer goes into the folder it starts in, else its parent's own; only a parent without a
     folder gets a new shared Git tree. The words a caller reads before the call say so."""
-    from ouroboros.tools import control_delegation
+    from ouroboros.task_results import write_task_result
 
-    registry, args, home, _repo, _data, _outside = start_registry
+    registry, args, home, _repo, data, _outside = start_registry
+    write_task_result(data, registry._ctx.task_id, "running", root_task_id=registry._ctx.task_id)
     monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(tmp_path / "projects"))
     monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
-    monkeypatch.setattr(control_delegation, "_COOP_SHARED_ROOTS", {})
     folder = home / "room"
     folder.mkdir()
     if parent == "with a folder":
