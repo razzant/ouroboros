@@ -209,7 +209,7 @@ ouroboros/gateway/tasks.py — answers `/api/tasks`: takes and shows tasks, pass
 ouroboros/gateway/task_list_projection.py — drops traces and evidence from the rows of `GET /api/tasks` (CLIENT_CONTRACT "6. Projects and tasks")
 ouroboros/gateway/task_events.py — streams what a task does as server-sent events (§3.1 "History reads and the SSE v2 transport")
 ouroboros/gateway/task_archive.py — sends the files a task recorded, a folder as a ZIP; refuses one whose bytes have changed (§4)
-ouroboros/gateway/task_reviews.py — sends a task's review history, at most 50 a page, and one reviewer's text (§6.4 "Review ledger record")
+ouroboros/gateway/task_reviews.py — sends a task's review history, at most 50 a page, and one reviewer's text (§6.10 "Review ledger record")
 ouroboros/gateway/task_pause.py — answers `/api/tasks/{task_id}/pause`: pauses a root with its tree (§6.8 "Owner Pause of a whole tree")
 ouroboros/gateway/task_continue.py — answers `/api/tasks/{task_id}/continue` (§6.8 "Continue after interruption or an unfinished author stop")
 ouroboros/gateway/task_close.py — words the outcome of Close for saved work whose deadline has passed (§3 "Navigation and shared UI contracts")

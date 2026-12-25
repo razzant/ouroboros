@@ -130,7 +130,7 @@ The call is marked `operation_outcome="unknown"` if the ending of the check or o
 
 ### Result review
 
-`review_change(subject="result")` asks reviewers one question about what a task produced: does it do what was asked? They judge the method only where my human's own words or choice fixed one, because following it is then part of the request. Their rules are in the section "Result Review Checklist" of `docs/CHECKLISTS.md`, and the code is in `ouroboros/tools/review_result.py`. The reviewers, the record that a round was paid for, its saved state and the way a running round is collected are the same as for every review (§6.4).
+`review_change(subject="result")` asks reviewers one question about what a task produced: does it do what was asked? They judge the method only where my human's own words or choice fixed one, because following it is then part of the request. Their rules are in the section "Result Review Checklist" of `docs/CHECKLISTS.md`, and the code is in `ouroboros/tools/review_result.py`. The reviewers, the record that a round was paid for, its saved state and the way a running round is collected are the same as for every review (§6.4, §6.10).
 
 **Who starts it.** `OUROBOROS_TASK_REVIEW_MODE` has three values, and `auto` is the default.
 
