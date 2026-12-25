@@ -105,17 +105,20 @@ def test_live_one_time_rows_stand_nearest_first_and_rows_that_start_nothing_are_
             row("held", hold={"reason": "capacity", "detail": "Busy"}), row("waiting", followup_wait="origin_unavailable"),
             _cron("active"), _cron("paused", enabled=False), _cron("withdrawn", delete_requested_at="then"),
             row("taken-back", delete_requested_at="then"), row("history", completed_at="done", enabled=False),
+            row("off-unreadable", enabled=False, trigger={"type": "once", "run_at": "someday"}),
+            row("paused-ahead", enabled=False, trigger={"type": "once", "run_at": "2026-10-22T09:00:00+00:00"}),
             row("unreadable", trigger={"type": "once", "run_at": "someday"}), *later,
             row("naive", trigger={"type": "once", "run_at": "2026-11-02T06:00:00"}, timezone="Asia/Tokyo")]
     view = digest(rows, NOW)
     assert list(view) == ["standing", "one_shots", "attention", "switched_off_count", "pointer"]
     assert [entry["id"] for entry in view["standing"]] == ["active"]
     # Nearest first in each row's own zone: 06:00 of 2 November in Tokyo comes before 09:00 of it in Moscow.
-    assert [entry["id"] for entry in view["one_shots"]] == ["day-01", "naive", *(f"day-{n:02}" for n in range(2, 31)),
-                                                            "unreadable"]
+    assert [entry["id"] for entry in view["one_shots"]] == ["paused-ahead", "day-01", "naive",
+                                                            *(f"day-{n:02}" for n in range(2, 31)), "unreadable"]
+    assert view["one_shots"][0]["status"] == "disabled", "switched off before its moment, it still stands and says so"
     assert [entry["id"] for entry in view["attention"]] == ["failed", "held", "waiting"]
     assert view["attention"][1]["waiting_reason"] == "capacity"
-    assert view["switched_off_count"] == 9 + 3 and view["pointer"] == "manage_schedules(action='list')"
+    assert view["switched_off_count"] == 9 + 4 and view["pointer"] == "manage_schedules(action='list')"
     assert "dead-" not in json.dumps(view) and "Check the report" not in json.dumps(view)
 
 

@@ -367,10 +367,10 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime) -> dict[str, Any]
     """What starts by itself and what is owed, every such row by name; the rest is a count beside the reader.
 
     ``standing``: each cron or watch row that is on, with its last run. ``one_shots``: each one-time row that is on and
-    has not fired, nearest first. ``attention``: each other row with an outstanding effect (``_OUTSTANDING``), or
-    switched off or withdrawn while a run of it goes on (``_run_in_flight``): owed work is never reduced to a count.
-    A row switched off or withdrawn that owes nothing starts only if someone turns it on again: it is counted, never in
-    the way of a live one. History is neither, and nothing to show is no digest."""
+    has not fired, or is switched off with its moment still ahead, nearest first. ``attention``: each other row with an
+    outstanding effect (``_OUTSTANDING``), or switched off or withdrawn while a run of it goes on (``_run_in_flight``):
+    owed work is never reduced to a count. Any other row switched off or withdrawn is counted, never in the way of a
+    live one: it starts only if someone turns it on again. History is neither, and nothing to show is no digest."""
     groups: dict[str, list[dict[str, Any]]] = {"standing": [], "one_shots": [], "attention": []}
     switched_off = 0
     for row in rows:
@@ -383,18 +383,17 @@ def digest(rows: list[dict[str, Any]], now: datetime.datetime) -> dict[str, Any]
             groups["standing"].append(row)
         elif any(row.get(key) for key in _OUTSTANDING) or (not on and (withdrawn or not over) and _run_in_flight(row)):
             groups["attention"].append(row)
-        elif on:
+        elif on or (once and not over and not withdrawn and (due := _due_once(row)) is not None and due > now):
             groups["one_shots"].append(row)
         elif not over:
             switched_off += 1
-    groups["one_shots"].sort(key=_moment_of_once)
+    groups["one_shots"].sort(key=lambda row: _due_once(row) or datetime.datetime.max.replace(tzinfo=datetime.timezone.utc))
     if not any(groups.values()) and not switched_off:
         return {}
     return {**{group: [_entry(row, now) for row in found] for group, found in groups.items()},
             "switched_off_count": switched_off, "pointer": "manage_schedules(action='list')"}
 
 
-def _moment_of_once(row: dict[str, Any]) -> float:
-    """When a one-time row is due, for its place in the list; an instant that cannot be read goes last."""
-    at = parse_schedule_time(row["trigger"].get("run_at"), timezone_for_schedule(row))
-    return at.timestamp() if at is not None else float("inf")
+def _due_once(row: dict[str, Any]) -> datetime.datetime | None:
+    """When a one-time row is due, in its own zone; None for an instant that cannot be read."""
+    return parse_schedule_time(row["trigger"].get("run_at"), timezone_for_schedule(row))
