@@ -2,7 +2,7 @@
 
 I read files, records (`query_data`), the web and pictures, and use Git.
 
-The words used here are explained in §10 "Words used here". Which tools I have, how a call runs and which files I may change is covered in §6.1, how context is fitted and cached in §6.6, and what a task changed in its folder in §6.7. The last two sections tell what is kept after a task and what is removed.
+The words used here are explained in §10 "Words used here". Which tools I have, how a call runs and which files I may change is covered in §6.1, how context is fitted in §6.6 and cached in §6.12, and what a task changed in its folder in §6.7. The last two sections tell what is kept after a task and what is removed.
 
 ### Files: what a read returns and how far it reaches
 
@@ -187,7 +187,7 @@ A call of an image tool and a call for a caption need the pixels and always send
 
 **What holds a working copy, and what is saved first.** Saved evidence packed smaller, as in a task's `sources.sqlite`, still gives back the same bytes. A disposable copy, such as the folder a helper worked in, is held by present facts. These are a task, process or run that uses it, a Pause, a Keep, a retention marker, a result nobody has taken over, or a fact that cannot be read. Before a copy is removed, the host takes over the result of its helper, unless the helper was cancelled. It then saves the commits, the differences and the new files in the task's `sources.sqlite` and reads them back by hash. Files that Git ignores are only listed with their sizes in `residual_receipt.json` and deleted with the copy.
 
-A copy stays when another repository lies inside it, when its commits, as patches or as a Git bundle, are over 64 MiB, when its only save fails or when its Git link is broken. In Storage my human can choose Discard for a helper's copy whose save failed, once the loss is counted and accepted and nothing else holds the copy (`ouroboros/storage_free.py`). The commit of a body candidate is kept under a Git ref instead, but its files that are in neither that commit nor Git's ignore list must be saved in the same way. Copies of reviewers (§6.4) and private copies of delegated runs (§6.3) have their own rules.
+A copy stays when another repository lies inside it, when its commits, as patches or as a Git bundle, are over 64 MiB, when its only save fails or when its Git link is broken. In Storage my human can choose Discard for a helper's copy whose save failed, once the loss is counted and accepted and nothing else holds the copy (`ouroboros/storage_free.py`). The commit of a body candidate is kept under a Git ref instead, but its files that are in neither that commit nor Git's ignore list must be saved in the same way. Copies of reviewers (§6.4, §6.10) and private copies of delegated runs (§6.3) have their own rules.
 
 **The Storage page and my `storage` fact** show what each cleanup released and what it still holds. Each hold is recorded as `{class, count, example, since}`. A new report is written only when a cleanup has released something, has run for the first time, has failed or works again, or when a hold has ended or its class, count or date has changed. Saving the work of a copy is in `ouroboros/workspace_residual.py`, the records of the cleanups are in `ouroboros/maintenance_jobs.py`, and the cleanups that Storage lists are in `ouroboros/storage_removers.py`. `ouroboros/retention.py` turns `OUROBOROS_GC_RETENTION_DAYS` into the age at which cleanup by age begins, and `docs/PERSISTENCE.md` says for each stored thing what removes it.
 

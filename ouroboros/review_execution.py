@@ -872,7 +872,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             "conformance": str(summary.get("outputConformance") or "").strip().lower(), "schema_asked": schema_asked,
             "sent_output_schema": sent_review_output_schema(run_request),
             "custody_durable": custody_durable, "idempotent_recovery": recovering,
-            "late_success_accepted": late_success, "settlement": settlement,
+            "late_success_accepted": late_success, "settlement": settlement, "custody_drive": custody_drive,
             "review_source_delivery": delivery_facts, "review_continuations": continuations,
             "route_id": str(entry.route_id), "run_dir": str(summary.get("runDir") or ""),
             "effective_route_ids": [observed["harness_id"]] if observed.get("harness_id") else [],
@@ -1072,8 +1072,10 @@ def _poll_session_terminal(gateway: Any, custody: Any, custody_drive: Any, entry
             seen = token  # acknowledged only once the rows it stands for were fetched
     return detail
 def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Disclose final-attempt identity versus the frozen request, also during pure collection."""
-    deltas = []
+    """Disclose final-attempt identity versus the frozen request, and words sent into the run, also during pure collection."""
+    from ouroboros.delegate_message_store import author_wrote_to
+
+    deltas = author_wrote_to(facts["custody_drive"], facts["run_id"]) if facts.get("custody_drive") else []
     effective_routes = facts.get("effective_route_ids") or []
     pinned = {"kind": "capability_delta", "requested": f"route {facts['route_id']} (pinned pool)"}
     if not effective_routes:
