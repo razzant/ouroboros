@@ -726,27 +726,28 @@ for (const via of ['live', 'history']) test(`a child's clock says started only a
 
 // Root-only census and complete work membership exercise the real card consumer.
 const tick = () => new Promise(resolve => setImmediate(resolve));
-function childFixture(details) {
-    const fx = {details, reads: [], gate: null, members: ['root', 'child'], connected: true};
+function childFixture(details, dom) {
+    const fx = {details, reads: [], fullReads: 0, gate: null, members: ['root', 'child'], connected: true};
     const activity = {activity_id: 'root', chat_id: 1, kind: 'managed_task', phase: 'working'};
     const census = () => ({supervisor_ready: true, active_chat_activities_complete: true, active_chat_activities: [activity],
         ...projection(1, [work(activity, {members: {ids: fx.members, ...(fx.states && {states: fx.states})}})], room('working'))});
-    const env = installDom(async raw => {
+    const env = installDom(async (raw, init) => {
         const url = String(raw);
         if (url.startsWith('/api/tasks/')) {
             const id = url.slice('/api/tasks/'.length);
             fx.reads.push(id);
+            if (id === 'child' && init?.cache === 'no-store') fx.fullReads += 1;
             const detail = fx.details[id] || 'missing';
             if (fx.gate) await fx.gate;
             if (detail === 'network') throw new Error('transport unavailable');
             return ['missing', 'unavailable'].includes(detail)
-                ? {ok: false, status: detail === 'missing' ? 404 : 503, json: async () => ({})}
+                ? {ok: false, status: detail === 'missing' ? 404 : 503, json: async () => ({error: 'an HTTP refusal, no word of the task'})}
                 : {ok: true, json: async () => ({task_id: id, ...(typeof detail === 'string' ? {status: detail} : detail)})};
         }
         if (url.startsWith('/api/tasks?')) return {ok: fx.queue !== 'unavailable', status: 503,
             json: async () => ({queue: fx.queue ?? {pending: [], running: []}})};
         return {ok: true, json: async () => (url.startsWith('/api/chat/history') ? {profile_scope: PREVIEW_SCOPE, messages: fx.history || []} : census())};
-    });
+    }, dom);
     const handlers = socketListeners();
     const instance = createChatInstance({
         ws: {on: handlers.on, isConnected: () => fx.connected, send() {}},
@@ -1447,6 +1448,101 @@ for (const order of ['report-then-census', 'census-then-report', 'same attempt']
     } finally { fx.close(); }
 });
 
+// The census numbers an attempt that still waits in the queue, by the queue's ordinal and as the member's own. A child stopped
+// there keeps the record of the attempt before it (of none before the first), and a read of that record must still end the card.
+async function openClockedChild({fx, scheduled, started}, begun = true) {
+    await fx.instance.refreshHistory({revision: 1});
+    fx.handlers.get('chat')({chat_id: 1, role: 'assistant', is_progress: true, task_id: 'root', content: 'Root still works'});
+    scheduled();
+    if (begun) started('2026-11-22T10:07:00Z', {task_attempt: 1});
+}
+const childCensus = ({fx, member}, activity, attempt) => {
+    fx.states = {child: member(activity, {queue_attempt: attempt, task_attempt: attempt})};
+    return fx.hydrate();
+};
+const childLeaves = fx => { fx.members = ['root']; fx.states = {}; return fx.hydrate(); };
+const rootEnds = fx => fx.handlers.get('log')({chat_id: 1, data: {type: 'task_done', task_id: 'root', status: 'cancelled'}});
+const stoppedInQueue = (before) => ({status: 'cancelled', result: 'Task cancelled by user/agent request.', updated_at: '2026-11-22T10:30:00Z',
+    ...(before && {task_attempt: before, execution_owner: {task_id: 'child', task_attempt: before}})});
+
+for (const via of ['terminal root', 'absent child']) for (const [name, queued] of [['a retry', 2], ['a first attempt', 1]]) {
+    test(`a child stopped while ${name} waits in the queue is ended by its record: ${via}`, async () => {
+        const harness = childClockHarness(), {fx} = harness;
+        try {
+            await openClockedChild(harness, queued > 1);
+            await childCensus(harness, 'queued', queued);
+            assert.deepEqual(fx.chip('child'), ['0', 'Queued']);
+            fx.details.child = stoppedInQueue(queued - 1);
+            if (via === 'terminal root') rootEnds(fx); else await childLeaves(fx);
+            await tick(); await tick();
+            assert.deepEqual([fx.readsOf('child'), fx.chip('child')], [1, ['1', 'Stopped']]);
+            await fx.hydrate();
+            assert.equal(fx.readsOf('child'), 1, 'the ending owes no further read');
+        } finally { fx.close(); }
+    });
+}
+
+for (const [began, begin] of [
+    ['its start', ({started}) => started('2026-11-22T10:20:00Z', {task_attempt: 2})],
+    ['a working census', harness => childCensus(harness, 'working', 2)],
+]) test(`a stored ending of the earlier attempt never closes a retry that began: ${began}`, async () => {
+    const harness = childClockHarness(), {fx} = harness;
+    try {
+        await openClockedChild(harness);
+        await childCensus(harness, 'queued', 2);
+        await begin(harness);
+        fx.details.child = stoppedInQueue(1);
+        rootEnds(fx);
+        await tick(); await tick();
+        assert.deepEqual([fx.readsOf('child'), fx.chip('child')[0]], [1, '0']);
+    } finally { fx.close(); }
+});
+
+// That earlier attempt's notice can be on the card already, dated after the record it tells of. The record still ends the card, in the
+// words the notice brought, once the retry proves never to have run.
+for (const via of ['terminal root', 'absent child']) for (const [name, origin, words] of [
+    ['its actor named', {cancel_origin: {source: 'work_finished'}}, /Closed with the work it helped/],
+    ['no actor named', {}, /Read three of four sources\./],
+    ['a retry that began', {}, null],
+]) test(`a stop's record older than its notice ends the card only when the retry never ran: ${name}, ${via}`, async () => {
+    const harness = childClockHarness(), {fx} = harness;
+    try {
+        await openClockedChild(harness, false);
+        await childCensus(harness, 'queued', 2);
+        harness.interrupted('2026-11-22T10:30:02Z', {subagent_event: 'cancelled', status: 'cancelled', content: 'Subagent stopped (reader).',
+            task_attempt: 1, result: 'Read three of four sources.', trace_summary: 'Opened three sources.', ...origin});
+        assert.deepEqual(fx.chip('child'), ['0', 'Queued'], 'the notice ends its own attempt alone');
+        if (!words) harness.started('2026-11-22T10:31:00Z', {task_attempt: 2});
+        fx.details.child = {...stoppedInQueue(1), ...origin};
+        if (via === 'terminal root') rootEnds(fx); else await childLeaves(fx);
+        await tick(); await tick();
+        assert.deepEqual([fx.readsOf('child'), fx.chip('child')[0]], [1, words ? '1' : '0']);
+        if (!words) return;
+        assert.equal(fx.chip('child')[1], 'Stopped');
+        const said = fx.card('child').querySelector('[data-live-activity]').textContent;
+        assert.match(said, words);
+        assert.doesNotMatch(said, /Task cancelled by user/, 'the record\'s host sentence replaces none of the notice\'s words');
+    } finally { fx.close(); }
+});
+
+test('a read sent before the census queued a retry does not end it, and the child\'s departure reads again', async () => {
+    const harness = childClockHarness(), {fx} = harness;
+    let release;
+    try {
+        await openClockedChild(harness);
+        await childCensus(harness, 'working', 1);
+        fx.details.child = stoppedInQueue(1);
+        fx.gate = new Promise(resolve => { release = resolve; });
+        rootEnds(fx);
+        await childCensus(harness, 'queued', 2);
+        fx.gate = null; release();
+        await tick(); await tick();
+        assert.deepEqual([fx.readsOf('child'), fx.chip('child')], [1, ['0', 'Queued']]);
+        await childLeaves(fx);
+        assert.deepEqual([fx.readsOf('child'), fx.chip('child')], [2, ['1', 'Stopped']]);
+    } finally { release?.(); fx.close(); }
+});
+
 // A card is no overlay root (i18n.SKIP_ROOTS): its line's own qualifiers are read through templates at paint and repainted
 // when the language changes; the model identifier and time stay verbatim.
 test('a child\'s line qualifiers follow the reader\'s language and repaint on a change', async () => {
@@ -1501,4 +1597,735 @@ test('a fork card keeps its selected model fact when the run count and the fact 
         assert.equal(model(), chosen, 'the repaint from followRuns must not replace the selected fact');
         assert.equal(model().firstChild, name);
     } finally { applyPayload(prior || { language: 'en' }); fx.instance.destroy(); restoreDom(fx.prior); }
+});
+
+// #1698. A child's own final and the host's terminal notice carry one report. The card keeps both lines and, while the host's ids
+// prove the pair on it (CLIENT_CONTRACT §5), says the report once: on the authored line, with its Reply.
+const REPORT = 'The helper read all four sources.', FINAL = 'final:child:0123456789abcdef';
+const childRow = extra => ({chat_id: 1, task_id: 'child', subagent_task_id: 'child', parent_task_id: 'root', root_task_id: 'root',
+    delegation_role: 'subagent', subagent_role: 'reader', task_attempt: 1, ...extra});
+const answerRow = extra => childRow({role: 'assistant', is_progress: false, narration: false, terminal_origin: 'model_final', delivery_id: FINAL,
+    content: REPORT, ts: '2026-12-22T10:00:00Z', row_address: 'row:1@2026-12-22T10:00:00Z#aaaaaaaaaaaa', ...extra});
+const noticeRow = extra => childRow({role: 'system', is_progress: true, narration: false, system_type: 'subagent_terminal_notice',
+    subagent_event: 'completed', status: 'completed', content: 'Subagent completed.', result: REPORT, trace_summary: 'Opened four sources.',
+    copied_final_delivery_id: FINAL, ts: '2026-12-22T10:00:01Z', row_address: 'row:1@2026-12-22T10:00:01Z#bbbbbbbbbbbb',
+    notice: {code: 'subagent_finished', details: 'task child', template: 'Subagent completed.', values: {}, line: 'Subagent completed.',
+        phrase: 'Subagent completed.'}, ...extra});
+// The second attempt's own final and its notice.
+const SECOND = 'The retry found a fifth source.', NEXT = {task_attempt: 2, ts: '2026-12-22T10:05:00Z'};
+const secondAnswer = extra => answerRow({...NEXT, content: SECOND, delivery_id: 'final:child:ffffffffffffffff',
+    row_address: 'row:1@2026-12-22T10:05:00Z#cccccccccccc', ...extra});
+const secondNotice = extra => noticeRow({...NEXT, ts: '2026-12-22T10:05:01Z', result: SECOND, copied_final_delivery_id: 'final:child:ffffffffffffffff',
+    row_address: 'row:1@2026-12-22T10:05:01Z#dddddddddddd', ...extra});
+const failure = {subagent_event: 'failed', status: 'failed', reason_code: 'provider_unavailable', error: 'The model did not answer.',
+    outcome_axes: {execution: {status: 'failed', reason_code: 'provider_unavailable'}}};
+const nextDone = {type: 'task_done', task_id: 'child', status: 'completed', ...NEXT};
+// A report the wire cut, and what Show full reads: the child's task, answering with its current attempt and the final its result copies.
+const CUT = {result: REPORT.slice(0, 20), result_truncated: true}, OTHER = {copied_final_delivery_id: 'final:child:ffffffffffffffff'};
+const savedChild = extra => ({status: 'completed', task_attempt: 1, copied_final_delivery_id: FINAL, result: `${REPORT} REPORT_END`,
+    trace_summary: 'Opened four sources.', ...extra});
+const UNAVAILABLE = /The full result is unavailable\./;
+
+/** The child's card with its Details open. Live rows arrive on it one by one; saved ones on successive reads of the newest page. */
+async function reportCard(rows, {saved = false, details = {}} = {}) {
+    const fx = childFixture(details, {timelineText: true});
+    const timeline = () => fx.card('child').querySelector('[data-live-timeline]');
+    const root = {chat_id: 1, task_id: 'root', role: 'assistant', is_progress: true, content: 'Root still works', ts: '2026-12-22T09:58:00Z'};
+    let revision = 0;
+    Object.assign(fx, {
+        say: row => fx.handlers.get('chat')(row),
+        log: data => fx.handlers.get('log')({chat_id: 1, data}),
+        async read(rows) {
+            // The page shows the child's ending on its latest progress row, the notice (gateway/history.py).
+            const shown = rows.findLast(row => row.is_progress && row.task_id === 'child');
+            fx.history = [root, ...rows].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts)).map(row => {
+                const source = row.is_progress ? 'progress' : 'chat', offset = Date.parse(row.ts) / 1000;
+                return {...row, content: undefined, text: row.content, history_id: `${source}:${offset}`, history_position: {source, offset},
+                    ...(row === shown && row.status ? {task_terminal_status: row.status, outcome_final: true,
+                        outcome_phase: row.outcome_phase ?? (row.status === 'failed' ? 'cancelled' : 'done'), terminal_origin: 'model_final'} : {})};
+            });
+            await fx.instance.refreshHistory({revision: ++revision});
+            await tick();
+        },
+        lines: () => [...timeline().children],
+        saying: words => fx.lines().filter(line => line.textContent.includes(words)),
+        replyTo: row => fx.lines().find(line => line.dataset.rowAddress === row.row_address),
+        hosts: () => fx.lines().filter(line => !line.dataset.rowAddress
+            && ['done', 'warn', 'cancelled', 'error'].some(phase => line.classList.contains(phase))),
+        host: () => fx.hosts().at(-1),
+        header: () => { const line = fx.card('child').querySelector('[data-live-activity]'); return [line.dataset.lead, line.textContent]; },
+        async press(line) {
+            timeline().listeners.get('click')[0]({target: {closest: selector => selector === '.chat-live-line.expandable' ? line : null}, stopPropagation() {}});
+            await tick();
+        },
+        async retryFull(line = fx.host()) {
+            const target = line.querySelector('[data-live-line-read]');
+            assert.ok(target, 'Show full is reachable without closing the line');
+            timeline().listeners.get('click')[0]({target, stopPropagation() {}});
+            await tick();
+        },
+        async open() { for (const line of fx.lines()) if (line.dataset.expanded !== '1') await fx.press(line); },
+        /** Presses Show full while the store holds `stored`; its answer comes when the returned function is called. */
+        async ask(stored) {
+            let answer;
+            fx.details.child = stored;
+            fx.gate = new Promise(resolve => { answer = resolve; });
+            await fx.press(fx.host());
+            fx.gate = null;
+            return async () => { answer(); await tick(); };
+        },
+    });
+    const disclose = () => fx.card('child').querySelector('[data-live-disclosure]').listeners.get('click')[0]({detail: 0});
+    if (saved) {
+        for (let count = 1; count <= rows.length; count++) await fx.read(rows.slice(0, count));
+        disclose();
+    } else {
+        await fx.read([]);
+        fx.say(childRow({role: 'assistant', is_progress: true, content: 'Reading', subagent_event: 'running',
+            task_attempt: rows.length ? rows[0].task_attempt : 1, ts: '2026-12-22T09:59:00Z'}));
+        disclose();
+        rows.forEach(fx.say);
+    }
+    await tick();
+    return fx;
+}
+
+for (const saved of [false, true]) for (const [name, rows, where] of [
+    ['the answer, then its notice', [answerRow(), noticeRow()], 'answer'],
+    ['the notice, then its answer', [noticeRow(), answerRow()], 'answer'],
+    ['attempt zero', [answerRow({task_attempt: 0}), noticeRow({task_attempt: 0})], 'answer'],
+    ['the notice alone', [noticeRow()], 'notice'],
+    ['a notice that names itself like an answer', [noticeRow({delivery_id: FINAL, terminal_origin: 'model_final'})], 'notice'],
+    ['another final', [answerRow(), noticeRow({copied_final_delivery_id: 'final:child:ffffffffffffffff'})], 'both'],
+    ['another attempt', [answerRow(), noticeRow({task_attempt: 2})], 'both'],
+    ['another task', [answerRow(), noticeRow({task_id: 'root'})], 'both'],
+    ['a notice of no known attempt', [answerRow(), noticeRow({task_attempt: undefined})], 'both'],
+    ['an answer of no known attempt', [answerRow({task_attempt: undefined}), noticeRow()], 'both'],
+    ['two unknown attempts', [answerRow({task_attempt: undefined}), noticeRow({task_attempt: undefined})], 'both'],
+    ['a notice whose attempt only the shown outcome names', [answerRow(), noticeRow({task_attempt: undefined, outcome_attempt: 1})], 'both'],
+    ['an answer whose attempt only the shown outcome names', [answerRow({task_attempt: undefined, outcome_attempt: 1}), noticeRow()], 'both'],
+    ['rows saved before the ids', [answerRow({delivery_id: undefined}), noticeRow({copied_final_delivery_id: undefined})], 'both'],
+    ['words no model ending stamps', [answerRow({terminal_origin: undefined}), noticeRow()], 'both'],
+]) test(`a child's report is said by ${where === 'both' ? 'both lines' : `the ${where}`}: ${name} (${saved ? 'history' : 'live'})`, async () => {
+    const fx = await reportCard(rows, {saved});
+    try {
+        assert.deepEqual(fx.header(), ['Report to parent', REPORT], 'the collapsed line stays the report');
+        assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+        const closed = fx.host();
+        assert.equal(closed.textContent.includes(REPORT), where !== 'answer', 'a closed notice row says its outcome, no copy');
+        if (where === 'answer') assert.match(closed.textContent, /Done/);
+        await fx.open();
+        const answer = fx.replyTo(answerRow()), host = fx.host();
+        assert.equal(fx.hosts().length, 1, 'one host ending, with no Reply');
+        assert.match(host.textContent, /Opened four sources\./);
+        assert.deepEqual(new Set(fx.saying(REPORT)), new Set({answer: [answer], notice: [host], both: [answer, host]}[where]));
+    } finally { fx.close(); }
+});
+
+test('a final without words, or an ordinary line in the same words, never stands for the report', async () => {
+    const empty = await reportCard([noticeRow(), answerRow({content: ''})]);
+    try {
+        await empty.open();
+        assert.equal(empty.saying(REPORT).length, 1);
+        assert.match(empty.saying(REPORT)[0].textContent, /Opened four sources\./, 'the notice still says it');
+    } finally { empty.close(); }
+    // Said on the way, then again as the final: two rows of the child's own, each with its Reply, beside one notice.
+    const said = childRow({role: 'assistant', is_progress: true, narration: true, content: REPORT, ts: '2026-12-22T09:59:30Z',
+        row_address: 'row:1@2026-12-22T09:59:30Z#eeeeeeeeeeee'});
+    for (const saved of [false, true]) {
+        const fx = await reportCard([said, answerRow(), noticeRow()], {saved});
+        try {
+            await fx.open();
+            assert.deepEqual(new Set(fx.saying(REPORT)), new Set([fx.replyTo(said), fx.replyTo(answerRow())]));
+        } finally { fx.close(); }
+    }
+});
+
+test('repeated frames, the ending and later reads leave the open lines as they are', async () => {
+    const fx = await reportCard([noticeRow(), answerRow()]);
+    try {
+        await fx.open();
+        const answer = fx.replyTo(answerRow()), host = fx.host();
+        assert.match(host.textContent, /task child/, 'the notice keeps its technical details');
+        const same = when => {
+            assert.deepEqual([fx.lines().length, fx.replyTo(answerRow()), fx.host()], [2, answer, host], `${when}: the same two rows`);
+            assert.deepEqual([answer.dataset.expanded, host.dataset.expanded], ['1', '1'], `${when}: both still open`);
+            assert.deepEqual(fx.saying(REPORT), [answer], when);
+            assert.match(host.textContent, /Opened four sources\./, when);
+            assert.deepEqual(fx.chip('child'), ['1', 'Done'], when);
+        };
+        // The notice's own copy on the log channel, before the socket's words were added to it.
+        fx.log({...noticeRow(), type: 'send_message', notice: {...noticeRow().notice, line: undefined, phrase: undefined}});
+        fx.say(answerRow());
+        same('the twin frames');
+        fx.log({type: 'task_done', task_id: 'child', status: 'completed', terminal_origin: 'model_final', ts: '2026-12-22T10:00:02Z',
+            execution_owner: {task_id: 'child', task_attempt: 1}});
+        same('the ending');
+        for (const read of ['a read', 'another read']) { await fx.read([answerRow(), noticeRow()]); same(read); }
+    } finally { fx.close(); }
+});
+
+for (const saved of [false, true]) for (const numbered of [false, true]) {
+    test(`an ended child absorbs its replayed start and Show full still works (history first=${saved}, numbered=${numbered})`, async () => {
+        const start = childRow({role: 'system', system_type: 'subagent_started', is_progress: true, narration: false,
+            subagent_event: 'running', content: 'Subagent running (reader).', ts: '2026-12-22T09:59:00Z', task_attempt: numbered ? 1 : undefined});
+        const rows = [start, answerRow(), noticeRow({trace_summary_truncated: true})];
+        const fx = await reportCard(rows, {saved, details: {child: savedChild({result: REPORT, trace_summary: 'Opened four sources. TRACE_END'})}});
+        try {
+            const host = fx.host();
+            for (let pass = 0; pass < 2; pass += 1) {
+                await fx.read(rows);
+                assert.equal(fx.lines().length, 2, 'there is no stale lifecycle start beside the result');
+                assert.equal(fx.host(), host, 'the same ending stays mounted');
+            }
+            await fx.press(host);
+            assert.match(host.textContent, /TRACE_END/);
+            assert.equal(fx.fullReads, 1);
+            const retried = [...rows, {...start, ...NEXT}, secondNotice()];
+            await fx.read(retried);
+            await fx.read(retried);
+            assert.equal(fx.hosts().length, 2);
+            assert.ok(fx.hosts().includes(host), 'the first attempt keeps its node');
+            const keys = fx.lines().map(line => line.dataset.liveLineKey);
+            assert.equal(keys.length, 3);
+            assert.equal(new Set(keys).size, keys.length, 'the two attempts and the authored report have distinct mounted keys');
+        } finally { fx.close(); }
+    });
+}
+
+for (const saved of [false, true]) test(`each attempt's report is said once, by its own answer when the card has it (${saved ? 'history' : 'live'})`, async () => {
+    const retried = await reportCard([answerRow(), noticeRow(), secondAnswer()], {saved});
+    try {
+        await retried.open();
+        assert.deepEqual(retried.saying(REPORT), [retried.replyTo(answerRow())], 'the first answer, now an ordinary line, still stands for its notice');
+        assert.deepEqual(retried.saying(SECOND), [retried.replyTo(secondAnswer())]);
+        if (saved) await retried.read([answerRow(), noticeRow(), secondAnswer(), secondNotice()]);
+        else retried.say(secondNotice());
+        assert.deepEqual([REPORT, SECOND].map(words => retried.saying(words).length), [1, 1]);
+        await retried.press(retried.host());
+        assert.equal(retried.hosts().filter(line => line.textContent.includes('Opened four sources.')).length, 2,
+            'each ending keeps its trace in its own line');
+    } finally { retried.close(); }
+    const lost = await reportCard([noticeRow(), secondAnswer()], {saved});
+    try {
+        await lost.open();
+        assert.deepEqual(lost.saying(REPORT), [lost.host()], 'the retry\'s answer is no copy of the first attempt\'s report');
+        assert.deepEqual(lost.saying(SECOND), [lost.replyTo(secondAnswer())]);
+    } finally { lost.close(); }
+});
+
+for (const saved of [false, true]) test(`a failed child's own words stay its answer beside the host's error (${saved ? 'history' : 'live'})`, async () => {
+    const fx = await reportCard([answerRow(), noticeRow(failure)], {saved});
+    try {
+        assert.deepEqual(fx.chip('child'), ['1', 'Stopped']);
+        const [lead, cause] = fx.header();
+        assert.equal(lead, undefined, 'a failure is no report to its parent');
+        assert.match(cause, /could not get a usable model answer/);
+        assert.ok(fx.host().textContent.includes(cause), 'the closed notice row says the cause');
+        await fx.open();
+        assert.deepEqual(fx.saying(REPORT), [fx.replyTo(answerRow())]);
+        for (const words of ['Opened four sources.', 'The model did not answer.', cause]) assert.ok(fx.host().textContent.includes(words), words);
+    } finally { fx.close(); }
+});
+
+for (const cut of ['trace_summary_truncated', 'error_truncated']) for (const saved of [false, true]) {
+    test(`Show full of a notice beside its answer reads the rest and repeats no report: ${cut} (${saved ? 'history' : 'live'})`, async () => {
+        const fx = await reportCard([answerRow(), noticeRow({...failure, [cut]: true})], {saved, details: {child: 'missing'}});
+        try {
+            assert.match(fx.host().textContent, /Show full/);
+            await fx.press(fx.host());
+            assert.match(fx.host().textContent, /The model did not answer\./, 'a refused read leaves what the notice brought');
+            assert.match(fx.host().textContent, cut === 'error_truncated' ? /The full error details are unavailable\./ : /The full trace is unavailable\./);
+            assert.doesNotMatch(fx.host().textContent, /The saved report is unavailable|The full result is unavailable/);
+            assert.doesNotMatch(fx.host().textContent, /an HTTP refusal|Loading full output/);
+            await fx.press(fx.host());
+            fx.details.child = savedChild({status: 'failed', reason_code: 'provider_unavailable', result: REPORT,
+                trace_summary: 'Opened four sources. TRACE_END', error: 'The model did not answer. ERROR_END'});
+            await fx.press(fx.host());
+            for (const words of [/TRACE_END/, /ERROR_END/, /could not get a usable model answer/]) assert.match(fx.host().textContent, words);
+            assert.doesNotMatch(fx.host().textContent, /Loading full output|unavailable/);
+            const reads = fx.readsOf('child');
+            await fx.press(fx.host());
+            await fx.open();
+            assert.equal(fx.readsOf('child'), reads, 'a text read once is not read again');
+            assert.deepEqual(fx.saying(REPORT), [fx.replyTo(answerRow())]);
+        } finally { fx.close(); }
+    });
+}
+
+for (const [name, stored] of [
+    ['has nothing beside the report', {trace_summary: undefined}],
+    ['copies another final', OTHER],
+    ['names no final', {copied_final_delivery_id: undefined}],
+    ['is at a later attempt', {task_attempt: 2}],
+]) test(`Show full of a notice beside its answer ends when the saved task ${name}`, async () => {
+    const fx = await reportCard([answerRow(), noticeRow({trace_summary_truncated: true})], {details: {child: {status: 'completed', task_attempt: 1}}});
+    try {
+        const reads = fx.readsOf('child');
+        fx.details.child = savedChild({result: REPORT, trace_summary: 'Opened four sources. TRACE_END', ...stored});
+        await fx.open();
+        assert.match(fx.host().textContent, /Opened four sources\./, 'what the notice brought stays');
+        assert.match(fx.host().textContent, /The full trace is unavailable\./);
+        assert.doesNotMatch(fx.host().textContent, /Loading full output|TRACE_END/);
+        assert.equal(fx.readsOf('child'), reads + 1);
+        assert.deepEqual(fx.saying(REPORT), [fx.replyTo(answerRow())]);
+    } finally { fx.close(); }
+});
+
+test('a trace that arrives while the line is closed changes Show full to Details without another read', async () => {
+    const fx = await reportCard([answerRow(), noticeRow({trace_summary_truncated: true})]);
+    try {
+        const host = fx.host(), reads = fx.fullReads;
+        const respond = await fx.ask(savedChild({trace_summary: 'Complete trace. TRACE_END'}));
+        assert.match(host.textContent, /Loading full output/);
+        await fx.press(host);
+        assert.match(host.textContent, /Show full/);
+        await respond();
+        assert.equal(host.dataset.expanded, '0');
+        assert.doesNotMatch(host.textContent, /Show full|Loading full output/);
+        assert.match(host.textContent, /Details/);
+        await fx.press(host);
+        assert.match(host.textContent, /TRACE_END/);
+        assert.equal(fx.fullReads, reads + 1);
+    } finally { fx.close(); }
+});
+
+test('a notice whose report alone was cut owes no full text beside the whole answer', async () => {
+    const fx = await reportCard([answerRow(), noticeRow(CUT)], {details: {child: savedChild({result: REPORT})}});
+    try {
+        assert.doesNotMatch(fx.host().textContent, /Show full/);
+        const reads = fx.readsOf('child');
+        await fx.open();
+        assert.equal(fx.readsOf('child'), reads, 'and its opening asks for none');
+        assert.doesNotMatch(fx.host().textContent, /Loading full output|The helper read/);
+        assert.match(fx.host().textContent, /Opened four sources\./);
+        assert.deepEqual(fx.saying(REPORT), [fx.replyTo(answerRow())]);
+    } finally { fx.close(); }
+});
+
+for (const read of [true, false]) test(`a newer attempt's notice leaves what Show full ${read ? 'read' : 'still owed'} on the earlier line`, async () => {
+    const fx = await reportCard([noticeRow({result_truncated: true})], {details: {child: savedChild()}});
+    try {
+        const original = fx.host();
+        assert.match(original.textContent, /Show full/);
+        if (read) {
+            await fx.press(original);
+            assert.match(original.textContent, /REPORT_END/);
+        }
+        const reads = fx.readsOf('child');
+        fx.say(secondNotice());
+        assert.deepEqual([fx.hosts()[0], original.dataset.expanded, fx.host().dataset.expanded], [original, read ? '1' : '0', '0']);
+        assert.doesNotMatch(fx.host().textContent, /Show full/, 'the wire brought the newer report whole');
+        await fx.press(fx.host());
+        assert.ok(fx.host().textContent.includes(SECOND), fx.host().textContent);
+        assert.doesNotMatch(fx.host().textContent, /REPORT_END|Loading full output/);
+        assert.match(original.textContent, read ? /REPORT_END/ : /Show full/);
+        assert.equal(fx.readsOf('child'), reads);
+    } finally { fx.close(); }
+});
+
+for (const noticeFirst of [false, true]) test(`a cancellation's actor and report survive either order of task_done and notice (notice first=${noticeFirst})`, async () => {
+    const notice = noticeRow({status: 'cancelled', subagent_event: 'cancelled', copied_final_delivery_id: undefined});
+    const ending = {type: 'task_done', task_id: 'child', status: 'cancelled', task_attempt: 1,
+        ts: '2026-12-22T10:00:00Z', cancel_origin: {source: 'work_finished'}};
+    const fx = await reportCard([]);
+    try {
+        if (!noticeFirst) fx.log(ending);
+        fx.say(notice);
+        const host = fx.host();
+        if (noticeFirst) fx.log(ending);
+        const cause = /Closed with the work it helped/;
+        assert.match(fx.header()[1], cause);
+        assert.deepEqual(fx.chip('child'), ['1', 'Stopped']);
+        assert.equal(fx.host(), host);
+        await fx.press(host);
+        for (const words of [cause, /Opened four sources\./, /The helper read all four sources/]) assert.match(host.textContent, words);
+        fx.say(secondNotice());
+        fx.log(ending);
+        assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+        assert.doesNotMatch(fx.header()[1], cause, 'an earlier attempt cannot lend its cause to this ending');
+        assert.equal(fx.fullReads, 0);
+    } finally { fx.close(); }
+});
+
+// A final whose sending failed, or is not confirmed yet, is named by task_done alone. The host sends the notice first and dates it
+// later than the worker dated its task_done, which carries no report and names its attempt through its execution owner.
+const childBegan = childRow({role: 'system', is_progress: true, narration: false, system_type: 'subagent_started', subagent_event: 'running',
+    content: 'Subagent running (reader).', ts: '2026-12-22T09:59:30Z'});
+const DONE = {execution: {status: 'ok'}};
+const endedBefore = extra => ({type: 'task_done', task_id: 'child', status: 'completed', ts: '2026-12-22T10:00:00Z', outcome_axes: DONE,
+    execution_owner: {task_id: 'child', task_attempt: 1}, ...extra});
+for (const own of [false, true]) for (const [terminal_delivery, words] of [
+    [{state: 'unknown'}, /Delivery of this final answer is unconfirmed/],
+    [{state: 'exhausted', preserved_path: '/saved/final.md'}, /a copy of the answer is saved at \/saved\/final\.md/],
+]) test(`an earlier-dated task_done tells its ending of a delivery not confirmed: ${terminal_delivery.state} (${own ? 'beside the answer' : 'the notice alone'})`, async () => {
+    const ending = endedBefore({terminal_delivery});
+    const fx = await reportCard([childBegan, ...(own ? [answerRow()] : []), noticeRow({outcome_axes: DONE})]);
+    try {
+        const host = fx.host();
+        for (let time = 0; time < 2; time++) {
+            fx.log(ending);
+            assert.deepEqual([fx.chip('child'), fx.header()], [['1', 'Done'], ['Report to parent', REPORT]]);
+            assert.equal(fx.host(), host);
+        }
+        await fx.open();
+        for (const said of [words, /Opened four sources\./]) assert.match(host.textContent, said);
+        assert.deepEqual(fx.saying(REPORT), [own ? fx.replyTo(answerRow()) : host], 'the report is still said once');
+        fx.say(secondNotice({outcome_axes: DONE}));
+        fx.log(ending);
+        await fx.open();
+        assert.doesNotMatch(fx.host().textContent, words, 'an earlier attempt lends a newer ending nothing');
+        assert.equal(fx.fullReads, 0);
+    } finally { fx.close(); }
+});
+
+// The notice calls an ending with warnings `completed`, its task_done `completed_warn`; an older failure keeps its cause to itself.
+for (const [name, outcome_axes, older] of [
+    ['the same ending with warnings', {...DONE, objective: {status: 'best_effort'}}, {}],
+    ['an older failure', DONE, {status: 'failed', reason_code: failure.reason_code, outcome_axes: failure.outcome_axes}],
+]) test(`an earlier-dated ending lends its delivery and nothing else: ${name}`, async () => {
+    const fx = await reportCard([childBegan, noticeRow({outcome_axes})]);
+    try {
+        const shown = () => [fx.chip('child'), fx.header()], before = shown();
+        fx.log(endedBefore({outcome_axes, terminal_delivery: {state: 'unknown'}, ...older}));
+        assert.deepEqual(shown(), before);
+        await fx.press(fx.host());
+        assert.match(fx.host().textContent, /Delivery of this final answer is unconfirmed/);
+        assert.doesNotMatch(fx.host().textContent, /could not get a usable model answer/);
+    } finally { fx.close(); }
+});
+
+// A child whose worker died after its answer was sent ends `failed`, with the proof of that delivery in `finalization_recovery`. The
+// host's notice never states the proof; task_done does, and so does a repaint of the outcome, which can come before the notice. A receipt
+// that lands while task_done is prepared leaves the outbox's earlier doubt beside the proof; the line then says the proof alone.
+const CUT_SHORT = {status: 'failed', reason_code: 'finalization_incomplete',
+    outcome_axes: {lifecycle: {status: 'failed'}, execution: {status: 'infra_failed', reason_code: 'finalization_incomplete'}}};
+const recovered = delivery_bound => ({...CUT_SHORT, terminal_origin: 'model_final', _result_text_present: true, finalization_recovery: {
+    cause: 'worker_crash', answer: 'delivered', delivery_id: FINAL, attempt: 1, delivery_bound}});
+for (const [name, repainted, doubt] of [
+    ['task_done follows the notice', false, {}],
+    ['task_done states the proof beside a doubt', false, {terminal_delivery: {state: 'unknown'}}],
+    ['the outcome is repainted before the notice', true, {}],
+]) test(`an answer proven delivered ends its child Done: ${name}`, async () => {
+    const fx = await reportCard([childBegan, answerRow()]), revision = '2026-12-22T10:00:00.500Z';
+    try {
+        if (repainted) fx.log({type: 'task_outcome_updated', task_id: 'child', parent_task_id: 'root', root_task_id: 'root', task_attempt: 1,
+            ts: revision, current_outcome: {...recovered(true), task_id: 'child', task_attempt: 1, outcome_phase: 'done', revision}});
+        fx.say(noticeRow({...CUT_SHORT, subagent_event: 'failed'}));
+        const host = fx.host();
+        assert.deepEqual(fx.chip('child'), ['1', repainted ? 'Done' : 'Stopped']);
+        for (let time = 0; time < 2; time++) fx.log(endedBefore({...recovered(true), ...doubt, task_attempt: 1, revision}));
+        assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+        assert.equal(fx.host(), host);
+        await fx.open();
+        for (const said of [/The answer was delivered\./, /Opened four sources\./]) assert.match(host.textContent, said);
+        assert.doesNotMatch(host.textContent, /The answer was authored|Delivery of this final answer/);
+        assert.deepEqual(fx.saying(REPORT), [fx.replyTo(answerRow())], 'the report is still said once');
+        assert.equal(fx.fullReads, 0);
+    } finally { fx.close(); }
+});
+
+// An older frame that proves nothing about the ending shown changes none of its words, nor does one that still doubts a proven delivery.
+for (const [name, shown, stated, word] of [
+    ['a delivery not proven', CUT_SHORT, recovered(false), 'Stopped'],
+    ['a newer failure of another cause', failure, recovered(true), 'Stopped'],
+    ['an older failure under a proven delivery', {...recovered(true), subagent_event: 'completed'},
+        {...recovered(false), terminal_delivery: {state: 'unknown'}}, 'Done'],
+]) test(`an earlier-dated recovery moves no ending it does not prove: ${name}`, async () => {
+    const fx = await reportCard([childBegan, noticeRow({subagent_event: 'failed', ...shown})]);
+    try {
+        await fx.open();
+        const said = () => [fx.chip('child'), fx.header(), fx.host().textContent], before = said();
+        assert.deepEqual(before[0], ['1', word]);
+        fx.log(endedBefore(stated));
+        assert.deepEqual(said(), before);
+    } finally { fx.close(); }
+});
+
+// The queue's note names no attempt, the start that follows does. A page read again before the ending keeps them one line, the very line
+// that ending takes and whose Show full the reader opens.
+for (const saved of [false, true]) for (const repeated of [false, true]) {
+    test(`a queue note read again under its numbered start stays one line to its Show full (${repeated ? 'two starts' : 'one start'}, ${saved ? 'history' : 'live'})`, async () => {
+        const queued = childRow({role: 'system', is_progress: true, narration: false, system_type: 'task_scheduled', subagent_event: 'scheduled',
+            accepted: true, content: 'Scheduled subagent child (reader)', task_attempt: undefined, ts: '2026-12-22T09:58:30Z'});
+        const rows = [queued, childBegan, ...(repeated ? [{...childBegan, ts: '2026-12-22T09:59:45Z'}] : [])];
+        const notice = noticeRow({trace_summary_truncated: true});
+        const fx = await reportCard(rows, {saved, details: {child: {status: 'running', task_attempt: 1}}});
+        try {
+            const [line] = fx.lines(), alone = when => assert.deepEqual([fx.lines().length, fx.lines()[0] === line], [1, true], when);
+            for (const when of ['the same page', 'and once more']) {
+                await fx.read(rows);
+                alone(when);
+            }
+            fx.details.child = savedChild({result: REPORT, trace_summary: 'Opened four sources. TRACE_END'});
+            if (saved) await fx.read([...rows, notice]); else fx.say(notice);
+            alone('the ending');
+            assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+            await fx.press(line);
+            assert.match(line.textContent, /TRACE_END/);
+            assert.doesNotMatch(line.textContent, /Show full|unavailable/);
+            assert.equal(fx.fullReads, 1);
+        } finally { fx.close(); }
+    });
+}
+
+// The words read are the line's only when the store names the line's own attempt and, where the notice names one, the final it copies.
+for (const saved of [false, true]) for (const [name, notice, stored, shown] of [
+    ['its own attempt and final', {}, {}, true],
+    ['attempt zero', {task_attempt: 0}, {task_attempt: 0}, true],
+    ['a notice that names no final', {copied_final_delivery_id: undefined}, {}, true],
+    ['neither names an attempt', {task_attempt: undefined}, {task_attempt: undefined}, true],
+    ['a later attempt', {}, {task_attempt: 2}, false],
+    ['attempt zero for the first', {}, {task_attempt: 0}, false],
+    ['the first attempt for attempt zero', {task_attempt: 0}, {}, false],
+    ['a task that records no attempt', {}, {task_attempt: undefined}, false],
+    ['a notice of no known attempt', {task_attempt: undefined}, {}, false],
+    ['a projected attempt is not the notice’s missing ordinal', {task_attempt: undefined, copied_final_delivery_id: undefined,
+        terminal_time: {attempt: {task_attempt: 2}, occurred_at: NEXT.ts}}, {task_attempt: 2}, false],
+    ['an old unknown report matches an unknown read despite a projected clock', {task_attempt: undefined, copied_final_delivery_id: undefined,
+        terminal_time: {attempt: {task_attempt: 2}, occurred_at: NEXT.ts}}, {task_attempt: undefined}, true],
+    ['another final', {}, OTHER, false],
+    ['a task that names no final', {}, {copied_final_delivery_id: undefined}, false],
+    ['another task', {}, {task_id: 'other'}, false],
+]) test(`Show full ${shown ? 'shows' : 'refuses'} the saved report: ${name} (${saved ? 'history' : 'live'})`, async () => {
+    const fx = await reportCard([noticeRow({...CUT, ...notice})], {saved});
+    try {
+        fx.details.child = savedChild(stored);
+        const report = notice.terminal_time ? fx.saying('The helper read all')[0] : fx.host();
+        assert.ok(report, 'the original preview stays available on its own line');
+        await fx.press(report);
+        const words = report.textContent;
+        assert.equal(/REPORT_END/.test(words), shown, words);
+        assert.equal(UNAVAILABLE.test(words), !shown, words);
+        for (const kept of [/The helper read all/, /Opened four sources\./]) assert.match(words, kept);
+        assert.doesNotMatch(words, /Loading full output/);
+    } finally { fx.close(); }
+});
+
+for (const refusal of ['missing', 'unavailable', 'network']) test(`a refused Show full keeps the cut words, says so and asks again only on a press: ${refusal}`, async () => {
+    const fx = await reportCard([noticeRow(CUT)], {details: {child: {status: 'completed', task_attempt: 1}}});
+    try {
+        const reads = fx.readsOf('child'), answer = await fx.ask(refusal);
+        assert.match(fx.host().textContent, /Loading full output/);
+        await answer();
+        const refused = when => {
+            const words = fx.host().textContent;
+            for (const said of [/The helper read all/, /Opened four sources\./, UNAVAILABLE]) assert.match(words, said, when);
+            assert.doesNotMatch(words, /Loading full output|an HTTP refusal/, when);
+            assert.equal(fx.readsOf('child'), reads + 1, `${when}: no read of its own`);
+        };
+        refused('answered');
+        fx.say(noticeRow(CUT));
+        await tick();
+        refused('the same frame again');
+        await fx.read([noticeRow(CUT)]);
+        refused('a history read');
+        await fx.press(fx.host());
+        assert.match(fx.host().textContent, /Show full/);
+        assert.equal(fx.readsOf('child'), reads + 1, 'closing asks for nothing');
+        fx.details.child = savedChild();
+        await fx.press(fx.host());
+        assert.match(fx.host().textContent, /REPORT_END/);
+        assert.doesNotMatch(fx.host().textContent, UNAVAILABLE);
+        assert.equal(fx.readsOf('child'), reads + 2);
+    } finally { fx.close(); }
+});
+
+// Equal cut previews never identify the same report, even across retries with identical final text.
+for (const [replaced, was, now] of [['attempt zero by the first', 0, 1], ['the first attempt by the second', 1, 2], ['a final by another of its attempt', 1, 1]]) {
+    for (const order of ['alone', 'before the newer one', 'after the newer one']) {
+        test(`Show full's answer for a replaced report says nothing on the line: ${replaced}, answering ${order}`, async () => {
+            const fx = await reportCard([noticeRow({...CUT, task_attempt: was})], {details: {child: {status: 'completed', task_attempt: was}}});
+            try {
+                const reads = fx.readsOf('child'), stale = /FIRST_END|Loading full output|unavailable/;
+                const first = await fx.ask(savedChild({task_attempt: was, result: `${REPORT} FIRST_END`}));
+                assert.match(fx.host().textContent, /Loading full output/);
+                fx.say(secondNotice({...CUT, task_attempt: now}));
+                assert.equal(fx.host().dataset.expanded, was === now ? '1' : '0');
+                assert.doesNotMatch(fx.host().textContent, stale, 'the read under way is not this report\'s');
+                if (order === 'alone') {
+                    await first();
+                    assert.doesNotMatch(fx.host().textContent, stale);
+                    assert.equal(fx.readsOf('child'), reads + 1, 'and none starts by itself');
+                }
+                if (was === now) await fx.press(fx.host());
+                assert.match(fx.host().textContent, /Show full/, 'its own words are still owed');
+                const second = await fx.ask(savedChild({task_attempt: now, ...OTHER, result: `${REPORT} SECOND_END`}));
+                if (order === 'before the newer one') {
+                    await first();
+                    assert.match(fx.host().textContent, /Loading full output/, 'the newer read still runs');
+                    assert.doesNotMatch(fx.host().textContent, /FIRST_END|unavailable/);
+                    await fx.press(fx.host());
+                    await fx.press(fx.host());
+                }
+                await second();
+                if (order === 'after the newer one') await first();
+                assert.match(fx.host().textContent, /SECOND_END/);
+                assert.doesNotMatch(fx.host().textContent, stale);
+                assert.equal(fx.readsOf('child'), reads + 2, 'one read for each report');
+            } finally { fx.close(); }
+        });
+    }
+}
+
+test('an answer that joins the notice opens where the reader had the report open, and keeps its links', async () => {
+    const linked = 'All of it is in [the source](https://example.com/a).';
+    const fx = await reportCard([noticeRow({result: linked})]);
+    try {
+        await fx.press(fx.host());
+        const links = line => line.querySelectorAll('a').length;
+        assert.equal(links(fx.host()), 1);
+        fx.say(answerRow({content: linked}));
+        const answer = fx.replyTo(answerRow());
+        assert.deepEqual([answer.dataset.expanded, links(answer), links(fx.host())], ['1', 1, 0]);
+        assert.equal(fx.host().dataset.expanded, '1', 'the notice stays open on its own facts');
+        await fx.press(answer);
+        assert.deepEqual([answer.dataset.expanded, fx.host().dataset.expanded], ['0', '1'], 'each row closes by itself');
+        fx.say(answerRow({content: linked}));
+        assert.equal(answer.dataset.expanded, '0', 'and a repeat opens nothing again');
+    } finally { fx.close(); }
+});
+
+test('a report an ending without words took from an older notice pairs by that notice\'s id', async () => {
+    const fx = await reportCard([]);
+    try {
+        fx.log({type: 'task_done', task_id: 'child', status: 'completed', terminal_origin: 'model_final', ts: '2026-12-22T10:00:02Z',
+            execution_owner: {task_id: 'child', task_attempt: 1}});
+        await fx.read([noticeRow()]);
+        await fx.open();
+        assert.deepEqual(fx.saying(REPORT), [fx.host()]);
+        await fx.read([noticeRow(), answerRow()]);
+        assert.deepEqual(fx.saying(REPORT), [fx.replyTo(answerRow())]);
+        assert.equal(fx.host().dataset.sourceHistoryId, `progress:${Date.parse(noticeRow().ts) / 1000}`);
+        assert.match(fx.host().textContent, /Opened four sources\./);
+        assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+    } finally { fx.close(); }
+    const cut = await reportCard([]);
+    try {
+        cut.log({type: 'task_done', task_id: 'child', status: 'completed', terminal_origin: 'model_final', ts: '2026-12-22T10:00:02Z',
+            execution_owner: {task_id: 'child', task_attempt: 1}});
+        await cut.read([noticeRow(CUT)]);
+        cut.details.child = savedChild();
+        await cut.press(cut.host());
+        assert.match(cut.host().textContent, /REPORT_END/, 'and is read in full as that notice\'s');
+    } finally { cut.close(); }
+});
+
+for (const paired of [false, true]) test(`partial Show full keeps the recovered parts and offers an explicit retry (${paired ? 'paired' : 'alone'})`, async () => {
+    const notice = noticeRow({...failure, ...CUT, trace_summary_truncated: true, error_truncated: true});
+    const rows = paired ? [notice, answerRow()] : [notice];
+    const fx = await reportCard(rows);
+    try {
+        fx.details.child = savedChild({status: 'failed', trace_summary: undefined, error: 'The model did not answer. ERROR_END'});
+        const reads = fx.fullReads, host = fx.host();
+        await fx.press(host);
+        assert.equal(host.dataset.expanded, '1');
+        assert.match(host.textContent, /ERROR_END/);
+        assert.match(host.textContent, /Opened four sources\./);
+        assert.match(host.textContent, /The full trace is unavailable\./);
+        assert.equal(host.textContent.includes('REPORT_END'), !paired);
+        assert.equal(fx.fullReads, reads + 1);
+        fx.say(notice);
+        await fx.read(rows);
+        assert.equal(fx.fullReads, reads + 1, 'replay and an echo do not ask for full text on the reader’s behalf');
+        assert.equal(fx.host(), host);
+        fx.details.child = savedChild({status: 'failed', result: undefined, error: undefined, trace_summary: 'A complete trace. TRACE_END'});
+        await fx.retryFull(host);
+        assert.equal(fx.fullReads, reads + 2);
+        assert.equal(host.dataset.expanded, '1');
+        assert.match(host.textContent, /TRACE_END/);
+        assert.match(host.textContent, /ERROR_END/);
+        assert.equal(host.textContent.includes('REPORT_END'), !paired, 'a narrower retry retains an earlier result and does not repeat the authored report');
+        assert.doesNotMatch(host.textContent, /unavailable|Show full|Loading full output/);
+    } finally { fx.close(); }
+});
+
+for (const order of ['notice first', 'status first']) test(`a retry ending without a notice keeps the other attempt’s report separate: ${order}`, async () => {
+    const notice = noticeRow({...failure, ...CUT});
+    const fx = await reportCard([]);
+    try {
+        if (order === 'status first') fx.log(nextDone);
+        fx.say(notice);
+        const original = fx.hosts().find(line => line.classList.contains('cancelled'));
+        assert.ok(original);
+        const before = fx.fullReads;
+        if (order === 'notice first') {
+            const answer = await fx.ask(savedChild({status: 'failed', result: `${REPORT} FIRST_END`}));
+            fx.log(nextDone);
+            const current = fx.hosts().find(line => line.classList.contains('done'));
+            assert.doesNotMatch(current.textContent, /The helper|Loading|Show full/);
+            await answer();
+            assert.match(original.textContent, /FIRST_END/);
+        } else {
+            fx.details.child = savedChild({task_attempt: 2, result: 'Unrelated full report. SECOND_END'});
+            await fx.press(original);
+            assert.match(original.textContent, UNAVAILABLE);
+        }
+        assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+        assert.doesNotMatch(fx.header()[1], /The helper|model answer/, 'the Done face is not a preview of the earlier cutoff');
+        assert.equal(fx.fullReads, before + 1, 'matching the report triggers no full-text GET');
+        assert.doesNotMatch(fx.hosts().find(line => line.classList.contains('done')).textContent, /The helper|FIRST_END|Show full/);
+        assert.doesNotMatch(original.textContent, /SECOND_END/, 'the old cut cannot take the retried attempt’s saved output');
+        assert.ok(fx.hosts().includes(original));
+    } finally { fx.close(); }
+});
+
+test('history reconstructs a newer status on its own row when the page only carries the older notice', async () => {
+    const current_outcome = {task_attempt: 2, status: 'completed', outcome_final: true, outcome_phase: 'done', revision: NEXT.ts};
+    const fx = await reportCard([noticeRow({...failure, current_outcome})], {saved: true});
+    try {
+        assert.deepEqual(fx.chip('child'), ['1', 'Done']);
+        assert.doesNotMatch(fx.header()[1], /The helper|model answer/);
+        const older = fx.hosts().find(line => line.classList.contains('cancelled'));
+        const current = fx.hosts().find(line => line.classList.contains('done'));
+        await fx.press(older);
+        assert.deepEqual(fx.saying(REPORT), [older]);
+        assert.match(older.textContent, /The model did not answer/);
+        assert.doesNotMatch(current.textContent, /The helper|The model did not answer/);
+    } finally { fx.close(); }
+});
+
+test('a legacy notice projects a newer rejection without lending the retry its cut words', async () => {
+    const notice = noticeRow({...CUT, task_attempt: undefined, copied_final_delivery_id: undefined,
+        terminal_time: {attempt: {task_attempt: 2}, occurred_at: NEXT.ts},
+        outcome_phase: 'error', outcome_axes: {objective: {status: 'fail'}}});
+    const fx = await reportCard([notice], {saved: true});
+    try {
+        assert.deepEqual(fx.chip('child'), ['1', 'Failed']);
+        const legacy = fx.saying(CUT.result.trim())[0], current = fx.hosts().find(line => line.classList.contains('error'));
+        assert.ok(legacy && current && legacy !== current);
+        fx.details.child = savedChild({task_attempt: 2, result: 'Different attempt. SECOND_END'});
+        const reads = fx.fullReads;
+        await fx.press(legacy);
+        assert.equal(fx.fullReads, reads + 1);
+        assert.match(legacy.textContent, /Show full/);
+        for (const line of [legacy, current]) assert.doesNotMatch(line.textContent, /SECOND_END/);
+        assert.doesNotMatch(current.textContent, /The helper read|Opened four sources/);
+    } finally { fx.close(); }
+});
+
+for (const saved of [false, true]) test(`a rejected child result still reads Failed beside its report (${saved ? 'history' : 'live'})`, async () => {
+    const fx = await reportCard([noticeRow({outcome_phase: 'error', outcome_axes: {objective: {status: 'fail'}},
+        copied_final_delivery_id: undefined})], {saved});
+    try {
+        assert.deepEqual(fx.chip('child'), ['1', 'Failed']);
+        await fx.press(fx.host());
+        assert.deepEqual(fx.saying(REPORT), [fx.host()]);
+        assert.equal(fx.header()[0], undefined, 'a rejected result does not wear the completed-report label');
+    } finally { fx.close(); }
+});
+
+test('a stored result is taken for a copy only when the host names the final it copies', async () => {
+    for (const named of [false, true]) {
+        const fx = await reportCard([], {details: {child: {status: 'completed', task_attempt: 1, terminal_origin: 'model_final', result: REPORT,
+            trace_summary: 'Opened four sources.', updated_at: '2026-12-22T10:00:03Z', ...(named && {copied_final_delivery_id: FINAL})}}});
+        try {
+            fx.members = ['root'];
+            await fx.hydrate();
+            await fx.read([answerRow()]);
+            await fx.open();
+            assert.match(fx.host().textContent, /Opened four sources\./);
+            assert.deepEqual(new Set(fx.saying(REPORT)), new Set([fx.replyTo(answerRow()), ...(named ? [] : [fx.host()])]));
+        } finally { fx.close(); }
+    }
 });

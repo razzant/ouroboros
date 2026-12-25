@@ -40,7 +40,9 @@ from ouroboros.cancel_retry_lineage import (
     CancelIntentLineageIndeterminate as CancelIntentLineageIndeterminate,
     cancel_target_document as _cancel_target_document,
     discharged_retry_latch as _discharged_latch,
+    first_stop_ancestor,
     settled_retry_status,
+    strict_parent_reader,
     validated_retry_chain as _validated_retry_chain,
     validated_retry_root as _validated_retry_root,
 )
@@ -1564,9 +1566,9 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
     """An owner Stop with no wrap-up governs ``task_id`` now: its own pending cancel (``cancel_pending``) that
     ``resolve_owner_stop_intent`` finds no graceful intent for. With ``tree_root_id`` also an immediate cascade over
     an ancestor (a graceful cascade or a single Stop does not govern a member): the tree root first, then the
-    host-written parent chain, one strict row read per hop, read only while such a cascade is open for another
-    task. Unknown authority is never "no Stop": an unreadable projection or intent row, an absent, unbindable or
-    cyclic lineage link, or a contended store raises."""
+    host-written parent chain, one strict row read per hop, read only while another intent could govern.
+    Unknown cascade authority is never "no Stop": an unreadable projection or relevant intent row, an absent,
+    unbindable or cyclic lineage link, or a contended store raises."""
     if immediate_stop(drive_root, task_id) is not None:
         return True
     if not tree_root_id:
@@ -1575,26 +1577,21 @@ def immediate_stop_pending(drive_root: Any, task_id: str, *, tree_root_id: str =
 
 
 def _ancestor_immediate_stop(drive_root, task_id, tree_root_id, intents, unseen):
+    return ancestor_stop_pending(task_id, tree_root_id, intents, unseen, strict_parent_reader(drive_root))
+
+
+def ancestor_stop_pending(task_id: str, tree_root_id: str, intents: dict[str, dict[str, Any]],
+                          unseen: list[str] | None, parent_of: Callable[[str], str]) -> bool:
+    """Resolve a covering Stop from one intent projection and a strict parent reader."""
     if unseen is None or task_id in unseen:
         raise CancelIntentProjectionCorrupt(f"the cancel intent of {task_id} is unreadable")
-    governing = {tid for tid, row in intents.items()
-                 if str(row.get("scope") or "") == SCOPE_CASCADE and stop_policy(row) != STOP_POLICY_FINALIZE}
-    if not (governing | set(unseen)) - {task_id}:
+    candidates = {tid for tid, row in intents.items()
+                  if tid != task_id and str(row.get("scope") or "") == SCOPE_CASCADE
+                  and stop_policy(row) != STOP_POLICY_FINALIZE}
+    candidates.update(unseen)
+    if not candidates:
         return False
-    from ouroboros.task_results import load_task_result
-
-    ancestor, current, seen = tree_root_id if tree_root_id != task_id else "", task_id, {task_id}
-    while True:
-        if ancestor in unseen:
-            raise CancelIntentProjectionCorrupt(f"the cancel intent of {ancestor}, above {task_id}, is unreadable")
-        if ancestor in governing:
-            return True
-        row = load_task_result(drive_root, current, strict=True)
-        if row is None:
-            raise CancelIntentLineageIndeterminate(f"the lineage row of {current} is absent")
-        ancestor = current = str(row.get("parent_task_id") or "").strip()
-        if not ancestor or ancestor == tree_root_id:
-            return False
-        if ancestor in seen:
-            raise CancelIntentLineageIndeterminate(f"the parent chain of {task_id} returns to {ancestor}")
-        seen.add(ancestor)
+    ancestor = first_stop_ancestor(task_id, tree_root_id, candidates, parent_of)
+    if ancestor is not None and ancestor in unseen:
+        raise CancelIntentProjectionCorrupt(f"the cancel intent of {ancestor}, above {task_id}, is unreadable")
+    return ancestor is not None

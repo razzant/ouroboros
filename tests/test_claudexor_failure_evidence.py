@@ -46,8 +46,10 @@ def capture_catalog(failure, effort):
 
 @pytest.mark.parametrize(("failure", "effort", "asynchronous"), [
     (False, False, False),
+    (True, False, False),
     (True, False, True),
     (False, True, False),
+    (True, True, False),
     (True, True, True),
 ])
 def test_capture_is_negotiated_once_without_changing_provider_payload(setup, asynchronous, failure, effort):
@@ -73,8 +75,10 @@ def test_capture_is_negotiated_once_without_changing_provider_payload(setup, asy
 
 @pytest.mark.parametrize(("failure", "effort", "asynchronous"), [
     (False, False, False),
+    (True, False, False),
     (True, False, True),
     (False, True, False),
+    (True, True, False),
     (True, True, True),
 ])
 def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypatch, asynchronous, failure, effort):
@@ -187,6 +191,7 @@ def test_a_503_malformed_refusal_of_the_catalog_is_reported_and_never_dispatched
 
 @pytest.mark.parametrize(("has_problem", "outcome", "asynchronous"), [
     (False, "completed", False),
+    (True, "incomplete", False),
     (True, "incomplete", True),
 ])
 def test_known_terminal_null_message_settles_then_rejects_without_private_projection(

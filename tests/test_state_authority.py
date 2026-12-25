@@ -1119,7 +1119,7 @@ def test_reset_keeps_what_belongs_to_the_installation_and_to_processes_that_outl
                  "owned_processes.pending"):
         kept[f"{name}/invented.bin"] = _write(root / "state" / name / "invented.bin", f"invented {name}".encode())
     for name in ("installation_scope.json", "process_ledger.jsonl", "owned_processes.json",
-                 "extension_companions.json", "server_process.json", SERVER_LOCK_NAME):
+                 "server_process.json", SERVER_LOCK_NAME):
         kept[name] = _write(root / "state" / name, f"invented {name}".encode())
     cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "network_password.digest", "skills/demo/enabled.json",
                "headless_tasks/invented/data/note.txt", "delegate_recovery/invented.json")
@@ -1591,9 +1591,6 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
         order.append("flag"), control_write(data_dir)))
     control_write = lambda data_dir: (data_dir / "state" / "panic_stop.flag").write_text("panic")  # noqa: E731
     monkeypatch.setattr(control.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
-    import ouroboros.platform_layer as platform_layer
-
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: order.append(("port", port)))
     # The real panic kills every multiprocessing child of THIS process; in a test that
     # would include another test's process-global event bus manager, leaving a dead
     # proxy that breaks every later emission. Like the other in-process panic tests.
@@ -1606,7 +1603,6 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
             log=SimpleNamespace(critical=lambda *a, **k: release.wait(30)))
     release.set()
     assert time.monotonic() - started < 15  # every write bounded, never awaited
-    assert not [step for step in order if isinstance(step, tuple) and step[0] == "port"]  # no port sweep
     assert order.index("flag") < order.index("state")
     assert (root / "state" / "panic_stop.flag").read_text() == "panic"
 

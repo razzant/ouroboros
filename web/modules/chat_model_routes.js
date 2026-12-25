@@ -11,6 +11,7 @@ import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
 import { KIMI_CODE_PAY, kimiPayment } from './kimi_code_preset.js';
+import { HOPSCOTCH, isHopscotchRow } from './hopscotch_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 /** The owner's model rules as a chat's choice (model_routing.js): no model of its own until a task starts. Saved, it
@@ -167,10 +168,14 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
             + `${account ? `account ${account}` : 'its accounts in turn'}` };
     }
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
-    const kind = source.split('@')[0];
-    if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: kimiPayment(source, connections) ? apiProviderLabel(source, {}, connections)  // its label says what pays
-            : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
+    const [kind, added] = source.split('@');
+    if (!harness) {
+        const choice = connections?.find((entry) => entry?.id === source)?.choiceLabel;
+        const label = choice || `${API_PROVIDER_LABELS[kind] || kind}${added === undefined ? '' : ` (${added})`}`;
+        return { name: shortModel(model), mark: '', label: '',
+            source: kimiPayment(source, connections) ? apiProviderLabel(source, {}, connections)  // it says what pays
+                : `${label} · by API key` };
+    }
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
     const label = sourcePresentation(harness, modelSources).label;
@@ -251,6 +256,7 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
     const problems = [];
     const current = 'current' in catalog ? catalog.current : catalog;
     const evidence = tierEvidence(current);
+    const hopscotchLabels = new Map((connections || []).filter(isHopscotchRow).map(({ id, choiceLabel }) => [id, choiceLabel]));
 
     // A connected computer's own sources, by their ids there (`remote:<engine>:<id>`): its descriptor names and brands
     // one; a source this computer happens to hold under the same id says nothing of it.
@@ -285,7 +291,8 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
                 computerLabel: lane === 'remote' ? String(remote.get(id)?.engine?.label || remoteParts(id).engine) : '',
             });
         }
-        return Object.assign(sources.get(id), extra);
+        const choiceLabel = hopscotchLabels.get(id);
+        return Object.assign(sources.get(id), extra, choiceLabel ? { label: choiceLabel, profile: HOPSCOTCH.profile } : {});
     }
     for (const entry of descriptors) if (entry?.id) source(`${SUBSCRIPTION}${entry.id}`, { leads: true });
     for (const id of remote.keys()) source(id, { leads: true });
@@ -303,7 +310,7 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
         const route = { model, use_local: local };
         const key = routeKey(route);
         const own = source(routeSource(route), { leads: true });
-        if (own.named && item?.provider_label && !evidence.apiSources.get(own.id)?.label) own.label = String(item.provider_label);
+        if (own.named && !own.profile && item?.provider_label && !evidence.apiSources.get(own.id)?.label) own.label = String(item.provider_label);
         if (!rows.has(key)) {
             rows.set(key, { key, route, id: modelPart(route), name: String(item?.name || '') || modelPart(route),
                 source: own.id, lane: own.lane, window: 0, available: null, states: new Set(), prices: new Map(),
@@ -361,15 +368,6 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
     const place = new Map(sorted.map((entry, at) => [entry.id, at]));
     const ordered = [...rows.values()].sort((a, b) => place.get(a.source) - place.get(b.source)
         || compareNewerFirst(a.id, b.id) || a.key.localeCompare(b.key));
-    // Across sources one model reads once per provider: a key added under Accounts repeats its provider's list, so
-    // its rows stand under its own source only, unless no earlier key of that provider lists the model.
-    const firstOfKind = new Set();
-    for (const row of ordered) {
-        const own = sources.get(row.source);
-        const kindKey = `${own.lane === 'api' ? own.kind : own.id}|${row.id}`;
-        row.repeat = firstOfKind.has(kindKey);
-        firstOfKind.add(kindKey);
-    }
     return {
         problems, connections, connectionPlansKnown, priced, cacheFigures, cacheTier,
         modelSources: descriptors,
@@ -531,8 +529,9 @@ export function describeRoute(index, raw, { tier } = {}) {
     // document tells nothing; the warning describes the last observation, without deciding current availability.
     const lastOff = !keysKnown && namedCompatible
         && index?.connections?.some((entry) => entry.id === id && entry.enabled === false);
+    const hopscotch = !own && index?.connections?.find((entry) => entry.id === id && isHopscotchRow(entry));
     const base = lane === 'local' ? 'Local' : presented ? presented.label
-        : own?.label || apiBareLabel(id, {}, index?.connections || []);
+        : own?.label || hopscotch?.choiceLabel || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
     const leftOut = Boolean(index?.omits?.(id));
@@ -581,7 +580,7 @@ export function shortSourceLabel(said, index = null) {
         const parts = connectionParts(said.source);
         if (parts.name) {
             const conn = Array.isArray(index?.connections) ? index.connections.find((entry) => entry?.id === said.source) : null;
-            return String(conn?.label || parts.name).trim() || said.sourceLabel;
+            return (isHopscotchRow(conn) && conn.choiceLabel) || String(conn?.label || parts.name).trim() || said.sourceLabel;
         }
     }
     return said.sourceLabel || '';
@@ -646,11 +645,18 @@ export function searchModels(index, query, only = '') {
     const words = String(query || '').trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
     const last = words.at(-1) || '';
     const found = [];
+    const matched = new Set();
     index.rows.forEach((row, order) => {
-        if (only ? row.source !== only : row.repeat) return;
+        if (only && row.source !== only) return;
         const own = index.source(row.source);
         const text = `${own.label} ${row.id} ${row.name}`.toLocaleLowerCase();
-        if (words.every((word) => text.includes(word))) found.push({ row, rank: matchRank(row, last), order });
+        if (!words.every((word) => text.includes(word))) return;
+        // Collapse repeated listings only after matching: the query can name a particular key.
+        const provider = own.profile || (own.lane === 'api' ? own.kind : own.id);
+        const listing = `${provider}|${row.id}`;
+        if (matched.has(listing)) return;
+        matched.add(listing);
+        found.push({ row, rank: matchRank(row, last), order });
     });
     return found.sort((a, b) => a.rank - b.rank || a.order - b.order).map((entry) => entry.row);
 }

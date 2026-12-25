@@ -173,17 +173,15 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
 
 def test_true_panic_keeps_runtime_finalizer(native_guard, monkeypatch, tmp_path):
     import logging
-    from ouroboros import launcher_server_reaper, platform_layer
+    from ouroboros import launcher_server_reaper, process_custody
 
-    (tmp_path / "state").mkdir()
-    (tmp_path / "state/extension_companions.json").write_text(json.dumps({"companion": {"pid": 41, "ports": [8123]}}))
-    events = []
-    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
-    monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    launcher_server_reaper.kill_runtime_orphans(tmp_path, lambda reason: events.append(reason),
+    events, child = [], SimpleNamespace(pid=67, kill=lambda: events.append("own child"))
+    monkeypatch.setattr(process_custody, "stop_recorded_companions",
+                        lambda root, log, bounded: events.append(("companions", root, bounded)))
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
+    launcher_server_reaper.kill_runtime_orphans(tmp_path, lambda reason, bounded: events.append((reason, bounded)),
                                                reason="panic_stop", log=logging.getLogger(__name__))
-    assert events == ["panic_stop", ("pid", 41), ("port", 8123)]
+    assert events == [("panic_stop", False), ("companions", tmp_path, False), "own child"]
 
 
 @pytest.mark.parametrize(("window", "gesture", "kept", "stops"), [
@@ -510,7 +508,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         monkeypatch.setattr(launcher, name, value)
     if gesture == "fused_quit_published":
         monkeypatch.setattr(launcher, "_kill_orphaned_children",
-                            lambda *, reason, ports: events.append((reason, ports)))
+                            lambda *, reason, bounded: events.append((reason, bounded)))
         monkeypatch.setattr(background, "stop_tray_before_exit", lambda release: release())
     if gesture in {"browser_restart", "fused_quit_published"}:
         monkeypatch.setattr(launcher, "attach_media_permissions",
@@ -534,7 +532,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
             assert shutdown.is_set() and not owners[0].quit.is_set()
             assert events[:2] == ["window destroyed", "owned server stop"] and events.count("owned server stop") == 1
         if gesture == "fused_quit_published":
-            assert ("stopped_window_close", False) in events and ("process exit", 0) in events
+            assert ("stopped_window_close", True) in events and ("process exit", 0) in events
         if gesture == "fused_quit_gap":
             assert not webview.windows and ("process exit", 0) not in events
     for finalizer in finalizers:  # atexit, after main

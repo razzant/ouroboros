@@ -277,7 +277,6 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     monkeypatch.setattr('ouroboros.platform_layer.request_process_tree_kill',
                         lambda held: stops.append(('native_worker', current(), held.pid,
                                                    held is child)) or {'requested': True})
-    monkeypatch.setattr('ouroboros.platform_layer.kill_process_on_port', lambda port: stops.append(('port', port)))
     monkeypatch.setattr('ouroboros.claudexor_daemon.get_owned_daemon',
                         lambda **kw: SimpleNamespace(
                             panic_stop=lambda *, request_only: stops.append(('daemon_request', current(), request_only)) or [],
@@ -348,7 +347,6 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     assert (stops.index(('dispatch', coordinator, request_owner)) < stops.index(worker)
             < stops.index(('dispatch', coordinator, settle_owner)))
     assert not [event for event in stops if event[0] == 'workers']
-    assert not [event for event in stops if event[0] == 'port']  # the exiting server's listeners close with it
     assert not (obj.data / 'settings.json').exists()
     from supervisor import state
     # Before onboarding there is no state to write: Panic never mints one (#1307). The flag is

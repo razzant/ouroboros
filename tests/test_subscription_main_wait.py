@@ -583,17 +583,15 @@ def _slot(envelope=None):
     return ModelTurnState(deepcopy(envelope) if envelope else None)
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_same_route_wait_and_reprepare_update_the_original_slot(main_call, turn_engine, asynchronous, monkeypatch):
-    """Both real reprepare routes deep-copy their kwargs and must keep ONE owner.
-
-    The synchronous case goes through the live quota wait, the asynchronous one
-    through the proven-un-sent account repair and its thread offload.
-    """
+@pytest.mark.parametrize(("repaired", "asynchronous"), [(False, False), (True, False), (True, True)])
+def test_a_same_route_wait_and_reprepare_update_the_original_slot(main_call, turn_engine, repaired, asynchronous,
+                                                                  monkeypatch):
+    """Both real reprepare routes deep-copy their kwargs and must keep ONE owner: the live quota wait and the
+    proven-un-sent account repair (``repaired``)."""
     ctx, gateway, controller, _events, _decide, _observations = main_call
     saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # the wait is in place
-    landed = {**result(route=ROUTE_B if asynchronous else ROUTE), "nativeContinuation": deepcopy(TURN)}
-    gateway.results = [_failed("invalid_continuation", ROUTE_B) if asynchronous
+    landed = {**result(route=ROUTE_B if repaired else ROUTE), "nativeContinuation": deepcopy(TURN)}
+    gateway.results = [_failed("invalid_continuation", ROUTE_B) if repaired
                        else _failed("subscription_window_exhausted"), landed]
     gateway.dispatch = ["not_started", "response_received"]
     slot = _slot()

@@ -1401,7 +1401,7 @@ def test_a_reservation_that_waited_is_admitted_again_before_it_reads_a_cloudru_t
 
 
 @pytest.mark.parametrize("case, asynchronous, waited", [
-    ("funded", False, ""), ("free", False, ""), ("free", True, ""), ("paid", True, ""),
+    ("funded", False, ""), ("free", False, ""), ("free", True, ""), ("paid", False, ""), ("paid", True, ""),
     ("free", False, "stands"), ("free", True, "stands"),
     ("free", False, "gone waiting"), ("free", True, "gone waiting"),
     ("free", False, "gone reading"), ("free", True, "gone reading"),

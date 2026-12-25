@@ -224,6 +224,7 @@ class SetupInitialState(TypedDict):
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
     retainedTier: NotRequired[RetainedTier]  # the old tier the map above holds as filled on the saved routes
     role_tiers_if_unchanged: NotRequired[str]  # the web bootstrap's token of that map: sent back with the draft
+    connections_if_unchanged: NotRequired[str]  # the Settings read token of the named connection list
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
     localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
     launchBackedConnections: List[str]  # ids of shown named keys the launch OUROBOROS_CONNECTIONS supplies: Turn off only

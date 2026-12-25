@@ -14,7 +14,7 @@ import { mappedRuns, ownLiveDetail, paintLiveDetail, resetChildStart } from './t
 import { fmt, tr, tx } from './i18n.js';
 import { retriedOnStandardWords, signalStandardRetry, standardRetryStands, takeExecution } from './standard_retry.js';
 import { receiptWords } from './processing_choice.js';
-import { ownerMessageBubble } from './chat_history_replay.js';
+import { CHILD_REPORT_PARTS, owesFullRead, ownerMessageBubble, shownLine } from './chat_history_replay.js';
 import { placeIngressNote } from './chat_attachments.js';
 import { hostRowDisplayText, hostSentenceText, hostWords, noticeBody, noticeLine } from './host_notice_text.js';
 import { rawTimestampEpoch } from './chat_timeline_order.js';
@@ -103,7 +103,7 @@ export function isLiveLineExpandable(item) {
         || (item.fullBody && item.fullBody !== item.body)
         // P3: even when the preview equals the capped body, a server-truncated line
         // with a fetch ref has MORE to show (the genuinely-full output on demand).
-        || (item.truncated && item.fullRef)
+        || (item.fullRef && (item.truncated || item.fetchedFull))
     );
 }
 
@@ -159,7 +159,11 @@ function lineScope(record) {
     return `${lineScopes.get(el)}-`;
 }
 
-export function buildTimelineItemHtml(item, record) {
+const CHILD_READ_GAPS = { result: 'The full result is unavailable.', trace: 'The full trace is unavailable.',
+    error: 'The full error details are unavailable.' };
+
+export function buildTimelineItemHtml(line, record) {
+    const item = shownLine(line, record);
     if (item.resultArtifacts) return resultFilesItemHtml(item);
     // A delegated observation renders its per-seq projection; one wholly shown by
     // an earlier row, or folded into a silent stretch, keeps only its keyed slot.
@@ -175,24 +179,30 @@ export function buildTimelineItemHtml(item, record) {
         ? item.fetchedCause : { ...item.fetchedCause, ...item.childCause });
     const fetched = facts ? [item.fetchedFull, childLineCause(facts).detail].filter(Boolean).join('\n\n') : item.fetchedFull;
     const displayBody = item.remainderFact ? remainderText(item, expanded)
-        : expanded ? (item.fullReadError || fetched || item.fullBody || item.body) : item.body;
+        : expanded ? (item.fullField && item.fullReadError || fetched || item.fullBody || item.body) : item.body;
     const replyWords = item.replyAddress && item.outputPreview
         && displayBody !== item.outputPreview && String(item.dedupeKey || '').startsWith('subagent-result:')
         ? item.outputPreview.slice(0, 200) : '';
-    const loadingFull = expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull && !item.fullReadError);
     // The line unfolds in place under the card's Details and chevron; a full text not read yet keeps its own command,
     // which reads it (chat.js fetchFullLineOutput) and stays until a read succeeds. Both words are the install's, read
-    // through the seam (the overlay skips the card), and Details is the card's own code.
-    const readOwed = !expanded && Boolean(item.truncated && item.fullRef && !item.fetchedFull);
+    // through the seam (the overlay skips the card), and Details is the card's own code. Open and still owed, a line says
+    // it is loading only while its read runs; a child's cut words stay above what a refused one came to.
+    const owed = owesFullRead(line, record), readOwed = owed && !expanded;
+    const readNote = !owed || !expanded ? '' : item._fetchingFull ? tr('chat.live.loading_full', 'Loading full output…')
+        : item.report && (item.fullReadError || item.fetchedParts)
+            ? (item.missingParts ?? CHILD_REPORT_PARTS.filter(part => item.report[`${part}Cut`]))
+                .map(part => tx(CHILD_READ_GAPS[part])).join(' ') : !item.fullField && item.fullReadError || '';
+    const readAction = expanded && owed && !item._fetchingFull && item.report
+        ? `<button type="button" class="btn btn-default btn-sm" data-live-line-read="${escapeHtmlAttr(item.lineKey)}">${escapeHtml(tr('chat.live.show_full', 'Show full'))}</button>` : '';
     // A late-review row offers its exact applied review record (`cardRowSummary`).
     const evidenceHtml = item.serviceStop ? serviceOutputLinksHtml(item.serviceStop.links) : evidenceLinkHtml(item.evidenceRef);
     const plainBody = item.bodyFormat === 'text' || item.cardReview?.kind === 'merge_review' || Boolean(item.serviceStop);
     const bodyHtml = !displayBody ? '' : plainBody
-        ? escapeHtml(displayBody) : markdownPart(item, 'body', displayBody);
+        ? escapeHtml(displayBody) : markdownPart(line, 'body', displayBody);
     const richTitle = !item.hostProjection && !delegated && (item.phase === 'working' || item.phase === 'thinking');
     const bodyId = `chat-live-line-body-${lineScope(record)}${String(record.groupId || 'task').replace(/[^A-Za-z0-9_-]/g, '-')}-${String(item.lineKey || '').replace(/[^A-Za-z0-9_-]/g, '-')}`;
     const headContent = `
-        <span class="chat-live-line-title"${richTitle ? ' data-chat-markdown-enhanced' : ''}>${richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)}</span>
+        <span class="chat-live-line-title"${richTitle ? ' data-chat-markdown-enhanced' : ''}>${richTitle ? markdownPart(line, 'title', displayHeadline) : escapeHtml(displayHeadline)}</span>
         <span class="chat-live-line-repeat" ${item.count > 1 ? '' : 'hidden'}>${item.count > 1 ? `${item.count}x` : ''}</span>
         ${item.ts ? `<span class="chat-live-line-time">${escapeHtml(item.ts)}</span>` : ''}
     `;
@@ -223,7 +233,8 @@ export function buildTimelineItemHtml(item, record) {
         >
             ${headHtml}
             ${delegated ? `<div class="chat-live-line-body chat-delegated-activity" id="${escapeHtmlAttr(bodyId)}">${delegatedActivityBodyHtml(delegated, { expanded })}</div>`
-        : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full scroll-fade-y' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}${loadingFull ? `<div class="chat-live-line-loading">${escapeHtml(tr('chat.live.loading_full', 'Loading full output…'))}</div>` : ''}</div>` : ''}
+        : displayBody || evidenceHtml ? `<div class="chat-live-line-body${showingFetched ? ' chat-live-line-body-full scroll-fade-y' : ''}"${plainBody ? ' data-body-format="text"' : ''} id="${escapeHtmlAttr(bodyId)}">${bodyHtml}${evidenceHtml}</div>` : ''}
+            ${readNote ? `<div class="chat-live-line-loading" role="status">${escapeHtml(readNote)}</div>` : ''}${readAction}
         </div>
     `;
 }
@@ -413,10 +424,11 @@ export function liveLineRowToggleKey(target, selection = null) {
 export function bindLiveCardTimeline(el, onActivate) {
     if (!el) return () => {};
     const onClick = (event) => {
-        const lineKey = liveLineRowToggleKey(event.target, el.ownerDocument?.getSelection?.() || globalThis.getSelection?.());
+        const read = event.target?.closest?.('[data-live-line-read]')?.dataset.liveLineRead;
+        const lineKey = read || liveLineRowToggleKey(event.target, el.ownerDocument?.getSelection?.() || globalThis.getSelection?.());
         if (!lineKey) return;
         event.stopPropagation();
-        onActivate(lineKey, event);
+        onActivate(lineKey, event, Boolean(read));
     };
     const onKeydown = (event) => {
         if (event.key !== 'Enter' && event.key !== ' ') return;

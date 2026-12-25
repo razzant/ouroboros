@@ -7,8 +7,7 @@ from contextvars import copy_context
 import pytest
 
 from ouroboros import mcp_client, owner_pause
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
 
 
 

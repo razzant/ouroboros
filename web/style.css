@@ -4934,6 +4934,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 6px;
 }
 
+.chat-live-line > [data-live-line-read] { align-self: flex-start; }
+
 .chat-live-line:first-child {
     border-top: none;
     padding-top: 0;

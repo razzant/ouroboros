@@ -17,13 +17,15 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros.git_selection import keep_reached_git
-from ouroboros.platform_darwin_abi import local_boot_witness, start_token  # noqa: F401 — platform facade
+from ouroboros.platform_darwin_abi import (  # noqa: F401 — platform facade
+    app_location_labels, is_unstable_macos_app_path, local_boot_witness, start_token,
+)
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
     linux_process_stat, proc_start_ticks as _proc_start_ticks, windows_process_observation,
-    process_start_date, process_start_time_legacy,
+    process_name, process_start_date, process_start_time_legacy, set_apart, still_running, end_measured,
 )
 
 log = logging.getLogger(__name__)
@@ -487,19 +489,17 @@ def open_path_external(path: pathlib.Path) -> "subprocess.Popen | None":
     return subprocess.Popen(["xdg-open", str(target)], env=host_environment())
 
 
-def app_location_labels(path) -> list:
-    """What is measured about where an app copy runs: ``translocated`` (an ``AppTranslocation`` path component),
-    ``read-only mount`` (``statvfs`` sets ``ST_RDONLY``; a path that cannot be measured gets no label)."""
-    labels = ["translocated"] if any("AppTranslocation" in pathlib.Path(p).parts for p in (path, os.path.realpath(path))) else []
-    try:
-        return labels + (["read-only mount"] if os.statvfs(path).f_flag & os.ST_RDONLY else [])
-    except (OSError, AttributeError):  # Windows has no statvfs
-        return labels
+def windows_process_search_paths() -> tuple[str, str, str, str, str | None] | None:
+    """Current Windows process's executable path, cwd, system and Windows directories, and native PATH.
 
-
-def is_unstable_macos_app_path(path: pathlib.Path) -> bool:
-    """Whether an app copy is translocated or on a read-only mount (a disk image); a writable volume is not."""
-    return bool(app_location_labels(path))
+    Callers select this only for Windows. A failed observation returns None, not an empty directory set.
+    """
+    with contextlib.suppress(ImportError, OSError):
+        import win32api
+        with contextlib.suppress(win32api.error):
+            return (win32api.GetModuleFileName(0), os.getcwd(), win32api.GetSystemDirectory(),
+                    win32api.GetWindowsDirectory(), win32api.GetEnvironmentVariable("PATH"))
+    return None
 
 
 def ensure_windows_user_path(path: pathlib.Path) -> None:
@@ -772,12 +772,13 @@ def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> d
     return result
 
 
-def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None" = None) -> None:
-    """Capture then kill; retain caller-selected branches (selective PIDs on Windows)."""
+def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None" = None, wait: float = 0.0) -> None:
+    """Capture then kill; retain caller-selected branches (selective PIDs on Windows). ``wait``: seconds for a held
+    child's handle that another thread is reading, which refuses the kill otherwise."""
     held = vars(proc)
     if "_ouroboros_group_held" in held:
         if not exclude_pids and proc.pid > 0:
-            retained_child_group(proc, kill=True)  # an absent/unknown witness never falls back to a numeric PID/group
+            retained_child_group(proc, kill=True, wait=wait)  # an absent/unknown witness never falls back to a numeric PID/group
     elif IS_WINDOWS and not exclude_pids and (held.get("_ouroboros_job") is not None
                                              or held.get("_ouroboros_containment_attempted")):
         request_process_tree_kill(proc)  # Job failure falls back only to the owned process HANDLE
@@ -786,8 +787,12 @@ def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None"
 
 
 def terminate_process_tree(proc: subprocess.Popen) -> None:
-    """Gracefully terminate a subprocess and its process tree; a child in the caller's own group gets SIGTERM alone."""
-    if IS_WINDOWS or (pgid := process_group_id(proc.pid)) == current_process_group_id():
+    """Gracefully terminate a subprocess and its process tree, a held child's group even after its root's exit; a child
+    in the caller's own group gets SIGTERM alone."""
+    if "_ouroboros_group_held" in vars(proc):
+        if not retained_child_group(proc, term=True, wait=1.0) and proc.poll() is None:
+            proc.terminate()  # nothing vouches for its group now; the live root itself is this process's own child
+    elif IS_WINDOWS or (pgid := process_group_id(proc.pid)) == current_process_group_id():
         proc.terminate()
     elif pgid:
         terminate_process_group_id(pgid)
@@ -1023,30 +1028,28 @@ def tcp_keepalive_socket_options() -> List[tuple]:
     return options
 
 
-def kill_process_on_port(port: int) -> None:
-    """Kill any process listening on the given TCP port."""
+def port_listeners(port: int, among: Any = ()) -> dict[int, str]:
+    """Who listens on a TCP port, PID and program name, to be named to a person and never stopped by it: a port says
+    who holds it, not who started that program. ``among`` asks these PIDs alone, at once; every process of a busy Mac
+    can take it more than five seconds. Empty where the system does not tell."""
     try:
         if IS_WINDOWS:
             # psutil's socket table, not netstat's text, whose state words and code page are localized.
             import psutil
 
-            listeners = list(dict.fromkeys(  # a dual-stack listener has an IPv4 and an IPv6 row
-                conn.pid for conn in psutil.net_connections(kind="tcp")
-                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid
-            ))
-        else:
-            # -sTCP:LISTEN scopes the sweep to the listener (a bare tcp:PORT
-            # selector also matches ESTABLISHED client sockets — on browser
-            # installs that would SIGKILL the owner's browser mid-session);
-            # -nP skips name resolution so a slow resolver can't eat the 5s.
-            res = subprocess.run(["lsof", "-nP", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
-                                 capture_output=True, text=True, timeout=5)
-            listeners = [int(pid) for pid in res.stdout.split() if pid.isdigit()]
-        for pid in listeners:
-            if pid != os.getpid():
-                force_kill_pid(pid)
+            named = {conn.pid: "" for conn in psutil.net_connections(kind="tcp")
+                     if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid}
+            for pid in named:
+                with contextlib.suppress(psutil.Error):  # another account's program may keep its name to itself
+                    named[pid] = psutil.Process(pid).name()
+            return named
+        # LISTEN only: a bare port also names its connected clients. -nP: no slow resolver.
+        only = ["-a", "-p", ",".join(map(str, among))] if among else []
+        res = subprocess.run(["lsof", "-nP", "+c0", *only, f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"],
+                             capture_output=True, text=True, timeout=20)
+        return {int(pid): name for pid, name in re.findall(r"^p(\d+)\nc(.*)$", res.stdout, re.M)}
     except Exception:
-        pass
+        return {}
 
 
 # Embedded Python paths.

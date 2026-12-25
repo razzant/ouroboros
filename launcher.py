@@ -394,18 +394,20 @@ def _cleanup_recorded_server_process(reason: str = "preflight", bounded: bool = 
     record_path = _server_process_record_path()
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    except OSError as exc:  # an unreadable one may name a live server: kept, and no obstacle, the data root admits one
+        if not isinstance(exc, FileNotFoundError):
+            log.warning("The server process record cannot be read (%s): no signal, record retained: %s", reason, exc)
         return []
-    except (OSError, ValueError):
+    except ValueError:
         record = None
     if not isinstance(record, dict):
         record_path.unlink(missing_ok=True)  # no identity to act on or to keep
         return []
-    identity, pid = _recorded_server_identity(record), int(record.get("pid") or 0)
-    if identity == "foreign":
-        log.info("Retiring the server process record pid=%d: gone or another process (%s)", pid, reason)
+    if (identity := _recorded_server_identity(record)) == "foreign":
+        log.info("Retiring the server process record pid=%s: gone or another process (%s)", record.get("pid"), reason)
         record_path.unlink(missing_ok=True)
         return []
+    pid = int(record["pid"])
     if identity == "unknown":
         log.warning("Recorded server pid=%d cannot be verified (%s): no signal, record retained", pid, reason)
         return [pid]
@@ -704,17 +706,15 @@ def _await_generation_endpoint(proc, *, port_file_cleared: bool, abort_event=Non
     return port
 
 
-def _kill_orphaned_children(reason: str = "window_close", ports: bool = True) -> None:
-    """Close/Panic final cleanup, not the startup stray sweep; ``ports=False`` stops only proven targets."""
-    from ouroboros.process_custody import stop_proven_companions as proven
-    cleanup = _cleanup_recorded_server_process if ports else lambda r: _cleanup_recorded_server_process(r, bounded=True)
-    kill_runtime_orphans(_data_root(), cleanup, reason=reason, log=log, ports=ports, proven=proven)
+def _kill_orphaned_children(reason: str = "window_close", bounded: bool = False) -> None:
+    """Close/Panic final cleanup, not the startup stray sweep; ``bounded``: at most a capped ledger read (#5015)."""
+    kill_runtime_orphans(_data_root(), _cleanup_recorded_server_process, reason=reason, log=log, bounded=bounded)
 
 
 def _panic_exit(sweep: bool = True) -> None:
     """The launcher's whole Panic exit: the lifecycle thread's, or a stop's caller's with none left (#5015). No
     destroy(): it cannot end macOS's main-thread webview loop. ``sweep=False`` (an input or receipt it cannot read):
-    a window close's own-record finalizer, no census or ports. One owner (``_panic_exiting``): a second caller waits.
+    a window close's own-record finalizer, no census. One owner (``_panic_exiting``): a second caller waits.
     Whatever its cleanup raises, it ends in ``end_process``, which leaves the exit to a Panic accepted meanwhile."""
     if not _panic_exiting.claim():  # before the latch: a teardown it wakes parks instead of running beside this one
         return yield_to_panic_exit(_panic_exiting, _background)
@@ -735,7 +735,7 @@ def _panic_exit(sweep: bool = True) -> None:
                 log.warning("Pending Panic scope sweep failed; later starts retry saved identities only", exc_info=True)
             _kill_orphaned_children(reason="panic_stop")
         else:
-            _kill_orphaned_children(reason="panic_input_unreadable", ports=False)
+            _kill_orphaned_children(reason="panic_input_unreadable", bounded=True)
     except Exception:
         log.error("Panic exit cleanup failed; the launcher exits anyway", exc_info=True)
     finally:
@@ -1142,7 +1142,7 @@ def _run_headless_main(url: str, port: int, lifecycle_thread: threading.Thread) 
         if not lifecycle_thread.is_alive():
             log.error("Agent lifecycle thread exited without a shutdown request (crash fuse); shutting down.")
             break
-    yield_to_panic_exit(_panic_exiting)  # no stop or port sweep beside it (#5015)
+    yield_to_panic_exit(_panic_exiting)  # no stop beside it (#5015)
     requested_shutdown = _shutdown_event.is_set()
     stopped = stop_agent()
     yield_to_panic_exit(_panic_exiting)  # its server exited by Panic while the stop waited
@@ -1251,11 +1251,11 @@ def main(argv=()):
             background.end_setup(release_pid_lock, webview.windows)  # an app quit exits here, else main returns
             return  # no stale companion rows
         if background.stopped:
-            _kill_orphaned_children(reason="stopped_window_close", ports=False)
+            _kill_orphaned_children(reason="stopped_window_close", bounded=True)
         elif renderer.failed:
-            _kill_orphaned_children(reason="renderer_recovery_close", ports=False)
+            _kill_orphaned_children(reason="renderer_recovery_close", bounded=True)
         else:
-            _kill_orphaned_children()  # ordinary live-window close keeps its existing cleanup
+            _kill_orphaned_children()
         background.leave(release_pid_lock, decide=lambda: _quit.stop_engine(server_stopped=stopped))
 
     # Listen before the long boot: a manual second launch meanwhile is kept and opens the window once it exists.
