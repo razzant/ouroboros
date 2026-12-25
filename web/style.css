@@ -7362,9 +7362,9 @@ button.card-model-fact {
 .waiting-sheet > .ui-popup-body { grid-auto-rows: max-content; }  /* a list taller than the sheet scrolls; its rows never shrink */
 .waiting-sheet .chat-model-section { padding-bottom: var(--space-1); }
 .waiting-row { align-content: center; }
-.waiting-title, .waiting-need { flex: 1 1 100%; min-width: 0; }
-.waiting-title { font-weight: 500; overflow-wrap: anywhere; text-wrap: pretty; }
-.waiting-need { overflow: hidden; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-overflow: ellipsis; white-space: nowrap; }
+.waiting-title, .waiting-need { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; text-wrap: pretty; }
+.waiting-title { font-weight: 500; }
+.waiting-need { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 
 
 /* Trays (DESIGN.md design bible; an object is ui.css .ui-card, which every card takes in its markup). Inside an object

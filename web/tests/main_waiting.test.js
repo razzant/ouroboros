@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ElementStub, installDom, nextFrame, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 import { socketListeners } from './helpers/socket_listeners.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
@@ -764,8 +765,8 @@ test('Escape and a second press on the pill close the list and give the focus ba
     assert.deepEqual(main.calls.scrolled, [], 'and none of it goes anywhere');
 });
 
-test('on a phone the list is a sheet from below over a scrim, whose press closes it', async t => {
-    const main = mainPage(t);
+test('on a phone the list is a sheet from below over a scrim; the scrim, Back and a row each close it and only it', async t => {
+    const main = mainPage(t), layers = shellStack(t);
     Object.assign(document.documentElement.dataset, { layout: 'stack', pointer: 'coarse' });
     main.feed.scrollTop = 100 * ROW;
     main.waiting.snapshot(census({ questions: [question('q1'), question('q2', { ts: '2020-01-01T09:30:00Z' })] }));
@@ -776,6 +777,14 @@ test('on a phone the list is a sheet from below over a scrim, whose press closes
     assert.equal(main.rows().length, 2);
     scrim().click();
     assert.deepEqual([main.sheet(), scrim(), main.calls.scrolled], [null, null, []]);
+    await main.press();
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === main.sheet()], [1, true]);
+    layers.back('host-back');
+    assert.deepEqual([main.sheet(), layers.size(), main.calls.scrolled], [null, 0, []], 'Back closes the list and leads nowhere');
+    await main.press();
+    main.rows()[0].click();
+    await nextFrame();
+    assert.deepEqual([main.sheet(), layers.size(), main.feed.scrollTop < 100 * ROW], [null, 0, true], 'a row leads to its card and leaves no layer behind');
 });
 
 test('the open list follows what waits: an answered row leaves, one that stays keeps its place, and it stands on the pill', async t => {
