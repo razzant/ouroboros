@@ -62,16 +62,18 @@ _CLEARED_ROW_KEYS = (*_CLEARED_SEAT_KEYS, "raw_text", "text", "error", "response
                      "delegated_run_started", "provider_status_code", "physical_attempt_state", "coverage",
                      "parsed_items", "answers", "verdict", "semantic_verdict", "parse_status", "review_thread_id",
                      "error_event_logged", "error_event_unconfirmed")
+# What one choice starts, whoever offers it: each tool names its own offer before these words.
+CONTINUED_SEAT = (
+    "Each choice starts one successor run of the same seat in the same wave from the seat's original request (model, "
+    "effort, account choice, access, output contract) within the original remaining time and current limits; repeating "
+    "it rejoins that successor. Running, unknown or answered seats are refused at $0.")
 CONTINUE_SEATS_SCHEMA = {
     "type": "array", "minItems": 1,
     "items": {"type": "object", "additionalProperties": False, "required": ["seat_id", "operation_id"],
               "properties": {"seat_id": {"type": "string"}, "operation_id": {"type": "string"}}},
     "description": (
         "Continue stopped session reviewers of the referenced review, each named exactly as its continuable_seats "
-        "offer gives it. Each choice starts one successor run of the same seat in the same wave from the seat's "
-        "original request (model, effort, account choice, access, output contract) within the original "
-        "remaining time and current limits; repeating it rejoins that successor. Running, unknown or answered "
-        "seats are refused at $0; a fresh review stays a separate act."),
+        "offer gives it. " + CONTINUED_SEAT + " A fresh review stays a separate act."),
 }
 
 

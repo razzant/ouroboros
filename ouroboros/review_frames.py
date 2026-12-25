@@ -42,10 +42,10 @@ _CATEGORY = "review_frames"
 _ROW_KEYS = {"frames": frozenset({"id", "path", "sha256", "caption", *LABELS}), "not_taken": frozenset({"what", "reason"})}
 # The one argument shape of every entry point (``commit_reviewed``, ``review_change``).
 FRAMES_MANIFEST_SCHEMA = {"type": "string", "default": "", "description": (
-    "A JSON manifest of frames YOU rendered of this change ({frames: [{id, path (inside the manifest's folder), "
+    "A JSON manifest of frames I rendered of this change ({frames: [{id, path (inside the manifest's folder), "
     "screen, state, size, theme, engine, surface, phase: before|after, caption}], not_taken: [{what, reason}]}), "
     "absolute or relative to the active workspace. The images are frozen now with the subject and reach every "
-    "reviewer by its own road; nothing is rendered for you. Omitted: no frames.")}
+    "reviewer by its own road; nothing is rendered for me. Omitted: no frames.")}
 # What the host writes around the author's frames: a seat's section (``frames_section``) and a packet send's
 # delivery note (``frames_for_send``). ``frames_digest`` hashes these words into a framed round's identity.
 WORDING = {

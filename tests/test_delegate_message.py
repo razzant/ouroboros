@@ -1238,6 +1238,7 @@ def test_placement_follows_the_outcome_rules_and_never_a_review_a_settled_or_ano
 
     _durable_run(tmp_path, "run-open")
     _durable_run(tmp_path, "run-review", source="review_substrate")
+    _durable_run(tmp_path, "run-system", source="deep_self_review")  # review_change(subject=system), an outside reader
     _durable_run(tmp_path, "run-settled", settled=True)
     _durable_run(tmp_path, "run-foreign", task_id="t-other")
     a, b = _owner_row("Build it", "msg-a"), _owner_row("Add the charts too", "msg-b", ts="2026-10-04T06:00:00+00:00")
@@ -1264,7 +1265,7 @@ def test_placement_follows_the_outcome_rules_and_never_a_review_a_settled_or_ano
     assert len(lines) == 3 and all(line.startswith("[Host fact: my human's row row:1@") and
                                    "for session run run-open: delivered]" in line for line in lines)
     assert [row["outcome"] for row in frames.placed_words(ctx, "run-open")] == ["delivered"] * 3
-    assert frames.placed_words(ctx, "run-review") == [] and frames.placed_words(ctx, "run-settled") == []
+    assert all(frames.placed_words(ctx, run) == [] for run in ("run-review", "run-system", "run-settled"))
     receipts = _receipts(tmp_path)
     assert len(receipts) == 3 and {r["run_id"] for r in receipts} == {"run-open"}
     assert place_rows_into_runs(ctx) == [] and len(stub.posts) == 3  # ended: nothing again, no frame for the target
