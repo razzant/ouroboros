@@ -67,12 +67,14 @@ def _reject_single_send_401(response: Any) -> None:
     if request.method != "POST" or not request.content:
         return
     import httpx
+    from ouroboros.net_transport import note_dropped_error
 
     message = "GigaChat chat POST rejected with HTTP 401"
     try:
         response.read()
     except httpx.RequestError as exc:
         # Status is observed even if no response body could be read.
+        note_dropped_error(exc)
         message += f"; response body unavailable ({type(exc).__name__})"
     raise httpx.HTTPStatusError(message, request=request, response=response)
 

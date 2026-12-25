@@ -158,6 +158,24 @@ types match its encoding. No network work runs in the transaction.
   retains the failure source, including HTTP-200 errors. Administrative closure,
   answer completeness and final money are separate. Only bound host timings
   (`physical_timing_fields`) supply `duration_ms`/`ttft_ms`; late receipts keep them.
+- **Send facts** (`net_transport.send_facts_scope`) say how far the attempt's last HTTP
+  request got, as this computer saw it. Any end writes them, a release and a late one too;
+  a process that died first leaves none. They change no wait, retry, state or price and hold
+  no text or address. An absent key means "not observed", never "no":
+  - `queue_ms`: time in our own model queue (ARCHITECTURE §6.16), also when the wait was
+    refused, apart from `duration_ms`; no queue, no key.
+  - `request_written`: the whole request was handed to this computer's network stack, not
+    received by the provider.
+  - `response_started`: response headers arrived, perhaps before any model output.
+  - `network_error`: only the symbol of a socket, name lookup or TLS error (`ECONNRESET`), also of a
+    write the client went on from or a reset after a complete answer; a timeout it measured has none.
+
+  OpenAI-SDK sends (a search that is one too), the built-in model, its Test and native Ollama
+  record all four. A proxy stands for the provider there, but its `CONNECT` is not the request.
+  Direct Anthropic and its Test lack `request_written` and note no headers of a followed redirect.
+  Its web search, GigaChat, image and video record at most the queue and the error; Responses
+  web search, which settles its own attempts, records none. Nor do Claudexor calls: their engine
+  sends them.
 - One-shot kinds compare identity, not payload (`extra.run_id` names new subscription sessions): a later
   observation replays the stored row. New partial session receipts retain known
   cash and `cost_partial`, with no reservation bound; an exact subtotal remains

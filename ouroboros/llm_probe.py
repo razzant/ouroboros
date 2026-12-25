@@ -620,10 +620,10 @@ def probe_provider_readiness(
 
             def send_anthropic(payload):
                 from ouroboros.llm_attempt import processing_contract_headers
-                from ouroboros.net_transport import requests_verify_kwargs
+                from ouroboros.net_transport import answer_hook, requests_verify_kwargs
                 response = requests.post(
                     url, headers={**headers, **processing_contract_headers(target, payload)}, json=payload, timeout=float(timeout),
-                    **requests_verify_kwargs(),
+                    hooks=answer_hook(follows_redirects=True), **requests_verify_kwargs(),
                 )
                 response.raise_for_status()
                 return response

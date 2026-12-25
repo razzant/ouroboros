@@ -6,6 +6,7 @@ an in-memory fake (or, once, a loopback socket). The clock is controlled.
 """
 from __future__ import annotations
 
+import errno
 import json
 import threading
 import time
@@ -85,7 +86,8 @@ def gigachat_network(monkeypatch, env, chat_statuses=(), latency=None, on_chat=N
             return httpx.Response(200, json={"access_token": "fresh", "expires_at": 4_102_444_800_000})
         if on_chat is not None:
             on_chat(request.extensions["timeout"]["read"])
-        status = next(statuses, 200)
+        if isinstance(status := next(statuses, 200), httpx.Response):
+            return status
         return httpx.Response(status, json=completion(content) if status == 200 else {"status": status, "message": "no"})
 
     for name in ("_get_kwargs", "_get_auth_kwargs"):
@@ -176,6 +178,25 @@ def test_gigachat_one_send_keeps_first_401(env, monkeypatch, stale_token, window
     assert capture.attempt_id == claim.attempt_id == row["attempt_id"]
     assert capture.provider_status_code == 401 and attempt_end_known(capture, refusal.value)
     assert row["state"] == "unresolved" and row.get("cost_usd") is None
+
+
+def test_gigachat_one_send_keeps_a_first_401_and_the_symbol_of_the_reset_that_cut_its_body(env, monkeypatch):
+    from ouroboros.transport_custody import single_physical_send
+
+    class CutBody(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("fixture words") from OSError(errno.ECONNRESET, "fixture words")
+            yield b""
+
+    seen = gigachat_network(monkeypatch, env, chat_statuses=[httpx.Response(401, stream=CutBody())])
+    with single_physical_send(lambda _claim: None), pytest.raises(httpx.HTTPStatusError) as refusal:
+        call(gigachat_client(monkeypatch, stale_token=True))
+
+    assert [item.kind for item in seen] == ["chat"]
+    assert refusal.value.response.status_code == 401 and "fixture words" not in str(refusal.value)
+    [row] = ledger_rows(env.root)
+    assert row["state"] == "unresolved" and refusal.value.physical_attempt_capture.provider_status_code == 401
+    assert row["network_error"] == "ECONNRESET" and "fixture words" not in json.dumps(row, default=str)
 
 
 def test_a_caller_without_its_own_time_waits_as_on_every_other_route_not_the_librarys_thirty_seconds(env, monkeypatch):

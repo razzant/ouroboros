@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 import httpx
 
 from ouroboros.deadline_utils import physical_dispatch_timeout
-from ouroboros.net_transport import env_proxies_configured, remote_httpx_transport, verify_kwargs
+from ouroboros.net_transport import env_proxies_configured, note_dropped_error, remote_httpx_transport, verify_kwargs
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
 from ouroboros.transport_custody import ProviderNotDispatched
 
@@ -195,7 +195,8 @@ def _attach_receipt(error: VideoAPIError, response: httpx.Response, method: str,
     """The complete bounded error reply for the attempt reducer, as a request-free witness, or nothing."""
     try:
         raw = _read_body(response, _MAX_JSON_BYTES, deadline)
-    except (httpx.HTTPError, TimeoutError, ValueError):
+    except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+        note_dropped_error(exc)
         return  # HTTP status observed; no complete receipt
     kind = response.headers.get("content-type", "")
     # The live response carries the credential-bearing request and every provider header; the witness neither.
@@ -282,9 +283,10 @@ def _request(
                 }:
                     raise VideoAPIError("VIDEO_DOWNLOAD_FAILED", "Video download did not return MP4 media.")
                 return status, _read_body(response, limit, deadline)
-    except _PRE_DISPATCH_ERRORS:
-        raise _VideoNotDispatched("VIDEO_NOT_DISPATCHED", "Video request could not connect to the provider.") from None
-    except (httpx.HTTPError, TimeoutError, ValueError):
+    except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+        note_dropped_error(exc)
+        if isinstance(exc, _PRE_DISPATCH_ERRORS):
+            raise _VideoNotDispatched("VIDEO_NOT_DISPATCHED", "Video request could not connect to the provider.") from None
         code = "VIDEO_DOWNLOAD_FAILED" if media else "VIDEO_OUTCOME_UNKNOWN"
         raise VideoAPIError(code, "Video provider response could not be read within its bounds.") from None
 

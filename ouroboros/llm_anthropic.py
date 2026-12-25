@@ -745,7 +745,7 @@ class _AnthropicLaneMixin:
             def _post():
                 from urllib.request import getproxies
 
-                from ouroboros.net_transport import reaches_directly, requests_verify_kwargs
+                from ouroboros.net_transport import answer_hook, reaches_directly, requests_verify_kwargs
                 from ouroboros.utils import transport_no_proxy
 
                 reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
@@ -781,6 +781,7 @@ class _AnthropicLaneMixin:
                     try:
                         out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
                                              json=candidate, timeout=physical_dispatch_timeout(request_timeout),
+                                             hooks=answer_hook(follows_redirects=not reject_redirects),
                                              **({"allow_redirects": False} if reject_redirects else {}),
                                              **requests_verify_kwargs(),
                                              **({"stream": True} if candidate.get("stream") else {})))

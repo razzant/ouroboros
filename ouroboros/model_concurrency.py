@@ -605,6 +605,8 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
     if _managed(route) or not enabled(engine):
         yield waited, None
         return
+    from ouroboros.net_transport import note_send_fact
+
     waiter = _Waiter(model, use_local, deadline_ts, route, check, engine)
     watch = None
     try:
@@ -617,6 +619,8 @@ def model_call_slot(model: str, use_local: bool = False, deadline_ts: float | No
             raise
         except OSError as error:
             raise ModelSlotUnavailable("Model slot storage unavailable") from error
+        finally:  # a refused wait too
+            note_send_fact("queue_ms", round((time.monotonic() - waiter.started) * 1000))
         waiter.time_left()
         waiter.note(admitted=True)
         if cut is not None and engine and not waiter.awaited:
