@@ -1,4 +1,4 @@
-"""The real task-detail producer feeds the shared browser question reader."""
+"""The real one-question read of a task (``?quiz_id=``) feeds the shared browser question reader."""
 import json
 import shutil
 import subprocess
@@ -13,6 +13,15 @@ from ouroboros.gateway.tasks import api_task_get
 from ouroboros.owner_quiz import record_asked, record_publication
 from ouroboros.projects_registry import bind_task_to_project, create_project
 from ouroboros.task_results import write_task_result
+from tests.test_secret_hitl import (  # noqa: F401  (the env fixture)
+    CANARY,
+    TASK,
+    _ask,
+    _grants,
+    _review_clean,
+    _save_allow,
+    env,
+)
 
 
 def question_world(root):
@@ -45,7 +54,7 @@ def detail_client(root):
 @pytest.mark.parametrize('task_id', ['context-main', 'hidden-main', 'missing-parent'])
 def test_actual_task_detail_recovers_shared_question_form(tmp_path, task_id):
     a, b = question_world(tmp_path)
-    detail = detail_client(tmp_path).get('/api/tasks/' + task_id).json()
+    detail = detail_client(tmp_path).get(f'/api/tasks/{task_id}?quiz_id=q').json()
     project = b['id'] if task_id == 'converted' else a['id'] if task_id == 'project-local' else ''
     run = subprocess.run([shutil.which('node'), 'web/tests/question_room_detail_consumer.mjs'],
                          input=json.dumps({'detail': detail, 'project': project}), text=True,
@@ -58,7 +67,7 @@ def test_actual_task_detail_recovers_shared_question_form(tmp_path, task_id):
 @pytest.mark.parametrize('task_id', ['unpublished-hidden', 'missing-address', 'foreign'])
 def test_unknown_or_foreign_detail_cannot_authorize_main(tmp_path, task_id):
     question_world(tmp_path)
-    detail = detail_client(tmp_path).get('/api/tasks/' + task_id).json()
+    detail = detail_client(tmp_path).get(f'/api/tasks/{task_id}?quiz_id=q').json()
     run = subprocess.run([shutil.which('node'), 'web/tests/question_room_detail_consumer.mjs'],
                          input=json.dumps({'detail': detail, 'project': '', 'refuse': True}), text=True,
                          capture_output=True, timeout=15, cwd=Path(__file__).resolve().parents[1])
@@ -69,9 +78,9 @@ def test_unreadable_room_authority_can_recover_within_same_epoch(tmp_path):
     from tests._bindings import break_bindings, heal_bindings
     question_world(tmp_path)
     break_bindings(tmp_path)
-    unknown = detail_client(tmp_path).get('/api/tasks/context-main').json()
+    unknown = detail_client(tmp_path).get('/api/tasks/context-main?quiz_id=q').json()
     heal_bindings(tmp_path)
-    known = detail_client(tmp_path).get('/api/tasks/context-main').json()
+    known = detail_client(tmp_path).get('/api/tasks/context-main?quiz_id=q').json()
     run = subprocess.run([shutil.which('node'), 'web/tests/question_room_detail_consumer.mjs'],
                          input=json.dumps({'detail': known, 'unknown': unknown, 'project': ''}), text=True,
                          capture_output=True, timeout=15, cwd=Path(__file__).resolve().parents[1])
@@ -115,7 +124,187 @@ def test_the_detail_names_each_current_questions_own_card_once_its_room_is_known
     _mutate_projection(tmp_path, 'asker', discharged)
     from ouroboros.owner_quiz import quiz_needs_retention, quiz_states
     assert not quiz_needs_retention(quiz_states(tmp_path, 'asker')['settled'])
-    rooms = detail_client(tmp_path).get('/api/tasks/asker').json()['question_rooms']
+    client = detail_client(tmp_path)
+    rooms = client.get('/api/tasks/asker').json()['question_rooms']
     assert {quiz: entry.get('row_address') for quiz, entry in rooms.items()} == {
         'named': named, 'legacy': legacy, 'twice': None, 'elsewhere': None, 'unproven': None, 'settled': None}
     assert all(entry['state'] == 'known' and entry['chat_id'] == room for entry in rooms.values())
+    for quiz, entry in rooms.items():
+        assert client.get(f'/api/tasks/asker?quiz_id={quiz}').json()['question_rooms'] == {quiz: entry}
+
+
+def test_one_question_reads_as_its_task_detail_states_it_without_that_details_work(tmp_path, monkeypatch):
+    """``?quiz_id=`` answers exactly the detail's block, room and wait of one question, whatever its room, while nothing
+    of the task's effective result, reviews, files or cost is worked out: a slow task detail cannot hold it (#5275).
+    A found ordinary question also asks for no secret form's result and no index row."""
+    from ouroboros import secret_requests, task_store
+    from ouroboros.gateway import tasks
+
+    a, _b = question_world(tmp_path)
+    wait = {'wait_id': 'w1', 'quiz_id': 'q', 'state': 'resumed', 'resume_reason': 'timeout'}
+    write_task_result(tmp_path, 'went-on', 'running', chat_id=1, result='Partial', owner_wait=wait)
+    for quiz_id in ('q', 'other'):
+        record_asked(tmp_path, 'went-on', quiz_id=quiz_id, question='Which source?', options=['Notes', 'Replication'])
+        record_publication(tmp_path, 'went-on', quiz_id, 1)
+    asked = ['context-main', 'hidden-main', 'plain-main', 'project-local', 'converted', 'unpublished-hidden',
+             'missing-address', 'missing-parent', 'foreign', 'went-on']
+    client = detail_client(tmp_path)
+    details = {tid: client.get('/api/tasks/' + tid).json() for tid in asked}
+    assert details['project-local']['question_rooms']['q']['project_id'] == a['id']
+
+    def unread(*_args, **_kwargs):
+        raise AssertionError('the task detail was worked out for one question')
+
+    for name in ('load_effective_task_result', 'public_task_result', '_plan_objections_view', 'task_artifact_stores',
+                 '_task_cost_breakdown_view'):
+        monkeypatch.setattr(tasks, name, unread)
+    monkeypatch.setattr(secret_requests, 'quiz_history_view', unread)
+    monkeypatch.setattr(task_store, 'exists', unread)
+    for tid, detail in details.items():
+        one = client.get(f'/api/tasks/{tid}?quiz_id=q')
+        assert (one.status_code, one.headers['cache-control']) == (200, 'no-store'), tid
+        assert one.json() == {'task_id': tid, 'owner_quiz': {'q': detail['owner_quiz']['q']},
+                              'question_rooms': {'q': detail['question_rooms']['q']},
+                              **({'owner_wait': {'quiz_id': 'q', 'state': 'resumed', 'resume_reason': 'timeout'}}
+                                 if tid == 'went-on' else {})}
+
+
+def test_a_missing_question_is_absent_only_when_its_record_was_read(tmp_path, monkeypatch):
+    """404 names a question no record holds; a store that cannot be read, whose history is still importing, or that
+    knows the task but has no body of it (lost, or set aside by the import) answers 503 instead, so a card never settles
+    or resends on a failed read. No outcome is cached. A miss reads the task's document once, and once more only when
+    its history is known to be whole; an empty id names nothing to read."""
+    from ouroboros import dialogue_import, store, store_import, task_store
+    from ouroboros.store import StoreError, StoreMigrating
+
+    question_world(tmp_path)
+    client, stored, documents = detail_client(tmp_path), task_store.read_document, []
+
+    def counted(root, task_id, **kwargs):
+        documents.append(task_id)
+        return stored(root, task_id, **kwargs)
+
+    def read(address):
+        documents.clear()
+        response = client.get('/api/tasks/' + address)
+        assert response.headers['cache-control'] == 'no-store', address
+        return response.status_code, response.json()
+
+    monkeypatch.setattr(task_store, 'read_document', counted)
+    monkeypatch.setattr(dialogue_import, 'coverage', lambda *_args, **_kwargs: {'imported': True})
+    assert read('context-main?quiz_id=gone') == (404, {'error': 'quiz not found'})
+    assert documents == ['context-main'] * 2
+    assert read('nobody?quiz_id=q') == (404, {'error': 'task not found'})
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("DELETE FROM task_bodies WHERE task_id='hidden-main'")  # its index row stands
+        txn.set_meta(store_import.OCCUPIED, {'set-aside': 'quarantined_before_import'})  # no row: its file was refused
+    for asker in ('hidden-main', 'set-aside'):
+        assert read(f'{asker}?quiz_id=q') == (503, {'error': 'the question could not be read'}), asker
+
+    monkeypatch.setattr(dialogue_import, 'coverage', lambda *_args, **_kwargs: {'imported': False})
+    assert read('context-main?quiz_id=gone') == (503, {'error': 'the question could not be read'})
+    assert documents == ['context-main']
+    assert read('context-main?quiz_id=q')[0] == 200, 'a stored question needs no history'
+
+    for failure, body in ((StoreError('damaged'), {'error': 'the question could not be read'}),
+                          (StoreMigrating('importing'), {'error': 'the task store is importing; retry shortly',
+                                                         'reason_code': 'migrating'})):
+        def failing(*_args, failure=failure, **_kwargs):
+            raise failure
+        monkeypatch.setattr(task_store, 'read_document', failing)
+        assert read('context-main?quiz_id=q') == (503, body)
+        assert read('context-main?quiz_id=') == (404, {'error': 'quiz not found'}), 'neither the task nor its history is read'
+
+
+def test_a_question_asked_between_the_two_reads_is_stated_with_the_wait_of_its_own_read(tmp_path, monkeypatch):
+    """The read made once the history is known to be whole answers alone: a question that arrived meanwhile never stands
+    beside the wait the first read held."""
+    from ouroboros import dialogue_import
+
+    write_task_result(tmp_path, 'asker', 'running', chat_id=1,
+                      owner_wait={'wait_id': 'w1', 'quiz_id': 'earlier', 'state': 'resumed', 'resume_reason': 'timeout'})
+
+    def asked_meanwhile(*_args, **_kwargs):
+        write_task_result(tmp_path, 'asker', 'running', owner_wait={'wait_id': 'w2', 'quiz_id': 'q', 'state': 'waiting'})
+        record_asked(tmp_path, 'asker', quiz_id='q', question='Which source?', options=['Notes', 'Replication'])
+        record_publication(tmp_path, 'asker', 'q', 1)
+        return {'imported': True}
+
+    monkeypatch.setattr(dialogue_import, 'coverage', asked_meanwhile)
+    one = detail_client(tmp_path).get('/api/tasks/asker?quiz_id=q')
+    assert one.status_code == 200 and one.json()['owner_quiz']['q']['state'] == 'open'
+    assert one.json()['owner_wait'] == {'quiz_id': 'q', 'state': 'waiting'}
+
+
+def test_an_answer_its_projection_let_go_is_read_from_its_history_row(tmp_path):
+    """A settled answer can leave the task's bounded projection. The card that still holds an unconfirmed answer to it
+    then reads the recorded winner in its own room, so it settles and offers no second send. The row is enough also
+    when the task's body is gone."""
+    from ouroboros import dialogue_import, store
+    from tests._dialogue import seed
+
+    question_world(tmp_path)
+    seed(tmp_path, archives={'chat_20261120T000000.jsonl': [
+        {'ts': '2026-11-20T00:00:00+00:00', 'direction': 'system', 'type': 'quiz_answer', 'source': 'owner_quiz_answer',
+         'chat_id': 1, 'task_id': 'plain-main', 'client_message_id': 'quiz_answer:plain-main:let-go',
+         'text': 'The owner answered.',
+         'quiz': {'quiz_id': 'let-go', 'state': 'answered', 'request_id': 'web-1', 'answered_index': 0,
+                  'comment': 'First', 'delivery': {'kind': 'answer', 'state': 'owed'}}}]})
+    client = detail_client(tmp_path)
+    assert client.get('/api/tasks/plain-main?quiz_id=let-go').status_code == 503, 'its history is still to import'
+    dialogue_import.cutover(tmp_path)
+    dialogue_import.run_dialogue_import(tmp_path)
+    detail = client.get('/api/tasks/plain-main?quiz_id=let-go').json()
+    assert detail['owner_quiz'] == {'let-go': {'quiz_id': 'let-go', 'state': 'answered', 'request_id': 'web-1',
+                                               'answered_index': 0, 'comment': 'First'}}, 'its frozen delivery is not today\'s'
+    assert detail['question_rooms']['let-go'] == {'state': 'known', 'chat_id': 1, 'project_id': ''}
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("DELETE FROM task_bodies WHERE task_id='plain-main'")
+    bodyless = client.get('/api/tasks/plain-main?quiz_id=let-go')
+    assert (bodyless.status_code, bodyless.json()['owner_quiz']) == (200, detail['owner_quiz'])
+
+
+@pytest.mark.parametrize('failed, owed, rows', [
+    ('_change_allow', True, 1), ('_record_late_allow', True, 0), ('', False, 1),
+], ids=['card-not-written', 'history-not-written', 'card-let-go'])
+def test_an_allow_kept_as_waiting_shows_the_result_learned_since(env, monkeypatch, failed, owed, rows):  # noqa: F811
+    """A question's record can keep Save and allow waiting for admission after the grant: the result did not reach its
+    card, or the card left the projection and the answer's earlier row remains. The read shows the result that history
+    or its receipt holds, as the other readers do; it grants nothing and changes no record."""
+    from ouroboros import secret_requests
+    from ouroboros.dialogue_store import rows_by_client_id
+    from ouroboros.gateway.task_decision import _recorded_quiz
+    from ouroboros.owner_quiz import _mutate_projection
+    from ouroboros.skill_grant_follow import read_consent_outcomes
+    from ouroboros.store import StoreBusy
+
+    def busy(*_args, **_kwargs):
+        raise StoreBusy('synthetic write failure')
+
+    def shown():
+        one = detail_client(env.root).get(f'/api/tasks/{TASK}?quiz_id={quiz_id}').json()
+        return one['owner_quiz'][quiz_id]['secret_outcome']['allow']
+
+    def kept():
+        return (_recorded_quiz(env.root, f'quiz:{TASK}:{quiz_id}')[1], _grants(env), read_consent_outcomes(env.root),
+                [item.row for item in rows_by_client_id(env.root, f'secret_allow_result:{TASK}:{quiz_id}')])
+
+    # Finish the setup before reading the card: an early save receipt predates the grant step.
+    monkeypatch.setattr('ouroboros.skill_lifecycle_queue.JOB_ANSWER_WAIT_SEC', None)
+    quiz_id = _ask(env)
+    assert _save_allow(env, quiz_id, {'botToken': CANARY}).json()['secret_outcome']['allow']['state'] == 'deferred'
+    before = kept()
+    assert shown()['state'] == 'deferred' and before[1]['granted_keys'] == [] and kept() == before
+
+    with monkeypatch.context() as patch:
+        if failed:
+            patch.setattr(secret_requests, failed, busy)
+        _review_clean(env)  # the admission this allow waited for: its key is granted now
+    if not failed:
+        _mutate_projection(env.root, TASK, lambda quizzes: quizzes.pop(quiz_id))  # as the cap lets a settled card go
+    record, grants, receipts, history = before = kept()
+    assert record['secret_outcome']['allow']['state'] == 'deferred' and grants['granted_keys'] == ['FAKEPLUG_TOKEN']
+    assert (bool(receipts), len(history)) == (owed, rows)
+    allow = shown()
+    assert (allow['state'], allow['granted_keys']) == ('granted', ['FAKEPLUG_TOKEN']) and allow['resolved_at']
+    assert kept() == before

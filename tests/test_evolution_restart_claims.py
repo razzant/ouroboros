@@ -99,6 +99,39 @@ def test_boot_restart_verifies_exact_v2_claim_only_after_new_generation(
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("unread", ["campaign", "claim", "state"])
+def test_a_restart_claim_waits_for_what_was_not_read(tmp_path, monkeypatch, unread):
+    """One failed read at the start: the claim must not settle as if the cycle it proves had never been, had no claim,
+    or had been stopped by its owner."""
+    from pathlib import Path
+
+    from ouroboros import agent_startup_checks, process_custody
+    from supervisor import evolution_lifecycle
+
+    campaign, tx = _active_transaction(tmp_path)
+    sha = "7" * 40
+    claim = {"campaign_id": campaign["id"], "transaction_id": tx["transaction_id"], "task_id": tx["task_id"],
+             "commit_sha": sha}
+    assert evolution_lifecycle.record_evolution_commit(**claim)["ok"] is True
+    marker = tmp_path / "state" / "pending_restart_verify.json"
+    marker.write_text(json.dumps({"expected_sha": sha, "evolution_claim": claim}), encoding="utf-8")
+    monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "next-server")
+    env = SimpleNamespace(drive_path=lambda name: tmp_path / name, drive_root=tmp_path, repo_dir=tmp_path)
+    campaign_path = evolution_lifecycle._evolution_campaign_path()
+    refused = lambda path: {"campaign": path == campaign_path, "claim": ".claimed." in path.name,  # noqa: E731
+                            "state": path.name == "state.json"}[unread]
+    with monkeypatch.context() as patch:
+        for name in ("read_text", "read_bytes"):
+            patch.setattr(Path, name, lambda self, *a, _real=getattr(Path, name), **k: (_ for _ in ()).throw(
+                OSError("injected")) if refused(self) else _real(self, *a, **k))
+        agent_startup_checks.verify_restart(env, sha)
+    assert marker.is_file(), "the only proof of this restart was dropped"
+    assert evolution_lifecycle._read_evolution_campaign()["active_transaction"]["transaction_id"] == tx["transaction_id"]
+    agent_startup_checks.verify_restart(env, sha)
+    assert not marker.exists()
+    assert evolution_lifecycle._read_evolution_campaign()["transaction_history"][-1]["cycle_outcome"] == "absorbed"
+
+
 def test_boot_restart_rejects_mismatched_claim_without_loser_bypass(
     tmp_path, monkeypatch,
 ):
@@ -522,6 +555,33 @@ def test_supervisor_rechecks_evolution_claim_immediately_before_restart(tmp_path
 
     assert restarted == []
     assert "owner_stopped" in messages[0][1]
+
+
+@pytest.mark.parametrize("own, campaign_after", [(False, ("active", True, None, None)), (True, ("paused", False, "restart_refused", "Failed deps sync"))])
+def test_a_refused_restart_pauses_the_campaign_only_when_the_campaign_asked_for_it(tmp_path, monkeypatch, own, campaign_after):
+    import server
+    from supervisor import evolution_lifecycle, state
+
+    campaign, tx = _active_transaction(tmp_path)
+    live = state.load_state()
+    live["evolution_mode_enabled"] = True
+    state.save_state(live)
+    if own:  # its receipt, authority and checkout stand; only the switch itself is refused
+        sha = "1" * 40
+        claim = {"campaign_id": campaign["id"], "transaction_id": tx["transaction_id"], "task_id": tx["task_id"], "commit_sha": sha}
+        assert evolution_lifecycle.record_evolution_commit(campaign["id"], tx["transaction_id"], tx["task_id"], sha)["ok"] is True
+        (tmp_path / "state" / "pending_restart_verify.json").write_text(
+            json.dumps({"reason": "cycle", "expected_sha": sha, "evolution_claim": claim}), encoding="utf-8")
+        monkeypatch.setattr(server.subprocess, "run", lambda args, **_k: SimpleNamespace(
+            returncode=0, stdout=(sha + "\n").encode() if "rev-parse" in args else b"", stderr=b""))
+    monkeypatch.setattr(server, "_safe_restart_serialized", lambda fn, **_k: (False, "Failed deps sync\nGit: a long tail"))
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, REPO_DIR=tmp_path, load_state=state.load_state, safe_restart=None,
+                          send_with_budget=lambda *_a, **_k: None)
+
+    server._perform_supervisor_restart(ctx, restart_reason="cycle", evolution_restart=own)
+
+    after = evolution_lifecycle._read_evolution_campaign()
+    assert (after["status"], bool(state.load_state()["evolution_mode_enabled"]), after.get("pause_reason"), after.get("pause_detail")) == campaign_after
 
 
 def test_supervisor_blocks_evolution_restart_if_marker_disappears_during_drain(tmp_path):

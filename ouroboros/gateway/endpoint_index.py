@@ -251,7 +251,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/skill-sources/{source_id}/refresh",
     "GET /api/skill-catalog",
     "GET /api/skill-catalog/search",
-    "GET /api/skill-catalog/item/{source_id}/{name}",
+    "GET /api/skill-catalog/item/{source_id}/{name:path}",
     "POST /api/skill-catalog/install",
     "POST /api/skills/{skill}/update",
     "POST /api/skills/{skill}/uninstall",
@@ -308,8 +308,8 @@ _SETTINGS_REFUSAL = "400,409,503:SettingsWriteRefusal"
 _SKILL_REFUSAL = "400,404,409:SkillActionRefusal"
 _LOGIN_JOB = "200:ClaudexorLoginJobResponse 400:ErrorResponse 404,410:ClaudexorLoginJobProblem 503:ErrorResponse"
 _MAINTENANCE = "400,409,503:ClaudexorMaintenanceProblem"
-_CLAWHUB_ERRORS = "400,404,429,502:ErrorResponse"
-_INSTALL = "200:MarketplaceInstallResponse 400:MarketplaceInstallResponse|ErrorResponse 404,429:MarketplaceInstallResponse"
+_CLAWHUB_ERRORS = "400,404,409,429,502:ErrorResponse"
+_INSTALL = "200:MarketplaceInstallResponse 400:MarketplaceInstallResponse|ErrorResponse 404,409,429:MarketplaceInstallResponse"
 _IN_LANE = "runs in the one skill lifecycle lane until it settles (watch GET /api/skills/lifecycle-queue)"
 _SOURCES_WRITE = "409,503:SettingsWriteRefusal"
 _INSTALL_REFUSAL = "404,409,429,502:SkillCatalogInstallResponse"
@@ -345,10 +345,10 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/settings": Shape(
         "200:SettingsReadResponse|MainMemoryBudgetResponse|ResponseLimitPreview|WebSearchRoute 400:ErrorResponse",
         query="websearch_preview response_limit_preview main_memory_budget model account local backend role window window_from window_account",
-        note="masked secrets read back as placeholders; sending a placeholder keeps the stored value; main_memory_budget=1 answers the read-only Models meter"),
+        note="masked secrets read back as placeholders; sending a placeholder keeps the stored value; main_memory_budget=1 answers the read-only Models meter; websearch_preview=1 sends nothing and carries a skill Source's confirmation_token"),
     "POST /api/settings": Shape(
         "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
-        note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first"),
+        note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first; 409 websearch_confirmation_required: preview the skill Source and repeat its token"),
     "POST /api/settings/secret": Shape("200:SettingsSecretResponse 400,404,409:ErrorResponse", "SettingsSecretRequest",
                                        note="reveals one stored secret, no-store; writes nothing"),
     "GET /api/settings/github-origin": Shape("200:GitHubOriginStatus 409,503:SettingsWriteRefusal",
@@ -372,7 +372,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/ui/i18n/missing": Shape("200:UiI18nMissingResponse 400,409:ErrorResponse", "UiI18nMissingRequest"),
     "POST /api/ui/i18n/import": Shape("200:UiI18nImportResponse 400,503:ErrorResponse", "UiI18nMemoryDocument",
                                       note="replaces the imported layer; broadcasts ui_i18n_updated for the current language"),
-    "GET /api/ui/i18n/export": Shape("200:UiI18nMemoryDocument 404,409:ErrorResponse", query="language",
+    "GET /api/ui/i18n/export": Shape("200:UiI18nMemoryDocument 404,409,503:ErrorResponse", query="language",
                                      note="the memory file as an attachment; English has none (404)"),
     "POST /api/ui/i18n/regenerate": Shape(
         "200:UiI18nRegenerateResponse 400,409,503:ErrorResponse", "UiI18nRegenerateRequest",
@@ -521,7 +521,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         f"200:TaskCreateResponse {_TASK_ERRORS} 422:TaskCreateResponse", "TaskCreateRequest",
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
     "GET /api/tasks": Shape("200:TaskListResponse 503:ErrorResponse", query="status limit queue_only"),
-    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait"),
+    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait quiz_id"),
     "GET /api/tasks/{task_id}/artifacts/{name}": Shape(
         "200,206:file 400,404,409,410,500,503:ErrorResponse", query="relpath archive source letter", headers="Range",
         note="Range supported; x-ouroboros-artifact-sha256 when the bytes are verified; ?letter=<letter id> with "
@@ -622,9 +622,10 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/files/download": Shape(f"200,206:file {_FILE_ERRORS} 503:ErrorResponse", query="path upload",
                                      headers="Range", note="?upload=<stored id> reads a chat attachment, never a path"),
     "POST /api/files/upload": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS} 413:ErrorResponse", "multipart",
-                                    note="form fields file and path (target directory); an existing name answers 409"),
+                                    note="form fields file, path (target directory) and optionally name, the name to give it: a browser "
+                                         "writes a quote in the file part's own as %22; an existing name answers 409"),
     "POST /api/files/mkdir": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileMkdirRequest"),
-    "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FileWriteRequest"),
+    "POST /api/files/write": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileWriteRequest"),
     "POST /api/files/delete": Shape(f"200:FileChangeResponse {_FILE_ERRORS}", "FilePathRequest"),
     "POST /api/files/transfer": Shape(f"200:FileChangeResponse {_FILE_TARGET_ERRORS}", "FileTransferRequest"),
     "GET /api/logs/{name}": Shape("200:LogTailResponse|CompactLogTailResponse 400,404,503:ErrorResponse", query="limit task_id view",
@@ -699,8 +700,8 @@ HTTP_SHAPES: dict[str, Shape] = {
                                     note="local cache only; a stale cache or refresh=1 starts a background fetch"),
     "GET /api/skill-catalog/search": Shape("200:SkillCatalogSearchResponse 500:ErrorResponse", query="q source sort cursor",
                                            note="registry (ClawHub) answers need the network; a failure is registry_error"),
-    "GET /api/skill-catalog/item/{source_id}/{name}": Shape(
-        "200:SkillCatalogItemDetailResponse 404,500:ErrorResponse",
+    "GET /api/skill-catalog/item/{source_id}/{name:path}": Shape(
+        "200:SkillCatalogItemDetailResponse 404,409,500:ErrorResponse",
         note="a pointer entry's files are fetched at its exact commit"),
     "POST /api/skill-catalog/install": Shape(
         f"200:SkillCatalogInstallResponse 400:ErrorResponse|SkillCatalogInstallResponse {_INSTALL_REFUSAL}",
@@ -796,11 +797,11 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/local-model/install-runtime": Shape(
         "200:StatusResponse 400,403,409:ErrorResponse", "LocalModelInstallRequest|empty",
         note="installing or already_installing; optional start_after_install starts once after verified success"),
-    "GET /api/mcp/status": Shape("200:McpStatusResponse"),
-    "POST /api/mcp/refresh": Shape("200:McpRefreshResponse 400:ErrorResponse", "McpRefreshRequest", note="safe to repeat"),
-    "POST /api/mcp/sign-in": Shape("200:McpSignInResponse 400,404:ErrorResponse", "McpSignInRequest",
-                                   note="begin answers the provider page; a refused step is 200 with ok false (not_sent: repeat "
-                                        "it once fixed)"),
+    "GET /api/mcp/status": Shape("200:McpStatusResponse 503:ErrorResponse"),
+    "POST /api/mcp/refresh": Shape("200,409:McpRefreshResponse 400,503:ErrorResponse", "McpRefreshRequest", note="safe to repeat"),
+    "POST /api/mcp/sign-in": Shape("200,409:McpSignInResponse 400,404,503:ErrorResponse", "McpSignInRequest",
+                                   note="begin returns the provider page; a refusal is 200 with ok false (not_sent: retry once fixed); "
+                                        "409: stale settings or sign-in; 503: saved settings unreadable"),
     "GET /auth/mcp-client.json": Shape("200:json 404:text",
                                        note="public OAuth client ID metadata document {client_id (this address), client_name, "
                                             "redirect_uris, grant_types, response_types, token_endpoint_auth_method none, "
@@ -812,8 +813,9 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/sign-in/status": Shape("200:SignInStatusResponse 503:SignInStatusProblem",
                                      note="503: a saved sign-in, client or account list cannot be read (reason "
                                           "sign_in_storage_unavailable); the answer is never an empty list"),
-    "POST /api/mcp/test": Shape("200:McpTestResponse 400,404,409:ErrorResponse", "McpTestRequest",
-                                note="connects once and saves nothing; a failed test is 200 with ok false"),
+    "POST /api/mcp/test": Shape("200,409:McpTestResponse 400,404,503:ErrorResponse", "McpTestRequest",
+                                note="probes once without saving settings or publishing tools; a saved server can "
+                                     "record a sign-in challenge. A failed test is 200 with ok false"),
     "POST /api/mcp/import/preview": Shape("200,400:MCPImportPreviewResponse", "MCPImportPreviewRequest",
                                          note="translates pasted client JSON into draft rows; saves nothing"),
     "GET /api/review-pool": Shape("200:ReviewPoolResponse"),

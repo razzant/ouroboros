@@ -42,6 +42,7 @@ test('the room says one short word for every activity, transition and exact call
     const words = {
         held_continue: 'Working', working_call: 'Sending', paused_by_owner: 'Paused', spending_limit: 'Paused',
         model_access: 'Waiting', sleeping: 'Waiting', queued_and_pausing: 'Pausing…', finalizing_failed: 'Finalizing…',
+        finalizing_cut_off: 'Finalizing…',
         unknown: 'Activity unconfirmed', ended_with_runs: 'Working', paused_review_finishing: 'Paused',
         unconfirmed_run: 'Activity unconfirmed', paused_unattributed: 'Paused', pausing_with_queued_helper: 'Pausing…',
         two_works_one_pausing: 'Working', working_with_review: 'Working', paused_stop_unknown: 'Paused',
@@ -563,6 +564,8 @@ test('rows: their word, the line beside it, tone, mark and the owner\'s move fro
     assert.deepEqual(row('finalizing_failed'), { word: 'Failed', secondary: 'Finalizing…', tone: 'failed', mark: 'moving',
         ...quiet, outcome: 'error' });
     assert.deepEqual(markView(row('finalizing_failed')), { shape: 'dot', hue: 'failed' });
+    assert.deepEqual(row('finalizing_cut_off'), { word: 'Stopped', secondary: 'Finalizing…', tone: 'stopped', mark: 'moving',
+        ...quiet, outcome: 'cancelled' });
     assert.deepEqual(['word', 'tone', 'mark'].map((key) => row('unknown')[key]), ['Activity unconfirmed', 'unknown', 'ring']);
     assert.deepEqual([row('ended_with_runs').word, row('ended_with_runs').secondary], ['Working', '2 external runs still working']);
     assert.deepEqual([row('helper_after_parent').word, row('helper_after_parent').secondary], ['Working', '1 subagent still working']);

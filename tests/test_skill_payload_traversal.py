@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from ouroboros.delegate_capture_attempt import failure_retry
 from ouroboros.skill_loader import (
     _SKILL_DIR_CACHE_NAMES,
+    SkillPayloadUnreadable,
     _iter_payload_files,
     compute_content_hash,
 )
@@ -94,40 +96,53 @@ def test_payload_walk_preserves_file_symlinks_without_following_directory_symlin
     assert compute_content_hash(root_alias) == expected
 
 
-def test_included_directory_scan_errors_keep_the_runtime_glob_contract(subtests, tmp_path, monkeypatch):
+def test_a_folder_nobody_could_list_makes_the_release_unreadable_and_a_vanished_one_does_not(subtests, tmp_path,
+                                                                                              monkeypatch):
+    """A folder that could not be listed is no empty folder: the digest, and a review's pass with it, would cover only
+    what was seen. One that went away since its parent was listed has nothing to cover."""
     case_paths = case_folders(tmp_path)
-    for error_number in [
-getattr(errno, name) for name in ("EIO", "EMFILE", "ENOENT", "ENOTDIR", "EACCES", "ESTALE")
-if hasattr(errno, name)
-]:
-        tmp_path = next(case_paths)
-        with subtests.test(error_number=error_number), monkeypatch.context() as monkeypatch:
-            root = tmp_path / "skill"
+    for name in ("EIO", "EMFILE", "EACCES", "ESTALE", "ENOENT", "ENOTDIR"):
+        if not hasattr(errno, name):
+            continue
+        root = next(case_paths) / "skill"
+        with subtests.test(error=name), monkeypatch.context() as patch:
             payload = {"SKILL.md": b"# Skill\n", "included/helper.py": b"VALUE = 1\n"}
             _write_files(root, payload)
             assert compute_content_hash(root) == _expected_hash(payload)
-            blocked = root / "included"
-            real_scandir = os.scandir
+            real_scandir, number = os.scandir, getattr(errno, name)
 
             def failing_scandir(path):
-                if Path(path) == blocked:
-                    raise OSError(error_number, os.strerror(error_number), str(path))
+                if Path(path) == root.resolve() / "included":
+                    raise OSError(number, os.strerror(number), str(path))
                 return real_scandir(path)
 
-            def outcome(iterator):
-                try:
-                    return "files", sorted(
-                        path.relative_to(root).as_posix() for path in iterator() if path.is_file()
-                    )
-                except OSError as exc:
-                    return "error", type(exc), exc.errno
+            patch.setattr(os, "scandir", failing_scandir)
+            if name in ("ENOENT", "ENOTDIR"):
+                assert [path.name for path in _iter_payload_files(root)] == ["SKILL.md"]
+            else:
+                for read in (_iter_payload_files, compute_content_hash):
+                    with pytest.raises(SkillPayloadUnreadable) as refused:
+                        read(root)
+                    assert refused.value.relpath == "included" and refused.value.err.errno == number
+                    assert failure_retry(refused.value) == ("changed_input" if name == "EACCES" else "transient")
+        assert compute_content_hash(root) == _expected_hash(payload)
 
-            with monkeypatch.context() as patch:
-                patch.setattr(os, "scandir", failing_scandir)
-                if accessor := getattr(root, "_accessor", None):
-                    patch.setattr(accessor, "scandir", failing_scandir)
-                # pathlib's error policy differs between supported Python runtimes.
-                # Preserve that policy without silently broadening the skipped surface.
-                expected = outcome(lambda: root.rglob("*"))
-                assert outcome(lambda: _iter_payload_files(root)) == expected
-            assert compute_content_hash(root) == _expected_hash(payload)
+
+def test_a_declared_entry_nobody_can_reach_breaks_its_own_skill_and_hides_no_other(tmp_path):
+    from ouroboros.skill_loader import discover_skills
+
+    drive_root = tmp_path / "drive"
+    for name in ("looped", "whole"):
+        folder = drive_root / "skills" / "external" / name
+        _write_files(folder, {"SKILL.md": f"---\nname: {name}\ndescription: Checks.\nversion: 0.1.0\ntype: script\n"
+                              "runtime: python3\nscripts:\n  - name: run.py\n    description: Runs.\n---\n".encode()})
+    _write_files(drive_root / "skills" / "external" / "whole", {"scripts/run.py": b"print(1)\n"})
+    loop = drive_root / "skills" / "external" / "looped" / "run.py"
+    try:
+        loop.symlink_to(loop)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    found = {skill.name: skill for skill in discover_skills(drive_root, repo_path="")}
+    assert set(found) == {"looped", "whole"}
+    assert found["whole"].content_hash and not found["whole"].load_error
+    assert found["looped"].content_hash == "" and "payload unreadable" in found["looped"].load_error

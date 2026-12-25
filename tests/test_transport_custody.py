@@ -48,7 +48,8 @@ def test_implicit_fallback_context_cannot_release_a_read_timeout(data_root):
 
 
 def test_explicit_transport_cause_still_proves_pre_dispatch(data_root):
-    from ouroboros.transport_custody import is_pre_dispatch_transport_failure
+    """``connect_phase_failure`` names the error that kept one request from leaving: its direct cause alone."""
+    from ouroboros.transport_custody import connect_phase_failure, is_pre_dispatch_transport_failure
 
     try:
         raise httpx.ConnectError("socket refused")
@@ -57,6 +58,10 @@ def test_explicit_transport_cause_still_proves_pre_dispatch(data_root):
             raise RuntimeError("provider connection wrapper") from cause
         except RuntimeError as wrapper:
             assert is_pre_dispatch_transport_failure(wrapper)
+            assert connect_phase_failure(wrapper) == "ConnectError" and not connect_phase_failure(cause)
+            outer = RuntimeError("a later leg")
+            outer.__cause__ = wrapper
+            assert is_pre_dispatch_transport_failure(outer) and not connect_phase_failure(outer)
 
 
 def test_requests_new_connection_error_proves_pre_dispatch(data_root):
@@ -129,27 +134,6 @@ def test_requests_proxy_error_without_connect_evidence_stays_untyped(data_root):
         urllib3.exceptions.MaxRetryError(None, "/messages", reason=proxy)
     )
     assert not is_pre_dispatch_transport_failure(wrapped)
-
-
-@pytest.mark.parametrize("url,expected", [
-    ("http://localhost:11434/v1", True),
-    ("http://127.0.0.2:11434/v1", True),  # the whole 127.0.0.0/8 range is this host
-    ("http://10.0.0.5:8000/v1", False),
-    ("http://example.com/v1", False),
-    ("http://localhost.example/v1", False),  # a name is loopback only when it IS localhost
-    ("https://openrouter.ai/api/v1", False),
-    ("https://api.anthropic.com/v1", False),
-    ("", False),
-    ("not a url", False),
-    # every inet_aton spelling the OS accepts for a local server, and a trailing-dot name
-    ("http://10.1:8000/v1", False),  # an inet_aton shorthand of a remote address stays remote
-    ("http://8.8.8.8/v1", False),
-    ("http://example.com./v1", False),
-])
-def test_is_loopback_base_url(url, expected):
-    from ouroboros.transport_custody import is_loopback_base_url
-
-    assert is_loopback_base_url(url) is expected
 
 
 def test_attempt_custody_event_fields_bind_ledger_and_cause():

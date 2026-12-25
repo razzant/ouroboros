@@ -292,7 +292,7 @@ def test_benchmark_exports_scrub_the_key_without_granting_it(tmp_path):
     assert _is_secret_env_key("AIMLAPI_API_KEY"), "an inherited key is stripped from the isolated env, never kept"
 
 
-# docs/architecture/07-configuration.md: a consistent standard bill prices the reply, a zero included; AI/ML
+# docs/architecture/07-saving.md: a consistent standard bill prices the reply, a zero included; AI/ML
 # API's own ``meta.usage.usd_spent`` counts only where that amount is absent or malformed, in an error body and in an
 # interrupted stream too, whose finish and later frames make one statement. The upstream it names is a separate fact.
 # All frames below are synthetic.
@@ -1197,7 +1197,7 @@ def test_another_route_never_reads_an_aimlapi_meta_claim():
 
 
 def test_the_context_estimate_drops_the_reasoning_text_this_route_never_sends():
-    """Requests and replies on this route drop ``reasoning_content``, as on Z.ai and Cloud.ru
+    """Requests and replies on this route drop ``reasoning_content``, as on Cloud.ru and for unstamped Z.ai turns
     (``llm_openai_compatible``), so the context estimate does not count it either."""
     from ouroboros.reasoning_artifacts import project_wire_reasoning
 

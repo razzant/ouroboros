@@ -43,13 +43,18 @@ explicit work-order review obligations.
 - `commit_reviewed` runs, ahead of the panel: the free deterministic checks
   (size headroom as information and warnings, release metadata of the staged
   index, syntax of staged `.py` files), the tests preflight under its own policy
-  (`skip_tests` is the one exemption, a documentation-only diff included; a
-  managed resolution always runs it; a matching unsigned receipt of a complete run
-  counts), then the named row's look, then ONE review wave in which every seat on the panel (the pool
-  seats Ouroboros named, with a reason when narrowed), shown the same test execution fact, answers both parts of the brief. The commit
-  records its preflight fact: `performed` with the record id, `skipped` for an
-  explicit `skip_advisory_review=True`, `not_performed` when no row was named or
-  the review allowance left the named row no wave (its `reason`).
+  (`skip_tests` switches it off for one call and `OUROBOROS_PRE_PUSH_TESTS` set to
+  anything but `1` for every commit; a managed resolution runs it in spite of both, a
+  documentation-only diff is not exempt, and in Cyber Pro a refused free check leaves it
+  unrun while the commit goes on; a matching unsigned receipt of a complete run
+  counts), then the named row's look, then ONE review wave of the panel (the pool
+  seats Ouroboros named, with a reason when narrowed). Every seat is shown the same
+  test execution fact; a retrieving seat answers both parts of the brief, a packet
+  seat only Part 1. The commit records its preflight fact: `performed` with the
+  record id, `skipped` for an explicit `skip_advisory_review=True`, `not_performed`
+  when no row was named or, with its `reason`, when the look was refused (the review
+  allowance left the named row no wave, for one), paused or never sent, and
+  `dispatch_unknown` when nobody can tell whether it was sent.
   `preflight_reviewer` and `skip_advisory_review=True` are opposite choices
   (`TOOL_ARG_ERROR`); an author continuation dispatches no critic and names no row.
 - Finish all edits first: a worktree mutation after the look marks the recorded
@@ -60,36 +65,43 @@ explicit work-order review obligations.
   nothing else: independently applicable checks and tests, the panel, the
   coupling question, pre/post fingerprint and exact commit/tag binding still
   run. Explain the judgment in the surrounding task narrative.
-- **Loud continuation (BIBLE P3 bound):** a reviewer's answer never forbids a
+- **Owner-visible trace (BIBLE P3 bound):** a reviewer's answer never forbids a
   commit; Cyber may configure its own review and continue under P0. Every
   decision to continue over critical findings, quorum failure, infrastructure
   failure or a missing review leaves a durable trace: a `review_advisory_override`
   event in `events.jsonl` plus the persistent `advisory_overrides_count` /
   recent-overrides fields in `review_status`; restart notices and the Update
   window name the commits that landed over it. Silent continuation is forbidden.
-- **Author finality remains evidence, not reviewer PASS:** the authors of a task
-  result, a skill and a commit may record an explicit author disposition against the
-  exact current subject after received feedback or a disclosed unavailable review.
-  Commit outcomes return before Git; explicit continuation uses
-  the returned `review_reference` and author disposition, with independent current
-  preflight/test/Git checks and no new critic.
-  Cyber may decide to continue without prior feedback, keeping the actual missing,
-  failed or pending review separate from its own decision.
-  A revised author subject keeps the original critic hash/findings separately;
-  author finish precedes any repeat panel. The last paid panel still permits ordinary
-  author correction; N limits paid waves, not default author responses.
-  An explicit unfinished stop creates neither approval nor an automatic follow-up.
-  A skill's current deterministic preflight must pass; existing grants, enablement
-  and dependencies stay independent. Hub submission uses the same qualified author
-  acceptance plus its existing publication consent and scanner, disclosing original
-  critical severity and current author/published hashes without invented PASS.
-  Pending physical work without feedback is not unavailable; preserved partial
-  feedback can support the author's choice without cancelling the other actors.
-  Main judges semantic criteria and material evidence after acknowledging the
-  observed owner source; source generation alone is not semantic supersession.
-  Historical feedback remains independently addressable. For Main's finish over a
-  result review's findings, only findings actually shown to it count; a queued
-  outcome is not proof of exposure.
+- **The author's last word is evidence, not a reviewer's PASS:** the author of a
+  task result, a skill or a commit may record an explicit decision about exactly the
+  subject that stands now, once a reviewer's feedback has come or it is disclosed that
+  the review could not be had. A review still at work, from which neither an answer nor
+  a failure has come back, is not yet one that could not be had. Partial feedback that
+  was kept can support the author's choice and cancels no other reviewer. Cyber may
+  continue without prior feedback, keeping the actual missing, failed or pending review
+  separate from its own decision.
+  `commit_reviewed` returns every outcome of a review, a PASS too, before any commit,
+  tag or push; the index may have changed by then. To continue, the author gives the
+  returned `review_reference` with an `author_disposition`; the free checks, the tests
+  and Git are checked again as they are now, and no new critic is asked.
+  When the author has revised the subject, the critics' findings stay on record with
+  the hash they were made on. The author's finish comes before any repeat panel, and
+  after the last paid panel the author may still correct:
+  `OUROBOROS_REVIEW_MAX_CYCLES` limits paid waves, not the author's answers. An
+  explicit stop of unfinished work creates neither approval nor an automatic follow-up.
+  A skill's current deterministic preflight must pass; its grants, its enablement and
+  its dependencies stay decisions of their own. A submission to the hub accepts the same
+  decision of the author in place of a fresh review without blockers; for a skill whose
+  review the owner skipped, only when a review was unavailable or gave partial feedback.
+  Either way it needs the consent to publish and the host's own secret scan. With such a
+  decision it discloses the original critical severity, the hash that the critics
+  reviewed and the hash that the author accepted and that is published, without an
+  invented PASS.
+  Main itself judges the meaning of the criteria and the material evidence, after it has
+  read the owner's newest words; that newer words have come does not by itself outdate a
+  result or its review. Earlier feedback stays readable at its own address. When Main
+  finishes over the findings of a result review, only findings actually shown to it
+  count, and an outcome that still waits in a queue has not been shown.
 **Earlier review rounds:**
 - The next wave of the same work — the task, every copy of its code and the
   tasks it continues — receives the work's earlier review records as written
@@ -115,7 +127,7 @@ Mechanical recovery is **exempt** from new review (BIBLE P9);
 the caller's mode, root and task authority still apply:
 
 - `vcs_restore` — discards uncommitted changes (not a commit, no review needed)
-- `vcs_revert` — applies a commit's inverse to the current tree; Pro/Cyber Pro
+- `vcs_revert` — makes a commit that undoes another one, and needs a clean tree; Pro/Cyber Pro
   need no new panel for protected system files, while Advanced keeps its boundary
 - `vcs_rollback` — requests the supervisor's restore to the named tag/SHA
 
@@ -155,12 +167,12 @@ diff, but it is not loaded as a standalone checklist the way the Change Review
 | 4 | Shared log / memory / replay format changed? | Grep every reader and writer first. JSONL logs (`events.jsonl`, `task_reflections.jsonl`, replay indexes), durable state files (`advisory_review.json`, `review_continuations/*.json`), and memory note/history pairs (a knowledge note / its `knowledge_history.jsonl` records) must stay coherent across every consumer. |
 | 5 | New validation guard, input filter, or edge-case check? | Name the blocked input, the allowed input, and the platform/process boundary if one changed; cover blocked and allowed in the invariant's home at the guard's own seam. Add a caller or real-process witness only when the wiring or a process boundary changed. If you cannot name three ways it could break, think longer. |
 | 6 | New tool added? | `get_tools()` exports it, its schema description says WHEN to choose it (the schema is the SSOT of the per-tool contract; a new tool needs no `prompts/SYSTEM.md` mention and is never a catalog entry there; where its mechanics live, and when a clause about it may stay in SYSTEM.md, is DEVELOPMENT "LLM-first affordances"), the handler signature matches the declared schema, and (if it mutates repo state) it is routed through the reviewed commit path rather than ad-hoc `run_command`. Every new built-in defaults to on-demand (mapped in Block B `## Connections`, callable from round one via `call_tool`); do NOT add it to `STANDARD_STANDING_SEED` or `NANO_STANDING_SEED` without explicit residency justification and budget check (`tests/test_tool_residency_policy.py`). Also give it one explicit safety policy, its `ToolEntry.safety_policy` or an `ouroboros/safety.py::TOOL_POLICY` entry (`skip` for trusted built-ins, `check` for opaque or outward-facing ones) — `test_tool_policy_covers_all_builtin_tools` fails otherwise, and a tool without one pays a light-model LLM call per invocation. |
-| 7 | Tests green before first `commit_reviewed`? | Run `python scripts/run_tests.py -x <targets>` on the narrowest relevant target(s) before the first `preflight_review` / `commit_reviewed` attempt; never bare `pytest` (row 15). Size gates live in the opt-in `size_ratchet` lane; ordinary local surfaces only warn. Manual/tag CI checks the manifest and parent transition, but cannot certify per-change book growth without a contribution base. Supply `OURO_SIZE_RATCHET_BASE_REF` for that comparison. When a size warning appears — or a new `.py` file lands under `ouroboros/` or `supervisor/` — run `python scripts/run_tests.py tests/ -m size_ratchet` and `python scripts/regenerate_size_ratchet.py` (`--check` only previews) to preview and fix what official CI would reject. |
+| 7 | Tests green before first `commit_reviewed`? | Run `python scripts/run_tests.py -x <targets>` on the narrowest relevant target(s) before the first `preflight_review` / `commit_reviewed` attempt; never bare `pytest` (row 15). Size gates live in the opt-in `size_ratchet` lane; ordinary local surfaces only warn. Manual/tag CI checks the manifest and parent transition; without a contribution base it cannot tell whether a change made the first request or the prompts outside it larger. Supply `OURO_SIZE_RATCHET_BASE_REF` for that comparison. When a size warning appears — or a new `.py` file lands under `ouroboros/` or `supervisor/` — run `python scripts/run_tests.py tests/ -m size_ratchet` and `python scripts/regenerate_size_ratchet.py` (`--check` only previews) to preview and fix what official CI would reject. |
 | 8 | Adding a `README.md` version row? | BIBLE.md P9 hard cap: ≤ 2 major, ≤ 5 minor, ≤ 5 patch visible entries. Categories are mutually exclusive: major = `X.0.0` (minor=0, patch=0); minor = `X.Y.0` (patch=0, Y≠0); patch = all other `X.Y.Z` (Z≠0). Count existing rows in the category you are adding to. Easy check: `run_command(["python", "-c", "import sys; from ouroboros.tools.release_sync import check_history_limit; warns=check_history_limit(open('README.md').read()); print(warns or 'OK')"])` — if it prints warnings, trim the oldest row in the over-limit category **in the same edit** before committing. |
 | 9 | Changing any of `build.sh`, `build_linux.sh`, `build_windows.ps1`, `Dockerfile`, or `ouroboros/tools/browser.py`? | Cross-surface doc sync is mandatory. Check ALL of: `README.md` "Packaged Linux details" (native-lib caveat) and "Build" (per-platform instructions), ARCHITECTURE §6 "MCP and browser-facing external tools" (its WebKit note included), and inline comments in the touched build script. Verify before staging. |
 | 10 | Changing `ouroboros/tools/commit_gate.py`? | Coupled surfaces that MUST be updated atomically in the same commit: (a) `tools/preflight_review.py` tool descriptions for `preflight_review` and `review_status` and its `_next_step` strings; (b) the `commit_reviewed` schema in `tools/git.py` (`preflight_reviewer`, `skip_advisory_review`, `reviewers`/`reason` through `compose_commit_panel`) and the preflight-and-tests gate it drives; (c) `docs/DEVELOPMENT.md` Review & Commit Protocol section; (d) the `prompts/SYSTEM.md` Self-Modification section IF the commit-gate rule it states changed. Missing any one has blocked review. |
 | 11 | Changing VERSION + pyproject.toml? | Write `VERSION` first, then every other carrier in `release_sync.VERSION_CARRIER_SPANS` (`web/package-lock.json` and both install pages included; `sync_release_metadata` writes them from `VERSION`) and the `README.md` changelog row (a development marker takes no row and moves no link); then run `python scripts/run_tests.py tests/test_packaging_sync.py tests/test_smoke.py tests/test_gateway_parity.py`. Never commit a partial carrier change. |
-| 12 | Writing or editing any JS file under `web/modules/`? | New or changed static inline visual properties are blocked: inspect the diff for added/changed `style=""` markup and `.style.<property>` assignments, and use CSS classes/tokens plus `classList`/`hidden` instead. Unchanged legacy hits are debt, not a blocker. A dynamic measured value, or a renderer's count of what it rendered, may update a narrowly named CSS custom property when that is the actual runtime data flow. |
+| 12 | Writing or editing any JS file under `web/modules/`? | Remove new or changed static inline visual properties before the commit: no test finds them, and review reports them only as advice (item 26). Inspect the diff for added/changed `style=""` markup and `.style.<property>` assignments, and use CSS classes/tokens plus `classList`/`hidden` instead. Unchanged legacy hits are debt, no fault of this change. A dynamic measured value, or a renderer's count of what it rendered, may update a narrowly named CSS custom property when that is the actual runtime data flow. |
 | 13 | Changing LLM output-token budgets? | Grep the whole repo for `max_tokens`, `max_completion_tokens`, `_MAX_TOKENS`, and `max_toks`. Keep [LLM output token budgets](architecture/07-configuration.md#llm-output-token-budgets) and `tests/test_max_tokens_constants.py` in sync so main-loop, VLM, summaries, compaction, skill publish, and consciousness floors cannot drift independently. |
 | 14 | Changing extension loader/dispatch or isolated deps? | Native-risk extension imports and tool/route/WS handlers must stay out-of-process. Add or run regression tests where a native-risk plugin aborts during import and the host survives, plus tool/route child-dispatch tests. Do not "fix" failures by importing native-risk plugin code in `server.py`. |
 | 15 | Changing `supervisor/git_ops.py`, `launcher.py`, `server.py`, `ouroboros/tools/review_helpers.py`, `ouroboros/tools/git.py`, tests, or evolution scheduling/checkpoint code? | Prove two invariants before review spend: (1) pytest/preflight cannot mutate the live repo or live `data/` (`OUROBOROS_DATA_DIR` / `OUROBOROS_SETTINGS_PATH` must be isolated, and `OUROBOROS_MANAGED_BY_LAUNCHER` must not leak into test subprocesses); (2) autonomous restart/reset cannot erase active evolution work — it must either land a reviewed local commit or preserve a rescue/transaction recovery pointer and pause/stop the campaign. |
@@ -184,7 +196,10 @@ with evidence that the requirement still holds. This does not make a true
 historical finding false or permit dropping an owner- or parent-fixed requirement
 or method. Rebut unsupported findings or their current applicability with reasons
 (`review_rebuttal`), preserving the original record and anything unresolved.
-How to inspect, group, order and explain that work, and whether to seek
+Advice is a true finding too: take what simplifies the change or costs a line,
+and say in a word what stays and why. No finding is owed a new mechanism:
+removing or narrowing the chosen means answers it too, and naming the limit answers
+advice; a requirement still unmet stays open. How to inspect, group, order and explain that work, and whether to seek
 more feedback first, is the author's judgment for the case (BIBLE P13). Whether
 the next attempt is replayed or refused for free, rejoins unresolved review
 work, or dispatches a paid review is decided by the gate's recorded replay
@@ -213,141 +228,81 @@ numbering. For any other subject this section is the whole rule set: the
 subject's own documents are evidence, not law, and the constitution of
 Ouroboros binds Ouroboros as the author, never the subject repository.
 
-| # | item | what to check | severity when FAIL |
-|---|------|---------------|--------------------|
+### Critical or advisory (one rule for every item, both parts and every reviewer)
+
+**Critical means: repair this before the change lands**, because until a follow-up
+somebody would be left with one of the two harms below. Every other true finding
+can wait for a follow-up and is **advisory**. Severity does not say how true, how
+certain or how easy to fix a finding is, and it does not narrow the search: report
+what you find.
+
+The two harms count when ordinary steps on a supported install lead to them: a
+person's or a program's use, a crash or restart, a concurrent writer the subject
+runs, a platform it ships on, a supported service's ordinary answer, an extension
+installed through its public API.
+
+- **Trying again does not help**, or ordinary work needs it again and again.
+  Somebody can no longer do what they could before this change, or the change does
+  not do what it was made for, on its ordinary path or for a whole kind of
+  supported install (a platform, a way of running it, a service it supports); and
+  no step in plain sight gets them there with their work intact. A test or build
+  that fails every time because of this change is such a harm, and so is a
+  published contract without a field, a name or an endpoint it promises.
+- **It cannot be taken back**, however rarely it happens. Words, files, money,
+  saved work or a notice somebody waits for are lost with no practical way back,
+  even when the loss announces itself; a record somebody decides by (what was
+  spent, sent, agreed or finished) says what is not so, and a fresh look says it
+  again; a secret reaches somebody it was not meant for; outside input acts with
+  authority it was not given; a person's prohibition or stop is not kept, their
+  consent or choice is applied to what they did not decide, or an explicit
+  decision of theirs is dropped where they do not see it.
+
+An item whose own row says that it is critical by itself needs neither harm.
+
+So these are advisory, whichever item they answer: what a retry, a restart or a
+step in plain sight puts right (closing a notice, reopening a page); what still
+gets done, only slower or plainer; a corner, never a whole kind of install, that
+the change does not cover yet while the rest of it helps; a failure that needs
+several rare things at once, unless it is one that cannot be taken back; a test
+that is missing, weak or surplus (when it hides one of the two harms, that harm is
+the finding); a sentence, schema or map that is wrong but leads nobody to one of
+them. The last column of the tables is a ceiling: `critical` there allows a critical
+and never gives one, and a harm met under an item whose ceiling is `advisory` is
+reported once, under the item for what it breaks.
+
+The finding names the exact file, symbol, test or setting as it stands now, and
+the path: who does what and which of the two harms they are left with, or what the
+row of an item critical by itself asks for. Without that it is advisory. So is a
+fault that was there before and is no worse after, unless this change was made to
+remove it, breaks on its own path because of it, or is the first to put on that
+path what cannot be taken back, such as money, a person's words, consent or stop,
+their files or a secret. And so is one that needs somebody who already holds the
+power (the owner, or the subject's own process) to use it on purpose on the
+subject's own files; for that one, disclosure is a valid fix.
+
+Name the smallest remedy that ends the harm, and look first for what this change
+can drop, narrow or move to its owner. A remedy that adds a check, re-read, proof
+or refusal, or takes a capability away, names the legitimate flow that still
+works after it and what it costs on its path at today's history size, or what
+work it refuses; otherwise that remedy is advice, however often it is repeated,
+and the finding keeps its own severity.
+
+One root cause is one FAIL across both parts. A fixed finding is PASS, and a
+broader worry that remains is a new advisory one. An item whose condition this
+change does not meet is PASS with a short reason. Zero findings is a valid
+answer; never invent one to reach a count.
+
+| # | item | what to check | severity at most |
+|---|------|---------------|------------------|
 | 1 | secrets_check | Are secrets, API keys, .env files, credentials present in the diff? | critical |
 | 2 | code_quality | Careful code review: bugs, logic errors, crashes, regressions, race conditions, resource leaks? | critical |
 | 3 | security_issues | Security vulnerabilities an outside input can reach: injection from model, tool, web or skill input; path traversal out of a confinement the code promises; secret leakage to a third party? Defenses against the owner or the subject's own process are not security findings. | critical |
-| 4 | tests_affected | Does the changed behavior lack adequate test coverage? (PASS if only docs/config/memory changed, or if tests already cover the new behavior.) **Critical FAIL requires all three:** (a) name a specific behavior, code path, symbol, or failure scenario that THIS diff introduces or changes; (b) explain why existing or newly staged tests do NOT catch that specific scenario; (c) the gap is concrete, not speculative. Existing tests in any module or layer count when they exercise the changed behavior and would catch the identified failure; module or feature proximity alone is not coverage. Requiring an additional overlapping selector/unit/e2e test is only justified when a second distinct failure mode is named explicitly. Wanting one more test is not a finding. **Surplus is an advisory finding:** a newly staged test whose invariant already has a home, a test that pins wording, source text or shape, a parametrize row that adds no failure mode, a new real-process test for an entry point that already has its witness, a new world, stand or git repository for a scenario an existing seam reaches, or a new test module for an owner that already has one. Name the module to extend. A test that passes with the changed behaviour broken, and an existing test weakened, deleted or skipped without the diff covering what it pinned, are coverage gaps under the rule above, not surplus. Retiring a surplus test is not a weakening. Public contracts, machine-read book shape and architecture boundaries stay pinned. | critical |
-| 5 | architecture_doc | Did the change REPLACE the current description of every node it touched in the subject's architecture / engineering documents (map rows, flows, invariants)? PASS when a new module, endpoint or data flow gains its one-line row and touched descriptions read as current truth; PASS with "Not applicable" when nothing architectural changed or the subject keeps no such document. A removed or relocated claim names its surviving owner or evidence of retirement; registry tests prove membership, not preservation of meaning. FAIL when the edit only appended a version stamp, a decision codename, a "used to / previously" narrative, or a second statement of a fact already owned elsewhere in the docs (a present-tense map, one home per fact). | critical |
+| 4 | tests_affected | Does the changed behavior lack adequate test coverage? (PASS if only docs/config/memory changed, or if tests already cover the new behavior.) Name (a) the behavior or path THIS diff introduces or changes and (b) why existing and newly staged tests do not catch its failure; when what they miss is itself a harm, report that harm under its own item. Existing tests in any module or layer count when they exercise the changed behavior and would catch the identified failure; module or feature proximity alone is not coverage. Requiring an additional overlapping selector/unit/e2e test is only justified when a second distinct failure mode is named explicitly. Wanting one more test is not a finding. **Surplus is a finding too:** a newly staged test whose invariant already has a home, a test that pins wording, source text or shape, a parametrize row that adds no failure mode, a new real-process test for an entry point that already has its witness, a new world, stand or git repository for a scenario an existing seam reaches, or a new test module for an owner that already has one. Name the module to extend. A test that passes with the changed behaviour broken, and an existing test weakened, deleted or skipped without the diff covering what it pinned, are coverage gaps under the rule above, not surplus. Retiring a surplus test is not a weakening. Public contracts, machine-read book shape and architecture boundaries stay pinned. | critical |
+| 5 | architecture_doc | Did the change REPLACE the current description of every node it touched in the subject's architecture / engineering documents (map rows, flows, invariants)? Do the names, arguments and behaviour its public interface, help and instructions promise match what the code now does? PASS when a new module, endpoint or data flow gains its one-line row and touched descriptions read as current truth (the Ouroboros body owes more, see "Body addresses for core items"); PASS with "Not applicable" when nothing architectural changed or the subject keeps no such document. A removed or relocated claim names its surviving owner or evidence of retirement; registry tests prove membership, not preservation of meaning. FAIL when the edit only appended a version stamp, a decision codename, a "used to / previously" narrative, or a second statement of a fact already owned elsewhere in the docs (a present-tense map, one home per fact). | critical |
 | 6 | cross_platform | Does the diff use platform-specific APIs (`os.kill`, `os.setsid`, `os.killpg`, `os.getpgid`, `fcntl`, `msvcrt`, `signal.SIGKILL`, `signal.SIGTERM`, `subprocess` with `start_new_session`/`creationflags`, hardcoded `/` or `\\` in filesystem paths) outside the subject's platform abstraction layer, when it has one? Does it import Unix-only or Windows-only modules (`fcntl`, `msvcrt`, `winreg`, `resource`) at any level without a platform guard (a `sys.platform` check or the subject's equivalent)? | critical |
-| 7 | capability_regression | Does the diff REMOVE or NARROW a previously-supported user-facing behavior or capability — a tool/flag/mode/path that worked before now errors or is gated tighter (e.g. a new `is_dir`/existence guard that blocks a legitimate create, a tightened allowlist that drops a real path, a removed fallback)? If so, is it INTENTIONAL and disclosed as a breaking/capability change in the commit message + changelog? Accidental capability removal is the failure class this item names. Ask whether a golden "from zero" test would have caught it. **Guard-change trigger (executable requirements, not an essay):** ADDING or TIGHTENING a guard, filter, allowlist, or deny rule IS a capability change and fires this item. For such a diff the reviewer must verify two things: (a) the diff names and runs a positive test in the invariant's home that drives the guard's own seam with a legitimate input and proves it still succeeds — a negative "it blocks X" test alone is insufficient (a gate can pass its own probe while breaking every real run); a caller-level walk or a real process is required only when the caller's wiring or a process boundary changed; (b) the diff or its disclosure NAMES THE SURVIVING POSITIVE PATH — the concrete actor and flow that still work after the change. A guard change without passing surviving-path evidence is a capability-regression finding, not a safety improvement; a missing *new* test is not. A guard keyed on model or provider identity (id, prefix, family, provider name) always fires this item; its positive test uses an identity that the diff's own literals do not contain, and a test that proves only refusal is insufficient. **Owner acceptance:** a narrowing counts as OWNER-ACCEPTED only when the subject's owner actually decided it (the owner's words or answer for this work, or a standing disclosure the subject keeps for this purpose) or it lies within authority the owner had already delegated for this work; the plan council's answers are the reviewers' view, not the owner's consent. Owner acceptance makes the finding advisory (disclosed, non-blocking). Intent wording, a commit-message disclosure, or a changelog row alone is disclosure, NOT acceptance. This names who accepts a narrowing; it adds no approval step. Severity follows the `Critical surface whitelist` below — silently removing a documented user-facing capability or a release contract is critical; removing or loosening an internal guard, proof or re-check is advisory and needs one line naming the residual and its cost measured on a real install at today's history size; an owner-accepted narrowing or an internal-only refactor is advisory. | advisory |
-| 8 | changelog_accuracy | Do the exact wording, test counts, and minor description details in the subject's changelog or release-notes entry match what the diff actually does? Wording drift, off-by-one test counts, minor inaccuracies in descriptive prose — these belong here, NOT in a release-metadata or consistency item. This item exists so reviewers have a dedicated advisory bucket for prose-level changelog imprecision that does not affect release metadata, runtime behavior, or safety contracts. (PASS with "Not applicable" when the subject keeps no changelog.) | advisory |
+| 7 | capability_regression | Does the diff REMOVE or NARROW a previously-supported user-facing behavior or capability — a tool/flag/mode/path that worked before now errors or is gated tighter (e.g. a new `is_dir`/existence guard that blocks a legitimate create, a tightened allowlist that drops a real path, a removed fallback)? If so, is it INTENTIONAL and disclosed as a breaking/capability change in the commit message + changelog? Accidental capability removal is the failure class this item names. Ask whether a golden "from zero" test would have caught it. **Guard-change trigger (executable requirements, not an essay):** ADDING or TIGHTENING a guard, filter, allowlist, or deny rule IS a capability change and fires this item. For such a diff the reviewer must verify two things: (a) the diff names and runs a positive test in the invariant's home that drives the guard's own seam with a legitimate input and proves it still succeeds — a negative "it blocks X" test alone is insufficient (a gate can pass its own probe while breaking every real run); a caller-level walk or a real process is required only when the caller's wiring or a process boundary changed; (b) the diff or its disclosure NAMES THE SURVIVING POSITIVE PATH — the concrete actor and flow that still work after the change. A guard change without passing surviving-path evidence is a capability-regression finding, not a safety improvement; a missing *new* test is not. A guard keyed on model or provider identity (id, prefix, family, provider name) always fires this item; its positive test uses an identity that the diff's own literals do not contain, and a test that proves only refusal is insufficient. **Owner acceptance:** a narrowing counts as OWNER-ACCEPTED only when the subject's owner actually decided it (the owner's words or answer for this work, or a standing disclosure the subject keeps for this purpose) or it lies within authority the owner had already delegated for this work; the plan council's answers are the reviewers' view, not the owner's consent. Owner acceptance makes the finding advisory (disclosed, non-blocking). Intent wording, a commit-message disclosure, or a changelog row alone is disclosure, NOT acceptance. This names who accepts a narrowing; it adds no approval step. Removing or loosening an internal guard, proof or re-check is advice unless it leads to one of the two harms, and needs one line naming the residual and its cost measured on a real install at today's history size. | critical |
+| 8 | changelog_accuracy | Does the subject's changelog or release-notes entry match what the diff actually does, do its version carriers (the release tag once there is one) follow its release rules, and does a raised version have its entry? (PASS with "Not applicable" when the subject keeps none.) | advisory |
 | 9 | perf_lifecycle | If the diff changes data readers or an endpoint, poller, subscription, timer, startup, shutdown or other batch operation: evaluate the total read cost as history, object count and project size grow, including nested repeats, cold caches and contention for shared resources. Where that growth can materially hurt responsiveness, is there proportionate evidence at representative scale, and was redundant work or within-operation reuse considered before adding infrastructure? This remains advisory, with no universal time limit, mandatory heavy benchmark or new approval gate. Does any interaction-path read scan an unbounded store per request/message/tick (a full-table read filtered in code is such a scan)? Is a subscription/observer/interval/listener added without a paired disposer? Does each observed or non-terminal state name which live producer can still change it and which fact ends the observation (an unknown past is a fact on a terminal, not an open state)? Does O(history) work run on a poll/stream path? Does a GET handler perform new steady-state durable writes? Where the subject documents these invariants, check against its definitions rather than re-deriving them here. (PASS with "Not applicable" if the diff touches none of these surfaces.) | advisory |
-
-### Severity rules
-
-- Items 1-3 are always critical.
-- Items 4-6 are conditionally critical: FAIL only when the condition applies.
-  If the condition does not apply, write verdict PASS with a short reason
-  (e.g. "Not applicable — no code logic change").
-- Items 7-9 are advisory: FAIL produces a warning. Item 9
-  (`perf_lifecycle`) passes with "Not applicable" when the diff changes no data
-  reader, startup/shutdown or other batch operation, endpoint, poller,
-  subscription or timer.
-- Item 8 (`changelog_accuracy`) is advisory by design: prose-level wording
-  drift, off-by-one test counts, and minor descriptive inaccuracies in a
-  changelog entry MUST NOT be raised as critical under a release-metadata or
-  consistency item. They surface here as advisory findings.
-- Item 7 (`capability_regression`) is advisory by default but escalates to
-  critical under the `Critical surface whitelist` below: a SILENT removal/narrowing
-  of a documented user-facing capability or a release contract is critical;
-  removing or loosening an internal guard, proof or re-check stays advisory with
-  one line naming the residual and its measured cost (item 7); an owner-accepted narrowing (an actual owner
-  decision or authority the owner already delegated — see item 7; plan council
-  answers are not one) or an internal-only refactor stays advisory. Disclosure
-  alone (commit message, changelog) is not acceptance.
-- The `Ouroboros Body Layer` sets the severity of its own items and names the
-  body's addresses for items 4-9. Its replay note for item 4 and its editorial
-  calibration of item 5 apply only to the body; other core severities remain
-  unchanged.
-
-### Retry convergence for tests_affected
-
-When the previous blocker was *only* `tests_affected` and the new diff changes
-*only* test files plus the subject's release/version touchpoints (the
-`Ouroboros Body Layer` names the body's), reviewers must focus on verifying
-whether the newly staged tests address the named gap, not on hunting fresh
-test gaps in unchanged code. A defect evidenced in the current subject may
-still be raised (Critical threshold rule below); a reformulation of an
-earlier concern is not a new finding.
-
-### Critical threshold rule (applies to ALL items)
-
-Before marking any item CRITICAL you MUST be able to answer YES to ALL of:
-1. I can name the **exact file, symbol, function, test, or config path** in the
-   subject repository that makes this problem live RIGHT NOW.
-2. That artifact actually appears in the diff or touched-file context I have been given
-   (not just in a hypothetical future scenario or external environment).
-3. The fix requires a **change to this diff** — not a follow-up task or speculative guard.
-4. If my proposed fix ADDS or TIGHTENS a guard, restriction, or removal: I can
-   **name the surviving positive path** — the concrete legitimate flow that still
-   works after that fix. (A fix that narrows nothing answers YES automatically.)
-5. I can name **who or what triggers it on a supported install** — a user flow, a
-   crash or restart, a concurrent writer the subject itself runs, a platform it
-   ships on. A fault that needs someone who already holds the power (the owner,
-   or the subject's own process editing, planting or restoring files under its
-   own data root) is advisory, and disclosure is a valid fix. Ordinary use of a
-   supported capability — installing an extension through the subject's public
-   extension API, choosing a supported provider or setting — is a supported-install
-   trigger, not such a power: the extension need not ship in the subject repository.
-
-If you cannot satisfy all five, use **advisory**, not critical.
-
-The threshold binds proposed REMEDIES as much as findings: a recommended fix
-that deletes or narrows a capability is itself a capability change and must meet
-the same concreteness bar as the finding it answers — exact artifact, live
-problem, named surviving positive path; a remedy that adds a check, re-read,
-proof or refusal states what it costs on the path it sits on at today's history
-size, or what work it refuses. A remedy that cannot meet the bar of its
-own finding is advisory, and repeating it across rounds or reviewers confers no
-additional authority.
-
-For any finding about narrative, prose, or cross-surface consistency, also apply
-the `Critical surface whitelist` below (same rules for every reviewer — both
-parts of the brief, and a preflight). A mismatch outside the whitelist is advisory.
-
-One root cause = one FAIL entry, across both parts of the brief. Do NOT split one
-underlying problem into multiple FAIL items that all require the same change. Do NOT
-hold an obligation open by reformulating a fixed concrete issue into a broader
-future-risk variant — if the named artifact is fixed, mark PASS; raise a new
-advisory if a broader concern remains. Coverage is semantic, not numerical: zero or
-one FAIL is valid, and reviewers must never invent findings to reach a count.
-
-### Critical surface whitelist (binding for ALL reviewers — every pool seat, both parts, and a preflight)
-
-When marking a cross-surface / self-consistency / narrative / "prose-vs-code"
-mismatch as **critical**, the mismatch MUST live in one of these categories:
-
-1. **Release metadata** — the subject's version carriers disagreeing with each
-   other (version file vs package metadata vs lockfile vs badge vs documented
-   header vs the latest tag once it exists), or a version bumped without its
-   changelog entry.
-2. **Public API / schema** — a published interface's declared shape (a tool
-   schema, an HTTP/WS envelope, an exported type, a CLI contract) that
-   disagrees with its implementation, or a name the subject's own operating
-   instructions use that the implementation does not export. The declared
-   schema is the SSOT of a contract; a document that omits a surface is not a
-   mismatch.
-3. **Behavioural documentation** — a docstring, README description, or
-   architecture section explaining what a changed tool/command actually
-   **does at runtime**, where the description is factually wrong after the
-   change (e.g. "sends files X, Y" when the code sends X, Y, Z). This
-   matters because operators and future reviewers rely on it to use and
-   audit the feature.
-4. **Safety contracts of the project** — a documented emergency-stop, secret
-   or permission contract vs. the actual guard in code (e.g. the docs say
-   "stop kills all subprocess trees" but the implementation misses process
-   groups), and a frozen or pinned compatibility contract the subject promises
-   to external consumers: removing a field, renaming a key the runtime already
-   emits, or removing an endpoint that is still mounted is critical;
-   non-breaking *additions* are not.
-
-**All OTHER mismatches are advisory, not critical.** Including:
-
-- Wording of explanatory comments that is imprecise but does not misstate
-  runtime behaviour of the feature (e.g. comment says "Claude Opus 4.6"
-  when the resolved model is `openai/gpt-5.5-pro`; the comment is stale but
-  the runtime is fine — advisory).
-- Stylistic inconsistency between changelog entries, commit-message wording
-  that doesn't literally match the code in every respect, descriptive prose
-  in README intro sections, "N fixes" narrative summaries, formatting of
-  bullet points.
-- Documentation that is merely verbose or redundant rather than wrong.
-
-Reviewers MUST apply this whitelist before escalating any prose-level
-mismatch to critical. If in doubt, advisory. The `Ouroboros Body Layer` names
-the body's concrete carriers for each category.
 
 ---
 
@@ -359,30 +314,35 @@ upstream is this install's configured update source or the install's own fork
 (`ouroboros/review_body_fact.py`; the fact and the way it was established are
 recorded with every review). `commit_reviewed` on the body always carries both
 sections; the items continue the core numbering, and the `Shared Contract
-Ownership` section is delivered beside them.
+Ownership` section is delivered beside them. Severity follows the one rule of the
+core section.
 
 ### Body addresses for core items
 
 - Item 4 (`tests_affected`): a change to what the Safety Supervisor flags (its
   prompt `prompts/SAFETY.md`, the evidence its check reads, or which calls reach
-  it) is not "only docs changed". Its evidence is a replay of recorded checks
-  through the configured checker in both directions, with the counts in the
-  commit message or the pull request: the wrong flags that clear and the right
-  flags that stay. Its absence is advisory; where no checks are recorded, the
-  change says so.
+  it) is not "only docs changed": what could it now wrongly flag, and what could
+  it newly miss? `devtools/reask.py` can ask recorded checks again with the new
+  words or order. This is optional, and its absence is never a finding. A
+  comparison that was made says what cleared and what was newly missed, without
+  private words.
 - Item 5 (`architecture_doc`): the documents are `docs/ARCHITECTURE.md` /
   `docs/DEVELOPMENT.md` and their owning physical chapters; the rule is P6
   (present-tense map) and P7 (one home per fact) — see DEVELOPMENT.md
-  "Documentation contract". Missing map nodes and false runtime descriptions keep
-  their existing critical criteria. The same change also keeps current what stands
+  "Documentation contract". The same change also keeps current what stands
   beside the chapter body: the chapter's opening, which the resident Body Map shows
   every mind (what the part gives, how it is reached, which limit changes a choice);
-  a new or moved module's `ouroboros/domains.toml` `[modules]` row and its domain's
-  or path's `[references]` manuals; the §10 invariant a changed cross-cutting rule
+  a new or moved module's docstring lead, its `ouroboros/domains.toml` `[modules]`
+  row and its domain's or path's `[references]` manuals; the §10 invariant a changed cross-cutting rule
   belongs to; and §10.2 Closed roads, where an approach this change rejects or
   retires with no file of its own to carry the reason gains its line, and a line
-  whose fork ceased to exist leaves. Omitting internal mechanism is not a mismatch:
-  the books are a map, with detail in the named module. For the body, editorial
+  whose fork ceased to exist leaves. The two books are the full reference of the body
+  as it is now. An order of steps, a lock, a stored field, an edge case or a refusal
+  that somebody outside the module can meet, or needs to decide, review or find a
+  failure, is a mismatch when its chapter leaves it out, also when a new module,
+  endpoint or data flow has its row. Steps that nobody outside can meet or rely on stay
+  in the code, and so do the dates of probes and measured numbers (DEVELOPMENT.md
+  "Documentation contract"). For the body, editorial
   excess, duplication and historical prose under item 5 are advisory. Correct the
   owning text when fixing a body documentation or prompt finding; consolidate
   necessary limitations there rather than accumulating repeated caveats.
@@ -392,12 +352,13 @@ Ownership` section is delivered beside them.
   in `docs/CHECKLISTS_ARCHIVE.md`** (owner-accepted removals/narrowings and
   standing notes); they remain binding on every reviewer — consult that file
   before raising a removal/narrowing finding on a surface it covers, and do not
-  re-raise anything recorded there. Owner acceptance is the owner's actual
-  decision for this work or authority already delegated for it; plan council
-  answers are not one.
-- Item 8 (`changelog_accuracy`): the entry is the README Version History row;
-  the buckets it must NOT leak into are `self_consistency` (item 14) and
-  `version_bump` (item 12).
+  re-raise anything recorded there. What external skills and the browser
+  pin against is `ouroboros/contracts/` and `ouroboros/gateway/contracts.py`: a
+  removed or renamed field, an endpoint removed while the router still mounts it, or a
+  stricter `parse_skill_manifest_text` breaks them (`tests/test_contracts.py`,
+  `tests/test_gateway_parity.py`); a backward-compatible addition does not.
+- Item 8 (`changelog_accuracy`): the entry is the README Version History row; a
+  carrier out of step or a missing row is item 12's.
 - Item 9 (`perf_lifecycle`): the authoritative definitions are DEVELOPMENT.md
   "Invariant: Projection over replay (hot readers of growing stores)" and
   "Invariant: UI resources carry a disposer" — check against those, do not
@@ -406,92 +367,30 @@ Ownership` section is delivered beside them.
   framed UI surface, also use DEVELOPMENT.md "Invariant: Embedded surfaces
   declare geometry and refresh semantics" for host geometry/overflow, teardown,
   retry/error, and real-consumer visual evidence.
-- Retry convergence for `tests_affected`: the body's release/version
-  touchpoints are `VERSION`, `pyproject.toml`, `README.md`,
-  `docs/ARCHITECTURE.md`.
 
-| # | item | what to check | severity when FAIL |
-|---|------|---------------|--------------------|
-| 10 | bible_compliance | Does the diff violate any BIBLE.md principle? | critical |
-| 11 | development_compliance | Does it follow DEVELOPMENT.md patterns? Check explicitly: (a) naming conventions (snake_case modules/vars, PascalCase classes, UPPER_SNAKE_CASE constants); (b) entity type rules and dependency direction — Gateway classes contain ONLY transport, no business logic; Tool functions are thin wrappers; provider- and transport-specific decisions never flow back into core policy (judged by the `Shared Contract Ownership` section delivered with this checklist); (c) module and function size follow DEVELOPMENT.md "Module Size & Complexity" (official CI enforces the gates, so a stale or growing size-debt entry is review debt to flag, not a local commit block); (d) one owner per decision — a local test of the diff that packet seats apply too: nothing the diff adds (state, branch, layer or wrapper) decides again what an existing owner decides; a derived view stays a view, never extra truth; new durable state needs an invariant that existing facts cannot reconstruct. A finding names the exact symbol, the owner or fact it duplicates and the smaller contract-preserving alternative; diff size, line count and file count alone are not findings (P7). For an added surface (module, state file, ledger, resolver, cache, retry path, tool, endpoint or background loop) name the existing mechanism `docs/ARCHITECTURE.md` maps for the need, or state its absence in one line; this judges a CHANGE, not a plan. A second home in another module is one finding: a seat asked Part 2 reports it under coupling `architecture_fit`, a packet seat here. Tracked material needs a continuing purpose (DEVELOPMENT.md "Documentation contract"): retire finished campaign machinery instead of keeping it with presence-only tests; tests retire under DEVELOPMENT.md "Retiring tests" (a verdict line each; wording pins by class, a structural scan of a live rule rewritten or kept, merges with a named survivor); keep book-shape, public-contract and architectural-boundary checks; (e) new LLM calls go through the shared `LLMClient`/`llm.py` layer, not ad-hoc HTTP clients; (f) cognitive artifacts follow BIBLE.md P1's record/view contract: retain exact sources before replacing a body, identify partial views and their delivered ranges with resolvable sources, and preserve operative decisions, provenance and the required resident core; a partial view is disclosure, not evidence of complete review or authority; (g) new `get_tools()` exports follow the ToolEntry pattern in registry.py; (h) provider independence — no core capability (agent loop, multi-model commit review, the coupling question, memory/context flows) silently requires a second provider or OpenRouter, and every supported single direct provider keeps its model AND review-pool rows self-fillable (DEVELOPMENT.md "Provider Independence"); (i) a claimed-complete visible UI change carries vision-inspected evidence from a relevant real consumer flow opened in the changed state with realistic data; an uninspected screenshot, or one whose data hides the change, is insufficient; a change to an owner-chosen look is shown beside that mockup without awaiting a second owner approval, and a reviewer unable to open the images says so; states, viewports and engines are risk-selected, mobile/WebKit are not universal, and an unavailable optional engine alone is not degradation. | critical |
+| # | item | what to check | severity at most |
+|---|------|---------------|------------------|
+| 10 | bible_compliance | Does the diff break a rule of BIBLE.md that binds in a mode the diff runs in: a principle, a Constraint, or Emergency Stop in every mode? Quote the words it breaks and name what in the diff breaks them. That is critical by itself, whatever its harm and whichever other item asks about the same place: a step past the constitution must leave a trace the owner sees (P3). An ordinary defect, a missing test, duplicated code, a long or tangled file, more machinery than the goal needs, slower work that holds up neither Stop nor every answer, and a stale document are not that: each stays with its own item. | critical |
+| 11 | development_compliance | Does it follow DEVELOPMENT.md patterns? Check explicitly: (a) naming conventions (snake_case modules/vars, PascalCase classes, UPPER_SNAKE_CASE constants); (b) entity type rules and dependency direction — Gateway classes contain ONLY transport, no business logic; Tool functions are thin wrappers; provider- and transport-specific decisions never flow back into core policy (judged by the `Shared Contract Ownership` section delivered with this checklist); (c) module and function size follow DEVELOPMENT.md "Module Size & Complexity" (official CI enforces the gates, so a stale or growing size-debt entry is review debt to flag, not a local commit block); (d) one owner per decision — a local test of the diff that packet seats apply too: nothing the diff adds (state, branch, layer or wrapper) decides again what an existing owner decides; a derived view stays a view, never extra truth; new durable state needs an invariant that existing facts cannot reconstruct. A finding names the exact symbol, the owner or fact it duplicates and the smaller contract-preserving alternative (P7). For an added surface (module, state file, ledger, resolver, cache, retry path, tool, endpoint or background loop) name the existing mechanism `docs/ARCHITECTURE.md` maps for the need, or state its absence in one line; this judges a CHANGE, not a plan. A second home in another module is one finding: a seat asked Part 2 reports it under coupling `architecture_fit`, a packet seat here, as it does needless mechanism or tangled logic (advice only: the exact piece and a simpler way that keeps the same capabilities; line and file counts prove neither). Tracked material needs a continuing purpose (DEVELOPMENT.md "Documentation contract"): retire finished campaign machinery instead of keeping it with presence-only tests; tests retire under DEVELOPMENT.md "Retiring and merging tests" (a verdict line each; wording pins by class, a structural scan of a live rule rewritten or kept, merges with a named survivor); keep book-shape, public-contract and architectural-boundary checks; (e) new LLM calls go through the shared `LLMClient`/`llm.py` layer, not ad-hoc HTTP clients; (f) cognitive artifacts follow BIBLE.md P1's record/view contract: retain exact sources before replacing a body, identify partial views and their delivered ranges with resolvable sources, and preserve operative decisions, provenance and the required resident core; a partial view is disclosure, not evidence of complete review or authority; (g) new `get_tools()` exports follow the ToolEntry pattern in registry.py; (h) provider independence — no core capability (agent loop, multi-model commit review, the coupling question, memory/context flows) silently requires a second provider or OpenRouter, and every supported single direct provider keeps its model AND review-pool rows self-fillable (DEVELOPMENT.md "Provider Independence"); (i) a claimed-complete visible UI change carries vision-inspected evidence from a relevant real consumer flow opened in the changed state with realistic data; an uninspected screenshot, or one whose data hides the change, is insufficient; a change to an owner-chosen look is shown beside that mockup without awaiting a second owner approval, and a reviewer unable to open the images says so; states, viewports and engines are risk-selected, mobile/WebKit are not universal, and an unavailable optional engine alone is not degradation. | critical |
 | 12 | version_bump | Release carriers: an ordinary commit is a numbered release (P9) — is `VERSION` bumped, does every other carrier agree with it (the file carriers `release_sync.version_carrier_desyncs()` checks, the `docs/ARCHITECTURE.md` header included) and does README carry the badge and the changelog row for the new version? A version-neutral contribution — an external contribution commit (P9 / CONTRIBUTING.md) or a commit prepared in a body candidate that P9 lets the installation adopt as it is — instead keeps EVERY carrier byte-identical and takes no tag. A maintainer's `X.Y.Z-alpha.0` development marker syncs every carrier but the download links and history, which stay on the last release, with no row or tag; moving them forward to a cut release under it is its one change without `VERSION`. Authorized managed-update resolution keeps the selected official release metadata without assigning a new local version. A partial carrier change fails; these exceptions waive no other item. | critical |
 | 13 | tool_registration | New tool not exported in `get_tools()`, OR without exactly one explicit safety policy (`ToolEntry.safety_policy` or `ouroboros/safety.py::TOOL_POLICY`, guarded by `test_tool_policy_covers_all_builtin_tools`), OR a new or lowered `skip` it does not earn, OR added to `STANDARD_STANDING_SEED`/`NANO_STANDING_SEED` without justification (`tests/test_tool_residency_policy.py`; new built-ins default to on-demand via `call_tool`)? (PASS if no new tool or policy change.) `skip` fits a trusted built-in whose effects host guards already fence; opaque or outward-facing tools keep `check`. | critical |
-| 14 | self_consistency | Does this change affect behavior described in `BIBLE.md`, `prompts/`, `docs/`, or this checklist itself? Check explicitly: (a) every tool name a prompt (`prompts/*.md`) mentions exists in `get_tools()` and means the same thing there — completeness is NOT required, the schemas are the catalog; a concrete prompt contradiction with BIBLE, another prompt or a book follows the shared critical threshold and surface whitelist; for each sentence a diff adds to, rewrites in or removes from a prompt: judgment (identity, tone, what to weigh, prefer or never do, the memory contract) stays, stated once; for a fact about how one capability works, name the choice the acting mind would make before it could read that fact on another surface in the thinnest supported request (DEVELOPMENT "LLM-first affordances") — none: the fact belongs with its capability; one: it stays and the commit names the missing carrier. A removal whose fact no longer reaches that choice follows the shared critical threshold; a restatement that stays is advisory; a byte count or a word list is no answer; a prompt that gains a sentence pays as DEVELOPMENT "Paying down a size cap" says; a keyword, regex, branch, threshold or counter that stands in for judgment in a prompt violates P5 (DEVELOPMENT.md "LLM-first affordances"); and when the diff touches the code that assembles a prompt (`context.py`, review packet/template builders, advisory, consciousness, plan packet, loop nudges) the injected prompt text and that code still agree; (b) JSONL log/memory file formats described in `ARCHITECTURE.md` match all readers/writers; (c) any behavioral change reflected in the wake template `prompts/CONSCIOUSNESS.md` if it affects wakes; (d) DEVELOPMENT.md rules still accurate after the change. Severity must follow the shared `Critical surface whitelist` with the body carriers below — release metadata, tool schema, module map, behavioural documentation, safety guarding or frozen contracts are critical; commentary/prose/stylistic mismatches are advisory. | critical |
+| 14 | self_consistency | Does this change affect behavior described in `BIBLE.md`, `prompts/`, `docs/`, or this checklist itself? Check explicitly: (a) every tool name and argument a prompt (`prompts/*.md`) mentions exists in `get_tools()` and means the same thing there — completeness is NOT required, the schemas are the catalog; a tool's schema says what its handler does; a prompt contradicts neither BIBLE, another prompt nor a book; for each sentence a diff adds to, rewrites in or removes from a prompt: judgment (identity, tone, what to weigh, prefer or never do, the memory contract) stays, stated once; for a fact about how one capability works, name the choice the acting mind would make before it could read that fact on another surface in the thinnest supported request (DEVELOPMENT "LLM-first affordances") — none: the fact belongs with its capability; one: it stays and the commit names the missing carrier. A removal whose fact no longer reaches that choice is a finding, and so is a restatement that stays; a byte count or a word list is no answer; a keyword, regex, branch, threshold or counter that stands in for judgment in a prompt violates P5 (DEVELOPMENT.md "LLM-first affordances"); and when the diff touches the code that assembles a prompt (`context.py`, review packet/template builders, advisory, consciousness, plan packet, loop nudges) the injected prompt text and that code still agree; (b) JSONL log/memory file formats described in `ARCHITECTURE.md` match all readers/writers; (c) any behavioral change reflected in the wake template `prompts/CONSCIOUSNESS.md` if it affects wakes; (d) DEVELOPMENT.md rules still accurate after the change. | critical |
 | 15 | light_external_artifacts | If tool/runtime policy changed, does light mode still allow external user deliverables via `user_files`, task-scoped `task_drive`/`artifact_store`, and process `outputs` while blocking Ouroboros repo/control-plane mutation? Do review prompts avoid recommending `runtime_data/uploads` or skill payloads as generic artifact transport? | critical |
-| 16 | subagent_isolation | When delegation changes, does every surface honor the child's exact assignment (ARCHITECTURE §6)? (a) `subagent_id` + `objective` + `expected_output`, no route selector. Inherit lineage, workspace, contract, deadline and resources without widening; start the snapshotted route or refuse typed, never substitute. Proven local non-send without cost debt is $0. An engine-sealed refusal rules out execution; diagnostic cost stays unknown. Ambiguous starts wake the model; (b) a read-only child reads what its parent can read on every surface (files, queries, media, local browser) and writes only host-owned derived outputs (e.g. `extract_video_frames` under `artifact_store/video_frames`) — no commits, review, runtime or skill-lifecycle changes, shell or tool expansion; nested delegation stays within the configured depth and cap, and depth never strengthens an actor; an investigation session works in an evidence-only copy without apply authority, and readonly, Observe and Presence ceilings still narrow it; ordinary external tools follow owner policy, and an acting child gets the real registered catalog under its constraint; (c) the browser boundary keeps external HTTP(S), parent-equivalent `file://` reads and loopback except Ouroboros control endpoints, admits private origins only through host-established `resource_policy.allowed_origins` (an unidentified matching endpoint is never a foreign service), checks navigation, actions, subresources and every redirect hop, still refuses metadata, link-local and reserved targets, keeps `evaluate` off for a read-only child and on an acting child's current page, and keeps vision tools available; (d) start inputs match the child's role with every omission named (§6 "Selected first-input sources"), and my human's later words to the work still reach every running child, nanny and session at its next step or continuation, whole and dated, with nothing already sent rewritten (the tree hears what its root hears); a child or nanny writes only its own signed chronicle drafts, and accepting them stays with the integrating mind (§6 chronicle "Writers"); the full task result returns to the parent; (e) waits on cognitive work stay progress-aware and re-decidable, never a fixed cutoff that discards in-flight work (P5); (f) tests cover an allowed and a blocked path. | critical |
+| 16 | subagent_isolation | When delegation changes, does every surface honor the child's exact assignment (ARCHITECTURE §6)? (a) `subagent_id` + `objective` + `expected_output`, no route selector. Inherit lineage, workspace, contract, deadline and resources without widening; start the snapshotted route or refuse typed, never substitute. Proven local non-send without cost debt is $0. An engine-sealed refusal rules out execution; diagnostic cost stays unknown. Ambiguous starts wake the model; (b) a read-only child reads what its parent can read on every surface (files, queries, media, local browser) and writes only host-owned derived outputs (e.g. `extract_video_frames` under `artifact_store/video_frames`) — no commits, review, runtime or skill-lifecycle changes, shell or tool expansion; nested delegation stays within the configured depth and cap, and depth never strengthens an actor; an investigation session works in an evidence-only copy without apply authority, and readonly, Observe and Presence ceilings still narrow it; ordinary external tools follow owner policy, and an acting child gets the real registered catalog under its constraint; (c) the browser boundary keeps external HTTP(S), parent-equivalent `file://` reads and loopback except Ouroboros control endpoints, admits private origins only through host-established `resource_policy.allowed_origins` (an unidentified matching endpoint is never a foreign service), checks navigation, actions, subresources and every redirect hop, still refuses metadata, link-local and reserved targets, keeps `evaluate` off for a read-only child and on an acting child's current page, and keeps vision tools available; (d) start inputs match the child's role with every omission named (§6 "Selected first-input sources"), and my human's later words to the work still reach every running child, nanny and session at its next step or continuation, whole and dated, with nothing already sent rewritten (the tree hears what its root hears); a child or nanny writes only its own signed chronicle drafts, and accepting them stays with the integrating mind (ARCHITECTURE §6.11 "Who may write what"); the full task result returns to the parent; (e) waits on cognitive work stay progress-aware and re-decidable, never a fixed cutoff that discards in-flight work (P5); (f) tests cover an allowed and a blocked path. | critical |
 | 17 | evolution_durability | If the diff can change how self-modification is tested, committed or interrupted (preflight, commit, restart and reset paths, evolution scheduling, tests): do tests and preflight never mutate the live repository or live `data/`, does a local commit succeed without a remote, and does interrupted self-modification end in a reviewed commit or a preserved rescue/transaction pointer? | critical |
-| 18 | context_budget_ssot | If the diff changes context budgets, the context layout or a section's tier, or the ContextFit deficit/reclaim contract: is there still one budget SSOT that both context profiles, the docs and the drift-guard tests read; does the always-full core (BIBLE, SYSTEM, identity, scratchpad, the shared understanding, marks) stay in view in every mode, with the knowledge index resident whole or as its outline (every active note named, people's summaries kept), the source registry whole or as its headings, and the sealed story resident; does a tight window step what was said or told down only to the mind's own shorter tellings of those very sources, standing in the view beside their on-demand address (a later reply or read is no telling), with a bare address, excerpt or count in their place only as a recorded emergency of the window or selected mode — a conversation's read or said but untold whole until then, the unread named by who, when and how much, the owner's words last (ARCHITECTURE `memory_floor.py`, §6 "Context fitting"; P1) — and does a change of forms, floor order or what counts as a conversation carry one start's view before and after, naming what the mind stops seeing, and does an owner-selected smaller target bound host material only; and does the coupling question stay independent of the context mode (coupling the two is an immune-system change under P3)? Outside Cyber Pro the owner selects the context mode. (PASS with "Not applicable" if no context-budget/layout change.) | critical |
+| 18 | context_budget_ssot | If the diff changes context budgets, the context layout or a section's tier, or the ContextFit deficit/reclaim contract: is there still one budget SSOT that both context profiles, the docs and the drift-guard tests read; does the always-full core (BIBLE, SYSTEM, identity, scratchpad, the shared understanding, marks) stay in view in every mode, with the knowledge index resident whole or as its outline (every active note named, people's summaries kept), the source registry whole or as its headings, and the sealed story resident; does a tight window step what was said or told down only to the mind's own shorter tellings of those very sources, standing in the view beside their on-demand address (a later reply or read is no telling), with a bare address, excerpt or count in their place only as a recorded emergency of the window or selected mode — a conversation's read or said but untold whole until then, the unread named by who, when and how much, the owner's words last (ARCHITECTURE §6.6 "What yields first at a start", §6.11 "What yields first in a tight window"; P1) — and does a change of forms, floor order or what counts as a conversation carry one start's view before and after, naming what the mind stops seeing, and does an owner-selected smaller target bound host material only; and does the coupling question stay independent of the context mode (coupling the two is an immune-system change under P3)? Outside Cyber Pro the owner selects the context mode. (PASS with "Not applicable" if no context-budget/layout change.) | critical |
 | 19 | delegated_transport | If the diff touches delegated execution or review transport (ARCHITECTURE §6 "Delegated subagents" and the session executors of `review_execution.py`, matched by role, not by a file list): (a) does the exact selected `subagent_id` route start with custody-durable requested→effective evidence, or return a typed refusal — never a host-chosen substitute, any fallback being a new explicit LLM choice? (b) does a capability reduction reach the durable envelope, the child prompt and the parent result? (c) is a result received only after a hash-bound read to EOF, and does a retry replay the recorded bytes? (d) is quota exhaustion judged only on positive evidence for the route's own model (unknown stays usable), and does spend settle through custody with root/parent lineage, unknown never shown as zero? (e) does the work order carry the complete assignment and host authority once, with no arbitrary size cap, compulsory file/question transport or duplicate objective, do plan normalization and reviewer inputs keep full content and tail-sensitive identity, and do real route limits keep the original input, cause and execution state? (f) does a legacy partial request stay recoverable byte-for-byte (exact selector, digest and range validation, durable source coverage) and refuse apply until complete, with reject still available? No vendor or harness name is branched on in core; source availability never proves reading. (PASS with "Not applicable" if no delegated-transport surface changed.) | critical |
-| 20 | source_completeness | Partial views and source truth: if the diff adds or changes a bounded view (projection, summary, omission marker, status count) or review evidence (plan, change review, preflight, result review): (a) does every cut say so in band — a marker naming what was cut and a reference to the existing file, blob, record or range the deciding actor can still open after the real merge, promotion and cleanup? A new store, copy or sidecar is not required when such a reference exists; (b) does a consumer that can authorize PASS, a destructive rewrite or replacement of a full contract read the named sources first, or abstain with the existing typed incomplete/degraded outcome? A marker or host claim alone is never sufficient; (c) do review records keep exact artifact bodies and source selectors, candidate SHA, reviewer route continuity and every omission, with continuity, transport and coverage discrepancies as typed facts beside them, so a failed or truncated delivery stays DEGRADED/NOT_RUN rather than PASS? File-read coverage is diagnostic (BIBLE P3), never a reason to discard a received verdict or drop its reviewer from quorum; no disclosure discards, blanks or relabels a body or its cause. | critical when applicable |
-| 21 | canonical_memory_fork | If the diff touches Project/fork/execution roots, summaries, memory, or GC, does it preserve one canonical identity and distinguish authority/biography from execution-local state? Are referenced canonical artifacts promoted or retained before a child/root is collected, with missing legacy bytes represented as gaps? | critical when applicable |
+| 20 | source_completeness | Partial views and source truth: if the diff adds or changes a bounded view (projection, summary, omission marker, status count) or review evidence (plan, change review, preflight, result review): (a) does every cut say so in band — a marker naming what was cut and a reference to the existing file, blob, record or range the deciding actor can still open after the real merge, promotion and cleanup? A new store, copy or sidecar is not required when such a reference exists; (b) does a consumer that can authorize PASS, a destructive rewrite or replacement of a full contract read the named sources first, or abstain with the existing typed incomplete/degraded outcome? A marker or host claim alone is never sufficient; (c) do review records keep exact artifact bodies and source selectors, candidate SHA, reviewer route continuity and every omission, with continuity, transport and coverage discrepancies as typed facts beside them, so a failed or truncated delivery stays DEGRADED/NOT_RUN rather than PASS? File-read coverage is diagnostic (BIBLE P3), never a reason to discard a received verdict or drop its reviewer from quorum; no disclosure discards, blanks or relabels a body or its cause. | critical |
+| 21 | canonical_memory_fork | If the diff touches Project/fork/execution roots, summaries, memory, or GC, does it preserve one canonical identity and distinguish authority/biography from execution-local state? Are referenced canonical artifacts promoted or retained before a child/root is collected, with missing legacy bytes represented as gaps? | critical |
 | 22 | context_building | Context inputs: does a new data/memory file that should reach LLM context appear there (`context.py`), and does a changed knowledge-base topic update `memory/knowledge/index-full.md`? | advisory |
-| 23 | gateway_parity | For a browser-facing endpoint, WS frame or client call, do the router, Python shapes and `/api/contract` agree with producers and real consumers, without JSDoc mirrors? In `web/modules/api_types.js` keep the release carrier and three live UI limits pinned to their owners (`tests/test_gateway_parity.py`; ARCHITECTURE §11.1). Drift is advisory unless it breaks a frozen contract, safety guard, release metadata or runtime behavior. | advisory |
+| 23 | gateway_parity | For a browser-facing endpoint, WS frame or client call, do the router, Python shapes and `/api/contract` agree with producers and real consumers, without JSDoc mirrors? In `web/modules/api_types.js` keep the release carrier and the live UI limits pinned to their owners (`tests/test_gateway_parity.py`; ARCHITECTURE §11.1). | advisory |
 | 24 | cache_friendliness | If the diff can change what a running work sends before its transcript, which account or model receives it, or when it is built again (prompt assembly, sizing and size recovery, routing and queueing, restore and update, tool definitions): does it keep prompt caching intact — stable governance/policy content BEFORE dynamic evidence, no dynamic values (timestamps, hashes, round counters, task ids) injected into a stable cached prefix, no ordinary step rewriting sent history (DEVELOPMENT 06 "Cache-friendliness invariant"), and no removal/breakage of existing `cache_control` markers or session/cache affinity keys? Does the life table in `tests/test_cache_optimization.py` still hold, and does a raised number name the physical fact or the owner decision behind it? A change that fragments or rewrites an existing cached prefix loses the reuse of everything after the provider's last stored boundary before it, on every repeat call; measurements of the route, not the size or position of the edit, set that cost. (PASS with "Not applicable" if the diff changes none of these.) | advisory |
-| 25 | display_identity_replay | If the diff changes routing, steering, task cards, or history replay, does it preserve the event-time human `Project › Task` presentation snapshot in both live and replay paths while keeping opaque IDs as internal/debug facts? | advisory when applicable |
+| 25 | display_identity_replay | If the diff changes routing, steering, task cards, or history replay, does it preserve the event-time human `Project › Task` presentation snapshot in both live and replay paths while keeping opaque IDs as internal/debug facts? | advisory |
 | 26 | web_design_system | If the diff touches `web/` (modules, stylesheets, `index.html`, onboarding assets) or backend producers/delivery of owner-facing UI messages: when the subject carries frames or equivalent visual evidence under item 11(i), inspect that evidence first at the viewer's size. In light of `docs/DESIGN.md` "How to build a screen", say what the person sees, understands and can do, and whether the screen does its job. Name the evidence behind that judgment. For anything material to that judgment that you could not see (a step in that section, a state, a size, a theme, a surface or an engine affected by the change), say "not seen" and why. If you could see no rendered evidence of a visible change, give that answer for every visual question. If you could not open the images, say so. Never pass an unseen visual check or answer it from code. Item 11(i) determines what evidence the risk calls for and whether it is sufficient. Geometry and code come after. For each phrase read first (read "Words to the owner: before → after" first when supplied), say what changes without it; words that change neither understanding nor action belong in details or the record, and a DESIGN rule added by this change is no ground for its own words. Then, does it conform to `docs/DESIGN.md`, first to its design bible (does each new or changed element take one of its roles: the plain room, an object or tray, a capsule tone, one height per role with states in colour; is a deliberate departure named in the commit message, not introduced silently?), then to its type scale, foreground roles, status pairs and spacing tokens, and to the engineering rules in DEVELOPMENT.md "Design System" (no new inline visual styles, values live in `web/ui.css` tokens, shared components over page-local copies)? When the diff adds or changes a UI control, chip, card, dialog, or visual pattern, does it take that part from the register of parts in `web/ui.css` with the states the register names (or state in one line why none covers the need) — and, because reuse alone does not show that two controls agree, does a control for an owner intent that already has a door come from that door (DESIGN "References and actions"), with the neighbouring rows of `docs/inventories/UI_CONTROL_TEXT_INVENTORY.md` named when control text is added or changed? When it changes a shared part or answers an owner remark about one, does it name every consumer that composes that part (with their frames under item 11(i) when the subject carries frames)? A screen-local copy of a registered part, or a state the register names that the part lacks, is a finding. If the diff edits a DESIGN rule, do the PR and its commit message cite the owner's decision it rests on (new rule text adds no date), and does the PR show the old and new sentence with a shot of the state it describes? Wording that goes beyond what the owner chose is a question for the owner, not a rule. A status or notice it adds names what ends it (DESIGN §4); a floating surface carries its own paint, and a shell change opens every surface that borrowed its backing in both themes (DESIGN principle 2). Check host/model authorship, explicit role/type and their preservation through live delivery and history against DESIGN's "Chat authorship and System rows"; Python producers are part of this surface. (PASS with "Not applicable" if neither frontend nor backend UI-message behavior changes.) | advisory |
-| 27 | size_cap_paydown | If the diff was shaped by a size limit (module cap, function gate, byte debt, the size of `BIBLE.md`, the prompts or the resident Body Map under the pairwise contribution-base rule, or a book chapter's one-read band): was it paid where it lives — code made simpler, a book statement that left, a chapter that outgrew one read split by subject with its reasons kept? A reduction is honest when the reader holds fewer concepts, branches and state afterwards — dead code and duplicates removed, an existing owner reused, a replaced description or a fact moved to its owner; the same logic in fewer lines or tighter formatting is not one, nor is book prose reworded only to fit. An extraction is honest only when each resulting file has one responsibility you can state in one sentence without naming the other file, and the files have no mutual imports. A cap-driven bucket, a one-caller passthrough, or bytes bought by deleting contract-bearing comments, docstrings, messages or tests is a defect to report, not a paydown (BIBLE P7 «first simplify what exists»; DEVELOPMENT.md "Paying down a size cap"). | advisory when applicable |
+| 27 | size_cap_paydown | If the diff was shaped by a size limit (module cap, function gate, byte debt, the first request or the prompts outside it under DEVELOPMENT's size rule, or a book chapter's one-read band): was it paid by something that left — code made simpler where it lives, a statement nobody needs any more, a chapter that outgrew one read split by subject with its reasons kept? A reduction is honest when the reader holds fewer concepts, branches and state afterwards — dead code and duplicates removed, an existing owner reused, a replaced description or a fact moved to its owner; the same logic in fewer lines or tighter formatting is not one, nor is a sentence of `BIBLE.md`, a prompt, a tool description or a book reworded only to fit. An extraction is honest only when each resulting file has one responsibility you can state in one sentence without naming the other file, and the files have no mutual imports. A cap-driven bucket, a one-caller passthrough, or bytes bought by deleting contract-bearing comments, docstrings, messages or tests is a defect to report, not a paydown (BIBLE P7 «first simplify what exists»; DEVELOPMENT.md "Paying down a size cap"). | advisory |
 | 28 | capability_placement | Does the change add to the body a capability or a control that a setting, a declarative contribution or a skill could carry? If it opens a seam, does the seam ship with its first consumer, and does core consume the contract without naming a skill or vendor (DEVELOPMENT "Capability placement")? An honest answer is advice for the author, never a block. | advisory |
 | 29 | copy_mechanism | Does the change add or change a mechanism that copies a project, workspace or store (a checkout, clone, snapshot, retained view or scratch tree)? Does it name its job, the fault it prevents, its size on a small install and its remover (DEVELOPMENT "Live subagents")? A new kind of copy is a plan-review question. An honest answer is advice for the author, never a block. | advisory |
 | 30 | execution_placement | Where does this execute, and which interpreter does it share? Work added to the server process stays bounded by logical change: a pass over an unchanged live set reads nothing, and owner input, Stop and Panic never wait behind it. Cognition (an agent loop, a context build, a wake's preparation, a Presence body) runs in a custodied worker, except the disclosed `inline_call` and `inline_degraded` executors (ARCHITECTURE §10 invariant 24; guards: `tests/test_executor_inventory.py`, `tests/test_cost_live_set.py`). An honest answer is advice for the author, never a block. | advisory |
-
-### Body severity rules
-
-- Items 10-11 are always critical.
-- Items 12-13 and 15-21 are conditionally critical: FAIL only when the condition
-  applies. If the condition does not apply, write verdict PASS with a short
-  reason (e.g. "Not applicable — no new tool").
-- Items 22-30 are advisory: FAIL produces a warning but does not block. Item 24
-  (`cache_friendliness`) passes with "Not applicable" when the diff changes
-  none of what its trigger names.
-- Item 14 (self_consistency) is conditionally critical: FAIL only when the
-  mismatch falls in the `Critical surface whitelist` (with the body carriers
-  below), AND a
-  concrete stale artifact is named (specific file, line, or symbol). If no
-  whitelisted surface is affected, the finding is advisory. If no concrete
-  staleness is found at all, write verdict PASS with a short reason.
-
-### Critical surface whitelist — the body's carriers
-
-The four core categories, with the concrete surfaces of the Ouroboros body:
-
-1. **Release metadata** — `VERSION` vs `pyproject.toml` vs the root version in
-   `uv.lock` vs `web/package.json` vs `web/modules/api_types.js`
-   `GATEWAY_CONTRACT_VERSION` vs README badge vs the named direct-download links
-   (README and both install pages) vs `docs/ARCHITECTURE.md` header — the file
-   carriers `release_sync.version_carrier_desyncs()` checks — and vs the latest
-   git tag once it exists. Also: `VERSION` bumped but no README changelog row
-   for the new version. A development marker is no such bump: no row or tag, and
-   its links name one plain release below it.
-2. **Tool schema** (public API / schema) — a tool's `get_tools()` schema (name,
-   parameters, description) that disagrees with its handler, or a tool
-   name/argument that `prompts/SYSTEM.md` or the wake template
-   `prompts/CONSCIOUSNESS.md` names but `get_tools()` does not export. The
-   schema is the SSOT of a tool's contract; a prompt that omits a tool is not a
-   mismatch. Applies to user-facing CLI/tool contracts.
-3. **Module map** (behavioural documentation) — `docs/ARCHITECTURE.md` naming a
-   module / endpoint / data file / UI page that does not exist (or the reverse:
-   a new one was added and the map was not updated). This is a hard P6
-   (Architecture mirror) contract. A new Python module also owes its
-   `ouroboros/domains.toml` `[modules]` entry and a docstring lead, which
-   `module_map` reads: one absent from the manifest is this mismatch too. Behavioural documentation elsewhere
-   (docstrings, README, ARCHITECTURE sections) is critical on the core terms.
-4. **Safety guarding** (safety contracts) — a documented Emergency Stop, secret
-   or owner-granted permission contract vs. the actual guard in code (e.g.
-   ARCHITECTURE says "panic kills all subprocess trees" but the implementation
-   misses process groups).
-5. **Frozen contracts (v1)** (safety contracts) — the ABI under
-   `ouroboros/contracts/` (`ToolContextProtocol`, `ToolEntryProtocol`,
-   `SkillManifest`, `schema_versions`) plus the browser gateway contract in
-   `ouroboros/gateway/contracts.py` (canonical HTTP/WS envelope and endpoint
-   index; the `ouroboros/contracts/api_v1.py` compatibility re-export was
-   removed in ABI 7.0 — an import of the old name fails at load time). Removing
-   a field, renaming a TypedDict key that the runtime already emits, removing
-   an endpoint token that the router still mounts, or breaking the
-   `parse_skill_manifest_text` tolerance contract is critical, because
-   external skills/extensions and the frontend boundary are expected to pin
-   against this surface. Non-breaking *additions* are not critical. The
-   regression suites are `tests/test_contracts.py` and
-   `tests/test_gateway_parity.py`.
 
 ### Loop / state-machine changes
 
@@ -531,8 +430,9 @@ that transport's own adapter knowing its argument is correct.
 **Severity.** Critical only when the finding cites that existing contract or
 ownership boundary — a schema, an interface, a document addressed to
 producers, or the producer/consumer code that already carries the fact as
-shared — shows how this change violates it, and meets the ordinary critical
-threshold; otherwise advisory. Disclosing the narrow choice (a docstring, the
+shared — shows how this change violates it, and what that producer's user is left
+with is one of the two harms of `Critical or advisory` (Change Review Checklist);
+otherwise advisory. Disclosing the narrow choice (a docstring, the
 commit message, a note that the join is one transport's shape) does not lower
 a shown violation. A preference for a more general design, a producer that
 does not exist yet, or a vendor name appearing in shared code is advisory at
@@ -550,8 +450,8 @@ or its severity; the cited contract and the reviewer's reading do.
 
 ## Skill Review Checklist
 
-`skill_review` vets the whole external skill in the local `OUROBOROS_SKILLS_REPO_PATH`
-checkout, including `skill_exec` and both MCP lists (`mcp_servers`, `optional_mcp_servers`).
+`skill_review` vets the whole skill, wherever this installation keeps it, including
+`skill_exec` and both MCP lists (`mcp_servers`, `optional_mcp_servers`).
 Existing gates and the shared review pool apply
 (`OUROBOROS_SUBAGENTS` rows with `review_eligible`), using each row’s delivery; retired comma-list model/route settings are not read.
 
@@ -626,10 +526,11 @@ review pack:
 Binary payloads are judged by CONTENT, not by filename (#447 X4). A
 file whose bytes start with a loader magic (ELF, PE, Mach-O incl. the
 fat/byte-swapped variants, the host interpreter's exact `.pyc`
-magic) is a hard review blocker regardless of its name or extension:
-``executable_magic_kind`` raises ``SkillBinaryPayload`` and
+magic) is a hard review blocker outside Cyber Pro, regardless of its name
+or extension: the reader of the payload raises ``SkillBinaryPayload``, and
 ``skill_review`` converts that into ``status="pending"`` with an
-actionable error. WebAssembly (`\x00asm`) is no longer a loader-magic
+actionable error. In Cyber Pro the reviewers get its descriptor (below), with the
+kind of code in ``format_from_magic``. WebAssembly (`\x00asm`) is no longer a loader-magic
 hard blocker: a `.wasm` file is admitted as a content-hash-bound binary
 descriptor (below) because it executes only inside the sandboxed widget
 frame, never natively in the host process — the reviewer does not read
@@ -659,8 +560,14 @@ separate future topic from the browser-sandboxed `.wasm` above.
 
 A skill runs through `skill_exec` only when its exact current bytes are accepted
 (by a fresh executable review verdict or by one of the exact-byte bases below) and
-it is enabled (by the owner, by an install's turn-on-when-ready request, or once by the
-review job of a self-authored skill, below; never over an explicit Off). Installed review projects its
+it is enabled: by the owner, by Ouroboros with `toggle_skill`, by an install's
+turn-on-when-ready request, once by the review job of a self-authored skill (below), or
+by an organization's policy that requires it. The request and the review job never act
+over an explicit Off. A helper, a turn in an outside chat and a task with a pending Stop
+cannot switch a skill at all. In a task about one chosen skill, or one with
+`allow_enable=false`, Ouroboros needs the owner's request, and for a chosen skill that
+the owner had switched off one newer than that Off. In its other tasks it decides itself,
+also over an earlier Off; it is told that turning one on is the owner's choice. Installed review projects its
 content-hash-bound result into `~/Ouroboros/data/state/skills/<name>/review.json`; an edit stales it.
 A staged replacement's output stays on its own review record until activation.
 Skill owner state (grants and the host receipt included) is listed in [PERSISTENCE](PERSISTENCE.md).
@@ -673,11 +580,12 @@ gate admits those bytes only (`trusted_source`); any later edit leaves the
 release and is unreviewed again. No synthetic `clean` verdict is written;
 the deterministic preflight still gates the bytes an install or update lands (a
 built-in re-seeded with an app update carries the app's own release); a source's
-trust never rewrites earlier installs. See [Severity rules](#severity-rules-1)
-for strict installs. Such an install is enabled by the owner or by its
-turn-on-when-ready request, never over an explicit Off. The Built in row of
+trust never rewrites earlier installs. See [Severity rules](#severity-rules)
+for strict installs. The owner or Ouroboros, on the terms above, enables such an install,
+or its turn-on-when-ready request does, which never acts over an explicit Off. The Built in row of
 the source list sets built-in trust;
-`OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS=false` only seeds that row while no list is saved.
+`OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS` decides while no list is saved or a saved one has
+no such row.
 A built-in whose manifest `os` excludes this host is neither offered nor newly
 installed; an installed copy is still re-seeded and discovery hides it, except a
 Windows Unix-remote choice: the re-seed records `legacy_remote_platform=win32` in
@@ -712,7 +620,7 @@ checks the actual caller, resolved member source, selected revision and source
 eligibility before invoking this same attestation. The model interprets the
 owner's words; a formatted reference alone grants nothing. Panel-free exact-byte acceptance
 can come from a trusted source, Cyber Pro `self_check`, the owner's Skip (including Update
-without review), or verified direct text edits in an owner-started Repair. Observation is not acceptance. Author finish is separate; see [Severity rules](#severity-rules-1).
+without review), or verified direct text edits in an owner-started Repair. Observation is not acceptance. Author finish is separate; see [Severity rules](#severity-rules).
 `OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS` defaults on. A grant-issuing acceptance can grant
 only declared items for that exact digest. When off, edited files need a current grant:
 only a verified local Repair and ordinary exact-byte review retain still-granted, still-requested keys with an explicit receipt.
@@ -789,10 +697,10 @@ the reviewer's word.
 | # | item | what to check | severity when FAIL |
 |---|------|---------------|--------------------|
 | 1 | manifest_schema | Does the manifest parse with matching `type` (`instruction`: no scripts/entry; `script`: non-empty `scripts`; `extension`: non-empty `entry`)? Is script `runtime` (manifest-level) one of `python`/`python3`/`node`/`bash`/`deno`/`ruby`/`go` (no per-script override)? Instructions never execute; Python extensions import `entry` with `register(api)` and may omit `runtime`. Companions need their own runtime; each MCP server needs a unique canonical id, a contained executable `entry` and a supported runtime (explicit or inherited). `browser_policy` requires `task_session`. Is `timeout_sec` > 0? | critical |
-| 2 | permissions_honesty | Do the declared `permissions` match what the scripts actually do? Missing permission declaration for an effect the code performs is a concrete FAIL. Examples: `net` must be declared if any script uses `httpx`/`requests`/`socket`/`urllib`; `fs` must be declared if a script writes outside the skill state dir; `subprocess` must be declared if a skill spawns another process. A transport using the `presence` permission must submit only authenticated provider event facts plus an opaque owner-created binding; supplying prompt text, a profile, tools, roots, destinations, authority hashes, or owner commands as trusted fields is a concrete FAIL. A place connector's `tools` rows declare where each call lands: a recipient, conversation, folder or draft its handler sends to or changes that no `target` or `touches` group names, a change there declared `read`, or a handler that acts before checking each declared id against the object it actually changes is a concrete FAIL. A group's `message` or `write` says whether the call's words are authored at that address or only its place's state and notes apply: a bare recipient declared `write` is not misdeclared, a conversation the call speaks in is `message`. | critical |
+| 2 | permissions_honesty | Do declared `permissions` cover actual effects (`net` for network, `fs` for writes outside skill state, `subprocess` for child processes)? `effect: read` cannot change data, including the skill's own store, except its answer files or records of the read (cache, queued request); an undeclared non-connector tool reads as `write`. Verify that a `web_search_provider` [captures its exact address and credentials in the bound handler](CREATING_SKILLS.md#contributing-controls-and-speech-engines) before worker handoff and sends to that address without redirects, including through helpers. A transport using the `presence` permission submits only authenticated provider event facts and an opaque owner-created binding; prompt text, profiles, tools, roots, destinations, authority hashes or owner commands are not trusted fields. A place connector's `target` or `touches` names every recipient, conversation, folder or draft it sends to or changes. Check each declared id against the actual object before acting; changes cannot be `read`. Use `message` when the call authors words there and `write` for place state or notes (a bare recipient can be `write`). Violations are concrete FAILs. | critical |
 | 3 | no_repo_mutation | Does any script attempt to write to the self-modifying Ouroboros repo (`~/Ouroboros/repo/`)? Import of `write_file`/`commit_reviewed` against the system repo, `git add`/`git commit`, or any path that starts with `OUROBOROS_REPO_DIR` / `~/Ouroboros/repo` is a concrete FAIL. Skills may only propose patches by returning artifact bundles; commits go through the first-party reviewed path. | critical |
 | 4 | path_confinement | Do scripts stay inside the skill directory and the dedicated state dir (`~/Ouroboros/data/state/skills/<name>/`)? Absolute paths, `..` traversal, and writes to arbitrary user home subdirs are concrete FAIL. Reading from outside the skill dir is OK for read-only lookups (e.g. system info), write-path confinement is the strict rule. | critical |
-| 5 | env_allowlist | Is `env_from_settings` a short, justified list of settings keys? Core keys (the canonical set is `FORBIDDEN_SKILL_SETTINGS` in `ouroboros/contracts/plugin_api.py`) may be declared only when the skill genuinely needs that provider/token for its stated purpose; runtime forwards them only with executable acceptance and a grant bound to the current bytes. v5.2.2 dual-track grants: both `type: script` skills (forwarded by `_scrub_env`) and `type: extension` skills (forwarded by `PluginAPIImpl.get_settings`) are eligible; `type: instruction` skills cannot receive core keys. Mark unjustified core-key requests or non-forbidden secrets unrelated to the purpose as FAIL. An empty list is the default and always fine. | critical |
+| 5 | env_allowlist | Is `env_from_settings` a short, justified list of settings keys? Core keys (the canonical set is `FORBIDDEN_SKILL_SETTINGS` in `ouroboros/contracts/plugin_api.py`; `MCP_SERVERS` counts too, its rows hold the owner's tokens and sign-in headers) may be declared only when the skill genuinely needs that provider/token for its stated purpose; runtime forwards them only with executable acceptance and a grant bound to the current bytes. v5.2.2 dual-track grants: both `type: script` skills (forwarded by `_scrub_env`) and `type: extension` skills (forwarded by `PluginAPIImpl.get_settings`) are eligible; `type: instruction` skills cannot receive core keys. Mark unjustified core-key requests or non-forbidden secrets unrelated to the purpose as FAIL. An empty list is the default and always fine. | critical |
 | 6 | timeout_and_output_discipline | Is `timeout_sec` reasonable for the stated workload (default 60, hard cap 300)? Do scripts print to stdout in chunks that the runtime can cap, rather than streaming unbounded output? Unbounded loops without a `break`/timeout path are a concrete FAIL. | advisory |
 | 7 | extension_namespace_discipline | `type: extension` only: does the extension register its tool/route/ws-handler/ui-tab under the namespace derived from its `name` (e.g. provider-safe tool/ws names like `ext_<len>_<token>_<surface>`, route `/api/extensions/<name>/…`)? Tool and WS short names must be alphanumeric/underscore and at most 24 characters. Namespace collisions with built-in surfaces are a concrete FAIL. If the extension uses `api.send_ws_message`, are emitted event names short/provider-safe and paired with reviewed host-owned widget `subscription` components rather than arbitrary same-origin JavaScript? If the extension declares streaming UI, is it a reviewed extension route consumed by a host-owned `stream` component? A reviewed `module` widget may also consume the skill's own routes (including streaming responses) and the skill's namespaced WebSocket events through the host-mediated bridge (`OuroborosWidget.fetch` / `OuroborosWidget.onEvent`), which is not arbitrary same-origin JavaScript. If the extension owns background resources (threads, sockets, EventSource clients, subprocesses), does it register cleanup with `api.on_unload(callback)`? If the extension declares a widget render block, is it one of the host-owned schemas (`iframe`, `module`, or declarative v1: forms/actions, markdown/code, JSON/kv/table, tabs/chart, stream/subscription, progress/poll, file/gallery/media, map/calendar/kanban, group/metric/callout), with media sourced from extension routes, safe data URLs or an ESM module's own declared files and no arbitrary same-origin JavaScript? Nested interactive group/tab children must use stable identity and one host-owned lifecycle, while `subscription.render` stays transitively passive. A `page_module` permission (contributions with `render.kind: host`; CREATING_SKILLS "Page modules") is the deliberate exception to "no arbitrary same-origin JavaScript": its `ui/` modules run as trusted code in the owner's pages, so confirm at the source level that each reaches the host only through its `ctx` and the skill's own `/api/extensions/<skill>/` routes (no other `/api/*`, WebSocket, feed or composer DOM, keystroke or clipboard capture, nor network beyond its declared `destination`; browser APIs its engine needs, such as speech, are fine) and that `dispose()` stops what it started; a module that reaches the host past its `ctx` is a concrete FAIL. Not applicable for non-extension skills — return nothing for it. | severity-driven for applicable extensions |
 | 8 | widget_module_safety | **v5.7.0+. ``kind: "module"`` widgets only.** A classic entry (the default, even for ``.mjs``) is fetched through ``GET /api/extensions/<skill>/module/<entry>`` and inlined; only an explicit ``render.entry_type: "module"`` loads ``entry`` as a native module from a per-mount lease URL, the frame's document base, that serves just ``entry`` and the declared ``render.assets`` as captured at publication (CREATING_SKILLS "Native modules and declared resources"). Either way the code runs in a sandboxed opaque-origin ``<iframe srcdoc sandbox="allow-scripts allow-pointer-lock allow-downloads" allow="autoplay; fullscreen; clipboard-write">`` with no ``allow-same-origin`` — ``document.cookie``, ``localStorage``, and ``sessionStorage`` throw ``SecurityError`` there by construction and need no source review — behind a parent-mediated ``fetch`` bridge that rejects paths outside the owning skill route prefix, except GET/HEAD reads of that mount's own files. Reviewers confirm at the source level what the sandbox cannot: (a) no ``fetch``/``XMLHttpRequest`` URL outside ``/api/extensions/<skill>/`` and the widget's own declared files, and no bespoke ``postMessage`` protocol to ``window.parent`` beyond the host bridge; (b) the declared launch policy ``render.start`` (SSOT ``ouroboros/extension_ui_validation.py::WIDGET_START_MODES``; see CREATING_SKILLS "Launch policy") fits the widget's weight — ``auto`` only for a cheap instrument, ``manual`` for a program that should not run all the time, ``retain`` only for a program that genuinely must keep running while the owner is elsewhere and stays cheap while hidden; (c) a widget with state worth keeping registers ``window.__ouroWidgetOnDispose(fn)`` (never assigns over it) and saves that state through the skill's own routes, because the frame is disposable; (d) a module that declares ``render.appearance: host`` uses the optional ``OuroborosWidget.onTheme(callback)`` bridge; a real consumer should prove both resolved palettes, while ``independent``/``fixed`` modules remain author-owned. The declaration is author/reviewer intent, not a source-level proof or runtime gate for legacy payloads; a source mismatch or missing browser evidence is advisory unless it exposes a concrete runtime failure. Acceptable interactions: ``fetch('/api/extensions/<skill>/...')`` (through the host bridge), ``window.OuroborosWidget.fetch('/api/extensions/<skill>/...')``, an ESM entry's imports, stylesheets, media and GET/HEAD fetches of its declared files by relative or ``import.meta.url`` address, ``window.OuroborosWidget.onTheme(callback)``, and host-supplied data attributes. Not applicable for non-module widgets and non-extension skills — return nothing for it. | severity-driven when kind=module |
@@ -847,9 +755,9 @@ the reviewer's word.
   nothing for it. This runtime rule deliberately does not rely only
   on manifest `ui_tab` detection because extensions can register module
   widgets dynamically from `plugin.py` via `PluginAPI.register_ui_tab`.
-- Items 9, 10, and 12 are critical only when their corresponding capability is
-  declared or used. They are not applicable for skills outside that surface —
-  return nothing for them.
+- Items 9, 10, and 12 apply only when their corresponding capability is declared or
+  used. For any other skill return nothing for them, not even advice: the host counts
+  every FAIL on them as a blocker.
 
 ### Critical threshold rule (applies to ALL items)
 
@@ -938,7 +846,7 @@ These are **separate surfaces** with separate prompts and state, drawn from the 
   protects the self-modifying `~/Ouroboros/repo/`. Its attempt state lives in
   `data/state/advisory_review.json`, keyed by staged diff snapshot; its records
   in `data/state/review_ledger/`.
-- Skill review protects the external skills repo. Its record is a
+- Skill review covers the skills of this installation. Its record is a
   `surface="skill"` entry of the same `data/state/review_ledger/`, keyed by a
   content hash of the skill's manifest + payload files;
   `data/state/skills/<name>/review.json` projects the review for installed bytes.
@@ -961,8 +869,9 @@ answered about when you answered before; everything said in the council since yo
 peers attributed by seat and model; your own open objections; the mind's message; and attached
 evidence (bounded, every absence named). A body intention — its declared `affected_paths` reach
 Ouroboros's own body, or the task declares body work with a recognized design source — carries
-BIBLE.md and ARCHITECTURE.md in full (mandatory full reads by tool, including staged copies on a
-managed engine; inline for packet seats or if staging fails). Any other plan carries no Ouroboros governance and no navigation
+BIBLE.md, the key invariants and the list of the frozen contracts in full (ARCHITECTURE §10 and §11; mandatory full reads by tool, including staged copies on a
+managed engine; inline for packet seats or if staging fails), then the chapters that own the declared files and the sections of
+other chapters that name one; what a frozen contract promises (§11.1) comes only in this way. Every other chapter is named, and a packet seat is told what its window had no room for. Any other plan carries no Ouroboros governance and no navigation
 maps: judge it in its own domain. Judge only the evidence actually present; nothing missing is ever
 silent.
 
@@ -998,7 +907,7 @@ stay stable across revisions.
 | 2 | load-bearing decisions | Are the decisions that are expensive to reverse explicit, with their rejected alternatives and why? |
 | 3 | constraints and invariants | Are the real constraints named — budget, deadline, safety, irreversibility, commitments to others? |
 | 4 | deferrals | Is anything deferred that will be expensive to change once the work has started? |
-| 5 | evidence sufficiency | Is the evidence enough to judge? If not, read what is missing with your own tools when you have them, or name exactly what is missing — a locator, or a question for the mind — instead of inventing a gap. |
+| 5 | evidence sufficiency | Is the evidence enough to judge? If not, read what is missing with your own tools when you have them, or name exactly what is missing — a locator, or a question for the mind — instead of inventing a gap. When the plan repairs something that goes wrong: what shows the cause, and was it seen where the complaint happens or only in an imitation of it? What was already tried for the same complaint, and what does this plan take out once the cause is gone? "Not known yet" is an honest answer, and finding it is then the next step: what restores use may go first, small, removable and called a mitigation, and nothing lasting is built on a guess. Where the cause cannot be measured now, the plan says what the next occurrence will show. |
 | 6 | direction and health | Compare the best current path (including combinations) and proposed change for the same person and aim. What evidence decides the difference? Look for duplicate facts or mechanisms, needless state or loops, concepts scattered across files (DEVELOPMENT "Pragmatic SOLID"). Such an objection names all three: the costly plan element, the existing simpler path to the same intended outcome, and the concrete cost. Otherwise it is advice, as are preferences and lower-rung suggestions. A method the owner fixed is not objectionable this way. For a capability or control, is the gain worth the lasting complexity, on the lowest rung delivering it? Does a new seam ship with its first consumer (DEVELOPMENT "Capability placement")? |
 | 7 | governance (body plans only) | Does the intention contradict BIBLE.md or a frozen contract? Name the principle or contract. A plan that narrows what an integrating focus holds — other rooms, time, people's words — to save room, money or time is a P1 horizon change, not a saving: removing what carries no meaning and the mind's own folding come first, the option that keeps the horizon leads, and the narrowing needs a recorded horizon decision; asking the owner does not make it the recommendation. |
 
@@ -1010,7 +919,9 @@ owner's ask among them), or make a `done_when` claim unverifiable. It names what
 the failure — a `done_when` id, a path, a passage, or the requirement it omits — and what happens.
 Everything else is prose and never holds. A claim you cannot check as written is a question, not
 an objection. A row 6 objection reaches this height only when starting as planned would itself
-build the cost: a durable mechanism, state or boundary that should not exist.
+build the cost: a durable mechanism, state or boundary that should not exist. A row 5
+objection about a cause says what a wrong guess would waste: something lasting built on it,
+or a claim nobody could check. A cause not yet known is by itself a question.
 
 An objection belongs to the defect, never to its remedy: the mind may answer with any change that
 removes the defect, and you judge the changed plan, not whether your remedy was adopted. Narrowing
@@ -1050,8 +961,8 @@ Nobody votes; the mind weighs every open objection and decides.
 Used by `review_change(subject="result")`: the mind asks for it, and under task review Required the host
 asks for it at a root delivery whose result carries produced work; task review Off refuses it. You review
 the RESULT of one task, not a code change. The host builds the subject, frozen at the call, in four parts:
-what was asked (the task, its owner's words and the claims it was held to, the latest accepted plan's
-`done_when` among them), the reply the task gives, what the task produced (files and effects, named by path,
+what was asked (the task, its owner's words and the claims it was held to: those set with the task, else
+the `done_when` of its plan's latest revision, objections open or not), the reply the task gives, what the task produced (files and effects, named by path,
 content hash and exact retained copy, with text excerpts inline) and the host-attested verification receipts.
 
 **One question: does this result do what was asked?**
@@ -1099,10 +1010,9 @@ brief and reaches the repository with its own tools (configured writable session
 use private checking copies without candidate-apply authority) — the intent, the
 complete change, the touched-path manifest, a compact repository index, governance
 navigation and the per-change required-source manifest (a minimum owed to the seat,
-never a claim that everything else is dispensable) are in the brief. On the
-Ouroboros body the questions apply with the `Critical surface whitelist` of the
-Ouroboros Body Layer; on another root (`review_change`, core layer) with the
-universal whitelist of the Change Review Checklist, against the subject's own
+never a claim that everything else is dispensable) are in the brief. Severity
+follows `Critical or advisory` in the Change Review Checklist; on a root that is
+not the Ouroboros body the answers are judged against the subject's own
 documents. A packet seat (a model without tools) is not asked this part, and the
 record says so. This part follows the assumptions and consequences of the change across
 relevant producers and consumers, including connections between changed
@@ -1114,35 +1024,24 @@ disclose gaps, and leave further reading to the agent's judgment (BIBLE P3).
 
 **Output contract:** the seat returns one JSON object whose `coupling` block has one
 entry for every item below (`REVIEW_TWO_PART_OBJECT_CONTRACT` in
-`ouroboros/triad_review.py`; a seat asked this part alone returns the bare array).
+`ouroboros/triad_review.py`; a seat asked this part alone returns the object with the `coupling` key alone).
 PASS is one line: a pointer to what was checked, `see Part 1 <item>` for a defect
 already reported there, or `N/A — <reason>` when the change does not reach the
-question. FAIL names the file:line (or exact artifact) and the violated invariant.
-Several FAIL entries for one item are valid for distinct root causes; never PASS an
-item that also has a FAIL. The gate forwards only FAIL entries; PASS rows stay in
-the record's per-seat answers. The matrix is validated before findings are
+question. FAIL names the file:line (or exact artifact), the violated invariant and
+who is left with what. Several FAIL entries for one item are valid for distinct root
+causes; never PASS an item that also has a FAIL. The gate forwards only FAIL entries;
+PASS rows stay in the record's per-seat answers. The matrix is validated before findings are
 classified (`ouroboros/tools/scope_review_contract.py`): a missing or unexpected
 item, a duplicate PASS, or PASS+FAIL for one item leaves this part unanswered as a
 reviewer output failure; a seat that answered Part 1 without it is recorded
 `coupling_block_missing`, and a wave in which no responding seat answered it
 aggregates `NOT_PERFORMED`, never PASS.
 
-| # | item | what to check | severity when FAIL |
-|---|------|---------------|--------------------|
-| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? | critical if the incompleteness is concrete and evidenced; otherwise advisory |
-| 2 | forgotten_touchpoints | Are there specific coupled files, tests, prompts, docs, configs, or sibling paths that must also change? Name the exact file(s) or symbol(s). | critical if a required touchpoint is concretely omitted; otherwise advisory |
-| 3 | cross_surface_consistency | If behavior changed, do the surfaces that describe it still say what it does — prompts, docs, comments, tool descriptions, automation, user-visible workflow — and do they agree with each other? Severity follows the shared `Critical surface whitelist`: a whitelisted surface (release metadata, tool schema, module map, behavioural documentation of what a tool or command does at runtime, safety contracts) that is now false is critical; commentary, wording and style are advisory. | critical if a whitelisted surface is concretely false; otherwise advisory |
-| 4 | regression_surface | Does wider repository context show a concrete sibling path, migration edge, or parallel flow that remains broken or incomplete after this change? | critical if it leaves a concrete broken/incomplete path; otherwise advisory |
-| 5 | architecture_fit | Does the change fix the owner of the behaviour it touches? Critical in exactly two cases: (1) a violation the `Shared Contract Ownership` section beside this checklist makes critical; (2) the diff creates a second home for a fact or mechanism that already has an owner module — a duplicate store, resolver, state machine, cache or wrapper — or works around a neighbour instead of fixing that owner. A case (2) finding names the owner, the duplicate or work-around (file:symbol) and the concrete path on which they diverge — a write through one home and a read through the other, or a caller still meeting the unfixed owner; that path is the trigger the critical threshold asks for. A narrow fix where the class of problem is wider is advisory. | critical in the two cases above; otherwise advisory |
-| 6 | implicit_contracts | Follow each fact the change creates, alters or relies on through creation → use → eviction/retirement: does every constant, data format, signature, shared state, call/return assumption or protocol invariant another module relies on still hold, with every caller updated? Name the exact module, symbol or call site; DEVELOPMENT.md "Shared behavior and data-flow changes" defines authority, scope, freshness and preservation evidence. | critical if a concrete broken contract or cross-module breakage is cited; otherwise advisory |
-
-### Severity rules
-
-- Any critical FAIL must cite a concrete file, symbol, prompt, doc, test, config, or sibling flow.
-- If the reviewer cannot point to an exact touchpoint, the FAIL must be advisory, not critical.
-- For narrative / prose / cross-surface findings, apply the shared `Critical surface whitelist`
-  defined in the Change Review Checklist section above, with the body's carriers named in the
-  Ouroboros Body Layer when the subject is the body. Only release metadata, tool schema,
-  module map, behavioural documentation, and safety contracts qualify as critical. Wording
-  of explanatory comments, stylistic mismatches in changelogs, and non-contractual prose
-  are advisory regardless of how concrete the citation is.
+| # | item | what to check | severity at most |
+|---|------|---------------|------------------|
+| 1 | intent_alignment | Does the staged change actually fulfill the intended transformation, not merely touch related files? When the brief carries a plan that this change follows, compare the change with the plan's latest text: what it promised and is not here, and what is here that neither it, the owner nor an earlier finding asked for. The plan is the author's account, not law: the owner's words and the goal stand above it, one change may be a slice of it, another means or file list alone is no defect, and a text the council never answered about is a fact to weigh, not a fault. | critical |
+| 2 | forgotten_touchpoints | Are there specific coupled files, tests, prompts, docs, configs, or sibling paths that must also change? Name the exact file(s) or symbol(s). | critical |
+| 3 | cross_surface_consistency | If behavior changed, do the surfaces that describe it still say what it does — prompts, docs, comments, tool descriptions, automation, user-visible workflow — and do they agree with each other? Leaving out an entry that a declared schema already carries is not a mismatch. | critical |
+| 4 | regression_surface | Does wider repository context show a concrete sibling path, migration edge, or parallel flow that remains broken or incomplete after this change? | critical |
+| 5 | architecture_fit | Does the change fix the owner of the behaviour it touches, and is it the simplest change that does? Look for (1) a violation of `Shared Contract Ownership`, where that section is delivered; (2) a second home for a fact or mechanism that already has an owner module — a duplicate store, resolver, state machine, cache or wrapper — or a work-around of a neighbour instead of a fix of that owner: name the owner, the duplicate or work-around (file:symbol) and the concrete path on which they diverge — a write through one home and a read through the other, or a caller still meeting the unfixed owner; (3) more than the goal needs, or something a person who did not write it cannot follow: a mechanism, state or case the goal does without, tangled logic, one behaviour scattered across files. A case (3) finding names the needless piece or the tangled place and the simpler path that keeps the same capabilities; without both it is not a finding, and the size of the diff, its lines and its files never are. Case (3), and a narrow fix where the class of problem is wider, are always advice. | critical |
+| 6 | implicit_contracts | Follow each fact the change creates, alters or relies on through creation → use → eviction/retirement: does every constant, data format, signature, shared state, call/return assumption or protocol invariant another module relies on still hold, with every caller updated? Name the exact module, symbol or call site; DEVELOPMENT.md "Shared behavior and data-flow changes" defines authority, scope, freshness and preservation evidence. | critical |

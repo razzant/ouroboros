@@ -73,6 +73,13 @@ def is_english(tag: object) -> bool:
     return normalized == LANGUAGE_NOT_CHOSEN or normalized.split("-")[0] == "en"
 
 
+def words_tag(tag: object) -> Optional[str]:
+    """The memory a reader of ``tag`` opens: the tag's own, and one ``en`` for English chosen in any region or not at
+    all. That file holds the owner's pins alone (nothing is generated for English) and is absent until the first."""
+    normalized = normalize_language_tag(tag)
+    return normalized if normalized is None or not is_english(normalized) else "en"
+
+
 def language_file_name(tag: str) -> str:
     """The memory file stem for a canonical tag (the tag itself; validated by the caller)."""
     normalized = normalize_language_tag(tag)

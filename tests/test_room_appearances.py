@@ -313,17 +313,17 @@ class TestOwnerReplyLink:
             from ouroboros.task_finalization import TERMINAL_ORIGIN_MODEL_FINAL, prepare_terminal_send_event
             from ouroboros.tools.control_runtime import completion_request
 
-            # Simulate a confirmed start receipt, not a pre-stamped dialogue row. Publish through the
+            # Simulate the act of a start this turn sent, not a pre-stamped dialogue row. Publish through the
             # terminal event, bus and canonical store used by the owner's actual launcher.
             launcher = _ctx(room.root, "launcher", 1)
             launcher.is_direct_chat = True
             launcher.task_metadata = {"origin_suppressed": True}
-            launcher._confirmed_reply_works = {target}
+            launcher.unconfirmed_routing_acts = [{"action": "promote_chat_to_task", "target": target, "about_work": target}]
             words = "I sent that to the work."
             args = {"action": "finish", "answer": words}
             plain, error = completion_request(launcher, args)
             assert not error and "about_work_task_id" not in plain
-            rejected, error = completion_request(launcher, {**args, "about_work": "not-a-confirmed-work"})
+            rejected, error = completion_request(launcher, {**args, "about_work": "not-a-work-it-sent"})
             assert error and rejected is None
             selected, error = completion_request(launcher, {**args, "about_work": target})
             assert not error
@@ -862,6 +862,426 @@ class TestOwnerReplyLink:
         from ouroboros.projects_registry import bind_task_to_project
         bind_task_to_project(room.root, "later", "nova", room.nova, origin={"absent": "system"})
         assert {"Draft plan in Main.", "Please widen the plan."} <= set(_texts(room.root, room.nova))
+
+    @pytest.mark.parametrize("producer", ["before-result", "foreground", "detached"])
+    def test_a_direct_letters_reply_keeps_local_addressing_and_follows_a_later_binding(
+            self, room, monkeypatch, producer):
+        from ouroboros import peer_letter_reply, work_reply
+        from ouroboros.conversation_lease import open_author_intake
+        from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+        from ouroboros.projects_registry import bind_task_to_project
+        from ouroboros.task_results import write_task_result
+        from tests._peer_letter_reply import _row, _selection
+
+        card = _row(room.root, state="done", reply="given", answer="Exact peer words.", to="Sample Peer")
+        task_id = card["task_id"]
+        facts = {"chat_id": 1, "_is_direct_chat": True, "root_task_id": task_id, "delegation_role": "root",
+                 "metadata": {"origin_suppressed": True}}  # the owner door's stamp on every turn it opens
+        if producer == "detached":
+            facts["detached_at"] = "2026-12-21T10:11:13Z"
+        if producer != "before-result":
+            write_task_result(room.root, task_id, "running", **facts)
+        queued = []
+        monkeypatch.setattr(room.bridge, "enqueue_local_message", lambda _text, **payload: queued.append(payload))
+        words = "Follow up on that exact reply."
+        room.bridge.handle_web_message(words, client_message_id="letter-reply", task_metadata=_selection(card, "answer"))
+        row = ds.accepted_row(room.root, 1, "letter-reply").row
+        ref = row["reply_to"]
+        assert ref["target_home"] == "work" and ref["author_label"] == "Sample Peer"
+        if producer == "detached":
+            assert ref["work_task_id"] == task_id and "ordinary" not in ref
+            (room.root / "memory" / "owner_mailbox").mkdir(parents=True, exist_ok=True)
+            assert open_author_intake(room.root, task_id, f"work:{task_id}", attempt=1)
+            ctx = types.SimpleNamespace(DRIVE_ROOT=room.root, PENDING=[],
+                RUNNING={task_id: {"task": {"id": task_id, **facts}, "attempt": 1}})
+            [incoming] = queued
+            delivery = work_reply.route_work_reply(ctx, incoming["task_metadata"]["reply_reference"],
+                                                   incoming["accepted_source_ref"], row)
+            assert (delivery.outcome, delivery.target, delivery.room) == ("delivered", task_id, 1)
+            [mail] = iter_mail_records(_mailbox_path(room.root, task_id))
+            [heard] = mail["owner_rows"]
+            source = peer_letter_reply.captured(heard["_owner_reply_target"])
+            assert (heard["text"], source["author"], source["words"]) == (words, "Sample Peer", "Exact peer words.")
+        else:
+            assert ref["ordinary"] is True and "work_task_id" not in ref
+        assert words not in _texts(room.root, room.nova)
+        if producer == "before-result":
+            write_task_result(room.root, task_id, "running", **facts)
+        bind_task_to_project(room.root, task_id, "nova", room.nova, origin={"absent": "system"})
+        address = format_address(row_address(row))
+        for chat_id in (1, room.nova):
+            status, page = _read(room.root, chat_id, around=address)
+            assert status == 200 and page["anchor"]["state"] == "found"
+            [found] = [item for item in page["messages"] if item.get("row_address") == address]
+            assert found["text"] == words and found["reply_to"]["address"] == ref["address"]
+
+    @staticmethod
+    def _sleeps(room, tid, state="paused", **sleep):
+        """The pause a turn saves before its loop leaves for a cold sleep; a detach is one with its own intent."""
+        from ouroboros.budget_pause import RAIL_MODEL_SLEEP, set_budget_pause
+
+        return set_budget_pause(room.root, tid, {
+            "pause_id": "p-sleep", "state": state, "task_attempt": 1, "reason": "sleep", "rail": RAIL_MODEL_SLEEP,
+            "scope": "root", "root_task_id": tid, "paused_at": 1.0, "source_ref": "src-sleep", "physical_calls": 1,
+            "sleep": {"sleep_id": "s", "until": "2099-01-01T00:00:00Z", **sleep}})
+
+    @classmethod
+    def _letter_author(cls, room, standing, **own):
+        """A direct Main author with an answered letter, as the host keeps it: its saved record and pause, its queue or
+        RUNNING row, the router's view. ``waking``: its sleep's grant awaits a worker; ``woken``: back on its lane.
+        ``own``: the facts of a turn other than the one my human opened in Main."""
+        from ouroboros.budget_pause import exact_pause_marker
+        from ouroboros.consciousness_wake import wake_task_metadata
+        from ouroboros.task_carrier import LANE_CONVERSATION
+        from ouroboros.task_results import write_task_result
+        from tests._peer_letter_reply import _row
+
+        (room.root / "memory" / "owner_mailbox").mkdir(parents=True, exist_ok=True)
+        card = _row(room.root, roles={"chat_id": own.get("chat_id", 1)}, state="done", reply="given",
+                    answer="Exact peer words.", to="Sample Peer")
+        tid, carrier = card["task_id"], {"kind": "direct", "lane": LANE_CONVERSATION}
+        metadata = wake_task_metadata("act", "heartbeat") if standing == "own-clock" else {"origin_suppressed": True}
+        facts = {"chat_id": 1, "_is_direct_chat": True, "root_task_id": tid, "delegation_role": "root",
+                 "metadata": metadata, **own}
+        write_task_result(room.root, tid, "running", execution_owner=carrier, **facts)
+        task = {"id": tid, "_execution_owner": carrier, "_attempt": 1, **facts}
+        if state := {"asleep": "paused", "waking": "resume_granted", "woken": "resumed"}.get(standing):
+            pause = cls._sleeps(room, tid, state)
+            if standing == "asleep":
+                task["_budget_pause"] = exact_pause_marker(pause)
+            elif standing == "waking":
+                task["_budget_pause_resume"] = {"pause_id": "p-sleep", "grant_id": "g", "selected_by": "sleep_wake",
+                                                "pause": exact_pause_marker(pause)}
+        queued, turns = standing in {"asleep", "waking"}, []
+        running = {tid: {"task": task, "lane": LANE_CONVERSATION, "reply_expected": True, "attempt": 1}}
+        ctx = types.SimpleNamespace(DRIVE_ROOT=room.root, PENDING=[task] if queued else [],
+                                    RUNNING={} if queued else running,
+                                    handle_chat_direct=lambda *a, **k: turns.append((a, k)))
+        return card, task, ctx, turns
+
+    def _leaves(self, room, ctx, task, how):
+        """What happens to an author between a Reply's acceptance and its delivery. ``parking``: its loop saved the
+        sleep and left, its row is not parked yet."""
+        from ouroboros.budget_pause import exact_pause_marker
+        from ouroboros.conversation_lease import _intake_path
+        from ouroboros.model_detach import detached_fields
+        from ouroboros.projects_registry import bind_task_to_project
+
+        tid = task["id"]
+        if how == "moved":
+            bind_task_to_project(room.root, tid, "nova", room.nova, origin={"absent": "system"})
+            return
+        detach = ({"intent": "continue_in_background", "detached_at": 1797847920.0, "detached_by": "mind"}
+                  if how == "detached" else {})
+        pause = self._sleeps(room, tid, "pausing" if how == "parking" else "paused", **detach)
+        _intake_path(room.root, tid).unlink(missing_ok=True)  # a park leaves no fact (``root_intake``)
+        if how != "parking":
+            ctx.RUNNING.pop(tid)
+            task.update(detached_fields(task, pause), _budget_pause=exact_pause_marker(pause))
+            ctx.PENDING.append(task)
+
+    @staticmethod
+    def _letter_reply(room, card, words, message_id, chat_id=1):
+        """The web door's own acceptance of a Reply to the letter's answer: its saved row and the packet it queued."""
+        from tests._peer_letter_reply import _selection
+
+        room.bridge.handle_web_message(words, client_message_id=message_id, chat_id=chat_id,
+                                       task_metadata=_selection(card, "answer"))
+        packet = room.bridge._inbox.get_nowait()
+        return (ds.accepted_row(room.root, chat_id, message_id).row,
+                {**packet, "origin_message_ref": packet["accepted_source_ref"]})
+
+    @pytest.mark.parametrize("standing", ["asleep", "waking", "own-clock"])
+    def test_a_letters_reply_reaches_its_direct_author_past_the_foreground_and_then_its_room(
+            self, room, monkeypatch, standing):
+        """Main's ordinary input reads neither a cold sleeper nor a wake of the own clock, so a Reply to their letter is
+        addressed: the live root hears it once and no second author opens. Accepted before that root ended and routed
+        after, it is answered here. A Reply to the same author's ordinary row keeps its ordinary meaning."""
+        from contextlib import nullcontext
+
+        from ouroboros import peer_letter_reply
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import root_intake
+        from ouroboros.model_sleep import wake_reason
+        from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+        from ouroboros.task_results import write_task_result
+
+        monkeypatch.setattr("supervisor.consciousness_carriers.own_time_enabled", lambda _root: True)
+        card, task, ctx, turns = self._letter_author(room, standing)
+        tid, waiting = task["id"], json.dumps(ctx.PENDING)
+        with root_intake(room.root, task) if standing == "own-clock" else nullcontext():
+            row, packet = self._letter_reply(room, card, "Ask the peer for the source.", "letter-live")
+            assert row["reply_to"]["work_task_id"] == tid and "ordinary" not in row["reply_to"]
+            router._route_owner_message(room.bridge, ctx, packet)
+            late, late_packet = self._letter_reply(room, card, "And the second source?", "letter-late")
+        assert not turns and json.dumps(ctx.PENDING) == waiting, "the live author answers; its row waits as it stood"
+        [mail] = iter_mail_records(_mailbox_path(room.root, tid))
+        [heard] = mail["owner_rows"]
+        source = peer_letter_reply.captured(heard["_owner_reply_target"])
+        assert mail["work_reply"] is True and heard["text"] == row["text"]
+        assert (source["author"], source["words"]) == ("Sample Peer", "Exact peer words.")
+        if standing == "asleep":
+            sleeper = _ctx(room.root, tid, 1)
+            sleeper.task_attempt = 1
+            assert wake_reason(sleeper, task["_budget_pause"]["sleep"]) == "owner_text"
+
+        spoken = ds.append(room.root, "chat", {"ts": "2026-12-21T10:12:00Z", "direction": "out", "chat_id": 1,
+                           "task_id": tid, "type": "proactive_message", "text": "An update from this author."}).row
+        plain, _ = _owner(room.bridge, room.root, "About that update.", format_address(row_address(spoken)),
+                          message_id="plain")
+        assert plain["reply_to"]["ordinary"] is True and "work_task_id" not in plain["reply_to"]
+
+        ctx.RUNNING.clear()
+        ctx.PENDING.clear()
+        write_task_result(room.root, tid, "completed", result="Done.")
+        router._route_owner_message(room.bridge, ctx, late_packet)
+        [(args, turn)] = turns
+        fact = turn["task_metadata"]["routing_contract"]["work_reply"]
+        assert args[:2] == (1, late["text"]) and (fact["target"], fact["state"]) == (tid, "not_reading")
+        assert late["text"] not in str(list(iter_mail_records(_mailbox_path(room.root, tid))))
+
+    @pytest.mark.parametrize("standing", ["foreground", "woken"])
+    def test_a_letters_reply_to_the_rooms_awake_author_stays_its_ordinary_input(self, room, standing):
+        """Main's foreground turn, also once back on its lane from a cold sleep, reads the room's ordinary input: a
+        Reply to its letter stays that input and reaches the same turn once."""
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import open_author_intake
+        from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+
+        card, task, ctx, turns = self._letter_author(room, standing)
+        assert open_author_intake(room.root, task["id"], "owner:1", attempt=1)
+        row, packet = self._letter_reply(room, card, "Use that answer.", "letter-live")
+        assert row["reply_to"]["ordinary"] is True and "work_task_id" not in row["reply_to"]
+        router._route_owner_message(room.bridge, ctx, packet)
+        [mail] = iter_mail_records(_mailbox_path(room.root, task["id"]))
+        assert not turns and mail["msg_id"] == f"letter-live:{task['id']}" and "work_reply" not in mail
+
+    @pytest.mark.parametrize("other", ["reading", "saved-opening"])
+    def test_a_letters_reply_is_its_authors_alone_beside_another_reading_turn(self, room, other):
+        """The other Main turn reads now or awaits its first step after an update. Neither takes a Reply to this
+        author's letter: once the author stops reading, the Reply gets its own turn. Plain words still go through."""
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import follow_loop_admission, open_author_intake
+        from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+        from ouroboros.task_results import write_task_result
+
+        def heard(turn):
+            return [mail["msg_id"] for mail in iter_mail_records(_mailbox_path(room.root, turn))]
+
+        card, task, ctx, turns = self._letter_author(room, "foreground")
+        tid = task["id"]
+        assert open_author_intake(room.root, tid, "owner:1", attempt=1)
+        beside = {**task, "id": "beside", "root_task_id": "beside"}
+        if other == "saved-opening":
+            from supervisor.conversation_lane import PREPARE_KEY, saved_opening
+
+            beside[PREPARE_KEY] = {"reply_expected": True}
+            assert saved_opening(beside)
+            ctx.PENDING.append(beside)
+        else:
+            ctx.RUNNING["beside"] = {**ctx.RUNNING[tid], "task": beside}
+            assert open_author_intake(room.root, "beside", "owner:1", attempt=1)
+        router._route_owner_message(room.bridge, ctx, self._letter_reply(room, card, "Use that answer.", "live")[1])
+        assert not turns and heard(tid) == [f"live:{tid}"] and heard("beside") == []
+
+        follow_loop_admission(types.SimpleNamespace(task_metadata={}, drive_root=room.root, task_id=tid,
+                                                    task_attempt=None), False)  # its final drain has read last
+        router._route_owner_message(room.bridge, ctx, self._letter_reply(room, card, "And its source?", "closed")[1])
+        ctx.RUNNING.pop(tid)
+        write_task_result(room.root, tid, "completed", result="Done.")
+        router._route_owner_message(room.bridge, ctx, self._letter_reply(room, card, "One more thing.", "ended")[1])
+        assert [args[1] for args, _ in turns] == ["And its source?", "One more thing."]
+        facts = [turn["task_metadata"]["routing_contract"]["work_reply"] for _, turn in turns]
+        assert [(fact["target"], fact["state"]) for fact in facts] == [(tid, "not_reading")] * 2
+        assert heard(tid) == [f"live:{tid}"] and heard("beside") == []
+
+        room.bridge.handle_web_message("Plain words.", client_message_id="plain")
+        packet = room.bridge._inbox.get_nowait()
+        router._route_owner_message(room.bridge, ctx, {**packet, "origin_message_ref": packet["accepted_source_ref"]})
+        assert heard("beside") == ["plain:beside"] and len(turns) == 2
+
+    @pytest.mark.parametrize("how", ["parking", "asleep", "detached", "moved", "inside-the-attempt"])
+    def test_a_letters_reply_follows_its_author_that_left_after_the_acceptance(self, room, monkeypatch, how):
+        """Accepted while its author read this chat, the Reply is routed after that author parked for a sleep, detached
+        or moved to a Project, or parks inside the very attempt to hand it over. The refusal is proven, so the same
+        Reply follows the author by address: held once however often it is routed, it ends the sleep, and no second
+        author opens. Another turn reading here keeps a quiet copy and never takes the author's place."""
+        from ouroboros import peer_letter_reply
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import open_author_intake
+        from ouroboros.model_sleep import wake_reason
+        from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+
+        card, task, ctx, turns = self._letter_author(room, "foreground")
+        tid = task["id"]
+        ctx.RUNNING["beside"] = {**ctx.RUNNING[tid], "task": {**task, "id": "beside", "root_task_id": "beside"}}
+        for turn in (tid, "beside"):
+            assert open_author_intake(room.root, turn, "owner:1", attempt=1)
+        row, packet = self._letter_reply(room, card, "And its source?", "letter-live")
+        assert row["reply_to"]["ordinary"] is True and "work_task_id" not in row["reply_to"]
+        if how == "inside-the-attempt":
+            stage = router._stage_mailbox_attachments
+            monkeypatch.setattr(router, "_stage_mailbox_attachments",
+                                lambda *args: self._leaves(room, ctx, task, "parking") or stage(*args))
+        else:
+            self._leaves(room, ctx, task, how)
+        for _ in range(2):
+            router._route_owner_message(room.bridge, ctx, packet)
+
+        assert not turns
+        [mail] = iter_mail_records(_mailbox_path(room.root, tid))
+        [heard] = mail["owner_rows"]
+        source = peer_letter_reply.captured(heard["_owner_reply_target"])
+        assert mail["work_reply"] is True and heard["text"] == row["text"]
+        assert (source["author"], source["words"]) == ("Sample Peer", "Exact peer words.")
+        [copy] = iter_mail_records(_mailbox_path(room.root, "beside"))
+        assert copy["host_carried"] == {"went_to": tid, "context_only": True} and "work_reply" not in copy
+        if sleep := (task.get("_budget_pause") or {}).get("sleep"):
+            sleeper = _ctx(room.root, tid, 1)
+            sleeper.task_attempt = 1
+            assert wake_reason(sleeper, sleep) == "owner_text"
+
+    def test_an_unconfirmed_direct_write_of_a_letters_reply_is_never_followed_by_address(self, room, monkeypatch):
+        """The author read this chat and the row landed, but its append lost the confirmation: one unconfirmed receipt
+        names that author, and neither its address nor a turn of its own takes the same words again."""
+        from ouroboros import owner_mailbox as mailbox
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import open_author_intake
+
+        card, task, ctx, turns = self._letter_author(room, "foreground")
+        tid = task["id"]
+        assert open_author_intake(room.root, tid, "owner:1", attempt=1)
+        target, append = mailbox._mailbox_path(room.root, tid), mailbox.append_jsonl
+        monkeypatch.setattr(mailbox, "append_jsonl",
+                            lambda path, entry, **kw: append(path, entry, **kw) and path != target)
+        monkeypatch.setattr("ouroboros.work_reply.route_work_reply", lambda *_a: pytest.fail("a second delivery path"))
+        router._route_owner_message(room.bridge, ctx,
+                                    self._letter_reply(room, card, "Use that answer.", "letter-live")[1])
+        assert not turns
+        assert [mail["msg_id"] for mail in mailbox.iter_mail_records(target)] == [f"letter-live:{tid}"]
+        assert [(frame["target"], frame["status"]) for frame in room.host.frames
+                if frame.get("action") == "mailbox_delivery"] == [(tid, "unconfirmed")]
+
+    @pytest.mark.parametrize("standing", ["foreground", "asleep"])
+    def test_a_main_reply_reaches_the_letters_author_opened_from_telegram_and_returns_to_main(self, room, standing):
+        """My human opened the work from Telegram and picks its letter in Web Main. That turn reads only its own chat,
+        so the Reply goes to it by address, awake or asleep, and its answer stands in Main under the row it answers,
+        never in Telegram."""
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import open_author_intake
+        from ouroboros.loop_round_limits import _drain_incoming_messages
+        from ouroboros.owner_mailbox import _mailbox_path, iter_mail_records
+        from supervisor import message_bus
+
+        message_bus.accept_local_message(
+            room.bridge, room.root, "Write to the peer.", chat_id=777001, user_id=777001,
+            client_message_id="tg:123:777001:10", source="skill:telegram",
+            transport={"kind": "telegram", "conversation_id": "777001", "bot_id": "123"})
+        opening = room.bridge._inbox.get_nowait()["accepted_source_ref"]
+        card, task, ctx, turns = self._letter_author(room, standing, chat_id=777001,
+                                                     metadata={"origin_message_ref": opening})
+        tid, answer = task["id"], "It came from the second report."
+        if standing == "foreground":
+            assert open_author_intake(room.root, tid, "owner:777001", attempt=1)
+        row, packet = self._letter_reply(room, card, "Where did that come from?", "letter-live")
+        router._route_owner_message(room.bridge, ctx, packet)
+        [mail] = iter_mail_records(_mailbox_path(room.root, tid))
+        assert not turns and mail["work_reply"] is True and mail["owner_rows"][0]["text"] == row["text"]
+
+        recipient = _ctx(room.root, tid, 777001, queue.Queue())
+        _drain_incoming_messages([], queue.Queue(), room.root, tid, None, set(), recipient)
+        assert _send_user_message(recipient, answer, reply_to_relay="").startswith("OK:")
+        room.host.handle(recipient.event_queue.get_nowait())
+        frames = [frame for frame in room.host.frames if frame.get("content") == answer]
+        assert [(frame["chat_id"], frame["reply_to"]["address"]) for frame in frames] == [
+            (1, format_address(row_address(row)))]
+        assert not any(frame.get("transport") for frame in frames) and not recipient._open_relays
+
+        # The cross-transport recipient exception belongs to a verified letter part, not to every work card.
+        plain, [admitted] = _owner(room.bridge, room.root, "And the schedule?", f"task:{tid}",
+                                   message_id="ordinary-work-reply")
+        assert plain["reply_to"]["work_task_id"] == tid
+        router._route_owner_message(room.bridge, ctx, {**admitted, "text": plain["text"],
+                                                       "origin_message_ref": admitted["accepted_source_ref"]})
+        [(args, turn)] = turns
+        assert args[:2] == (1, plain["text"])
+        assert turn["task_metadata"]["routing_contract"]["work_reply"]["state"] == "unresolved"
+        assert list(iter_mail_records(_mailbox_path(room.root, tid))) == [mail]
+
+    @pytest.mark.parametrize("opener", ["nobody", "a-note", "presence", "a-note-in-main"])
+    def test_a_letters_reply_is_never_followed_to_a_turn_my_human_did_not_open(self, room, opener):
+        """An open intake, an ``owner:`` key and a chat number prove no owner door. A turn nobody stamped, one an
+        agent's note opened and a Presence turn never take the Reply by address: it is answered here."""
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import open_author_intake
+        from ouroboros.dialogue_provenance import recorded_author
+        from ouroboros.owner_mailbox import _mailbox_path
+
+        note = {"metadata": {}, "admission_author": {"author": recorded_author("Sample program"),
+                                                     "row_address": "row:1@t#abc"}}
+        own = {"nobody": {"metadata": {}}, "a-note": note, "a-note-in-main": note,
+               "presence": {"metadata": {"origin_suppressed": True, "presence": {
+                   "binding_id": "b1", "event": {"conversation_key": "k", "source_event_id": "e1"}}}}}[opener]
+        chat_id = 1 if opener == "a-note-in-main" else 777001
+        card, task, ctx, turns = self._letter_author(room, "foreground", chat_id=chat_id, **own)
+        assert open_author_intake(room.root, task["id"], f"owner:{chat_id}", attempt=1)
+        row, packet = self._letter_reply(room, card, "And its source?", "letter-live")
+        if opener == "a-note-in-main":
+            self._leaves(room, ctx, task, "asleep")
+        router._route_owner_message(room.bridge, ctx, packet)
+        [(args, turn)] = turns
+        assert args[:2] == (1, row["text"])
+        assert turn["task_metadata"]["routing_contract"]["work_reply"]["state"] == "unresolved"
+        assert not _mailbox_path(room.root, task["id"]).exists()
+
+    def test_a_project_letters_reply_before_any_result_goes_to_its_author_beside_another_reading_work(self, room):
+        """A Project turn's letter is picked before that turn saved any result, so its record cannot name the work yet.
+        Two works read the room, where ordinary words would open a turn of their own: the Reply goes to its author by
+        address, and the other work keeps it as context."""
+        from ouroboros import server_owner_routing as router
+        from ouroboros.conversation_lease import root_intake
+        from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT, _mailbox_path, iter_mail_records
+        from ouroboros.task_carrier import LANE_CONVERSATION
+        from tests._peer_letter_reply import _row
+
+        (room.root / "memory" / "owner_mailbox").mkdir(parents=True, exist_ok=True)
+        card = _row(room.root, roles={"chat_id": room.nova}, state="done", reply="given", answer="Exact peer words.",
+                    to="Sample Peer")
+        tid, turns = card["task_id"], []
+        task = {"id": tid, "chat_id": room.nova, "project_id": "nova", "_is_direct_chat": True, "root_task_id": tid,
+                "delegation_role": "root", "metadata": {"origin_suppressed": True}, "_attempt": 1,
+                "_execution_owner": {"kind": "direct", "lane": LANE_CONVERSATION}}
+        other = {"id": "nova-root", "chat_id": room.nova, "project_id": "nova"}
+        ctx = types.SimpleNamespace(DRIVE_ROOT=room.root, PENDING=[], RUNNING={
+            tid: {"task": task, "lane": LANE_CONVERSATION, "reply_expected": True, "attempt": 1},
+            "nova-root": {"task": other, "attempt": 1}}, handle_chat_direct=lambda *a, **k: turns.append((a, k)))
+        with root_intake(room.root, task), root_intake(room.root, other):
+            row, packet = self._letter_reply(room, card, "And its source?", "letter-live", chat_id=room.nova)
+            assert row["reply_to"]["ordinary"] is True and "work_task_id" not in row["reply_to"]
+            router._route_owner_message(room.bridge, ctx, packet)
+        [mail] = iter_mail_records(_mailbox_path(room.root, tid))
+        assert not turns and mail["work_reply"] is True and mail["owner_rows"][0]["text"] == row["text"]
+        [copy] = iter_mail_records(_mailbox_path(room.root, "nova-root"))
+        assert copy["host_carried"] == {"went_to": tid, "context_only": True, PROJECT_REPLY_CONTEXT: True}
+        assert "work_reply" not in copy
+
+    def test_a_letter_card_is_placed_without_project_origins(self, room, monkeypatch):
+        """A letter card is outgoing speech: its room and its work place it, so its Reply reads no Project's origins."""
+        from ouroboros import project_dialogue
+        from ouroboros.chat_references import ingress_reply
+        from ouroboros.peer_letter_reply import PeerLetterReplyUnavailable
+        from tests._peer_letter_reply import _row, _selection
+
+        scans, read = [], project_dialogue.source_refs_for_project
+        monkeypatch.setattr(project_dialogue, "source_refs_for_project",
+                            lambda root, chat, **kw: scans.append(chat) or read(root, chat, **kw))
+        other = _project(room.root, "other")
+        card = _row(room.root, roles={"chat_id": room.nova, "task_id": "nova-root"}, direct=False)
+        picked = _selection(card, "letter")
+        assert ingress_reply(room.root, picked, web_chat_id=room.nova)["work_task_id"] == "nova-root"
+        with pytest.raises(PeerLetterReplyUnavailable):
+            ingress_reply(room.root, picked, web_chat_id=other)
+        assert not scans
 
     def _main_fallback_ctx(self, room):
         from ouroboros.conversation_lease import open_author_intake

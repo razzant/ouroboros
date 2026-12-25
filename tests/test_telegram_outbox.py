@@ -12,212 +12,24 @@ import asyncio
 import base64
 import json
 import os
-import socket
 import sys
-import time
-import urllib.parse
 from pathlib import Path
 
 import pytest
 
-from tests.test_telegram_proxy import _Api, _TOKEN, _load
+from tests._telegram_bridge import (
+    _BOT,
+    _LONG,
+    _Bridge,
+    _closed_base,
+    _exact,
+    _not_delivered,
+    _Origin,
+    _run,
+    _until,
+)
 
 _REPO = Path(__file__).resolve().parents[1]
-_MESSAGE_METHODS = frozenset({"sendMessage", "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "editMessageText"})
-_BOT = _TOKEN.split(":", 1)[0]
-_LONG = " ".join(f"word{index}" for index in range(1200))  # three Telegram messages
-
-
-class _Origin:
-    """A Bot API origin: each message request takes the next ``script`` action (``ok`` once it runs out):
-    ``close`` (read the request, answer nothing), ``hang``, ``429:<seconds>`` or an HTTP status to refuse with.
-    ``close_after`` stops listening after that many answered message requests."""
-
-    def __init__(self, script=(), *, close_after=None):
-        self.script, self.close_after = list(script), close_after
-        self.requests: list[tuple[str, str, dict, bytes]] = []  # (method, path, form, body)
-        self.answered, self.next_id, self.port = 0, 500, 0
-        self.hanging = asyncio.Event()
-        self._server, self._handlers = None, set()
-
-    @property
-    def base(self) -> str:
-        return f"http://127.0.0.1:{self.port}"
-
-    def sent(self, method="sendMessage") -> list[dict]:
-        return [form for name, _path, form, _body in self.requests if name == method]
-
-    def methods(self) -> list[str]:
-        return [name for name, *_rest in self.requests]
-
-    async def __aenter__(self):
-        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
-        self.port = self._server.sockets[0].getsockname()[1]
-        return self
-
-    async def __aexit__(self, *_exc):
-        self._server.close()
-        for handler in list(self._handlers):  # a hung request ends with its origin
-            handler.cancel()
-        await asyncio.gather(*self._handlers, return_exceptions=True)
-
-    async def _serve(self, reader, writer):
-        self._handlers.add(asyncio.current_task())
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-            first, *lines = head.decode("latin-1").split("\r\n")
-            headers = dict(line.lower().split(": ", 1) for line in lines if ": " in line)
-            body = await reader.readexactly(int(headers.get("content-length", 0)))
-            path = urllib.parse.urlsplit(first.split(" ")[1]).path
-            method = path.rsplit("/", 1)[-1]
-            form = {}
-            if headers.get("content-type", "").startswith("application/x-www-form-urlencoded"):
-                form = {key: values[-1] for key, values in urllib.parse.parse_qs(body.decode()).items()}
-            self.requests.append((method, path, form, body))
-            action = self.script.pop(0) if method in _MESSAGE_METHODS and self.script else "ok"
-            if action == "close":
-                return
-            if action == "hang":
-                self.hanging.set()
-                await asyncio.Event().wait()
-            status, payload = self._answer(method, form, action)
-            writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
-                         "Connection: close\r\n\r\n".encode() + payload)
-            await writer.drain()
-            if method in _MESSAGE_METHODS and status == 200:
-                self.answered += 1
-                if self.close_after is not None and self.answered >= self.close_after:
-                    self._server.close()  # a later request finds nothing listening: it never left
-        finally:
-            writer.close()
-            self._handlers.discard(asyncio.current_task())
-
-    def _answer(self, method: str, form: dict, action: str) -> tuple[int, bytes]:
-        if action.startswith("429:"):
-            wait = int(action.split(":", 1)[1])
-            body = {"ok": False, "error_code": 429, "description": f"Too Many Requests: retry after {wait}",
-                    "parameters": {"retry_after": wait}}
-            return 429, json.dumps(body).encode()
-        if action == "missing":  # Telegram refusing a strict native reply whose message is gone
-            return 400, json.dumps({"ok": False, "error_code": 400,
-                                    "description": "Bad Request: message to be replied not found"}).encode()
-        if action != "ok":
-            return int(action), json.dumps({"ok": False, "error_code": int(action), "description": "No"}).encode()
-        if method == "editMessageText":
-            result = {"message_id": int(form.get("message_id") or 0), "chat": {"id": 42}}
-        elif method in _MESSAGE_METHODS:
-            self.next_id += 1
-            result = {"message_id": self.next_id, "chat": {"id": 42}}
-        else:
-            result = True
-        return 200, json.dumps({"ok": True, "result": result}).encode()
-
-
-class _Registrar(_Api):
-    """The PluginAPI ``register()`` meets; it keeps the subscriptions and supervised tasks registered."""
-
-    def __init__(self, state_dir, token=_TOKEN):
-        super().__init__(state_dir, {"TELEGRAM_BOT_TOKEN": token})
-        self.subscriptions, self.tasks = {}, {}
-
-    def subscribe_event(self, topic, handler):
-        self.subscriptions[topic] = handler
-
-    def register_supervised_task(self, name, factory, **_policy):
-        self.tasks[name] = factory
-
-    def register_route(self, *_args, **_kwargs):
-        pass
-
-    def register_settings_section(self, *_args, **_kwargs):
-        pass
-
-    def on_unload(self, _callback):
-        pass
-
-
-def _not_delivered(bridge) -> str:
-    """The Delivery issues list of Settings' Telegram form, as its route answers it."""
-    return bridge.module("telegram_connection")._outcomes_words(bridge.outbox.summary(), time.time())
-
-
-def _closed_base() -> str:
-    """An origin with nothing listening: every request to it fails before it leaves."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return f"http://127.0.0.1:{probe.getsockname()[1]}"
-
-
-class _Bridge:
-    """One load of the shipped skill on ``state``: its own modules, PluginAPI, journal and sender."""
-
-    def __init__(self, state: Path, base: str, *, token=_TOKEN, **settings):
-        state.mkdir(exist_ok=True)
-        self.state, self.settings = state, settings
-        self.serve(base)
-        self.plugin, self.telegram_api, _notifier = _load()
-        self.plugin._HONOR_ENV_PROXIES = False
-        self.plugin.register_miniapp = lambda _api: False
-        self.api = _Registrar(state, token)
-        self.plugin.register(self.api)
-        self.outbox = self.plugin.outbox_for(self.api)
-        self.now = 1_800_000_000.0
-        self.outbox.clock = lambda: self.now
-        self.sender = None
-
-    def module(self, name: str):
-        return sys.modules[f"{self.plugin.__package__}.lib.{name}"]
-
-    def serve(self, base: str) -> None:
-        """Save ``base`` as the Bot API server; the next request goes there (as a Save in Settings does)."""
-        (self.state / "settings.json").write_text(json.dumps({"TELEGRAM_CHAT_ID": "42", "TELEGRAM_API_BASE": base,
-                                                              **self.settings}), encoding="utf-8")
-
-    async def publish(self, topic: str, event: dict) -> None:
-        await self.api.subscriptions[topic](event)
-
-    def start(self) -> None:
-        self.sender = asyncio.ensure_future(self.api.tasks["outbox"]())
-
-    async def stop(self) -> None:
-        if self.sender is not None:
-            self.sender.cancel()
-            await asyncio.gather(self.sender, return_exceptions=True)
-
-    def waiting(self) -> list[dict]:
-        return [record for record in self.outbox._ops.values() if record["state"] in {"pending", "retry_wait", "sending"}]
-
-    async def drain(self, timeout: float = 10.0) -> None:
-        """Let the sender run every waiting operation, moving the clock to each one's due time."""
-        if self.sender is None:
-            self.start()
-        await _until(lambda: self.outbox.summary()["loaded"])  # a new load reads what waited at the last stop
-        deadline = time.monotonic() + timeout
-        while self.waiting() or self.outbox._fifo().locked():  # until the last run has settled its files
-            assert time.monotonic() < deadline, f"still waiting: {self.waiting()}"
-            record, wait = self.outbox._next()
-            if record is None and wait:  # the oldest one waits: its time comes
-                self.now += wait
-            self.outbox.wake()
-            await asyncio.sleep(0.01)
-
-    def records(self) -> list[dict]:
-        return sorted(self.outbox._ops.values(), key=lambda record: record["seq"])
-
-    def files(self) -> list[str]:
-        root = self.state / "outbox"
-        return sorted(path.name for path in root.iterdir()) if root.exists() else []
-
-
-async def _until(condition, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "condition not reached"
-        await asyncio.sleep(0.01)
-
-
-def _run(scenario):
-    asyncio.run(asyncio.wait_for(scenario(), timeout=60))
 
 
 def test_a_reply_that_never_left_waits_and_arrives_once_when_telegram_answers(tmp_path):
@@ -298,6 +110,55 @@ def test_a_long_reply_resumes_at_its_first_unsent_part(tmp_path):
         assert [form["text"] for form in first.sent()] == chunks[:1]  # the delivered part is never resent
         assert [form["text"] for form in second.sent()] == chunks[1:]
         await bridge.stop()
+    _run(scenario)
+
+
+# What the bridge before 1.6.19 saved for a photo with 1500 characters of caption that never left (its own record, e210776aa).
+_FORMER_PHOTO = {"n": 0, "method": "sendPhoto", "state": "retry_wait", "attempts": 1,
+                 "fingerprint": "5af87c7265af65418f0d946aabb7aa0eb119e43021858a47e5d338bc9e92cf7e"}
+
+
+@pytest.mark.parametrize("saved", ["nothing left", "refused, its other form waits", "the text left",
+                                   "the owner's chat changed"])
+def test_a_photo_the_former_bridge_saved_with_its_caption_still_arrives_whole(tmp_path, saved):
+    """Telegram refuses a caption over 1024, so it goes as a message of its own first. A send saved in the former
+    form starts over while nothing of it has left, also once Telegram refused it and its document form waits; one whose
+    text already left goes on with its photo alone; one waiting for another chat than today's stays stopped, as any
+    changed send does."""
+    photo = {"image_base64": base64.b64encode(b"photo").decode(), "mime": "image/png", "transport": {}}
+    caption = "short, but measured longer before" if saved == "the text left" else "x" * 1500
+
+    async def always_text_first(client, chat_id, words):
+        await client.send_message(chat_id, words)
+        return ""
+
+    async def scenario():
+        async with _Origin(["ok", "429:1"]) as first, _Origin() as second:
+            former = _Bridge(tmp_path / "state", first.base if saved == "the text left" else _closed_base())
+            if saved == "the text left":
+                former.telegram_api.TelegramClient.media_caption = always_text_first
+            await former.publish("chat.photo", {**photo, "caption": caption})
+            [record] = former.records()
+            await former.stop()
+            if saved != "the text left":
+                path = tmp_path / "state" / "outbox" / f"{record['id']}.json"
+                parts = [_FORMER_PHOTO] if saved != "refused, its other form waits" else [
+                    {**_FORMER_PHOTO, "state": "refused"}, {**_FORMER_PHOTO, "n": 1, "method": "sendDocument"}]
+                path.write_text(json.dumps({**record, "parts": parts}), encoding="utf-8")
+            bridge = _Bridge(tmp_path / "state", second.base,
+                             **({"TELEGRAM_CHAT_ID": "43"} if saved == "the owner's chat changed" else {}))
+            await bridge.drain()
+            await bridge.stop()
+        if saved == "the owner's chat changed":
+            [stopped] = bridge.records()
+            assert stopped["reason"] == "changed" and not any(name.startswith("send") for name in second.methods())
+            return
+        assert bridge.records() == []
+        sent = [name for name in (*first.methods(), *second.methods()) if name.startswith("send")]
+        assert sent == ["sendMessage", *(["sendPhoto"] if saved == "the text left" else []), "sendPhoto"]
+        assert [form["text"] for form in (*first.sent(), *second.sent())] == [caption], "the words arrive once"
+        [picture] = [body for name, _path, _form, body in second.requests if name == "sendPhoto"]
+        assert b"photo" in picture and caption.encode() not in picture
     _run(scenario)
 
 
@@ -713,13 +574,6 @@ def test_what_no_bot_took_yet_goes_out_whole_through_the_token_in_force(tmp_path
         assert bridge.records() == []  # delivered whole: the old bot never took a part of it
         await bridge.stop()
     _run(scenario)
-
-
-def _exact(card_message_id=0):
-    """An accepted exact Reply's own turn as the host addresses it (``chat_references.exact_reply_transport``)."""
-    return {"kind": "telegram", "conversation_id": "42", "bot_id": _BOT, "host_address": "reply", "exact_reply": {
-        "owner_message_id": 10, "child_task_id": "helper",
-        **({"card_message_id": card_message_id} if card_message_id else {})}}
 
 
 def test_an_exact_replys_parts_keep_their_first_anchor_and_a_delivered_part_is_never_resent(tmp_path):

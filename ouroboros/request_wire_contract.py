@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
+from ouroboros.hopscotch import PROFILE as HOPSCOTCH, is_hopscotch_target
 from ouroboros.utils import (
     is_credential_header_name,
     is_secret_key_name,
@@ -50,7 +51,7 @@ OPTIONAL_REQUEST_FIELDS = OPTIONAL_SAMPLING_FIELDS + (
 NESTED_REASONING_FIELD = "extra_body.reasoning"
 NESTED_THINKING_FIELD = "extra_body.thinking"
 NESTED_TEMPLATE_FIELD = "extra_body.chat_template_kwargs"  # a local server's template switch for ``none``
-MESSAGE_REASONING_CONTENT_FIELD = "messages.reasoning_content"  # echoed assistant thinking on generic Chat
+MESSAGE_REASONING_CONTENT_FIELD = "messages.reasoning_content"  # echoed assistant thinking on generic Chat and Z.ai
 ANTHROPIC_REASONING_FIELDS = ("thinking", "output_config")
 CACHE_HINT_FIELDS = ("cache_control.ttl", "tools.cache_control", "cache_control")  # narrowest first: cache_hint_holders
 DROP_FIELDS = frozenset((
@@ -461,6 +462,7 @@ class RequestWireProfile:
     template_effort: str = ""  # the template switch's form: evidence learned with it binds to that form alone
     requires_reasoning_echo: bool = False
     schema_version: int = REQUEST_WIRE_SCHEMA_VERSION
+    connection_profile: str = ""  # Hopscotch opts into a different wire contract at the same URL
 
     def __post_init__(self) -> None:
         if (
@@ -497,6 +499,8 @@ class RequestWireProfile:
             raise ValueError("capability evidence cannot carry value identity")
         if self.template_effort not in ("", "none"):
             raise ValueError(f"unsupported template effort: {self.template_effort}")
+        if self.connection_profile not in ("", HOPSCOTCH):
+            raise ValueError("unsupported request-wire connection profile")
         for digest in (
             self.tool_choice_sha256,
             self.provider_routing_sha256,
@@ -527,6 +531,7 @@ class RequestWireProfile:
             # Named only when present, so every profile without the switch keeps its fingerprint.
             **({"template_effort": self.template_effort} if self.template_effort else {}),
             **({"requires_reasoning_echo": True} if self.requires_reasoning_echo else {}),
+            **({"connection_profile": self.connection_profile} if self.connection_profile else {}),
         }
 
     @property
@@ -590,6 +595,7 @@ def build_request_wire_profile(
         provider_routing_sha256=_routing_digest(payload),
         reasoning_options_sha256=_reasoning_options_digest(payload),
         contract_headers_sha256=_contract_headers_digest(target),
+        connection_profile=HOPSCOTCH if is_hopscotch_target(target) else "",
         template_effort=template_effort(payload),
         # DeepSeek already required echo before this identity field existed.
         # Only the named compatible dialect introduces a new recovery identity.
@@ -698,7 +704,7 @@ def validate_wire_action_for_profile(
         return normalized if profile.reasoning_carrier else {}
     fields = set(normalized["fields"])
     if MESSAGE_REASONING_CONTENT_FIELD in fields and not (
-        profile.provider == "openai-compatible" and profile.api_surface == "chat.completions" and not profile.requires_reasoning_echo
+        profile.provider in {"openai-compatible", "zai"} and profile.api_surface == "chat.completions" and not profile.requires_reasoning_echo
     ):
         return {}
     carrier = profile.reasoning_carrier
@@ -918,9 +924,11 @@ def read_wire_action_records(profile: RequestWireProfile, *, now: Any = None) ->
 _CACHE_HINTS = frozenset((*CACHE_HINT_FIELDS, "prompt_cache_key"))
 
 
-def endpoint_cache_hint_refusal(provider: str, base_url: Any, *, now: Any = None, drive_root: Any = None) -> str:
+def endpoint_cache_hint_refusal(provider: str, base_url: Any, *, profile: str = "",
+                                now: Any = None, drive_root: Any = None) -> str:
     """The earliest fresh ``observed_at`` of a learned drop of a prompt-cache hint by any model of
-    ``provider`` at ``base_url``, else ``""``: what Settings says this server has taught."""
+    ``provider`` at ``base_url`` in the same repair namespace, else ``""``. Hopscotch is separate;
+    other connections keep the endpoint-wide diagnostic."""
     endpoint = normalize_endpoint(base_url)
     try:
         data = read_json_dict(_state_path(drive_root or canonical_wire_evidence_root())) or {}
@@ -928,9 +936,11 @@ def endpoint_cache_hint_refusal(provider: str, base_url: Any, *, now: Any = None
         return ""
     entries = data.get("profiles") if endpoint and data.get("schema_version") == REQUEST_WIRE_SCHEMA_VERSION else None
     route, seen = {"provider": provider, "endpoint_sha256": canonical_sha256(endpoint)}, []
+    connection_profile = HOPSCOTCH if profile == HOPSCOTCH else ""
     for entry in entries.values() if isinstance(entries, Mapping) else ():
         stored = entry.get("profile") if isinstance(entry, Mapping) else None
-        if not isinstance(stored, Mapping) or any(stored.get(key) != value for key, value in route.items()):
+        if (not isinstance(stored, Mapping) or stored.get("connection_profile", "") != connection_profile
+                or any(stored.get(key) != value for key, value in route.items())):
             continue
         for record in entry.get("records") if isinstance(entry.get("records"), list) else ():
             action = record.get("action") if isinstance(record, Mapping) else None

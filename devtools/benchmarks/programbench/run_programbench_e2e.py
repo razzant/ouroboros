@@ -29,6 +29,7 @@ from devtools.benchmarks.common.manifests import (
     write_json,
 )
 from devtools.benchmarks.common.model_slots import (
+    CLEANROOM_REVIEW_DELIVERY,
     runtime_actor_snapshot,
     fixed_model_roster_mismatches,
 )
@@ -157,12 +158,12 @@ def preflight_model_slots(settings_path: pathlib.Path, *, solve_model: str = "")
             problems.append(f"OUROBOROS_SUBAGENTS: {exc}")
         else:
             # The roster carries the actor AND the review pool (its marked
-            # rows): the exact one-model actor plus packet seats on the
+            # rows): the exact one-model actor plus review seats on the
             # measured model, any seat count.
-            if fixed_model_roster_mismatches(config, measured_model):
+            if errors := fixed_model_roster_mismatches(config, measured_model, CLEANROOM_REVIEW_DELIVERY):
                 problems.append(
                     "OUROBOROS_SUBAGENTS does not contain the exact one-model "
-                    f"ProgramBench actor for {measured_model!r}"
+                    f"ProgramBench actor for {measured_model!r}: " + "; ".join(errors)
                 )
     if problems:
         raise SystemExit(
@@ -529,6 +530,7 @@ def main() -> int:
         target_actor = runtime_actor_snapshot(
             target_settings,
             expected_model=measured_model,
+            review_delivery=CLEANROOM_REVIEW_DELIVERY,
         )
     except Exception as exc:
         manifest["available_subagents"] = {}

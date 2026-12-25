@@ -153,8 +153,8 @@ def test_a_parents_memory_view_field_rides_the_schedule_to_the_view_its_child_bu
     assert len(refusals()) == 2 and refusals()[-1]["task_id"] == malformed["id"]  # the start: one more event, no more
     # Refused where the field enters: a view that turns my human's words or the marks off (they are never turned off), or
     # names a field the description does not offer (a role, a room, a work room level); nothing is queued by any of them.
-    for view, reason in (({"owner_words": False}, "only widens a child's view; it keeps my human's words and the marks"),
-                         ({"marks": "none"}, "only widens"), ({"work_room_levels": "two"}, "fields are story, room_page")):
+    for view, reason in (({"owner_words": False}, "cannot take away your human's words or the marks in force"),
+                         ({"marks": "none"}, "cannot take away"), ({"work_room_levels": "two"}, "fields are story, room_page")):
         refused = call(memory_view=view)
         assert refused.startswith("⚠️ TOOL_ARG_ERROR (schedule_subagent): memory_view") and reason in refused, view
         assert parent.event_queue.empty(), view
@@ -275,12 +275,11 @@ def test_declared_tool_descriptions_leave_exchange_strategy_to_assignment():
     entry = next(tool for tool in get_tools() if tool.name == "schedule_subagent")
     schema = entry.schema
     selection = schema["parameters"]["properties"]["input_sources"]["description"]
-    assert "assignment defines" in selection
-    assert "prescribes no exchange sequence or transport" in selection
+    assert "That it writes a first position down before it reads those of others, only the assignment can ask" in selection
     assert "forward_to_worker" not in selection
     # The field carries the full selection contract; the lead carries only the short cue
     # (custom projections drop parameter prose) without repeating the paragraph or exchange strategy.
-    assert "for an independent first position" in selection
+    assert "for a blind judge or an independent first position" in selection
     assert "input_sources=declared" not in schema["description"]
     assert "forward_to_worker" not in schema["description"]
     assert "Retain the first position via forward_to_worker before" not in schema["description"]

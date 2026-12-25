@@ -93,6 +93,18 @@ def test_unsigned_text_fragments_still_reassemble_into_one_record(fmt):
         ("part one, part two", None)]
 
 
+def test_encrypted_data_starts_a_record_with_the_same_index_and_no_id():
+    first = {"type": "reasoning.encrypted", "format": "google-gemini-v1", "index": 0, "data": "fixture-first"}
+    second = {**first, "data": "fixture-second"}
+    tail = {**second, "data": "", "metadata": {"end": True}}
+    details = [{**first, "data": ""}, first, second, tail]
+    message, _ = assemble(
+        [{"reasoning_details": [detail]} for detail in details] + [{"content": "done"}],
+        finish="stop",
+    )
+    assert message["reasoning_details"] == [first, {**second, "metadata": {"end": True}}]
+
+
 class _Wire:
     def __init__(self, raw, size):
         self.raw, self.size, self.headers = raw, size, {}

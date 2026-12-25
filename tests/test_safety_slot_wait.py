@@ -11,6 +11,7 @@ import pytest
 
 from ouroboros import config, deployment_policy, kimi_code, llm_claudexor, llm_local, model_slots, model_wait, route_choice, safety
 from ouroboros.gateway import task_model_wait as wait_card
+from ouroboros.gateways import claudexor_metadata
 from ouroboros.llm import LLMClient
 from ouroboros.task_results import write_task_result
 from ouroboros.usage_accounting import UsageScope, usage_scope
@@ -115,7 +116,7 @@ def waiting_safety(supervisor, tmp_path, monkeypatch):
 
     monkeypatch.setattr(engine, "create_model_operation", create_operation)
     monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: engine)
-    monkeypatch.setattr(llm_claudexor, "serving_build", lambda _connection: None)
+    monkeypatch.setattr(claudexor_metadata, "serving_build", lambda _connection: None)
     monkeypatch.setattr(llm_claudexor, "model_sources", lambda **_kw: {
         "sources": [{"id": "codex", "processingPreferences": ["standard", "fast", "economy"]}]})
 

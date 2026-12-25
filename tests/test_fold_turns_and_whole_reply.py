@@ -121,7 +121,7 @@ def _reader(tmp_path, chat_id=1, *, active=True):
 
 # --- what fold_last_n counts and what its receipt says --------------------------------------------------------------
 
-def test_keep_last_n_bounds_zero_short_history_and_keep_unit_ids_precedence(tmp_path, monkeypatch):
+def test_keep_last_n_bounds_zero_short_history_and_never_beside_keep_unit_ids(tmp_path, monkeypatch):
     view = _two_turns()
     note, _four = _tool_units(view)
     for bad in (21, -1, True, None):
@@ -138,15 +138,22 @@ def test_keep_last_n_bounds_zero_short_history_and_keep_unit_ids_precedence(tmp_
     short_ctx = SimpleNamespace(active_context_mode="low")
     kept_short = _fold(tmp_path, monkeypatch, short_ctx, one_turn, "k4", keep_last_n=4)
     assert "only-0" in _calls(kept_short)
-    # Explicit keep_unit_ids keeps priority over keep_last_n.
-    prio_ctx = SimpleNamespace(active_context_mode="low")
-    kept_explicit = _fold(tmp_path, monkeypatch, prio_ctx, view, "k-prio", keep_last_n=0, keep_unit_ids=[note.unit_id])
-    assert "note-0" in _calls(kept_explicit) and "four-0" not in _calls(kept_explicit)
+    # Two different answers to what stays raw: neither wins silently (an empty list used to fold the turns the count kept).
+    both_ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
+    record_context_view(both_ctx, view, [])
+    for listed in ([], [note.unit_id]):
+        assert "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] names no step)" in _compact_context(
+            both_ctx, working_note="Keep note.", keep_last_n=2, keep_unit_ids=listed)
+        assert both_ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR"
+        assert getattr(both_ctx, "_pending_compaction", None) is None
+    only_listed = _fold(tmp_path, monkeypatch, SimpleNamespace(active_context_mode="low"), view, "k-ids", keep_unit_ids=[note.unit_id])
+    assert "note-0" in _calls(only_listed) and "four-0" not in _calls(only_listed)
 
 
-def test_fold_last_n_schema_explains_one_model_turn_with_all_calls_and_results():
-    desc = get_tools()[0].schema["parameters"]["properties"]["fold_last_n"]["description"].lower()
-    assert "one model turn" in desc and "calls and results" in desc
+def test_the_schema_says_a_turn_is_one_reply_with_all_its_calls_and_results():
+    fields = get_tools()[0].schema["parameters"]["properties"]
+    assert "A turn is one reply of mine with all its calls and results" in fields["keep_last_n"]["description"]
+    assert "my newest N foldable tool turns" in fields["fold_last_n"]["description"]
 
 
 def test_a_refusal_names_at_most_the_newest_eight_turns():
@@ -354,6 +361,27 @@ def test_a_run_opened_by_a_reply_sees_the_row_it_answers_whole_once_its_words_ar
     address = ctx.task_metadata["reply_reference"]["address"]
     assert row["content"] == f"[Reply source from Ouroboros at {address}]\n{NOTE}" and messages[-1] is row
     assert row[OWNER_REPLY_CITATION_KEY] is True and len(ctx._owner_directives) == 1  # context, never their words
+
+
+def test_a_letter_question_opens_with_its_peer_words_once_and_separate_from_the_owners(tmp_path):
+    from ouroboros.chat_references import ingress_reply, reply_target
+    from tests._dialogue import confirm_first_use
+    from tests._peer_letter_reply import _row, _selection
+
+    ctx = _door(tmp_path)
+    confirm_first_use(ctx.drive_root)
+    card = _row(ctx.drive_root, to="Velm", state="needs_input", question={"question_id": "q", "text": NOTE})
+    reference = ctx.task_metadata["reply_reference"] = ingress_reply(
+        ctx.drive_root, _selection(card, "question"), web_chat_id=1)
+    messages = _opening(ctx)
+    append_opening_reply(messages, ctx)
+    [source] = _citations(messages)
+    assert source["content"] == f"[Reply source from Velm (peer; MultiBrain question; {_addr(card)}); local Reply to Ouroboros]\n> {NOTE}"
+    assert source[OWNER_REPLY_CITATION_KEY] is True
+    assert [row["content"] for row in ctx._owner_directives] == [ANSWER]
+    append_reply_source(messages, ctx, reply_target(ctx.drive_root, reference), ctx.drive_root, owner=True)
+    kept, link = _citations(messages)  # a later Reply to that part names the quoted source still in view
+    assert kept is source and link[REPLY_SOURCE_SHA_KEY] == source[HOST_TEXT_SHA_KEY] and NOTE not in link["content"]
 
 
 @pytest.mark.parametrize("text", ["A short row.", "Thursday:\n  19:00 East Gallery\n  21:00 café closes"])

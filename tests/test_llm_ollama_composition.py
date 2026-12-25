@@ -4,7 +4,6 @@ import pytest
 from tests._ollama import TARGET, MESSAGES, OllamaHTTP, chat, completed, install_http as install_http
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("content,thinking,answer,reasoning,parsed", [
     ("<think>plan</think>\n391", "", "391", "plan", True),
@@ -14,7 +13,7 @@ from tests._ollama import TARGET, MESSAGES, OllamaHTTP, chat, completed, install
     ("Here is code:\n```\n</think>\n```", "", "Here is code:\n```\n</think>\n```", "", True),
 ])
 def test_native_reasoning_uses_the_shared_reader(
-        monkeypatch, install_http, asynchronous, stream, content, thinking, answer, reasoning, parsed):
+        monkeypatch, install_http, stream, content, thinking, answer, reasoning, parsed):
     from ouroboros import llm_local
     calls, reader = [], llm_local._split_leading_reasoning
 
@@ -30,15 +29,14 @@ def test_native_reasoning_uses_the_shared_reader(
         reply = [{"message": {"content": content[:5], "thinking": thinking[:3]}, "done": False},
                  completed(message={"content": content[5:], "thinking": thinking[3:]})]
     install_http(OllamaHTTP(reply))
-    result, _ = chat(asynchronous=asynchronous, stream=stream)
+    result, _ = chat(stream=stream)
     assert result["content"] == answer
     assert result.get("reasoning", "") == reasoning
     assert calls == ([content] if parsed else [])
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-def test_native_tool_call_history_keeps_bytes_and_projects_display(monkeypatch, install_http, asynchronous, stream):
+def test_native_tool_call_history_keeps_bytes_and_projects_display(monkeypatch, install_http, stream):
     from ouroboros import llm_local
     from ouroboros.llm_messages import DISPLAY_KEY
 
@@ -55,7 +53,7 @@ def test_native_tool_call_history_keeps_bytes_and_projects_display(monkeypatch, 
         reply = [{"message": {"content": raw[:5]}, "done": False},
                  completed(message={**message, "content": raw[5:]})]
     install_http(OllamaHTTP(reply))
-    result, _ = chat(asynchronous=asynchronous, stream=stream)
+    result, _ = chat(stream=stream)
     assert result["content"] == raw and result["tool_calls"]
     assert result[DISPLAY_KEY] == {"text": "Reading the file.", "reasoning": "plan"}
     assert calls == [raw]

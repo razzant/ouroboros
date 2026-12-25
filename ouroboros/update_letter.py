@@ -1289,7 +1289,7 @@ def _request_sources(record: Dict[str, Any], key: Dict[str, str]) -> str:
                    f"format=\"text\", save_as=\"update-material-{base[:8]}-{target[:8]}.txt\" the same read also keeps "
                    "its exact text as a file in my artifact_store. After reading or exporting, verify the material’s "
                    f"full range is {base}..{target} before using it or giving it to a helper. A later check can "
-                   "replace this mutable material: if it moved, or the read refuses its byte budget, use the exact "
+                   "replace this mutable material: if it moved, or the read comes back cut, use the exact "
                    "Git range below instead; never substitute the newer range or a partial read. When a message "
                    "does not establish what my human will "
                    "notice, read that change itself with vcs_read(root=\"system_repo\", ...).\n"

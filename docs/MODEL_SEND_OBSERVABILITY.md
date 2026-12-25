@@ -10,7 +10,7 @@ a reconstruction mismatch is an observability fact, not a dispatch gate.
 
 ## Local request inspection
 
-From a **separate matching source checkout** without an adoption pointer, run `python -m ouroboros.context_attempt_reader --data-root DATA TASK` to list a task's physical attempts, newest first, with their states and times; a delegated session, an unmetered dispatch or imported history is not one request, and selecting it says so (`not_one_attempt`). `TASK` is the task's own full ID. Dashboard › Logs shows it: open the task's entry, then one of its events; the record under the event names it as `subagent_task_id` when the event has one, else as `task_id`. The ID beside a Logs entry is cut to eight characters, and a Context Lens chart is named by a hash; neither is the full ID. Do not use the serving checkout: Python imports its startup hook before even `--help`, and may finish a pending body adoption. Pass the original installation's data root explicitly; one without `state/usage.sqlite` is named as such. Add `--attempt ID` to print the selected redacted body to standard output and its ledger state, exclusions and file trace to standard error; the recorded times, route and a failure's type come only with `--report`. The tool uses local OS file access; it is not an HTTP or extension API. The body is private even after default redaction, so keep it out of shared terminals and logs.
+From a **separate matching source checkout** without an adoption pointer, run `python -m ouroboros.context_attempt_reader --data-root DATA TASK` to list a task's physical attempts, newest first, with their states and times; a delegated session, an unmetered dispatch or imported history is not one request, and selecting it says so (`not_one_attempt`). `TASK` is the task's own full ID. Dashboard › Logs shows it: open the task's entry, then one of its events; the record under the event names it as `subagent_task_id` when the event has one, else as `task_id`. The ID beside a Logs entry is cut to eight characters, and a Context Lens chart is named by a hash; neither is the full ID. Do not use the serving checkout: Python imports its startup hook before even `--help`, and may finish a pending body adoption. Pass the original installation's data root explicitly; one without `state/usage.sqlite` is named as such. Add `--attempt ID` to print the selected redacted body to standard output and its ledger state, exclusions and file trace to standard error; the recorded times, route and a failure's type come only with `--report`. The tool uses local OS file access; it is not an HTTP or extension API. The body is private even after default redaction, so keep it out of shared terminals and logs. To ask a recorded call again, with the same words and with others, use `devtools/reask.py` (`devtools/README.md`).
 
 If the selected body exceeds the 16 MiB default, or its sealed record (manifest) 2 MiB, the reader reports that size (the body also its redacted reference, the path relative to DATA) without printing a partial body. `--attempt ID --max-bytes N` only raises bounds: the request's to N, the record's too above 2 MiB. `over_limit` names the one N that admits both; `manifest_over_limit` can name only the record's size, so that run opens the record and learns the request's, and a request larger than the record then names its own N. Integrity verification still comes before output. A recorded candidate can have been released without dispatch. The reader never replaces a missing selection with a subsequent attempt and never reads the raw blob. A file trace names the captured `prompts/SYSTEM.md` SHA-256 when the leading system message still carries its exact normalized text. When the same prepared text carries the captured `BIBLE.md` at its governance boundary, its digest and location are recorded too. Witnesses travel beside physical context and are not ledger fields: only the manifest keeps validated `file_trace` rows. New rows give character ranges in the prepared text before redaction; older rows need not give a range. Unsupported layouts (including native top-level `system`), unmatched content and missing witnesses leave a gap; an unopened seal reports `not_read`. Digests describe the files at capture, not today's files. There are no offsets in the redacted JSON and no provider input receipt.
 
@@ -93,7 +93,7 @@ fact** on any inequality (§3.2 — a fact, not a refusal).
 
 ### Claudexor
 
-The pre-dispatch gate compares exact raw/context identities without repeating token, clock or image measurement. Claudexor uploads those validated canonical bytes with their measured hash and length; the defensive send copy remains, and mutation after measurement refuses dispatch. Claudexor acceptance merges the operation identity and capture facts into its existing operational request manifest without rereading or serializing the payload. Raw/projection references and prior metadata survive; the separate pre-dispatch physical manifest and send seal remain immutable.
+The pre-dispatch gate compares exact raw/context identities without repeating token, clock or image measurement. Claudexor uploads those validated canonical bytes with their measured hash and length; the defensive send copy remains, and mutation after measurement refuses dispatch. Claudexor acceptance merges the operation identity and capture facts into its existing operational request manifest without rereading or serializing the payload. Raw/projection references and prior metadata survive; the separate pre-dispatch physical manifest and send seal remain immutable. A completed stateless Auto operation records the task, role and engine scope on its call row. `observed_route` names the actual login; `preferred_profile` on the next request records a hint the engine may override. Only a usable reply can supply that hint.
 
 A released Claudexor prepare failure repeats on the primary within `max_retries` (three sends, 4 s then 8 s) only with `ClaudexorModelNotDispatched`, provider `claudexor`, an empty operation ID and gateway code `daemon_unreachable`, `daemon_not_answering`, `daemon_starting` or `daemon_descriptor_changed` (`llm_claudexor.daemon_not_delivered`). A spent bound walks no configured route: the own daemon is no model failure, so the round's wait episode redials the same model (owner wait-first). An open transport wait or held unknown-repeat record still prevents a new burst. Direct-API connect failures, undated credential-pool refusals and local slot refusals retain one attempt; a lost create reply remains unknown and rejoins the same invocation.
 
@@ -175,11 +175,13 @@ two parts gets two ranges (`prepared_text`, `continued_text`). A send that keeps
 each stable block as a leading system item and cuts resident memory at its
 declared head gets the same two ranges in two neighbouring items, bound by the
 block's digest.
-On a local route only the send's insertion fact in the sealed manifest
-(`local_notice`) attests the host's notice: a block whose head ends the system
-item and whose rest sits inside the notice gets the same two ranges, and the
-first turn the notice opened is located by that fact alone, never by text that
-reads like a notice. The person's own server, the built-in model, native
+On a local route, and for Gemini on OpenRouter, only the send's insertion fact
+in the sealed manifest (`local_notice`) attests the host's notice: a block whose
+head ends the system item and whose rest sits inside the notice gets the same two
+ranges, and the first turn the notice opened is located by that fact alone, never
+by text that reads like a notice. Gemini's notice is a row of its own after the
+host's closing turn (`message: 3`), so its first turn keeps its own row, and the
+turn's two rows locate none (`joined_turns`). The person's own server, the built-in model, native
 Ollama, GigaChat and direct DeepSeek are sent the system item as one string
 (a native Ollama system message that carries a non-text part is not sent as
 one string and records no ranges);
@@ -409,7 +411,7 @@ text only until a work has it narrowed for its window. On Anthropic routes the b
 as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
 changing context's common opening, and the mark other works can use ends the head on a
 work's first request and that opening on later ones
-(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.6 "Prompt caching"). The
+(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.12 "Prompt caching"). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
 a Main candidate is dispatched, the host compares it with

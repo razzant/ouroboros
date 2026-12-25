@@ -158,8 +158,8 @@ def test_bounded_wait_resumes_with_a_notice_that_names_the_recorded_assumption(t
     [notice] = messages
     assert notice["role"] == "user" and notice["content"].startswith("[SYSTEM NOTICE]")
     assert "within 5 minutes" in notice["content"]
-    assert "The question card stays open" in notice["content"]
-    assert "Proceed under your stated assumption: Keep the current layout" in notice["content"]
+    assert "The question stays open" in notice["content"]
+    assert "The assumption you stated with it: «Keep the current layout»" in notice["content"]
     assert not drain_owner_entries(tmp_path, ctx.task_id, set())  # no fabricated answer
     assert ctx._owner_wait_requested == "" and ctx._owner_wait_deadline_at == ""
     assert ctx._owner_wait_max_minutes == 0
@@ -363,7 +363,6 @@ def test_expired_wait_clock_precedes_post_tool_budget(tmp_path, monkeypatch, col
     def no_network(*_args, **_kwargs):
         pytest.fail("synthetic wait must never contact a provider")
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", no_network)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", no_network)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", no_network)
     monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "21600")
     registry = cold_registry(tmp_path, monkeypatch, task_pacing.CostCeiling(state="active", ceiling_usd=9.0))

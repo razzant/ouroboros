@@ -10,12 +10,15 @@ archive validation; this file now covers registry-client boundaries.
 
 from __future__ import annotations
 
+import urllib.request
 from unittest import mock
 
 import pytest
 
 from ouroboros.marketplace import clawhub as clawhub_mod
 from ouroboros.marketplace.clawhub import ClawHubClientError, info
+from tests._clawhub_registry import Registry
+from tests._proxies import PROXY, behind_a_proxy
 
 
 def _mock_response(body: bytes, *, status: int = 200, headers: dict | None = None):
@@ -50,6 +53,47 @@ def _patch_opener(body, *, status=200, headers=None):
 def test_adapter_owns_catalog_author_and_update_facts(record, expected):
     summary = clawhub_mod._summary_from_record({"slug": "demo", **record})
     assert summary.catalog_facts() == expected
+
+
+def test_a_skill_is_asked_for_by_its_author_and_a_shared_name_answers_with_its_authors(monkeypatch):
+    """Several authors publish ``weather``. A search names each with its author, every later request sends that author
+    beside the name, and a name alone comes back with the authors instead of a bare HTTP 409."""
+    registry = Registry("steipete/weather", "lfengwa2/weather", "hillstreet-ph/oc-weather").attach(monkeypatch)
+    hits = clawhub_mod.search("weather")
+    assert [hit.slug for hit in hits] == ["steipete/weather", "lfengwa2/weather", "hillstreet-ph/oc-weather"]
+    assert {hit.latest_version for hit in hits} == {"1.0.0"} and hits[0].stats["stars"] == 8
+
+    registry.asked.clear()
+    assert info("@Steipete/weather").slug == "steipete/weather"  # the registry's own reference, in any case
+    assert clawhub_mod.download("steipete/weather", version="1.0.0").slug == "steipete/weather"
+    assert registry.asked == [("packages weather", "Steipete"), ("download weather", "steipete")]
+    assert info("oc-weather").slug == "hillstreet-ph/oc-weather", "a name one author publishes names its author"
+
+    with pytest.raises(clawhub_mod.ClawHubAuthorNeeded, match="on ClawHub: steipete/weather, lfengwa2/weather. Name one") as asked:
+        info("weather")
+    assert asked.value.choices == ["steipete/weather", "lfengwa2/weather"]
+    with pytest.raises(clawhub_mod.ClawHubNotFoundError):
+        info("nobody/weather")
+
+
+@pytest.mark.parametrize("stated,worker,no_proxy", [("0", True, False), ("1", False, True), (None, True, True)])
+def test_the_registry_follows_the_process_proxy_rule(monkeypatch, stated, worker, no_proxy):
+    """A worker the server started without the fork hazard reads ClawHub through the owner's proxy, as the server does."""
+    from ouroboros import utils
+
+    monkeypatch.setattr(clawhub_mod, "_OPENERS", {})
+    monkeypatch.setattr(clawhub_mod, "_build_opener", lambda no_proxy: no_proxy)
+    monkeypatch.setattr(utils, "in_worker_process", lambda: worker)
+    monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
+    if stated is not None:
+        monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, stated)
+    assert clawhub_mod._active_opener() is no_proxy
+
+
+def test_a_process_told_not_to_ask_the_system_keeps_the_environments_proxy(monkeypatch):
+    behind_a_proxy(monkeypatch, forked=True)
+    [handler] = [each for each in clawhub_mod._build_opener(True).handlers if isinstance(each, urllib.request.ProxyHandler)]
+    assert handler.proxies["https"] == PROXY
 
 
 # ---------------------------------------------------------------------------

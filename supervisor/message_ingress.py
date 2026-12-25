@@ -1,6 +1,6 @@
 """Named ingress acceptance: one canonical inbound row per message id, its dispatch an obligation.
 
-The owner of a named owner/skill message's acceptance (ARCHITECTURE 04 "WebSocket chat", 12
+The owner of a named owner/skill message's acceptance (ARCHITECTURE §4.1 "WebSocket chat", §12
 "Operation correlation"). The accepted row, its receipt and the dispatch it owes are ONE
 transaction in ``state/dialog.sqlite`` (``dialogue_store.append``): the row lands with the
 obligation ``pending``, ``claim_dispatch`` is the durable "entered" mark taken by exactly one
@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import dialogue_retry, dialogue_store, host_notice
 from ouroboros.chat_uploads import attachment_placeholder, attachment_views, local_message_words, same_message, stored_refs
 from ouroboros.dialogue_provenance import agent_note_text, author_words, declared_author
+from ouroboros.owner_commands import read_command
 from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 from ouroboros.subagent_messages import CARD_ROW_PLACEMENTS, SUBAGENT_MESSAGE_FIELDS
 from ouroboros.utils import read_json_dict, utc_now_iso
@@ -206,7 +207,7 @@ def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_
     Stamped only by the producer that composed the text (a Web button, a Telegram inline button), so typed
     chat and CLI commands keep being my human's words. ``name`` says which control; ``owner_text`` is what
     my human typed into it, exactly (an Evolution objective): the press and those words are theirs, the
-    command around them is the host's, so they ride only a slash ``command`` the host executes, and only through a
+    command around them is the host's, so they ride only a ``command`` the host executes, and only through a
     door that allows them (``owner_text=False``: a skill's control speaks for no one). A malformed mark raises
     ``ValueError``: a producer's bug is refused, never logged as typed words.
     """
@@ -218,8 +219,8 @@ def ui_control_fact(raw: Any, *, pressed_at: str = "", command: str = "", owner_
         raise ValueError("ui_control must be {name: <control, at most 64 characters>, owner_text?: <string>}")
     if text.strip() and not owner_text:
         raise ValueError("ui_control.owner_text is not accepted here: a control's press carries no owner words")
-    if text.strip() and not str(command or "").lstrip().startswith("/"):
-        raise ValueError("ui_control.owner_text rides only a slash command the host executes")
+    if text.strip() and not read_command(command).name:
+        raise ValueError("ui_control.owner_text rides only a command the host executes")
     return {"name": name.strip(), **({"owner_text": text} if text.strip() else {}),
             **({"pressed_at": pressed_at} if pressed_at else {})}
 
@@ -350,6 +351,8 @@ def _chat_record(
                 record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
             if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
                 record["task_attempt"] = task_attempt
+            if meta.get("terminal_origin"):  # a child's own final (``events_chat_delivery``), whatever ends it later
+                record["terminal_origin"] = str(meta["terminal_origin"])
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})
@@ -364,7 +367,7 @@ def _chat_record(
             record["reply_to_relay"] = str(meta["reply_to_relay"])
         if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
             record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
-        if (direction == "out" or direction == "system" and record_type == "restart_notice") and isinstance(
+        if (direction == "out" or direction == "system" and record_type in ("restart_notice", "model_capability_notice")) and isinstance(
                 meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):
@@ -523,11 +526,14 @@ def accept_chat(chat_id: int, user_id: int, text: str, *, dispatch: Optional[Dic
                 **fields: Any) -> "dialogue_store.Receipt":
     """A named acceptance's canonical write: the inbound row, its dedup, the room and the dispatch
     obligation in ONE transaction, answered with the store's receipt (``duplicate`` when an
-    earlier delivery's row answered). A store failure is ``RuntimeError`` (nothing landed)."""
+    earlier delivery's row answered). A busy store that proves nothing landed is ``NotAccepted``:
+    the same delivery can come again. Any other store failure is a plain ``RuntimeError``."""
     root, record = _chat_record("in", chat_id, user_id, text, require_write=True, **fields)
     try:
         receipt = dialogue_store.append(root, "chat", record, dispatch=dispatch, **_shown_elsewhere(root, record, False))
     except (StoreError, OSError, ValueError) as exc:
+        if isinstance(exc, (StoreBusy, StoreMigrating)) and getattr(exc, "rollback_confirmed", False) is True:
+            raise NotAccepted("the store was busy before this attempt was accepted") from exc
         raise RuntimeError("canonical message acceptance could not be persisted") from exc
     if not receipt.duplicate:
         from ouroboros.notice_receipts import record as record_notice_receipt
@@ -633,14 +639,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
         try:
             row = accepted_chat_message(root, chat_id, message_id)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         try:
             reply = ingress_reply(root, task_metadata, accepted=row, strict_transient=exact)
         except (StoreBusy, StoreMigrating) as exc:
-            if not exact:
-                raise
             raise NotAccepted("the store was busy before this attempt was accepted") from exc
         if row is None:
             if reply and exact:
@@ -679,8 +681,11 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                                   **({"declared_author": author, **(note or {})} if author else {}),
                                   **({"late_report_sha256": report_digest, "late_report_id": letter_id} if report_digest else {})},
                     dispatch=obligation(name, "" if author else text, message))  # canonical receipt holds program data
+            except NotAccepted:
+                retain_inputs = None  # proven unwritten: the copies stay the request's, and the next delivery brings its own
+                raise
             finally:
-                # Once the write is attempted, failure may have left the canonical row: transfer input
+                # Once the write is attempted, any other failure may have left the canonical row: transfer input
                 # custody without claiming acceptance or queue success.
                 if retain_inputs is not None:
                     retain_inputs()
@@ -964,7 +969,9 @@ def handle_web_message(
     )
     with _INGRESS_LOCK:
         row = accepted_chat_message(bus.DATA_DIR, thread_id, client_message_id) if client_message_id else None
-        reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True)
+        reply = ingress_reply(bus.DATA_DIR, metadata, accepted=row, route_work=True,
+                              web_chat_id=chat_id if dispatch is None and not call_open and not (
+                                  metadata.get("ui_control") or read_command(clean_text).name) else None)
         if reply:  # the obligation of a fresh acceptance replays the same reference
             metadata["reply_reference"] = reply
         fresh = False

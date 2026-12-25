@@ -19,9 +19,10 @@ before its job's row (``FACT_FIRST``, ``store_checkpoint``), and a clean child r
 Providerless boot uses the ordinary slot for dialogue alone, retrying contention until the job rests.
 The spawn is the existing custodied one (``startup_historical_audit.
 spawn_maintenance_job``: session custody, its own process group, a parent lifeline; ``stop`` and
-``live_children`` serve the Panic and exit census). Queue-owned work (orphan recovery, drive
-settlement under the queue lock and the supervisor's liveness probe) stays in the server: a
-fresh child owns no queue. After an ordinary child run not ended by Stop or Panic the server tells the owner
+``live_children`` serve the Panic and exit census). Queue-owned work (orphan recovery) stays in the
+server: a fresh child owns no queue. The drives lane's child settles finished works' drives and asks the
+server for the liveness probe and the queue lock while it works (``drive_pass``); the server's reconcile
+sweep asks for its look. After an ordinary child run not ended by Stop or Panic the server tells the owner
 once what each one-time walk did, when it is over (``delegate_result_taken``/``historical_retirement.deliver_receipt``).
 
 The update door (``gateway/control._stop_repo_writers``) is the one stop that can be taken back. While the
@@ -33,33 +34,36 @@ the boot's one dialogue call included, and a child the door ended is journaled `
 (a refusal before any child writes no row); ``stop`` remains the terminal, one-way door of Close, Restart, Quit,
 Panic and Fault.
 
-Lanes: trash, WAL checkpoint, child-ref promotion and the body's Git store each have one child of their own
-(``OWN_LANES``); a long promotion backlog or repack cannot hold the ordinary jobs, and they cannot hold it. Only
+Lanes: trash, WAL checkpoint, child-ref promotion, the body's Git store and finished drives each have one child of
+their own (``OWN_LANES``); a long promotion backlog or repack cannot hold the ordinary jobs, and they cannot hold it. Only
 manual runs without a lane use the whole catalog. The promotion lane reads the promotion inventory, the other own
 lanes no store facts.
 
-Child half: ``main`` (``python -m ouroboros.maintenance [--lane LANE]``) lowers its priority and runs its lane's ``JOBS``
-in order, each asking its own facts again, and prints one bounded JSON report.
+Child half: ``main`` (``python -m ouroboros.maintenance [--lane LANE]``) lowers its priority (the drives lane's excepted:
+the server's queue lock waits for it) and runs its lane's ``JOBS`` in order, each asking its own facts again, and prints one bounded JSON report.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import importlib
 import json
 import logging
 import os
 import pathlib
+import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros import (body_git_store, delegate_capture_job, delegate_pending, delegate_result_taken, dialogue_word_index,
-                       evidence_index_retry, historical_retirement, maintenance_jobs, maintenance_retirement,
-                       plan_collection_job, record_compression, room_appearances, room_messages, store,
-                       store_checkpoint, subagent_metrics)
-from ouroboros.startup_historical_audit import _REPORT_BYTES, finish_maintenance_job, spawn_maintenance_job
+from ouroboros import (body_git_store, delegate_capture_job, delegate_pending, delegate_result_taken,
+                       dialogue_conversation_index, dialogue_word_index, drive_pass, evidence_index_retry,
+                       historical_retirement, maintenance_jobs, maintenance_retirement, plan_collection_job,
+                       record_compression, room_appearances, room_messages, store, store_checkpoint, subagent_metrics,
+                       task_store)
+from ouroboros.startup_historical_audit import _REPORT_BYTES, finish_maintenance_job, read_job_report, spawn_maintenance_job
 
 log = logging.getLogger(__name__)
 PURPOSE = "maintenance"  # the custody purpose and the module the child runs
@@ -381,7 +385,10 @@ JOBS: Dict[str, tuple] = {
     "room_appearances": (room_appearances.due, _resumable("room_appearances", "ouroboros.room_appearances")),  # likewise
     "room_messages": (room_messages.due, _resumable("room_messages", "ouroboros.room_messages")),  # dates the history
     "dialogue_words": (dialogue_word_index.due, _resumable("dialogue_words", "ouroboros.dialogue_word_index")),
+    "dialogue_conversations": (dialogue_conversation_index.due,
+                               _resumable("dialogue_conversations", "ouroboros.dialogue_conversation_index")),
     "hot_facts": (_hot_facts_due, _hot_facts_run),
+    "list_order": (task_store.list_order_due, _resumable("list_order", "ouroboros.task_store", "settle_list_order")),
     "ended_plan_asks": (plan_collection_job.due, plan_collection_job.run),
     "custody_trash": (_trash_due, _trash_run),  # before retirement: a removed drive's bytecode goes in the same pass
     "child_ref_promotion": (_promotion_due, _promotion_run),  # own lane; settlement keeps a drive it owes
@@ -393,12 +400,13 @@ JOBS: Dict[str, tuple] = {
     "evidence_index": (evidence_index_retry.due, evidence_index_retry.run),
     "wal_checkpoint": (store_checkpoint.due, store_checkpoint.run),  # the WAL logs' backlog (its own lane)
     "body_git": (body_git_store.due, body_git_store.run),  # the managed checkout's object store (its own lane)
+    drive_pass.NAME: (drive_pass.due, drive_pass.run),  # finished works' drives (its own lane, which asks the server)
 }
 JOB_NAMES = tuple(JOBS)
 # The lanes beside the ordinary one, each with a child of its own; only the promotion lane reads store facts (the
 # promotion inventory, ``_store_facts``).
 OWN_LANES = {"trash": ("custody_trash",), "checkpoint": (store_checkpoint.NAME,), "promotion": ("child_ref_promotion",),
-             "body_git": (body_git_store.NAME,)}
+             "body_git": (body_git_store.NAME,), drive_pass.LANE: (drive_pass.NAME,)}
 LANES = ("ordinary", *OWN_LANES)
 # A job whose physical fact can show, before its row is read, that it has no work: while that fact says so, the
 # dispatcher's look reads no row for it, so a quiet install, or one whose stores keep no WAL log, opens no store.
@@ -550,9 +558,9 @@ def _look_again(lane: Optional[str], fields: Any) -> bool:
 
 
 def _unclean_only(record: Callable[..., None]) -> Callable[..., None]:
-    """The checkpoint lane's child rows: a clean run (one to three a minute on a busy install) writes none, its pass
-    being a row of the store-timing journal (``store_checkpoint``); an unclean end (failed, unknown, stopped) writes
-    its one row, with the ``pid`` its ``started`` row would have carried. A run's facts end with it: a later spawn
+    """The checkpoint and drives lanes' child rows: a clean run (one to three a minute on a busy install) writes none, its
+    pass being a row of the store-timing journal (``store_checkpoint``) or, when it moved or holds something, an event
+    of its own (``drive_pass``); an unclean end (failed, unknown, stopped) writes its one row, with the ``pid`` its ``started`` row would have carried. A run's facts end with it: a later spawn
     that fails before a child exists names no earlier child."""
     began: Dict[str, Any] = {}
 
@@ -578,7 +586,9 @@ class MaintenanceChild:
         self._retry = False  # the trash lane's next look is the reconcile cadence's retry window
         self._lock = threading.Lock()
         self._stopped = threading.Event()
-        self._owed = True  # the first maintenance tick of a process looks at the job facts once
+        # The first maintenance tick of a process looks at the job facts once; the drive pass keeps to its own cadence,
+        # since until the start's import of inherited records ends it could move nothing.
+        self._owed = lane != drive_pass.LANE
         self._process = None
         self._thread: Optional[threading.Thread] = None
         self._look_refusal: Dict[str, str] = {}
@@ -708,10 +718,11 @@ class MaintenanceChild:
 
     def unsettled(self) -> bool:
         """Something of this lane can still run or launch: a published child whose handle reports no exit, or a
-        launch in flight. A lane thread reading job facts, a report or a log row is neither."""
+        launch in flight. A lane thread reading job facts, a report or a log row is neither; the drives lane's answers its
+        child, writes receipts for it and can hold the queue lock for it: it has settled once it lets go of the child."""
         with self._lock:
             process, launching = self._process, self._launching
-        return launching or (process is not None and process.poll() is None)
+        return launching or (process is not None and (process.poll() is None or self._lane == drive_pass.LANE))
 
     def bind_hold(self, held: Callable[[], bool]) -> None:
         """One lane takes the binding like the collection (``MaintenanceChildren.bind_hold``)."""
@@ -785,7 +796,7 @@ class MaintenanceChild:
         select = {} if lane is None else {"lane": lane, "child": retry and lane == "trash"}  # no lane: the whole catalog
         record = _record if lane in (None, "ordinary") else (
             lambda root, phase, **facts: _record(root, phase, lane=lane, **facts))
-        if lane == "checkpoint":
+        if lane in ("checkpoint", drive_pass.LANE):
             record = _unclean_only(record)
         try:
             while True:  # one look; the checkpoint lane looks again after a pass that left its job done (_look_again)
@@ -793,6 +804,8 @@ class MaintenanceChild:
                     with maintenance_jobs.lock_observation() as observed, store.acquisition_budget(0):
                         names = due(data_root, **select)
                 except Exception as exc:
+                    if lane == drive_pass.LANE and not _contention(exc):
+                        maintenance_jobs.record_threw(data_root, drive_pass.NAME, exc)
                     if retry:  # a look the store refused keeps its retry window
                         self.retry_look()
                     held = maintenance_jobs.observe_refusal(exc) or observed
@@ -805,12 +818,20 @@ class MaintenanceChild:
                 args: Dict[str, Any] = {} if lane is None else {"args": ("--lane", lane)}
                 if lane == body_git_store.NAME:
                     args["extra_env"] = body_git_store.child_env()
+                read = read_job_report
+                if lane == drive_pass.LANE:  # this child asks the queue's process while it works
+                    from ouroboros.retention import get_gc_retention_days
+
+                    days = get_gc_retention_days()  # one reading: what the child is given is what its server watches
+                    args.update(stdin=subprocess.PIPE, extra_env={"OUROBOROS_GC_RETENTION_DAYS": str(days)})
+                    read = functools.partial(drive_pass.serve, root=data_root, closing=self._ending, days=days)
                 process = self._spawn(data_root, repo_dir, **args)
-                fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending)
+                fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record, self._ending, read)
                 if self._stopped.is_set():  # nothing more after Stop or Panic
                     return
-                if lane == "trash" and self.sibling is not None:  # a removal owes the ordinary lane a look (retirement
-                    self.sibling.request()  # of the removed tree's bytecode), also when the door then ended this child
+                if self.sibling is not None and lane in ("trash", drive_pass.LANE):  # a removal owes the ordinary lane a
+                    # look (retirement of the removed tree's bytecode), a drive pass every lane that finishes its work (the
+                    self.sibling.request()  # trash, the promotions it armed), also when the door then ended this child
                 if self._yield:  # ended by the update door: no receipt, no second look; ``_release`` owes it again
                     return
                 if lane in (None, "ordinary"):  # the one-time walks' receipts
@@ -820,6 +841,8 @@ class MaintenanceChild:
                     return
                 started = time.monotonic()
         except Exception as exc:
+            if lane == drive_pass.LANE:  # its row is what Storage shows of the drives' removal: a launch that failed too
+                maintenance_jobs.record_threw(data_root, drive_pass.NAME, exc)
             with contextlib.suppress(Exception):
                 record(data_root, phase="failed", exception_class=type(exc).__name__,
                        duration_seconds=time.monotonic() - started)
@@ -836,12 +859,16 @@ class MaintenanceChildren:
         self.checkpoint = MaintenanceChild("checkpoint")
         self.ordinary.sibling, self.trash.sibling = self.trash, self.ordinary
         self.promotion, self.body_git = MaintenanceChild("promotion"), MaintenanceChild("body_git")
-        self._lanes = (self.ordinary, self.trash, self.checkpoint, self.promotion, self.body_git)
+        self.drives = MaintenanceChild(drive_pass.LANE)
+        self.drives.sibling = self
+        self._lanes = (self.ordinary, self.trash, self.checkpoint, self.promotion, self.body_git, self.drives)
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
-        """Ask every lane but the checkpoint's to look (RETRY also rechecks trash), or LANE's alone:
-        the checkpoint lane looks when the server's 20 s duty names it (``store_checkpoint``)."""
-        for unit in (self._lanes if lane is not None else [unit for unit in self._lanes if unit is not self.checkpoint]):
+        """Ask every lane but the checkpoint's and the drives' to look (RETRY also rechecks trash), or LANE's alone:
+        the checkpoint lane looks when the server's 20 s duty names it (``store_checkpoint``), the drives lane when the
+        reconcile sweep does."""
+        for unit in (self._lanes if lane is not None else
+                     [unit for unit in self._lanes if unit not in (self.checkpoint, self.drives)]):
             unit.request(retry=retry, lane=lane)
 
     def owed(self) -> bool:
@@ -867,8 +894,8 @@ class MaintenanceChildren:
     def settle(self, window_sec: float) -> List[str]:
         """The update door's handoff, called with the hold already in force and before any author is interrupted.
         Every published child is asked to end, all of them before any wait; then one window for all lanes waits
-        for exactly what can still run or launch (``MaintenanceChild.unsettled``), never for a lane thread, a
-        report or a log row. Returns the lanes still unsettled, [] on a quiet install without waiting. Nothing
+        for exactly what can still run or launch (``MaintenanceChild.unsettled``), never for a lane thread that
+        only reads a report or writes a log row. Returns the lanes still unsettled, [] on a quiet install without waiting. Nothing
         here latches: the terminal ``stop`` stays the only one-way door."""
         for lane in self._lanes:
             lane.end_for_update()
@@ -910,13 +937,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--lane", choices=LANES, default=None)  # no lane: every job (a manual run)
     parser.add_argument("--dialogue-only", action="store_true")
     args = parser.parse_args(argv)
-    os.environ["OUROBOROS_DATA_DIR"] = str(pathlib.Path(args.data_root).resolve())
+    root = pathlib.Path(args.data_root)  # the drives lane compares recorded paths with it, as its server spells it
+    os.environ["OUROBOROS_DATA_DIR"] = str(root if args.lane == drive_pass.LANE else root.resolve())
     # Roots are bound before importing readers that capture config globals.
     from ouroboros.process_custody import adopt_session_id, start_parent_lifeline
 
     adopt_session_id(args.custody_session)
     start_parent_lifeline(label=PURPOSE)
-    _lower_priority()
+    say = functools.partial(print, flush=True)
+    if args.lane == drive_pass.LANE:
+        say = drive_pass.attach().report  # at the server's own priority: its queue lock waits for this child's last checks
+    else:
+        _lower_priority()
     try:
         report = run(pathlib.Path(args.data_root), lane=args.lane, dialogue_only=args.dialogue_only)
     except Exception as exc:
@@ -925,7 +957,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if len(line) + len(os.linesep) > _REPORT_BYTES:  # line and newline fit the parent's read; lock names go first
         jobs = {name: {key: job[key] for key in ("state", "items")} for name, job in report["jobs"].items()}
         line = json.dumps({"status": report["status"], "jobs": jobs}, separators=(",", ":"))
-    print(line, flush=True)
+    say(line)
     return 1 if report["status"] == "failed" else 0
 
 

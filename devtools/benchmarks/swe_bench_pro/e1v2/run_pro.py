@@ -40,10 +40,10 @@ from devtools.benchmarks.common.manifests import (
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, ensure_outside_repo
 from devtools.benchmarks.common.model_slots import (
+    InvalidBenchmarkRoster,
     configured_subagents_snapshot,
     pin_single_model,
     single_model_slot_snapshot,
-    single_model_subagents_setting,
 )
 
 PRO = pathlib.Path(__file__).resolve().parent              # .../swe_bench_pro/e1v2/
@@ -51,6 +51,9 @@ ROOT = PRO.parent                                          # .../swe_bench_pro/
 SRC = pathlib.Path(__file__).resolve().parents[4]          # Ouroboros repo root (mount ro)
 CSV_DEFAULT = ROOT / "task_order_pro_70.csv"
 IMG_REPO = "jefzda/sweap-images"
+# Exit status is the current subprocess's signal; a run directory can still hold old results.
+SETTINGS_REFUSED_EXIT = 78  # EX_CONFIG
+SETTINGS_REFUSAL = {"stage": "settings_template", "reason": "invalid_settings", "exit_code": SETTINGS_REFUSED_EXIT}
 
 
 def norm(iid: str) -> str:
@@ -164,13 +167,14 @@ language: {row.get("repo_language", "")}
 """
 
 
-def derive_run_settings(base_path: str, out_dir: pathlib.Path, solve_model: str,
+def derive_run_settings(base_path: str | pathlib.Path | dict, out_dir: pathlib.Path, solve_model: str,
                         total_budget: float, per_task_cost: float,
                         post_task_evolution: bool = True, cadence: str = "every_n:1",
                         review_slots: int = 3, review_effort: str = "",
                         runtime_mode: str = "", image_input_mode: str = "") -> pathlib.Path:
-    """Build per-run settings for obo-data from the committed base plus benchmark overrides. Secrets are blanked; live keys enter only through explicit environment opt-in."""
-    d = json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8"))
+    """Build settings from a path or a captured profile; blank secret fields on output."""
+    d = (dict(base_path) if isinstance(base_path, dict)
+         else json.loads(pathlib.Path(base_path).expanduser().read_text(encoding="utf-8")))
     d["TOTAL_BUDGET"] = float(total_budget)
     d["OUROBOROS_PER_TASK_COST_USD"] = float(per_task_cost)
     # Profile-driven: the passed settings file is the source of truth. We only pin
@@ -535,9 +539,6 @@ def run_instance(cid: str, row: dict, args, api_key: str, seed_settings: pathlib
         "-e", f"OUROBOROS_MODEL={args.solve_model}",
         "-e", f"OUROBOROS_MODEL_LIGHT={args.solve_model}",
         "-e", f"OUROBOROS_MODEL_FALLBACKS={args.solve_model}",
-        "-e", "OUROBOROS_SUBAGENTS=" + single_model_subagents_setting(
-            args.solve_model, review_slots=args.review_slots, review_effort=args.review_effort,
-        ),
         # Runtime mode flows from the generated settings profile (seed settings.json);
         # only force it via env when --runtime-mode is explicitly set, so a profile's
         # mode is never silently overridden. Committed profiles all carry pro
@@ -925,6 +926,29 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
     # The shared finalization seam below rewrites it with the FINAL typed outcome on every exit
     # path, so an unhandled failure can no longer leave the record saying `started`.
     with finalize_run_manifest(manifest_path, manifest, outcome="completed") as final:
+        settings_template = pathlib.Path(args.settings).expanduser()
+        # Capture one profile before discovery. Even an all-resume run needs a valid
+        # fixed-model request; neither parent may treat refusal as a fresh solve.
+        try:
+            template = json.loads(settings_template.read_text(encoding="utf-8"))
+            if not isinstance(template, dict):
+                raise ValueError("benchmark settings must be a JSON object")
+            manifest["available_subagents"] = configured_subagents_snapshot(
+                template, exact_model=args.solve_model, env_overrides=False,
+                review_slots=args.review_slots, review_effort=args.review_effort,
+            )
+            if not args.solve_model.strip():
+                raise ValueError("empty --solve-model")
+        except (OSError, ValueError) as exc:
+            refusal = dict(SETTINGS_REFUSAL)
+            if isinstance(exc, InvalidBenchmarkRoster):
+                refusal["reason"] = "invalid_subagents"
+                print("[pro] invalid OUROBOROS_SUBAGENTS in the settings template", file=sys.stderr)
+            else:
+                print("[pro] check --settings and the nonempty --solve-model pin", file=sys.stderr)
+            final.update(outcome="refused", exit_code=SETTINGS_REFUSED_EXIT, refusal=refusal)
+            return SETTINGS_REFUSED_EXIT
+        manifest["harness"]["available_subagents_basis"] = "current_request"
         # TASK DISCOVERY, inside the admitted run: the CSV read / dataset download and every way
         # they can fail are now recorded by the finalization seam. The manifest is then AMENDED
         # with the ids the declared selector resolved to.
@@ -950,7 +974,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
                           "refusal": {"stage": "seed_shape", "exit_code": 2,
                                       "reason": refused.reason}})
             return 2
-        # These facts are pure CLI-derived run identity, so materialize them BEFORE
+        # Record the requested model, seat count, effort and template delivery BEFORE
         # the task loop; the retained finalizer persists them on every exit. If every
         # selected task resumes from patch.diff,
         # derive_run_settings() is never called; the old placement inside the solve
@@ -960,12 +984,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             review_slots=args.review_slots,
             review_effort=args.review_effort,
         )
-        manifest["available_subagents"] = configured_subagents_snapshot(
-            exact_model=args.solve_model,
-        )
-        manifest["harness"]["settings_template"] = str(
-            pathlib.Path(args.settings).expanduser()
-        )
+        manifest["harness"]["settings_template"] = str(settings_template)
         # The amendments above ride the RETAINED dict: `finalize_run_manifest` writes this same
         # path on every exit path, merging the terminal outcome/exit_code as it goes. Publishing
         # here instead put a pre-merge record — no terminal outcome at all — at the path a
@@ -1002,7 +1021,8 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
                 if res["model_patch"].strip():
                     preds.append({k: res[k] for k in ("instance_id", "model_name_or_path", "model_patch")})
                 # spent_after is unknown on resume; recording 0.0 avoids a docker state read.
-                timeline.append(build_timeline_row(i, cid, res, 0.0, ["RESUME"]))
+                timeline.append({**build_timeline_row(i, cid, res, 0.0, ["RESUME"]),
+                                 "original_review_pool": "unknown"})
                 persist()
                 print(f"[pro] RESUME task {i}/{len(ids)}: {norm(cid)[:50]} patch.diff exists "
                       f"({len(res['model_patch'])}B), skipped re-solve (no docker)", file=sys.stderr)
@@ -1019,7 +1039,7 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
             if spent >= args.total_budget:
                 print(f"[pro] STOP: budget ${args.total_budget} exhausted (spent ${spent:.2f})", file=sys.stderr); break
             task_total = min(args.total_budget, spent + args.per_task_cost)
-            seed = derive_run_settings(args.settings, out_dir, args.solve_model, task_total, args.per_task_cost,
+            seed = derive_run_settings(template, out_dir, args.solve_model, task_total, args.per_task_cost,
                                        post_task_evolution=args.self_improve, cadence=args.cadence,
                                        review_slots=args.review_slots, review_effort=args.review_effort,
                                        runtime_mode=args.runtime_mode, image_input_mode=args.image_input_mode)
@@ -1035,7 +1055,6 @@ def _run_schedule(args, out_dir: pathlib.Path, vsuf: str, api_key: str) -> int:
                 seed,
                 env_overrides=False,
             )
-            manifest["harness"]["settings_template"] = str(pathlib.Path(args.settings).expanduser())
             manifest["harness"]["settings_derived"] = str(seed)
             print(f"\n[pro] === task {i}/{len(ids)}: {norm(cid)[:50]} === spent=${spent:.2f} cap=${task_total:.2f} lang={row.get('repo_language')}", file=sys.stderr)
             res = normalize_result(run_instance(cid, row, args, api_key, seed, task_total), cid, args)

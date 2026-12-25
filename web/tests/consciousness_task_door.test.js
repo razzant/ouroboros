@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { letterLocator } from '../modules/peer_letter_card.js';
 
 const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
 const door = source.slice(source.indexOf('async function revealQuotedSource('), source.indexOf('\nfunction freshProjectRow'));
@@ -18,12 +19,15 @@ function harness() {
         openProjectPanel: async (room, { sourceReveal }) => {
             assert.equal(sourceReveal.page, context.page);
             calls.push(['project', room.id, sourceReveal.address, sourceReveal.current()]);
+            context.landing = sourceReveal.locate;
             return { state: 'found' };
         },
+        projectInstances: new Map(),
         drawn: new Set(),
         // `claim`: one on Main's reading, none: the reveal claims the navigation it begins in (chat_reply.js `reveal`).
-        mainChat: { drawsSource: address => context.drawn.has(address), revealSource: async (address, claim, page) => {
+        mainChat: { drawsSource: address => context.drawn.has(address), revealSource: async (address, claim, page, { locate }) => {
             assert.equal(page, context.page, 'reuse the pre-read page');
+            context.landing = locate;
             calls.push(['reveal', address, claim]); return { state: 'found' };
         } },
         closeProjectPanel: () => calls.push('main'),
@@ -125,3 +129,56 @@ test('navigation that changes during the pre-read cancels landing', async () => 
     assert.deepEqual(calls, ['chat']);
     assert.deepEqual(notices, []);
 });
+
+// The quoted answer is too long for its card: the page that holds its row does not carry its words.
+for (const [place, chatId, opens] of [
+    ['a Project', 4132, address => [['project', 'reference', address, true]]],
+    ['Main', 1, address => ['chat', ['reveal', address, undefined]]],
+]) {
+    test(`the long words a quote needs are read before ${place} is shown; a refusal or a later navigation shows nothing`, async (t) => {
+        const { context, calls } = harness(), reads = [];
+        t.mock.method(globalThis, 'fetch', url => new Promise(resolve => reads.push({ url, answer: resolve })));
+        const address = `row:${chatId}@2026-12-20T10:00:04.000000+00:00#444444444444`, words = 'There are 48 chairs.';
+        const quoted = { letter_part: 'answer', letter_id: 'letter-1', task_id: 'hall-survey' };
+        context.rooms = [{ id: 'reference', chat_id: 4132, lifecycle: 'active' }];
+        context.page = { anchor: { state: 'found', row_address: address, chat_id: chatId }, messages: [{ task_id: 'hall-survey',
+            peer_letter_card: { letter_id: 'letter-1', state: 'done', reply: 'given', text: 'Count the chairs.', answer: null } }] };
+        const press = async () => {
+            calls.length = 0;
+            const result = context.revealQuotedSource(address, chatId, () => true, letterLocator(quoted));
+            await new Promise(resolve => setImmediate(resolve));
+            return { result };  // boxed: it settles once the words are answered
+        };
+        const shown = () => calls.filter(call => !['registry', 'read'].includes(call[0]));
+
+        let jump = await press();
+        assert.deepEqual([reads.map(({ url }) => url), shown()],
+            [['/api/tasks/hall-survey/artifacts/letter-1.answer.txt?letter=letter-1'], []], 'the page is found, the room stands');
+        reads[0].answer(Response.json({ reason_code: 'letter_words_unavailable' }, { status: 503 }));
+        await assert.rejects(jump.result, ({ body }) => body.reason_code === 'letter_words_unavailable');
+        assert.deepEqual(shown(), []);
+
+        jump = await press();
+        context.projectNavigationGeneration += 1;  // another place was chosen while they were read
+        reads[1].answer(new Response(words));
+        assert.deepEqual([await jump.result, shown()], [null, []]);
+
+        jump = await press();
+        assert.deepEqual(shown(), []);
+        reads[2].answer(new Response(words));
+        assert.deepEqual([await jump.result, shown()], [{ state: 'found' }, opens(address)]);
+        // The room takes them with the page: its landing opens the part on these very words and reads nothing.
+        let opened = null;
+        await context.landing.ready(context.page, null);
+        await context.landing.open({ letterOpen: async (_wanted, known) => { opened = known; } }, () => true);
+        assert.deepEqual([opened, reads.length], [words, 3]);
+
+        // A kept room where that part already stands open needs none.
+        const part = { dataset: { letterTask: 'hall-survey', letterId: 'letter-1', letterPart: 'answer' }, letterOpen: null };
+        const kept = { page: { querySelectorAll: () => [part] } };
+        context.projectInstances.set('reference', kept);
+        context.mainChat.page = kept.page;
+        jump = await press();
+        assert.deepEqual([await jump.result, shown(), reads.length], [{ state: 'found' }, opens(address), 3]);
+    });
+}

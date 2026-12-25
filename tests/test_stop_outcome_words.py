@@ -50,11 +50,15 @@ def test_miss_lane_stop_receipt_says_stopped_and_other_statuses_stay_quiet(tmp_p
 def test_cascade_root_outcome_says_stop_and_keeps_each_status_distinct():
     from supervisor.terminal_cascade import _cascade_root_outcome
 
-    assert _cascade_root_outcome("cancelled") == _cascade_root_outcome("") == "stopped"
-    assert _cascade_root_outcome("completed") == "completed before the stop (result preserved)"
-    assert _cascade_root_outcome("failed") == "already settled as failed before the stop (result preserved)"
-    assert not any("cancel" in _cascade_root_outcome(status)
-                   for status in ("cancelled", "", "completed", "failed", "interrupted"))
+    def said(status, **facts):
+        return _cascade_root_outcome({"status": status, **facts} if status else facts)
+
+    assert said("cancelled") == said("") == "stopped"
+    assert said("completed") == "completed before the stop (result preserved)"
+    # A failed lifecycle settled as the word its card says: cut off before the stop, or a result that was not accepted.
+    assert said("failed", reason_code="provider_unavailable") == "already settled as stopped before the stop (result preserved)"
+    assert said("failed", outcome_axes={"review": {"status": "fail"}}) == "already settled as failed before the stop (result preserved)"
+    assert not any("cancel" in said(status) for status in ("cancelled", "", "completed", "failed", "interrupted"))
 
 
 def test_evolve_off_reply_names_the_stopped_tasks_and_only_those():

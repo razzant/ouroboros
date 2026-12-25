@@ -332,3 +332,7 @@ def test_crash_handoff_does_not_replay_attempt_local_loop_controls(tmp_path):
     assert recovery._successor_pending_wake({
         "payload": {"status": "no_progress", "wake_events": [{"kind": KIND_HURRY}]},
     }) == {}
+    asked = {"status": "no_progress", "questions": [{"run_id": "run-1", "pending_interaction_ids": ["q1"]}]}
+    assert recovery._successor_pending_wake({
+        "payload": {**asked, "wake_events": [{"kind": KIND_HURRY}]},
+    }) == {"payload": asked}, "the question shown beside the control is still owed"

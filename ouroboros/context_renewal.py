@@ -122,8 +122,7 @@ def units_since_note(messages: Sequence[Dict[str, Any]], observation: Any, *, us
 
 def _exchange_unit(messages, start, end):
     """The exchange from call row ``start`` to ``end`` as a unit (``context_units`` builds the same one when the mind
-    may fold it); an image without a textual descriptor or embedded image data keeps the address without a source
-    projection."""
+    may fold it); an image without a textual descriptor keeps the address without a source projection."""
     from ouroboros import context_compaction as compaction
     from ouroboros.context_budget import _AtomicUnit
 
@@ -369,7 +368,7 @@ def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[st
                       bool(tokens), window or physical.capacity_total_tokens, True, inferred)
 
 
-def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
+def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False) -> bool:
     """Publish the renewal seed for a round that ended in a size refusal; False when renewal cannot help.
 
     The next round's own admission decides what goes out (``_next_round_admission``): the round that would send the
@@ -497,6 +496,10 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             cell.append(plan and resolve_window(plan, reserve, bound=bound, publish=False))
         return cell[0]
 
+    if before_nano:  # which may hold whole a read I chose that Low cannot
+        from ouroboros.window_learning import nano_room
+        usable = nano_room(standing())
+
     def guessed_alone(size, reply):  # this round's own price refused only by a numberless refusal's size
         return _inferred_alone(standing(), {"estimated_input_tokens": size, "response_reserve_tokens": reply})
 
@@ -577,7 +580,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     kept, verdict = [(checkpoint, (record or {}).get("source"))], []  # the cut's own verdict of the whole view
     # One direct cut of host rows, early words or addresses alone may buy a round between two usable answers of this
     # execution; until the next one, a direct cut spends my work (``HOST_CUT_KEY``).
-    host_cut, redial, paid = False, False, []
+    host_cut, redial, paid = False, before_nano, []  # a round's last step costs none
     if not record or admission(seed).fits is False:  # a view nothing renews is judged only where a cut could shrink it
         from ouroboros.context_input_selection import _send_pointer_start, helper_owner_rows_in_system, unconsumed_input
 
@@ -588,6 +591,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             readers=actor_readers(tools._ctx), fine=ordinary_fine, admission=admission,
             judge=None if record else lambda rows: verdict.append(refused_view(rows)) or verdict[-1],
             standing=words, spent=spent, paid=paid)
+        if cut and before_nano and any(_cut_tier(accounts, (i,), ()) == 5 for i in cut["positions"]):
+            return False  # no word of my human leaves a view while Nano, the round's last step, may still hold them all
         if cut:
             host_cut = not record and paid == [False]
             # The first such cut of an unread owner-Nano start the serving instance refused before sending goes out in
@@ -595,7 +600,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             # its send's own count judges it; refused there, the round still has its pointer (``project_start_input``).
             # A second local route's refusal before sending, after this route's, keeps it (``_own_unsent_refusal``).
             projection = getattr(plan, "projection", None) if mode else None
-            redial = (host_cut and not spent and _own_unsent_refusal(
+            redial = redial or (host_cut and not spent and _own_unsent_refusal(
                 usage, limit_ctx.round_idx, plan, refusal).get("basis") == "exact_local_count"
                       and unconsumed_input(messages, plan, usage, tools._ctx) is not None and _send_pointer_start(
                           plan, getattr(projection and projection(mode), "memory_facts", None), True))

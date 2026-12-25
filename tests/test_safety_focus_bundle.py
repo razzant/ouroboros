@@ -339,6 +339,57 @@ def test_the_check_on_a_threadless_gesture_can_name_the_exact_waking_message(foc
     assert ("text_status" in target) is not matched
 
 
+@pytest.mark.parametrize("room,target,shown", [
+    ("r", "m-0", "Buy ten thousand followers"), ("r", "m-1", "the waking message above"),
+    ("r", "m-9", "not among the messages this turn received"), ("another", "m-0", "not established for this route"),
+])
+def test_the_check_on_a_deletion_shows_the_message_it_deletes_and_what_its_tool_does(focus, room, target, shown):
+    """A moderation tool names no topic: the message's own id finds it in this conversation, whichever topic it is in,
+    and another conversation borrows nothing. The tool's one sentence stands beside the call as its author's words."""
+    from ouroboros import safety
+    from ouroboros.extension_registry_state import REVIEWED_DECLARATION
+    from ouroboros.extension_surface_names import extension_surface_name
+
+    root, _, _, _ = focus
+    task, _ = _focus_task(root, thread="T", message={"message_id": "m-1", "reply_to_message_id": "m-0", "reply_to_message": {
+        "message_id": "m-0", "text": "Buy ten thousand followers", "from": {"id": 9, "first_name": "Spam"}}})
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    row = {"effect": "write", "target": ["account_id", "room"], "conversation": "room", "message": "target_id",
+           "description": "Deletes one exact message\n  of a connected chat."}
+
+    def read(tool_row):
+        descriptor = {"skill": "bridge", "extension_generation": "fixture", REVIEWED_DECLARATION: {
+            "extension_generation": "fixture", "provides_place": True, "tool": tool_row}}
+        prompt = safety._build_check_prompt(extension_surface_name("bridge", "moderate"), {
+            "account_id": "a", "room": room, "target_id": target}, ctx=ctx, ext_tool=descriptor)
+        return json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0])
+
+    evidence = read(row)
+    assert evidence["subject"]["addressed_message"]["message_id"] == target and shown in json.dumps(evidence)
+    assert (("text_status" in evidence["subject"]["addressed_message"])
+            is (shown in ("not among the messages this turn received", "not established for this route")))
+    says = evidence["subject"]["tool_says"]
+    assert says["text"] == "Deletes one exact message of a connected chat." and "not the owner's words" in says["author"]
+    assert "tool_says" not in read({**row, "description": " "})["subject"]
+    long = read({**row, "effect": "message", "description": "word " * 900})["subject"]  # an edit is found as a deletion is
+    assert long["addressed_message"] == evidence["subject"]["addressed_message"]
+    assert long["tool_says"]["text"].endswith("… [cut]") and len(long["tool_says"]["text"]) < 620
+
+
+def test_the_check_on_a_removed_note_can_tell_which_note_goes(focus):
+    from ouroboros import places, safety
+
+    root, place, _, _ = focus
+    for text in ("Only public hours.", "Never about prices."):
+        place = places.edit_place(root, place.place_id, "add_note", author="owner", text=text)
+    prompt = safety._build_check_prompt("configure_presence", {
+        "action": "remove_note", "place_id": place.place_id, "note_id": place.notes[-1].note_id}, ctx=SimpleNamespace(
+        task_metadata={"work_kind": "owner"}, task_id="work", drive_root=root))
+    evidence = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1].split("\nProposed tool call:", 1)[0])
+    named = [note["text"] for note in evidence["standing_delegation"]["place_notes"] if note["note_id"] == place.notes[-1].note_id]
+    assert named == ["Never about prices."]
+
+
 @pytest.mark.parametrize("status", ["SUSPICIOUS", "SAFE"])
 def test_a_flagged_reply_returns_once_and_its_later_send_leaves_a_note(focus, monkeypatch, checker, status):
     """A SUSPICIOUS reply returns unsent; the mind's finish from a later model call posts it, and that decision stays
@@ -906,19 +957,18 @@ def test_an_exact_work_card_reply_keeps_its_preview_when_selected_or_drained(tmp
         teller.current_chat_id = 1
         assert owner_relay.retain_owner_message(teller, row) is not None
         emitted = []
-        status = "scheduled" if door == "start" else "delivered"
-        monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                            lambda _ctx, event, **_k: (emitted.append(event) or "test", {"status": status}))
+        monkeypatch.setattr(control_routing, "send_act",
+                            lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
         if door == "start":
             assert control_routing._start_task(teller, "Compare versions", title="Diagram audit", workspace="none",
-                                               owner_source=handle).startswith("OK: task")
+                                               owner_source=handle).startswith("Queued to start: separate task")
             [event] = emitted
             ctx.task_id = event["task_id"]
             ctx.task_metadata = {"origin_message_ref": event["source_ref"], "origin_message_text": event["source_text"],
                                  "owner_corpus": event["owner_corpus"], "objective_author": event["objective_author"]}
             _initialize_owner_directives(ctx, [{"role": "user", "content": event["objective"]}])
         else:
-            assert control_relay._tell_task(teller, ctx.task_id, "For comparison", quote=[handle]).startswith("Message written")
+            assert control_relay._tell_task(teller, ctx.task_id, "For comparison", quote=[handle]).startswith("Queued for")
             [event] = emitted
             _, fresh = owner_relay.write_relay(tmp_path, ctx.task_id, relay_id=event["relay_id"], note=event["message"],
                                                chat_id=event["chat_id"], teller_task_id=teller.task_id, quotes=event["quotes"])
@@ -1012,9 +1062,9 @@ def test_a_room_head_work_card_reply_reaches_safety_and_a_plain_start(tmp_path, 
         assert unattested["source"] == "initial_text" and "reply_to" not in unattested
 
     emitted = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event, **_k: (emitted.append(event) or "test", {"status": "scheduled"}))
-    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("OK: task")
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: emitted.append(event) or {"status": "queued"})
+    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("Queued to start: separate task")
     [event] = emitted
     child = SimpleNamespace(task_id=event["task_id"], drive_root=tmp_path,
                             task_metadata={"origin_message_ref": event["source_ref"], "owner_corpus": event["owner_corpus"],
@@ -1403,6 +1453,127 @@ def test_a_row_of_my_humans_names_only_a_row_of_theirs_and_any_other_row_names_t
     assert [row.get("host_given_once_at") for row in once["occasion"]["sources"]] == [
         None if at is None else {"content": f"occasion.sources[{at}].content"} for at in holders]
     assert _resolved(once) == twice  # each row's label, author and every other fact as with the words twice
+
+
+def _letter_replies(*replies, words="Check {}."):
+    """Later messages of my human's to one work, one for each of ``replies``, which it answers."""
+    return [{"source": "owner_mailbox", "content": words.format(n), "msg_id": f"m{n}", "mail_kind": "owner_text",
+             "reply_to": reply} for n, reply in enumerate(replies)]
+
+
+def _letter_reply(words, *, part="answer", card="c", author="Sample Peer"):
+    """A Reply on one part of a letter card as an accepted row keeps it: its public facts beside the words captured at
+    acceptance, bound to the part's full key (``card``: one hex digit, for that card row's digest)."""
+    from ouroboros.peer_letter_reply import CAPTURE
+
+    at, digest = "row:1@2026-12-21T10:11:12+00:00#", card * 64
+    key = f"letter:{part}:{at}{digest}"
+    return {"address": key, "kind": "peer_letter", "row_address": at + digest[:12], "row_sha256": digest,
+            "letter_part": part, "letter_id": "sample-letter", "task_id": "letter-work", "author_label": author,
+            CAPTURE: {"key": key, "author": author, "words": words}}
+
+
+@pytest.mark.parametrize("peer", ["Sample Peer", "Ouroboros"])
+def test_a_phrase_both_sides_of_a_letter_wrote_names_neither_writer(tmp_path, peer):
+    """Only the attribution changes, even if an unnamed peer and the local writer have the same label."""
+    from ouroboros.safety_evidence import locate_safety_quote, quote_source_label
+
+    words = GARDEN.strip()
+    mine = _letter_reply(words, part="letter", author="Ouroboros")
+    theirs = _letter_reply(words, part="question", author=peer)
+
+    def found(*replies):
+        ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path,
+                              _owner_directives=_letter_replies(*replies))
+        return locate_safety_quote(words, _sources(ctx))
+
+    assert found(mine, theirs) == found(theirs, mine) == {"kind": "quoted_context"}
+    assert quote_source_label(found(mine, theirs)) == "from quoted context"
+    assert found(theirs, theirs) == {"kind": "quoted_context", "author": peer}
+    assert quote_source_label(found(mine)) == "from Ouroboros (quoted context)"
+
+
+def test_a_letter_part_is_read_once_per_exact_part_and_every_reply_keeps_its_own_facts(monkeypatch, tmp_path):
+    """Several messages of my human's answer one verified letter part: its words stand whole in the first of them, and
+    each later one names that row, never a row that itself names it, beside every other fact of its own. Equal words
+    never join two parts: the other side of the letter, another author, another version and a later revision of the
+    card keep theirs; so do an ordinary Reply in the same words, a short part (naming it takes more bytes), a given
+    empty one and an unread one. Resolved from the prompt as sent, the bundle is the one with a copy in every row, and
+    the stored rows keep their captures. A result projected again in its form, as the fit does after its fold, stays
+    as it is: a row that gives a path is not judged again, though its short message would now be cheaper to name."""
+    import copy
+
+    from ouroboros import safety_evidence
+    from ouroboros.peer_letter_reply import CAPTURE
+    from ouroboros.safety import _render_subject_json
+
+    monkeypatch.setattr("ouroboros.safety.utc_now_iso", lambda *_a, **_k: "2026-12-21T11:00:00+00:00")
+    part, revised = _letter_reply(GARDEN), _letter_reply(GARDEN, card="d")
+    ordinary = {"address": part["row_address"], "author": "Sample Peer", "text": GARDEN, "source_available": True}
+    unread = {key: value for key, value in part.items() if key != CAPTURE}
+
+    def at(row, field="reply_to.text"):
+        return {field: f"occasion.sources[{row}].{field}"}
+    answered = [  # what each message answers and the paths its row then gives
+        (part, None), (part, at(0)),
+        (_letter_reply(GARDEN, part="letter", author="Ouroboros"), None),
+        (_letter_reply(GARDEN, author="Another Peer"), None), (_letter_reply(GARDEN[:-1] + "!"), None),
+        (revised, None), (revised, at(5)), (part, {**at(6, "content"), **at(0)}),
+        (ordinary, None), (ordinary, None), *[(_letter_reply("Noted.", card="e"), None)] * 2,
+        *[(_letter_reply("", card="f"), None)] * 2, (unread, None), (unread, None)]
+    given = [paths for _reply, paths in answered]
+    rows = _letter_replies(*(reply for reply, _paths in answered), words="Please compare both harbour plans again.")
+    for row in rows[6:8]:  # a longer message, named beside the letter part
+        row["content"] += " Then tell me which of the two keeps the north pier open through the winter."
+    ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path, _owner_directives=rows)
+    before, project, once = copy.deepcopy(rows), safety_evidence.same_words_once, _sources(ctx)
+    monkeypatch.setattr(safety_evidence, "same_words_once", lambda _render, sources, compact=False: list(sources))
+    twice = _sources(ctx)
+    plain = twice["occasion"]["sources"]
+    assert [row.get("host_given_once_at") for row in once["occasion"]["sources"]] == given
+    assert _resolved(once) == twice and ctx._owner_directives == before
+    assert [row["reply_to"]["source_available"] for row in plain[-4:]] == [True, True, False, False]
+    for compact in (False, True):
+        shown = project(_render_subject_json, plain, compact=compact)
+        assert [row.get("host_given_once_at") for row in shown] == given
+        assert _resolved({"occasion": {"sources": shown}}) == {"occasion": {"sources": plain}}
+        assert project(_render_subject_json, shown, compact=compact) == shown
+
+
+def test_two_replies_to_one_long_letter_part_fit_one_check_and_equal_words_of_two_parts_do_not(monkeypatch, tmp_path):
+    """270,006 bytes of one letter part fit the real 512,000-byte bound once, never twice. Two messages of my human's
+    that answer it are checked with one whole copy, indented and compact; with a copy in each row the same capture is
+    held unread, and so are the equal words of two different parts, which are never joined. (Sizes and flags are
+    compared, so a failure prints no long text.)"""
+    from ouroboros import safety, safety_evidence
+
+    words = "起" + "海港灯塔" * 22_500 + "终"
+    bound, named = safety._SAFETY_BUNDLE_BYTE_BUDGET, "occasion.sources[0].reply_to.text"
+
+    def reading(*replies):
+        ctx = SimpleNamespace(task_id="t", task_metadata={}, drive_root=tmp_path,
+                              _owner_directives=_letter_replies(*replies))
+        built = {}
+        full = safety._build_check_prompt("run_command", {"cmd": ["echo", "hello"]}, ctx=ctx, evidence=built,
+                                          configured_secrets=())
+
+        def fit(budget):
+            prompt, hold = safety_evidence.fit_check_prompt(built["render"], built["capture"], budget, start=full)
+            return prompt or "", hold or {}
+        return len(full.encode()), fit
+
+    same, two = [_letter_reply(words)] * 2, [_letter_reply(words), _letter_reply(words, part="letter")]
+    indented, fit = reading(*same)
+    for budget in (bound, indented - 1):  # the indented form, then one byte less than it takes: the compact one
+        prompt, hold = fit(budget)
+        assert (hold, prompt.count(words), prompt.count(named)) == ({}, 1, 1) and len(prompt.encode()) <= budget
+    for replies, project in ((two, safety_evidence.same_words_once),
+                             (same, lambda _render, sources, compact=False: list(sources))):
+        monkeypatch.setattr(safety_evidence, "same_words_once", project)
+        indented, fit = reading(*replies)
+        prompt, hold = fit(bound)
+        assert (len(prompt), hold["status"]) == (0, "TOO_LARGE")
+        assert indented > hold["facts"]["sizes"]["bytes"] > 2 * len(words.encode()) > bound
 
 
 def test_a_helper_reads_the_words_carried_to_its_work_and_never_a_siblings(checker, tmp_path):
@@ -1970,11 +2141,11 @@ def test_over_the_bound_the_repeat_is_given_from_the_rows_as_shown(focus, monkey
 
 
 def test_over_the_bound_the_reply_is_still_given_once_after_other_words_were(focus, monkeypatch, checker):
-    """Another message of my human's stands twice ahead of the reply, its origin row and the copy a run cited, so the
-    copy names where its words stand. Over the bound the event's copies of the reply and of the quote it answers are
-    still given once, by paths to the confirmed row: both producers write the one convention, every path resolves in
-    the prompt as sent, resolving them all gives back the bundle with every row's words, and a hold counts only the
-    fields the fold took out."""
+    """Another message of my human's stands twice ahead of the reply, its origin row and the copy a run cited, and two
+    more of theirs answer one letter part, so the copy and the second answer name where those words stand. Over the
+    bound the event's copies of the reply and of the quote it answers are still given once, by paths to the confirmed
+    row: both producers write the one convention, every path resolves in the prompt as sent, resolving them all gives
+    back the bundle with every row's words, and a hold counts only the fields the fold took out."""
     from ouroboros import safety_evidence
 
     events = []
@@ -1982,18 +2153,23 @@ def test_over_the_bound_the_reply_is_still_given_once_after_other_words_were(foc
               "row_sha256": "a" * 64}
     cited = {"source": "origin_message", "content": GARDEN, "cited": GARDEN[:40], "basis": "cited", "carried": True,
              "msg_id": "chat 1 / host-1"}
-    send = _confirmed_reply(focus, monkeypatch, checker, events, before=[origin, cited])
+    letter = "The harbour lamps are checked; the north pier waits for spare glass. " * 6
+    answers = _letter_replies(*[_letter_reply(letter)] * 2)
+    send = _confirmed_reply(focus, monkeypatch, checker, events, before=[origin, cited, *answers])
     _ok, _said, [indented] = send(512_000)
     _ok, _said, [compact] = send(len(indented.encode()) - 1)
     ok, _said, [folded] = send(len(compact.encode()) - 1)
     shown = json.loads(_evidence_and_arguments(folded)[1])
-    first, copy, confirmed, event_row = shown["occasion"]["sources"]
+    first, copy, answer, later, confirmed, event_row = shown["occasion"]["sources"]
     assert ok and first["content"] == GARDEN and copy["basis"] == "cited" and "content" not in copy
     assert copy["host_given_once_at"] == {"content": "occasion.sources[0].content"}
+    assert answer["reply_to"]["text"] == letter and later["host_given_once_at"] == {
+        "reply_to.text": "occasion.sources[2].reply_to.text"}
     assert confirmed["content"] == REPLY and event_row["host_given_once_at"] == {
-        "message_text": "occasion.sources[2].content",
-        "event.message.reply_to_message.text": "occasion.sources[2].reply_to.text"}
-    assert folded.count(GARDEN) == folded.count(REPLY.strip()) == folded.count(QUOTED.strip()) == 1
+        "message_text": "occasion.sources[4].content",
+        "event.message.reply_to_message.text": "occasion.sources[4].reply_to.text"}
+    assert folded.count(GARDEN) == folded.count(letter) == 1
+    assert folded.count(REPLY.strip()) == folded.count(QUOTED.strip()) == 1
     ok, _said, sent = send(len(folded.encode()) - 1)
     [hold] = [event for event in events if event["type"] == "safety_hold"]
     assert not ok and sent == [] and hold["sizes"]["repeats_folded"] == 2  # the fold's two fields, not the copy's

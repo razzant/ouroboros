@@ -1026,6 +1026,38 @@ def test_every_continuation_carries_all_the_rows_under_its_own_heading(tmp_path,
     assert every.endswith(CONTINUATION_TAIL_FACT) and every.startswith(heading)
 
 
+def test_a_continuation_says_once_what_its_own_read_could_not_reach_and_claims_no_rows_for_it(tmp_path, monkeypatch):
+    """A Continue reads my human's rows again. What that read could not reach is one host line in its prompt, which a
+    resumed session reads, and is not repeated in its instructions: with no row to carry it stands alone, under no
+    heading and with no word of rows carried; beside a row it closes that row's section."""
+    from ouroboros import owner_words as ow
+    from ouroboros.subagent_work_order import CONTINUATION_TAIL_FACT
+
+    heading, held = ow._HEADINGS["session"], []
+    gap = "[Host fact: my human's rows of room 7 could not be read here (OSError); the host's memory_read(room_id='7', rows=true) reads that room.]"
+
+    def prepare(ctx):
+        ctx.task_contract = {"objective": "Build the table"}  # the starter's own instructions carry its words too
+        ctx.task_metadata[ow.FIELD] = list(held)
+
+    _select_transport_access(monkeypatch, "readonly")
+    _request, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id="run-prev", prepare=prepare)
+    assert payload["status"] == "started"
+    monkeypatch.setattr(ow, "_live_words", lambda *_a, **_k: ([], [gap]))
+    for run_id, previous in (("run-alone", "run-prev"), ("run-beside", "run-alone")):
+        _settle(tmp_path, previous, "t-nanny-read")
+        request, payload, _ctx, _calls = _start(tmp_path, monkeypatch, acting=False, run_id=run_id, prompt="go on",
+                                                start_kwargs={"continue_from": previous}, prepare=prepare)
+        assert payload["status"] == "started", payload
+        assert (request["prompt"].count(gap), request["instructions"].count(gap)) == (1, 0), request
+        assert request["prompt"].count(heading) == request["prompt"].count(CONTINUATION_TAIL_FACT) == len(held)
+        if not held:
+            assert request["prompt"].endswith(f"\n\n{gap}\n\ngo on")
+        held = [ow._row("Build it", source="initial_user", carrier="ctx", task_id="t-root",
+                        ts="2026-10-04T05:00:00+00:00", ref="chat 1 / msg-a")]
+    assert request["prompt"].endswith(f"\nBuild it\n\n{gap}\n\n{CONTINUATION_TAIL_FACT}\n\ngo on")
+
+
 @pytest.mark.parametrize("prompt", ["add tests", ""])
 def test_a_continuation_retried_after_an_unknown_outcome_replays_its_lineage(tmp_path, monkeypatch, prompt):
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -1302,7 +1334,7 @@ def _make_continuation_engine(
                     hook(job)
                 if self.lose:
                     self.lose -= 1
-                    raise httpx.ConnectError("the reply was lost after the POST was accepted")
+                    raise httpx.ReadTimeout("the reply was lost after the POST was accepted")
                 return httpx.Response(200, json={"jobId": job, "runId": self.commands[job]["run"], "runDir": "/tmp/run",
                                                  **self._named(request)})
             return super().__call__(request)

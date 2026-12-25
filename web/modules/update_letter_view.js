@@ -1,9 +1,11 @@
 // One update description and its range evidence, projected for the panel and the Apply confirmation. The panel's
 // status carries one saved text, one offer and one writer, or a check that did not complete. Apply only shows prose
 // and evidence pinned to the confirmed range. `updates.js` owns reads, presses, timers and the DOM; this module only
-// interprets the facts it is handed (including the panel's status verdict), so it can render without a page.
+// interprets the facts it is handed (including the panel's status verdict), so it can render without a page. Its notes
+// join sentences that name a task, a range or an error, so each is said here in the interface's language (`fmt`, `tx`)
+// and the panel keeps the translation overlay off the line that shows them.
 
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { attemptTime, checkFailureReason, relativeAge, statusReadFailed } from './update_status.js';
 
 /** What kind of failure it was, from structure alone (the error's own kind, the warning's code); never from its words:
@@ -82,7 +84,9 @@ const NOT_READ = 'Not read for this range: whether its commits landed over a rev
  * `merges` name those items, one Details row each; `notes` say what was not read (older receipts behind the body bound;
  * this install's own rows, for a range checked before they were collected). Both surfaces keep it in Details only, the
  * description first (DESIGN "What's new"). All empty when nothing is named or unread: absent is unknown, never "clean".
- * @returns {{line: string, made: Array<{label: string, value: string}>, merges: Array<{label: string, value: string}>, notes: string[]}}
+ * A row about a `commit` is named by its short SHA and led by its subject, its author's words; what the page says of
+ * it is said here, since the row is shown as written.
+ * @returns {{line: string, made: Array<{label: string, value: string, commit: boolean}>, merges: Array<{label: string, value: string, commit: boolean}>, notes: string[]}}
  */
 export function updateOverReview(facts) {
     const listed = Array.isArray(facts?.commits) ? facts.commits : [];
@@ -93,12 +97,12 @@ export function updateOverReview(facts) {
     const parts = [...(merged.length ? [plural(merged.length, 'merge')] : []),
         ...(landed.length ? [`${plural(landed.length, 'commit')} Ouroboros made on this computer`] : [])];
     // The short SHA names the row; the subject leads its value.
-    const item = (row, what) => ({ label: String(row.sha).slice(0, 8), value: `${row.subject ? `${row.subject}\n` : ''}${what}` });
+    const item = (row, what) => ({ label: String(row.sha).slice(0, 8), value: `${row.subject ? `${row.subject}\n` : ''}${what}`, commit: true });
     return {
         line: parts.length ? `Went in over a review FAIL or no verdict: ${parts.join(', ')}.` : '',
-        made: landed.map((row) => item(row, `Ouroboros made it on this computer; ${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}`)),
-        merges: merged.map((commit) => item(commit, commit.receipt.review.observed === 'FAIL'
-            ? 'Merged over a review FAIL.' : 'Merged with no review verdict recorded.')),
+        made: landed.map((row) => item(row, fmt('Ouroboros made it on this computer; {outcome}', { outcome: `${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}` }))),
+        merges: merged.map((commit) => item(commit, tx(commit.receipt.review.observed === 'FAIL'
+            ? 'Merged over a review FAIL.' : 'Merged with no review verdict recorded.'))),
         notes: [unread ? `The review receipts of ${plural(unread, 'older commit')} were not read.` : '',
             facts && !Array.isArray(facts.landed_over_review) ? `Made on this computer: ${NOT_READ}` : ''].filter(Boolean),
     };
@@ -109,14 +113,15 @@ export function updateOverReview(facts) {
  * this install's own commits recorded over a review outcome (or that they were not read), every first-parent commit's receipt
  * (declarations stay labelled as such; each observed verdict keeps its own record state and request-time
  * relation), the post-merge read and each observed run. Missing, unread and non-green stay distinct;
- * nothing here becomes a verdict.
- * @returns {Array<{label: string, value: string}>}
+ * nothing here becomes a verdict. `commit` and `authored` as the confirmation reads them: a row named by a commit, and
+ * a value that is someone's words or an id.
+ * @returns {Array<{label: string, value: string, commit?: boolean, authored?: boolean}>}
  */
 export function preflightEvidenceRows(preflight) {
     const plan = preflight?.merge_plan || {};
     const facts = preflight?.qualification;
     // The range's commits lead its Details, known checks or not: the dialog's title says the versions (updateTarget).
-    const range = { label: 'Commits', value: `${String(plan.base_sha || '').slice(0, 8)} → ${String(plan.target_sha || '').slice(0, 8)}` };
+    const range = { label: 'Commits', value: `${String(plan.base_sha || '').slice(0, 8)} → ${String(plan.target_sha || '').slice(0, 8)}`, authored: true };
     if (!facts || facts.base_sha !== plan.base_sha || facts.target_sha !== plan.target_sha) {
         return [range, { label: 'Checks', value: 'Qualification for this range is unknown.' }];
     }
@@ -139,8 +144,8 @@ export function preflightEvidenceRows(preflight) {
         const label = String(commit.sha).slice(0, 8);
         const lines = commit.subject ? [String(commit.subject)] : [];
         if (!commit.receipt) {
-            lines.push(commit.body_read === false ? 'Commit body not read; qualification unknown.' : 'No qualification receipt.');
-            rows.push({ label, value: lines.join('\n') });
+            lines.push(tx(commit.body_read === false ? 'Commit body not read; qualification unknown.' : 'No qualification receipt.'));
+            rows.push({ label, value: lines.join('\n'), commit: true });
             continue;
         }
         for (const check of commit.receipt.checks || []) {
@@ -148,10 +153,10 @@ export function preflightEvidenceRows(preflight) {
             lines.push(/[.!?]$/.test(line) ? line : `${line}.`);
         }
         lines.push(reviewLine(commit.receipt.review || {}));
-        rows.push({ label, value: lines.join('\n') });
+        rows.push({ label, value: lines.join('\n'), commit: true });
     }
     const github = facts.github || {};
-    rows.push({ label: 'GitHub checks', value: `${github.status || 'unknown'}${github.reason ? `; ${github.reason}` : ''}.` });
+    rows.push({ label: 'GitHub checks', value: `${github.status || 'unknown'}${github.reason ? `; ${github.reason}` : ''}.`, authored: Boolean(github.reason) });
     for (const run of github.runs || []) {
         const covers = run.covered_shas?.length
             ? `\nThis run also covers: ${run.covered_shas.map((sha) => sha.slice(0, 8)).join(', ')}.` : '';
@@ -164,10 +169,10 @@ export function preflightEvidenceRows(preflight) {
         const unsettled = run.retained === true && !run.conclusion && run.status && run.status !== 'completed';
         const outcome = unsettled ? `final outcome unknown, last seen ${run.status}` : run.conclusion || run.status || 'unknown';
         rows.push({ label: `${String(run.sha).slice(0, 8)} post-merge${identity}`,
-            value: `${outcome}${run.retained === true ? ' (previously observed)' : ''}${link ? ` ${link}` : ''}${covers}` });
+            value: `${outcome}${run.retained === true ? ' (previously observed)' : ''}${link ? ` ${link}` : ''}${covers}`, commit: true });
     }
     if (github.missing_shas?.length) {
-        rows.push({ label: 'No matching run observed', value: github.missing_shas.map((sha) => sha.slice(0, 8)).join(', ') });
+        rows.push({ label: 'No matching run observed', value: github.missing_shas.map((sha) => sha.slice(0, 8)).join(', '), authored: true });
     }
     return rows;
 }
@@ -223,8 +228,8 @@ export function retainUnreadLetter(status, previous, receipt, verdict) {
 function endedRequestNote(request) {
     if (!request || request.held || request.saved) return '';
     const how = { completed: 'finished', failed: 'failed', cancelled: 'was stopped' }[request.status];
-    return how ? `The last description task ${how} without saving a description.`
-        : 'The last description task left no readable result; nothing was saved.';
+    return tx(how ? `The last description task ${how} without saving a description.`
+        : 'The last description task left no readable result; nothing was saved.');
 }
 
 // The clicked offer can differ from preflight whether or not its exact description can be shown.
@@ -247,15 +252,29 @@ export function preflightDescriptionNote({ merge_plan: plan, letter }, status, d
 // cancel_requested beside the honest status) writes; unknown is never running, a landed save prepares nothing.
 function writerNote(request, own, replacing) {
     if (!request?.held) return '';
-    const range = own ? '' : shortRange(request.key), of = range ? ` of ${range}` : '', id = request.taskId;
-    if (request.unknown) return `The description task’s status is unknown (task ${id}); no new author will be `
-        + `requested until its status can be read.${range ? ` That task covers ${range}.` : ''}`;
+    const range = own ? '' : shortRange(request.key), task = request.taskId;
+    if (request.unknown) return [fmt('The description task’s status is unknown (task {task}); no new author will be requested until its status can be read.', { task }),
+        range ? fmt('That task covers {range}.', { range }) : ''].filter(Boolean).join(' ');
     const state = request.stopping ? 'has been asked to stop' : ({ held: 'is on hold', pausing: 'is being paused' })[request.stop]
         || LIVE_REQUEST_STATUSES.get(request.status);
-    const asked = attemptTime(request.requestedAt), what = `description${of}${asked ? ` you asked for on ${asked}` : ''}`;
-    if (request.saved) return `Ouroboros saved the description${of}; its task (${id}) ${state}.`;
-    return `${request.status === 'running' && !request.stop && !request.stopping ? `Ouroboros is writing the ${what}` : `The ${what} is `
-        + `not saved yet; its task ${state}`} (task ${id}).${replacing ? ' The displayed text stays until its replacement is saved.' : ''}`;
+    // The template spells what the request says of itself: the range where the section shows another, and when it was asked.
+    const asked = attemptTime(request.requestedAt), of = range ? ' of {range}' : '', what = `description${of}${asked ? ' you asked for on {asked}' : ''}`;
+    const said = (template) => fmt(template, { task, range, asked });
+    if (request.saved) return said(`Ouroboros saved the description${of}; its task ({task}) ${state}.`);
+    return [said(request.status === 'running' && !request.stop && !request.stopping ? `Ouroboros is writing the ${what} (task {task}).`
+        : `The ${what} is not saved yet; its task ${state} (task {task}).`),
+    replacing ? tx('The displayed text stays until its replacement is saved.') : ''].filter(Boolean).join(' ');
+}
+
+/** Who wrote the shown text, for which version and which changes; '' when there is nothing to name. The template spells
+ *  only what is known: its parts are one sentence, which another language orders its own way. */
+export function provenanceWords(view, author) {
+    const changes = (range) => (range ? fmt('Changes {range}.', { range }) : '');
+    if (!view.markdown) return changes(shortRange(view.writeKey));
+    const { authorVersion: version, targetVersion: about } = view.meta, { task_id: task, model, requested } = author || {};
+    const where = task ? ` in task {task}${model ? ' ({model})' : ''}${requested ? ', at your request' : ''}` : '';
+    return [fmt(`Written by Ouroboros${version ? ' {version}' : ''}${where}${about ? ' about {about}' : ''}.`, { version, task, model, about }),
+        changes(view.covers)].filter(Boolean).join(' ');
 }
 
 // A press that got no usable answer. Only an answer that establishes the refusal says nothing was asked: a 400, or the
@@ -270,8 +289,8 @@ export function requestFailureText(err) {
     if (err?.status === 503 && body.reason === 'task_status_unknown') return said;
     const refused = err?.status === 400
         || ([409, 503].includes(err?.status) && Boolean(body.reason || body.legal_ranges || body.task_id));
-    return refused ? `Could not request a description: ${said}`
-        : `This press received no confirmation (${detail}); whether it requested a description is unknown.`;
+    return refused ? fmt('Could not request a description: {error}', { error: said })
+        : fmt('This press received no confirmation ({error}); whether it requested a description is unknown.', { error: detail });
 }
 
 /** What became of the description Check and describe asked for, said after its check could not be saved: only the
@@ -401,31 +420,30 @@ export function updateLetterView(data = {}, phase = '', operation = {}, verdict)
     const samePackage = Boolean(request && sameRange(request.key, writeKey));
     const ended = !observation && samePackage ? endedRequestNote(request) : ''; // Its end belongs to its own package.
     const partialNote = markdown && partialFor
-        ? `This description covers an earlier update (${shortRange(key)}); changes found since are not in it.` : '';
+        ? fmt('This description covers an earlier update ({range}); changes found since are not in it.', { range: shortRange(key) }) : '';
     let textNote = '';
     if (observation) {
-        textNote = markdown ? 'Showing the last readable description until the next successful refresh.'
-            : 'The next successful refresh will show whether a description is available.';
+        textNote = tx(markdown ? 'Showing the last readable description until the next successful refresh.'
+            : 'The next successful refresh will show whether a description is available.');
     } else if (failure) {
         const when = attemptTime(failure.failedAt);
-        textNote = `Refresh failed${when ? ` on ${when}` : ''}. ${markdown ? 'Previous description kept.' : 'No description is available yet.'}`;
+        textNote = `${when ? fmt('Refresh failed on {when}.', { when }) : tx('Refresh failed.')} ${tx(markdown ? 'Previous description kept.' : 'No description is available yet.')}`;
     } else if (!markdown) {
-        textNote = request?.held ? '' : ended || 'No description of this update yet.';
+        textNote = request?.held ? '' : ended || tx('No description of this update yet.');
     } else if (otherRange && !partialFor) {
-        textNote = otherBase
-            ? `This description covers the same target from another starting version (${shortRange(key)}).`
-            : `This description covers an earlier update (${shortRange(key)}).`;
+        textNote = fmt(otherBase ? 'This description covers the same target from another starting version ({range}).'
+            : 'This description covers an earlier update ({range}).', { range: shortRange(key) });
     } else if (movedPast) {
-        textNote = 'This description was written for an earlier update.';
-    } else if (exact && request?.held && !samePackage) textNote = 'This description covers the available update.';
+        textNote = tx('This description was written for an earlier update.');
+    } else if (exact && request?.held && !samePackage) textNote = tx('This description covers the available update.');
     if (ended && markdown) textNote = textNote ? `${textNote} ${ended}` : ended;
     const writer = data.letter_unavailable ? '' : writerNote(request, samePackage && !unknownOffer,
         Boolean(markdown && request && sameRange(key, request.key)));
     // Another range's known writer holds the door, including while it is paused.
     const after = offered && request?.held && !request.unknown && !samePackage && !exact
-        ? `The available update (${shortRange(offered)}) can be described once that task ends.` : '';
-    const note = [textNote, partialNote, writer, after, !unknownOffer ? '' : verdict.state === 'unchecked'
-        ? 'The selected channel has not been checked yet.' : 'The current update range is not known.'].filter(Boolean).join(' ');
+        ? fmt('The available update ({range}) can be described once that task ends.', { range: shortRange(offered) }) : '';
+    const note = [textNote, partialNote, writer, after, !unknownOffer ? '' : tx(verdict.state === 'unchecked'
+        ? 'The selected channel has not been checked yet.' : 'The current update range is not known.')].filter(Boolean).join(' ');
 
     return {
         state,

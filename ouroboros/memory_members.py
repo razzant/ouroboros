@@ -78,7 +78,8 @@ def members_text(root: Path, members: bool, words: Any, start: int, limit: int, 
 def check_call(*, room_id: Any, node_id: Any, words: Any, members: bool, others: Mapping[str, Any]) -> None:
     """The members call's own argument rules (ValueError): one address, no other mode, words only with members."""
     if not members:
-        raise ValueError("words filters a members listing: memory_read(members=true, room_id=… or node_id=…, words=[…])")
+        raise ValueError("words filters a members listing: memory_read(members=true, room_id=… or node_id=…, words=[…]); "
+                         "chat_history(words=[…], room_id=…) finds words in a room's messages")
     given = [name for name in _SELECTORS if others.get(name) not in (None, False, 0, "", [], {})]
     if given:
         raise ValueError(f"members=true is its own mode; it takes room_id or node_id, words and start, not {', '.join(given)}")

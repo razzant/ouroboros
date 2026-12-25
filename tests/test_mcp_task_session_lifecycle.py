@@ -7,7 +7,6 @@ window, a spy on the call lock. Each test removes the server processes it starte
 """
 from __future__ import annotations
 
-import contextvars
 import os
 import signal
 import sys
@@ -17,27 +16,14 @@ import time
 import pytest
 
 from ouroboros import mcp_task_session, owner_pause
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner
-from tests.test_mcp_task_session import (  # noqa: F401  (the autouse fixture must live in this module's namespace)
-    _private_mcp,
-    alive,
-    body,
-    call,
-    eventually,
-    fixture_server,
-    restarted,
-    rows,
-    session_of,
-    wire,
+from tests._invocation_harness import _registry, claims, owner
+from tests._mcp_task_harness import (  # noqa: F401  (autouse fixture)
+    _private_mcp, alive, body, call, eventually, fixture_server, held_escalation, in_thread,
+    reap, restarted, rows, session_of, switch, wire,
 )
 
 pytestmark = [
               pytest.mark.skipif(sys.platform == "win32", reason="asserts POSIX process death and signals")]
-
-
-def switch(tmp_path, name):
-    (tmp_path / name).write_text("", encoding="utf-8")
 
 
 def served(result):
@@ -48,45 +34,6 @@ def served(result):
 def generous(manager, settings):
     """A new server needs a moment to start: the next call gets a budget the earlier timeout steps did not."""
     manager.reconfigure({**settings, "MCP_TOOL_TIMEOUT_SEC": 30})
-
-
-def in_thread(results, label, function, *args, **kwargs):
-    """Run ``function`` as the tool executor's own worker would: on another thread, in a copy of the caller's context."""
-    context = contextvars.copy_context()
-    thread = threading.Thread(target=lambda: results.__setitem__(label, context.run(function, *args, **kwargs)),
-                              name=f"lifecycle-{label}", daemon=True)
-    thread.start()
-    return thread
-
-
-def held_escalation(monkeypatch):
-    """The SDK's SIGTERM/SIGKILL escalation waits for this test: a shutdown stays pending by cause, not by clock.
-
-    It is reached only when the server outlived the SDK's own stdin-close wait; ``release`` lets the real
-    escalation run. Set ``release`` in ``finally`` so a failing test never strands the worker."""
-    import anyio
-    import mcp.client.stdio as sdk_stdio
-
-    reached, release, real = threading.Event(), threading.Event(), sdk_stdio._terminate_process_tree
-
-    async def held(process, *args, **kwargs):
-        reached.set()
-        await anyio.to_thread.run_sync(release.wait)
-        return await real(process, *args, **kwargs)
-    monkeypatch.setattr(sdk_stdio, "_terminate_process_tree", held)
-    return reached, release
-
-
-def reap(registry, log):
-    """Close the holder, then ask only this fixture and its descendant to exit through their private file."""
-    try:
-        mcp_task_session.close_context_sessions(registry._ctx)
-    finally:
-        (log.parent / "teardown").touch()
-        for session in list(mcp_task_session._LIVE):
-            session.wait_closed(10)
-        pids = {row["pid"] for row in rows(log, "start")} | {row["child"] for row in rows(log, "child")}
-        assert eventually(lambda: not any(alive(pid) for pid in pids), 10), "a known fixture process did not exit"
 
 
 class SpyLock:
@@ -166,7 +113,7 @@ def test_a_server_that_never_answers_initialize_is_shut_down_when_the_call_gives
             replaced = call(registry, "bump", timeout=20)  # a new server may start: nothing is left behind
             second = served(replaced)
             assert second["pid"] != silent["pid"] and second["count"] == 1
-            assert restarted(replaced) == "the server did not finish starting within the call's time"
+            assert restarted(replaced) == "its session did not become ready within the call's time"
     finally:
         release.set()
         reap(registry, log)
@@ -392,7 +339,7 @@ def test_unconfirmed_shutdown_is_reported_as_such_and_starts_no_second_server(tm
             replaced = call(registry, "bump", timeout=15)
             later = served(replaced)
             assert later["pid"] != first["pid"] and later["count"] == 1
-            assert restarted(replaced) == "a call did not answer in time"
+            assert restarted(replaced) == "a call did not finish in time"
     finally:
         release.set()
         reap(registry, log)

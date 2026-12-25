@@ -1,0 +1,145 @@
+{
+  "id": "voice",
+  "name": ["Голос: звонки, диктовка, чтение вслух", "Voice: calls, dictation, read aloud"],
+  "sub": [
+    "Живые звонки с показом экрана, диктовка в поле ввода и озвучивание ответов.",
+    "Live voice calls with screen sharing, speech dictation and reading replies aloud."
+  ],
+  "min": 4,
+  "what": [
+    "Голос в Ouroboros — это звонки, диктовка и чтение ответов вслух. В `Calls (beta)` вы общаетесь голосом и можете показать экран. Диктовка (`Dictation`) заполняет поле ввода, а `Read aloud` озвучивает готовые ответы.",
+    "Ouroboros offers live calls, dictation and read aloud. `Calls (beta)` gives you a two-way call with screen sharing. `Dictation` turns speech into draft text, and `Read aloud` speaks saved replies."
+  ],
+  "need": [
+    [
+      "Микрофон и разрешение на доступ к нему в приложении или браузере.",
+      "A microphone with permission granted in the app or browser."
+    ],
+    [
+      "Для звонков: API-ключ Gemini, Grok (xAI) или OpenAI.",
+      "For calls: an API key for Gemini, Grok (xAI) or OpenAI."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно обсудить задачу голосом в реальном времени и показать экран.",
+      "You want to talk through a task live and share your screen."
+    ],
+    [
+      "Удобнее надиктовать длинное сообщение и поправить текст до отправки.",
+      "You want to dictate a long message and edit the draft before sending."
+    ],
+    [
+      "Нужно прослушать готовый ответ вместо чтения с экрана.",
+      "You want to listen to a finished reply instead of reading it."
+    ]
+  ],
+  "table": {
+    "title": ["Три голосовые функции", "Voice features compared"],
+    "head": [
+      ["Функция", "Feature"],
+      ["Что делает", "What it does"],
+      ["Что нужно", "What it needs"],
+      ["Где работает", "Where it works"]
+    ],
+    "rows": [
+      [
+        ["`Calls (beta)`", "`Calls (beta)`"],
+        ["Живой разговор и показ экрана", "Live voice call and screen share"],
+        ["Голосовой навык и API-ключ", "Voice skill and API key"],
+        ["На компьютере и в браузере, без `Mini App`", "Desktop and browser, not in `Mini App`"]
+      ],
+      [
+        ["`Dictation`", "`Dictation`"],
+        ["Превращает речь в текст черновика", "Turns speech into draft text"],
+        ["`Browser speech` или `Whisper`", "`Browser speech` or `Whisper`"],
+        ["На компьютере и в браузере, без `Mini App`", "Desktop and browser, not in `Mini App`"]
+      ],
+      [
+        ["`Read aloud`", "`Read aloud`"],
+        ["Читает вслух готовый ответ из чата", "Speaks a saved reply aloud"],
+        ["Встроенный навык и голоса устройства", "Built-in skill and device voices"],
+        [
+          "Везде, где устройство умеет озвучивать текст",
+          "Wherever the browser or device has built-in voices"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Добавьте ключ и включите движок", "Add a key and turn the engine on"],
+      "p": [
+        "Движки Gemini, Grok и OpenAI уже встроены как навыки. Сохраните API-ключ одного из них в `Settings` → `Accounts and keys` и включите этот навык в `Settings` → `Extensions`.",
+        "The Gemini, Grok and OpenAI engines are built in as skills. Save an API key for one of them in `Settings` → `Accounts and keys` and turn that skill on in `Settings` → `Extensions`."
+      ]
+    },
+    {
+      "t": ["Включите Calls (beta) в настройках", "Turn on Calls (beta) in Settings"],
+      "p": [
+        "Откройте `Settings` → `Voice and calls`, отметьте `Calls (beta)` и выберите движок в поле `Engine`. Там же выбираются модель и голос.",
+        "Open `Settings` → `Voice and calls`, tick `Calls (beta)` and choose an engine under `Engine`. The model and voice are chosen there too."
+      ]
+    },
+    {
+      "t": ["Нажмите Talk в пустом поле ввода", "Click Talk in an empty message box"],
+      "p": [
+        "Откройте нужный чат и оставьте поле ввода пустым. Когда текста и файлов нет, вместо `Send` появляется кнопка `Talk` (поговорить). Нажмите её, чтобы начать звонок.",
+        "Open any chat and leave the message box empty. With no text or files attached, `Send` turns into `Talk`. Click `Talk` to start the call."
+      ]
+    },
+    {
+      "t": ["Управляйте звонком прямо из чата", "Control the call from chat"],
+      "p": [
+        "Во время звонка `Mute` отключает микрофон, `Show` показывает экран или камеру, а `End` завершает разговор. Написать в чат можно кнопкой с клавиатурой.",
+        "During a call, `Mute` mutes your mic, `Show` shares your screen or camera and `End` hangs up. Tap the keyboard icon to type in chat."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Звонки выключены по умолчанию: одного API-ключа недостаточно без отметки `Calls (beta)` в настройках.",
+      "`Calls (beta)` is off by default. Saving an API key does not enable calls until you tick the box."
+    ],
+    [
+      "Движок Grok не принимает изображения, а в программе для Linux нет показа экрана. Gemini и OpenAI недоступны в России и Беларуси.",
+      "Grok does not accept images and the Linux desktop app lacks screen sharing. Gemini and OpenAI are unavailable in Russia and Belarus."
+    ],
+    [
+      "Диктовка включается через `+` → `Add dictation…`: она только вставляет текст в черновик и не отправляет сообщение сама.",
+      "Dictation turns on via `+` → `Add dictation…`: it only fills your draft without sending."
+    ],
+    [
+      "Кнопка `Read aloud` на готовом ответе читает текст голосом устройства, а вместо блока кода произносится слово «code» и сам код пропускается.",
+      "`Read aloud` speaks saved replies with device voices, and a code block is announced as “code” and skipped."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["В пустом поле стоит кнопка `Send` вместо `Talk`", "The button stays `Send` instead of `Talk`"],
+      "a": [
+        "Звонки выключены, не выбран движок или отключён голосовой навык. Включите голосовой навык, отметьте `Calls (beta)` в `Settings` → `Voice and calls` и очистите поле ввода.",
+        "Calls are off or the voice skill is disabled. Enable your voice skill, tick `Calls (beta)` in `Settings` → `Voice and calls` and clear the message box."
+      ]
+    },
+    {
+      "q": ["Во время звонка не включается показ экрана", "Screen sharing is missing or disabled in a call"],
+      "a": [
+        "Движок Grok не поддерживает видео, а приложение для Linux не показывает экран. Выберите Gemini или OpenAI на macOS, Windows или в браузере.",
+        "Grok does not support video and the Linux desktop app lacks screen sharing. Switch to Gemini or OpenAI on macOS, Windows or a supported browser."
+      ]
+    },
+    {
+      "q": ["Звонок не запускается в длинном чате", "The call refuses to start in a long chat"],
+      "a": [
+        "Переписка слишком длинная для выбранного движка. Выберите другой движок в `Settings` → `Voice and calls` или начните звонок в новом проекте.",
+        "The conversation exceeds that engine’s limit. Pick another engine in `Settings` → `Voice and calls` or start the call in a new project."
+      ]
+    }
+  ],
+  "rel": ["phone", "skills", "composer", "costs"],
+  "keys": [
+    "озвучка, транскрибация, голосовой ввод, видеозвонок, распознавание, диктофон, гарнитура",
+    "voice synthesis, speech to text, video call, transcription, headset, mic, voiceover"
+  ]
+}

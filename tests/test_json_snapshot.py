@@ -116,6 +116,16 @@ def test_an_absent_file_is_none_on_both_paths(tmp_path):
     assert utils.json_snapshot(tmp_path / "missing.json", strict=True) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="making a link needs a privilege there")
+def test_a_link_whose_volume_is_away_is_not_read_as_an_absent_file(tmp_path):
+    """A decision taken from it (a private server my human held, the first notes of an update) would take "away" for "none"."""
+    link = tmp_path / "state.json"
+    link.symlink_to(tmp_path / "volume" / "state.json")
+    with pytest.raises(OSError):
+        utils.json_snapshot(link, strict=True)
+    assert utils.json_snapshot(link) is None, "a reader that only shows goes on"
+
+
 def test_a_descriptor_and_its_path_report_one_identity(tmp_path):
     """CPython 3.12+ on Windows gives ``os.fstat`` the change time as ``st_ctime`` and ``os.stat`` the creation time:
     the key takes the stamp both report there, while POSIX keeps its inode change time."""

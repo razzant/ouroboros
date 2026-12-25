@@ -43,6 +43,16 @@ def sha(row):
     return chat_chain.row_address(row)["row_sha256"]
 
 
+def tag(*rows):
+    """How my call names my human's messages as told: the ``#…`` that ends each printed address."""
+    return ["#" + sha(row)[:12] for row in rows]
+
+
+def whole(*rows):
+    """My human's messages quoted whole: how a helper, whose names count nothing, tells one."""
+    return [{"address": _addr(row), "text": row["text"], "speaker": "human"} for row in rows]
+
+
 def read_rows(ctx, room, first, last, call="rows1"):
     read(ctx, call_id=call, room_id=str(room), rows=True, **{"from": _addr(first), "to": _addr(last)})
 
@@ -76,7 +86,7 @@ def test_a_close_continues_a_told_matter_and_leaves_what_its_author_did_not_read
     assert {"id": earlier, "kind": "page", "reader": f"memory_read(node_id='{earlier}')"} in refused["left"]["unread"]
     read(ctx, call_id="n1", node_id=earlier)
     read_rows(ctx, 1, rows[2], rows[3])
-    told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[3])}])
+    told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[3])}], told=tag(rows[2]))
     assert told["ok"] and told["kind"] == "telling" and told["records"] == 1 and told["rows"] == 2
     record = store.get(told["node_id"])
     assert record["over"]["rooms"] == {"1": [sha(rows[2]), sha(rows[3])]}
@@ -89,7 +99,7 @@ def test_a_close_continues_a_told_matter_and_leaves_what_its_author_did_not_read
     # The reader prints what it stands over; the same call again is its first receipt and no new journal line.
     assert f"page {earlier} (revision {earlier})" in _memory_read(ctx, node_id=told["node_id"])
     after = journal(tmp_path)
-    again = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[3])}])
+    again = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[3])}], told=tag(rows[2]))
     assert (again["reason"], again["node_id"], again["effect"]) == ("unchanged", told["node_id"], told["effect"])
     assert journal(tmp_path) == after
 
@@ -108,7 +118,7 @@ def test_one_telling_takes_rows_and_pages_of_several_rooms_and_never_what_anothe
     read_rows(ctx, beta, b[2], b[3], "rb")
     over = [*pages, {"room_id": str(alpha), "from": _addr(a[2]), "to": _addr(a[3])},
             {"room_id": str(beta), "from": _addr(b[2]), "to": _addr(b[2])}]
-    told = tell(ctx, text="Alpha and beta, told once.", over=over, room_id="1")
+    told = tell(ctx, text="Alpha and beta, told once.", over=over, room_id="1", told=tag(a[2], a[3], b[2]))
     assert told["ok"] and told["rooms"] == sorted([str(alpha), str(beta)]) and told["records"] == 2 and "left" not in told
     assert store.get(told["node_id"])["room_id"] == "1" and store.held_members(told["node_id"]) == pages
     assert sha(b[3]) not in store.sealed_row_refs(str(beta))  # a row no selector named stays open
@@ -118,7 +128,7 @@ def test_one_telling_takes_rows_and_pages_of_several_rooms_and_never_what_anothe
     read_rows(other, beta, b[2], b[3], "rb")
     held = tell(other, text="Alpha again.", over=[pages[0], {"room_id": str(beta), "from": _addr(b[2]), "to": _addr(b[2])}])
     assert (held["ok"], held["reason"], held["conflict_ids"]) == (False, "already_held", [told["node_id"]])
-    mixed = tell(other, text="What was left of beta.", room_id=str(beta),
+    mixed = tell(other, text="What was left of beta.", room_id=str(beta), told=tag(b[3]),
                  over=[pages[0], {"room_id": str(beta), "from": _addr(b[2]), "to": _addr(b[3])}])
     assert mixed["ok"] and mixed["rows"] == 1 and mixed["records"] == 0
     left = mixed["left"]["held"]
@@ -192,7 +202,7 @@ def test_a_telling_records_the_conversations_it_stands_over_and_what_lies_across
     # A held page adds its room's conversation; Main and a Project are their own; no rows taken, no span.
     held = tell(ctx, text="Main's page again.", over=[page])
     assert scope_of(held) == {"conversations": ["main"]}
-    both = tell(ctx, text="Main and alpha.", over=[one("1", main[1]), one(alpha, a[0])])
+    both = tell(ctx, text="Main and alpha.", over=[one("1", main[1]), one(alpha, a[0])], told=tag(main[1], a[0]))
     assert scope_of(both)["conversations"] == sorted(["main", f"project:{alpha}"])
     # A telling under it gives the conversations it recorded: with another repository it stands over two.
     read(ctx, call_id="t0", node_id=place["node_id"])
@@ -201,10 +211,10 @@ def test_a_telling_records_the_conversations_it_stands_over_and_what_lies_across
     # An account belongs to no one conversation: it is named, and so is a telling over the telling that holds it.
     account = store.publish_account(room_id="1", text="An account.", sources=[page], author=shared.MIND).record["id"]
     read(ctx, call_id="a0", node_id=account)
-    over_account = tell(ctx, text="The account, retold.", over=[account, one("1", main[2])])
+    over_account = tell(ctx, text="The account, retold.", over=[account, one("1", main[2])], told=tag(main[2]))
     assert scope_of(over_account)["conversations"] == ["main"] and scope_of(over_account)["across"] == [account]
     read(ctx, call_id="t1", node_id=over_account["node_id"])
-    nested = tell(ctx, text="And once more.", over=[over_account["node_id"], one("1", main[3])])
+    nested = tell(ctx, text="And once more.", over=[over_account["node_id"], one("1", main[3])], told=tag(main[3]))
     assert scope_of(nested)["conversations"] == ["main"] and scope_of(nested)["across"] == [account]
     # A telling from before the fact records none: one over it names it as lying across, never a guess.
     plain = store.publish_telling(room_id=alpha, text="Written before the fact.", author=shared.MIND,
@@ -224,7 +234,7 @@ def test_the_same_call_again_after_reading_what_it_left_says_which_telling_it_wr
     rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
     ctx = ctx_for(tmp_path, "close001")
     read_rows(ctx, 1, rows[0], rows[1])
-    call = {"text": "The matter as it stands.", "over": [{"from": _addr(rows[0]), "to": _addr(rows[3])}]}
+    call = {"text": "The matter as it stands.", "over": [{"from": _addr(rows[0]), "to": _addr(rows[3])}], "told": tag(*rows)}
     first = tell(ctx, **call)
     assert first["ok"] and first["rows"] == 2 and first["left"]["unread"][0]["count"] == 2 and "repeated" not in first
     read_rows(ctx, 1, rows[2], rows[3], "rows2")  # what the receipt's reader named
@@ -236,7 +246,7 @@ def test_the_same_call_again_after_reading_what_it_left_says_which_telling_it_wr
         f"write a new telling that stands over {first['node_id']} and what is still open")
     assert journal(tmp_path) == after and sha(rows[2]) not in store.sealed_row_refs("1")
     more = tell(ctx, text="The matter, with what came after.",
-                over=[first["node_id"], {"from": _addr(rows[2]), "to": _addr(rows[3])}])
+                over=[first["node_id"], {"from": _addr(rows[2]), "to": _addr(rows[3])}], told=tag(rows[2], rows[3]))
     assert more["ok"] and (more["rows"], more["records"]) == (2, 1) and "repeated" not in more
 
 
@@ -415,7 +425,7 @@ def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_a
     closed = tell(ctx, text="I counted the crates: 12.", over=[{"task_ids": ["own00001"]}])
     assert closed["ok"] and closed["rows"] == 3 and "left" not in closed  # every row of its own work, its helper's too
     ranged = tell(ctx_for(tmp_path, "own00001", meta={"origin_message_ref": chat_chain.row_address(opening)}),
-                  text="And how it began.", over=[{"from": _addr(opening), "to": _addr(foreign)}])
+                  text="And how it began.", over=[{"from": _addr(opening), "to": _addr(foreign)}], told=tag(opening))
     assert ranged["ok"] and store.get(ranged["node_id"])["over"]["rooms"] == {"1": [sha(opening)]}
     left = ranged["left"]
     assert left["held"][0]["holder"] == closed["node_id"] and left["held"][0]["count"] == 3
@@ -448,7 +458,8 @@ def test_a_humans_answer_that_carries_the_works_id_is_not_the_works_own_row(tmp_
     # The other direction: delivered whole or read, the answer is taken; the opening was the work's from the start.
     later = ctx_for(tmp_path, "own00001", meta=meta)
     read_rows(later, 1, answer, typed)
-    rest = tell(later, text="And what my human answered.", over=[{"from": _addr(opening), "to": _addr(typed)}])
+    rest = tell(later, text="And what my human answered.", over=[{"from": _addr(opening), "to": _addr(typed)}],
+                told=tag(opening, answer, typed))
     assert rest["ok"] and store.get(rest["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(answer), sha(typed)]}
 
 
@@ -471,7 +482,8 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     seed_result(tmp_path, "done0001", {"status": "completed"})
     kid = ctx_for(tmp_path, "kid00001", meta={**CHILD, "parent_task_id": "run00001", "root_task_id": "run00001"})
     read_rows(kid, 1, opening, weighed)  # it read every row: the read floor is not what keeps the opening open
-    told = tell(kid, text="What the two works did.", over=[{"task_ids": ["run00001"]}, {"task_ids": ["done0001"]}])
+    told = tell(kid, text="What the two works did.", over=[{"task_ids": ["run00001"]}, {"task_ids": ["done0001"]}],
+                quotes=whole(opening, asked))  # quoted whole, my human's words are taken; the running work's opening is not
     assert told["ok"] and told["rows"] == 2, told
     assert store.get(told["node_id"])["over"]["rooms"] == {"1": [sha(asked), sha(weighed)]}  # the finished work's, opening too
     [running] = told["left"]["running"]
@@ -516,7 +528,7 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     assert "running work open, read or not, and its notes too" in of_note["detail"]
     # The other direction: the running root closes its own work, opening included, and its own note with it.
     root_ctx = ctx_for(tmp_path, "run00001", meta={"origin_message_ref": chat_chain.row_address(opening)})
-    closed = tell(root_ctx, text="I am counting the crates.", over=[{"task_ids": ["run00001"]}])
+    closed = tell(root_ctx, text="I am counting the crates.", over=[{"task_ids": ["run00001"]}], told=tag(opening))
     assert closed["ok"] and store.get(closed["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(started), "note:" + noted]}
     # What the root now holds and a newer row of its running work, which the helper read: nothing to take, for two
     # reasons, and the refusal does not say that everything over names stands under another record.
@@ -664,6 +676,39 @@ def test_a_reply_left_open_is_taken_later_through_the_gist_another_record_holds(
     assert store.row_holders({"1": [sha(reply), sha(finish)]}) == {("1", sha(reply)): told["node_id"], ("1", sha(finish)): page}
 
 
+@pytest.mark.parametrize("newest", [2, 1], ids=["the retry's finish", "the first attempt's late copy"])
+def test_a_retried_works_gist_takes_only_the_rows_of_the_attempt_that_finished_with_it(tmp_path, newest):
+    """A Retry keeps the work's id, so one work holds two attempts' rows and its newest gist tells one of them. The
+    other attempt's host rows stay open with their reader; a row that records no attempt is taken as before."""
+    _install(tmp_path)
+    gist = {1: "Stopped at the third shelf.", 2: "All five shelves are counted."}
+
+    def end(minute, attempt, **extra):
+        row = _finish(minute, 1, "retr0001", wake_summary=gist[attempt],
+                      terminal_time={"attempt": {"task_id": "retr0001", "task_attempt": attempt}}, **extra)
+        _append(tmp_path, row)
+        return row
+
+    def facts(minute, **attempt):
+        row = {**_finish(minute, 1, "retr0001", **attempt), "summary_kind": "host_task_facts"}
+        _append(tmp_path, row)
+        return row
+
+    rows = {1: [end(31, 1), facts(32, task_attempt=1)], 2: [facts(33, task_attempt=2)], None: [facts(34)]}
+    rows[newest].append(end(35, newest))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    assert f"«{gist[newest]}»" in text and f"«{gist[3 - newest]}»" not in text
+    ctx = ctx_for(tmp_path, "teller01")
+    ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    told = tell(ctx, text="What the count found.", over=[{"task_ids": ["retr0001"]}], room_id="1")
+    taken = ChronicleStore(tmp_path).sealed_row_refs("1")
+    assert told["ok"] and {sha(row) for row in rows[newest] + rows[None]} == {ref for ref in taken if ref in {
+        sha(row) for group in rows.values() for row in group}}
+    [left] = told["left"]["unread"]
+    assert (left["count"], left["from"]) == (len(rows[3 - newest]), _addr(rows[3 - newest][0]))
+
+
 def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_mind_takes(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
@@ -671,7 +716,7 @@ def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_min
     pages = [mind_page(tmp_path, 1, rows[n], rows[n], f"Page {n}.") for n in range(3)]
     kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
     read_rows(kid, 1, rows[6], rows[7])
-    draft = tell(kid, text="What I saw.", over=[{"from": _addr(rows[6]), "to": _addr(rows[7])}])
+    draft = tell(kid, text="What I saw.", over=[{"from": _addr(rows[6]), "to": _addr(rows[7])}], quotes=whole(rows[6], rows[7]))
     assert draft["ok"] and "offer" not in draft and store.interpret([store.get(draft["node_id"])])[0]["status"] == "draft"
     assert store.get(draft["node_id"])["author"]["kind"] == "helper" and sha(rows[7]) in store.sealed_row_refs("1")
     offers = []
@@ -767,22 +812,22 @@ def test_words_of_another_conversation_the_view_drew_whole_are_shown_for_a_write
 
     plain = ctx_for(tmp_path, "main0000")  # no view delivered: nothing of alpha was shown
     assert tell(plain, text="What alpha said.", over=over)["reason"] == "not_read"
-    whole = focus("main0001")
-    told = tell(whole, text="What alpha said.", over=over)
+    shown = focus("main0001")
+    told = tell(shown, text="What alpha said.", over=over, told=tag(*a))
     assert told["ok"] and told["rows"] == 3 and "left" not in told, told
     # Considering is what it was: the stamp carries no span and no read of alpha, with or without this credit.
-    stamp = reading.stamp(reading.record_of(whole))
+    stamp = reading.stamp(reading.record_of(shown))
     assert stamp["room"] == "1" and "reads" not in stamp and not reading.act_spans(str(alpha), stamp)
     bare = ctx_for(tmp_path, "main0009")  # the same view with no other conversation in it stamps the same
     bare.context_fit_plan = _ctx(_view(tmp_path, MAIN_TASK, other_conversations=False)[0]).context_fit_plan
     bare.active_context_mode = "max"
     reading.note_view(bare, None, [])
     assert reading.stamp(reading.record_of(bare)) == stamp
-    assert not reading.record_of(whole)["rooms"].get(str(alpha), {}).get("spans")
+    assert not reading.record_of(shown)["rooms"].get(str(alpha), {}).get("spans")
     # The other direction: a word this level drew as its address was not shown, and stays where it stood.
     assert store.decide(told["node_id"], False, shared.MIND, "to tell it at another level").ok
     short = focus("main0002", [("F7", [words[_addr(a[1])]["id"]])])
-    partly = tell(short, text="What alpha said, as far as I was shown.", over=over)
+    partly = tell(short, text="What alpha said, as far as I was shown.", over=over, told=tag(*a))
     assert partly["ok"] and store.get(partly["node_id"])["over"]["rooms"] == {str(alpha): [sha(a[0]), sha(a[2])]}
     assert [(item["count"], item["from"]) for item in partly["left"]["unread"]] == [(1, _addr(a[1]))]
 
@@ -833,7 +878,8 @@ def test_withdrawing_a_telling_reports_the_rows_notes_and_records_it_let_go(tmp_
     note = json.loads(_chronicle_write(ctx, kind="note", text="A note of this work."))["node_id"]
     read(ctx, call_id="p0", node_id=page)
     read_rows(ctx, 1, rows[1], rows[2])
-    told = tell(ctx, text="The matter.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[2])}, {"note_ids": [note]}])
+    told = tell(ctx, text="The matter.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[2])}, {"note_ids": [note]}],
+                told=tag(rows[1], rows[2]))
     assert told["ok"] and (told["rows"], told["records"]) == (2, 1), told
     kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
     other = mind_page(tmp_path, 1, rows[3], rows[3], "Another page.")
@@ -854,8 +900,8 @@ def test_withdrawing_a_telling_reports_the_rows_notes_and_records_it_let_go(tmp_
 
 
 def test_the_receipt_counts_as_my_humans_only_my_humans_rows_in_a_place_with_other_people(tmp_path):
-    """In a place several people speak. The receipt's facts about my human's words (their rows, the ones quoted, a
-    room whose last taken row is theirs with no reply of mine) count the rows the owner-speech rule names
+    """In a place several people speak. The receipt's facts about my human's words (the ones quoted whole, named or
+    open, a room whose last taken row is theirs with no reply of mine) count the rows the owner-speech rule names
     (``dialogue_provenance.owner_speech``): another participant's row is a person's row, never my human's. The
     count by speaker class still counts every person."""
     from ouroboros import places
@@ -882,26 +928,25 @@ def test_the_receipt_counts_as_my_humans_only_my_humans_rows_in_a_place_with_oth
                   over=[{"room_id": str(room), "from": _addr(ann), "to": _addr(bo)}],
                   quotes=[{"address": _addr(ann), "text": "Could you check the release notes?", "speaker": "human"}])
     assert others["ok"] and others["rows"] == 2, others
-    facts = store.get(others["node_id"])["metadata"]["coverage_facts"]
-    assert facts["by_author"] == {"human": 2}  # two people spoke
-    assert (facts["human_rows"], facts["human_rows_quoted"], facts["last_human"]) == (0, 0, [])  # neither is my human
-    assert "my human's rows among the rows taken: 0, 0 quoted here" in others["effect"]
+    facts = store.get(others["node_id"])["metadata"]
+    assert facts["coverage_facts"]["by_author"] == {"human": 2}  # two people spoke
+    assert (facts["told"], facts["coverage_facts"]["last_human"]) == ({"others": 2}, [])  # neither is my human
+    assert "rows of people not confirmed as my human, taken as any row is: 2" in others["effect"].split("\n")
+    assert "my human's messages:" not in others["effect"]
     assert "rooms whose last taken row is my human's" not in others["effect"]
     # The other direction: my human's own row is counted, quoted, and its room named as waiting for my reply.
     owner = tell(ctx, text="My human said to ship.", room_id=str(room),
                  over=[{"room_id": str(room), "from": _addr(anton), "to": _addr(anton)}],
                  quotes=[{"address": _addr(anton), "text": "Ship it.", "speaker": "human"}])
-    facts = store.get(owner["node_id"])["metadata"]["coverage_facts"]
-    assert (facts["human_rows"], facts["human_rows_quoted"], facts["last_human"]) == (1, 1, [str(room)])
+    facts = store.get(owner["node_id"])["metadata"]
+    assert (facts["told"], facts["coverage_facts"]["last_human"]) == ({"quoted": 1}, [str(room)])
     assert f"rooms whose last taken row is my human's with no reply of mine after it: {room}" in owner["effect"]
     assert mine is None
 
 
-def test_a_telling_that_can_step_down_to_its_first_sentence_says_when_it_was_written_unmarked(tmp_path):
-    """A telling within one conversation, and a helper's draft whatever its scope, can stand as its first sentence
-    on a tight window. Written by a request the host could not verify carried the lead instruction, its receipt
-    says so, as a page's does; written with the mark, or mine across conversations (which never steps down), it
-    says nothing."""
+def test_a_telling_says_when_it_was_written_unmarked_for_it_can_stand_as_its_first_sentence(tmp_path):
+    """Any telling can stand as its first sentence on a tight window. Written by a request the host could not verify
+    carried the lead instruction, its receipt says so, as a page's does; written with the mark, it says nothing."""
     from ouroboros import tool_call_log as calls
     from ouroboros.memory_fold_receipt import UNMARKED
 
@@ -922,13 +967,15 @@ def test_a_telling_that_can_step_down_to_its_first_sentence_says_when_it_was_wri
         marked = tell(ctx, text="Within Main, marked.", over=[one(1, rows[1])])
     assert store.get(marked["node_id"])["metadata"]["lead_rule"] == 1 and UNMARKED not in marked["effect"]
     wide = tell(ctx, text="Across Main and alpha, unmarked.", over=[one(1, rows[2]), one(alpha, a[0])])
-    assert wide["ok"] and UNMARKED not in wide["effect"]  # mine across conversations has no shorter form
+    assert wide["ok"] and UNMARKED in wide["effect"].split("\n")  # mine across conversations keeps that sentence
     kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
     read_rows(kid, 1, rows[3], rows[3])
     read_rows(kid, alpha, a[1], a[2], "ra")
-    draft = tell(kid, text="A helper across Main and alpha, unmarked.", over=[one(1, rows[3]), one(alpha, a[1])])
-    assert draft["ok"] and UNMARKED in draft["effect"].split("\n")  # a draft steps down as a page does until I accept it
-    page = json.loads(_chronicle_write(kid, kind="page", room_id=str(alpha), text="A page, unmarked.", covers={"to": _addr(a[2])}))
+    draft = tell(kid, text="A helper across Main and alpha, unmarked.", over=[one(1, rows[3]), one(alpha, a[1])],
+                 quotes=whole(rows[3], a[1]))
+    assert draft["ok"] and UNMARKED in draft["effect"].split("\n")
+    page = json.loads(_chronicle_write(kid, kind="page", room_id=str(alpha), text="A page, unmarked.", covers={"to": _addr(a[2])},
+                                       quotes=whole(a[2])))
     assert UNMARKED in page["effect"].split("\n")  # the page's own fact, as before
 
 
@@ -945,7 +992,7 @@ def test_the_exact_read_of_a_telling_counts_notes_apart_and_shows_what_changed_u
     for n, ident in enumerate((page, cited)):
         read(ctx, call_id=f"p{n}", node_id=ident)
     read_rows(ctx, 1, rows[2], rows[3])
-    told = tell(ctx, text="The matter.", cite=[cited],
+    told = tell(ctx, text="The matter.", cite=[cited], told=tag(rows[2], rows[3]),
                 over=[page, {"from": _addr(rows[2]), "to": _addr(rows[3])}, {"note_ids": [note]}])["node_id"]
     before = _memory_read(ctx, node_id=told)
     assert f"stands over rows by room: 1 (2); notes: 1; records: page {page} (revision {page})" in before.split("\n")
@@ -980,7 +1027,8 @@ def test_the_texts_about_an_offer_a_withdrawal_and_a_pages_coverage_say_only_wha
     read(kid, call_id="p0", node_id=page)
     read_rows(kid, 1, rows[1], rows[1])
     head = store.room_head("1")
-    offered = tell(kid, text="Page 0, said better.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[1])}])
+    offered = tell(kid, text="Page 0, said better.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[1])}],
+                   quotes=whole(rows[1]))
     offer = offered["node_id"]
     # The offer's receipt, and the two facts it now states.
     assert offered["offer"] is True and OFFERED in offered["effect"].split("\n")
@@ -1039,10 +1087,12 @@ def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_i
     ctx = ctx_for(tmp_path, "close001")
     read(ctx, call_id="p0", node_id=page)
     read_rows(ctx, 1, rows[1], rows[2])
-    mine = tell(ctx, text="The matter as it stands.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[2])}])["node_id"]
+    mine = tell(ctx, text="The matter as it stands.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[2])}],
+                told=tag(rows[1], rows[2]))["node_id"]
     kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
     read_rows(kid, 1, rows[3], rows[4])
-    draft = tell(kid, text="What I saw.", over=[{"from": _addr(rows[3]), "to": _addr(rows[4])}])["node_id"]
+    draft = tell(kid, text="What I saw.", over=[{"from": _addr(rows[3]), "to": _addr(rows[4])}],
+                 quotes=whole(rows[3], rows[4]))["node_id"]
     read(kid, call_id="t0", node_id=mine)
     offer = tell(kid, text="The matter, said better.", over=[mine])
     assert offer["offer"] is True
@@ -1068,12 +1118,12 @@ def test_quotes_are_checked_by_speaker_and_the_receipt_counts_my_humans_rows(tmp
     over = [{"from": _addr(asked), "to": _addr(again)}]
     wrong = tell(ctx, text="Shipping.", over=over, quotes=[{"address": _addr(answered), "text": "ship it", "speaker": "human"}])
     assert (wrong["ok"], wrong["reason"]) == (False, "quote_mismatch")
-    told = tell(ctx, text="Shipping on Friday; they want word when it is out.", over=over,
+    told = tell(ctx, text="Shipping on Friday; they want word when it is out.", over=over, told=tag(again),
                 quotes=[{"address": _addr(asked), "text": "ship it on Friday", "speaker": "human"}])
     assert told["ok"] and told["rows"] == 3
-    facts = ChronicleStore(tmp_path).get(told["node_id"])["metadata"]["coverage_facts"]
-    assert (facts["human_rows"], facts["human_rows_quoted"], facts["last_human"]) == (2, 1, ["1"])
-    assert "my human's rows among the rows taken: 2, 1 quoted here" in told["effect"]
+    facts = ChronicleStore(tmp_path).get(told["node_id"])["metadata"]
+    assert (facts["told"], facts["coverage_facts"]["last_human"]) == ({"quoted": 1, "named": [_addr(again)]}, ["1"])
+    assert "my human's messages: 1 quoted whole, 1 named as told" in told["effect"].split("\n")
     assert "rooms whose last taken row is my human's with no reply of mine after it: 1" in told["effect"]
 
 
@@ -1119,7 +1169,7 @@ def test_main_seals_the_range_it_was_shown_whole_and_a_partly_read_range_leaves_
     stranger = old(ctx_for(tmp_path, "blind001"), "page", covers=whole)  # the same range, never shown to this focus
     assert (stranger["ok"], stranger["reason"]) == (False, "not_read")
     assert stranger["left_open"][coverage.UNREAD_LEFT]["count"] == 4 and not store.sealed_row_refs("1") & {sha(r) for r in rows}
-    partly = old(ctx, "page", covers={"from": _addr(rows[2]), "to": _addr(later[1])})
+    partly = old(ctx, "page", covers={"from": _addr(rows[2]), "to": _addr(later[1])}, told=tag(rows[2]))
     assert partly["ok"] and partly["rows"] == 2  # what it was shown is sealed; the rest stays open, named with its reader
     left = partly["coverage_facts"]["left_open"][coverage.UNREAD_LEFT]
     assert (left["count"], left["from"], left["to"]) == (2, _addr(later[0]), _addr(later[1]))
@@ -1127,7 +1177,7 @@ def test_main_seals_the_range_it_was_shown_whole_and_a_partly_read_range_leaves_
     sealed = store.sealed_row_refs("1")
     assert {sha(rows[2]), sha(rows[3])} <= sealed and not {sha(row) for row in later} & sealed
     assert store.get(partly["node_id"])["metadata"]["coverage_facts"]["left_open"] == partly["coverage_facts"]["left_open"]
-    rest = old(ctx, "page", covers={"from": _addr(rows[0]), "to": _addr(rows[1])})
+    rest = old(ctx, "page", covers={"from": _addr(rows[0]), "to": _addr(rows[1])}, told=tag(rows[0]))
     assert rest["ok"] and rest["rows"] == 2 and rest["coverage_facts"]["left_open"] == {}  # a close it read whole: all of it
 
 
@@ -1250,7 +1300,7 @@ def test_a_call_that_carries_no_reading_record_is_answered_typed_and_keeps_its_o
     ctx = ctx_for(tmp_path, "own00001", meta={"origin_message_ref": chat_chain.row_address(opening)})
     ctx._accumulated_usage = None  # nothing saved with the work
     assert reading.record_of(ctx)["rooms"] == {} and reading.record_of(ctx)["nodes"] == []
-    page = old(ctx, "page", covers={"from": _addr(opening), "to": _addr(foreign)})
+    page = old(ctx, "page", covers={"from": _addr(opening), "to": _addr(foreign)}, told=tag(opening))
     assert page["ok"] and page["rows"] == 2
     left = page["coverage_facts"]["left_open"][coverage.UNREAD_LEFT]
     assert left["count"] == 1 and left["from"] == _addr(foreign) and sha(own) in ChronicleStore(tmp_path).sealed_row_refs("1")

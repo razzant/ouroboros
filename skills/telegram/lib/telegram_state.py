@@ -110,8 +110,7 @@ def _owner_message_seen(api, bot: str, chat_id: int, message_id: int) -> None:
 def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id: int, target=None) -> dict:
     """The owner message's identity at the host, under the bot that polled it: in a private
     chat the chat id is the owner's for every bot, and each bot numbers its own messages.
-    ``reply_to`` is the address of what it replies to: its ``_reply_target``, or, for Panic's own
-    door, which never waits on the store, what this bot's map alone names (``_reply_reference``)."""
+    ``reply_to`` is the address of what it replies to (``target``: its ``_reply_target``)."""
     message_id = int(message.get("message_id") or 0)
     client_id = owner_client_id(bot, chat_id, message_id or update_id)
     if message_id:
@@ -119,9 +118,7 @@ def _owner_ingress_fields(api, bot: str, chat_id: int, message: dict, update_id:
             **_message_ref(api, bot, chat_id, message_id), "direction": "in", "chat_id": chat_id,
             "kind": "message", "client_message_id": client_id,
         })
-    reply = message.get("reply_to_message") if target is None else None
-    address = target["address"] if target is not None else (
-        _reply_reference(api, bot, chat_id, int(reply.get("message_id") or 0)) if isinstance(reply, dict) else "")
+    address = target["address"] if target else ""
     return {"client_message_id": client_id, **({"reply_to": address} if address else {})}
 
 
@@ -614,8 +611,11 @@ def _clear_silent_msg(api, chat_id: int) -> None:
     tracked = [key for key in messages if key == str(chat_id) or key.endswith(f":{chat_id}")]
     for key in tracked:
         messages.pop(key)
-    if tracked:
-        _save_editable_state(api, _SILENT_STATE, messages, episodes)
+    try:
+        if tracked:
+            _save_editable_state(api, _SILENT_STATE, messages, episodes)
+    except OSError as exc:  # the next progress may edit an ended run; what was sent or accepted meanwhile stands
+        api.log("warning", f"Telegram progress index was not saved ({type(exc).__name__}); its edit position may be stale.")
 
 
 def _subagent_key(bot: str, chat_id: int, child_id: str) -> str:
@@ -706,6 +706,16 @@ def _mirror_progress_enabled(settings: Dict[str, Any]) -> bool:
     return raw in ("on", "true", "1", "yes")
 
 
+def _reply_wait_here(event: Dict[str, Any]) -> bool:
+    """The host's two lines about a reply asked for in Telegram whose model is out of reach (``reply_wait``): that it
+    waits, and that the model answers again. The web shows the wait on a card; here typing has gone dark and nothing
+    else says why, so they come with progress hidden too, under the address the host proved for the turn
+    (``chat_references.live_transport``). A reply asked for on the web has its card there."""
+    transport = event.get("transport")
+    return isinstance(transport, dict) and transport.get("kind") == "telegram" \
+        and bool(transport.get("host_address") and transport.get("reply_wait"))
+
+
 def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
     """Whether a child's card-internal host row stays out of this chat for now.
 
@@ -731,6 +741,16 @@ def _child_row_held_for_root(api, event: Dict[str, Any]) -> bool:
         return False
     status = str(stored.get("status") or "").strip().lower() if isinstance(stored, dict) else ""
     return status not in FINAL_STATUSES
+
+
+def _native_tables(event: Dict[str, Any], chat_id: int, text: str) -> bool:
+    """Whether ``text``'s tables go as Telegram's own: those of a message of Ouroboros's in the owner's private chat,
+    unless parts already saved for it hold their earlier form."""
+    source = event.get("text") if event.get("text") is not None else event.get("content")
+    return (chat_id > 0 and text == source and event.get("role") in (None, "", "assistant")
+            and event.get("system_type") in (None, "", "proactive_message", "main_notice", "relay_reply")
+            and not any(event.get(key) for key in ("notice", "annotation_type", "is_progress", "card_row", "terminal_receipt"))
+            and not getattr(OUTBOUND_JOURNAL.get(), "older_tables", False))
 
 
 def _child_final_report(event: Dict[str, Any]) -> bool:
@@ -763,6 +783,24 @@ _SUBAGENT_LABELS_EN = {"scheduled": "queued", "running": "running", "update": "r
     "cancelled": "stopped", "rejected": "rejected (duplicate)",
     "interrupted": "interrupted", "_title": "subagent"}
 _SUBAGENT_LABELS = Index("subagent", _SUBAGENT_LABELS_EN, "the status words of a subagent card")
+# A finished helper's icon and word are its outcome's, as in the app, never those of the lifecycle event that told it.
+_SUBAGENT_ENDED_AS = {"done": "completed", "warn": "completed_warn", "error": "failed", "cancelled": "cancelled"}
+
+
+def _told_event(event: Dict[str, Any], sub_event: str) -> str:
+    if sub_event not in {"completed", "failed"}:
+        return sub_event
+    from ouroboros.project_dialogue import outcome_phase
+
+    return _SUBAGENT_ENDED_AS.get(outcome_phase({}, event), sub_event)  # a frame without its facts keeps its own word
+
+
+def _cut_cause(event: Dict[str, Any]) -> str:
+    """Why a helper nobody stopped was cut off, in the host's own sentence; '' for every other ending."""
+    from ouroboros.outcome_ending import outcome_ending
+    from ouroboros.project_dialogue import _completion_verdict
+
+    return _completion_verdict({}, event, include_review_details=False) if outcome_ending({}, event) == "cut" else ""
 
 
 def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str:
@@ -775,7 +813,7 @@ def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str
     fresh content — so the message updates in place instead of Telegram
     rejecting an identical edit and forcing a brand-new bubble. Sent verbatim
     as plain text (no HTML parse risk)."""
-    labels = _SUBAGENT_LABELS[lang]
+    labels, sub_event = _SUBAGENT_LABELS[lang], _told_event(event, sub_event)
     icon = _SUBAGENT_ICONS.get(sub_event, "🟡")
     role = str(event.get("subagent_role") or "").strip()
     child_ref = str(event.get("subagent_task_id") or event.get("task_id") or "").strip()
@@ -790,6 +828,8 @@ def _subagent_card_text(event: Dict[str, Any], sub_event: str, lang: str) -> str
         cost = 0.0
     if sub_event in _SUBAGENT_TERMINAL and cost > 0:
         header += f" · ${cost:.2f}"
+    if sub_event == "cancelled" and (cause := _cut_cause(event)):
+        header += f"\n{cause}"
     # Live work commentary: the in-flight note, or the result/summary on finish. A
     # delegated run's observation carries its typed parts: the card then leads with the
     # executor's attributed latest words (an earlier one when this batch had none), then

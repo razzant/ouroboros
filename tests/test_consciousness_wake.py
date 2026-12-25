@@ -15,7 +15,7 @@ from tests._bindings import load_bindings, save_bindings
 from tests._cancel_intents_shared import qenv  # noqa: F401 - the shared reaper fixture
 from tests._dialogue import import_all
 from tests._store_shared import read_result, result_exists, seed_result
-from tests._wake_summary_shared import seed_wake
+from tests._wake_summary_shared import UNPRICED, seed_wake
 from tests import test_consciousness as clock_tests
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -58,7 +58,7 @@ def test_previous_wake_reads_one_document_and_keeps_the_whole_note(tmp_path, mon
     now = wake._parse_iso(row["terminal_time"]["occurred_at"]) + 3600
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=now)
     assert reads == [row["task_id"]]
-    assert previous == (f"{row['task_id']}, Done 1 h 0 min ago; its line: "
+    assert previous == (f"{row['task_id']}, Done 1 h 0 min ago{UNPRICED}; its line: "
         + (f"«{summary}»" if summary else "no line") + f"; its note: «{row['result']}»")
     text = wake.render_wake_message(REPO, drive_root=tmp_path, reason="heartbeat", last_wake_at=now - 3600, now=now,
         level="act", disabled_tools=[], spent_usd=0, daily_usd=20, running=0, max_tasks=2,
@@ -67,12 +67,50 @@ def test_previous_wake_reads_one_document_and_keeps_the_whole_note(tmp_path, mon
     assert row["result"] in text and "{daily_usd}" in text, "authored placeholders are not rendered again"
 
 
-@pytest.mark.parametrize("status,word", [("completed", "Done"), ("failed", "Failed"),
-                                        ("cancelled", "Stopped")])
+_ANSWERED = {"used_model": "google/gemini-4-hydrogen", "provider": "openrouter", "used_local": False}
+_PRICED = {"unknown_unmetered": 0, "cost_presentation": {"scope": "root_tree", "has_rows": True, "has_unpriced": False}}
+
+
+@pytest.mark.parametrize("facts, said", [
+    ({**_PRICED, "accounted_upper_bound_usd": 0.1366, "accounted_upper_bound_usd_with_children": 0.1366, "model_execution": _ANSWERED},
+     "; cost $0.14; last answered by google/gemini-4-hydrogen (openrouter)"),
+    # Its subagents are in it, from the record's reading of the tree (the pair beside it may still mirror the wake's own),
+    # with that reading's own reserve; a record from before that reading keeps its sum.
+    ({**_PRICED, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 0.07, "model_execution": _ANSWERED,
+      "cost_presentation": {**_PRICED["cost_presentation"], "tracked_amount": 2.07}},
+     "; cost $2.07, its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),
+    ({"cost_presentation": {"scope": "root_tree", "has_rows": True, "has_unpriced": True, "tracked_amount": 2.0}},
+     "; cost Tracked: $2.00 (total unknown), its subagents included" + UNPRICED[UNPRICED.index("; last"):]),
+    ({**_PRICED, "cost_presentation": None, "cost_usd": 0.07, "cost_usd_with_children": 2.07, "cost_with_children_partial": True,
+      "model_execution": _ANSWERED}, "; cost $2.07 (upper bound, not final), its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),  # the names of an older record
+    ({**_PRICED, "cost_presentation": None, "accounted_upper_bound_usd": 0.07, "accounted_upper_bound_usd_with_children": 2.07,
+      "cost_with_children_partial": True, "model_execution": _ANSWERED},
+     "; cost $2.07 (upper bound, not final), its subagents included; last answered by google/gemini-4-hydrogen (openrouter)"),
+    # A subscription records no price, so its calls beside a paid one leave the total unknown and a wake of its own
+    # is unknown whole, never free; the sum is not said to be the last model's.
+    ({"accounted_upper_bound_usd": 0.2075}, "; cost Tracked: $0.21 (total unknown)" + UNPRICED[UNPRICED.index("; last"):]),
+    ({}, UNPRICED),
+    ({**_PRICED, "accounted_upper_bound_usd": 0.0, "model_execution": {"used_model": "qwen3-32b", "provider": "local", "used_local": True}},
+     "; cost $0.00; last answered by qwen3-32b (this computer)"),
+    ({"cost_accounting_status": "unavailable", "model_execution": {"used_model": None}}, "; cost unknown (accounting unavailable)"),
+])
+def test_the_previous_wake_says_what_it_cost_and_whose_answer_was_its_last(tmp_path, facts, said):
+    """#1603: what the last wake cost and on which route, beside its outcome and before its note, which can be long."""
+    row = seed_wake(tmp_path, **{"cost_final": True, **facts})
+    previous = wake.previous_wake_text(tmp_path, row["task_id"], now=T0)
+    assert previous.partition("; its line: ")[0].endswith(f" ago{said}"), previous
+
+
+@pytest.mark.parametrize("status,word", [
+    ("completed", "Done"),
+    ("failed", "Stopped (cut off, nobody stopped it) at an unknown time; cause: The task was cut off before it could finish, "
+               "and no cause was recorded"),
+    ("cancelled", "Stopped (who stopped it is not recorded) at an unknown time; cause: not recorded")])
 def test_previous_wake_uses_card_outcome_words_and_never_guesses_completion_time(tmp_path, status, word):
     row = seed_wake(tmp_path, status=status, outcome_axes={}, terminal_time=None)
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=T0)
-    assert previous.startswith(f"{row['task_id']}, {word} at an unknown time; its line: no line;")
+    said = word if "unknown time" in word else f"{word} at an unknown time"
+    assert previous.startswith(f"{row['task_id']}, {said}{UNPRICED}; its line: no line;")
     assert previous.endswith(f"its note: «{row['result']}»")
 
 
@@ -471,15 +509,21 @@ def test_a_lost_knowledge_journal_is_named_once_and_later_writes_are_seen(tmp_pa
     assert len(later.events) == 1 and returned.revision in later.full_text() and not later.gaps
 
 
-def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines(tmp_path):
+def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines(tmp_path, monkeypatch):
     from ouroboros import knowledge, knowledge_versions
 
     scopes = ("global", "project:fixture-idle", "project:fixture-working")
     targets = [knowledge.resolve_knowledge_address(tmp_path, "baseline", scope) for scope in scopes]
     notes = [knowledge.write_knowledge_note(target, f"# Before: {scope}\n").current
              for scope, target in zip(scopes, targets)]
-    idle = knowledge_versions.journal_path(targets[1])
-    idle.write_bytes(idle.read_bytes()[:-1])
+    idle, position = str(knowledge_versions.journal_path(targets[1])), knowledge_versions._journal_position
+
+    def unreadable(handle, offset):
+        if str(handle.name) == idle:
+            raise OSError("input/output error")
+        return position(handle, offset)
+
+    monkeypatch.setattr(knowledge_versions, "_journal_position", unreadable)
     first = _observe(tmp_path)
     assert first.events == () and len(first.gaps) == 1
     accepted, _task = _bind(tmp_path, first, "wake-partial-baseline")
@@ -492,6 +536,39 @@ def test_one_unpositionable_knowledge_journal_does_not_block_the_other_baselines
     later = _observe(tmp_path, boundary=accepted)
     assert len(later.events) == 2 and all(note.revision in later.full_text() for note in changed)
     assert all(note.revision not in later.full_text() for note in notes)  # the other shelves did baseline
+
+
+@pytest.mark.parametrize("shortened", [False, True], ids=["the first wake", "after a shortening"])
+@pytest.mark.parametrize("block", [None, 7], ids=["one read", "many reads"])
+def test_old_writes_before_a_torn_row_are_not_news_at_the_next_wake(tmp_path, monkeypatch, shortened, block):
+    """A baseline over a journal whose last row is torn stands at the end of its last whole row: the gap is named, and the
+    next wake reports what was written after it, never the history before it."""
+    from ouroboros import knowledge, knowledge_versions
+
+    if block:
+        monkeypatch.setattr(knowledge_versions, "_TAIL_BLOCK", block)
+    scope = "project:fixture-torn"
+    target = knowledge.resolve_knowledge_address(tmp_path, "torn", scope)
+    note, old = None, []
+    for text in ("# One\n", "# Two\n", "# Three\n"):
+        note = knowledge.write_knowledge_note(target, text, expected_revision=note.revision if note else None).current
+        old.append(note.revision)
+    journal = knowledge_versions.journal_path(target)
+    rows = journal.read_bytes().splitlines(keepends=True)
+    accepted = _bind(tmp_path, _observe(tmp_path), "wake-before")[0] if shortened else None
+    whole = len(b"".join(rows[:2]))
+    journal.write_bytes(b"".join(rows[:2]) + rows[2][:-9])
+
+    observed = _observe(tmp_path, boundary=accepted)
+    assert observed.events == () and observed.boundary["knowledge"][scope]["offset"] == whole
+    assert any(f"bytes {whole}..{journal.stat().st_size}" in gap and "incomplete row pending" in gap for gap in observed.gaps)
+    assert len(observed.gaps) == 1 + shortened
+    committed, _task = _bind(tmp_path, observed, "wake-torn")
+    assert _observe(tmp_path, boundary=committed).events == ()
+    fresh = knowledge.write_knowledge_note(target, "# Four\n", expected_revision=note.revision).current
+    later = _observe(tmp_path, boundary=committed)
+    assert len(later.events) == 1 and fresh.revision in later.full_text()
+    assert not any(revision in later.full_text() for revision in old)
 
 
 def test_every_event_of_the_window_is_observed_without_a_count_cut(tmp_path):
@@ -1881,12 +1958,14 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
     the real mailbox, ends the wait on the provider's no-resend terminal: the row keeps the provider's cause, facts and
     flags, and its forced rail's record (``trace_refs``) the accepted control beside them, so the next wake names
     nothing and the work does not stand (one test, ``task_finalization.owner_ended``). The same outage with no
-    control is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
+    control, ended by the turn's deadline, is named once, with the row that opened the turn, and stands. Continue reads each row alike with and
     without the control."""
     import time
 
     from ouroboros.consciousness_standing import ended_without_success
+    from ouroboros.outcome_ending import told_outcome
     from ouroboros.owner_continue import offer_view
+    from ouroboros.terminal_projection import _project_row
     from tests.test_owner_stop_provider_terminal import _stop_during_unknown_wait
 
     started = time.time()
@@ -1902,6 +1981,9 @@ def test_my_humans_wrap_up_during_an_outage_is_their_decision_and_the_outage_alo
         key: value for key, value in forced.items() if key != "control_reason"}}}
     assert offer_view(stored, "t-death") == offer_view(without, "t-death")
     assert ended_without_success(stored) is (button is None) and ended_without_success(without)
+    # The room's saved row, which keeps no trace, tells the next word's reader the same (``return_facts``).
+    assert told_outcome(_project_row("t-death", stored, {}, {"chat_id": 1})) == told_outcome(stored) == (
+        "Stopped (by my human)" if button else "Stopped (cut off, nobody stopped it)")
     lines = _main_lines(wake.observe_wake(tmp_path, boundary=None, since=started - 60, now=time.time() + 60,
                                           reason="heartbeat"))
     if button:
@@ -2399,7 +2481,7 @@ def test_terminals_no_chat_row_announced_reach_the_next_wake_once(tmp_path):
     assert second.window["transitions_basis"] == "accepted_inventory"
     assert [(kind, offset) for kind, offset, _line in second.events] == [("task_terminal", None)] * 2
     lines = _lines(second)
-    assert lines[0].startswith("- child task kid1 of root1 Failed, completion time not recorded (last updated 8 min ago)")
+    assert lines[0].startswith("- child task kid1 of root1 Stopped (cut off, nobody stopped it), completion time not recorded (last updated 8 min ago)")
     assert lines[1].startswith("- task root1 Done, completion time not recorded (last updated 6 min ago)")
     assert "Recorded in task results with no chat row in this window" in second.full_text()
     assert not any("old" in line.split()[2] for line in lines)
@@ -2695,9 +2777,24 @@ def test_a_project_task_is_an_observed_event_not_a_wake_cause(tmp_path):
     _result(tmp_path, "card-task", ts=since - 100, status="running",
             quizzes={"q1": {"state": "expired_terminal", "asked_at": _iso(since - 50),
                               "question": "Should the audit continue?"}})
+    # Works that share one opening are told apart by the names their cards show: for a run whose name is only its closing
+    # sentence, which the line says anyway, that is what the host calls it.
+    opening = "Work order of the same series, with the same long preamble. " * 4
+    _write(tmp_path, "named", status="completed", ts=_iso(since + 11), updated_at=_iso(since + 11), description=opening,
+           title="Check the backups", suggested_name="Check the backups")
+    _write(tmp_path, "coined", status="completed", ts=_iso(since + 12), updated_at=_iso(since + 12), description=opening,
+           suggested_name="Read the invoices", model_coined_name="Read the invoices")
+    _write(tmp_path, "unnamed", status="completed", ts=_iso(since + 13), updated_at=_iso(since + 13), description=opening,
+           schedule_name="Nightly backups", suggested_name="All three restore.",
+           wake_summary="All three restore. The oldest is from 3 December.")
     observation = _observe(tmp_path, since=since)
     assert observation.trigger == "- wake cause: the scheduled wake time; events never move it, they are listed as observed"
     assert any("finished" in line and "audit completed" in line for line in _lines(observation))
+    for task_id, name in (("named", "Check the backups"), ("coined", "Read the invoices")):
+        [line] = [line for line in _lines(observation) if f"task {task_id} " in line]
+        assert f": {name}" in line and "same long preamble" not in line, line
+    [line] = [line for line in _lines(observation) if "task unnamed " in line]
+    assert ": Nightly backups: All three restore. The oldest" in line, line
     card = observation.outstanding[0]
     assert card.startswith("- owner card q1 on task card-task: Unanswered · task finished")
     text = observation.full_text()
@@ -2748,7 +2845,7 @@ def test_render_substitutes_every_placeholder_and_keeps_every_event(tmp_path, mo
         events=_observe(tmp_path / "empty", since=T0 + 1).full_text())
     assert "no wake since this process started" in quiet and "wake cause: the scheduled wake time" in quiet
     assert "unavailable tools: none" in quiet and "allowance known spend (last 24 h): unknown / 0.00 USD" in quiet
-    assert "Also its own code, its settings and connecting new places." in quiet
+    assert "Also its own code, its settings and connecting new places, as far as the Access setting allows." in quiet
 
 
 def test_render_survives_a_missing_template_and_an_unreadable_task_store(tmp_path):
@@ -2782,7 +2879,7 @@ def describe(monkeypatch):
 
     holder = {}
     monkeypatch.setattr(consciousness_view, "time", SimpleNamespace(time=lambda: wake._parse_iso("2027-01-15T12:00:00Z")))
-    monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda: dict(holder)))
+    monkeypatch.setattr(server, "_consciousness", SimpleNamespace(status_snapshot=lambda **_kw: dict(holder)))
     monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     return lambda snapshot, enabled=True: (holder.clear(), holder.update(snapshot), server._describe_bg_consciousness_state(enabled))[2]
 
@@ -2921,7 +3018,7 @@ def test_first_wake_uses_late_publication_when_old_readiness_debt_remains(tmp_pa
            terminal_time={"occurred_at": _iso(T0 - 86400), "source": "executor_terminal"})
     first = _wake(tmp_path, None, T0)
     assert len(first.events) == 1 and first.events[0][0] == "task_terminal"
-    assert "task late Failed" in first.events[0][2]
+    assert "task late Stopped (cut off, nobody stopped it)" in first.events[0][2]
     assert _wake(tmp_path, first.boundary, T0 + 600).events == ()
 
 

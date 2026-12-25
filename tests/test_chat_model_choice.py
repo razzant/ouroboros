@@ -460,7 +460,7 @@ def test_a_row_that_exists_never_takes_a_starts_model(room):
     assert json.loads((root / "state/projects.json").read_text(encoding="utf-8")) == before
     projects.begin_project_deletion(root, "alpha")
     closing = _registry_row(root, "alpha")
-    with pytest.raises(ValueError, match="permanently reserved"):
+    with pytest.raises(RuntimeError, match="permanently reserved"):
         projects.create_project(root, "alpha", initial_choice=assigned)
     assert _registry_row(root, "alpha") == closing
 
@@ -650,7 +650,7 @@ def test_the_owners_work_in_main_takes_the_main_chats_choice_and_a_schedule_keep
     ({"actor_id": "consciousness", "metadata": {"schedule_writer_kind": "consciousness", "work_kind": "consciousness"}}, True),
     ({"metadata": {"schedule_writer_kind": "owner", "presence_binding_authority": {"binding_id": "place"}}}, True),
     ({"_presence_turn": True}, False),
-    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, False),
+    ({"metadata": {"presence_binding_authority": {"binding_id": "place"}}}, True),  # a messenger's work in this Project
     ({"metadata": {"work_kind": "consciousness"}}, False),
     ({"actor_id": "consciousness"}, False),
     ({"type": "evolution"}, False),
@@ -669,19 +669,71 @@ def test_admission_stamps_owner_roots_only(room, extra, stamp):
     assert task.get("metadata", {}).get("lead") == (LEAD if stamp else None)
 
 
-def test_a_separately_started_root_reads_its_destination_on_its_own_admission(room, monkeypatch):
+@pytest.mark.parametrize("writer", [None, "owner", "consciousness"])
+def test_a_messengers_work_takes_its_projects_model_and_tier_and_nothing_of_the_main_chats(room, writer):
+    from ouroboros.composer_cognition import _update_room
+
+    root, client = room
+    client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, **MAIN_CHAT})
+    save_owner({**_saved(), "OUROBOROS_MAIN_CHAT_PROCESSING": "economy"})
+    client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "alpha"})
+    _update_room(root, "alpha", lambda row: row.update(processing_choice="fast"))
+    place = {"presence_binding_authority": {"binding_id": "place"}}
+    inherited = dict(place, schedule_writer_kind=writer) if writer else place
+    fresh = {"id": "inside", "source": "presence_promote", "project_id": "alpha"}
+    inside = dict(fresh, metadata=dict(inherited))
+    fast = {"source": "room", "tier": "fast"}
+    route_choice.capture_lead(inside, root)
+    assert inside["metadata"] == {**inherited, "lead": LEAD, "processing": fast}
+    for lead, tier in ((LEAD, fast), ({**LEAD, "source": "owner_words", "cited": "a verified choice"}, fast),
+                       ({**LEAD, "source": "owner_press", "cited": "a verified press"}, fast),
+                       ({"source": "mind", "model": OPUS, "use_local": False}, None), ({"source": "main"}, None)):
+        selected = dict(fresh, metadata={**inherited, "lead": lead})
+        route_choice.capture_lead(selected, root)
+        assert selected["metadata"]["lead"] == lead and selected["metadata"].get("processing") == tier
+    retry = dict(fresh, _attempt=2, metadata={**inherited, "lead": LEAD})
+    route_choice.capture_lead(retry, root)
+    assert "processing" not in retry["metadata"]
+    outside = {"id": "outside", "metadata": dict(place)}
+    route_choice.capture_lead(outside, root)
+    assert outside["metadata"] == place
+    # A schedule's lineage still carries the routing policy's first-admission facts.
+    ordinary = {"model": "vendor/model", "use_local": False}
+    _update_room(root, "alpha", lambda row: row.update(
+        model_choice={"kind": "rules", "fallback": {"kind": "model", **ordinary}, "fallback_copied": True}))
+    ruled, owned = dict(fresh, metadata=dict(inherited)), {"id": "owned", "project_id": "alpha"}
+    route_choice.capture_lead(ruled, root)
+    route_choice.capture_lead(owned, root)
+    assert ruled["metadata"]["lead"] == owned["metadata"]["lead"] == {"source": "room", **ordinary, "copied": True}
+    assert ("model_routing" in ruled["metadata"]) is bool(writer)
+    assert "model_routing" in owned["metadata"]
+    for local in (False, True):
+        route = normalize_model_choice({"kind": "model", **ordinary, "use_local": local})
+        lead = {"source": "owner_words", "model": route["model"], "use_local": route["use_local"], "cited": "verified"}
+        selected = dict(fresh, metadata={**inherited, "lead": lead})
+        route_choice.capture_lead(selected, root)
+        assert selected["metadata"]["lead"] == lead and selected["metadata"].get("processing") == (None if local else fast)
+    if writer:
+        scheduled = {**inherited, "schedule_id": "source-schedule"}
+        occurrence = dict(fresh, source="task_followup", metadata=dict(scheduled))
+        route_choice.capture_lead(occurrence, root)
+        assert occurrence["metadata"]["processing"] == fast and "model_routing" in occurrence["metadata"]
+        occurrence_with_lead = dict(occurrence, metadata={**scheduled, "lead": {"source": "main"}})
+        route_choice.capture_lead(occurrence_with_lead, root)
+        assert occurrence_with_lead["metadata"]["processing"] == fast
+
+
+def test_a_separately_started_root_reads_its_destination_on_its_own_admission(room):
     from ouroboros.tools.control import _start_task
     from supervisor import queue, workers
 
     root, client = room
     client.post("/api/owner/chat-model", json={**CHOSEN, "project_id": "alpha"})
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission",
-                        lambda *_a, **_k: {"status": "scheduled", "effective_project_id": "alpha"})
     events = []
     ctx = types.SimpleNamespace(pending_events=events, event_queue=None, current_chat_id=1, drive_root=root,
                                 project_id="alpha", task_id="owner-turn",
                                 task_metadata={"origin_suppressed": True, "lead": {"source": "main"}})
-    assert _start_task(ctx, "Do the long part", title="Long part", workspace="none").startswith("OK: task")
+    assert _start_task(ctx, "Do the long part", title="Long part", workspace="none").startswith("Queued to start: separate task")
     assert "lead" not in events[0]
     client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, "project_id": "alpha"})
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **_kwargs: True,
@@ -975,15 +1027,13 @@ def test_promotion_keeps_the_primary_and_only_owner_choices_enter_recents(room, 
     if cited:
         client.post('/api/owner/chat-model', json={**CHOSEN, 'project_id': 'alpha'})
     monkeypatch.setenv('OUROBOROS_RUNTIME_MODE', 'cyber_pro')
-    monkeypatch.setattr('ouroboros.tools.control_events._wait_for_promotion_admission',
-                        lambda *a, **kw: {'status': 'scheduled'})
     events = []
     ctx = types.SimpleNamespace(pending_events=events, event_queue=None, current_chat_id=1, drive_root=root,
         project_id='alpha', task_id='owner-turn', task_metadata={} if source == 'live_call' else {'origin_suppressed': True},
         _owner_directives=[{'source': source or 'initial_user', 'content': 'Keep the report whole. Use the other route.'}])
     text = _start_task(ctx, 'Do the work', title='Report', workspace='none', model=OPUS,
                        owner_words='Use the other route' if cited else '')
-    assert text.startswith('OK: task')
+    assert text.startswith('Queued to start: separate task')
     event = events[0]
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
                                  load_state=lambda: {'owner_chat_id': 1})
@@ -1029,7 +1079,6 @@ def starts(room, monkeypatch):
 
     root, _client = room
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission", lambda *a, **kw: {"status": "scheduled"})
     bus = thread_queue.Queue()
     monkeypatch.setattr(workers, "get_event_q", lambda: bus)
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
@@ -1043,7 +1092,7 @@ def starts(room, monkeypatch):
             _owner_directives=[{"source": "initial_user", "content": "Keep the report whole. Use the other route."}])
         text = _start_task(ctx, "Do the work", title="Report", model=model,
                            owner_words="Use the other route" if cited else "", **arguments)
-        assert text.startswith("OK: task"), text
+        assert text.startswith("Queued to start: separate task"), text
         [event] = events
         assert queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)["status"] == "reserved"
         return event

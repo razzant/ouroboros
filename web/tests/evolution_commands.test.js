@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installDomDouble } from './dom_double.js';
 import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
-import { initEvolution } from '../modules/evolution.js';
+import { campaignView, initEvolution } from '../modules/evolution.js';
 import { WS } from '../modules/ws.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(setImmediate); };
 const NO_HISTORY = { versions: [], saved_at: '', refresh: { state: 'idle' }, install: {} };
@@ -15,7 +16,7 @@ function mountEvolution(env, state = { activePage: 'dashboard', dashboardActiveS
     return { ws, dispose: initEvolution({ ws, mount, state, dialog }).dispose };
 }
 
-test('Pause stays disabled while its command is in flight, a refused send is said, and light mode keeps Start off', async (t) => {
+test('Stop stays disabled while its command is in flight, a refused send is said, and light mode keeps Start off', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });  // the toast's own dismissal timer
     const env = installDomDouble();
     const savedFetch = globalThis.fetch;
@@ -66,7 +67,7 @@ test('Pause stays disabled while its command is in flight, a refused send is sai
     }
 });
 
-test('the campaign offers the commands its state allows: Start when off, Pause and a new objective while one is on', async () => {
+test('the campaign offers the commands its state allows: Start when off, Stop and a new objective while one is on', async () => {
     const env = installDomDouble();
     const savedFetch = globalThis.fetch;
     let runtime = { runtime_mode: 'advanced', evolution_state: { status: 'disabled', enabled: false, detail: 'Evolution mode is off.' } };
@@ -79,7 +80,7 @@ test('the campaign offers the commands its state allows: Start when off, Pause a
         await flush();
         const start = env.doc.getElementById('evo-start');
         const pause = env.doc.getElementById('evo-stop');
-        // Pause keeps its place while there is nothing to pause: present and inactive, so no state change moves a neighbour.
+        // Stop keeps its place while there is nothing to stop: present and inactive, so no state change moves a neighbour.
         assert.deepEqual([start.hidden, start.disabled, pause.hidden, pause.disabled], [false, false, false, true]);
         assert.equal(env.doc.getElementById('evo-campaign-note').textContent, 'Improvement cycles run only during a campaign.');
         assert.equal(env.doc.getElementById('evo-campaign-chip').textContent, 'Off');
@@ -138,7 +139,7 @@ test('a Start the runtime refused says Starting… only for its window, then the
     }
 });
 
-test('a Start the runtime has not applied yet says Starting… beside the Pause it may need; no button moves', async () => {
+test('a Start the runtime has not applied yet says Starting… beside the Stop it may need; no button moves', async () => {
     const env = installDomDouble();
     const savedFetch = globalThis.fetch;
     let runtime = { runtime_mode: 'advanced', evolution_state: { status: 'disabled', enabled: false },
@@ -166,7 +167,7 @@ test('a Start the runtime has not applied yet says Starting… beside the Pause 
         env.doc.getElementById('evo-start').click();
         await flush();
         assert.deepEqual(commands, ['/evolve on']);
-        // The state still says off: the chip says the Start, never "Off" beside an offered Pause (U072).
+        // The state still says off: the chip says the Start, never "Off" beside an offered Stop (U072).
         assert.deepEqual([chip.textContent, chip.getAttribute('data-tone'), pause.disabled], ['Starting…', 'neutral', false]);
         assert.equal(env.doc.getElementById('evo-start').disabled, false, 'a Start that never applies stays retryable');
         assert.deepEqual(ids(), ['evo-start', 'evo-stop', 'evo-review'], 'every button keeps its place');
@@ -254,7 +255,7 @@ test('Start waits for a current state: off while loading or after a failed read,
     }
 });
 
-test('the campaign follows every state answer of the page: a Pause the runtime applies late arrives with a later page read', async () => {
+test('the campaign follows every state answer of the page: a Stop the runtime applies late arrives with a later page read', async () => {
     const env = installDomDouble();
     const savedFetch = globalThis.fetch;
     const running = { runtime_mode: 'advanced', evolution_state: { status: 'running', enabled: true, detail: 'Evolution task is running now.' } };
@@ -303,7 +304,7 @@ test('the campaign follows every state answer of the page: a Pause the runtime a
         assert.deepEqual(commands, ['/evolve off']);
         assert.equal(applied.length, 2, 'the read after the command');
         assert.deepEqual([chip.textContent, start.textContent, pause.hidden, pause.disabled], ['Running', 'New objective…', false, false],
-            'the runtime has only queued the Pause');
+            'the runtime has only queued the Stop');
 
         runtime = { runtime_mode: 'advanced', evolution_state: { status: 'disabled', enabled: false } };
         await pageRead();
@@ -368,4 +369,49 @@ test('Run review… stands beside the campaign and opens the one reviewer picker
         globalThis.fetch = savedFetch;
         env.restore();
     }
+});
+
+test('the campaign, the clock and an error reach the translator as templates; the owner\'s objective and an error\'s words never do', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });  // the toast's own dismissal timer
+    const env = installDomDouble();
+    const savedFetch = globalThis.fetch;
+    const guidance = "Select the candidate with prepare_self_change(resume='quill-7f3a').";
+    let runtime = { runtime_mode: 'advanced', bg_consciousness_enabled: true, bg_consciousness_state: { status: 'sleeping', next_wake_at: '2020-01-02T10:00:00Z' },
+        evolution_state: { status: 'running', enabled: true, detail: 'Evolution task is running now.', cycle: 3, last_task_at: '2020-01-01T10:00:00Z',
+            campaign: { objective: 'Settings', progress_notes: 'Quill is waiting · Settings', cycles_done: 2 } } };
+    let dispose;
+    globalThis.fetch = async (url) => {
+        if (String(url) === '/api/command') return Response.json({ error: 'Quill refused it' }, { status: 409 });
+        if (String(url).includes('evolution-data')) return Response.json({ versions: [], install: {}, refresh: { state: 'failed', error: 'Quill: git failed' } });
+        return Response.json(runtime);
+    };
+    try {
+        const page = overlayPage(t, { doc: env.doc, entries: { 'Objective: {text}': { text: 'Цель: {text}' } } });
+        const mounted = mountEvolution(env);
+        dispose = mounted.dispose;
+        mounted.ws.emit('open');
+        await flush();
+        const lines = () => env.doc.body.querySelectorAll('.evo-campaign-lines p').map((node) => node.textContent);
+        page.read(env.doc.body);
+        assert.deepEqual(lines().slice(0, 2), ['Цель: Settings', 'Progress: Quill is waiting · Settings'], 'an objective may be called Settings');
+        runtime = { ...runtime, bg_consciousness_state: { status: 'wake_paused' },
+            evolution_state: { ...runtime.evolution_state, status: 'waiting_for_restart_verify', enabled: false, detail: guidance,
+                campaign: { status: 'paused', pause_reason: 'restart_refused', pause_detail: '/Users/quill', active_transaction: { restart_guidance: guidance } } } };
+        env.doc.getElementById('evo-stop').click();
+        await flush();
+        page.read(env.doc.body);
+        assert.equal(env.doc.getElementById('evo-campaign-note').textContent, guidance);
+        assert.deepEqual([lines()[0], env.doc.getElementById('evo-stop').disabled], ['Paused because its restart was refused: /Users/quill', false],
+            'a campaign the program paused says why and can be closed at once');
+        const asked = page.asked();
+        assert.deepEqual(asked.filter((key) => /quill|Settings|\d+ Jan\b/i.test(key)), []);
+        for (const words of ['Progress: {text}', 'Paused because its restart was refused: {detail}', 'Evolution task is running now.', 'Cycle {n}', '{n} attempts', 'Last cycle {when}', 'New objective…',
+            'Consciousness: sleeping until {when}', 'Consciousness: {state}', 'Could not send {command}: {error}']) assert.ok(asked.includes(words), words);
+    } finally {
+        dispose?.();
+        globalThis.fetch = savedFetch;
+        env.restore();
+    }
+    // A status whose word is its own whole sentence stays one label of the page.
+    assert.equal(campaignView({ bg_consciousness_enabled: true, bg_consciousness_state: { status: 'thinking' } }).consciousness.text, 'Consciousness: thinking');
 });

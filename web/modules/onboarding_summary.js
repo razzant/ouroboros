@@ -9,10 +9,12 @@
 import { escapeHtmlAttr as escapeHtml, formatUsd2 } from './utils.js';
 import { resolveModelRoleAssignments } from './model_role_values.js';
 import { familyLabels } from './onboarding_agents_step.js';
-import { sourcePresentation } from './harness_presentation.js';
+import { saidMetaParts, sourcePresentation } from './harness_presentation.js';
+import { fmt } from './i18n.js';
 import { languageBlockHtml } from './settings_language.js';
 import { apiConnections, apiProviderLabel, compoundSessionEffort, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
 import { kimiPayment, kimiCodeSource, kimiPinLabel } from './kimi_code_preset.js';
+import { isHopscotchGlm, isHopscotchRow } from './hopscotch_preset.js';
 import { apiRowKey, kimiRowEffort } from './agent_reasoning_facets.js';
 import { computerLabel } from './computers.js';
 import { effortLabel } from './effort_levels.js';
@@ -20,7 +22,9 @@ import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from '
 
 const trim = (value) => String(value || '').trim();
 const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
-const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
+// A value that is a name, an address or a path alone comes as `{ raw }` and is shown as written, never translated; one that
+// holds a name among the page's words is a finished phrase (`saidMetaParts`).
+const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span${value?.raw ? ' data-i18n-authored' : ''}>${escapeHtml(value?.raw ?? value)}</span></div>`).join('');
 const INCLUDED_QUOTA = 'In Auto, Ouroboros tries accounts with subscription quota for the same model first.';
 const CODEX_CREDITS = 'Where supported, it can then use available Codex credits for that model with your permission.';
 
@@ -64,7 +68,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
 
     // One model role as Start saves it. The route's effective lane decides: the local runtime, else the subscription
     // the full descriptor read names (whether or not it serves this setup), else the API source, always in words; a
-    // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
+    // profiled key by its own label (a Kimi key's says what pays), as Settings › Models says it.
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
         const { slot, local, source, model, account, inherits, context, contextFrom, processing, inheritedProcessing } = role;
@@ -72,17 +76,17 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const [, engine, ...name] = remote ? source.split(':') : [];
         const connections = subscription ? [] : apiConnections(read.draft, profiles);
         const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : kimiPayment(source, connections) ? apiProviderLabel(source, profiles, connections)  // its label says what pays
-                : apiProviderLabel(source, profiles);
-        const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
-            : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];
-        if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
-        if (compact) return facets.join(' · ');
+            : kimiPayment(source, connections) ? apiProviderLabel(source, profiles, connections)
+                : connections.find((entry) => entry.id === source)?.choiceLabel || apiProviderLabel(source, profiles);
+        const facets = local ? (localName ? ['Local', { raw: localName }] : ['Local model'])
+            : [remote && { raw: computerLabel(engine) }, source.includes('@') ? { raw: provider } : provider, { raw: model }];  // an added key is named by its owner
+        if (subscription && (account || !compact)) facets.push(account ? fmt('Account: {name}', { name: account }) : 'Auto rotation');
+        if (compact) return saidMetaParts(facets);
         facets.push(`Processing: ${processingIntentLabel(processing, inheritedProcessing, { helper: slot === 'fallback' })}`);
         if (context > 0) facets.push(`${context.toLocaleString('en-US')} tokens, ${contextFrom && subscription
             ? `window setting from ${contextFrom === 'main' ? 'Main' : 'Light'}` : 'set by you'}`);
         const from = slots.find((entry) => entry.slot === inherits)?.label.replace(/ Model$/, '') || 'Main';
-        return `${inherits ? `Uses ${from} · ` : ''}${facets.join(' · ')}`;
+        return saidMetaParts([inherits && `Uses ${from}`, ...facets]);
     }
 
     // A placeholder before the first successful preview carries no count or reviewer assignment.
@@ -99,16 +103,22 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
 
     // Its seat's computer and account are what the Agents editor reads for the row (`read.agents.seats`): the pin shown
     // is the one the seat asks there, never the saved profile of another computer. A key or the local model names none.
-    // A reviewer on a Kimi key is named as a role on it is (its label says what pays), and its effort as the Agents editor
-    // says it (agent_reasoning_facets.js): the level its call sends, an older pin kept in view with what it sends.
+    // A reviewer on a profiled key is named as a role on it is (Kimi's label says what pays), and its effort as the Agents editor
+    // says it: Kimi names what it sends; Hopscotch GLM keeps the request distinct from the actual wire level.
     function reviewer(row, seat, connections) {
         const key = apiRowKey(row), kimi = kimiRowEffort(row, { connections });
-        const name = key && kimiPayment(key.source, connections) ? `${apiProviderLabel(key.source, profiles, connections)} · ${key.model}`
+        const connection = key && connections.find((entry) => entry.id === key.source);
+        const requested = isHopscotchGlm(connection, key?.model);
+        const label = key && (kimiPayment(key.source, connections) ? apiProviderLabel(key.source, profiles, connections)
+            : isHopscotchRow(connection) && connection.choiceLabel);
+        const name = label ? `${label} · ${key.model}`
             : seat?.target || row.route?.target_id || row.subagent_id;
-        const effort = !kimi ? effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'
+        const effort = requested ? effortLabel(row.effort) || 'Auto'
+            : !kimi ? effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'
             : row.effort ? kimiPinLabel(kimi, row.effort) : kimi.fixed ? 'Fixed by the model' : 'Auto';
-        return [name, ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
-            `Effort: ${effort}`, `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
+        const computer = seat?.engine ? fmt('Computer: {name}', { name: computerLabel(seat.engine) }) : `Computer: ${computerLabel('')}`;
+        return saidMetaParts([{ raw: name }, ...(seat ? [computer, seat.pin ? fmt('Account: {name}', { name: seat.pin }) : 'Auto rotation'] : []),
+            `${requested ? 'Requested effort' : 'Effort'}: ${effort}`, `Processing: ${processingIntentLabel(row.processing_preference, '')}`]);
     }
 
     function parts(read) {
@@ -121,9 +131,9 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         // OPENAI_BASE_URL belongs to the built-in OpenAI key independently of which pair the compatible route selects.
         const legacyAddress = trim(read.draft.OPENAI_BASE_URL);
         const special = { zaiKey: trim(state.zaiPlan) === 'coding' ? 'configured · coding plan' : '',
-            openaiKey: legacyAddress ? `configured for the legacy address ${legacyAddress}` : '' };
+            openaiKey: legacyAddress ? fmt('configured for the legacy address {address}', { address: legacyAddress }) : '' };
         const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
-            .map(([key, label]) => [label, [special[key] || 'configured', ...keyWords(key)].join(' · ')]);
+            .map(([key, label]) => [label, saidMetaParts([special[key] || 'configured', ...keyWords(key)])]);
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
@@ -143,20 +153,20 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const routing = (contract.localRoutingModes || []).find((mode) => mode.value === state.localRoutingMode)?.label || 'Cloud models only';
         return {
             choices: [['Connected access', connected],
-                ...(read.local ? [['Local source', local.source]] : []),
+                ...(read.local ? [['Local source', { raw: local.source }]] : []),
                 ...keys,
                 ['Main model', main ? assignment(main, read, local.name, true) : 'None'],
                 ['Access level', accessLabel(state.runtimeMode)],
-                ...(trim(state.skillsRepoPath) ? [['Skills repo', trim(state.skillsRepoPath)]] : []),
+                ...(trim(state.skillsRepoPath) ? [['Skills repo', { raw: trim(state.skillsRepoPath) }]] : []),
                 ...consciousness.summaryRows()],
             limits: [...(!read.quota && (read.api || !read.subscription) ? [['Total API budget', formatUsd2(state.totalBudget)],
                 ['Per-task API cap', formatUsd2(state.perTaskCostUsd)]] : []),
                 ...(usesSubscription || usesMembership ? [['When quota runs out', quotaWait]] : [])],
             assignments: [...(read.local ? [['Local routing', routing]] : []),
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
-                    roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),
+                    saidMetaParts(roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)), ' → ') || 'None']),
                 ['Agents', agentsValue(read)],
-                ['Reviewers', unread(read) || reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)).join('; ')
+                ['Reviewers', unread(read) || saidMetaParts(reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id), connections)), '; ')
                     || 'None — the main model reviews alone']],
         };
     }

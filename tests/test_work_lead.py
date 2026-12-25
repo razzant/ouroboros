@@ -268,7 +268,7 @@ def test_only_the_cited_primary_publishes_its_bounded_words_and_keeps_them_when_
     carrier = {"source": source, "model": A, "use_local": False, "cited": span}
     ctx = context(source, role="lead", metadata={"lead": carrier})
     citation = {"text": span[:leads.MAX_CITED_CHARS], "clipped": len(span) > leads.MAX_CITED_CHARS}
-    expected = {"cited": citation} if source == "owner_words" else {}
+    expected = {"cited": citation} if source == "owner_words" else {"own": True} if source == "mind" else {}
     fact = leads.lead_fact(ctx)
     assert fact == {"model": A, "use_local": False, "basis": source, **expected}
     assert leads.project_lead(task={"metadata": ctx.task_metadata}, queued=True) == fact

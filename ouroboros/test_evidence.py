@@ -702,10 +702,10 @@ class FileOutput:
 
 
 class CapturedPass(tuple):
-    """The existing three-value lane API, plus independent diagnostic status and the lane's token."""
-    def __new__(cls, returncode, output, containment_error, evidence_errors=(), containment_token=""):
+    """The existing three-value lane API, plus independent diagnostic status, the lane's token and its peak memory."""
+    def __new__(cls, returncode, output, containment_error, evidence_errors=(), containment_token="", peak_rss_bytes=0):
         result = super().__new__(cls, (returncode, output, containment_error))
-        result.evidence_errors, result.containment_token = list(evidence_errors), containment_token
+        result.evidence_errors, result.containment_token, result.peak_rss_bytes = list(evidence_errors), containment_token, peak_rss_bytes
         return result
 
 
@@ -790,7 +790,7 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
               "containment_error": cleanup[4] if cleanup else None,
               "lanes": evidence.get("lanes", []), "workers": evidence.get("workers"),
               "budget_seconds": evidence.get("budget_seconds"), "elapsed_seconds": evidence.get("elapsed_seconds"),
-              **({"reading": evidence["reading"]} if "reading" in evidence else {}),
+              **{key: evidence[key] for key in ("block_cause", "whose") if key in evidence},
               "diagnostics_incomplete": bool(evidence.get("evidence_errors")) or not release_allowed,
               "evidence_errors": errors,
               "retention_reason": reason, "cleanup": "pending" if cleanup else "not_created",

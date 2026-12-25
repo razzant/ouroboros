@@ -15,6 +15,9 @@ import asyncio
 import contextlib
 import json
 import queue
+import select
+import socket
+import sys
 import threading
 import time
 from functools import partial
@@ -27,9 +30,11 @@ import pytest
 from ouroboros import delegate_activity, delegate_progress
 from ouroboros.agent import OuroborosAgent
 from ouroboros.delegate_custody import RunCustody
+from ouroboros.delegate_feed import journal_listed
 from ouroboros.gateway.history import make_chat_history_endpoint
 from ouroboros.gateways import claudexor as gateway_module
-from ouroboros.gateways.claudexor_run_events import read_run_events, run_events_supported
+from ouroboros.gateways.claudexor_run_events import (RUN_EVENTS_OPERATION, RunEventsRead, cut_run_events,
+                                                      receive_run_events, route_listed)
 from ouroboros.subagent_messages import delegated_activity_meta, subagent_message_meta
 from supervisor import events_chat_delivery, message_bus
 
@@ -132,7 +137,9 @@ class LoopbackEngine:
 
     def __init__(self, journal, *, tail="", run_id="run-1", detail=None, attention=None):
         self.journal, self.tail, self.run_id, self.detail, self.attention = journal, tail, run_id, detail, attention
-        self.requests = []
+        self.requests, self.silent = [], None  # ``silent``: an event the open stream says nothing more until
+        self.refuses = None  # the status an opening is refused with, its body then held back until ``silent``
+        self.answers = False  # whether a client that ended its side ends a silent response, as Node's server does
 
     def stream_reads(self):
         """The ``Last-Event-ID`` of every event stream request, in order."""
@@ -156,6 +163,12 @@ class LoopbackEngine:
                     self.send_header(name, value)
                 self.end_headers()
 
+            def _stand_still(self):
+                self.close_connection = True
+                while not engine.silent.wait(0.01):
+                    if engine.answers and select.select([self.connection], [], [], 0)[0]:
+                        return
+
             def _json(self, body):
                 data = json.dumps(body).encode()
                 self._head("application/json", **{"Content-Length": str(len(data))})
@@ -178,6 +191,11 @@ class LoopbackEngine:
                     return self._json({"operations": [_STREAM_ROUTE, {"method": "POST", "path": "/v2/runs/wait-many"}]})
                 if self.path == f"/v2/runs/{engine.run_id}":
                     return self._json(engine.detail)
+                if engine.refuses:
+                    self.send_response(engine.refuses)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    return self._stand_still()
                 after = int(self.headers.get("Last-Event-ID") or 0)
                 self._head("text/event-stream", **{"Transfer-Encoding": "chunked"})
                 for frame in [": connected\n\n", *(f"id: {e['seq']}\nevent: {e['type']}\ndata: {json.dumps(e)}\n\n"
@@ -185,6 +203,8 @@ class LoopbackEngine:
                     if frame:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(frame.encode()), frame.encode()))
                         self.wfile.flush()
+                if engine.silent is not None:
+                    return self._stand_still()
                 self.wfile.write(b"0\r\n\r\n")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -201,22 +221,24 @@ class LoopbackEngine:
             thread.join(timeout=5)
 
 
+def read_journal(gateway, run_id="run-1", *, after=0, **bounds):
+    """One opening of a fixture's journal, which serves what it has and closes."""
+    return receive_run_events(gateway, run_id, RunEventsRead(through_seq=after), **bounds)
+
+
 def _ctx(tmp_path, emitted):
     return SimpleNamespace(task_id="child", task_attempt=0, drive_root=tmp_path, task_metadata={},
                            emit_progress_fn=lambda text, **meta: emitted.append((text, meta)))
 
 
-def _records(ctx, gateway, through, *, after=0, rows=(), omitted=0, emit=None, run_id="run-1"):
+def _records(ctx, gateway, through, *, after=0, rows=(), omitted=0, emit=None, run_id="run-1", reader=read_journal):
     """One body journal read or timeline window, committed after the fixture's channel accepts it."""
-    from ouroboros.gateways import claudexor_run_events as events
-
     advance = SimpleNamespace(seq=through, events=list(rows), events_omitted=omitted)
     after = delegate_activity.shown_cursor(ctx, ctx.task_id, run_id, after)
     if through <= after:
         frames = delegate_activity.retained_observations(ctx, run_id)
-    elif events.run_events_supported(gateway, timeout_sec=2):
-        read = events.read_run_events(gateway, run_id, after_seq=after, through_seq=None, timeout_sec=2)
-        frames = delegate_activity.stream_observations(ctx, run_id, read, after=after)
+    elif hasattr(gateway, "open_run_events") and route_listed(gateway, RUN_EVENTS_OPERATION, timeout_sec=2):
+        frames = delegate_activity.stream_observations(ctx, run_id, reader(gateway, run_id, after=after), after=after)
     else:
         frames = delegate_activity.window_observations(ctx, run_id, advance, after_seq=after)
     out = []
@@ -236,77 +258,130 @@ def _observe(ctx, gateway, through, **kwargs):
 
 # -- the bounded reader -------------------------------------------------------------------
 
-def test_reader_stops_at_the_fence_resumes_exactly_and_ends_with_the_stream(tmp_path):
+def test_reader_resumes_exactly_and_ends_with_the_stream(tmp_path):
     events = [_harness(seq, "tool_call", tool={"name": "Read"}) for seq in range(1, 6)]
-    daemon = Daemon([events])
+    daemon = Daemon([events[:3], events[3:]])
     gateway = _gateway(daemon)
     daemon.revealed = 1
-    first = read_run_events(gateway, "run-1", after_seq=0, through_seq=3, timeout_sec=2)
-    assert [e.seq for e in first.events] == [1, 2, 3] and first.stop == "fence" and first.through_seq == 3
-    rest = read_run_events(gateway, "run-1", after_seq=first.through_seq, through_seq=None, timeout_sec=2)
-    assert [e.seq for e in rest.events] == [4, 5] and rest.ended and rest.stop == "end"
+    read = read_journal(gateway)
+    assert [e.seq for e in read.events] == [1, 2, 3] and (read.ended, read.through_seq) == (False, 3), \
+        "a stream that closed without the journal's end is a break"
+    del read.events[:2]  # what its reader took away meanwhile
+    daemon.revealed = 2
+    assert receive_run_events(gateway, "run-1", read) is read
+    assert [e.seq for e in read.events] == [3, 4, 5] and read.ended
     assert [row[2] for row in daemon.requests if row[1].endswith("/events")] == ["0", "3"]
-    assert json.loads(rest.events[0].data)["seq"] == 4, "the served redacted line is kept verbatim"
+    assert json.loads(read.events[1].data)["seq"] == 4, "the served redacted line is kept verbatim"
 
 
 def test_reader_counts_only_whole_frames_under_a_byte_bound_and_refuses_typed(tmp_path):
     events = [_harness(seq, "message", text="x" * 400) for seq in range(1, 9)]
+    size = len(_sse(events[:1], 0).encode())
     daemon = Daemon([events])
     gateway = _gateway(daemon)
     daemon.revealed = 1
-    bounded = read_run_events(gateway, "run-1", after_seq=0, through_seq=8, timeout_sec=2, max_bytes=1500)
-    assert bounded.stop == "bytes" and 0 < len(bounded.events) < 8
+    bounded = read_journal(gateway, max_bytes=2 * size)
+    assert not bounded.ended and len(bounded.events) == 3
     assert bounded.through_seq == bounded.events[-1].seq, "the cursor names the last whole event read"
+    assert [e.seq for e in read_journal(gateway, after=3, max_bytes=1).events] == [4], \
+        "an event larger than the bound still passes, or the cursor would stand before it for ever"
     refused = _gateway(Daemon([events]))
     refused._client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(
         lambda _request: httpx.Response(410, json={"code": "run_expired", "message": "reclaimed"})))
     with pytest.raises(gateway_module.ClaudexorUnavailable) as caught:
-        read_run_events(refused, "run-1", after_seq=0, through_seq=1, timeout_sec=1)
+        read_journal(refused)
     assert caught.value.code == "run_expired" and caught.value.status_code == 410
 
 
-def test_an_open_stream_that_goes_quiet_returns_what_it_read():
-    class Quiet(httpx.SyncByteStream):
-        def __iter__(self):
-            yield _sse([_harness(1, "message", text="hello")], 0).encode()
-            raise httpx.ReadTimeout("no more events yet")
-
-    gateway = _gateway(Daemon([[]]))
-    gateway._client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(
-        lambda _request: httpx.Response(200, stream=Quiet())))
-    read = read_run_events(gateway, "run-1", after_seq=0, through_seq=5, timeout_sec=1)
-    assert [e.seq for e in read.events] == [1] and read.through_seq == 1 and read.stop == "time"
+@pytest.fixture(params=["woken", "answered"])
+def cut(request, monkeypatch):
+    """What ends a receive whose stream is cut: the shutdown itself, or, where it wakes no receive (Windows), the engine
+    that closes its side once the client's end reached it. Elsewhere the second case sends only that end."""
+    if request.param == "answered" and sys.platform != "win32":
+        monkeypatch.setattr(socket, "SHUT_RDWR", socket.SHUT_WR)
+    elif request.param == "woken" and sys.platform == "win32":
+        pytest.skip("a shutdown wakes no receive there")
+    return request.param == "answered"
 
 
-@pytest.mark.parametrize(("tail", "stop", "problem"), [
-    (_refusal("run_expired_by_retention", False), "error",
+def test_no_silence_ends_an_open_stream_and_a_cut_from_another_thread_ends_it_at_once(cut):
+    """On a real socket: the receive blocked on a silent engine has no bound of its own (a pause of the engine is no
+    end), and a cut from another thread ends it."""
+    engine, opened, bounds = LoopbackEngine([_harness(1, "message", text="hello")]), [], []
+    engine.silent, engine.answers = threading.Event(), cut
+    read = RunEventsRead()
+    with engine.serving() as gateway:
+        gateway._client.event_hooks["request"].append(lambda request: bounds.append(request.extensions["timeout"]))
+        receiver = threading.Thread(target=receive_run_events, args=(gateway, "run-1", read), daemon=True,
+                                    kwargs={"opened": opened.append})
+        receiver.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not read.events and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert bounds == [{"connect": 5.0, "read": None, "write": None, "pool": None}]
+            assert receiver.is_alive()
+            cut_run_events(opened[0])
+            receiver.join(timeout=5)
+            assert not receiver.is_alive() and (read.ended, read.through_seq) == (False, 1)
+            cut_run_events(opened[0])  # already over: nothing to say
+        finally:
+            engine.silent.set()
+
+
+def test_a_refusal_whose_body_never_comes_is_cut_like_an_open_stream(cut):
+    engine, opened, raised = LoopbackEngine([]), [], []
+    engine.silent, engine.answers, engine.refuses = threading.Event(), cut, 410
+
+    def receive():
+        with pytest.raises(gateway_module.ClaudexorUnavailable):
+            receive_run_events(gateway, "run-1", RunEventsRead(), opened=opened.append)
+        raised.append(True)
+
+    with engine.serving() as gateway:
+        receiver = threading.Thread(target=receive, daemon=True)
+        receiver.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not opened and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert receiver.is_alive() and [response.status_code for response in opened] == [410]
+            cut_run_events(opened[0])
+            receiver.join(timeout=5)
+            assert not receiver.is_alive() and raised == [True]
+        finally:
+            engine.silent.set()
+
+
+@pytest.mark.parametrize(("tail", "ended", "problem"), [
+    (_refusal("run_expired_by_retention", False), False,
      {"code": "run_expired_by_retention", "retryable": False, "required_actions": []}),
-    (_refusal("bulk_executor_failed", True), "error",
+    (_refusal("bulk_executor_failed", True), False,
      {"code": "bulk_executor_failed", "retryable": True, "required_actions": ["reconnect"]}),
-    ("event: error\ndata: worker gone\n\n", "error", {"code": "unknown", "retryable": True, "required_actions": []}),
-    ('id: 9\nevent: error\ndata: {"retryable": false}\n\n', "error",
+    ("event: error\ndata: worker gone\n\n", False, {"code": "unknown", "retryable": True, "required_actions": []}),
+    ('id: 9\nevent: error\ndata: {"retryable": false}\n\n', False,
      {"code": "unknown", "retryable": False, "required_actions": []}),
-    ("event: end\ndata: {}\n\n", "end", None),
-    ("", "time", None),
-    (_refusal("store_" + "x" * 120, True), "error",
+    ("event: end\ndata: {}\n\n", True, None),
+    ("", False, None),
+    (_refusal("store_" + "x" * 120, True), False,
      {"code": "store_" + "x" * 120, "retryable": True, "required_actions": ["reconnect"]}),
 ], ids=["retention-for-good", "worker-reconnect", "unreadable-is-retryable", "numbered-is-no-event", "end", "eof",
         "long-code-kept-whole"])
-def test_the_engines_refusal_ends_the_read_typed_after_every_whole_frame(tail, stop, problem):
+def test_the_engines_refusal_ends_the_read_typed_after_every_whole_frame(tail, ended, problem):
     engine = LoopbackEngine([_harness(1, "message", text="one"), _harness(2, "message", text="two")], tail=tail)
     with engine.serving() as gateway:
-        read = read_run_events(gateway, "run-1", after_seq=0, through_seq=None, timeout_sec=5)
+        read = read_journal(gateway)
     assert [e.seq for e in read.events] == [1, 2] and read.through_seq == 2, "the frames before it stand, the cursor too"
-    assert (read.stop, read.ended, read.problem) == (stop, stop == "end", problem)
+    assert (read.ended, read.problem) == (ended, problem)
 
 
 def test_route_presence_comes_from_the_engine_catalog_once_per_engine_identity():
     daemon = Daemon([[]])
     gateway = _gateway(daemon)
-    assert run_events_supported(gateway, timeout_sec=1) and run_events_supported(gateway, timeout_sec=1)
+    assert all(route_listed(gateway, RUN_EVENTS_OPERATION, timeout_sec=1) for _ in range(2)) and journal_listed(gateway)
     assert sum(1 for row in daemon.requests if row[1] == "/v2/operations") == 1
-    assert not run_events_supported(SimpleNamespace(engine_version="", open_run_events=None), timeout_sec=1)
-    assert not run_events_supported(SimpleNamespace(engine_version="3.9.0"), timeout_sec=1), \
+    assert journal_listed(SimpleNamespace(engine_version="", open_run_events=None)) is False
+    assert journal_listed(SimpleNamespace(engine_version="3.9.0")) is False, \
         "a transport without the stream seam keeps the window view without a request"
 
 
@@ -390,9 +465,7 @@ def test_long_text_is_a_bounded_preview_of_a_retained_verifiable_original(tmp_pa
 
 # -- cursor, gaps, window, commit --------------------------------------------------------
 
-def test_the_same_event_reaches_the_human_once_and_an_unread_remainder_is_caught_up(tmp_path, monkeypatch):
-    import ouroboros.gateways.claudexor_run_events as run_events
-
+def test_the_same_event_reaches_the_human_once_and_an_unread_remainder_is_caught_up(tmp_path):
     step1 = [_harness(1, "message", text="first")]
     step2 = [_harness(2, "message", text="second"), _harness(3, "message", text="third")]
     daemon = Daemon([step1, step2])
@@ -403,16 +476,13 @@ def test_the_same_event_reaches_the_human_once_and_an_unread_remainder_is_caught
     assert [p["text"] for p in first["parts"]] == ["first"]
     assert _observe(ctx, gateway, 1, after=0) is None, "a re-announced window shows nothing twice"
     daemon.revealed = 2
-    real = run_events.read_run_events
 
-    def short(*args, **kwargs):  # the wall-clock bound runs out after one event
-        read = real(*args, **kwargs)
-        read.events, read.through_seq, read.stop = read.events[:1], read.events[0].seq, "time"
+    def short(*args, **kwargs):  # the stream brought one event so far
+        read = read_journal(*args, **kwargs)
+        read.events, read.through_seq = read.events[:1], read.events[0].seq
         return read
 
-    with monkeypatch.context() as bounded:
-        bounded.setattr(run_events, "read_run_events", short)
-        partial_record = _observe(ctx, gateway, 3, after=1)
+    partial_record = _observe(ctx, gateway, 3, after=1, reader=short)
     assert [p["text"] for p in partial_record["parts"]] == ["second"]
     assert partial_record["source"]["read_through"] == 2 and not partial_record.get("gaps")
     daemon.steps.append([_harness(4, "tool_call", tool={"name": "Read"})])
@@ -568,14 +638,14 @@ def test_serialized_speech_bound_survives_the_real_progress_carrier(tmp_path, un
 
 
 def _followed(ctx, daemon):
-    """The body's follow of ``daemon``'s run, one beat per revealed step (``delegate_feed.Feed._beat``): each beat
-    reads the journal from the shown cursor and publishes that read (``delegate_progress.emit_stream``); the cursor
-    moves only once a frame was handed over, so a beat whose frame failed reads the same range again."""
+    """The body's follow of ``daemon``'s run, one beat per revealed step (``delegate_feed.Feed.speak``): each beat
+    publishes what the journal says after the shown cursor (``delegate_progress.emit_stream``); the cursor moves only
+    once a frame was handed over, so a beat whose frame failed offers the same range again."""
     gateway = _gateway(daemon)
     for step in range(1, len(daemon.steps) + 1):
         daemon.revealed = step
         after = delegate_activity.shown_cursor(ctx, ctx.task_id, daemon.run_id)
-        read = read_run_events(gateway, daemon.run_id, after_seq=after, through_seq=None, timeout_sec=2.0)
+        read = read_journal(gateway, daemon.run_id, after=after)
         delegate_progress.emit_stream(ctx, daemon.run_id, read, after_seq=after)
     return gateway
 
@@ -664,10 +734,10 @@ def test_a_terminal_replay_after_a_lost_bus_shows_exactly_the_seqs_no_frame_carr
                      for first in range(1, 12, 2)])
     gateway, body = _gateway(daemon), _body(tmp_path)
 
-    def beat(step):  # ``delegate_feed.Feed._beat``: read from the follow's cursor, publish, move once handed over
+    def beat(step):  # ``delegate_feed.Feed.speak``: publish what follows the shown cursor, move it once handed over
         daemon.revealed = step
         after = delegate_activity.shown_cursor(body, "child", "run-1")
-        read = read_run_events(gateway, "run-1", after_seq=after, through_seq=None, timeout_sec=2.0)
+        read = read_journal(gateway, after=after)
         delegate_progress.emit_stream(body, "run-1", read, after_seq=after)
 
     reads, probes = [], []

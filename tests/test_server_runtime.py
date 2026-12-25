@@ -51,6 +51,25 @@ def test_has_startup_ready_provider_accepts_any_remote_key_or_local_routing():
     assert not has_startup_ready_provider({"LOCAL_MODEL_SOURCE": "Qwen/Qwen2.5-7B-Instruct-GGUF"})
 
 
+def test_a_gigachat_launch_token_alone_starts_the_built_in_connection(monkeypatch):
+    """A headless GigaChat holds nothing but the token its client sends with: that is access, so the install starts and
+    every role nobody chose runs there. A blank token and a built-in connection switched off are none, and a read bound
+    to another environment asks that one."""
+    from ouroboros.settings_integrity import settings_read_environ
+
+    built_in_off = {"OUROBOROS_CONNECTIONS": [{"kind": "gigachat", "name": "default", "enabled": False}]}
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "launch-token")
+    assert has_startup_ready_provider({}) and not has_startup_ready_provider(built_in_off)
+    loaded = _loaded({})
+    assert [loaded[key] for key in _SLOTS] == ["gigachat::GigaChat-2-Max"] * 3
+    assert "launch-token" not in json.dumps(loaded)
+    with settings_read_environ({}):  # another install's document read here: this process's token is no access of its own
+        assert not has_startup_ready_provider({}) and _loaded({})["OUROBOROS_MODEL"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
+    for blank in ("", "  "):
+        monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", blank)
+        assert not has_startup_ready_provider({})
+
+
 def test_consciousness_local_lane_autostarts_but_is_not_startup_ready():
     settings = {
         "LOCAL_MODEL_SOURCE": "Qwen/Qwen2.5-7B-Instruct-GGUF",
@@ -110,10 +129,7 @@ _SLOTS = ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS
 
 
 def _factory_pool_models(provider_env: dict) -> list:
-    """ABI 7.0 (ABI-10) / PR-3: the retired comma keys are never INTRODUCED into
-    settings — the direct-provider review adaptation is the factory review POOL
-    (``factory_review_rows``: catalog rows minted for that install class), not a
-    read-time substitution. Returns the pool's model ids."""
+    """The model ids of the factory review pool (``factory_review_rows``: catalog rows minted for that install class)."""
     from ouroboros.subscription_install_presets import factory_review_rows
 
     return [row["route"]["target_id"] for row in factory_review_rows(provider_env)]
@@ -135,35 +151,10 @@ def test_an_openai_only_install_keeps_saved_slots_and_proposes_only_absent_ones(
     assert (changed, changed_keys) == (True, ["OUROBOROS_MODEL_HEAVY"])
     assert {key: normalized[key] for key in _SLOTS} == {key: saved[key] for key in _SLOTS}
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
-    # ABI-10: retired comma keys are never introduced into settings.
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
-
-    # A stale retired review list on a raw dict is only respelled; it is never expanded
-    # around a Main the install cannot reach.
-    normalized, _changed, changed_keys = apply_runtime_provider_defaults({
-        "OPENAI_API_KEY": "sk-openai",
-        "OUROBOROS_MODEL": "google/gemini-3.1-flash-lite",
-        "OUROBOROS_MODEL_HEAVY": "google/gemini-3.1-flash-lite",
-        "OUROBOROS_MODEL_LIGHT": "google/gemini-3.1-flash-lite",
-        "OUROBOROS_MODEL_FALLBACKS": "anthropic/claude-sonnet-4.6",
-        "OUROBOROS_REVIEW_MODELS": (
-            "openai/gpt-5.5,google/gemini-3.1-pro-preview,anthropic/claude-opus-4.6"
-        ),
-    })
-    assert normalized["OUROBOROS_MODEL"] == "google/gemini-3.1-flash-lite"
-    assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == (
-        "openai::gpt-5.5,google/gemini-3.1-pro-preview,anthropic/claude-opus-4.6"
-    )
-    # ABI-10: the scope keys were absent on input — never introduced.
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODELS" not in normalized
-
     # The loader's view of a document carrying only the key: every slot is a proposal.
     normalized = _loaded({"OPENAI_API_KEY": "sk-openai"})
     assert tuple(normalized[key] for key in _SLOTS) == (
         "openai::gpt-5.6-terra", "openai::gpt-5.6-luna", "openai::gpt-5.6-sol")
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
 
 
 def test_openai_only_factory_pool_stays_on_openai():
@@ -178,7 +169,6 @@ def test_apply_runtime_provider_defaults_respells_saved_openai_values_onto_the_d
         "OUROBOROS_MODEL_HEAVY": "openai/gpt-5.5",
         "OUROBOROS_MODEL_LIGHT": "openai/gpt-4.1",
         "OUROBOROS_MODEL_FALLBACKS": "openai/gpt-4.1",
-        "OUROBOROS_REVIEW_MODELS": "openai/gpt-5.5",
     })
 
     assert changed
@@ -187,61 +177,44 @@ def test_apply_runtime_provider_defaults_respells_saved_openai_values_onto_the_d
         "OUROBOROS_MODEL_HEAVY",
         "OUROBOROS_MODEL_LIGHT",
         "OUROBOROS_MODEL_FALLBACKS",
-        # ABI-10: only the comma key the payload actually CARRIED normalizes;
-        # absent retired keys are never introduced.
-        "OUROBOROS_REVIEW_MODELS",
     }
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODELS" not in normalized
     # The same models, respelled onto the one direct provider (owner 2A: no generation
     # replacement). The known shipped Heavy is product-authored, so it is not an actor.
     assert normalized["OUROBOROS_MODEL"] == "openai::gpt-5.5"
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
     assert normalized["OUROBOROS_MODEL_LIGHT"] == "openai::gpt-4.1"
     assert normalized["OUROBOROS_MODEL_FALLBACKS"] == "openai::gpt-4.1"
-    # v6.36.0 (D4): an explicit provider-matching review list is honored EXACTLY
-    # (1 model = 1 slot — a loud single_reviewer_no_diversity degraded mode), not
-    # silently expanded to [main, light, light].
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == "openai::gpt-5.5"
 
 
-def test_apply_runtime_provider_defaults_clears_shipped_openai_heavy_and_keeps_review_models():
-    # Sol was a product-authored Heavy default, while the review models below are
-    # explicit owner choices and remain byte-for-byte unchanged.
-    normalized, changed, changed_keys = apply_runtime_provider_defaults({
-        "OPENAI_API_KEY": "sk-openai",
-        "OUROBOROS_MODEL": "openai::gpt-5.6-terra",
-        "OUROBOROS_MODEL_HEAVY": "openai::gpt-5.6-sol",
-        "OUROBOROS_MODEL_LIGHT": "openai::gpt-5.5-mini",
-        "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-5.5-mini",
-        "OUROBOROS_MODEL_DEEP_SELF_REVIEW": "openai::gpt-5.6-sol",
-        "OUROBOROS_REVIEW_MODELS": "openai::gpt-5.6-terra,openai::gpt-5.5-mini",
-        "OUROBOROS_SCOPE_REVIEW_MODEL": "openai::gpt-5.6-terra",  # already in direct format
-        "OUROBOROS_SCOPE_REVIEW_MODELS": "openai::gpt-5.6-terra",  # already in direct format
-    })
-
-    assert changed
-    assert changed_keys == ["OUROBOROS_MODEL_HEAVY"]
-    assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == "openai::gpt-5.6-terra,openai::gpt-5.5-mini"
+_OPENAI_ONLY, _ANTHROPIC_ONLY = {"OPENAI_API_KEY": "sk-openai"}, {"ANTHROPIC_API_KEY": "sk-ant"}
 
 
-def test_apply_runtime_provider_defaults_preserves_duplicate_scope_slots_for_openai():
-    normalized, changed, changed_keys = apply_runtime_provider_defaults({
-        "OPENAI_API_KEY": "sk-openai",
-        "OUROBOROS_MODEL": "openai::gpt-5.6-sol",
-        "OUROBOROS_MODEL_HEAVY": "openai::owner-selected-heavy",
-        "OUROBOROS_MODEL_LIGHT": "openai::gpt-5.5-mini",
-        "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-5.5-mini",
-        "OUROBOROS_MODEL_DEEP_SELF_REVIEW": "openai::gpt-5.6-sol",
-        "OUROBOROS_REVIEW_MODELS": "openai::gpt-5.6-sol,openai::gpt-5.6-sol,openai::gpt-5.6-sol",
-        "OUROBOROS_SCOPE_REVIEW_MODEL": "openai::gpt-5.6-sol",
-        "OUROBOROS_SCOPE_REVIEW_MODELS": "openai::gpt-5.6-sol,openai::gpt-5.6-sol,openai::gpt-5.6-sol",
-    })
+@pytest.mark.parametrize("access, saved, spelled", [
+    (_OPENAI_ONLY, "openai/a,openai/b", "openai::a,openai::b"),
+    (_OPENAI_ONLY, "anthropic/claude-opus-4.6,openai/b", "anthropic/claude-opus-4.6,openai::b"),
+    (_OPENAI_ONLY, "openai/a, google/gemini-z ,openai/a,openai::c", "openai::a,google/gemini-z,openai::a,openai::c"),
+    (_ANTHROPIC_ONLY, "anthropic/claude-opus-4.7,anthropic::claude-sonnet-5.5",
+     "anthropic::claude-opus-4-7,anthropic::claude-sonnet-5-5"),
+    ({"ZAI_API_KEY": "zai-key"}, "zai::glm-5.3,z-ai/glm-5.3-flash", "zai::glm-5.3,zai::glm-5.3-flash"),
+], ids=["every-entry", "another-vendor-first", "repeats-and-another-vendor", "anthropic-ids", "the-routers-name-for-zai"])
+def test_a_saved_fallback_chain_moves_onto_the_one_key_entry_by_entry(access, saved, spelled):
+    """Each entry the one direct key can run is respelled onto it; another vendor's, a repeat and the order stay, since
+    an entry's place owns its account pin and tier. A second normalization finds nothing to change."""
+    normalized, _changed, changed_keys = apply_runtime_provider_defaults({**access, "OUROBOROS_MODEL_FALLBACKS": saved})
+    assert (normalized["OUROBOROS_MODEL_FALLBACKS"], changed_keys) == (spelled, ["OUROBOROS_MODEL_FALLBACKS"])
+    assert apply_runtime_provider_defaults(normalized) == (normalized, False, [])
 
-    assert not changed
-    assert changed_keys == []
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODELS"] == "openai::gpt-5.6-sol,openai::gpt-5.6-sol,openai::gpt-5.6-sol"
+
+@pytest.mark.parametrize("access, saved", [
+    (_OPENAI_ONLY, " google/x , anthropic/y "),
+    (_OPENAI_ONLY, ""),
+    ({**_OPENAI_ONLY, "OPENROUTER_API_KEY": "sk-or"}, "openai/a,openai/b"),
+    ({"OUROBOROS_CONNECTIONS": [{"kind": "openai", "name": "work", "api_key": "row-key"}]}, "openai/a,openai/b"),
+    ({**_OPENAI_ONLY, "LOCAL_MODEL_SOURCE": "/m.gguf", "USE_LOCAL_FALLBACK": True}, "openai/a,openai/b"),
+], ids=["other-vendors-only", "saved-blank", "the-router-serves-them", "only-a-named-key", "runs-on-this-computer"])
+def test_a_chain_with_nothing_to_move_keeps_its_bytes(access, saved):
+    settings = {**access, "OUROBOROS_MODEL_FALLBACKS": saved}
+    assert apply_runtime_provider_defaults(settings) == (settings, False, [])
 
 
 def test_apply_runtime_provider_defaults_clears_shipped_opus47_heavy_with_openrouter():
@@ -251,7 +224,6 @@ def test_apply_runtime_provider_defaults_clears_shipped_opus47_heavy_with_openro
         "OPENROUTER_API_KEY": "sk-or",
         "OUROBOROS_MODEL": current_openrouter,
         "OUROBOROS_MODEL_HEAVY": current_openrouter,
-        "OUROBOROS_REVIEW_MODELS": f"openai/gpt-5.5,{current_openrouter}",
         "CLAUDE_CODE_MODEL": current_claude_code,
     })
 
@@ -259,7 +231,6 @@ def test_apply_runtime_provider_defaults_clears_shipped_opus47_heavy_with_openro
     assert changed_keys == ["OUROBOROS_MODEL_HEAVY"]
     assert normalized["OUROBOROS_MODEL"] == current_openrouter
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == f"openai/gpt-5.5,{current_openrouter}"
     assert normalized["CLAUDE_CODE_MODEL"] == current_claude_code
 
 
@@ -300,61 +271,6 @@ def test_local_override_preserves_exact_heavy_value_as_explicit_local_actor(save
     ]
 
 
-def test_apply_runtime_provider_defaults_migrates_legacy_scope_model_for_openai_only():
-    for legacy_scope_model, should_change in (
-        ("anthropic/claude-opus-4.6", True),
-        ("openai/gpt-5.5", True),
-        ("anthropic/claude-fable-5", True),
-        ("anthropic::claude-fable-5", True),
-        ("openai::gpt-5.6-terra", False),
-    ):
-        normalized, changed, changed_keys = apply_runtime_provider_defaults({
-            "OPENAI_API_KEY": "sk-openai",
-            "OUROBOROS_MODEL": "openai::gpt-5.6-terra",
-            "OUROBOROS_MODEL_HEAVY": "openai::owner-selected-heavy",
-            "OUROBOROS_MODEL_LIGHT": "openai::gpt-5.5-mini",
-            "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-5.5-mini",
-        "OUROBOROS_MODEL_DEEP_SELF_REVIEW": "openai::gpt-5.6-sol",
-        "OUROBOROS_REVIEW_MODELS": "openai::gpt-5.6-terra,openai::gpt-5.5-mini",
-        "OUROBOROS_SCOPE_REVIEW_MODEL": legacy_scope_model,
-        "OUROBOROS_SCOPE_REVIEW_MODELS": "openai::gpt-5.6-terra",
-    })
-
-        assert changed is should_change
-        assert changed_keys == (["OUROBOROS_SCOPE_REVIEW_MODEL"] if should_change else [])
-        assert normalized["OUROBOROS_SCOPE_REVIEW_MODEL"] == "openai::gpt-5.6-terra"
-
-
-def test_apply_runtime_provider_defaults_migrates_prior_scope_default_on_general_path():
-    """The shipped scope-review default moved openai/gpt-5.5 → anthropic/claude-fable-5
-    (v6.55.0) → openai/gpt-5.6-terra (v6.82.0). An aggregator install whose SAVED scope
-    value equals ANY old shipped default (never an explicit choice) must pick up the
-    current default on upgrade; explicit lists and non-default values stay untouched."""
-    for prior_default in ("openai/gpt-5.5", "anthropic/claude-fable-5", "anthropic::claude-fable-5"):
-        normalized, changed, changed_keys = apply_runtime_provider_defaults({
-            "OPENROUTER_API_KEY": "sk-or",
-            "OUROBOROS_SCOPE_REVIEW_MODEL": prior_default,
-            "OUROBOROS_SCOPE_REVIEW_MODELS": prior_default,
-        })
-
-        assert changed
-        assert set(changed_keys) == {"OUROBOROS_SCOPE_REVIEW_MODEL", "OUROBOROS_SCOPE_REVIEW_MODELS"}
-        assert normalized["OUROBOROS_SCOPE_REVIEW_MODEL"] == "openai/gpt-5.6-terra"
-        assert normalized["OUROBOROS_SCOPE_REVIEW_MODELS"] == "openai/gpt-5.6-terra"
-
-    normalized, changed, changed_keys = apply_runtime_provider_defaults({
-        "OPENROUTER_API_KEY": "sk-or",
-        # Non-default single value and a deliberate multi-model list: preserved.
-        "OUROBOROS_SCOPE_REVIEW_MODEL": "openai/gpt-5.5-pro",
-        "OUROBOROS_SCOPE_REVIEW_MODELS": "openai/gpt-5.5,google/gemini-3.5-flash",
-    })
-
-    assert not changed
-    assert changed_keys == []
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODEL"] == "openai/gpt-5.5-pro"
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODELS"] == "openai/gpt-5.5,google/gemini-3.5-flash"
-
-
 def test_apply_runtime_provider_defaults_normalizes_anthropic_only_setup():
     """Legacy path: saved settings.json from older versions had claude-opus-4.6 — it keeps
     its model and only moves onto the Anthropic direct-provider spelling."""
@@ -377,10 +293,6 @@ def test_apply_runtime_provider_defaults_normalizes_anthropic_only_setup():
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
     assert normalized["OUROBOROS_MODEL_LIGHT"] == "anthropic::claude-sonnet-4-6"
     assert normalized["OUROBOROS_MODEL_FALLBACKS"] == "anthropic::claude-sonnet-4-6"
-    # ABI-10: retired comma keys are never introduced into settings.
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODELS" not in normalized
 
     normalized, changed, changed_keys = apply_runtime_provider_defaults({
         "ANTHROPIC_API_KEY": "sk-ant",
@@ -388,9 +300,6 @@ def test_apply_runtime_provider_defaults_normalizes_anthropic_only_setup():
         "OUROBOROS_MODEL_HEAVY": "google/gemini-3.1-flash-lite",
         "OUROBOROS_MODEL_LIGHT": "google/gemini-3.1-flash-lite",
         "OUROBOROS_MODEL_FALLBACKS": "anthropic/claude-sonnet-4.6",
-        "OUROBOROS_REVIEW_MODELS": (
-            "openai/gpt-5.5,google/gemini-3.1-pro-preview,anthropic/claude-opus-4.6"
-        ),
     })
 
     assert changed
@@ -399,15 +308,9 @@ def test_apply_runtime_provider_defaults_normalizes_anthropic_only_setup():
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
     assert normalized["OUROBOROS_MODEL_LIGHT"] == "google/gemini-3.1-flash-lite"
     assert normalized["OUROBOROS_MODEL_FALLBACKS"] == "anthropic::claude-sonnet-4-6"
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == (
-        "openai/gpt-5.5,google/gemini-3.1-pro-preview,anthropic::claude-opus-4-6"
-    )
 
 
-def test_apply_runtime_provider_defaults_keeps_new_triad_on_openrouter():
-    """v6.82.0 triad-expansion contract, OpenRouter side: with OpenRouter configured
-    the shipped cross-provider triad and scope default pass through UNCHANGED (no
-    direct-provider expansion, no prior-default remap of the CURRENT defaults)."""
+def test_apply_runtime_provider_defaults_keeps_the_shipped_slots_on_openrouter():
     payload = dict(SETTINGS_DEFAULTS)
     payload["OPENROUTER_API_KEY"] = "sk-or"
     normalized, changed, changed_keys = apply_runtime_provider_defaults(payload)
@@ -417,25 +320,6 @@ def test_apply_runtime_provider_defaults_keeps_new_triad_on_openrouter():
     assert normalized["OUROBOROS_MODEL"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL"]
     assert normalized["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
     assert normalized["OUROBOROS_MODEL_FALLBACKS"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_FALLBACKS"]
-    # ABI 7.0 (ABI-10): the comma keys are retired settings — a defaults-only
-    # payload carries none and none may be introduced.
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODELS" not in normalized
-
-
-def test_apply_runtime_provider_defaults_preserves_saved_outgoing_triad_on_openrouter():
-    """A changed shipped default must not migrate an existing owner value."""
-    outgoing = "openai/gpt-5.6-terra,google/gemini-3.6-flash,deepseek/deepseek-v4-pro"
-    payload = dict(SETTINGS_DEFAULTS)
-    payload["OPENROUTER_API_KEY"] = "sk-or"
-    payload["OUROBOROS_REVIEW_MODELS"] = outgoing
-
-    normalized, changed, changed_keys = apply_runtime_provider_defaults(payload)
-
-    assert not changed
-    assert changed_keys == []
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == outgoing
 
 
 def test_apply_runtime_provider_defaults_skips_non_official_or_custom_configs():
@@ -450,114 +334,13 @@ def test_apply_runtime_provider_defaults_skips_non_official_or_custom_configs():
     assert normalized["OUROBOROS_MODEL"] == "custom-model"
 
 
-# --- Tests for Fix C (classify_runtime_provider_change) ---
-
-from ouroboros.server_runtime import classify_runtime_provider_change
-
-
-class TestClassifyRuntimeProviderChange:
-    def test_direct_normalize_when_openrouter_absent(self):
-        before = {"OPENAI_API_KEY": "sk-openai"}
-        after = {"OPENAI_API_KEY": "sk-openai", "OUROBOROS_MODEL": "openai::gpt-5.5"}
-        assert classify_runtime_provider_change(before, after) == "direct_normalize"
-
-    def test_reverse_migrate_when_openrouter_added(self):
-        before = {"OPENAI_API_KEY": "sk-openai"}
-        after = {
-            "OPENAI_API_KEY": "sk-openai",
-            "OPENROUTER_API_KEY": "sk-or-v1-new",
-            "OUROBOROS_MODEL": "openai::gpt-5.5",
-        }
-        assert classify_runtime_provider_change(before, after) == "reverse_migrate"
-
-    def test_none_when_no_exclusive_provider_and_no_openrouter(self):
-        before = {}
-        after = {"OPENAI_COMPATIBLE_API_KEY": "compat-key"}
-        assert classify_runtime_provider_change(before, after) == "none"
-
-    def test_direct_normalize_for_anthropic_only(self):
-        before = {"ANTHROPIC_API_KEY": "sk-ant"}
-        after = {"ANTHROPIC_API_KEY": "sk-ant", "OUROBOROS_MODEL": "anthropic::claude-opus-4-8"}
-        assert classify_runtime_provider_change(before, after) == "direct_normalize"
-
-    def test_reverse_migrate_for_anthropic_plus_openrouter(self):
-        before = {"ANTHROPIC_API_KEY": "sk-ant"}
-        after = {
-            "ANTHROPIC_API_KEY": "sk-ant",
-            "OPENROUTER_API_KEY": "sk-or-v1-new",
-            "OUROBOROS_MODEL": "anthropic::claude-opus-4-8",
-        }
-        assert classify_runtime_provider_change(before, after) == "reverse_migrate"
-
-    def test_direct_normalize_for_openai_only_no_change_marker(self):
-        # classify only looks at 'after' state — before is unused but accepted
-        before = {}
-        after = {"OPENAI_API_KEY": "sk-openai"}
-        assert classify_runtime_provider_change(before, after) == "direct_normalize"
-
-    def test_none_when_both_openai_and_anthropic(self):
-        # Two direct providers → not exclusive → none
-        before = {}
-        after = {"OPENAI_API_KEY": "sk-openai", "ANTHROPIC_API_KEY": "sk-ant"}
-        assert classify_runtime_provider_change(before, after) == "none"
-
-
-class TestSettingsSaveWarningContract:
-    """Verify the warning-gate contract used by server.py::api_settings_post.
-
-    server.py does:
-        current, provider_defaults_changed, _ = apply_runtime_provider_defaults(current)
-        if provider_defaults_changed:
-            change_kind = classify_runtime_provider_change(old_settings, current)
-            if change_kind == "direct_normalize":
-                warnings.append("Normalized direct-provider routing ...")
-
-    We test this logic directly — (1) direct normalization should produce a warning,
-    (2) adding OpenRouter back should NOT produce a warning.
-    """
-
-    def _simulate_save_warning(self, old_settings: dict, new_settings: dict) -> list[str]:
-        """Simulate the api_settings_post warning logic."""
-        from ouroboros.server_runtime import apply_runtime_provider_defaults
-        current, provider_defaults_changed, _ = apply_runtime_provider_defaults(dict(new_settings))
-        warnings: list[str] = []
-        if provider_defaults_changed:
-            change_kind = classify_runtime_provider_change(old_settings, current)
-            if change_kind == "direct_normalize":
-                warnings.append(
-                    "Normalized direct-provider routing because OpenRouter is not configured."
-                )
-        return warnings
-
-    def test_direct_normalization_produces_warning(self):
-        # A save with only OpenAI whose slot is respelled onto the direct prefix — warning expected
-        old = {}
-        new = {"OPENAI_API_KEY": "sk-openai", "OUROBOROS_MODEL": "openai/gpt-5.5"}
-        warnings = self._simulate_save_warning(old, new)
-        assert len(warnings) == 1
-        assert "Normalized" in warnings[0]
-
-    def test_adding_openrouter_back_produces_no_warning(self):
-        # User was in OpenAI-only mode, then adds OpenRouter —
-        # apply_runtime_provider_defaults returns no changes (OpenRouter present),
-        # so provider_defaults_changed is False and the warning block is never reached.
-        old = {"OPENAI_API_KEY": "sk-openai", "OUROBOROS_MODEL": "openai::gpt-5.5"}
-        new = {"OPENAI_API_KEY": "sk-openai", "OPENROUTER_API_KEY": "sk-or-v1", "OUROBOROS_MODEL": "openai::gpt-5.5"}
-        warnings = self._simulate_save_warning(old, new)
-        assert warnings == []
-
-
 def test_apply_runtime_provider_defaults_cloudru_only_elevates_to_direct():
     """A Cloud.ru-only user (no OpenRouter/OpenAI/Anthropic) whose document authors no model
     gets cloudru:: proposals for every slot, so they can fully use Ouroboros with only a
-    Cloud.ru key; reviewers come from the factory pool, never from introduced retired keys."""
+    Cloud.ru key."""
     normalized = _loaded({"CLOUDRU_FOUNDATION_MODELS_API_KEY": "cr-key"})
     assert normalized["OUROBOROS_MODEL"].startswith("cloudru::")
     assert "OUROBOROS_MODEL_HEAVY" not in normalized
-    # ABI-10: reviewer reachability resolves at READ time, not by introducing
-    # retired settings keys.
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
 
 
 def test_cloudru_only_factory_pool_stays_on_cloudru():
@@ -575,9 +358,6 @@ def test_apply_runtime_provider_defaults_minimax_only_uses_current_models():
     assert normalized["OUROBOROS_MODEL_FALLBACKS"] == "minimax::MiniMax-M3.1-Flash"
     # The retired deep-review key is never introduced (PR-3: the read seam migrates it).
     assert "OUROBOROS_MODEL_DEEP_SELF_REVIEW" not in normalized
-    # ABI-10: retired comma keys are never introduced into settings.
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
 
 
 def test_minimax_only_factory_pool_is_the_provider_role_panel():
@@ -589,25 +369,18 @@ def test_apply_runtime_provider_defaults_cloudru_keeps_saved_shipped_values():
     """A Cloud.ru-only document still carrying saved non-cloudru values (shipped defaults of
     an earlier release among them) keeps them as written — unreachable, so honestly
     unavailable (owner 2A). The product-authored Heavy default is discarded rather than
-    becoming an owner-custom actor, and the retired scope keys a raw dict may still carry
-    keep their own former-default classification."""
+    becoming an owner-custom actor."""
     saved = {
         "CLOUDRU_FOUNDATION_MODELS_API_KEY": "cr-key",
         "OUROBOROS_MODEL": "x-ai/grok-4.5",
         "OUROBOROS_MODEL_HEAVY": "google/gemini-3.5-flash",
         "OUROBOROS_MODEL_LIGHT": "google/gemini-3.6-flash",
         "OUROBOROS_MODEL_FALLBACKS": "anthropic/claude-sonnet-4.6",
-        "OUROBOROS_REVIEW_MODELS": "openai/gpt-5.5,google/gemini-3.5-flash,anthropic/claude-opus-4.8",
-        "OUROBOROS_SCOPE_REVIEW_MODEL": "openai/gpt-5.5",
-        "OUROBOROS_SCOPE_REVIEW_MODELS": "openai/gpt-5.5",
     }
     normalized, changed, _ = apply_runtime_provider_defaults(dict(saved))
     assert changed
     assert {key: normalized[key] for key in _SLOTS} == {key: saved[key] for key in _SLOTS}
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
-    assert normalized["OUROBOROS_REVIEW_MODELS"] == saved["OUROBOROS_REVIEW_MODELS"]
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODEL"].startswith("cloudru::")
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODELS"].startswith("cloudru::")
 
 
 def test_apply_runtime_provider_defaults_gigachat_only_elevates_to_direct():
@@ -617,9 +390,6 @@ def test_apply_runtime_provider_defaults_gigachat_only_elevates_to_direct():
     normalized = _loaded({"GIGACHAT_USER": "user", "GIGACHAT_PASSWORD": "pass"})
     assert normalized["OUROBOROS_MODEL"] == "gigachat::GigaChat-2-Max"
     assert "OUROBOROS_MODEL_HEAVY" not in normalized
-    # ABI-10: retired comma keys are never introduced into settings.
-    assert "OUROBOROS_REVIEW_MODELS" not in normalized
-    assert "OUROBOROS_SCOPE_REVIEW_MODEL" not in normalized
 
 
 def test_gigachat_only_factory_pool_stays_on_gigachat():
@@ -631,22 +401,18 @@ def test_gigachat_only_factory_pool_stays_on_gigachat():
 def test_apply_runtime_provider_defaults_gigachat_credentials_keeps_saved_shipped_values():
     """A GigaChat-only user (authorization key) whose document still carries saved
     non-gigachat values keeps them (owner 2A); the shipped Heavy is not misclassified as
-    custom, and the retired scope keys keep their own former-default classification."""
+    custom."""
     saved = {
         "GIGACHAT_CREDENTIALS": "base64-key",
         "OUROBOROS_MODEL": "google/gemini-3.5-flash",
         "OUROBOROS_MODEL_HEAVY": "google/gemini-3.5-flash",
         "OUROBOROS_MODEL_LIGHT": "google/gemini-3.5-flash",
         "OUROBOROS_MODEL_FALLBACKS": "anthropic/claude-sonnet-4.6",
-        "OUROBOROS_SCOPE_REVIEW_MODEL": "openai/gpt-5.5",
-        "OUROBOROS_SCOPE_REVIEW_MODELS": "openai/gpt-5.5",
     }
     normalized, changed, _ = apply_runtime_provider_defaults(dict(saved))
     assert changed
     assert {key: normalized[key] for key in _SLOTS} == {key: saved[key] for key in _SLOTS}
     assert normalized["OUROBOROS_MODEL_HEAVY"] == ""
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODEL"] == "gigachat::GigaChat-2-Max"
-    assert normalized["OUROBOROS_SCOPE_REVIEW_MODELS"] == "gigachat::GigaChat-2-Max"
 
 
 def test_gigachat_defaults_are_reachable_for_personal_and_legal_scopes():
@@ -678,8 +444,15 @@ def test_local_only_install_keeps_light_and_fallback_on_the_local_main_route():
     saved_shipped = dict(local_only, OUROBOROS_MODEL_LIGHT=SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"])
     assert _loaded(saved_shipped)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
 
-    remote = dict(local_only, OPENROUTER_API_KEY="sk-or-test")
-    assert provider_slot_proposals(remote)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
+    # A person on a subscription, without a key, ticks Local on Main: its text still names the subscription, which is no
+    # access for Light. Names of works and memory drafts went to OpenRouter without a key and were silently not done.
+    subscribed = dict(local_only, OUROBOROS_MODEL="claudexor::codex=gpt-5.6-sol")
+    out = _loaded(subscribed)
+    assert (out["OUROBOROS_MODEL_LIGHT"], out["OUROBOROS_MODEL_FALLBACKS"]) == ("", "")
+
+    for row in (local_only, subscribed):
+        remote = dict(row, OPENROUTER_API_KEY="sk-or-test")
+        assert provider_slot_proposals(remote)["OUROBOROS_MODEL_LIGHT"] == SETTINGS_DEFAULTS["OUROBOROS_MODEL_LIGHT"]
 
     local_heavy = dict(
         local_only,
@@ -806,3 +579,45 @@ def test_unselected_named_openai_ignores_stale_builtin_surface():
         assert tuple(selected[key] for key in _SLOTS) == (
             f"openai@{name}::owner-model", f"openai@{name}::{light}", f"openai@{name}::{fallback}")
         assert main_connection_choice(selected, {"OUROBOROS_MODEL": selected["OUROBOROS_MODEL"]}) == []
+
+
+def test_a_start_goes_by_the_one_read_that_judged_it(tmp_path, monkeypatch):
+    """An open refused for some seconds (a scanner, a volume that wakes) and a later try answers with the person's own
+    limits. A file no try reads is said, and the defaults answered then are not called theirs. No file is a new install."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    from ouroboros import config, server_runtime
+    from ouroboros.server_liveness import HELD_WORDS
+    from ouroboros.server_runtime import start_settings
+
+    path, left = tmp_path / "settings.json", [0]
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    reader = partial(config.load_settings, migrate=True)  # as the server reads it: behind the lock, so without a retry
+    limits = lambda settings: (settings["TOTAL_BUDGET"], settings["OUROBOROS_RUNTIME_MODE"])  # noqa: E731
+    defaults, said = start_settings(reader)
+    assert said == "" and not path.exists()
+
+    path.write_text('{"TOTAL_BUDGET": 5, "OUROBOROS_RUNTIME_MODE": "light"}', encoding="utf-8")
+    opened = type(path).open
+
+    def refused(self, *args, **kwargs):
+        if self == path and left[0]:
+            left[0] -= 1
+            raise PermissionError(13, "in use")
+        return opened(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "open", refused)
+    clock = [1000.0]
+    monkeypatch.setattr(server_runtime, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda sec: clock.__setitem__(0, clock[0] + sec)))
+    left[0] = 30
+    settings, said = start_settings(reader)
+    assert (limits(settings), said, left) == ((5, "light"), "", [0]) and 5 < clock[0] - 1000 < 10
+    left[0], began = 999, clock[0]
+    settings, said = start_settings(reader)
+    assert limits(settings) == limits(defaults) and said == f"{HELD_WORDS['settings_unreadable']}\nin use"
+    assert 10 <= clock[0] - began < 11
+    left[0], began = 0, clock[0]
+    path.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")  # damage does not pass: asked once more, no waiting
+    assert start_settings(reader)[1].startswith(HELD_WORDS["settings_damaged"]) and clock[0] - began < 1

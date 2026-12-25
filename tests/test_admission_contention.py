@@ -1,5 +1,4 @@
 """Real admission consumers: only unsent preparation retries, outside authority locks."""
-import asyncio
 import contextlib
 import datetime
 import json
@@ -168,42 +167,12 @@ def test_dispatch_commit_busy_rolls_back_before_waiting_on_root_lock(root, monke
     assert [row["state"] for row in ua.read_usage_records(root, final_only=True)] == ["settled"]
 
 
-def test_async_final_submission_wait_yields_and_creates_task_on_its_loop(root, monkeypatch):
-    async def run():
-        loop = asyncio.get_running_loop()
-        original = owner_pause.submit_model
-        submitted, callbacks, sends = [], [], []
-        def submit(*args, **kwargs):
-            submitted.append(True)
-            if len(submitted) == 1:
-                loop.call_soon(callbacks.append, "loop-progress")
-                raise owner_pause.LaunchBusy("contention")
-            assert callbacks == ["loop-progress"]
-            return original(*args, **kwargs)
-        async def send():
-            assert asyncio.get_running_loop() is loop
-            sends.append(True)
-            return "answer"
-        monkeypatch.setattr(owner_pause, "submit_model", submit)
-        with ua.physical_attempt_limit(1):
-            assert await ua.execute_physical_attempt_async(request(root), send,
-                              extractor=lambda _r: ({}, 0.1, True)) == "answer"
-            assert ua._PHYSICAL_LIMIT.get().used == 1
-        assert len(submitted) == 2 and sends == [True]
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("mode", ["sync", "async"])
-@pytest.mark.parametrize("scenario", ["expired", "started-unknown"])
-def test_model_submission_expiry_releases_only_an_unsent_attempt(root, monkeypatch, mode, scenario):
-    from ouroboros import config
+def test_an_interruption_after_the_handoff_is_no_proof_that_nothing_was_sent(root, monkeypatch):
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted, physical_attempt_headroom
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
-    expired = scenario == "expired"
     now, probes, waits, sends = [100.0], [], [], []
     monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    monkeypatch.setattr(config, "get_task_idle_timeout_sec", lambda: 2.0)
     original_lock = owner_pause.launch_lock
 
     @contextlib.contextmanager
@@ -221,44 +190,33 @@ def test_model_submission_expiry_releases_only_an_unsent_attempt(root, monkeypat
         [row] = ua.read_usage_records(root)
         assert probes == [row["attempt_id"]] and row["state"] == "dispatched"
         waits.append(seconds)
-        now[0] += 2.0 if expired else 1.0
-
-    async def sleep_async(seconds):
-        sleep(seconds)
+        now[0] += 3600.0  # a chat turn's submission waits out a long contention
 
     def send():
         assert owner_pause.model_handed_off(probes[0])
         sends.append(True)
-        # The same reason after handoff cannot prove no send.
-        raise PhysicalDispatchInterrupted("accounting_wait_expired")
-
-    async def send_async():
-        send()
+        raise PhysicalDispatchInterrupted("cancelled")
 
     monkeypatch.setattr(owner_pause, "launch_lock", launch_lock)
     monkeypatch.setattr(queue_observation, "_sleep", sleep)
-    monkeypatch.setattr(_usage_wait.asyncio, "sleep", sleep_async)
     with task_model_wait_scope(task={"id": "root", "_is_direct_chat": True}, drive_root=root,
                                event_queue=None, worker_slot_held=False), ua.physical_attempt_limit(1):
         with pytest.raises(PhysicalDispatchInterrupted) as error:
-            if mode == "async":
-                asyncio.run(ua.execute_physical_attempt_async(request(root), send_async))
-            else:
-                ua.execute_physical_attempt(request(root), send)
-        assert physical_attempt_headroom() == int(expired)
+            ua.execute_physical_attempt(request(root), send)
+        assert physical_attempt_headroom() == 0
 
     [row] = ua.read_usage_records(root)
     capture = error.value.physical_attempt_capture
-    assert error.value.control_reason == "accounting_wait_expired"
+    assert error.value.control_reason == "cancelled"
     assert capture.attempt_id == row["attempt_id"]
-    assert capture.state == row["state"] == ("released" if expired else "unresolved")
-    assert outcome_unknown_on_chain(error.value) == (not expired)
-    assert probes == [row["attempt_id"]] * (1 if expired else 2)
+    assert capture.state == row["state"] == "unresolved"
+    assert outcome_unknown_on_chain(error.value)
+    assert probes == [row["attempt_id"]] * 2
     assert waits == [_usage_wait.ACQUISITION_SLICE_SEC]
-    assert sends == ([] if expired else [True])
+    assert sends == [True]
     projection = ua.usage_breakdown(root)
-    assert projection["physical_calls"] == (0 if expired else 1)
-    assert projection["accounted_usd"] == (0.0 if expired else 0.01)
+    assert projection["physical_calls"] == 1
+    assert projection["accounted_usd"] == 0.01
 
 
 @pytest.mark.parametrize("error", [store.StoreBusy("resource", reason="uninspectable"),

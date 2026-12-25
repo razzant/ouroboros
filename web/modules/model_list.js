@@ -92,6 +92,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
     el.setAttribute('aria-label', 'Models');
     el.id ||= `${id}-list`;
 
+    const availabilityTag = (said) => said?.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
     // One row: the mark, the model and its facts in the pick cell; its Pin in a cell of its own (none for Main's row,
     // a source or a door). A model whose catalog states a price its context pays says it where "paid by key" stood.
     const rowMarkup = (key, said, { tag = '', selected = false, extra = '', facts = '', pin = null, kind = '', name = '', mark = '', edit = false } = {}) => {
@@ -127,11 +128,10 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (shown.has(key)) return;
             shown.add(key);
             picks.set(key, { route });
-            const unavailable = said.available === false ? '<span class="chat-model-row-tag">Unavailable</span>' : '';
             parts.push(rowMarkup(key, said, { selected: here, ...options,
-                extra: unavailable, pin: store.isPinned(route) }));
+                extra: availabilityTag(said), pin: store.isPinned(route) }));
         };
-        const note = (words) => parts.push(`<p class="chat-model-note" role="presentation">${esc(words)}</p>`);
+        const note = (words, literal = false) => parts.push(`<p class="chat-model-note" role="presentation"${literal ? ' data-i18n-authored' : ''}>${esc(words)}</p>`);
         const section = (words, literal = false) => parts.push(`<p class="chat-model-section" role="presentation"${literal ? ' data-i18n-skip' : ''}>${esc(words)}</p>`);
         const listRows = (found) => {
             found.slice(0, LIST_ROWS).forEach((entry) => add(entry.route));
@@ -144,7 +144,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
                 picks.set('main', { main: true, route: mainRoute });
                 const scope = mainFacts?.() || fmt('Follows Main · {model}', { model: said.short });
                 parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',
-                    facts: [scope, planWords(said)].filter(Boolean).join(' · ') }));
+                    facts: [scope, planWords(said)].filter(Boolean).join(' · '), extra: availabilityTag(said) }));
             }
             const ruled = rules?.();
             if (ruled) {
@@ -156,7 +156,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             const leading = lead?.();
             // Its own class: `chat-model-note` is the list's passing word (a read in flight, nothing to offer).
             if (leading) parts.push(`<p class="chat-model-lead" role="presentation" data-i18n-skip>${esc(leading)}</p>`);
-            // A section heads only rows it adds: a pin already shown above (Main's own model) adds none.
+            // A section heads only rows it adds. Main's row above is no model row, so a pin of Main's own model stands here too.
             const pins = store.pins().filter((route) => !shown.has(routeKey(route)));
             if (pins.length) { section(tr('model.section.pinned', 'Pinned')); pins.forEach((route) => add(route)); }
             const recent = recents().filter((route) => !shown.has(routeKey(route)));
@@ -218,7 +218,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (status.failed) note('The model catalog could not be read; earlier suggestions are kept.');
             else if (gaps.length) note(fmt('Could not read every list: {sources}.', { sources: gaps.map(sourceName).join(', ') }));
         }
-        if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem);
+        if (!status.failed && !search.only) for (const problem of index.problems || []) note(problem, true);  // a read's own error text
         // A state read that changes nothing here writes nothing: the list keeps its scroll and its active row. The rows
         // scroll under the field that drives them and are never a Tab stop of their own (Tab leaves for the tier), even
         // where an engine would stop on a scroller whose rows hold none.

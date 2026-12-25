@@ -136,7 +136,12 @@ def test_exclusivity_and_compatible_only_count_named_connections():
     assert exclusive_direct_kind(only) == "anthropic"
     assert exclusive_direct_kind({**only, CONNECTIONS_KEY: only[CONNECTIONS_KEY] + [ROWS[0]]}) == ""
     assert exclusive_direct_kind({"OPENAI_API_KEY": "k"}) == "openai"
-    assert exclusive_direct_kind({"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://legacy/v1"}) == ""
+    legacy = {"OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://legacy/v1"}
+    assert exclusive_direct_kind(legacy) == ""
+    # Switched off, that connection still leaves its key no official one; the address without the key is nobody's access.
+    assert exclusive_direct_kind({**legacy, CONNECTIONS_KEY: [{"kind": "openai-compatible", "name": "default", "enabled": False}]}) == ""
+    assert exclusive_direct_kind({**only, "OPENAI_BASE_URL": "https://forgotten/v1"}) == "anthropic"
+    assert exclusive_direct_kind({"OPENAI_BASE_URL": "https://forgotten/v1"}) == ""
     compat = {CONNECTIONS_KEY: [ROWS[-1]], "OUROBOROS_MODEL": "openai-compatible@ollama::m"}
     assert compatible_only_main_model(compat) == "openai-compatible@ollama::m"
     assert compatible_only_main_model({**compat, "OPENROUTER_API_KEY": "k"}) == ""
@@ -170,6 +175,37 @@ def test_meta_lists_every_connection_as_the_picker_shows_it(monkeypatch):
     assert meta["openai-compatible@ollama"]["configured"] is True
     unset = connections_meta({}, {})
     assert {row["source"] for row in unset} == {"none"} and len(unset) == 10
+
+
+def test_a_launch_token_makes_only_the_built_in_gigachat_serve_and_is_never_shown_as_saved(monkeypatch):
+    """``GIGACHAT_ACCESS_TOKEN`` is no setting: the built-in connection serves on it and Settings says it comes from the
+    environment; a named row without its own auth, and a built-in one switched off, stay as they were."""
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "launch-token")
+    settings = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "corp", "user": "only-a-user"}]}
+    assert configured_connections(settings) == [("gigachat", "")]
+    # Beside a key or a lane on this computer it recruits nobody, and a model that names GigaChat still runs on it.
+    assert configured_connections({**settings, "ANTHROPIC_API_KEY": "k"}) == [("anthropic", "")]
+    assert configured_connections({**settings, "USE_LOCAL_MAIN": True}) == []
+    for beside in ({}, {"ANTHROPIC_API_KEY": "k"}, {"USE_LOCAL_MAIN": True}):
+        target = resolve_target("gigachat::GigaChat-2-Max", {**settings, **beside}, require_configured=True)
+        assert target["api_key"] == ""
+    with pytest.raises(ConnectionUnavailable):
+        resolve_target("gigachat@corp::GigaChat-2-Max", settings)
+
+    def shown(settings):
+        meta = connections_meta(settings, settings)
+        assert "launch-token" not in str(meta)
+        return {row["id"]: (row["enabled"], row["configured"], row["source"]) for row in meta if row["kind"] == "gigachat"}
+
+    assert shown(settings) == {"gigachat": (True, True, "environment"), "gigachat@corp": (True, False, "none")}
+    assert shown({"GIGACHAT_CREDENTIALS": "saved-key"}) == {"gigachat": (True, True, "settings")}
+    off = {CONNECTIONS_KEY: [{"kind": "gigachat", "name": "default", "enabled": False}]}
+    assert configured_connections(off) == [] and shown(off) == {"gigachat": (False, True, "environment")}
+    # The environment's key of a connection this document switched off serves nobody, so the token still does.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert configured_connections({}) == []
+    off = {CONNECTIONS_KEY: [{"kind": "anthropic", "name": "default", "enabled": False}]}
+    assert configured_connections(off) == [("gigachat", "")]
 
 
 def test_references_name_rows_whose_connection_cannot_serve():
@@ -230,6 +266,7 @@ def test_removal_references_read_the_roles_local_box_instead_of_model_text(setti
     ([{"kind": "bedrock", "name": "x"}], "unknown kind"),
     ([{"kind": "minimax", "name": "m", "region": "mars"}], "region must be global_en or cn_zh"),
     ([{"kind": "openrouter", "name": "byok", "provider_routing": "fastest"}], "provider_routing must be"),
+    ([{"kind": "openrouter", "name": "byok", "provider_routing": []}], "provider_routing must be"),
     ([{"kind": "openrouter", "name": "byok", "enabled": "yes"}], "enabled must be"),
 ])
 def test_save_validation_refuses_a_malformed_row(raw, fragment):

@@ -320,7 +320,7 @@ export function feedScale(viewport) {
  * feed. Being at the bottom never stands in for it: later card rows and the
  * owner's own messages can push it above the fold, and a late answer keeping its
  * original time (`out_of_order`) is not at the bottom at all. A named message
- * with no node on the page is not on screen.
+ * with no node on the page is not on screen, nor is one that stands as a line (earlier_words.js).
  *
  * @param {undefined|null|{history_id: string, out_of_order?: boolean}} latest
  * @param {{ delivered: (id: string) => boolean, nodes: (id: string) => Array<Element>,
@@ -331,5 +331,6 @@ export function isAtNewestMessage(latest, { delivered, nodes, viewport, header, 
     if (!latest?.history_id || !delivered(latest.history_id)) return false;
     const band = readBand(viewport, header, composer);
     return band.bottom > band.top
-        && nodes(latest.history_id).some((node) => historyNodeOnScreen(shownBy(node), viewport, band));
+        && nodes(latest.history_id).some((node) => !node.matches?.('.chat-earlier.is-folded')
+            && historyNodeOnScreen(shownBy(node), viewport, band));
 }

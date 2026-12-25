@@ -103,7 +103,22 @@ details.ui-disclosure.own-link > .own-body {
     letter-spacing: 0.06em;
 }
 
-/* ---- A letter at its sender: the relay note with one status line and one next line, no button ------------------ */
+/* ---- A letter at its sender: the relay note with one status line and one next line ----------------------------- */
+/* Each part is a message of its own, so its corner has a message's Reply and Copy, which a note between works keeps for
+   its opened original. The part's last line ends before those two from the first paint of its words: a Reply that comes
+   with the row's save moves nothing. */
+.chat-bubble.chat-relay-note.peer-letter-card > .chat-message-actions { display: flex; }
+/* Let the date wrap rather than squeezing even a short author to one initial in a Project pane. */
+.chat-quote-head[data-letter-part] { flex-wrap: wrap; row-gap: 0; }
+.peer-letter-card:is(.has-copy, .has-reply, [data-pending-row]):not([data-letter-part="letter"]) .peer-letter-text::after,
+.peer-letter-card:is(.has-copy, .has-reply, [data-pending-row]) .peer-letter-state > :last-child::after {
+    content: "";
+    display: inline-block;
+    flex: none;
+    inline-size: calc(2 * var(--space-5) + var(--chat-message-actions-gap));
+    block-size: 1lh;
+    vertical-align: bottom;
+}
 .peer-letter-text { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .peer-letter-status { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--space-2); row-gap: var(--space-1); margin: var(--space-2) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .peer-letter-card .chat-relay-excerpt:has(.peer-letter-read) { flex-wrap: wrap; }

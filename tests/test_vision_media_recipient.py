@@ -137,6 +137,7 @@ def test_a_reply_without_an_original_pins_nothing(tmp_path, monkeypatch):
 @pytest.mark.parametrize(("decision", "recipient"), [
     ("selected", OTHER), ("still choosing", None), ("recipient replaced", None),
     ("owner chose", OTHER), ("router unavailable", GEMINI), ("ordinary choice moved off this computer", None),
+    ("my own choice after theirs", OTHER),
 ])
 def test_a_reply_to_running_rules_work_pins_only_its_confirmed_primary(chat, monkeypatch, decision, recipient):
     from ouroboros import owner_relay, route_choice, route_rules, routing_policy, task_store, work_reply
@@ -162,6 +163,10 @@ def test_a_reply_to_running_rules_work_pins_only_its_confirmed_primary(chat, mon
             lead = {**ordinary, "source": "owner", "model": OTHER}
             return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: lead},
                     "owner_model": {"request_id": "owner1", "action": "set", "receipts": {"owner1": {"ok": True}}}}
+        if decision == "my own choice after theirs":  # Cyber Pro: the work left the ruled model by my decision, no approval stays
+            return {**row, "metadata": {**admitted, route_choice.LEAD_KEY: {**ordinary, "source": "mind", "model": OTHER}},
+                    route_rules.RESULT_KEY: {"status": "selected", "model": GEMINI, "reason": "Fixture decision"},
+                    "owner_model": {"request_id": "own1", "action": "set", "own": True, "receipts": {"own1": {"ok": True}}}}
         if decision == "router unavailable":
             return {**row, route_rules.RESULT_KEY: {"status": "unavailable", "model": GEMINI, "reason": "Fixture"}}
         if decision == "ordinary choice moved off this computer":
@@ -361,28 +366,6 @@ def test_a_vision_call_whose_destination_moved_to_responses_refuses_before_any_b
     assert chat.sent == []
 
 
-# --- chat_async binds an original as chat does ------------------------------------------------------------------------
-
-def test_the_async_send_binds_an_original_and_refuses_a_redirect_as_the_sync_send_does(chat, monkeypatch):
-    import asyncio
-
-    from ouroboros.llm import LLMClient
-
-    _gateway(monkeypatch)
-    content = chat.message(("clip.mp4", MP4), ("dot.png", PNG), turn=_turn(COMPATIBLE))
-    prepared = chat.send(content, model=COMPATIBLE)
-    asyncio.run(LLMClient().chat_async(messages=prepared, model=COMPATIBLE, max_tokens=16))
-    [request] = chat.sent
-    assert originals(json.loads(request.content)) == [MP4] and b"_media_send" not in request.content
-    assert b"image_url" in request.content  # the image goes as it did
-    chat.sent.clear()
-    sent: list = []
-    _keepalive_wire(monkeypatch, _peer(sent, redirect_from="compatible.invalid"))
-    with pytest.raises(Exception):
-        asyncio.run(LLMClient().chat_async(messages=prepared, model=COMPATIBLE, max_tokens=16))
-    assert [request.url.host for request in sent] == ["compatible.invalid"]
-
-
 # --- The account a direct OpenAI client sends as, and a transport that cannot refuse a redirect (Astra, 2026-12-11) ---
 
 @pytest.mark.parametrize("change", ["none", "organization", "project"])
@@ -414,7 +397,7 @@ def test_a_direct_openai_original_goes_only_to_the_organization_and_project_it_w
 
 
 def _sdk_without_redirect_refusal(monkeypatch):
-    """An openai SDK without the Default client classes: every SDK send takes the SDK's own client, recorded at the
+    """An openai SDK without the Default client class: every SDK send takes the SDK's own client, recorded at the
     connection layer (never a network)."""
     from ouroboros import net_transport
     from tests._openrouter_wire import _socket_wire
@@ -429,20 +412,13 @@ def _sdk_without_redirect_refusal(monkeypatch):
 _UNBOUND = "cannot build a client that refuses redirects"
 
 
-@pytest.mark.parametrize("send", ["sync", "async"])
-def test_without_a_redirect_free_client_main_asks_its_question_and_says_why_the_original_stayed(chat, monkeypatch,
-                                                                                               send):
-    import asyncio
-
+def test_without_a_redirect_free_client_main_asks_its_question_and_says_why_the_original_stayed(chat, monkeypatch):
     from ouroboros.llm import LLMClient
 
     _gateway(monkeypatch)
     sent = _sdk_without_redirect_refusal(monkeypatch)
     prepared = chat.send(chat.message(("clip.mp4", MP4), ("dot.png", PNG), turn=_turn(COMPATIBLE)), model=COMPATIBLE)
-    if send == "sync":
-        LLMClient().chat(messages=prepared, model=COMPATIBLE, max_tokens=16)
-    else:
-        asyncio.run(LLMClient().chat_async(messages=prepared, model=COMPATIBLE, max_tokens=16))
+    LLMClient().chat(messages=prepared, model=COMPATIBLE, max_tokens=16)
     [request] = sent  # the route's ordinary client carries the text
     body = json.loads(request.content)
     assert originals(body) == [] and "When does the tone start?" in request.content.decode()
@@ -473,27 +449,22 @@ def test_an_original_that_reaches_a_transport_without_redirect_refusal_is_not_se
     assert llm_routing._remote_http_client(target)[0] is None  # control: without an original the old fallback stands
     with pytest.raises(ProviderNotDispatched, match="carries an attached original"):
         llm_routing._remote_http_client({**target, INLINE_ORIGINAL_TARGET_KEY: True})
-    with pytest.raises(ProviderNotDispatched):
-        llm_routing._remote_http_client({**target, INLINE_ORIGINAL_TARGET_KEY: True}, async_client=True)
 
 
 # --- Where the client is built, and a wire read only at dispatch: one send, one history (integration, 2026-12-11) ---
 
 def _held_only_by_ordinary_clients(monkeypatch):
-    """An SDK that has the Default client classes whose constructor still refuses the redirect-free form: only the
+    """An SDK that has the Default client class whose constructor still refuses the redirect-free form: only the
     route's ordinary client builds (recorded by the ``chat`` fixture's in-memory receiver, never a network)."""
     from ouroboros import net_transport
 
     built = net_transport.sdk_http_client
     monkeypatch.setattr(net_transport, "redirect_free_sdk_client", lambda: True)
-    monkeypatch.setattr(net_transport, "sdk_http_client", lambda target, async_client=False, *, follow_redirects=True: (
-        built(target, async_client, follow_redirects=True) if follow_redirects else None))
+    monkeypatch.setattr(net_transport, "sdk_http_client", lambda target, *, follow_redirects=True: (
+        built(target, follow_redirects=True) if follow_redirects else None))
 
 
-@pytest.mark.parametrize("send", ["sync", "async"])
-def test_a_redirect_free_client_that_cannot_be_built_still_sends_main_its_question_once(chat, monkeypatch, send):
-    import asyncio
-
+def test_a_redirect_free_client_that_cannot_be_built_still_sends_main_its_question_once(chat, monkeypatch):
     from ouroboros.llm import LLMClient
     from ouroboros.loop_llm_call import _prepare_main_messages
     from ouroboros.tools import vision_media
@@ -507,10 +478,7 @@ def test_a_redirect_free_client_that_cannot_be_built_still_sends_main_its_questi
                                       event_queue=None, use_local=False, model_account_override=None)
     assert len(_media_parts({"messages": prepared})) == 2  # bound as bytes: the class exists
     llm = LLMClient()
-    if send == "sync":
-        llm.chat(messages=prepared, model=COMPATIBLE, max_tokens=16)
-    else:
-        asyncio.run(llm.chat_async(messages=prepared, model=COMPATIBLE, max_tokens=16))
+    llm.chat(messages=prepared, model=COMPATIBLE, max_tokens=16)
     [request] = chat.sent  # one send, on the route's ordinary client
     text = request.content.decode()
     assert originals(json.loads(request.content)) == [] and "When does the tone start?" in text
@@ -598,11 +566,8 @@ def test_with_nothing_added_by_its_environment_an_original_goes_as_the_routes_ow
     assert not {"openai-organization", "openai-project", "x-fixture-tenant"} & set(request.headers.keys())
 
 
-@pytest.mark.parametrize("send", ["sync", "async"])
 def test_main_asks_its_question_without_the_original_when_the_sdk_environment_may_name_another_account(
-        chat, monkeypatch, send):
-    import asyncio
-
+        chat, monkeypatch):
     from ouroboros.llm import LLMClient
 
     _gateway(monkeypatch)
@@ -610,10 +575,7 @@ def test_main_asks_its_question_without_the_original_when_the_sdk_environment_ma
     for name, value in _SDK_ADDS.items():
         monkeypatch.setenv(name, value)
     llm = LLMClient()
-    if send == "sync":
-        llm.chat(messages=prepared, model=COMPATIBLE, max_tokens=16)
-    else:
-        asyncio.run(llm.chat_async(messages=prepared, model=COMPATIBLE, max_tokens=16))
+    llm.chat(messages=prepared, model=COMPATIBLE, max_tokens=16)
     [request] = chat.sent  # one send: the original became a note before it
     text = request.content.decode()
     assert originals(json.loads(request.content)) == [] and "When does the tone start?" in text and "image_url" in text

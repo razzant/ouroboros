@@ -48,7 +48,7 @@ export class ElementStub {
         this.dataset = {};
         const styleValues = new Map();
         this.style = { setProperty: (name, value) => styleValues.set(name, String(value)),
-            getPropertyValue: (name) => styleValues.get(name) || '' };
+            removeProperty: (name) => styleValues.delete(name), getPropertyValue: (name) => styleValues.get(name) || '' };
         this.attributes = new Map();
         this.children = [];
         this.listeners = new Map();
@@ -119,7 +119,7 @@ export class ElementStub {
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
     toggleAttribute(name, force = !this.hasAttribute(name)) { if (force) this.setAttribute(name, ''); else this.removeAttribute(name); return Boolean(force); }
-    scrollBy(x, y) { this.scrollTop += (typeof x === 'object' ? x?.top : y) || 0; }
+    scrollTo({ top }) { this.scrollTop = top; }
     appendChild(node) { return this.insertBefore(node, null); }
     // As in a browser, each string becomes one text node, mounted in the given order.
     append(...nodes) { nodes.forEach((node) => this.appendChild(typeof node === 'string' ? new TextStub(node) : node)); }
@@ -200,12 +200,14 @@ export class ElementStub {
         return this.parentElement?.closest?.(selector) || null;
     }
     // Every box is drawn the same (20 px high, the feed's too, for its 400 px client height) at any scroll, but the rows of
-    // a feed laid out (layOut): a scroll since moves them by as much, in its drawn px.
+    // a feed laid out (layOut): a scroll since moves them by as much, in its drawn px, and a take-back drawn (style.css
+    // `--feed-owed`) the other way.
     getBoundingClientRect() {
         const rect = { top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20 };
         const laid = this.ownerDocument?.laidOut;
         if (!laid || laid.feed === this || !laid.feed.contains(this)) return rect;
-        const shift = (laid.feed.scrollTop - laid.top) * rect.height / laid.feed.clientHeight;
+        const drawn = parseFloat(laid.feed.style.getPropertyValue('--feed-owed')) || 0;
+        const shift = (laid.feed.scrollTop - laid.top - drawn) * rect.height / laid.feed.clientHeight;
         return { ...rect, top: rect.top - shift, bottom: rect.bottom - shift };
     }
     getClientRects() { return [this.getBoundingClientRect()]; }
@@ -303,11 +305,13 @@ function includeTimelineText(document) {
             ? name.slice(5).replace(/-([a-z])/g, (_all, char) => char.toUpperCase()) : '';
         node.setAttribute = (name, value) => {
             ElementStub.prototype.setAttribute.call(node, name, value);
+            if (name === 'class') node.className = value;
             const key = dataKey(name);
             if (key) node.dataset[key] = String(value);
         };
         node.removeAttribute = (name) => {
             ElementStub.prototype.removeAttribute.call(node, name);
+            if (name === 'class') node.className = '';
             const key = dataKey(name);
             if (key) delete node.dataset[key];
         };
@@ -315,6 +319,7 @@ function includeTimelineText(document) {
             node.setAttribute(`data-${key.replace(/[A-Z]/g, char => `-${char.toLowerCase()}`)}`, value);
         }
         for (const [key, value] of source.attrs) node.setAttribute(key, value);
+        node.setAttribute('class', source.className);
         node.matches = selector => source.matches(selector);
         node.closest = selector => node.matches(selector) ? node : node.parentNode?.closest?.(selector);
         node.attributes[Symbol.iterator] = function* () { for (const [name, value] of this.entries()) yield { name, value }; };

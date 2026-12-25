@@ -1,12 +1,15 @@
 // Share's seams (message_share.js, message_actions.js, chat_media.js): it applies only to a row whose host recorded its
-// words, its room's hold closes what it opened (closeTransient, release, destroy), the bot route is asked for exactly
-// the shown words, and Telegram's chat picker is offered only to a client that has it.
+// words, its room's hold closes what it opened (closeTransient, release, destroy), its open window is one layer over the
+// chat, the bot route is asked for exactly the shown words, and Telegram's chat picker is offered only to a client that
+// has it.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatMedia } from '../modules/chat_media.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { createMessageActions, messageRow, recordAnswerWords } from '../modules/message_actions.js';
 import { PREPARE_SHARE_ROUTE, SHARE, prepareTelegramShare, registerMessageShare, telegramShareAvailable } from '../modules/message_share.js';
+import { domDouble } from './dom_double.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 function bubble(role, address = 'row:1@2026-11-09T10:00:00Z#aaaaaaaaaaaa') {
     const classes = new Set(['chat-bubble', role]);
@@ -59,6 +62,33 @@ test('the room closes what a row opened over it: covered, the row released, or t
     media.holdTransient(row, () => closed.push('destroyed'));
     media.destroy();
     assert.deepEqual(closed, ['covered', 'released', 'destroyed']);
+});
+
+test('Share is one layer over the chat: Back closes it to the button it was pressed on, and no way out leaves a layer', (t) => {
+    const layers = shellStack(t);
+    const { doc, el } = domDouble({ parseHtml: true });
+    const button = el('button');
+    const node = el('div', { className: 'chat-bubble' }, button);
+    doc.body.append(node);
+    let cover = null;  // the room closes what its row opened
+    const row = { card: { id: 'card-1', revision: 1, words: '', node },
+        holdTransient: (close) => { cover = close; return () => { cover = null; }; } };
+    const share = registerMessageShare({ registry: createMessageActions(), win: doc.defaultView, doc, readCard: () => new Promise(() => {}) });
+    const dialog = () => doc.body.querySelector('.message-share');
+    const open = () => {
+        assert.equal(share.open(row, { anchor: button }), true);
+        assert.deepEqual([layers.size(), layers.get(layers.top())?.el === dialog()], [1, true]);
+    };
+    open();
+    open();  // pressed on another message, it takes the first one's place, and its layer's
+    layers.back('host-back');
+    assert.deepEqual([dialog(), layers.size(), doc.activeElement === button], [null, 0, true]);
+    for (const leave of [() => dialog().querySelector('[data-share-action="close"]').click(), () => dialog().click(),
+        () => dialog().emit('keydown', { key: 'Escape' }), () => cover(), () => doc.defaultView.emit('ouro:panic'), share]) {
+        open();
+        leave();
+        assert.deepEqual([dialog(), layers.size()], [null, 0]);
+    }
 });
 
 test('the bot is asked for exactly the shown words, and its sentence is the failure', async () => {

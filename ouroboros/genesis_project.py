@@ -46,6 +46,7 @@ def provision_genesis_project(
         project_allocation_occupied, project_allocation_root, require_mapped_project_directory,
         require_project_allocation,
     )
+    from ouroboros.project_volume import registered_project_children
 
     geometry = {"system_repo_dir": repo_dir, "drive_root": sw._data_dir(data_dir)}
     root = project_allocation_root(projects_root)
@@ -55,6 +56,7 @@ def provision_genesis_project(
     # Occupied names include dangling links. Skip them without resolving their targets,
     # then claim a checked address exclusively so a concurrent claimant still wins.
     backend_root = work_domain.container_path(root) if work_domain.is_work(root) else ""
+    registered = registered_project_children(root, drive_root=geometry["drive_root"], mapped=bool(backend_root))
     _suffix = 0
     while True:
         proj = root / (f"{safe_task}_{_suffix}" if _suffix else safe_task)
@@ -62,7 +64,7 @@ def provision_genesis_project(
             from ouroboros.launch_roots import WorkRootUnavailable
 
             raise WorkRootUnavailable("The new project folder must stay inside Folder for new projects in the execution domain.")
-        if project_allocation_occupied(proj, mapped=bool(backend_root)):
+        if registered(proj.name) or project_allocation_occupied(proj, mapped=bool(backend_root)):
             _suffix += 1
             continue
         require_project_allocation(proj, **geometry)
@@ -120,14 +122,17 @@ def provision_genesis_project(
 
 
 def genesis_head(path: str) -> str:
-    """The standalone checkout's HEAD in its own domain. Unconfirmed execution raises."""
+    """The standalone checkout's HEAD in its own domain, "" when it is not there. Unconfirmed execution raises."""
     from ouroboros import work_domain
 
     target = Path(path)
     if work_domain.managed():
         target = work_domain.project_path(work_domain.settle(path))
         work_domain.project_git_address(target)
-        if not stat.S_ISDIR(work_domain.lstat(target / ".git", pinned=True).st_mode):
+        try:
+            if not stat.S_ISDIR(work_domain.lstat(target / ".git", pinned=True).st_mode):
+                return ""
+        except (FileNotFoundError, NotADirectoryError):
             return ""
     elif not target.is_dir():
         return ""

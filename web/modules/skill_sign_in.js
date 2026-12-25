@@ -6,19 +6,18 @@
 // verifier; a client secret typed here is sent once and never shown back. Fixed words go through `tr`; the skill's own
 // words (its service label, permission labels and notes) and account names are shown as written (data-i18n-authored).
 import { fetchJson, jsonPost } from './api_client.js';
-import { stripExternalLinkDecoration, tr, translateNow } from './i18n.js';
+import { fmt, stripExternalLinkDecoration, tr, translateNow, tx } from './i18n.js';
 import { bindMenu } from './ui_interactions.js';
 import { EXTERNAL_LINK_MARK, SHELL_ICONS } from './page_icons.js';
 import { escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 import { copyTextToClipboard, openExternalViaHostBridge, revealNewRow } from './ui_helpers.js';
 import { safeExternalUrl } from './utils.js';
-import { buttonHtml, relativeAge, shortDate, statusHtml, trayHtml } from './skill_presentation.js';
+import { authored, buttonHtml, relativeAge, shortDate, statusHtml, trayHtml } from './skill_presentation.js';
 
 export const SIGN_IN_STATUS_EVENT = 'ouro:sign-in-status';
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const ENDED = new Set(['refresh_rejected', 'token_rejected', 'expired']);  // the provider no longer honours the grant
 const list = (value) => (Array.isArray(value) ? value : []);
-const authored = (text) => `<span data-i18n-authored>${escapeHtml(text)}</span>`;
 const providerOf = (service) => String(service?.label || service?.service || '');
 const nameOf = (account) => String(account?.label || account?.subject || account?.key || '');
 const servicesOf = (status, skill) => list(status?.services).filter((row) => row?.skill === skill);
@@ -48,13 +47,13 @@ const choicesKey = (service) => JSON.stringify([bindingKey(service), list(servic
     optionalChoices(service).map((row) => [row.scope, row.label, row.default]),
     signInClients(service).map((row) => [row.id, row.label, row.source, row.return, row.client_id_tail, row.registration]).sort()]);
 
-/** A fixed sentence by its code with its `{name}` values filled: plain text, or HTML that keeps each value as written. */
+/** A fixed sentence by its code with its `{name}` values filled: plain text, or HTML that keeps each value as written. `fmt`
+ *  fills it, so the page's translator knows the sentence, and in HTML the words around a value, as already said. */
 function words(code, english, values = {}, asHtml = false) {
-    return String(tr(`skills.sign_in.${code}`, english)).split(/(\{\w+\})/).map((part) => {
-        const key = /^\{(\w+)\}$/.exec(part)?.[1];
-        if (key && key in values) return asHtml ? authored(values[key]) : String(values[key]);
-        return asHtml ? escapeHtml(part) : part;
-    }).join('');
+    const key = `code:skills.sign_in.${code}`;
+    if (!asHtml) return fmt(key, values, english);
+    const places = Object.fromEntries(Object.keys(values).map((name) => [name, `<${name}>`]));
+    return fmt(key, places, english).split(/(<\w+>)/).map((part, at) => (at % 2 ? authored(values[part.slice(1, -1)]) : escapeHtml(part))).join('');
 }
 const html = (code, english, values) => words(code, english, values, true);
 /** A step with no usable provider answer: nothing to rely on, so one status read by its attempt, and its one-time code is never sent again. */
@@ -102,7 +101,7 @@ async function step(body) {
 
 /** One account in the owner's words: its status (HTML) and tone, and while it needs the owner its sentence and note. */
 export function accountState(service, account) {
-    const values = { provider: providerOf(service), account: nameOf(account), skill: service.skill, date: shortDate(account?.since) };
+    const values = { provider: providerOf(service), account: nameOf(account), skill: service.skill, date: tx(shortDate(account?.since)) };
     const more = { tone: 'warn', needs: true, status: html('status_more', 'Needs more access') };
     if (list(account?.missing_required).length && (account.reason === 'insufficient_scope'
             || (account.state === 'signed_in' && account.via !== 'handover'))) {
@@ -249,7 +248,7 @@ export function returnNoteHtml(service, client, pageHost, hasClients = true) {
 const returnsHtml = (client) => client?.return === 'unknown' ? html('return_unknown', 'return address unknown')
     : (String(client?.return || 'loopback').startsWith('exact:')
         ? html('returns_to', 'returns to {address}', { address: String(client.return).slice(6) }) : html('returns_here', 'returns to this computer'));
-const clientLine = (client) => `${authored(client.label || client.id)} · …${escapeHtml(client.client_id_tail || '')} · ${returnsHtml(client)}`;
+const clientLine = (client) => `${authored(client.label || client.id)} · …${authored(client.client_id_tail || '')} · ${returnsHtml(client)}`;
 
 function clientSource(client) {
     const source = String(client?.source || '');
@@ -273,7 +272,7 @@ export function signInRowsHtml(service, { results = new Map(), confirm = null } 
     const note = service.admission ? `<p class="settings-card-note" data-sign-in-admission>${admissionWords(service, undefined, true)}</p>` : '';
     return note + list(service.accounts).map((account) => {
         const view = accountState(service, account);
-        const since = account.state === 'signed_in' && account.since ? html('since', 'signed in {date}', { date: shortDate(account.since) }) : '';
+        const since = account.state === 'signed_in' && account.since ? html('since', 'signed in {date}', { date: tx(shortDate(account.since)) }) : '';
         const knownGrant = account.state === 'signed_in' || account.reason === 'insufficient_scope';
         const allowed = !knownGrant || !Array.isArray(account.scope) ? '' : account.scope.length
             ? html('allowed', 'Allowed: {scopes}', { scopes: scopeText(service, account.scope) })
@@ -380,7 +379,7 @@ export function clientFormHtml(service, form = {}, returnAddress = '') {
     const source = clientSource(form);
     const credentials = form.id && form.source && form.source !== 'owner'
         ? `<p class="ui-field-help">${html('other_credentials', 'Add a separate client to use a different client ID or secret.')}</p>`
-        : field(html('client_id', 'Client ID'), input('client_id', 'text', '', form.id ? ` placeholder="…${escapeHtml(form.tail || '')}"` : ''),
+        : field(html('client_id', 'Client ID'), input('client_id', 'text', '', form.id ? ` placeholder="…${escapeHtml(form.tail || '')}" data-i18n-skip-attrs` : ''),
             form.id ? html('client_id_kept', 'Blank keeps the saved client ID.') : '')
             + field(html('client_secret', 'Client secret (optional)'), input('client_secret', 'password'),
                 form.secret_set ? html('secret_kept', 'Blank keeps the saved secret.') : '');

@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 from ouroboros import store, store_hot_facts, task_store
 from ouroboros.gateway import tasks
 from ouroboros.task_results import write_task_result
+from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests._store_shared import seed_result
 
 
@@ -194,6 +195,70 @@ def test_legacy_selection_is_read_only_then_maintenance_and_old_writer_rederive(
         assert txn.row("task-00", "list_stable") == 0
 
 
+def test_ended_children_do_not_make_every_filtered_list_read_their_bodies(tmp_path, monkeypatch):
+    """Every ended child names the drive it worked in. Held uncertain for that, all of them were read whole by any list
+    with a status: 23,000 rows and 11 GB for "what is running", and the server grew to 67 GB."""
+    from ouroboros import maintenance
+
+    root, drives = tmp_path / "root", tmp_path / "drives"
+    for index in range(20):
+        tid, drive = f"child-{index:02}", drives / f"child-{index:02}"
+        row = {"status": "completed", "ts": f"2026-01-{index + 1:02}", "result": "host's answer", "task_attempt": 1}
+        seed_result(drive, tid, {**row, "status": "failed", "ts": "2026-02-01"})  # what a drive says later moves nothing
+        seed_result(root, tid, {**row, "child_drive_root": str(drive)})
+    seed_result(root, "live", {"status": "running", "ts": "2026-01-01"})
+    seed_result(root, "saving", {"status": "completed", "ts": "2026-01-01", "artifact_status": "pending",
+                                 "workspace_root": str(tmp_path / "workspace"), "child_drive_root": str(drives / "child-00")})
+
+    def reads_of(client, reads, query):
+        reads.clear()
+        rows = client.get(f"/api/tasks?{query}").json()["tasks"]
+        return [(row["task_id"], row["status"]) for row in rows], {tid for tid, _size in reads}
+
+    def expect_only_the_page():
+        with client_for(root) as client, observed_bodies(root, monkeypatch) as reads:
+            rows, read = reads_of(client, reads, "status=running&limit=0")
+            assert sorted(rows) == [("live", "running"), ("saving", "running")] and read == {"live", "saving"}
+            rows, read = reads_of(client, reads, "status=completed&limit=2")
+            assert rows == [("child-19", "completed"), ("child-18", "completed")]
+            assert read == {"child-19", "child-18", "live", "saving"}
+            assert client.get("/api/tasks/child-19").json()["status"] == "completed", "the task's own page says the same"
+
+    expect_only_the_page()
+    # A store an earlier rule wrote: one pass of the maintenance child settles it, and rests.
+    with store.open_store(root, write=True) as txn:
+        txn.conn.execute("UPDATE tasks SET list_stable=0")
+    before = task_store.inventory(root)
+    monkeypatch.setattr(task_store, "_PAGE", 4)
+    with client_for(root) as client:  # until then a list still reads them all, four in memory at a time
+        assert [row["task_id"] for row in client.get("/api/tasks?status=completed&limit=6").json()["tasks"]] == [
+            f"child-{index}" for index in range(19, 13, -1)]
+        assert len(client.get("/api/tasks?status=completed&limit=0").json()["tasks"]) == 20
+    assert "list_order" in maintenance.due(root)
+    looks = iter([False])
+    monkeypatch.setattr(task_store, "_PAGE", 32)  # the pass takes a quarter: eight rows, "saving" among the first
+    assert task_store.settle_list_order(root, lambda: next(looks, True)) == {"state": "pending", "items": 7}
+    assert maintenance.run_job(root, "list_order") == {"state": "done", "items": 13}
+    assert task_store.inventory(root) == before and "list_order" not in maintenance.due(root)
+    expect_only_the_page()
+
+
+@pytest.mark.parametrize("attempt", [1, 2], ids=["the same attempt", "another attempt"])
+def test_a_drive_does_not_reopen_an_ended_row_for_a_workspace_only_it_names(tmp_path, attempt):
+    """The list answers from the row, the task's page from the row and its drive: they say the same."""
+    root, drive = tmp_path / "root", tmp_path / "drive"
+    row = {"status": "completed", "ts": "2026-01-01", "result": "answer", "task_attempt": 1}
+    place = {"workspace_root": str(tmp_path / "workspace"), "artifact_status": "pending"}
+    seed_result(drive, "child", {**row, "task_attempt": attempt, **place, "metadata": place})
+    seed_result(root, "child", {**row, "child_drive_root": str(drive)})
+    with store.open_store(root, write=False) as txn:
+        assert txn.row("child", "list_stable") == 1
+    with client_for(root) as client:
+        assert client.get("/api/tasks/child").json()["status"] == "completed"
+        assert [r["task_id"] for r in client.get("/api/tasks?status=completed&limit=5").json()["tasks"]] == ["child"]
+        assert client.get("/api/tasks?status=running&limit=5").json()["tasks"] == []
+
+
 def test_queue_only_and_unfiltered_keep_bounded_paths(tmp_path, monkeypatch):
     for index in range(20):
         seed_result(tmp_path, str(index), {"status": "completed", "ts": f"2026-01-{index + 1:02}"})
@@ -263,3 +328,61 @@ def test_a_list_row_drops_the_schedule_text_copy_and_leaves_the_document_whole(t
         assert response.status_code == 200, response.text
         detail = response.json()
     assert detail["governing_schedule_text"] == detail["metadata"]["governing_schedule_text"] == text
+
+
+def test_a_letter_reply_is_shallow_in_the_task_list_and_whole_in_the_record_and_detail(
+        tmp_path, monkeypatch, healthy_main):
+    """The task list keeps a shallow reference; the turn and its session child keep all words in detail."""
+    from ouroboros import peer_letter_reply as peer
+    from ouroboros.chat_references import ingress_reply, stored_reply
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.reply_source import captured_selection
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools import control
+    from ouroboros.utils import utc_now_iso
+    from tests._helper_owner_words_shared import _root, _schedule, _session_row, _settings
+    from tests._peer_letter_reply import _row, _selection
+    from tests._shared import saved_settings, write_queue_document
+
+    TAIL = "synthetic-letter-tail"
+    WORDS = "Synthetic answer, first line.\n" + "More synthetic words.\n" * 200 + TAIL
+    card = _row(tmp_path, state="done", reply="given", answer=WORDS)
+    delivered = ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1)
+    assert peer.captured(delivered)["words"] == WORDS
+    # The turn that answers it keeps the accepted reference in its metadata.
+    seed_result(tmp_path, "reply-turn", {"status": "completed", "ts": "2026-12-21T10:12:00+00:00",
+                                         "metadata": {"reply_reference": delivered}})
+    # A session child of work holding that Reply, as a real schedule records it and as its start copies it on.
+    owner = {"chat_id": 1, "direction": "in", "source": "web", "ts": "2026-12-21T10:12:00+00:00",
+             "text": "Check that.", "client_message_id": "reply-answer", "reply_to": stored_reply(delivered)}
+    owner["_owner_reply_target"] = captured_selection(tmp_path, owner, delivered)
+    ctx = _root(tmp_path, metadata={}, owner_said=False)
+    ctx._held_owner_messages = {owner_row_address(owner): owner}
+    # A session child also needs what ``root_context`` gives its parent: an active route and saved settings.
+    ctx.active_model, ctx.active_effort, ctx.active_use_local = "openai::parent", "xhigh", False
+    settings = _settings(_session_row())
+    monkeypatch.setattr(control, "load_settings", lambda: settings)
+    saved_settings(monkeypatch, tmp_path, **settings)
+    monkeypatch.setenv("OUROBOROS_MAX_SUBAGENT_DEPTH", "4")
+    event, stored, payload = _schedule(ctx, subagent_id="session-builder")
+    child, views = event["task_id"], stored["work_order_reply_views"]
+    [(address, view)] = views.items()
+    assert address == delivered["address"] and view[peer.CAPTURE]["words"] == WORDS
+    seed_result(tmp_path, child, {**stored, "metadata": payload["metadata"]})
+    write_queue_document(tmp_path / "state/queue_snapshot.json", {
+        "ts": utc_now_iso(), "pending": [{"id": child, "task": payload}], "running": []})
+
+    with client_for(tmp_path) as client:
+        listed = client.get("/api/tasks")
+        turn = client.get("/api/tasks/reply-turn").json()
+        detail = client.get(f"/api/tasks/{child}").json()
+
+    assert listed.status_code == 200 and TAIL not in listed.text
+    rows = {row["task_id"]: row for row in listed.json()["tasks"]}
+    assert rows["reply-turn"]["metadata"]["reply_reference"] == stored_reply(delivered)
+    assert rows[child]["work_order_reply_views"] == {address: stored_reply(view)}
+    assert rows[child]["metadata"]["work_order_reply_views"] == {address: stored_reply(view)}
+    assert [row["id"] for row in listed.json()["queue"]["pending"]] == [child]
+    assert turn["metadata"]["reply_reference"] == delivered
+    assert load_task_result(tmp_path, "reply-turn")["metadata"]["reply_reference"] == delivered
+    assert detail["work_order_reply_views"] == detail["metadata"]["work_order_reply_views"] == views

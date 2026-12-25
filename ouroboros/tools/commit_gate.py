@@ -214,7 +214,7 @@ def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY
     from ouroboros.reviewer_slot_config import commit_triad_delivery
     from ouroboros.tools.review_admission import seat_brief_material, seat_vectors
-    from ouroboros.tools.review_helpers import CRITICAL_FINDING_CALIBRATION, REVIEW_PREAMBLE
+    from ouroboros.tools.review_helpers import REVIEW_PREAMBLE
     from ouroboros.tools.scope_required_sources import SCOPE_REQUIRED_SOURCES_POLICY
     from ouroboros.triad_review import REVIEW_JSON_ARRAY_CONTRACT, REVIEW_TWO_PART_OBJECT_CONTRACT
 
@@ -275,7 +275,7 @@ def commit_review_contract_material(own: Sequence[str] = (), *, packet: Optional
     # loses the coupling question is a different review.
     parts = {str(slot_id or ""): list(seat_parts) for slot_id, seat_parts in zip(row_plan["slot_ids"], row_plan["parts"])}
     return {"rows": rows, "parts": parts, "enforcement": RECORDED_REVIEW_AUTHORITY,
-            "prompt_contract": [REVIEW_PREAMBLE, CRITICAL_FINDING_CALIBRATION, REVIEW_JSON_ARRAY_CONTRACT,
+            "prompt_contract": [REVIEW_PREAMBLE, REVIEW_JSON_ARRAY_CONTRACT,
                                 REVIEW_TWO_PART_OBJECT_CONTRACT, SCOPE_REQUIRED_SOURCES_POLICY],
             "brief": seat_brief_material(row_plan, layer=layer, surface=surface, shape=shape, own=own, packet=packet,
                                          retrieving=retrieving, packet_frames=packet_frames)}
@@ -1020,7 +1020,7 @@ def bind_commit_wake(ctx: ToolContext, wake_on: Any, panel: Any) -> None:
         bind_panel(ctx, panel)
 
 
-_AUTHOR_CHOICE = ("When revising, weigh the cost of guarantees you added against the goal. Test options are per call: "
+_AUTHOR_CHOICE = ("When revising, weigh the cost of guarantees you added against the goal. Omitted paths commit the reviewed paths alone; to land another file too, name every path in paths. Test options are per call: "
                   "on author continuation, omitting skip_tests keeps normal pre- and post-commit tests in scope. See "
                   "tests_exhibit.author_request for original choices. test_reason_at points into the review record. ")
 COMMIT_SEAT_CHOICE = ("To continue a reviewer in continuable_seats, pass review_reference and continue_seats to the same "

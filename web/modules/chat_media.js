@@ -3,10 +3,11 @@ import { tr, fmt, tx } from './i18n.js';
 import { hostRowDisplayText } from './host_notice_text.js';
 import { AWAY_ICON, SHELL_ICONS, fileIcon, fluentIcon } from './page_icons.js';
 import { disposeNotices, showToast } from './toast.js';
-import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, normalizeTone, openViaHostBridge, openWithNotice, shellBridgeApi } from './ui_helpers.js';
+import { copyTextToClipboard, downloadBlobViaHostBridge, downloadViaHostBridge, normalizeTone, openViaHostBridge, openWithNotice, saySaved, shellBridgeApi } from './ui_helpers.js';
 import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { historyNodeIsHeld, stampHistoryNode } from './chat_history_replay.js';
 import { createMediaRows, mediaAddress, mediaPending, stampMediaFacts } from './chat_media_rows.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
@@ -17,6 +18,7 @@ import { artifactNameText } from './result_files.js';
 import { takeFileDrops } from './window_file_drop.js';
 import { authorOf, DEFAULT_AUTHOR } from './chat_reply_quote.js';
 import { writeLeadingText, writeTextInPlace } from './selection_lifecycle.js';
+import { mcpServerPath, mcpServerPlace } from './mcp_recovery.js';
 
 // Player controls draw the set's Regular action glyphs; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
@@ -156,6 +158,8 @@ export function linksMessageHtml(msg) {
         const label = String(item?.label || '').trim().slice(0, 120);
         const place = signInPlace(item?.place);  // a place inside Ouroboros: the skill's sign-in, never an address
         if (label && !url && place) return `<a class="chat-link-button" href="#skills" data-sign-in-place="${escapeHtmlAttr(place.skill)}" data-sign-in-service="${escapeHtmlAttr(place.service)}">${escapeHtml(label)}</a>`;
+        const server = mcpServerPlace(item?.place);  // an MCP server's page: its state and its first step
+        if (label && !url && server) return `<a class="chat-link-button" href="#skills" data-mcp-server-place="${escapeHtmlAttr(server)}">${escapeHtml(label)}</a>`;
         return url && label
             ? `<a class="chat-link-button" href="${escapeHtmlAttr(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}<span aria-hidden="true">${AWAY_ICON}</span></a>`
             : '';
@@ -313,7 +317,7 @@ export function createChatMedia({
     const fileGroups = new Map();
     const photoMenus = new Map(); // exact opener tile -> portalled menu binding, only while open
     let fileDialog = null;
-    let dialogOpening = null;  // {file} of the file dialog as it stands; every opening is its own
+    let dialogOpening = null;  // {file, leave} of the file dialog as it stands; every opening is its own
     let dialogOwner = null;  // the card's item (buildGallery may move it to an earlier group): releasing it or its holder closes the dialog
     // An overlay a row's action opened over the room (Share's sheet): it closes with the room's reader (closeTransient),
     // with its row (release) and with the room (reset, destroy).
@@ -481,9 +485,9 @@ export function createChatMedia({
             const bytes = Uint8Array.from(atob(source.base64), (char) => char.charCodeAt(0));
             return new Blob([bytes], { type: mime });
         }
-        if (!source.durable) throw new Error('File data is unavailable');
+        if (!source.durable) throw new Error(tx('File data is unavailable'));
         const response = await apiFetch(source.durable);
-        if (!response.ok) throw new Error(`Download failed (${response.status})`);
+        if (!response.ok) throw new Error(tx(`Download failed (${response.status})`));
         return response.blob();
     }
 
@@ -503,8 +507,8 @@ export function createChatMedia({
 
     async function downloadSource(source, filename, mime, notify = showToast) {
         if (source.durable) {
-            await downloadViaHostBridge(source.bridge || source.durable, filename,
-                { browserUrl: source.durable, streaming: true, toast: notify });
+            saySaved(await downloadViaHostBridge(source.bridge || source.durable, filename,
+                { browserUrl: source.durable, streaming: true, toast: notify }), filename, notify);
             return true;
         }
         const blob = await sourceBlob(source, mime);
@@ -520,10 +524,10 @@ export function createChatMedia({
             // is read and dismissed where asked, not a page notice held behind the inert dialog. Nothing saved or retried.
             if (result.unavailable) { notify(result.error, 'error'); return false; }
             if (!result.ok) throw new Error(result.error || 'save failed');
-            notify(`Saved to Downloads: ${result.filename}`, 'ok');
+            notify(fmt('Saved to Downloads: {name}', { name: result.filename }), 'ok');
             return true;
         } catch (error) {
-            notify(`Could not save file: ${error?.message || error}`, 'error');
+            notify(fmt('Could not save file: {reason}', { reason: error?.message || error }), 'error');
             return false;
         }
     }
@@ -540,7 +544,7 @@ export function createChatMedia({
             await openViaHostBridge(sourceRef.bridge || sourceRef.durable, filename, { browserUrl: sourceRef.durable, toast: notify });
             return true;
         } catch (error) {
-            notify(`Could not open image: ${error?.message || error}`, 'error');
+            notify(fmt('Could not open image: {reason}', { reason: error?.message || error }), 'error');
             return false;
         }
     }
@@ -549,14 +553,14 @@ export function createChatMedia({
     async function copyImage(sourceRef, mime, notify = showToast) {
         try {
             if (!navigator.clipboard?.write || typeof ClipboardItem !== 'function') {
-                throw new Error('copying images is not available here. Use Open in new tab or Download.');
+                throw new Error(tx('copying images is not available here. Use Open in new tab or Download.'));
             }
             const blob = await sourceBlob(sourceRef, mime);
             await navigator.clipboard.write([new ClipboardItem({ [blob.type || mime]: blob })]);
             notify('Image copied.', 'ok');
             return true;
         } catch (error) {
-            notify(`Could not copy image: ${error?.message || error}`, 'error');
+            notify(fmt('Could not copy image: {reason}', { reason: error?.message || error }), 'error');
             return false;
         }
     }
@@ -573,7 +577,7 @@ export function createChatMedia({
                     { browserUrl: file.source.durable, toast: notify });
                 return true;
             } catch (error) {
-                notify(`Could not open file: ${error?.message || error}`, 'error');
+                notify(fmt('Could not open file: {reason}', { reason: error?.message || error }), 'error');
                 return false;
             }
         },
@@ -581,7 +585,7 @@ export function createChatMedia({
             try {
                 return await downloadSource(file.source, file.downloadName || file.filename, file.mime, notify);
             } catch (error) {
-                notify(`Could not download file: ${error?.message || error}`, 'error');
+                notify(fmt('Could not download file: {reason}', { reason: error?.message || error }), 'error');
                 return false;
             }
         },
@@ -608,10 +612,9 @@ export function createChatMedia({
                 </div>
                 <button type="button" class="btn btn-default btn-glyph chat-file-dialog-close" data-file-action="close" aria-label="Close" title="Close">${SHELL_ICONS.close}</button>
             </form>`;
-        document.body.appendChild(fileDialog);
         listen(fileDialog.querySelector('[data-file-action="close"]'), 'click', closeFileDialog);
         listen(fileDialog, 'cancel', closeFileDialog);
-        // Back closes a bare dialog natively (layers.js): the same teardown. A queued close of a reopened dialog is stale.
+        // A native close (the engine's own) is the same teardown. A queued close of a reopened dialog is stale.
         listen(fileDialog, 'close', () => { if (!fileDialog.open) closeFileDialog(); });
         // A success closes the dialog it was asked in, never a later opening (of the same file either).
         listen(fileDialog.querySelector('[data-file-action="open"]'), 'click', async () => {
@@ -627,17 +630,17 @@ export function createChatMedia({
         return fileDialog;
     }
 
-    // A failure keeps the dialog open, so its notice is the dialog's own and leaves with it. A success closes the
-    // dialog, and an answer that outlives its opening has no dialog of its own: both are the page's. A native close
-    // (Back) shuts the dialog before its queued `close` event, so the opening counts only while the dialog is open.
+    // A failure keeps the dialog open, so its notice is the dialog's own and leaves with it. A success closes the dialog, and an
+    // answer that outlives its opening (a native close is heard only by its queued event) has none: both are the page's.
     function dialogNotice(opening) {
-        return (message, tone) => showToast(message, tone,
-            tone === 'error' && dialogOpening === opening && fileDialog.open ? { host: fileDialog } : {});
+        return (message, tone, options = {}) => showToast(message, tone,
+            { ...options, ...(tone === 'error' && dialogOpening === opening && fileDialog.open ? { host: fileDialog } : {}) });
     }
 
     // Every notice the dialog hosts belongs to its current opening and leaves with it.
     function endOpening() {
         disposeNotices(fileDialog);
+        dialogOpening?.leave();
         dialogOpening = null;
     }
 
@@ -655,14 +658,14 @@ export function createChatMedia({
         reader.close({ restoreFocus: false });
         const dialog = ensureFileDialog();
         endOpening();  // a native close may still owe its event: nothing of that opening stays
-        dialogOpening = { file };
         if (dialogOwner && dialogOwner !== owner) surfaceReleased();
         dialogOwner = owner;
         dialog.querySelector('.chat-file-dialog-title').textContent = file.filename;
-        const open = dialog.querySelector('[data-file-action="open"]');
-        open.hidden = !file.source.durable;
-        if (typeof dialog.showModal === 'function') dialog.showModal();
-        else dialog.setAttribute('open', '');
+        dialog.querySelector('[data-file-action="open"]').hidden = !file.source.durable;
+        if (!dialog.open) document.body.appendChild(dialog);  // each opening mounts last, over what the page already shows (layers.js)
+        owner?.querySelector('.chat-file-card')?.focus({ preventScroll: true });  // a close returns here; WebKit focuses no pressed button
+        if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
+        dialogOpening = { file, leave: bindDialogLayer(dialog, closeFileDialog) };
     }
 
     function wirePlayer(root, media, { audio = false, source, filename, mime, fullscreenTarget = root }) {
@@ -710,7 +713,7 @@ export function createChatMedia({
                     // control without initiating another attempt.
                     if (media.error) media.pause();
                     syncPlay();
-                    showToast(`Could not play media: ${error?.message || error}`, 'error');
+                    showToast(fmt('Could not play media: {reason}', { reason: error?.message || error }), 'error');
                 }
             }
         };
@@ -754,10 +757,10 @@ export function createChatMedia({
         if (fullscreen) listen(fullscreen, 'click', async () => {
             try {
                 const request = fullscreenTarget.requestFullscreen || fullscreenTarget.webkitRequestFullscreen;
-                if (!request) throw new Error('Fullscreen is not supported');
+                if (!request) throw new Error(tx('Fullscreen is not supported'));
                 await request.call(fullscreenTarget);
             } catch (error) {
-                showToast(`Could not enter fullscreen: ${error?.message || error}`, 'error');
+                showToast(fmt('Could not enter fullscreen: {reason}', { reason: error?.message || error }), 'error');
             }
         });
         const download = root.querySelector('[data-media-action="download"]');
@@ -765,7 +768,7 @@ export function createChatMedia({
             try {
                 await downloadSource(source, filename, mime);
             } catch (error) {
-                showToast(`Could not download media: ${error?.message || error}`, 'error');
+                showToast(fmt('Could not download media: {reason}', { reason: error?.message || error }), 'error');
             }
         });
         playerRegistry.add(media);
@@ -856,7 +859,7 @@ export function createChatMedia({
         listen(action('open'), 'click', () => openImage(sourceRef, source, filename), undefined, item);
         listen(action('download'), 'click', async () => {
             try { await downloadSource(sourceRef, filename, mime); }
-            catch (error) { showToast(`Could not download image: ${error?.message || error}`, 'error'); }
+            catch (error) { showToast(fmt('Could not download image: {reason}', { reason: error?.message || error }), 'error'); }
         }, undefined, item);
         listen(action('copy'), 'click', () => copyImage(sourceRef, mime), undefined, item);
     }
@@ -974,11 +977,13 @@ export function createChatMedia({
         if (destroyed) return null;
         const body = linksMessageHtml(msg);
         const bubble = body ? bubbleFrame(msg, body) : null;
-        // A sign-in place opens that skill's sign-in in Extensions, where the owner chooses the account and signs in.
-        bubble?.querySelectorAll?.('[data-sign-in-place]').forEach((link) => link.addEventListener('click', (event) => {
+        // A place opens its page in Extensions: a skill's sign-in, where the owner chooses the account and signs in, or an
+        // MCP server's page, with Back to this room. The press itself sends and starts nothing.
+        bubble?.querySelectorAll?.('[data-sign-in-place], [data-mcp-server-place]').forEach((link) => link.addEventListener('click', (event) => {
             event.preventDefault();
-            globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-skills', {
-                detail: { skill: link.dataset.signInPlace, service: link.dataset.signInService } }));
+            const server = link.dataset.mcpServerPlace;
+            globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-skills', { detail: server ? { path: mcpServerPath(server), opener: link }
+                : { skill: link.dataset.signInPlace, service: link.dataset.signInService } }));
         }));
         return bubble;
     }
@@ -1098,6 +1103,8 @@ export function createChatMedia({
             button.innerHTML = fluentIcon(ok ? 'checkmark' : 'dismiss', 14, 'regular');
             button.dataset.copyOutcome = ok ? 'copied' : 'failed';
             paintCopyWords(button);
+            // The button of a message that stands as a line (earlier_words.js) is not drawn: its menu's Copy says it aloud.
+            if (['chat-earlier', 'is-folded'].every((name) => bubble.classList.contains(name))) showToast(ok ? 'Copied.' : 'Could not copy.', ok ? 'ok' : 'error');
             later(() => {
                 button.innerHTML = SHELL_ICONS.copy;
                 delete button.dataset.copyOutcome;

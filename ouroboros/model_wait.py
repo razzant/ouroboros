@@ -1019,8 +1019,7 @@ class TaskModelWait:
         with self.lock:
             return {str(row.get("_slot_id") or "") for row in self.waits.values() if row.get("state") == "waiting"}
 
-    def wait(self, llm: Any, error: Exception, kwargs: dict,
-             caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
+    def wait(self, llm: Any, error: Exception, kwargs: dict, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
         from ouroboros import config, failure_classification, kimi_code, kimi_payg, route_health
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -1068,7 +1067,7 @@ class TaskModelWait:
                "model": kwargs["model"], "source": source,
                **({"connection": conn_id} if conn_id else {}),
                **({"connection_profile": profile} if profile in {kimi_code.PROFILE, kimi_payg.PROFILE} else {}),
-               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"}
+               **({"refusal_code": api_reason, "refusal_words": route_health.extract_provider_words(exc=error)} if api_reason else {"refusal_code": "subscription_window_exhausted"}
                    if profile == kimi_code.PROFILE and failure_classification.confirmed_subscription_refusal(
                        error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
@@ -1104,17 +1103,16 @@ class TaskModelWait:
 
         def check_control():
             nonlocal resolution
-            control = ("caller_cancelled" if caller_cancel is not None and caller_cancel.is_set()
-                       else self.control_reason() or self.pre_dispatch_pause()
+            control = (self.control_reason() or self.pre_dispatch_pause()
                        or (waiting_wake(self) if owner_model_wake else None) or (callback() if callback else None))
             if control:
                 resolution = control
                 raise ModelWaitInterrupted(control, role=role, cause=error)
 
         try:
+            self._publish(row)  # its card first: the page that shows it keeps the notice of the same refusal inside
             if api_reason:
                 route_health.announce_api_key_wait(self, error, kwargs["model"], api_reason)
-            self._publish(row)
             while True:
                 check_control()
                 self._drain_controls()
@@ -1184,7 +1182,7 @@ class TaskModelWait:
                                 role, owed["model"], owed["use_local"], owed["credential_profile_id"]),
                                 tuple(current.get("_saved_fallback_connection") or ()) or None)
                         continue
-                (caller_cancel.wait if caller_cancel is not None else time.sleep)(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
         finally:
             if row["state"] != "resolved" and self._publish(row, resolution=resolution) is not None:
                 self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
@@ -1371,12 +1369,12 @@ def answer_owner_fields(task_id: Any, *, task_receiver: bool = True) -> dict:
 _AFTER_THE_REPLY = frozenset({"post_task", "consolidation"})  # the post-task worker's usage categories
 
 
-def owner_awaits_current_call() -> bool:
-    """Whether this call prepares the reply of a direct turn the owner awaits (Main, a project room, a call): the
-    model queue lets it ahead of background calls that have not started (``model_concurrency``). The same turn's
-    work after its answer (synthesis, memory drafts, scratchpad consolidation) queues as background."""
+def owner_awaits_current_call(*, any_root: bool = False) -> bool:
+    """Whether this call prepares the reply of a direct turn the owner awaits (Main, a project room, a call): the model
+    queue lets it ahead of waiting background calls (``model_concurrency``), that turn's own work after its answer among
+    them. ``any_root``: work it promoted, continued or retried counts too, as for Telegram's typing; a helper never."""
     task = getattr(_CURRENT.get(), "task", None)
-    if not isinstance(task, dict) or not task.get("_is_direct_chat"):
+    if not isinstance(task, dict) or not (task.get("_is_direct_chat") or any_root and not task.get("parent_task_id")):
         return False
     from supervisor.active_activity import reply_expected
 
@@ -1484,11 +1482,10 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             raise ModelWaitInterrupted(control, role=values["model_role"])
         return route
 
-    def begin_wait(context, receiver, error, values, attempts, quota_ids, *, check_api_key_refusal=False):
+    def begin_wait(context, receiver, error, values, attempts, quota_ids):
         error.model_role_route = route_projection(values)
         propagate_model_control(error)
-        if check_api_key_refusal:
-            api_key_refusal(values, error=error)
+        api_key_refusal(values, error=error)
         current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
         quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
         error.unstarted_quota_attempt_ids = quota_ids
@@ -1511,41 +1508,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                     error.task_resource_wait_reason = reason
                     return error
 
-    if inspect.iscoroutinefunction(function):
-        @functools.wraps(function)
-        async def asynchronous(*args, **kwargs):
-            import asyncio
-
-            receiver, values = bind(args, kwargs)
-            context = current_model_wait()
-            if context is None:
-                return await function(**{client_parameter: receiver, **values})
-            attempts = []
-            quota_ids = ()
-            preparation = prepare(context, values)
-            while True:
-                try:
-                    with prepared_call_scope(preparation) as values:
-                        values = with_control(context, values)
-                        route = route_projection(values, before_send=True)
-                        result = await function(**{client_parameter: receiver, **values})
-                        result[1]["model_role_route"] = route
-                        return merged(result, attempts)
-                except Exception as error:
-                    quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
-                    cancelled = threading.Event()
-                    waiter = asyncio.create_task(asyncio.to_thread(context.wait, receiver, error, values, cancelled))
-                    try:
-                        values = await asyncio.shield(waiter)
-                    except asyncio.CancelledError:
-                        cancelled.set()
-                        waiter.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-                        raise
-                    preparation = context.reprepare(values["model_role"], values)
-        return asynchronous
-
     @functools.wraps(function)
-    def synchronous(*args, **kwargs):
+    def waitable(*args, **kwargs):
         receiver, values = bind(args, kwargs)
         context = current_model_wait()
         if context is None:
@@ -1564,10 +1528,10 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                     result[1]["model_role_route"] = route
                     return merged(result, attempts)
             except Exception as error:
-                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids, check_api_key_refusal=True)
+                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
                 values = context.wait(receiver, error, values)
                 preparation = context.reprepare(values["model_role"], values)
-    return synchronous
+    return waitable
 
 
 def monotonic_now(review_slot_id: str | None = None) -> float:

@@ -38,6 +38,7 @@ import json
 import re
 from typing import Any, Dict, List
 
+from ouroboros.mcp_browser_guard import refuse_reserved_env
 from ouroboros.mcp_client import (
     canonical_server_id, raw_server_id, _validate_url,
     _validate_call_lifetime, _validate_stdio_args, _validate_stdio_command,
@@ -85,7 +86,7 @@ def _validate_patch(patch: Dict[str, Any]) -> None:
     else:
         _validate_stdio_command(patch.get("command"))
         _validate_stdio_args(patch.get("args"))
-        validate_process_env(patch.get("env"))
+        refuse_reserved_env(validate_process_env(patch.get("env")))
         cwd = patch.get("cwd", "")
         if not isinstance(cwd, str) or "\x00" in cwd:
             raise ValueError("cwd must be a string without NUL")

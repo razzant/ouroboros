@@ -11,7 +11,7 @@ import { mergeHistoricalTimelineItem } from '../modules/chat_history_replay.js';
 import { createLiveCardTimelineRenderer, updateLiveTimelineItem } from '../modules/chat_render_batch.js';
 import { updateLiveCardCount } from '../modules/task_phase_chip.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
-import { frameQueue, installDom, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
+import { ElementStub, frameQueue, installDom, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
 
 const T = '2026-12-20T10:00:01.000000+00:00';
@@ -172,6 +172,47 @@ test('same words of one task are two rows; each takes its own address, author an
     r.socket.fire('chat', { ...notice, row_address: address('3'), stored_history_id: 'chat:41' });
     assert.equal(r.rows('Lantern check paused.').length, 2);
     assert.equal(r.rows('Lantern check paused.')[0], paused);
+});
+
+test('a letter heard only on the log is one message, no step of its work, and takes Reply at its save; the log copy of a Chat row draws nothing', async (t) => {
+    // The stub DOM parses no inserted markup; a letter needs the line of its words and the place of its state.
+    const prior = Object.getOwnPropertyDescriptor(ElementStub.prototype, 'insertAdjacentHTML'), css = globalThis.CSS;
+    ElementStub.prototype.insertAdjacentHTML = function (_where, html) {
+        for (const [name, words] of [['text', /peer-letter-text"[^>]*>([^<]*)</.exec(html)[1]], ['state', '']]) {
+            const line = new ElementStub('p', this.ownerDocument);
+            line.className = `peer-letter-${name}`;
+            line.textContent = words;
+            line.setAttribute('data-i18n-authored', '');
+            this.appendChild(line);
+        }
+    };
+    globalThis.CSS = { escape: (value) => value };
+    t.after(() => {
+        globalThis.CSS = css;
+        if (prior) Object.defineProperty(ElementStub.prototype, 'insertAdjacentHTML', prior); else delete ElementStub.prototype.insertAdjacentHTML;
+    });
+    const r = room(t), letters = () => r.nodes('.peer-letter-card');
+    await settle();
+    const row = (digit, words) => ({ type: 'send_message', chat_id: 7, task_id: 'lantern-study', ts: T, is_progress: true,
+        content: 'Letter to Velm: Velm is working on it', pending_row: key(digit, 7, 'progress'),
+        peer_letter_card: { letter_id: `letter-${digit}`, to: 'Velm', text: words, state: 'accepted_running', phase: 'working' } });
+    const log = (data) => r.socket.fire('log', { type: 'log', chat_id: 7, data });
+    const save = (digit, written, stored) => r.socket.fire('chat_row_saved', receipt(digit, written, stored, { kind: 'progress' }));
+    const words = (node) => node.querySelector('.peer-letter-text').textContent;
+
+    log(row('a', 'Is the lantern room free?'));
+    log(row('a', 'Is the lantern room free?'));
+    const [first] = letters();
+    assert.deepEqual([letters().map(words), replyControls(first), r.nodes('.chat-live-card').length], [['Is the lantern room free?'], 0, 0]);
+    save('a', 'c', 'progress:31');
+    assert.deepEqual([first.dataset.letterRow, replyControls(first)], [address('c'), 1]);
+
+    r.socket.fire('chat', { ...row('b', 'Are the lamps lit?'), type: 'chat', role: 'assistant' });
+    log({ ...row('b', 'Are the lamps lit?'), chat_row_companion: true });
+    save('b', 'd', 'progress:32');
+    assert.equal(letters()[0], first);
+    assert.deepEqual([letters().map(words), letters().map(replyControls), r.nodes('.chat-live-card').length, r.asked],
+        [['Is the lantern room free?', 'Are the lamps lit?'], [1, 1], 0, []]);
 });
 
 test('history that holds the row before its receipt draws its own copy; the receipt keeps the first node with the saved row', async (t) => {

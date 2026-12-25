@@ -14,7 +14,8 @@ import { ensureLiveActionsEl, ownLiveActionsEl } from './chat_activity.js';
 import { fmt, tr, tx } from './i18n.js';
 import { taskDoneIsTerminal, taskReasonPhrase } from './log_events.js';
 import { showToast } from './toast.js';
-import { errorWords, setInlineStatus } from './ui_primitives.js';
+import { setInlineStatus } from './ui_primitives.js';
+import { failureValue } from './harness_presentation.js';
 
 const NONCE_KEY = 'ouro_continue_nonce:';
 const inFlight = new Set();
@@ -49,18 +50,22 @@ export function continueOfferView(detail) {
     if (offer.eligible === false && offer.refusal === 'hard_limit_reached') {
         return { kind: 'refusal', cause: String(offer.cause || offer.refusal) };
     }
-    // A finite budget whose remainder the saved execution clock cannot establish: the host refuses
-    // rather than guess. Its `cause` is the interruption's, so the note names the budget instead.
-    // A deep self-review saves no point to continue from: Continue would start an ordinary task under its name.
-    if (offer.eligible === false && ['execution_budget_unknown', 'deep_review_restart_required'].includes(offer.refusal)) {
+    // The `cause` of these is the interruption's, so the note names what stands in the way instead.
+    if (offer.eligible === false && Object.hasOwn(REFUSAL_PHRASES, offer.refusal)) {
         return { kind: 'refusal', refusal: offer.refusal };
     }
     return offer.eligible ? { kind: 'offer', cause: String(offer.cause || '') } : { kind: 'none' };
 }
 
+/** Why Continue starts nothing, on the card and after a press: the host refuses rather than guess a limit or lose words. */
 const REFUSAL_PHRASES = {
     execution_budget_unknown: () => tr('task.continue.budget_unknown',
         "The time left in this task's execution budget could not be read from its saved clock, so no new task starts."),
+    deadline_unknown: () => tr('task.continue.deadline_unknown',
+        "This task's saved deadline could not be read, so no new task starts."),
+    owner_source_missing: () => tr('task.continue.owner_words_missing',
+        'Some of your earlier words to this task could not be read in full, so no new task starts without them.'),
+    // It saves no point to continue from: Continue would start an ordinary task under its name.
     deep_review_restart_required: () => tr('task.continue.deep_review_restart',
         'A deep self-review keeps no saved point to continue from; send /review to start a new one.'),
 };
@@ -104,16 +109,45 @@ export async function continueTaskAction(taskId, { request = continueTask, stora
             return String(body.successor_task_id);
         }
         if (body.state === 'bound' && body.action_nonce) continueNonce(id, storage, body.action_nonce);
-        // The same nonce stays: pressing again retries this very admission. A typed hard limit says itself; any other
+        // The same nonce stays: pressing again retries this very admission. A typed refusal says itself; any other
         // failure is said in the shared failure words (U131), its raw text kept for the log.
         const limit = body.reason_code === 'hard_limit_reached' && body.cause ? taskReasonPhrase(body.cause)
-            : body.reason_code === 'deep_review_restart_required' ? REFUSAL_PHRASES.deep_review_restart_required() : '';
+            : REFUSAL_PHRASES[body.reason_code]?.() || '';
         if (!limit) console.warn('Continue not confirmed', exc);
-        toast(limit ? `Continue not confirmed: ${limit}` : `Continue not confirmed. ${errorWords(exc).text}`, 'error');
+        toast(limit ? fmt('Continue not confirmed: {reason}', { reason: limit }) : fmt('Continue not confirmed. {reason}', { reason: failureValue(exc) }), 'error');
         return '';
     } finally {
         inFlight.delete(id);
     }
+}
+
+/** A task's Continue control: the one primary its settled card may offer, and Main's ending row beside it. */
+export function continueControl(taskId) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-sm btn-primary';
+    button.dataset.continueTask = String(taskId || '');
+    return button;
+}
+
+/** Say the offer `view` on a Continue control and wire its press: one request per task, wherever it is pressed. */
+export function paintContinue(button, view, accepted) {
+    const id = button.dataset.continueTask;
+    button.textContent = view.kind === 'retry' ? tr('task.continue.retry', 'Retry Continue') : tr('task.continue.label', 'Continue');
+    button.disabled = false;
+    button.title = view.kind === 'retry' ? tr('task.continue.retry_title', 'Retry the same unconfirmed Continue action')
+        : view.cause === 'author_stop' ? tr('task.continue.stopped_title', 'Start a new task that continues this unfinished work')
+        : view.cause === 'subscription_window_exhausted' ? tr('task.continue.quota_title', 'Continue this work when model quota is available')
+        : fmt('Start a new task that continues this interrupted one ({cause})', { cause: tx(view.cause || 'technical interruption') });
+    button.onclick = async (event) => {
+        event.stopPropagation();
+        button.disabled = true;
+        const successor = await continueTaskAction(id, { actionNonce: view.actionNonce || '' });
+        if (!successor) { button.disabled = false; return; }
+        accepted?.(successor);
+        // The chat reads the predecessor's record now, so the successor joins its card and its row (work_portal.js).
+        button.dispatchEvent?.(new CustomEvent('ouro:task-continued', { bubbles: true, detail: { taskId: id, successorId: successor } }));
+    };
 }
 
 function renderSuccessor(record, button, successorId) {
@@ -185,33 +219,8 @@ export function syncContinueAction(record, detail, { read = fetchTaskDetail, wri
         return !refusal;
     }
     refusal?.remove();
-    const button = existing || document.createElement('button');
-    if (!existing) {
-        button.type = 'button';
-        // Continue is the one primary a settled card may offer; Continued (disabled) reads as a record.
-        button.className = 'btn btn-sm btn-primary';
-        button.dataset.continueTask = String(record.groupId || '');
-        actions.appendChild(button);
-    }
-    if (view.kind === 'successor') {
-        renderSuccessor(record, button, view.successorId);
-        return !existing;
-    }
-    button.textContent = view.kind === 'retry' ? tr('task.continue.retry', 'Retry Continue') : tr('task.continue.label', 'Continue');
-    button.disabled = false;
-    button.title = view.kind === 'retry' ? tr('task.continue.retry_title', 'Retry the same unconfirmed Continue action')
-        : view.cause === 'author_stop' ? tr('task.continue.stopped_title', 'Start a new task that continues this unfinished work')
-        : view.cause === 'subscription_window_exhausted' ? tr('task.continue.quota_title', 'Continue this work when model quota is available')
-        : fmt('Start a new task that continues this interrupted one ({cause})', { cause: tx(view.cause || 'technical interruption') });
-    button.onclick = async (event) => {
-        event.stopPropagation();
-        button.disabled = true;
-        const successor = await continueTaskAction(record.groupId, { actionNonce: view.actionNonce || '' });
-        if (!successor) { button.disabled = false; return; }
-        renderSuccessor(record, button, successor);
-        // The card's own chat reads the predecessor's record now, so the successor joins this card (work_portal.js).
-        record.root?.dispatchEvent?.(new CustomEvent('ouro:task-continued', { bubbles: true,
-            detail: { taskId: String(record.groupId || ''), successorId: successor } }));
-    };
+    const button = existing || actions.appendChild(continueControl(record.groupId));
+    if (view.kind === 'successor') renderSuccessor(record, button, view.successorId);  // disabled, it reads as a record
+    else paintContinue(button, view, (successor) => renderSuccessor(record, button, successor));
     return !existing;
 }

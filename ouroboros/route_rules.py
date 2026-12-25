@@ -2,9 +2,10 @@
 
 Admission. A room, or the Main chat, whose saved choice is the rules (``composer_cognition``: ``{"kind": "rules",
 "fallback"}``) admits its work on the carrier its ordinary choice stamps, exactly as that choice alone would (a copied
-fallback stays a copy), and adds the work's intent (``INTENT_KEY``): the policy revision or proven absence at
-acceptance, the destination room and whether the saved rules keep it on this computer (every option runs here), all
-from the settings that acceptance read (``admission_carriers``; a Send's ``new_work_choice`` stamps them). Nothing else
+fallback stays a copy), and adds the work's intent (``INTENT_KEY``; a place's own start takes the carrier alone,
+``route_choice.capture_lead``): the policy revision or proven absence at acceptance, the destination room and whether
+the saved rules keep it on this computer (every option runs here), all from the settings that acceptance read
+(``admission_carriers``; a Send's ``new_work_choice`` stamps them). Nothing else
 is read there: under Q only the saved profile of the settings the door read before Q
 (``routing_policy.policy_revision``), else nothing, and the worker checks the rules live. ``start_task`` from work that
 carries an intent gives the work it starts one of its own, for that work alone, unless the destination binds a model of
@@ -273,11 +274,11 @@ def here_only(ctx: Any) -> bool:
     return not (lead and lead["source"] in _OWNER_ACTS)
 
 
-def keeps_local(ctx: Any, model: str, use_local: bool) -> bool:
+def keeps_local(ctx: Any, model: str, use_local: bool, *, row: Optional[Mapping] = None) -> bool:
     """Whether this work's rules keep a route off it: rules whose every option runs on this computer never let the
     work reach the cloud on its own (a configured fallback, the mind's own switch, Main moving after the choice), until
-    my human changes its model."""
-    if not here_only(ctx):
+    my human changes its model. ``row``: its document, whose own fact stands where a carrier lost it."""
+    if not (here_only(ctx) or (row or {}).get(LOCAL_KEY) is True):
         return False
     try:
         from ouroboros.provider_models import provider_for_model
@@ -479,16 +480,15 @@ def _gate(exc: BaseException) -> Optional[BaseException]:
     attempt's preparation failure before dispatch, ``usage_accounting._pre_dispatch_failure``), None when ``exc``
     states it itself or carries none: an ordinary failure stays its own."""
     from ouroboros.llm_attempt import ROUTING_REFUSED, ROUTING_WITHHELD
-    from ouroboros.transport_custody import transport_exception_cause
 
-    seen, cause = {id(exc)}, transport_exception_cause(exc)
+    seen, cause = {id(exc)}, exc.__cause__
     if getattr(exc, "code", "") in (ROUTING_WITHHELD, ROUTING_REFUSED):
         return None
     while isinstance(cause, BaseException) and id(cause) not in seen:
         if getattr(cause, "code", "") in (ROUTING_WITHHELD, ROUTING_REFUSED) and getattr(cause, "presend_guidance", ""):
             return cause
         seen.add(id(cause))
-        cause = transport_exception_cause(cause)
+        cause = cause.__cause__
     return None
 
 
@@ -562,11 +562,11 @@ def _lead(row: Optional[Mapping]) -> Optional[dict]:
 
 def owner_act(row: Optional[Mapping]) -> bool:
     """My human chose this work's model (``owner_model``: the act's receipt is durable on the document, and its lead
-    is theirs: their own model, one their cited words chose, or an explicit Follow of Main). Return and wait happen
-    only on running work, and work runs without a routing record only on their act."""
+    is theirs: their own model, one their cited words chose, or an explicit Follow of Main; never my own choice,
+    ``own``). Return and wait happen only on running work, and work runs without a routing record only on their act."""
     act = (row or {}).get("owner_model")
     request_id = act.get("request_id") if isinstance(act, Mapping) else None
-    if not isinstance(request_id, str) or request_id not in (act.get("receipts") or {}):
+    if not isinstance(request_id, str) or request_id not in (act.get("receipts") or {}) or act.get("own") is True:
         return False
     lead = _lead(row)
     if lead and lead["source"] in _OWNER_ACTS:

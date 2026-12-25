@@ -206,7 +206,6 @@ def test_exit_tail_arms_only_with_the_stop_owners_confirmation(scene, monkeypatc
     census = {"value": EXITED}
     monkeypatch.setattr(workers, "kill_workers", lambda **kw: True)  # the bool is about cleanup, not readers
     monkeypatch.setattr(workers, "last_worker_exit_census", lambda: census["value"])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server, "_stop_owned_daemon_for_new_pin", lambda: None)
@@ -453,7 +452,8 @@ def test_boot_settlement_pushes_the_adopted_serving_line_and_tells_its_task(scen
     assert len(rows) == 1 and sent == []  # consuming the handoff does not schedule another push or row
 
 
-@pytest.mark.parametrize("tests", [{"tier": "selected", "source": "proof", "head": "h"}, {}], ids=["selected", "unrecorded"])
+@pytest.mark.parametrize("tests", [{"tier": "selected", "source": "proof", "head": "h"}, {}, {"missing": "no qualifying test run"}],
+                         ids=["selected", "unrecorded", "none"])  # Cyber Pro adopts without a qualifying run, and boot says so
 def test_boot_settlement_withholds_branch_and_tag_publication_without_full_evidence(scene, monkeypatch, tmp_path, tests):
     from supervisor import git_ops, git_ops_reset, message_bus, state
 
@@ -475,7 +475,7 @@ def test_boot_settlement_withholds_branch_and_tag_publication_without_full_evide
     _switch(scene)
     settled = body_adoption.settle_on_boot(scene.data, scene.serving, supervisor_ready=True)
 
-    tier = tests.get("tier") or "unrecorded"
+    tier = tests.get("tier") or ("no" if tests else "unrecorded")
     assert settled["outcome"] == "adopted" and facts == [{"current_branch": "ouroboros", "current_sha": scene.cand}]
     assert git(remote, "for-each-ref") == ""  # neither the branch nor a tag reached the remote
     assert settled["publication"] == {"status": "withheld", "branch": "ouroboros", "sha": scene.cand, "tier": tier,

@@ -248,8 +248,8 @@ def _place():
 
 
 def _unmarked(gist):
-    """A bound gist without the mark this rule adds: what the binding before it bound."""
-    return {key: value for key, value in (gist or {}).items() if key != "established"}
+    """A bound gist without the mark and the attempt this rule adds: what the binding before it bound."""
+    return {key: value for key, value in (gist or {}).items() if key not in ("established", "finish_attempt")}
 
 
 def _stage_levels(snapshot):
@@ -526,8 +526,8 @@ def test_every_history_reads_exactly_as_on_the_target(tmp_path, history, rows):
             assert word.get("work_id") == old.get("work_id") and _unmarked(word.get("gist")) == (old.get("gist") or {})
             assert ("gist" in word) == ("gist" in old)
             assert "reply_attempt" in word or "established" not in (word.get("gist") or {})
-        assert {name: task.get("gist") for name, task in _tasks(now).items()} == {
-            name: task.get("gist") for name, task in _tasks(was).items()}
+        assert {name: _unmarked(task.get("gist")) for name, task in _tasks(now).items()} == {
+            name: _unmarked(task.get("gist")) for name, task in _tasks(was).items()}
         levels = _stage_levels(now)
         assert levels == _stage_levels(was) and len(set(levels)) > 1
         assert all(_drawn(now, level) == _drawn(was, level) for level in levels)

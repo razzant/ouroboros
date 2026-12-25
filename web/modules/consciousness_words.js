@@ -1,7 +1,7 @@
 import { tr, fmt, isEnglish, lookupString } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
 import { parseModelSource } from './route_editor_primitives.js';
-import { taskPresentation } from './log_events.js';
+import { taskPresentation, toldNobody } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { formatLimitUsd, formatUsd, limitUsdParts, number } from './storage_format.js';
@@ -33,7 +33,7 @@ export const SILENT_CARD = "Writes through this connector's declared tools and d
  *  Off / Outgoing / + Commands); stored off / light / full. The Settings rows restate these words as data
  *  (settings_rows.js); a test holds the two together. */
 export const SAFETY_LEVELS = Object.freeze([
-    { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+    { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
     { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
     { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' },
 ]);
@@ -110,7 +110,7 @@ export function heardFactWord(fact, labels = null) {
 export const signalLabels = (facts) => Object.fromEntries((Array.isArray(facts) ? facts : [])
     .filter((item) => item && typeof item === 'object' && item.id && item.label).map((item) => [item.id, item.label]));
 
-export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? `added by ${author}` : '');
+export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? fmt('added by {author}', { author }) : '');
 
 /** The row's status word for a stored state; an unknown state says so instead of guessing. */
 export const placeStateWord = (state) => placeStateOf(state)?.word || tr('places.state.unknown', 'state unknown');
@@ -330,15 +330,11 @@ export function deadlineWords(snapshot, now = Date.now()) {
     if (snapshot.liveWakeTaskId || snapshot.liveWakeHeld || snapshot.enabled === false || snapshot.enabled === null) {
         return '';
     }
-    // An exhausted allowance is checked at its reset, or sooner once a changed daily limit moved the next attempt.
-    const wake = Date.parse(snapshot.nextWakeAt);
-    const nextAt = snapshot.status === 'allowance_exhausted' && snapshot.allowanceResetsAt
-        && !(wake > now && wake < Date.parse(snapshot.allowanceResetsAt)) ? snapshot.allowanceResetsAt : snapshot.nextWakeAt;
-    const next = Date.parse(nextAt);
+    const next = Date.parse(snapshot.nextWakeAt);
     if (!Number.isFinite(next)) return '';
     const due = next <= now;
     if (due && snapshot.status !== 'due') return '';
-    const value = due ? snapshot.appointmentAt : nextAt;
+    const value = due ? snapshot.appointmentAt : snapshot.nextWakeAt;
     const at = new Date(value);
     if (!Number.isFinite(at.getTime())) return due ? tr('consciousness.due', 'due') : '';
     const date = at.toDateString() === new Date(now).toDateString() ? ''
@@ -371,7 +367,8 @@ export function wakePhaseText(wake) {
     const active = { waiting: 'Waiting', queued: 'Queued', paused: 'Paused', unknown: 'State unknown' };
     if (wake.phase in active) return tr(`task.phase.${wake.phase}`, active[wake.phase]);
     if (['running', 'working', 'done', 'warn', 'error', 'cancelled'].includes(wake.phase)) {
-        return taskPresentation(wake.phase === 'running' ? 'working' : wake.phase, !wake.live && wake.quiet).headline;
+        return taskPresentation(wake.phase === 'running' ? 'working' : wake.phase,
+            !wake.live && toldNobody({ quietEffective: wake.quiet, spokeElsewhere: wake.spokeElsewhere })).headline;
     }
     return tr('task.phase.unknown', 'State unknown');
 }

@@ -830,7 +830,7 @@ def test_safety_pause_does_not_end_the_loop_or_replay_a_tool(tmp_path, monkeypat
     else:
         monkeypatch.setattr(review_pause, "live_detached_operations", lambda _: ["synthetic-review"])
         monkeypatch.setattr(owner_wait, "park_owner_pause_warm", park)
-        monkeypatch.setattr(owner_wait, "consume_warm_resume", lambda _ctx: True)
+        monkeypatch.setattr(owner_wait, "consume_warm_resume", lambda *_a: True)  # one that raises is asked again for ever
         result, usage, _trace = _run(loop, registry, tmp_path, task_id)
     assert len(parks) == (1 if path == "warm" else 0)
     assert result == "finished"

@@ -1281,7 +1281,7 @@ def custody_closed_seats(root, attempt, record, covered=(), reads=None):
             if isinstance(delivery, dict) and "service_gap" in delivery:
                 seat["usage"]["review_source_delivery"] = {key: value for key, value in delivery.items() if key != "service_gap"}
             closed.append({**seat, "status": "not_dispatched", "operation_state": "not_dispatched", "failure_code": "",
-                           "error": "The daemon definitively refused this reviewer's start."})
+                           "error": "This reviewer's start closed without a run."})
         elif outcome and not seat_open(outcome) and "not_dispatched" not in (outcome.get("status"), outcome.get("operation_state")):
             already = (reads or {}).get((surface, slot))
             own, unread = already or read_seat_outcome(root, attempt, {**row, "surface": surface})

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createMySkillsDestination } from '../modules/skill_dialogs.js';
-import { opensDetail, publicationDisclosure } from '../modules/skill_presentation.js';
+import { grantItemLabel, opensDetail, publicationDisclosure, versionText } from '../modules/skill_presentation.js';
 import { browseCardState } from '../modules/skill_browse.js';
 import { installedSkillModel, installedSkillRowKey, patchInstalledSkillEnrichment, renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { pageModuleCases } from '../modules/host_modules.js';
@@ -13,6 +13,8 @@ import { ResizeObserverStub } from './helpers/resize_observer.js';
 import { settle, Stub, world } from './helpers/settings_dom.js';
 import { countedFilterFaults } from './helpers/shared_parts.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
+import { overlayPage } from './helpers/overlay_page.js';
+import { fmt, pendingMisses, tx } from '../modules/i18n.js';
 
 import {
     buildHealPrompt, carryAnsweredFailures, destinationFromChoice, inFlightCount, initSkills, installedFilterCounts, lifecycleEventsFromQueue,
@@ -845,6 +847,11 @@ function browsePage(t) {
             for (let at = node; at; at = at.parentElement) await at.fire('click', { target: node, preventDefault() {} });
             await settle();
         },
+        // The browser tab put away (true) or shown again (false): the page under it stays where it was.
+        tab(hidden) {
+            document.hidden = hidden;
+            document.dispatchEvent({ type: 'visibilitychange' });
+        },
         // An entry as the host's catalog gives it: its source's id, name, address and trust ride on the entry itself.
         entry: (source, name, extra = {}) => ({ id: `${source.id}/${name}`, name, description: `About ${name}.`, version: '1.0.0',
             source_id: source.id, source_name: source.name, trust: source.trust, repo_url: source.url, ...extra }) };
@@ -890,6 +897,49 @@ test('Browse Update uses the card provenance and digest, including a cold listin
         row = { ...row, source_key: 'git-b' };
         await press(shown);
         assert.equal(updates(), 1, 'a reused detail id cannot redirect an action');
+    } finally { controls.destroy(); }
+});
+
+test('a ClawHub copy of unknown author is updated from the author whose card is pressed, once the person says so', async (t) => {
+    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
+    const registry = { id: 'clawhub', name: 'ClawHub', kind: 'registry', trust: 'review' };
+    const byAuthor = (author) => entry(registry, 'weather', { id: `clawhub/${author}/weather`, registry_slug: `${author}/weather`,
+        source_key: 'registry-a', owner: author, digest: '' });
+    const copy = { name: 'weather', version: '0.9.0', enabled: true, review_status: 'clean', source: 'clawhub', source_key: 'registry-a',
+        registry_slug: 'weather', content_hash: 'b'.repeat(64),
+        install: { source: { id: 'clawhub', kind: 'registry' }, base_known: true, modified: false, release: { version: '0.9.0' } } };
+    env.routes.set('/api/skill-catalog', reply({ items: [byAuthor('steipete'), byAuthor('thcjp')], sources: [registry], categories: [] }));
+    env.routes.set('/api/skill-sources', reply({ sources: [registry] }));
+    env.routes.set('/api/extensions', () => reply({ skills: [copy] }));
+    const sent = [];
+    env.routes.set('/api/skills/weather/update', (_path, options) => { sent.push(JSON.parse(options.body)); return reply({ ok: true }); });
+    const controls = initSkills({ state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('browse');
+        await settle();
+        const choose = async (answer, asker = card('clawhub/thcjp/weather').querySelector('[data-browse-action="update"]')) => {
+            void press(asker);
+            await settle();
+            assert.match(document.getElementById('confirm-dialog-body').textContent, /^The author of your copy of weather isn’t recorded/);
+            assert.deepEqual(sent, [], 'the press alone changes nothing');
+            await press(document.body.querySelector(`[data-confirm-${answer}]`));
+            assert.equal(document.getElementById('confirm-dialog-body'), null);
+        };
+        await choose('cancel');
+        // The same from its detail sheet, where people read whose skill it is.
+        await press(card('clawhub/thcjp/weather').querySelector('.skills-card-name'));
+        await choose('cancel', document.body.querySelector('.skills-detail-sheet').querySelector('[data-sheet-action="update"]'));
+        assert.deepEqual(sent, []);
+        await choose('ok');
+        const taken = { mode: 'replace', digest: '', local_digest: 'b'.repeat(64), author: 'thcjp', version: '1.0.0' };
+        assert.deepEqual(sent, [taken]);
+        // From then on the author is on record: a newer version of an unchanged copy goes at the press, unasked.
+        copy.registry_slug = 'thcjp/weather';
+        await controls.open('browse');
+        await settle();
+        await press(card('clawhub/thcjp/weather').querySelector('[data-browse-action="update"]'));
+        assert.deepEqual([sent, document.getElementById('confirm-dialog-body')], [[taken, taken], null]);
     } finally { controls.destroy(); }
 });
 
@@ -1252,6 +1302,165 @@ test('Browse says how an entry installs only while its source’s setting holds:
     }
 });
 
+test('a waiting Installed Grant cannot replace a newer Browse Compare or keep its control busy', async (t) => {
+    const { env, state, layers, showPage, document, reply, card, press, entry } = browsePage(t);
+    const shared = { id: 'shared', name: 'Example shared', kind: 'git', url: 'https://example.test/shared', trust: 'review', confirmed: true };
+    const hash = 'a'.repeat(64);
+    const listing = reply({ skills: [
+        { name: 'alpha', source: 'external', type: 'extension', enabled: false, review_status: 'clean', content_hash: hash,
+            grants: { all_granted: false, missing_keys: ['DEMO_KEY'] } },
+        { name: 'notes', version: '0.9.0', enabled: true, install: { source: { name: 'Elsewhere', kind: 'git' } } },
+    ] });
+    let finishRead, retry;
+    const sent = [];
+    const waitForListing = () => new Promise(() => {});
+    env.routes.set('/api/extensions', () => new Promise((resolve) => { finishRead = resolve; }));
+    env.routes.set('/api/skill-sources', reply({ sources: [shared] }));
+    env.routes.set('/api/skill-catalog', reply({ sources: [{ ...shared, state: 'ready' }], items: [entry(shared, 'notes')] }));
+    env.routes.set('/api/skills/alpha/grants', (_url, init) => { sent.push(JSON.parse(init.body)); return reply({ ok: true }); });
+    const controls = initSkills({ state, layers, showPage });
+    const grantButton = () => document.getElementById('skills-list').querySelector('[data-skill-action="grant"]');
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('installed');
+        await settle();  // draw the real controls after the optional facts; this DOM has no template enrichment
+        finishRead(listing);
+        await settle();
+        const grant = grantButton();
+        assert.ok(grant);
+        grant.focus();
+        finishRead = undefined;
+        env.routes.set('/api/extensions', () => new Promise((resolve) => { finishRead = resolve; }));
+        const pending = press(grant);
+        await settle();
+        assert.equal(grant.disabled, true);
+        assert.equal(typeof finishRead, 'function');
+        env.routes.set('/api/extensions', waitForListing);
+
+        await controls.open('browse');
+        await settle();
+        await press(card('shared/notes').querySelector('[data-browse-action="compare"]'));
+        const compare = document.body.querySelector('.skills-dialog');
+        const focused = document.activeElement;
+        assert.match(compare.querySelector('h3').textContent, /Two skills are called/);
+        finishRead(listing);
+        await settle();
+        assert.equal(document.body.querySelector('.skills-dialog') === compare, true, 'late Grant left Compare mounted');
+        assert.equal(document.activeElement === focused, true, 'late Grant left its focus alone');
+        assert.equal(document.body.querySelector('[data-confirm-ok]'), null);
+        await pending;
+        assert.equal(grant.disabled, false);
+        assert.deepEqual(sent, []);
+        await press(compare.querySelector('[data-dialog-cancel]'));
+
+        await controls.open('installed');
+        await settle();
+        // Only finish the action's fresh read, not a background listing unrelated to the question.
+        env.routes.set('/api/extensions', listing);
+        retry = press(grantButton());
+        await settle();
+        env.routes.set('/api/extensions', waitForListing);
+        assert.match(document.body.querySelector('.confirm-dialog').querySelector('h3').textContent, /Grant access to alpha/);
+        await press(document.body.querySelector('[data-confirm-ok]'));
+        assert.deepEqual(sent, [{ items: ['DEMO_KEY'], expected_content_hash: hash }]);
+        assert.equal(grantButton().disabled, false);
+    } finally {
+        const cancel = document.body.querySelector('[data-confirm-cancel], [data-dialog-cancel]');
+        if (cancel) await press(cancel);
+        controls.destroy();
+        await retry;  // destroying ends the post-action listing, which this test did not answer
+    }
+});
+
+test('Grant, Delete and a blocked Publish still ask once the browser tab is back, but not after another page or a newer question', async (t) => {
+    const { env, state, layers, showPage, document, reply, press, tab } = browsePage(t);
+    const listing = reply({ skills: [{ name: 'alpha', source: 'external', type: 'extension', enabled: false, review_status: 'clean',
+        content_hash: 'a'.repeat(64), payload_root: 'skills/external/alpha', removal: 'delete',
+        submit_hub: { visible: true, task_start_allowed: true }, grants: { all_granted: false, missing_keys: ['DEMO_KEY'] } }] });
+    const refusal = reply({ ok: false, state: 'hard_block', skill: 'alpha', repository: 'example/skills' }, 409);
+    let answer;
+    const held = () => new Promise((resolve) => { answer = resolve; });
+    env.routes.set('/api/extensions', held);
+    env.routes.set('/api/skills/alpha/publish-preflight', held);
+    env.routes.set('/api/skill-sources', reply({ sources: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    const controls = initSkills({ state, layers, showPage });
+    const action = (name) => document.getElementById('skills-list').querySelector(`[data-skill-action="${name}"]`);
+    const question = () => document.body.querySelector('.confirm-dialog')?.querySelector('h3').textContent;
+    const dismiss = () => press(document.body.querySelector('[data-confirm-cancel], [data-dialog-cancel], [data-confirm-ok]'));
+    // What happened between a press and the answer to its read, and whether the press may still ask.
+    const meanwhile = [
+        ['the tab went away and came back', true, async (finish) => { tab(true); tab(false); finish(); }],
+        ['the answer came while the tab was away', true, async (finish) => { tab(true); finish(); await settle(); tab(false); }],
+        ['another page was opened and left', false, async (finish) => { await controls.open('sources'); await controls.open('installed'); finish(); }],
+        ['a newer question was asked and dismissed', false, async (finish) => {
+            const newer = press(action('review'));
+            await settle();
+            await dismiss();
+            await newer;
+            finish();
+        }],
+    ];
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('installed');
+        await settle();  // the optional facts first: this DOM draws the list once and patches no card
+        answer(listing);
+        await settle();
+        void document.getElementById('skills-refresh').fire('click');  // the page's own listing stays on its way: only a press's read is answered
+        await settle();
+        for (const [name, title, body] of [['grant', 'Grant access to alpha', listing], ['delete', 'Delete alpha?', listing],
+            ['submit_hub', 'Can’t publish: alpha', refusal]]) {
+            for (const [what, asks, happen] of meanwhile) {
+                const pending = press(action(name));
+                await settle();
+                if (name === 'submit_hub') await press(document.body.querySelector('[data-dialog-ok]'));  // the destination first, then the check
+                const finish = answer;  // this press's read: a page opened meanwhile starts one of its own
+                await happen(() => finish(body));
+                await settle();
+                assert.equal(question(), asks ? title : undefined, `${name}: ${what}`);
+                if (asks) await dismiss();
+                await pending;
+            }
+        }
+    } finally {
+        if (question()) await dismiss();
+        controls.destroy();
+    }
+});
+
+test('the first-start question opens by itself only in a tab on screen, also when the tab was away while the sources were read', async (t) => {
+    const { env, state, layers, showPage, document, reply, press, tab } = browsePage(t);
+    const hub = { id: 'hub', name: 'Example hub', kind: 'hub', part: 'official', url: 'https://example.test/hub', trust: 'trusted', confirmed: false };
+    let finishSources;
+    env.routes.set('/api/extensions', reply({ skills: [] }));
+    env.routes.set('/api/skill-sources', () => new Promise((resolve) => { finishSources = resolve; }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    const controls = initSkills({ state, layers, showPage });
+    const firstStart = () => document.body.querySelector('.skills-dialog');
+    const settleSources = async () => { finishSources(reply({ sources: [hub] })); await settle(); };
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('browse');
+        await settle();
+        tab(true);
+        await settleSources();
+        assert.equal(firstStart(), null, 'nothing opens by itself in a tab put away');
+        tab(false);
+
+        await showPage('chat');
+        await controls.open('browse');
+        await settle();
+        tab(true);
+        tab(false);
+        await settleSources();
+        assert.ok(firstStart(), 'the tab is back on the same visit of Browse');
+    } finally {
+        if (firstStart()) await press(firstStart().querySelector('[data-dialog-cancel]'));
+        controls.destroy();
+    }
+});
+
 test('Compare… promises no review and no absence of one: the replacement installs as its source is set at that moment', async (t) => {
     const { env, state, layers, showPage, document, reply, card, says, press, entry } = browsePage(t);
     const shared = { id: 'shared', name: 'Example shared', kind: 'git', url: 'https://example.test/shared', trust: 'review', confirmed: true };
@@ -1461,4 +1670,87 @@ test('saved My skills and git origins keep unknown visibility after a private co
     const choice = publishDestinations(pointer, SOURCES)[0];
     assert.equal(choice.repository, 'author/private-skill');
     assert.match(publicationDisclosure(choice.private, choice.repository), /goes to author\/private-skill; whoever can read/);
+});
+
+test('what a press of a skill’s action answers names the skill, its source and a refusal as written; its phrases alone are asked for', async (t) => {
+    const page = overlayPage(t);
+    const source = readFileSync(new URL('../modules/skills.js', import.meta.url), 'utf8');
+    const said = [];
+    const skill = { name: 'quill', content_hash: 'h', payload_root: 'skills/external/quill', install: { source: { name: 'Settings' }, update_available: { digest: 'd', version: '2.0.0' } } };
+    let answer = { ok: true };
+    const context = vm.createContext({ fmt, tx, versionText, grantItemLabel, window: {}, document: { body: null }, showToast: (text) => said.push(tx(text)),
+        openConfirmDialog: async (question) => { said.push(question.title, question.composed ? '' : question.body, ...(question.details?.rows || []).filter((row) => !row.authored).map((row) => row.value)); return true; },
+        currentSkill: async () => skill, installedByName: () => new Map([['quill', skill]]), postWithFeedback: async () => answer, emitSkillLifecycle() {}, readInstalled() {},
+        skillSourcesApi: { uninstallSkill: async () => answer, updateSkill: async () => answer }, apiClient: { deleteSkill: async () => answer, skillGrants: async () => answer },
+        requestMissingKeyGrants: null, offeredUpdate: () => null });
+    for (const name of ['stillWorking', 'toggleSkillEnabled', 'updateSkill', 'uninstall', 'deleteLocal', 'requestMissingKeyGrants']) {
+        vm.runInContext(source.match(new RegExp(`    (?:async )?function ${name}\\([\\s\\S]+?\\n    \\}`))[0], context);
+    }
+    await context.toggleSkillEnabled('quill', true);
+    await context.updateSkill('quill');
+    await context.uninstall('quill', context.openConfirmDialog);
+    await context.requestMissingKeyGrants('quill', ['QUILL_TOKEN', 'inject_chat'], 'h', context.openConfirmDialog);
+    answer = { ok: false, error: 'quill is busy' };
+    await context.deleteLocal('quill', '', context.openConfirmDialog);
+    answer = { pending: true, message: 'Turning quill off' };
+    await context.toggleSkillEnabled('quill', false);
+    assert.ok(said.includes('quill uninstalled; it is still in Settings'), 'a source may be called Settings');
+    assert.ok(said.includes('quill: delete failed — quill is busy') && said.includes('quill: updating to v2.0.0') && said.includes('Grant access to quill'));
+    page.draw(said.map((line) => `<p>${line}</p>`).join(''));
+    const asked = pendingMisses();
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['{name} is on', '{name}: updating to {version}', 'Uninstall {name}?', '{name} uninstalled; it is still in {source}', 'Let {name} use these keys and permissions?',
+        'write into your chat', '{name}: delete failed — {error}', '{name}: {state} It finishes in the background; you can leave this page.']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
+
+test('the detail sheet keeps a source, an author, a hash, a folder and key names as written and asks for its own words', async (t) => {
+    const { state, layers, showPage, env, document, reply, press } = browsePage(t);
+    env.routes.set('/api/skill-sources', reply({ sources: [] }));
+    env.routes.set('/api/skill-catalog', reply({ items: [], sources: [] }));
+    env.routes.set('/api/extensions', reply({ skills: [{ name: 'quill', title: 'Settings', description: 'Quill’s own words', version: '1.0.0', content_hash: 'quillhash', source: 'external',
+        payload_root: 'skills/external/quill', grants: { requested_keys: ['QUILL_TOKEN'] }, install: { source: { id: 'q', name: 'Quill source', kind: 'git' }, check: { notes: 'quill notes' } } }] }));
+    env.routes.set('/api/skill-catalog/item/q/quill', () => new Promise(() => {}));
+    const controls = initSkills({ state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        await controls.open('installed');
+        await settle();
+        const page = overlayPage(t, { doc: document });
+        await press(document.getElementById('skills-list').querySelector('.skills-card-name'));
+        const sheet = page.read(document.body.querySelectorAll('.skills-detail-sheet').at(-1));
+        assert.equal(sheet.querySelector('.document-reader-title').querySelector('[data-i18n-authored]').textContent, 'Settings', 'a skill may be called Settings');
+        assert.match(sheet.querySelector('.skills-sheet-status').textContent, /^Reading Settings from Quill source…/);
+        const asked = page.asked();
+        assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+        for (const key of ['Reading {name} from {source}…', 'Your keys:', 'Exact version', 'Installed folder', 'What it can use']) assert.ok(asked.includes(key), `${key} is asked for`);
+    } finally {
+        controls.destroy();
+    }
+});
+
+test('Browse names a registry, a source and what was typed as written in its status line and its Source filter; the phrases around them are asked for', async (t) => {
+    const { env, state, layers, showPage, document, reply, entry } = browsePage(t);
+    const hub = { id: 'hub', name: 'Settings', kind: 'hub', url: 'https://quill.example/hub', trust: 'trusted', confirmed: true };
+    const registry = { id: 'reg', name: 'Quill registry', kind: 'registry', trust: 'review' };
+    env.routes.set('/api/extensions', reply({ skills: [] }));
+    env.routes.set('/api/skill-sources', reply({ sources: [hub, registry, { id: 'builtin', name: 'Built in', kind: 'builtin' }] }));
+    env.routes.set('/api/skill-catalog', reply({ categories: [], items: [entry(hub, 'quill')], sources: [{ ...hub, state: 'error', error: 'quill is offline' }] }));
+    const controls = initSkills({ state, layers, showPage });
+    try {
+        document.getElementById('skills-installed-search').value = '';
+        const page = overlayPage(t, { doc: document });
+        await controls.open('browse');
+        await settle();
+        const chrome = page.read(document.getElementById('skills-browse-chrome')), pane = page.read(document.getElementById('skills-pane-browse'));
+        assert.equal(pane.querySelector('[data-browse-status]').textContent,
+            '1 skill from 1 source · Quill registry joins the list when you search · Settings couldn’t be read just now (quill is offline)');
+        assert.deepEqual(chrome.querySelector('[data-browse-source]').querySelectorAll('option').map((option) => option.textContent),
+            ['All sources', 'Settings (1)', 'Quill registry', 'Built in (0)'], 'a source may be called Settings');
+        const asked = page.asked();
+        assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+        for (const key of ['{n1} skill from {n2} source', '{source} joins the list when you search', '{source} couldn’t be read just now ({error})', 'All sources', 'Built in ({n})',
+            'Installs without review while you trust {source}']) assert.ok(asked.includes(key), `${key} is asked for`);
+    } finally {
+        controls.destroy();
+    }
 });

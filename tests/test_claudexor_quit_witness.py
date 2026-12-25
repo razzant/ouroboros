@@ -502,6 +502,9 @@ def test_unreadable_or_unmeasured_processes_are_never_clean(tmp_path, monkeypatc
     rows = witness._remaining(tmp_path, captured)
     assert (live, born) in rows and (live, "unknown: None") in rows
     assert (live, "unknown: ledger row without measured identity") in rows and all(pid != dead.pid for pid, _ in rows)
+    other = {"darwin": "darwin-start:1.000000", "win32": "win-filetime:1"}.get(sys.platform, f"1.{'0' * 32}")
+    for recorded, told in (("четверг, 24 декабря 2026 г. 07:41:59", "unknown"), (other, "gone")):  # an older date; a birth
+        assert witness._liveness({"pid": live, "root": False, "fingerprint": {"start_time": recorded}}) == told
     monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: "")
     assert witness._liveness({"pid": live, "birth": born, "root": False}) == "unknown"
     assert witness._gone([{"pid": live, "birth": born, "root": False}]) is False

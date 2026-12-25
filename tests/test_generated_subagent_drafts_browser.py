@@ -29,12 +29,16 @@ def _wait_for_two_previews(page):
 
 
 def test_settings_first_press_on_a_generated_list_writes_the_shown_list_whole(subscription_ui):
-    """A roster that was never saved shows the generated candidate, enriched by the preview; the first switch
-    press authors it: the whole shown list goes through the owner transaction with that one entry changed."""
+    """A roster that was never saved shows the read's candidate until the preview adds what only the connected
+    subscriptions offer; the first switch press authors what is SHOWN: that whole list, the agent the read never had
+    included, goes through the owner transaction with the one entry changed, bound to the read that said none was saved."""
     ui, page = subscription_ui, subscription_ui["page"]
-    roster = copy.deepcopy(ui["fixture"]["preview"]["available_subagents"])
-    ui["settings"]["OUROBOROS_SUBAGENTS"] = ""
-    ui["settings"]["_meta"]["available_subagents"] = {"source": "undecided", "candidate": roster}
+    proposal = ui["fixture"]["preview"]["available_subagents"]
+    seed = copy.deepcopy(proposal)
+    proposal["items"].append({"subagent_id": "claude", "recommended_use": "Review changes.", "review_eligible": True,
+                              "route": {"kind": "agent_session", "target_id": "claude=claude-test"}})
+    del ui["settings"]["OUROBOROS_SUBAGENTS"]
+    ui["settings"]["_meta"]["available_subagents"] = {"source": "undecided", "candidate": seed}
 
     def checker(route):
         body = route.request.post_data_json
@@ -44,23 +48,28 @@ def test_settings_first_press_on_a_generated_list_writes_the_shown_list_whole(su
         route.fulfill(content_type="application/json", body=json.dumps({"ok": True}))
 
     page.route("**/api/owner/safety-model", checker)
-    _watch_previews(page)
     page.goto(ui["url"] + "/#settings")
-    with page.expect_response("**/api/onboarding/subagents/preview"):
-        level = open_settings(page, "agents")
+    level = open_settings(page, "agents")
+    level.locator('[data-entry-id="claude"]').wait_for(state="visible")
     head = level.locator("[data-entry-id]").first
-    head.wait_for(state="visible")
     agent = head.get_attribute("data-entry-id")
+    assert [row.get_attribute("data-entry-id") for row in level.locator("[data-entry-id]").all()] == [
+        *(row["subagent_id"] for row in seed["items"]), "claude"]
     assert not [body for path, body in ui["posts"] if path in {"/api/settings", "/api/owner/safety-model"}], (
         "showing a generated list writes nothing")
-    head.locator(".ui-switch").click()
+    # The press reads Settings afresh and writes against that read (settings_controls.js writeEntry).
+    with page.expect_response(lambda r: r.request.method == "GET" and r.url == ui["url"] + "/api/settings") as read:
+        head.locator(".ui-switch").click()
     page.wait_for_function("""id => { const input = document.querySelector(`#page-settings [data-entry-id="${id}"] [data-entry-switch]`);
         return input && !input.checked && input.getAttribute('aria-busy') !== 'true'; }""", arg=agent)
     writes = [body for path, body in ui["posts"] if path == "/api/owner/safety-model"]
     assert len(writes) == 1 and not [body for path, body in ui["posts"] if path == "/api/settings"]
+    unsaved = read.value.json()
+    assert unsaved["OUROBOROS_SUBAGENTS"] == "", "that read says no list was saved"
+    assert writes[0]["if_unchanged"] == {"OUROBOROS_SUBAGENTS": unsaved["_meta"]["tokens"]["OUROBOROS_SUBAGENTS"]}
     payload = writes[0]["settings"]["OUROBOROS_SUBAGENTS"]
-    assert [row["subagent_id"] for row in payload["items"]] == [row["subagent_id"] for row in roster["items"]]
-    assert [row.get("enabled", True) for row in payload["items"]] == [False] + [True] * (len(roster["items"]) - 1)
+    assert [row["subagent_id"] for row in payload["items"]] == [row["subagent_id"] for row in proposal["items"]]
+    assert [row.get("enabled", True) for row in payload["items"]] == [False] + [True] * len(seed["items"])
 
 
 def test_wizard_same_preview_keeps_live_row_handler_and_finish_payload(subscription_ui):

@@ -11,15 +11,23 @@ import pytest
 
 from ouroboros import late_review_marks, plan_record, store, store_import, task_store
 from ouroboros.evidence_xz import EvidenceCorrupt
-from tests._store_journal_shared import store_state
 from tests import test_late_review_marks as late
+from tests._cases import chosen_rows
+from tests._kept_session_final import (
+    GONE,
+    STORE,
+    ObservingGateway,
+    exited_controller,
+    kept_session_final,
+    unanswered_open,
+)
+from tests._store_journal_shared import store_state
 from tests.test_late_review_marks import council as council
 from tests.test_plan_record import _participant, _record
 from tests.test_plan_task_tool import harness as harness
 from tests.test_review_collection_index import _combined_schema, _legacy_store, _old_replace, _operation
 from tests.test_store import document, publish
 from tests.test_store_cutover import _plan, captured_statements
-from tests._cases import chosen_rows
 
 
 def _pending(**fields):
@@ -69,7 +77,8 @@ def _forbid_plan_redispatch(monkeypatch):
     ({"schema_version": 3, "asks": [None]}, True),
     ({"schema_version": 3, "asks": [{"participants": {}}]}, True),
     (_record([{"seat_id": "unknown", "status": "future_status"}]), True),
-], 12, 13, 15))
+    (_record([_pending(status="answered", ledger_owed=True)]), True),
+], 12, 13, 15, 16))
 def test_plan_selection_is_pure_and_conservative(tmp_path, monkeypatch, raw, expected):
     def forbidden(*_args, **_kwargs):
         pytest.fail("selection must not read sources or fully validate/copy history")
@@ -625,6 +634,63 @@ def test_plan_store_failure_keeps_a_retained_reply_collectable(council, monkeypa
     assert sorted(council.transport.calls) == ["m/a", "m/b", "m/c"]
 
 
+def test_an_ended_plans_replies_reach_their_room_once_and_their_torn_ledger_when_it_reads_again(council, monkeypatch):
+    """The author ended and its ask's ledger record holds torn bytes. The pass gives every reply to the plan and the
+    room at once; the revisions the ledger refused keep the task due, and the pass after its next change that finds
+    the record whole takes them there from the plan's own rows. A busy ledger lock alone keeps that pass due.
+    Nothing is marked or sent twice."""
+    from ouroboros import maintenance, maintenance_jobs, plan_collection_job, platform_layer, review_ledger
+    from tests.test_child_duty_rest import measured_rest
+
+    h, root, task, job = council.h, council.h.drive, late.PLAN_TASK, plan_collection_job.JOB
+    late._end(h)
+    late._until(lambda: maintenance.run_job(root, job) is None)
+    _retain_late_replies_without_wake(council, monkeypatch, ("m/a", "m/b", "m/c"))
+    _forbid_plan_redispatch(monkeypatch)
+    path = review_ledger.record_path(root, late.plan_record_now(h)["asks"][0]["record_id"])
+    whole = path.read_bytes()
+    path.write_bytes(whole[:len(whole) // 2])
+    task_store.patch_document(root, task, lambda row: {**row, "result": "a new examination is queued"})
+    assert maintenance.run_job(root, job) == {"state": "done", "items": 3}
+    marks, owed = late._plan_marks(root), late.plan_record_now(h)["asks"][0]["participants"]
+    assert len(marks) == 3 and all(seat["status"] == "answered" and seat["ledger_owed"] for seat in owed)
+    assert maintenance.run_job(root, job) == {"state": "failed", "items": 0}  # the wake its own rows left
+    assert maintenance_jobs.job(root, job)["error"] == "LedgerRevisionRefused" and _flags(root, task)[1] == 1
+    measured_rest(root, job)
+
+    path.write_bytes(whole)
+    task_store.patch_document(root, task, lambda row: {**row, "result": "the next change"})
+
+    acquire = platform_layer.acquire_exclusive_file_lock
+    ledger_lock = root / "locks" / review_ledger.LEDGER_LOCK_NAME
+    before = path.read_bytes()
+    blocked = []
+
+    def occupied(path, **kwargs):
+        if path == ledger_lock:
+            blocked.append(path)
+            kwargs["outcome"].update(reason="contention", errno=None)
+            return None  # the lock API returned no descriptor before its deadline
+        return acquire(path, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(platform_layer, "acquire_exclusive_file_lock", occupied)
+        assert maintenance.run_job(root, job) == {"state": "pending", "items": 0}
+    assert blocked and path.read_bytes() == before
+    assert late.plan_record_now(h)["asks"][0]["participants"] == owed and late._plan_marks(root) == marks
+    assert job in maintenance.due(root, lane="ordinary")  # no task write or new wake after the lock clears
+    assert maintenance.run_job(root, job) == {"state": "done", "items": 0}
+    record = review_ledger.load_record(root, path.stem)
+    assert record["state"] == review_ledger.STATE_SETTLED
+    assert {row["seat_id"]: (row["status"], row["operation_id"]) for row in record["rows"]} == {
+        seat["seat_id"]: ("responded", seat["operation_id"]) for seat in owed}
+    assert all(seat["reply_ref"] in row["source_refs"] for seat, row in zip(owed, record["rows"]))
+    assert late.plan_record_now(h)["asks"][0]["participants"] == [{**seat, "ledger_owed": False} for seat in owed]
+    assert _flags(root, task)[1] == 0 and late._plan_marks(root) == marks
+    measured_rest(root, job)
+    assert sorted(council.transport.calls) == ["m/a", "m/b", "m/c"]
+
+
 @pytest.mark.parametrize("fault_kind", ["truncated-gzip", "invalid-deflate"])
 def test_a_corrupt_plan_response_does_not_starve_the_next_tasks_retained_replies(council, monkeypatch, fault_kind):
     """Inject the bare decoder failure at A's producer read; B still collects real saved replies at $0."""
@@ -957,6 +1023,233 @@ def test_legacy_session_plan_retries_a_contended_assignment_read_and_reads_it_on
     measured_rest(tmp_path, job)
 
 
+def _kept_plan_wave(root, task, seats, monkeypatch, *, engine_refs=None, queued=(), credit=()):
+    """Write a pre-barrier wave: Plan's pre-send checkpoint, original prompt, START and terminal observation.
+    A ``queued`` or ``credit`` seat keeps only its START, without a claim: it never named a run."""
+    from ouroboros import delegate_custody, review_operation
+    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_records import ReviewActorRecord, ReviewRequest, ReviewRouteKind, ReviewSlot
+    from ouroboros.review_seat_outcome import ensure_producer_prompt
+    from ouroboros.tools.plan_review_runtime import checkpoint_participant
+
+    request = ReviewRequest(surface="plan_review", task_id=task, goal="review", session_root=str(root),
+                            reconciliation_identity={"root_task_id": task, "subject_hash": "revision-1",
+                                                     "review_contract": "plan-v1", "roster_hash": "frozen"})
+    slots = [ReviewSlot(seat, "codex", route=ReviewRouteKind.AGENT_SESSION, session_target="codex") for seat in seats]
+    record = _record([_participant(slot.slot_id, model=slot.model, dispatched=False) | {
+        "route": slot.route.value, "checkpoint_required": True,
+        **({"failure_code": QUEUED_WITHOUT_RUN_ID} if slot.slot_id in queued else {})} for slot in slots])
+    with store.open_store(root, write=True) as txn:
+        txn.store_task(document(task, "running", plan_record=record))
+    terminals = {}
+    with monkeypatch.context() as before_barrier:
+        before_barrier.setattr(review_operation, "controller_identity", lambda: dict(GONE))
+        for slot in slots:
+            seat = slot.slot_id
+            operation, token, run_id = (f"{name}-{task}-{seat}" for name in ("op", "inv", "run"))
+            binding = review_operation_binding(request, slot, operation)
+            ensure_producer_prompt(root, request, slot, ReviewActorRecord(
+                seat, slot.model, "pending", operation_id=operation, recovery_binding=binding))
+            checkpoint_participant(root, task, "a1", seat, operation, token)
+            start = {"engine_ref": engine_refs[seat]} if engine_refs and seat in engine_refs else {}
+            if seat in (*queued, *credit):
+                approval = {"client": "test-client", "revisions": ["grant"]}
+                assert delegate_custody.record_start_requested(
+                    root, task_id=task, root_task_id=task, invocation_id=token, idempotency_key=token,
+                    surface="plan_review", slot_id=seat, operation_id=operation, route="codex",
+                    handshake_store_id=STORE, **start, request={
+                        "prompt": "the question", "primaryHarness": "codex", "harnesses": ["codex"], "mode": "ask",
+                        "access": "readonly", "authPreference": "subscription",
+                        "scope": {"kind": "project", "root": str(root)},
+                        **({"creditApproval": approval} if seat in credit else {})})
+                continue
+            _, terminals[run_id] = kept_session_final(root, request, slot, operation, run_id=run_id, token=token,
+                                                      text=late._reply(f"Advice from {seat}."), start=start, started=start)
+    prior = _kept_plan_seats(root, task)
+    assert tuple(prior) == tuple(seats)
+    assert all(row["pending_invocation_id"] and not row.get("recovery_binding") and not row.get("delegated_run_id")
+               for row in prior.values())
+    task_store.patch_document(root, task, lambda row: {**row, "status": "completed"})
+    return terminals
+
+
+def _kept_plan_seats(root, task):
+    return {row["seat_id"]: row for row in plan_record.load_plan_record(root, task)["asks"][0]["participants"]}
+
+
+@pytest.mark.parametrize("engine", ["no-answer", "answered-refusal", "refused-run-read", "answered-run-read"])
+def test_stop_during_an_engine_wait_leaves_the_ended_plans_wake_and_replies_owed(tmp_path, monkeypatch, engine):
+    from ouroboros import delegate_custody, maintenance, plan_collection_job, review_seat_outcome
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    publish(tmp_path)
+    task, job = "stopped-wave", plan_collection_job.JOB
+    # An engine that spoke leaves one last seat: no later seat's Stop check can accidentally preserve the wake for us.
+    terminals = _kept_plan_wave(tmp_path, task, ("s1", "s2") if engine == "no-answer" else ("s1",), monkeypatch)
+    exited_controller(monkeypatch)
+    _forbid_plan_redispatch(monkeypatch)
+    # A one-shot observation makes the collector, rather than the job's final should_stop(), retain the wake.
+    stops, handshakes, opened, booked = [], [], [], []
+    prior, custody = _kept_plan_seats(tmp_path, task), delegate_custody.custody_rows(tmp_path)
+    with store.open_store(tmp_path, write=False) as txn:
+        wake = txn.get_row(plan_collection_job.CHANGED, task)
+    assert wake
+
+    refusal = ClaudexorUnavailable("daemon_busy", "received refusal", status_code=503)
+
+    class Gateway(ObservingGateway):
+        store_identity = STORE
+
+        def get_run(self, run_id, *, timeout_sec=None):
+            stops.append(True)  # during the read, whatever it then answers
+            return super().get_run(run_id, timeout_sec=timeout_sec)
+
+    def opening(*, timeout_sec):
+        handshakes.append(timeout_sec)
+        if len(handshakes) > 1:
+            raise unanswered_open()
+        if engine.endswith("run-read"):
+            return Gateway(refusal if engine == "refused-run-read" else terminals[f"run-{task}-s1"], [])
+        stops.append(True)
+        raise refusal if engine == "answered-refusal" else unanswered_open()
+
+    read = review_seat_outcome.retained_terminal_detail
+    monkeypatch.setattr(review_seat_outcome, "retained_terminal_detail",
+                        lambda *args, **kw: opened.append(args[2]) or read(*args, **kw))
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", opening)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.owned_descriptor_path", lambda: tmp_path / "absent-engine")
+    monkeypatch.setattr("ouroboros.usage_accounting.record_subscription_session", lambda run, **_: booked.append(run))
+    assert maintenance.run_job(tmp_path, job, should_stop=lambda: stops.pop() if stops else False) == {
+        "state": "pending", "items": 0}
+    assert len(handshakes) == 1 and not stops and not opened and not booked
+    assert _kept_plan_seats(tmp_path, task) == prior and delegate_custody.custody_rows(tmp_path) == custody
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(plan_collection_job.CHANGED, task) == wake
+
+    assert maintenance.run_job(tmp_path, job) == {"state": "done", "items": len(terminals)}
+    assert opened == booked == list(terminals)
+    seats = _kept_plan_seats(tmp_path, task)
+    assert [(s["status"], s["operation_id"], s["reply"]["prose"]) for s in seats.values()] == [
+        ("answered", prior[seat]["operation_id"], f"Advice from {seat}.") for seat in prior]
+
+
+@pytest.mark.parametrize("first_open", ["silent", "healthy"], ids=["one-bounded-opening", "healthy-each-seat-read"])
+def test_plan_pass_reuses_only_one_silent_opening_and_tries_the_engine_again_next_pass(tmp_path, monkeypatch, first_open):
+    from ouroboros import maintenance, plan_collection_job
+
+    publish(tmp_path)
+    task, job = "wide-wave", plan_collection_job.JOB
+    work = {"kind": "work", "descriptor": "other-engine", "store": STORE}
+    seats = ("s1", "s2", "s3", "s4", "other")
+    terminals = _kept_plan_wave(tmp_path, task, seats, monkeypatch, engine_refs={"other": work})
+    exited_controller(monkeypatch)
+    _forbid_plan_redispatch(monkeypatch)
+    descriptor = tmp_path / "owned-descriptor"
+    descriptor.write_text("one engine generation", encoding="utf-8")
+    monkeypatch.setattr("ouroboros.claudexor_daemon.owned_descriptor_path", lambda: descriptor)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.attach_home", lambda: None)
+    calls, opens, booked = [], [], []
+    mode = first_open
+
+    class Gateway(ObservingGateway):
+        def get_run(self, run_id, *, timeout_sec=None):
+            calls.append((self.engine_ref, run_id))
+            return terminals[run_id]
+
+    def gateway(ref=None):
+        reader = Gateway(None, [])
+        reader.engine_ref, reader.store_identity = ref, STORE
+        return reader
+
+    def opening(*, timeout_sec):
+        opens.append(timeout_sec)
+        if mode == "silent":
+            raise unanswered_open()  # charge its supplied deadline to the virtual wait, without sleeping
+        return gateway()
+
+    def other(ref, *, timeout_sec):
+        assert ref == work and timeout_sec > 0
+        return gateway(ref)
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", opening)
+    monkeypatch.setattr("ouroboros.execution_domain.bound_gateway", other)
+    monkeypatch.setattr("ouroboros.usage_accounting.record_subscription_session", lambda run, **_: booked.append(run))
+    assert maintenance.run_job(tmp_path, job) == {"state": "done", "items": 5}
+    local, distinct = list(terminals)[:4], list(terminals)[4]
+    if mode == "silent":
+        assert len(opens) == 1 and opens[0] > 0   # virtual wait: one bound rather than four
+        assert calls == [(work, distinct)]  # the other engine is still read independently
+    else:
+        assert len(opens) == 4 and calls == [(None, run_id) for run_id in local] + [(work, distinct)]
+    assert booked == list(terminals)
+    assert [s["reply"]["prose"] for s in _kept_plan_seats(tmp_path, task).values()] == [f"Advice from {s}." for s in seats]
+
+    opens.clear()
+    calls.clear()
+    first_booked = list(booked)
+    mode = "healthy"
+    following = _kept_plan_wave(tmp_path, "next-wave", ("s1",), monkeypatch)
+    terminals.update(following)
+    assert maintenance.run_job(tmp_path, job) == {"state": "done", "items": 1}
+    assert len(opens) == 1 and calls == [(None, next(iter(following)))]
+    assert booked == first_booked + list(following)
+
+
+def test_ended_plan_asks_again_for_starts_without_a_run_until_an_engine_refuses_them(tmp_path, monkeypatch):
+    """A queued start and a credit start without a claim can only be looked for by their token. While an engine gives no
+    answer, or says only "not now", the wake becomes the timed retry of exactly those operations, and each due visit
+    renews it; a refusal spends it. A Stop that came during such a wait goes first and leaves the wake as it was."""
+    from ouroboros import delegate_custody, maintenance, review_operation
+    from ouroboros import plan_collection_job as job
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    publish(tmp_path)
+    task, clock, opens, stops = "runless-wave", [1_000.0], [], []
+    work = {"kind": "work", "descriptor": "other-engine", "store": STORE}
+    _kept_plan_wave(tmp_path, task, ("queued", "credit", "other"), monkeypatch, engine_refs={"other": work},
+                    queued=("queued",), credit=("credit", "other"))
+    exited_controller(monkeypatch)
+    _forbid_plan_redispatch(monkeypatch)
+    descriptor = tmp_path / "owned-descriptor"
+    descriptor.write_text("one engine generation", encoding="utf-8")
+    monkeypatch.setattr("ouroboros.claudexor_daemon.owned_descriptor_path", lambda: descriptor)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.attach_home", lambda: None)
+    monkeypatch.setattr(job, "_now", lambda: clock[0])
+    answers = {"silent": unanswered_open(), "busy": ClaudexorUnavailable("daemon_busy", "fixture", status_code=503),
+               "too-old": ClaudexorUnavailable("engine_too_old", "fixture")}
+    engine = "silent"
+
+    def opening(ref=None, *, timeout_sec=None, attach=None):  # only records: its reader would swallow an assertion
+        opens.append((ref, timeout_sec, attach))
+        stops.append(True)
+        raise answers[engine]
+
+    def wake():
+        with store.open_store(tmp_path, write=False) as txn:
+            return txn.get_row(job.CHANGED, task)
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", opening)
+    monkeypatch.setattr("ouroboros.execution_domain.bound_gateway", opening)
+    seats, custody, written = _kept_plan_seats(tmp_path, task), delegate_custody.custody_rows(tmp_path), wake()
+    assert written
+    assert maintenance.run_job(tmp_path, job.JOB, should_stop=lambda: stops.pop() if stops else False) == {
+        "state": "pending", "items": 0}
+    assert len(opens) == 1 and wake() == written
+
+    bound, owed = review_operation._OBSERVE_TIMEOUT_SEC, sorted(seat["operation_id"] for seat in seats.values())
+    for engine in answers:  # the change's own visit, then two of the timer's
+        opens.clear()
+        assert maintenance.run_job(tmp_path, job.JOB) == {"state": "done", "items": 0}
+        # Only silence is shared, and only by the two seats of the owned engine: another engine is always asked itself.
+        assert opens == [(None, bound, None)] * (1 if engine == "silent" else 2) + [(work, bound, False)]
+        assert wake() == (None if engine == "too-old" else {
+            "retry_at": clock[0] + job.CREDIT_RECHECK_SEC, "credit_operations": owed})
+        assert maintenance.run_job(tmp_path, job.JOB) is None
+        clock[0] += job.CREDIT_RECHECK_SEC
+    assert _kept_plan_seats(tmp_path, task) == seats and delegate_custody.custody_rows(tmp_path) == custody
+
+
 @pytest.mark.parametrize("entry", ["after-end", "late-hook"])
 def test_plan_collection_only_skips_last_execution_in_an_unattended_pass(council, monkeypatch, tmp_path, entry):
     from ouroboros import maintenance, plan_collection_job, reviewer_slot_config
@@ -1224,8 +1517,11 @@ def test_malformed_plan_reply_keeps_its_source_and_valid_items_or_neighbors_sett
     assert read_actor_source_bytes(root, source["task_id"], source["ref"]) == raw_neighbor.encode("utf-8")
     s1 = late._participant(council.h, "s1")
     bad_object = malformed is None or "prose" in malformed
-    assert s1["status"] == ("unparseable" if bad_object else "answered") and s1["reply_ref"]["status"] == "retained"
-    if not bad_object:
+    assert s1["status"] == "answered" and s1["reply_ref"]["status"] == "retained"
+    if bad_object:  # a broken object: its words are read, and nothing is taken from it
+        assert s1["reply"]["objections"] == s1["reply"]["withdrawn"] == []
+        assert [item["key"] for item in s1["reply"]["ignored"]] == ["objections", "withdrawn"]
+    else:
         assert s1["reply"]["objections"] == [{"id": "valid", "text": "Keep this."}]
         assert len(s1["reply"]["ignored"]) == 1 and "not valid Unicode text" in s1["reply"]["ignored"][0]["reason"]
     assert read_actor_source_bytes(root, s1["reply_ref"]["task_id"], s1["reply_ref"]["ref"]) == raw.encode("utf-8")
@@ -1237,7 +1533,7 @@ def test_malformed_plan_reply_keeps_its_source_and_valid_items_or_neighbors_sett
     assert neighbor_mark["review"]["subject"]["record_id"] == neighbor_ask["record_id"]
     assert neighbor_mark["target_ref"] == {**source["ref"], "task_id": source["task_id"]}
     [mark] = [mark for mark in marks if mark["review"]["task_id"] == task and mark["review"]["subject"]["seat_id"] == "s1"]
-    assert ("could not be read as the reply object" if bad_object else "objection valid: Keep this.") in mark["text"]
+    assert ("not taken: objections (the reply object is broken" if bad_object else "objection valid: Keep this.") in mark["text"]
     assert mark["target_ref"] == {**s1["reply_ref"]["ref"], "task_id": s1["reply_ref"]["task_id"]}
     measured_rest(root, job)
     assert late._plan_marks(root) == marks
@@ -1476,13 +1772,14 @@ def test_a_reply_returned_at_the_barrier_stays_collectable_past_two_busy_writes(
     assert any("a busy store prevented settling s1" in line for line in harness.progress)
     assert any("s1's dispatch progress could not be recorded" in line for line in harness.progress)
     assert "Returned; Plan settlement deferred: s1" in ask_text and "collect the saved outcome at $0" in ask_text
-    assert "Awaiting dispatch confirmation: s1" not in ask_text and "Still working: s1" not in ask_text
+    assert "Awaiting dispatch confirmation: s1" not in ask_text and "Started, reply not collected yet: s1" not in ask_text
     manifest, payload, _ = read_call_payload(root, task_id=task, call_id=f"{op}_response")
     assert manifest["producer_complete"]
     retained_projection = payload["message"]["content"]
     assert {"path": "$.message.content", "rule": "secret_query_parameter"} in manifest["redaction"]["rules"]
     assert "token=***REDACTED***" in retained_projection and "token=example" not in retained_projection
-    assert plan_record.parse_reply(retained_projection)[0] is None  # the masked wire copy cannot stand in for the answer
+    # The masked wire copy is not the answer; the collector below reads the original.
+    assert plan_record.parse_reply(retained_projection)[0] != plan_record.parse_reply(replies["m/a"])[0]
     assert manifest.get("plan_original", {}).keys() == {"sha256", "size", "chars"}
     record_id = late.plan_record_now(harness)["asks"][0]["record_id"]
 

@@ -92,6 +92,44 @@ def project_id_from_display_name(value: Any) -> str:
     return slug
 
 
+def project_name_key(name: Any) -> str:
+    """A digest equal for display names that are one Project name: one derived id, and no difference past its
+    64 characters. "" for an empty name."""
+    pid = project_id_from_display_name(name)
+    whole = re.sub(r"-{2,}", "-", _SAFE.sub("-", str(name or "").strip())).strip("-.").casefold()
+    return hashlib.sha256(f"{pid}:{whole}".encode("utf-8")).hexdigest() if pid else ""
+
+
+def same_project_name(first: Any, second: Any) -> bool:
+    """True when two display names are one Project name (``project_name_key``)."""
+    key = project_name_key(first)
+    return bool(key) and key == project_name_key(second)
+
+
+def keyed_project_name(title: str, display: str) -> str:
+    """Keep long-title identity with a witness to the exact fallback the writer stored."""
+    return f"{project_name_key(title)}:{hashlib.sha256(display.encode('utf-8')).hexdigest()}"
+
+
+def active_project_name_key(room: dict) -> str:
+    """A rollback writer can change the name without clearing fallback metadata."""
+    key, shown = room.get("name_key"), room.get("name") or room["id"]
+    if room.get("name_is_fallback", True) is not True or not isinstance(key, str) or not isinstance(shown, str):
+        return ""
+    identity, separator, display = key.partition(":")
+    if not separator:  # earlier keyed rows showed only their id
+        return identity if shown == room["id"] else ""
+    return identity if display == hashlib.sha256(shown.encode("utf-8")).hexdigest() else ""
+
+
+def has_project_name_fallback(room: dict) -> bool:
+    """A shown name still stands in for an omitted or overlong title."""
+    if room.get("name_key"):
+        return bool(active_project_name_key(room))
+    return ((room.get("name") or room["id"]) == room["id"]
+            and room.get("name_is_fallback", room.get("origin") in ("promote_chat_to_task", "reconcile")) is True)
+
+
 # A NEW project folder keeps its human name (#1308): only what a supported
 # filesystem cannot hold is replaced — path separators, the Windows-forbidden set,
 # control characters — and whitespace runs become "-". Leading/trailing dots,
@@ -310,8 +348,8 @@ def project_store_access_block(rel_path: Any) -> "str | None":
     normalized = _os.path.normpath(raw).replace("\\", "/").lstrip("/")
     first = normalized.split("/", 1)[0].casefold() if normalized else ""
     if first == "projects":
-        return ("⚠️ ACCESS_DENIED: the per-project facts store (projects/<id>/) is not "
-                "reachable via generic data tools. " + _project_store_reader_hint(normalized.split("/")[1:]))
+        return ("⚠️ ACCESS_DENIED: the per-project facts store (projects/<id>/) is read and written by tools of its "
+                "own. " + _project_store_reader_hint(normalized.split("/")[1:]))
     return None
 
 

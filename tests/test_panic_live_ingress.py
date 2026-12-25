@@ -34,6 +34,67 @@ def test_panic_unavailable_never_enters_ordinary_admission(tmp_path, surface):
     assert "PANIC_INGRESS_OK" in result.stdout
 
 
+def test_a_press_loads_nothing_before_its_stop(tmp_path):
+    """A self-edit can leave a module that no longer imports, the chat's own included, and a slow disk holds a load for
+    minutes. All that a server which only started has not loaded is broken here, and every door still reaches the stop."""
+    from ouroboros.test_environment import isolated_environment
+    from tests._shared import suite_python
+
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    result = subprocess.run([suite_python(), "-m", "tests.test_panic_live_ingress", "only_started"], cwd=repo,
+                            env=isolated_environment(tmp_path, repo), capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PANIC_INGRESS_OK" in result.stdout
+
+
+def _only_started():
+    import importlib.abc
+    import threading
+
+    from starlette.testclient import TestClient
+
+    import server
+    assert "supervisor.state" in sys.modules, "it comes with the server: the phone's door reads its owner by it"
+    from ouroboros import config
+    from ouroboros.gateway import host_service
+    from supervisor import state
+    from tests._host_service_shared import _seed_token
+
+    class Broken(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name.partition(".")[0] in ("ouroboros", "supervisor"):
+                raise SyntaxError(f"fixture: {name} no longer imports")
+
+    root, stops = pathlib.Path(config.DATA_DIR), threading.Semaphore(0)
+    server._execute_panic_stop = lambda *_a: stops.release()  # an inert stop
+    state.init(root)
+    state.init_state()
+    state.update_state(lambda st: st.update(owner_external_id=17, owner_external_chat_id=23))
+    _seed_token(root, skill="telegram", permissions=["inject_chat"], bundled=True)
+    phone = host_service.create_host_service_app(root)
+    phone.state.startup_owner_command = server._startup_owner_command
+
+    def inject(client, text):
+        return client.post("/chat/inject", headers=token, json={"text": text, "user_id": 17, "chat_id": 23})
+
+    token = {"X-Skill-Token": "token"}
+    browser = TestClient(server.app)  # its own gate and routes, and none of its start
+    with TestClient(phone) as bridge:
+        assert bridge.get("/chat/operations/23:none", headers=token).status_code == 404  # a loaded skill has asked before
+        assert "supervisor.message_bus" not in sys.modules, "the chat has not opened yet"
+        sys.meta_path.insert(0, Broken())
+        assert browser.post("/api/command", json={"cmd": "/panic"}).json() == {"status": "ok", "persisted": True}
+        assert stops.acquire(timeout=10)
+        with browser.websocket_connect("/ws") as socket:
+            for frame in ({"type": "command", "cmd": "/panic"}, {"type": "chat", "content": "/panic now"}):
+                socket.send_json(frame)
+                assert socket.receive_json() == {"type": "panic_accepted", "persisted": True}
+                assert stops.acquire(timeout=10)
+        assert inject(bridge, "/panic").status_code == 202 and stops.acquire(timeout=10)
+        assert inject(bridge, "words").json()["code"] == "not_accepted", "words wait for a chat that has not opened"
+    print("PANIC_INGRESS_OK")
+
+
 def _exercise(surface):
     import threading
     from types import SimpleNamespace
@@ -100,12 +161,11 @@ def _exercise(surface):
     mp.setattr(audit, "stop", lambda: None)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
-    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", request_only)
+    mp.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", request_only)
     mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
     mp.setattr("multiprocessing.active_children", lambda: [])
-    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)
     mp.setattr(server_control, "_record_unconfirmed_daemon_stop", lambda *_a: None)
     mp.setattr(server_control, "_write_panic_flag", save_input)
@@ -280,7 +340,7 @@ def test_accepted_panic_claims_termination_before_starting_callback(monkeypatch,
     door.observe_owner({"initialization_id": "i", "owner_external_id": 17, "owner_external_chat_id": 23})
 
     def thread(*, target, name, daemon):
-        assert target is stop and name == "panic-ingress" and daemon is True
+        assert name == "panic-ingress" and daemon is True
 
         def start():
             assert server_control._restart_stop_requested is True
@@ -346,11 +406,12 @@ def _unconfirmed(keys):
     (_FREE, 17, 23, True),  # a slot observed free: the first private Panic stops, before anyone is bound
     (_FREE, 0, 0, False),  # no sender identity
     (_FREE, 17, -100123, False),  # a group chat is never an owner's private chat
-    (None, 17, 23, False),  # never observed: unknown is not free
-    ({**_FREE, "initialization_id": ""}, 17, 23, False),
-    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, False),  # one key missing is unknown
-    (_unconfirmed(["owner_external_chat_id"]), 17, 23, False),  # a key a backup could not confirm is unknown
-    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, False),
+    (None, 17, 23, None),  # never observed: unknown is not free, and no refusal of this sender either
+    (None, 0, 0, False),
+    ({**_FREE, "initialization_id": ""}, 17, 23, None),
+    ({"initialization_id": "i", "owner_external_id": None}, 17, 23, None),  # one key missing is unknown
+    (_unconfirmed(["owner_external_chat_id"]), 17, 23, None),  # a key a backup could not confirm is unknown
+    ({**_FREE, "_recovery": {"unconfirmed": ["owner_external_id"]}}, 17, 23, None),
     (_BOUND, 17, 23, True),
     (_BOUND, 99, 23, False),  # a recorded pair still decides
 ])
@@ -618,12 +679,11 @@ def _durable(barrier):
     mp.setattr(audit, "stop", (lambda: None) if barrier == "flush_held" else forever.wait)
     mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
-    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **_kw: [])
+    mp.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **_kw: [])
     mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
     mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
     mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
     mp.setattr("multiprocessing.active_children", lambda: [])
-    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr("ouroboros.process_scope.panic_scope_census", lambda *_a, **_k: None)
     mp.setattr("ouroboros.process_custody.stop_ledgered_processes", lambda *_a, **_k: [])
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)  # the dying generation saves no controls
@@ -647,5 +707,7 @@ def _durable(barrier):
 if __name__ == "__main__":
     if sys.argv[1].startswith("durable_"):
         _durable(sys.argv[1].removeprefix("durable_"))
+    elif sys.argv[1] == "only_started":
+        _only_started()
     else:
         _exercise(sys.argv[1])

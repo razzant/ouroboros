@@ -15,7 +15,7 @@ document as saved (``saved_document``):
   catalog): it follows the configured access a write may change.
 
 A format marker (the effort range's, the GPU layers', each optional cap's) is saved only with a decided key it
-describes, so a 10, 3 or 6 the owner chooses stays a choice (``settings_scales.unchosen_saved_document``).
+describes, so a 10, 3, 6 or 14400 the owner chooses stays a choice (``settings_scales.unchosen_saved_document``).
 Receipts compare the same in-place reads before and after the commit. A Settings save lands by this rule, the keys
 it names being its decisions (``owner_settings.DecidedSettings``). Setup decides its own form; a deliberately
 written whole document (e.g. the Colab document) is written as handed over and takes no part of it.
@@ -38,12 +38,16 @@ EXPLICIT_EMPTY_CHOICES = {"MINIMAX_REGION": MINIMAX_DEFAULT_REGION, "ZAI_PLAN": 
 
 def mark_scalar_inverses(changes: dict, before: Mapping, written: dict, *, present: bool, environ: Mapping) -> None:
     """Distinguish persisted history from what a client's Undo should write."""
+    from ouroboros.config import FLAG_SETTING_KEYS
     from ouroboros.settings_scales import OPTIONAL_BOUND_LEGACY
 
     legacy = (EXPLICIT_EMPTY_CHOICES.keys() | EXPLICIT_BLANK_KEYS) - explicit_blank_choices(before)
     for key in legacy & changes.keys():
         if before.get(key) == "":  # an old blank has the same launch semantics as omission
             changes[key]["undo_unset"] = True
+    for key in changes.keys() & FLAG_SETTING_KEYS:
+        if key in before and before[key] is None:
+            changes[key]["undo_unset"] = True  # inherited; do not pin the former launch value
     if not present and (bounds := OPTIONAL_BOUND_LEGACY.keys() & changes.keys()):
         after_unset = in_force({key: value for key, value in written.items() if key not in bounds}, environ=environ)
         for key in bounds:
@@ -186,7 +190,8 @@ def landed_document(proposed: Mapping[str, Any], *, view: Mapping[str, Any], sav
                          ({scales.LOCAL_GPU_KEY}, scales.LOCAL_GPU_FORMAT_KEY),
                          ({scales.OWNER_CAP_KEY}, scales.OWNER_CAP_FORMAT_KEY),
                          ({scales.MODEL_CAP_KEY}, scales.MODEL_CAP_FORMAT_KEY),
-                         ({scales.SUBAGENT_CAP_KEY}, scales.SUBAGENT_CAP_FORMAT_KEY)):
+                         ({scales.SUBAGENT_CAP_KEY}, scales.SUBAGENT_CAP_FORMAT_KEY),
+                         ({scales.WAKE_MAX_KEY}, scales.WAKE_MAX_FORMAT_KEY)):
         if decided & keys and marker in proposed:  # a decided value lands with the format it is written in
             landed[marker] = proposed[marker]
     after, follows = in_force(landed, environ=environ), {*MODEL_SLOT_KEYS, *environment_overridable_keys(landed)}

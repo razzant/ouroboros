@@ -24,15 +24,14 @@ def test_only_separate_start_and_same_work_move_are_public(tmp_path):
         assert "RESOURCE_CONSTRAINT_BLOCKED" in registry.execute(new, {})
 
 
-def test_start_is_separate_and_retains_callers_obligations(tmp_path, monkeypatch):
+def test_start_is_separate_and_retains_callers_obligations(tmp_path):
     from ouroboros.task_results import load_task_result
 
-    monkeypatch.setattr("ouroboros.tools.control_events._PROMOTE_CONFIRM_TIMEOUT_SEC", 0)
     ctx = SimpleNamespace(task_id="caller", drive_root=tmp_path, budget_drive_root=tmp_path,
                           task_metadata={"force_plan": True}, task_contract={}, project_id="",
                           pending_events=[], event_queue=None, unconfirmed_routing_acts=[])
     result = _start_task(ctx, "Separate experiment", title="Experiment", reasoning_effort="")
-    assert result.startswith("Not confirmed yet:")
+    assert result.startswith("Queued to start: separate task")
     [event] = ctx.pending_events
     assert event["task_id"] != "caller" and event["type"] == "promote_chat_to_task"
     assert not {"predecessor_task_id", "predecessor_authority_source", "force_plan_transferred_from"} & event.keys()

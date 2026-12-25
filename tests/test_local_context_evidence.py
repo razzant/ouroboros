@@ -515,6 +515,7 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
     from ouroboros.config import apply_settings_to_env
     from ouroboros.density_identity import owned_scope
     from ouroboros.local_model_autostart import auto_start_local_model
+    from ouroboros.process_custody import process_fingerprint
     from ouroboros.server_process import read_service_bindings, record_service_binding
     from supervisor import worker_process
     from tests._shared import stop_socket_sharer
@@ -682,7 +683,7 @@ def test_actual_pooled_worker_reads_the_serving_instance_its_server_process_owns
         assert_unknown(ask(worker))
         reused = json.loads(published)  # The pid now names a process born after the published one.
         fingerprint = reused["local_model"]["fingerprint"]
-        fingerprint.update({key: "0" for key in ("start_time", "creation_time") if key in fingerprint})
+        fingerprint.update({"creation_time": "0"} if os.name == "nt" else process_fingerprint(foreign.pid))
         bindings_path.write_text(json.dumps(reused), encoding="utf-8")
         assert_unknown(ask(worker))
         bindings_path.write_text("{unreadable", encoding="utf-8")

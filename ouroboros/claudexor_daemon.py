@@ -417,8 +417,9 @@ def _daemon_env(
         if not _explicit_driver_node(env):
             _write_driver_node(env, prior_carried, selected=True)
     env["CLAUDEXOR_CONFIG_DIR"] = str(config_dir)
-    # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes.
-    for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT"):
+    # Loopback-only ephemeral port is the engine default; scrub operator-level overrides that cross homes. The
+    # Claude Code model source comes only from the owner's setting, at our own start (claudexor_model_source.carry).
+    for crossing in ("CLAUDEXOR_DAEMON_SOCK", "CLAUDEXOR_CONTROL_PORT", "CLAUDEXOR_CLAUDE_MODEL_SOURCE"):
         env.pop(crossing, None)
     if command:
         command_bin = pathlib.Path(command[0]).parent
@@ -588,6 +589,7 @@ class OwnedClaudexorDaemon:
             "engine_build_sha": self._engine_build_sha,
             "self_started": self_started,
             "extra_ca": getattr(proc, "_ouroboros_extra_ca", None) if self_started else None,
+            "claude_model_source": getattr(proc, "_ouroboros_claude_source", None) if self_started else None,
             "runtime": runtime,
             "last_error": self._last_error or None,
             # Typed foreign-home disclosure ('' = ours): a marker naming another
@@ -602,21 +604,26 @@ class OwnedClaudexorDaemon:
     def _check_start_generation(self, generation: int) -> None:
         """A Stop retires in-flight callers, never a later explicit start."""
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.server_control import panic_termination_requested
 
-        if self._panic_requested or self._stopping or generation != self._generation:
+        if self._panic_requested or self._stopping or generation != self._generation or panic_termination_requested():
             raise ClaudexorUnavailable(
                 "daemon_start_cancelled", "owned daemon startup was cancelled by Stop",
                 status_code=503,
             )
 
     def _startup_pids(self) -> set[int]:
-        """Join only this lifecycle's existing custody; election stays in the engine."""
+        """Join only this lifecycle's existing custody; election stays in the engine. Our own running child is known
+        by its handle, so a wait for it outlives a moment when the ledger cannot be read."""
         from ouroboros.config import DATA_DIR
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.process_custody import live_daemon_root_pids
 
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return {proc.pid}
         try:
-            pids = live_daemon_root_pids(
+            return live_daemon_root_pids(
                 pathlib.Path(DATA_DIR), retained_purposes={CUSTODY_PURPOSE},
                 purposes={CUSTODY_PURPOSE}, strict=True,
             )
@@ -625,10 +632,6 @@ class OwnedClaudexorDaemon:
                 "daemon_startup_unknown", "owned daemon custody is unreadable; no replacement was spawned",
                 status_code=503,
             ) from exc
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
-            pids.add(proc.pid)
-        return pids
 
     def _accept_endpoint(self, endpoint: Any, generation: int) -> Any:
         self._check_start_generation(generation)
@@ -791,12 +794,14 @@ class OwnedClaudexorDaemon:
         env = _daemon_env(config_dir, command=selected.command, shed_run_scopes=True)
         log_path = config_dir / "daemon.log"
         from ouroboros.claudexor_ca import engine_trust
+        from ouroboros.claudexor_model_source import carry, start_fact
         from ouroboros.config import DATA_DIR
         from ouroboros.process_custody import spawn_supervised
         from ouroboros.platform_layer import subprocess_new_group_kwargs
 
         log.info("Spawning owned claudexord under %s from %s on %s", config_dir, selected.source, selected.command[0])
         extra_ca = engine_trust(env)  # the owner's certificates as Settings reads now, for this start only
+        claude_source = start_fact(env, carry(env))  # and the owner's Claude Code model source choice
         _write_ownership_marker()
         with self._lock:
             self._check_start_generation(generation)
@@ -817,7 +822,7 @@ class OwnedClaudexorDaemon:
                     drive_root=pathlib.Path(DATA_DIR),
                     purpose=CUSTODY_PURPOSE,
                     scope="daemon",
-                    on_spawn=lambda child: self._publish_child(child, extra_ca),
+                    on_spawn=lambda child: self._publish_child(child, extra_ca, claude_source),
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=sink,
@@ -828,14 +833,19 @@ class OwnedClaudexorDaemon:
         if selected.source == "preserved":  # a child was spawned (a join returned above): said once, rowed once
             self._supervisor_row(served_runtime.fallback_start_row(selected))
 
-    def _publish_child(self, proc, extra_ca: Optional[Dict[str, Any]]) -> None:
-        """Expose the owned handle and its CA facts before custody I/O; retire a raced Panic spawn."""
-        proc._ouroboros_extra_ca = extra_ca
+    def _publish_child(self, proc, extra_ca: Optional[Dict[str, Any]], claude_source: Optional[dict] = None) -> None:
+        """Expose the owned handle and its start facts before custody I/O; retire a raced Panic spawn."""
+        proc._ouroboros_extra_ca, proc._ouroboros_claude_source = extra_ca, claude_source
         self._proc = proc
-        if self._panic_requested:
+        from ouroboros.server_control import panic_termination_requested
+
+        if self._panic_requested or panic_termination_requested():  # also one that found no manager to ask
             self.panic_stop(request_only=True)
 
     def _wait_for_start(self, generation: int, startup_wait_sec: Optional[float]) -> Any:
+        """Wait for the engine's authenticated address within the caller's allowance while a start of this
+        installation lives: our own child, or a peer's in the process ledger, where the winner of an election our
+        child lost stands. Two looks in a row that find neither end the wait."""
         from ouroboros.gateways.claudexor import _OBSERVATION_READ_TIMEOUT, SHORT_POLL_TIMEOUT_SEC, ClaudexorUnavailable
 
         wait = _SPAWN_WAIT_SEC if startup_wait_sec is None else max(0.0, float(startup_wait_sec))
@@ -843,7 +853,8 @@ class OwnedClaudexorDaemon:
         deadline = started + wait
         caller = getattr(self._attach, "deadline", None)  # the attaching caller's own allowance ends it sooner
         if caller is not None and caller < deadline:
-            deadline, wait = caller, max(0.0, caller - started)
+            deadline = caller
+        census_at, absent = started, 0
         while True:
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
@@ -852,10 +863,20 @@ class OwnedClaudexorDaemon:
             endpoint = self._alive_endpoint(timeout_sec=min(remaining, SHORT_POLL_TIMEOUT_SEC))
             if endpoint is not None:
                 return self._accept_endpoint(endpoint, generation)
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(_SPAWN_POLL_SEC, remaining))
+            now, own = time.monotonic(), self._proc
+            if now >= census_at and (own is None or own.poll() is not None):  # our own child does not run
+                try:
+                    alive = bool(self._startup_pids())
+                except ClaudexorUnavailable:  # a ledger that cannot be read names no dead start
+                    alive = True
+                if alive:  # a peer's start: the ledger is read once a window
+                    census_at, absent = now + _SPAWN_WAIT_SEC, 0
+                elif (absent := absent + 1) > 1:  # the second look: a peer writes its row just after its spawn
+                    break
+            if deadline > now:
+                time.sleep(min(_SPAWN_POLL_SEC, deadline - now))
         self._check_start_generation(generation)
+        wait = time.monotonic() - started
         pids = self._startup_pids()
         detail = self._startup_diagnostic(pids)
         if pids:  # a live listener that accepted and stayed silent is not answering, not starting
@@ -1412,7 +1433,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
                         else daemon.ensure_running(startup_wait_sec=startup_wait_sec))
             proven = True
         except ClaudexorUnavailable as exc:
-            unanswered = exc.code in ("daemon_not_answering", "daemon_starting")
+            unanswered = exc.code in ("daemon_not_answering", "daemon_starting", "runtime_install_in_progress")
             if deadline is None or not unanswered or time.monotonic() >= deadline:
                 raise
             time.sleep(min(_ADMISSION_POLL_SEC, max(0.0, deadline - time.monotonic())))

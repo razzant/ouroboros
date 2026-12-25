@@ -6,6 +6,7 @@ import logging
 
 from ouroboros.chat_references import origin_reply
 from ouroboros.cost_projection import carry_cost_meta
+from ouroboros.outcome_ending import recorded_phase
 from ouroboros.outcomes import _merge_objective_warning, normalize_outcome_axes
 from ouroboros.task_finalization import schedule_report_run
 
@@ -128,11 +129,16 @@ def matches_result_attempt(row, attempt):
     return True  # a legacy unnumbered carrier can still display the task's result
 
 
+def _child_words(row) -> bool:
+    """A child's own answer row, its end saved with it or not: no progress line, no host's notice."""
+    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
+            and not row.get("is_progress") and not row.get("system_type"))
+
+
 def _child_report(row) -> bool:
     """A child's own final as it was saved with its end: its words, status and ordinal, or no ordinal, publish one
     attempt; its lineage says only who wrote it (CLIENT_CONTRACT §5, #4549). Words saved without an end are not one."""
-    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
-            and bool(row.get("task_terminal_status")) and not row.get("is_progress") and not row.get("system_type"))
+    return _child_words(row) and bool(row.get("task_terminal_status"))
 
 
 def matches_history_attempt(row, attempt):
@@ -775,9 +781,13 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
 
 
 def apply_current_ending(row: dict, facts: dict) -> None:
-    """Backfill current metadata without replacing a same-attempt publication's notice."""
+    """Backfill current metadata without replacing a same-attempt publication's notice or an answer's own origin. A child's
+    words saved before such rows named their author take none from its result, as their replay (``send_with_budget``)."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    if _child_words(row) or (row.get("role") == "assistant" and row.get("terminal_origin")):
+        # Who wrote these words, as their row was saved, whatever ended the attempt.
+        facts = {key: value for key, value in facts.items() if key != "terminal_origin"}
     if facts.get("suggested_name") and not facts.get("own_time_title"):
         row.pop("own_time_title", None)  # absence in the selected name supersedes an earlier stamp
     if row.get("msg_type"):  # a links, media or card row owns its own heading and is never a convertible task card
@@ -828,7 +838,7 @@ def recorded_ending_labels(row: dict) -> dict:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
         labels["place_origin"] = dict(row["place_origin"])
-    for key in ("wake_silent", "quiet_effective", "schedule_report_only", "named_by_summary",
+    for key in ("wake_silent", "quiet_effective", "spoke_elsewhere", "schedule_report_only", "named_by_summary",
                 "convertible_to_project", "main_message_sent"):
         if type(row.get(key)) is bool and (key != "named_by_summary" or "wake_summary" in labels):
             labels[key] = row[key]
@@ -917,6 +927,8 @@ def _copy_recorded_outcomes(rec: dict, entry: dict) -> None:
             facts = recorded_ending_details(outcome)
             facts.update({k: outcome[k] for k in ("status", "task_terminal_status", "outcome_phase", "outcome_final",
                           "task_completion", "artifact_status", "terminal_delivery", "revision") if k in outcome})
+            if "outcome_phase" in outcome:
+                facts["outcome_phase"] = recorded_phase(outcome)
             if (isinstance(outcome.get("terminal_time"), dict)
                     and outcome["terminal_time"].get("source") in {"executor_terminal", "supervisor_cancel"}):
                 facts["terminal_time"] = dict(outcome["terminal_time"])
@@ -974,4 +986,6 @@ def copy_task_summary_metadata(rec: dict, entry: dict) -> None:
     # converts legacy pairs deprecated-wins, exposing only honest names.
     rec.update(carry_cost_meta(entry))
     # Live-card axes/origin are row fallbacks; persisted task_results override them.
-    rec.update({key: entry[key] for key in ("outcome_phase", "outcome_final", "initiator", "continue_requester") if key in entry})
+    rec.update({key: entry[key] for key in ("outcome_final", "initiator", "continue_requester") if key in entry})
+    if "outcome_phase" in entry:
+        rec["outcome_phase"] = recorded_phase(entry)

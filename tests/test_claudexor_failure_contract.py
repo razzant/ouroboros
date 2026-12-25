@@ -4,7 +4,6 @@ cleanup (4A), and routing-evidence observations (2A)."""
 
 from __future__ import annotations
 
-import asyncio
 import email.utils
 import importlib
 import json
@@ -113,7 +112,7 @@ def test_inspect_route_distinguishes_paid_refusal_incomplete_reply_and_lost_send
                        result(outcome="incomplete"), dict(result(), message=None), result(outcome="unknown")]
     gateway.dispatch = ["response_received"] * 3 + ["unknown"]
     with pytest.raises(llm_claudexor.ClaudexorModelError):
-        asyncio.run(client.chat_async([], MODEL))
+        client.chat([], MODEL)
     client.chat([], MODEL)
     for _ in range(2):
         with pytest.raises(llm_claudexor.ClaudexorModelError):
@@ -551,7 +550,7 @@ def test_inline_retry_backoff_and_sole_account_364s_zero_early_redials():
         res = fc.wait_until_vendor_retry_after(
             episode,
             note_interval=120.0,
-            remaining_fn=lambda: (3600.0, False),
+            remaining_fn=lambda: 3600.0,
             sleep_fn=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s), False)[2],
             on_slice=lambda _s, _r: None,
             on_end=lambda _d: False,
@@ -1169,7 +1168,8 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
 
 
 def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
-    # Elapsed time in _ended() uses live monotonic clock, and vendor_paced redial failure never says "Provider connection restored" (Neon #5, Astra #25, Opus #M3/L5).
+    # A chat turn sits out the whole vendor Retry-After (no window of its own cuts it), and a vendor-paced redial that
+    # failed never says "Provider connection restored": its durable row names the closure.
     now = [2000.0]
     notes = []
     orig_mono = loop_transport.time.monotonic
@@ -1180,15 +1180,14 @@ def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
         ep = loop_transport.TransportWaitEpisode(
             wait_cause="provider_transient",
             started_monotonic=2000.0,
-            interactive=True,
-            wait_bound_sec=180.0,
-            vendor_retry_after_until=2364.0,
+            vendor_retry_after_until=3364.0,
             vendor_paced=True,
         )
         orig_sleep = loop_transport.interruptible_wait_sleep
         loop_transport.interruptible_wait_sleep = lambda s, _w: (now.__setitem__(0, now[0] + s), False)[1]
         try:
-            tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, task_attempt=1, _accumulated_usage={}))
+            tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, task_attempt=1, _accumulated_usage={},
+                                                         is_direct_chat=True))
             cont = loop_transport.transport_wait_step(
                 ep, tools=tools, error_kind="provider_transient", drive_root=tmp_path, drive_logs=tmp_path,
                 task_id="t-wait", model="claudexor::codex=gpt-6.2-astra",
@@ -1196,13 +1195,12 @@ def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
             )
         finally:
             loop_transport.interruptible_wait_sleep = orig_sleep
-        assert cont is False
-        assert any("after 3.0 min" in n for n in notes)
+        assert cont is True and now[0] == 3364.0 and ep.redials == 1
+        assert notes == []  # said once where the wait began: no clock repeats it
 
-        # Redial failure without fresh Retry-After on vendor_paced episode uses honest wording (not "Provider connection restored").
         notes2 = []
         ep2 = loop_transport.TransportWaitEpisode(
-            wait_cause="provider_transient", started_monotonic=1640.0, interactive=True, vendor_paced=True,
+            wait_cause="provider_transient", started_monotonic=1640.0, vendor_paced=True,
         )
         ctx2 = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False, _accumulated_usage={})
         ended_ep = loop_transport.reconcile_transport_wait(
@@ -1210,8 +1208,9 @@ def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
             drive_logs=tmp_path, task_id="t-wait2", model="claudexor::codex=gpt-6.2-astra",
             emit_progress=lambda txt, **_kw: notes2.append(txt),
         )
-        assert ended_ep is None
-        assert notes2 and "Provider connection restored" not in notes2[0] and "Retry-After" in notes2[0]
+        assert ended_ep is None and notes2 == []
+        rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert (rows[-1]["phase"], rows[-1]["detail"]) == ("ended", "vendor_retry_after_failed")
     finally:
         loop_transport.time.monotonic = orig_mono
         fc.time.monotonic = orig_fc_mono

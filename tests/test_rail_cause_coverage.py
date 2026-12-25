@@ -100,6 +100,16 @@ def test_a_helper_the_host_could_not_start_says_why_in_words_on_its_card():
         assert _completion_verdict(_reaped(code), {}) == f"{TASK_CAUSE_PHRASES[code]}.", code
 
 
+def test_work_refused_or_lost_before_its_admission_says_why_in_words():
+    """Codes minted at the admission seams, outside the registries above: every one of them ended real work of one week
+    under "no description yet", and a person cannot act on that."""
+    from supervisor.workspace_preparation import INTERRUPTED_BY_GENERATION_EXIT, INTERRUPTED_BY_RESTART, REQUEST_LOST
+
+    for code in (REQUEST_LOST, INTERRUPTED_BY_RESTART, INTERRUPTED_BY_GENERATION_EXIT, "root_owner_paused",
+                 "delegation_rights_may_fan_out", "project_routing_fence_changed", "consciousness_task_limit"):
+        assert _completion_verdict(_reaped(code), {}) == f"{TASK_CAUSE_PHRASES[code]}.", code
+
+
 def test_the_twins_carry_byte_identical_sentences_for_every_key():
     twin = TWIN.read_text(encoding="utf-8")
     for code, sentence in TASK_CAUSE_PHRASES.items():
@@ -141,7 +151,7 @@ def test_a_reaped_row_states_the_rail_in_owner_words(subtests):
     for reason in TIMEOUT_TERMINAL_REASONS:
         with subtests.test(reason=reason):
             record = _reaped(reason)
-            assert outcome_phase(record, {}) == "error"
+            assert outcome_phase(record, {}) == "cancelled"
             expected = f"{TASK_CAUSE_PHRASES[reason]}."
             assert _completion_verdict(record, {}) == _completion_verdict({}, record) == expected
 

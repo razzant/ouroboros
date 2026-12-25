@@ -1477,7 +1477,7 @@ def test_update_project_provenance_fields_and_tombstone(tmp_path):
     assert get_project(data, "p1") is None
     assert get_reserved_project(data, "p1")["lifecycle"] == "tombstoned"
     assert project_binding_for_task(data, "t1") is not None
-    with pytest.raises(ValueError, match="permanently reserved"):
+    with pytest.raises(RuntimeError, match="permanently reserved"):
         create_project(data, "p1", name="Resurrected")
     assert folder.is_dir()  # the folder is NEVER touched by delete
 
@@ -2010,6 +2010,15 @@ def test_promote_source_registers_derived_project_and_mirrors_conflict(tmp_path,
     ws4, _, err4, _, _ = resolve_promote_source(ctx, "https://example.com/myrepo.git", "myrepo")
     assert ws4 == "" and "conflict" in err4
 
+    # The id derived from the source stays with a deleted project; the refusal names the way on.
+    from ouroboros.projects_registry import begin_project_deletion, complete_project_deletion
+
+    for retire in (begin_project_deletion, complete_project_deletion):
+        retire(data, "myrepo")
+        ws5, _, err5, pid5, _ = resolve_promote_source(ctx, str(folder), "")
+        assert ws5 == "" and pid5 == "myrepo" and err5.startswith("project_routing_fence:")
+        assert "with project_name and without project_id" in err5
+
 
 def test_promote_with_a_source_keeps_the_display_name_the_model_gave(tmp_path, monkeypatch):
     """A sourced promotion registers the row in its off-loop half, BEFORE the named create.
@@ -2053,6 +2062,101 @@ def test_promote_with_a_source_keeps_the_display_name_the_model_gave(tmp_path, m
     _, _, err3, pid3, created3 = resolve_promote_source(
         ctx, str(longer), "long-title", project_name="x" * (PROJECT_NAME_MAX + 1))
     assert err3 == "" and created3 is True and get_project(data, pid3)["name"] == "long-title"
+
+    # An id chosen from a name that only shares it is refused: that room keeps its name and takes no folder.
+    one, other = "x" * 64 + " one", "x" * 64 + " other"
+    shared = create_project(data, project_id_from_display_name(one), name=one)["id"]
+    refused = resolve_promote_source(ctx, str(plain), shared, project_name=other, by_name=True)
+    assert refused[2].reason == "project_routing_fence_changed" and refused[4] is False
+    assert "Try again by name" in str(refused[2])
+    assert (get_project(data, shared)["name"], get_project(data, shared)["working_dir"]) == (one, "")
+
+
+@pytest.mark.parametrize("name", ["Київ", "x" * 64 + " east"], ids=["non-ascii", "long"])
+@pytest.mark.parametrize("rename_at", [None, "before_source", "create_project", "update_project"])
+def test_promoted_source_uses_a_named_replacement_only_while_it_answers_to_that_name(tmp_path, monkeypatch, name, rename_at):
+    from ouroboros import project_sources, projects_registry as registry
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.promotion_source import resolve_promote_source
+
+    data = tmp_path / "data"
+    ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=tmp_path / "repo")
+    old = named_project_view(data, name)["project_id"]
+    registry.create_project(data, old, name=name)
+    registry.begin_project_deletion(data, old)
+    registry.complete_project_deletion(data, old)
+    prior = registry.get_reserved_project(data, old, strict=True)
+    pid = named_project_view(data, name)["project_id"]
+    assert pid != old
+    registry.create_project(data, pid, name=name, origin="promote_chat_to_task")
+    registry.update_project(data, pid, no_folder={"at": "2026-12-22T00:00:00Z", "by": "owner"})
+    assert named_project_view(data, name)["project_id"] == pid
+    folder = tmp_path / "input"
+    folder.mkdir()
+
+    def rename():
+        # An explicitly chosen title equal to the id is not the legacy unnamed row.
+        return registry.update_project(data, pid, name=pid)
+
+    competing = []
+    if rename_at == "before_source":
+        competing.append(rename())
+        monkeypatch.setattr(project_sources, "validate_attach_path", lambda *a, **k: pytest.fail("source was inspected"))
+    elif rename_at:
+        original = getattr(registry, rename_at)
+
+        def interleave(*args, **kwargs):
+            monkeypatch.setattr(registry, rename_at, original)
+            competing.append(rename())
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(registry, rename_at, interleave)
+
+    ws, _, error, effective, created = resolve_promote_source(ctx, str(folder), pid, project_name=name, by_name=True)
+    assert effective == pid and not created
+    if rename_at:
+        assert not ws and error.reason == "project_routing_fence_changed"
+        assert "Try again by name" in str(error)
+        [renamed] = competing
+        assert not renamed["name_is_fallback"] and renamed["working_dir"] == "" and "no_folder" in renamed
+        assert registry.get_reserved_project(data, pid, strict=True) == renamed
+    else:
+        assert not error and ws == str(folder.resolve())
+        row = registry.get_reserved_project(data, pid, strict=True)
+        assert row["name"] == name and row["working_dir"] == ws and "no_folder" not in row
+        assert resolve_promote_source(ctx, str(folder), pid, project_name=name, by_name=True)[2:] == ("", pid, False)
+        # Explicit id still selects that room even when the supplied name no longer matches.
+        rename()
+        assert resolve_promote_source(ctx, str(folder), pid, project_name=name)[2:] == ("", pid, False)
+        assert registry.get_reserved_project(data, pid, strict=True)["trusted_at"] == row["trusted_at"]
+    assert registry.get_reserved_project(data, old, strict=True) == prior
+
+
+def test_a_sourced_room_too_long_to_name_answers_only_to_the_title_that_made_it(tmp_path):
+    """Its row shows a shortened title, while only the whole title finds it by name."""
+    from ouroboros import projects_registry as registry
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.promotion_source import resolve_promote_source
+
+    data, folder = tmp_path / "data", tmp_path / "input"
+    folder.mkdir()
+    ctx = types.SimpleNamespace(DRIVE_ROOT=data, REPO_DIR=tmp_path / "repo")
+    title, pid = "x" * (registry.PROJECT_NAME_MAX + 1), "x" * 64
+
+    def start(name):
+        return resolve_promote_source(ctx, str(folder), pid, project_name=name, by_name=True)[2:]
+
+    assert named_project_view(data, title)["project_id"] == pid and start(title) == ("", pid, True)
+    assert registry.get_project(data, pid)["name"] == title[:79] + "…"
+    assert named_project_view(data, title)["project"]["id"] == pid and start(title) == ("", pid, False)
+    for other in (pid + " east", pid):
+        assert named_project_view(data, other)["project"] is None
+        error = start(other)[0]  # chosen before that room existed
+        assert error.reason == "project_routing_fence_changed" and "Try again by name" in str(error)
+    registry.update_project(data, pid, name=pid)  # now a name of its own, which replaces the title
+    assert "name_key" not in registry.get_project(data, pid)
+    assert named_project_view(data, pid)["project"]["id"] == pid
+    assert named_project_view(data, title)["project"] is None
 
 
 def test_a_sourced_rooms_first_model_is_set_where_its_row_is_registered(tmp_path, monkeypatch):

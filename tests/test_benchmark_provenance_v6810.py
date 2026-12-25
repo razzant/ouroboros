@@ -74,6 +74,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "model_queue_publish_failed": (False, "owner_model.py: primary saved, queue publication unconfirmed; not a task terminal"),
     "model_wake_failed": (False, "owner_model.py: primary saved, wake unconfirmed; the same request can repair delivery"),
     "settings_undo_unavailable": (False, "gateway/owner_settings.py: Undo refused with HTTP 409 before a write, no task ends"),
+    "settings_unreadable": (False, "gateway/onboarding_host.py: HTTP 409, the setup page is refused over a settings file nobody could read; no task ends"),
     "main_binding_invalid": (False, "gateway/owner_settings.py and task_model_wait.py: a Main model/account binding refused with HTTP 400 before it is saved or served; no execution is truncated"),
     "provider_response_failed": (False, "tools/search.py: a web-search provider's failed or incomplete response is reported to the calling tool as its own error; the task continues, never a task terminal"),
     "authoring_handover_incomplete": (False, "loop_nudges.py: after a handover reminder the successor returned text without doing work or selecting the result; a degraded outcome, not a runtime cutoff"),
@@ -250,12 +251,10 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     ),
     "task_exception": (False, "agent.py:777 the attempt ran and crashed; an honest failure"),
     "capability_profile_mismatch": (False, "control_delegation.py:81 rejected delegate call"),
-    "target_not_steerable": (False, "tools/control_relay.py tell_task: the routed note was rejected or needs a manual target; the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
-    "confirmation_timeout": (False, "tools/control_relay.py tell_task: the routing receipt did not confirm the note in time (it may still land); the calling tool's TOOL_REPORTED_FAILURE meta, never a task terminal"),
     "option_index_required": (False, "gateway/task_decision.py quiz-answer HTTP 400 validation; an owner-UI refusal, never a trial rail"),
     "action_invalid": (False, "gateway/task_decision.py rejects an unknown owner decision action (HTTP 400); no task transition"),
     "close_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for closure (HTTP 400); no task transition"),
-    "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text or exceeds 2000 characters (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
+    "close_reason_invalid": (False, "gateway/task_decision.py refuses a closure reason that is not text (HTTP 400); a blank one records the owner's standard sentence; the question remains unanswered, no task transition"),
     "quiz_close_failed": (False, "gateway/task_decision.py closure ingress failed (HTTP 503); question delivery may remain owed, but no task attempt was truncated"),
     "dismiss_payload_invalid": (False, "gateway/task_decision.py rejects answer fields or a non-quiz target for the owner's removal of an unknown delivery (HTTP 400); no task transition"),
     "quiz_dismiss_failed": (False, "gateway/task_decision.py removal ingress failed (HTTP 503); the answer and its unknown delivery stay as recorded, no task attempt was truncated"),
@@ -316,10 +315,6 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "decision_family_not_served": (False, "gateway/task_decision.py ingress refusal (501)"),
     "malformed_decision_id": (False, "gateway/task_decision.py ingress refusal (400)"),
     "comment_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
-    "comment_too_long": (
-        False,
-        "gateway/task_decision.py verbatim-comment refusal (400) — refuses instead of truncating",
-    ),
     "option_index_invalid": (False, "gateway/task_decision.py ingress refusal (400)"),
     # #4247 (a question answered with a file, and the bridge's rejoin after an unknown outcome): HTTP replies on the
     # owner-answer ingress; the asking task keeps waiting or running as it was, so no trial ends with any of them.

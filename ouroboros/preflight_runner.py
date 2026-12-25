@@ -14,16 +14,17 @@ import sys
 import time
 from typing import NamedTuple, Optional, Sequence
 
-from ouroboros import preflight_packages
+from ouroboros import preflight_packages, preflight_whose as whose
+from ouroboros.preflight_lanes import Lanes, Stopped, record_lane, settled_block
 from ouroboros.preflight_diagnosis import (
     _PYTEST_EXIT_NO_TESTS as _PYTEST_EXIT_NO_TESTS,
     _TIMEOUT_CALLBACK_LINE, _WORKER_CRASH_PATTERNS, _classify_pass_result as _render_pass_result,
-    _containment_failed, _diagnosis as _diagnosis, _plugin_missing_remediation, _prepend_reading,
+    _containment_failed, _diagnosis as _diagnosis, _plugin_missing_remediation,
     _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt, gate_command_timeout,
 )
 from ouroboros.preflight_probe import (  # the gate's plugin in the candidate run and the admission beside it: its public contract
     MIN_PREFLIGHT_WORKERS, WORKER_PROBE_MODULE, allocated_worker_count, install_worker_probe, observed_worker_ids,
-    fresh_collection, fresh_results_pointer, probe_dir, recorded_admission, recorded_collection, recorded_session,
+    fresh_collection, fresh_results_pointer, fresh_worker_log, probe_dir, recorded_admission, recorded_collection, recorded_session,
 )
 
 # Node lane of the gate (`run_hermetic_pytest` calls it once the candidate is
@@ -35,6 +36,8 @@ from ouroboros.test_environment import gate_root
 
 
 DEFAULT_PYTEST_ARGS = ["tests/", "-q", "--tb=line", "--no-header"]
+# The one legacy pass: like every other, it runs on past a module that does not import.
+SINGLE_PASS_ARGS = [*DEFAULT_PYTEST_ARGS, "--continue-on-collection-errors"]
 
 # SSOT for the costly marker lanes that never belong in a local/gate run. It is
 # byte-identical to the ``-m`` expression in pyproject.toml ``addopts`` and is
@@ -61,8 +64,8 @@ PARALLEL_PASS_FLAGS = [
     "--timeout=300",
 ]
 # The serial pass (`serial("exclusive")` alone, one process) carries the same per-test hang bound and none of
-# the xdist flags.
-SERIAL_PASS_FLAGS = ["--timeout=300"]
+# the xdist flags. One process stops at a module that does not import; xdist runs the rest, and so must this pass.
+SERIAL_PASS_FLAGS = ["--timeout=300", "--continue-on-collection-errors"]
 # The marker that splits the two passes: tests/conftest.py derives it from `serial("exclusive")`.
 EXCLUSIVE_MARKER = "exclusive"
 
@@ -179,7 +182,7 @@ def _preflight_pass_specs(
         explicit = list(pytest_args)
         return [_make_pass("single", explicit or list(DEFAULT_PYTEST_ARGS))]
     if _serial_escape_hatch_enabled():
-        return [_make_pass("single", list(DEFAULT_PYTEST_ARGS))]
+        return [_make_pass("single", list(SINGLE_PASS_ARGS))]
     target, *output_flags = DEFAULT_PYTEST_ARGS
     return [
         _make_pass(
@@ -212,7 +215,7 @@ def _run_git(
     args: Sequence[str],
     *,
     input_text: "str | bytes" = "",
-    timeout: int = 30,
+    timeout: Optional[int] = 30,
     binary_stdout: bool = False,
 ) -> subprocess.CompletedProcess:
     # BINARY pipes, decoded here so callers keep the str contract: text-mode pipes
@@ -268,7 +271,6 @@ _PRE_COMMIT_BASELINE_REFS = ("HEAD",)
 # Phase label the pre-commit review passes; anything else keeps the wider
 # post-commit baseline, so an unrecognised value fails toward MORE blocking.
 PRE_COMMIT_PHASE = "pre_commit"
-_PRECOMMIT_READING_MARKER = "precommit-reading"
 
 
 def _baseline_refs(phase: str) -> tuple:
@@ -589,25 +591,24 @@ def _verify_preflight_plugins(agent_python: str, probe_root: pathlib.Path) -> li
     return _probe_plugins(agent_python, probe_root, env=env)
 
 
-_DEFAULT_PREFLIGHT_TIMEOUT_SEC = 1800  # a selected run's total; the full suite has none
+def _unbounded(selection, pytest_args) -> bool:
+    """What the owner's time limit for a selected run leaves alone: the whole default suite (a selection says so itself;
+    without one, a run with no argv of its caller's) and an official update's resolution, which no repeat gets past it."""
+    return selection.tier == "full" or getattr(selection, "official", False) if selection is not None else pytest_args is None
 
 
-def _full_tier(selection, pytest_args) -> bool:
-    """The whole default suite: a selection says so itself; without one, a run with no argv of its caller's."""
-    return selection.tier == "full" if selection is not None else pytest_args is None
+def _resolve_preflight_timeout(timeout: Optional[int] = None, *, unbounded: bool = False) -> Optional[int]:
+    """The total budget, in seconds, of the lanes that decide a run (Node, the passes and what is asked again); None,
+    the default, is no budget.
 
-
-def _resolve_preflight_timeout(timeout: Optional[int] = None, *, full: bool = False) -> Optional[int]:
-    """The total budget, in seconds, of the lanes that decide a run (Node, the passes); None is no budget.
-
-    A bounded run (a selected tier, an explicit pytest argv) takes the env override
-    (`OUROBOROS_PREFLIGHT_TIMEOUT_SEC`, one SSOT across callers, the Android entry's slower default), then the
-    caller's own, then `_DEFAULT_PREFLIGHT_TIMEOUT_SEC`. The full suite takes only a caller's own: how long the
-    whole suite honestly takes is this install's to find, and a constant below it makes every full proof red, so
-    a full run ends by its tests' own 300 s bound, the containment proof and the owner's Stop, and records how
-    long it took. The residual of that choice (owner 5A): nothing bounds a full run's collection or its bytecode
-    warm, so a candidate whose test import blocks holds a full gate until Stop."""
-    raw = None if full else os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
+    How long a suite or a selection of it honestly takes is this install's to find: a constant below it makes every
+    proof on a slow computer red, whatever the change did (owner 5A for the full suite; #2110 and a four-core server
+    for a selection). A run therefore ends by its tests' own 300 s bound, the containment proof and the owner's Stop,
+    and records how long it took. A bounded run (a selected tier, an explicit pytest argv) takes the env override
+    (`OUROBOROS_PREFLIGHT_TIMEOUT_SEC`, one SSOT across callers), then the caller's own; an ``unbounded`` one only the
+    latter. The residual: nothing bounds a run's collection or its bytecode warm, so a candidate whose test import
+    blocks holds the gate until Stop."""
+    raw = None if unbounded else os.environ.get("OUROBOROS_PREFLIGHT_TIMEOUT_SEC")
     if raw:
         try:
             parsed = int(float(raw))
@@ -615,9 +616,7 @@ def _resolve_preflight_timeout(timeout: Optional[int] = None, *, full: bool = Fa
                 return parsed
         except (TypeError, ValueError, OverflowError):
             pass
-    if timeout is not None:
-        return timeout
-    return None if full else _DEFAULT_PREFLIGHT_TIMEOUT_SEC
+    return timeout
 
 
 def _terminate_preflight_tree(proc: "subprocess.Popen", temp_root: pathlib.Path) -> None:
@@ -698,7 +697,7 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
     """Run ONE contained lane of the gate (a pytest pass, the bytecode warm) in the prepared worktree.
 
     ``timeout`` is the caller's exact remaining share of the TOTAL budget and stays a float — rounding it up
-    would let the last lane outlive the total; None when the run has no total budget (the full suite).
+    would let the last lane outlive the total; None when the run has no total budget.
 
     Returns a ``CapturedPass``: ``(returncode, combined_output, containment_error)`` plus the lane's own
     diagnostic errors and container token. ``returncode is None`` means the lane exhausted its slice of the
@@ -721,17 +720,8 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
     container = ProcessContainer(lifeline=True, overload=True)
     output = FileOutput(temp_root, lane)
     proc = None
-    directory, case_salt = None, b""
     try:
         env = _preflight_env(temp_root, worktree, node=node)
-        if lane == "pytest" and (temp_root / _PRECOMMIT_READING_MARKER).is_file():
-            try:
-                case_salt = os.urandom(16)
-            except OSError:
-                pass  # The test lane remains usable without its diagnostic identity.
-            if case_salt:
-                directory = output.root / "session"
-                env.update(OUROBOROS_PRECOMMIT_SESSION_DIR=str(directory), OUROBOROS_PRECOMMIT_CASE_SALT=case_salt.hex())
         proc = container.spawn(argv, background=True, cwd=str(worktree), env=env,
                                stdout=output.stdout, stderr=output.stderr)
         try:
@@ -747,16 +737,13 @@ def _execute_lane(argv: Sequence[str], worktree: pathlib.Path, temp_root: pathli
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 reap_error = reap_error or f"direct {lane} process did not exit after reap"
-        preview = output.finish(returncode=returncode, containment_error=reap_error, argv=argv,
-                                **({"case_key_salt": case_salt.hex()} if case_salt else {}))
+        preview = output.finish(returncode=returncode, containment_error=reap_error, argv=argv)
         if lane == "pytest":
             try:
                 preview = _controller_diagnostics(output.root) + preview
             except OSError as exc:
                 output.failed("controller diagnostics", exc)
-        result = CapturedPass(returncode, preview, reap_error, output.errors, container.token)
-        result.session_directory, result.case_salt = directory, case_salt
-        return result
+        return CapturedPass(returncode, preview, reap_error, output.errors, container.token, container.peak_rss_bytes)
     except BaseException as exc:
         if proc is not None and proc.poll() is None:
             _terminate_preflight_tree(proc, temp_root)
@@ -905,9 +892,9 @@ def _warm_bytecode(agent_python, worktree, temp_root, evidence, timeout, files=(
     returncode, preview, reap_error = result = _execute_lane(argv, worktree, temp_root, timeout, "warm")
     facts = next((line.removeprefix("WARM_BYTECODE ").strip() for line in preview.splitlines()
                   if line.startswith("WARM_BYTECODE ")), "")
-    _record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors}, returncode=returncode,
-                 containment_error=reap_error, seconds=round(time.monotonic() - started, 1),
-                 facts=json.loads(facts) if facts else None)
+    record_lane(evidence, "warm", {"evidence_errors": result.evidence_errors, "peak_rss_bytes": result.peak_rss_bytes}, returncode=returncode,
+                containment_error=reap_error, seconds=round(time.monotonic() - started, 1),
+                facts=json.loads(facts) if facts else None)
     if reap_error:
         return _diagnosis(
             "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_CONTAINMENT_FAILED (hard block): the warm ran, but processes it "
@@ -944,9 +931,11 @@ def _ready_interpreter(passes, agent_python, temp_root, ctx, evidence, repo, loc
     return packages, ""
 
 
-def _add_hermetic_worktree(repo, worktree, timeout: float = 60) -> tuple[int, str, str]:
+def _add_hermetic_worktree(repo, worktree, timeout: Optional[float] = None) -> tuple[int, str, str]:
     """``git worktree add --detach worktree HEAD`` (HEAD's LF bytes on Windows too, paired with ``_apply_diff``) as a
-    tracked process group: ``(returncode, stderr, unproven)``. ``retire_tracked``'s measurement decides ``unproven``,
+    tracked process group: ``(returncode, stderr, unproven)``. No limit by default: a loaded computer took over five
+    minutes for these files, and a refusal there would blame the change for the disk; Stop ends the tracked group.
+    ``retire_tracked``'s measurement decides ``unproven``,
     never the returncode's sign: an add that exited by itself but whose whole tree that measurement did not find gone
     is ``unproven`` exactly like one that timed out or died by a signal (``subprocess.run``'s own kill reaches the
     parent only), and nothing is removed under it.
@@ -1064,14 +1053,6 @@ def _assemble_live_source(repo, worktree, evidence):
         raise
 
 
-def _record_lane(evidence, lane, result, **facts) -> None:
-    """One lane's observed exit/containment and its separate diagnostic errors."""
-    evidence.setdefault("lanes", []).append({"lane": lane, **facts})
-    fact = result.get if isinstance(result, dict) else lambda name, default: getattr(result, name, default)
-    evidence.setdefault("evidence_errors", []).extend(fact("evidence_errors", ()))
-    evidence.setdefault("containment_tokens", []).append(fact("containment_token", ""))
-
-
 def _missing_tests_tree(repo: pathlib.Path, phase: str, max_output: int) -> Optional[str]:
     """No `tests/` in the candidate: out of scope (None) when the baseline never had one, a hard block when it did.
 
@@ -1102,36 +1083,46 @@ def _missing_tests_tree(repo: pathlib.Path, phase: str, max_output: int) -> Opti
     return None
 
 
-def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error,
+def _parallelism_lost(spec, probe_module, temp_root, max_output) -> Optional[str]:
+    """The block of a nominally parallel pass that ran on fewer xdist workers than its admitted budget requires."""
+    if not spec.parallel or probe_module not in spec.args:
+        return None
+    observed = observed_worker_ids(temp_root)
+    required = min(MIN_PREFLIGHT_WORKERS, allocated_worker_count(temp_root))
+    if len(observed) >= required:
+        return None
+    return _diagnosis(
+        "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_PARALLELISM_LOST (hard block): "
+        f"the {spec.label} pass ran on {len(observed)} xdist "
+        f"worker(s), fewer than the {required} its admitted budget requires",
+        "A pass that never ran concurrently proves nothing about the "
+        "parallel-only defects this gate exists to catch, so it is not "
+        "accepted as green. Check the repository's pytest configuration for "
+        "an addopts entry that disables xdist, and the interpreter for a "
+        "pytest-xdist that cannot start workers. Set "
+        "OUROBOROS_PREFLIGHT_SERIAL=1 to take the legacy single serial pass "
+        "deliberately instead of getting a silently serial one.",
+        "workers observed: " + (", ".join(sorted(observed)) or "none"), max_output)
+
+
+def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error, in_flight,
                 recorded, collected, probe_module, temp_root, agent_python, max_output):
-    """The runner's existing order of blockers; reading follows this decision, never makes it."""
+    """The runner's order of blockers. ``pytest_exit`` is the one a red test explains (``whose.red_session``)."""
     returncode, output, reap_error = result
     if reap_error:
         return "containment", _containment_failed(spec.label, reap_error, max_output)
     if returncode is None:
+        running = ", ".join(map(whose.label, in_flight[:5]))
         return "timeout", _with_timeout_excerpt(
             f"⚠️ PRE_PUSH_TEST_ERROR: pytest timed out after {remaining:.0f} seconds "
-            f"in the {spec.label} pass (total budget {timeout} seconds)", output, max_output)
+            f"in the {spec.label} pass (total budget {timeout} seconds)"
+            + (f"; {len(in_flight)} test(s) were running, first {running}" if running else ""), output, max_output)
     if inventory_error and returncode in (0, _PYTEST_EXIT_NO_TESTS):
         return "inventory", f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_INVENTORY: {spec.label}: {inventory_error}"
     if returncode == _PYTEST_EXIT_NO_TESTS or returncode == 0 and collected == 0:
         return None, None
-    if returncode == 0 and spec.parallel and probe_module in spec.args:
-        observed = observed_worker_ids(temp_root)
-        required = min(MIN_PREFLIGHT_WORKERS, allocated_worker_count(temp_root))
-        if len(observed) < required:
-            return "parallelism", _diagnosis(
-                "⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_PARALLELISM_LOST (hard block): "
-                f"the {spec.label} pass returned green on {len(observed)} xdist "
-                f"worker(s), fewer than the {required} its admitted budget requires",
-                "A pass that never ran concurrently proves nothing about the "
-                "parallel-only defects this gate exists to catch, so it is not "
-                "accepted as green. Check the repository's pytest configuration for "
-                "an addopts entry that disables xdist, and the interpreter for a "
-                "pytest-xdist that cannot start workers. Set "
-                "OUROBOROS_PREFLIGHT_SERIAL=1 to take the legacy single serial pass "
-                "deliberately instead of getting a silently serial one.",
-                "workers observed: " + (", ".join(sorted(observed)) or "none"), max_output)
+    if returncode == 0 and (lost := _parallelism_lost(spec, probe_module, temp_root, max_output)):
+        return "parallelism", lost
     if returncode != 0:
         # Even an output budget too small to render a diagnosis must not green a red pass.
         return "pytest_exit", _classify_pass_result(
@@ -1141,54 +1132,33 @@ def _pass_block(spec, result, elapsed, remaining, timeout, inventory_error,
     return None, None
 
 
-def _gate_reading(evidence, *, cause=None, label=None, code=None, leak=False,
-                  gap="no structured reading for this block", reader=None):
-    """Keep the host's cause even when no attempt ran or the generation lacks its reader."""
-    if cause is None:
-        cleanup = evidence.get("cleanup")
-        leak = bool(cleanup and cleanup[4])
-        cause = evidence.get("block_cause") or ("containment" if leak else "gate_blocked")
-    unknown = {key: None for key in ("failed", "worker_lost", "collection_error", "in_flight", "not_run")}
-    # This reading describes one selected pass, not the number of lanes in the run.
-    # No selected pass does not establish zero attempts after execution begins.
-    attempts = 1 if label is not None else 0 if evidence.get("execution", "not_run") == "not_run" else None
-    if reader is not None:
-        try:
-            facts = reader.block(cause, label=label, exit_code=code, leak=leak, gap=gap)
-            if unknown.keys() <= facts.keys() and unknown.keys() <= facts["counts"].keys():
-                return {**facts, "attempts": attempts}
-        except Exception:
-            pass  # A mixed generation still has the gate's own block.
-    return {"cause": cause, "pass": label, "exit": code, "attempts": attempts,
-            "coverage": "unavailable", "gap": gap, **unknown,
-            "leak": [label or "gate"] if leak else [], "counts": {**unknown, "leak": int(leak)},
-            "evidence": {"gate": "result.json"}, "omitted": {}}
+def _starting_commits(repo: pathlib.Path, phase: str, base: Optional[str], ctx) -> tuple:
+    """``(starts, official)``. STARTS: the commits the tested change started from, where its red tests are asked again:
+    where a candidate left the serving line (``base`` once it is committed; what an earlier commit of its own broke is
+    its change), else its own parent. An official update being resolved has two, the person's HEAD and the official
+    version: a test red in either on this computer is not the resolution's. Whatever else a merge brings in is its
+    change. What Git cannot name is left out, and a red with no starting commit stays unsettled. OFFICIAL: that second
+    commit, from which the resolution's own tests are chosen; "" when Git cannot name it, None for any other run."""
+    from ouroboros import body_candidate
+    from ouroboros.tools.registry_guards import _authorized_managed_update_resolver
+
+    names = ["HEAD", "MERGE_HEAD"] if phase == PRE_COMMIT_PHASE else ["HEAD^1", "HEAD^2"]
+    if ordinary := ctx is None or not _authorized_managed_update_resolver(ctx):
+        names = [base or (body_candidate.adoption_base(ctx) if ctx is not None and body_candidate.is_bound(ctx) else names[0])]
+    found = [_run_git(repo, ["rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"]) for name in names if name]
+    starts = [proc.stdout.strip() if proc.returncode == 0 else "" for proc in found]
+    return list(dict.fromkeys(filter(None, starts))), None if ordinary else starts[1]
 
 
-def _pinned_reader():
-    # This module is pinned at bootstrap. Do not import a reader from a mutable path at gate time.
-    try:
-        from ouroboros import preflight_receipts
+def _accept_reused(ctx, evidence, phase, receipt, proof, inventory) -> None:
+    """Accept the subject by an earlier run: a durable ``receipt``, or without one this process's own ``proof``."""
+    from ouroboros.commit_admission import log_preflight_test_proof
 
-        return getattr(preflight_receipts, "precommit_reader", lambda: None)()
-    except Exception:
-        return None
-
-
-def _with_reading(evidence, message, result, label, cause, inventory, max_output, *, recorded=None):
-    reader = _pinned_reader()
-    gap = "structured pytest reader unavailable"
-    if reader is not None:
-        try:
-            reading = reader.observe(evidence["path"], result, label, cause, inventory, recorded=recorded)
-            shown = _prepend_reading(message, reader.render(reading, max_output), max_output)
-            evidence["reading"] = reading
-            return shown
-        except Exception:  # Diagnostics never displace the gate's known cause or expose an exception body.
-            gap = "structured pytest reader failed or was incompatible"
-    evidence["reading"] = _gate_reading(evidence, cause=cause, label=label, code=result[0],
-                                       leak=bool(result[2]), gap=gap, reader=reader)
-    return _prepend_reading(message, f"Pytest diagnostics unavailable: {gap}", max_output)
+    evidence.update(reuse="receipt" if receipt else "process_proof",
+                    reused_from=receipt.evidence if receipt else getattr(ctx, "_preflight_previous_evidence", None))
+    ctx._preflight_test_proof, ctx._preflight_test_inventory, ctx._preflight_tests_passed = proof, inventory, True
+    log_preflight_test_proof(ctx, proof, reused=True, phase=phase, receipt=receipt and receipt.disclosure(),
+                             empty_lanes=receipt and receipt.empty_lanes, kept=receipt and receipt.kept)
 
 
 def _open_preflight_root(evidence, repo, ctx=None) -> pathlib.Path:
@@ -1219,11 +1189,12 @@ def _run_hermetic_pytest(
     """Run Node and both pytest lanes in one disposable candidate checkout.
 
     A full run is the default; reviewed ordinary commits request ``selected`` against
-    ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening. Green
-    runs mint receipts: full ones as full, selected ones only of an exact commit.
+    ``base`` (default HEAD before commit, HEAD~1 after) plus authored widening, an official
+    update's resolution against the version it merges, whatever ``base`` says. Green
+    runs mint receipts: full ones as full, selected ones only of an exact commit or of such a resolution.
     Skip/no suite returns None without proof; failures return bounded diagnostics.
     Node and the passes share one total budget (``_resolve_preflight_timeout``; the
-    full suite has none). The bytecode warm decides nothing, so it takes none of it:
+    full suite and an official update's have none). The bytecode warm decides nothing, so it takes none of it:
     it is bounded by what the budget still held when it started. The run records
     its budget and how long it took.
 
@@ -1267,17 +1238,12 @@ def _run_hermetic_pytest(
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
-    selection, subject, inventory, lease = None, None, {}, None
+    selection, subject, inventory, lease, lanes = None, None, {}, None, None
     try:
         from ouroboros.test_evidence import DURATIONS_POINTER, EVIDENCE_POINTER
         from ouroboros.test_parallelism import WaitStopped, reserve
         from ouroboros.tools.shell_process import turn_control_reader
         (temp_root / EVIDENCE_POINTER).write_text(str(evidence["path"]), encoding="utf-8")
-        if phase == PRE_COMMIT_PHASE:
-            try:
-                (temp_root / _PRECOMMIT_READING_MARKER).touch()
-            except OSError:
-                pass  # This request is diagnostic; its loss cannot decide the gate.
         if (durations := _durations_target(ctx)) is not None:  # every session of this gate keeps it current
             (temp_root / DURATIONS_POINTER).write_text(str(durations), encoding="utf-8")
         # One reservation under the ledger's lock: the admission and this run's row, which stays leased in the
@@ -1294,13 +1260,18 @@ def _run_hermetic_pytest(
         # Install before compiling specs: -p must name the actual nonce module.
         probe_module = install_worker_probe(temp_root, admitted)
         evidence["workers"] = recorded_admission(temp_root)
-        passes = _preflight_pass_specs(pytest_args, probe_module=probe_module)
+        passes = _preflight_pass_specs(pytest_args, probe_module=probe_module)  # their shape: whether plugins are owed
         # The managed packages' copy and, for a parallel pass, the plugin check come before ANY candidate code is on
         # disk, let alone imported, unless a process proof that tested packages defers them (``RunPackages``).
         baseline = base or ("HEAD" if phase == PRE_COMMIT_PHASE else "HEAD~1")
         request = {"base": baseline, "extra_tests": extra_tests, "full_tests": full_tests, "test_reason": test_reason}
-        from ouroboros.commit_admission import PreflightTestProof
-        proof = previous_proof if isinstance(previous_proof, PreflightTestProof) else None
+        from ouroboros.commit_admission import PreflightTestProof, preflight_proof_disclosure
+        starts, official = _starting_commits(repo, phase, base, ctx)
+        if official is not None:  # what this installation has apart from the version it merges (``select_tests``)
+            request.update({"base": official, "official": True} if official else
+                           {"full_tests": True, "test_reason": "Git could not name the official version being merged"})
+        proof = previous_proof if isinstance(previous_proof, PreflightTestProof) and whose.still_holds(
+            preflight_proof_disclosure(ctx, previous_proof, previous=True).get("not_this_change"), starts) else None
         packages = preflight_packages.RunPackages(functools.partial(_ready_interpreter, max_output=max_output),
                                                   agent_python, temp_root, ctx, evidence, repo, baseline, proof,
                                                   max_output)
@@ -1346,16 +1317,17 @@ def _run_hermetic_pytest(
             )
         from ouroboros.commit_admission import capture_preflight_test_subject, log_preflight_test_proof
         from ouroboros.preflight_receipts import GateReceipt
-        from ouroboros.preflight_inventory import launching, selection_passes, read_inventory, inventory_problem
+        from ouroboros.preflight_inventory import as_passes, in_parts, inventory_problem, read_inventory, selection_passes
+        from ouroboros.test_bytecode import test_files
         if selected:
             from ouroboros.test_selection import select_tests
             selection = select_tests(worktree, **request)
             if pytest_args is not None:
                 raise ValueError("selected scope cannot be combined with custom pytest arguments")
-            passes = selection_passes(selection, probe_module=probe_module, temp_root=temp_root,
-                                      inventory_dir=evidence["path"])
+        if pytest_args is None:  # every pass of the gate's own recipe records what it ran, a full one too
+            passes = selection_passes(selection, probe_module=probe_module, temp_root=temp_root, inventory_dir=evidence["path"])
         # The tier is known only now: a selection may have widened to the whole suite.
-        timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, full=_full_tier(selection, pytest_args))
+        timeout = evidence["budget_seconds"] = _resolve_preflight_timeout(timeout, unbounded=_unbounded(selection, pytest_args))
 
         describe = functools.partial(
             capture_preflight_test_subject, worktree, timeout=timeout, pytest_args=pytest_args, passes=passes,
@@ -1367,121 +1339,118 @@ def _run_hermetic_pytest(
         if blocked:
             return blocked
         receipt = None if can_reuse else GateReceipt.prepare(ctx, subject, passes, probe_module, agent_python, temp_root, worktree)
-        reused = can_reuse or receipt.covered()
+        reused = can_reuse or receipt.covered(starts)
         if reused and (blocked := packages.drift("since the run read them")):  # its packages, read where accepted
             return blocked
         if reused:
-            evidence.update(reuse="process_proof" if can_reuse else "receipt", reused_from=getattr(
-                ctx, "_preflight_previous_evidence", None) if can_reuse else receipt.evidence)
-            ctx._preflight_test_proof = previous_proof if can_reuse else subject
-            ctx._preflight_test_inventory = previous_inventory if can_reuse else None
-            ctx._preflight_tests_passed = True
-            log_preflight_test_proof(ctx, ctx._preflight_test_proof, reused=True, phase=phase, receipt=receipt and receipt.disclosure(),
-                                     empty_lanes=receipt and receipt.empty_lanes)
-            return None
-        started = time.monotonic()
-        unproven_teardown = "the node lane did not return, so its teardown is unconfirmed"
-        with launching(evidence):
-            node_result = run_node_tests(worktree, temp_root, timeout, max_output, getattr(selection, "node_tests", None))
-        evidence["execution"] = (node_result or {}).get("execution", "not_run")
-        unproven_teardown = (node_result or {}).get("reap_error") or ""
-        if node_result is not None:
-            _record_lane(evidence, "node", node_result, returncode=node_result.get("returncode"), containment_error=unproven_teardown)
+            return _accept_reused(ctx, evidence, phase, receipt, *((previous_proof, previous_inventory) if can_reuse else (subject, None)))
+        lanes = Lanes(
+            evidence, worktree, temp_root, timeout, max_output,
+            run_pytest=lambda spec, left, *node: _execute_pytest_pass(agent_python, worktree, temp_root, spec.args, left, *node),
+            run_web=lambda left, files, **alone: run_node_tests(worktree, temp_root, left, max_output, files, **alone),
+            run_git=lambda args: _run_git(worktree, args, timeout=None))
+        node_result = lanes.web(getattr(selection, "node_tests", None)) or {}
         owed = None if subject is None else subject.workload[4][1] if subject.workload[4] else ()  # web tests bound
-        if node_error := (node_result or {}).get("error") or node_scope_error(node_result, owed):
-            evidence["block_cause"] = "node"
-            return _with_retention_notice(node_error, unproven_teardown, worktree, max_output)
-        carried = [node_result["node"]] if (node_result or {}).get("node") else []  # the passes run the lane's Node
-        unproven_teardown = "the bytecode warm did not return, so its teardown is unconfirmed"
-        warm_started = time.monotonic()
-        with launching(evidence):  # the prefix every pass reads; a warm out of budget or red leaves them cold
-            warm_error = _warm_bytecode(agent_python, worktree, temp_root, evidence,
-                                        None if timeout is None else max(0.0, timeout - (warm_started - started)),
-                                        selection.files if selection is not None else ())
-        started += time.monotonic() - warm_started  # the passes keep the budget the warm found: it decides nothing
-        unproven_teardown = ""  # it returned: its own reap decided, and a leak is the block below
-        if warm_error:
-            evidence["block_cause"] = "warm_containment"
-            unproven_teardown = next((lane.get("containment_error") for lane in reversed(evidence.get("lanes", []))
-                                      if lane.get("lane") == "warm"), "") or warm_error
-            return _with_retention_notice(warm_error, unproven_teardown, worktree, max_output)
+        red, said, lost = [], [], None  # red lanes are asked about before anything is decided
+        scope_error = node_scope_error(node_result, owed)
+        if node_error := node_result.get("error") or scope_error:
+            web = None if lanes.unproven or scope_error else whose.red_session(
+                node_result.get("returncode"), node_result.get("journal"))
+            if web is None:
+                evidence["block_cause"] = "node"
+                return _with_retention_notice(node_error, lanes.unproven, worktree, max_output)
+            red.append((None, web))
+            said.append(node_error)
+        lanes.node = [node_result["node"]] if node_result.get("node") else []  # the passes run the lane's Node
+        if warm_error := lanes.warm(functools.partial(_warm_bytecode, agent_python, worktree, temp_root, evidence),
+                                    selection.files if selection is not None else ()):
+            return _with_retention_notice(warm_error, lanes.unproven, worktree, max_output)
         empty_passes: list[str] = []
         timings: list[tuple[str, float]] = []
-        locator_args = {"root": evidence["path"], "seen": set()} if phase == PRE_COMMIT_PHASE else {}
-        for spec in passes:
+        workers: list[Optional[int]] = []  # seen in each part of the xdist pass; None: it ran no test
+        # The whole suite's xdist pass goes in parts where the memory does not hold it; the proof names two passes all the same.
+        whole = selection.files if selection is not None and selection.tier == "full" else (
+            test_files(worktree) if selection is None and pytest_args is None else ())
+        runs = in_parts(passes, whole, admitted, temp_root=temp_root, inventory_dir=evidence["path"])
+        for spec in runs:
             # Do not round the remaining shared budget up.
-            remaining = None if timeout is None else timeout - (time.monotonic() - started)
+            remaining = lanes.left()
             if remaining is not None and remaining <= 0:
                 evidence["block_cause"] = "budget_before_pass"
                 return (
                     f"⚠️ PRE_PUSH_TEST_ERROR: the {spec.label} pass never started — the "
                     f"total budget of {timeout} seconds was exhausted by the earlier pass(es)"
                 )
-            if lease is not None and not spec.parallel:
-                lease.hold(1)  # a one-process pass holds one slot: the admitted count went with the xdist pass
+            if lease is not None and not spec.parallel and not red:
+                lease.hold(1)  # a one-process pass holds one slot, unless a red xdist pass may need its workers again
             # Headers report this pass, not cumulative shared-budget time.
             pass_started = time.monotonic()
-            unproven_teardown = f"the {spec.label} pass did not return, so its teardown is unconfirmed"
+            if spec.parallel:
+                fresh_worker_log(temp_root)
             probed = probe_module in spec.args
             fresh = probed and fresh_results_pointer(temp_root)
             fresh_count = probed and fresh_collection(temp_root)
-            with launching(evidence):
-                lane_result = _execute_pytest_pass(
-                    agent_python, worktree, temp_root, spec.args, remaining, *carried
-                )
-            returncode, output, reap_error = lane_result
             # Unknown is not empty: the count refines exit 0, but its absence
             # does not alter the existing exit, inventory or worker checks.
-            collected = recorded_collection(temp_root) if fresh_count else None
-            _record_lane(evidence, "pytest", lane_result, returncode=returncode, containment_error=reap_error,
-                         **{"pass": spec.label, "tests_collected": collected})
-            unproven_teardown = reap_error
+            lane_result = lanes.pytest(spec, lambda: recorded_collection(temp_root) if fresh_count else None)
+            returncode, collected = lane_result[0], evidence["lanes"][-1]["tests_collected"]
             inventory_error = ""
-            if selection is not None:  # the full native inventory is run evidence; ledgers stay compact
-                inventory[spec.label], inventory_error = read_inventory(
-                    evidence["path"], spec.label, diagnostics=phase == PRE_COMMIT_PHASE)
-                if ctx is not None:
+            if pytest_args is None:  # the full native inventory is run evidence; ledgers stay compact
+                inventory[spec.label], inventory_error = read_inventory(evidence["path"], spec.label)
+                if ctx is not None and selection is not None:
                     ctx._preflight_test_inventory = inventory
             elapsed = time.monotonic() - pass_started
             timings.append((spec.label, round(elapsed, 1)))
-            directory = getattr(lane_result, "session_directory", None)
-            recorded = None
-            if fresh and returncode not in (0, _PYTEST_EXIT_NO_TESTS, None):
-                if phase == PRE_COMMIT_PHASE and directory is not None:
-                    recorded = recorded_session(temp_root, expected_directory=directory, **locator_args)
-                else:
-                    recorded = recorded_session(temp_root, **locator_args)
-            cause, message = _pass_block(spec, lane_result, elapsed, remaining, timeout, inventory_error,
-                                         recorded, collected, probe_module, temp_root, agent_python, max_output)
+            recorded = recorded_session(temp_root) if fresh and returncode not in (0, _PYTEST_EXIT_NO_TESTS, None) else None
+            cause, message = _pass_block(spec, lane_result, elapsed, remaining, timeout,
+                                         inventory_error if selection is not None or len(runs) > len(passes) else "",
+                                         (inventory.get(spec.label) or {}).get("in_flight") or [], recorded, collected, probe_module, temp_root, agent_python, max_output)
             if message is not None:
-                if phase == PRE_COMMIT_PHASE:
-                    message = _with_reading(evidence, message, lane_result, spec.label, cause,
-                                            inventory.get(spec.label, {}) if selection is not None else None, max_output,
-                                            recorded=recorded if directory is not None else None)
-                return _with_retention_notice(message, reap_error, worktree, max_output)
-            if returncode == _PYTEST_EXIT_NO_TESTS or (returncode == 0 and collected == 0):
+                session = whose.red_session(returncode, evidence["path"] / f"inventory-{spec.label}.jsonl") if (
+                    cause == "pytest_exit" and pytest_args is None) else None
+                if session is None:
+                    evidence["block_cause"] = cause
+                    return _with_retention_notice(message, lane_result[2], worktree, max_output)
+                red.append((spec, session))
+                said.append(message)
+                lost = lost or _parallelism_lost(spec, probe_module, temp_root, max_output)
+            if empty := returncode == _PYTEST_EXIT_NO_TESTS or returncode == 0 and collected == 0:
                 empty_passes.append(spec.label)
+            if spec.parallel:
+                workers.append(None if empty else len(observed_worker_ids(temp_root)))
+        settled = None
+        if red:
+            progress("Tests preflight: red tests are asked once more, then without this change")
+            asked = lanes.with_change(red)
+        took, empty_passes = as_passes(timings, empty_passes)
         if len(empty_passes) == len(passes):
             evidence["block_cause"] = "all_passes_empty"
             return (
                 "⚠️ PRE_PUSH_TEST_ERROR: no tests were collected in any preflight pass — "
                 "a repository with a tests/ directory must yield at least one runnable test"
             )
-        if selection and (problem := inventory_problem(selection, inventory)):
+        # Read while the checkout still holds the candidate. The Node lane ran exactly the web tests the subject owes
+        # (``node_scope_error`` above), or none.
+        bound = bool(subject) and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
+                                                     selection=selection)
+        if red:
+            settled = evidence["whose"] = lanes.without_change(asked, starts)
+            if whose.stops(settled) or lost:
+                evidence["block_cause"] = "red_tests" if whose.stops(settled) else "parallelism"
+                return settled_block(settled, "\n\n".join(said), max_output) if whose.stops(settled) else lost
+        if ctx is not None and (blocked := packages.drift()):  # where a verdict is accepted: a red keeps its own
+            return blocked
+        if selection and (problem := inventory_problem(selection, inventory, settled)):
             evidence["block_cause"] = "floor_inventory"
             return f"⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_INVENTORY: {problem}"
         if ctx is not None:
-            if blocked := packages.drift():
-                return blocked
             ctx._preflight_tests_passed = True
-            # The Node lane proved exactly the web tests the subject owes (``node_scope_error`` above), or none.
-            if subject and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
-                                              selection=selection):
-                ctx._preflight_test_proof = subject
-                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, timings,
-                                (node_result or {}).get("ran") or ())
+            if bound:
+                ctx._preflight_test_proof, kept = subject, whose.excused(settled)
+                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, took,
+                                node_result.get("ran") or (), workers, kept)
                 log_preflight_test_proof(ctx, subject, reused=False, phase=phase, passes=timings, receipt=receipt.disclosure(),
-                                         empty_lanes=empty_passes)
+                                         empty_lanes=empty_passes, kept=kept)
             if selection and ctx._preflight_test_proof is None:
                 ctx._preflight_tests_passed = False
                 raise ValueError("selected test scope changed during execution; no proof was minted")
@@ -1489,6 +1458,8 @@ def _run_hermetic_pytest(
     except subprocess.TimeoutExpired as exc:  # a command of the gate's own; the lanes report their budget themselves
         evidence["block_cause"] = "gate_command_timeout"
         failure = gate_command_timeout(exc)
+    except Stopped as stopped:
+        evidence["block_cause"], failure = stopped.cause, str(stopped)
     except FileNotFoundError:
         evidence["block_cause"] = "unavailable_file"
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest not available via interpreter: {agent_python}"
@@ -1499,7 +1470,7 @@ def _run_hermetic_pytest(
         if lease is not None:
             lease.close()
         evidence["elapsed_seconds"] = round(time.monotonic() - began, 1)
-        unproven_teardown = evidence.pop("lane_teardown", unproven_teardown)
+        unproven_teardown = evidence.pop("lane_teardown", lanes.unproven if lanes is not None else unproven_teardown)
         evidence["cleanup"] = (repo, temp_root, worktree, worktree_added, unproven_teardown)
         from ouroboros.preflight_inventory import record_failed_attempt
         record_failed_attempt(ctx, selection, subject, inventory, evidence)
@@ -1544,6 +1515,4 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
                                        full_tests=full_tests, test_reason=test_reason)
         return verdict
     finally:
-        if phase == PRE_COMMIT_PHASE and verdict and "reading" not in evidence:
-            evidence["reading"] = _gate_reading(evidence, reader=_pinned_reader())
         finish_gate(evidence, verdict, phase, _release_hermetic_tree, ctx=ctx)

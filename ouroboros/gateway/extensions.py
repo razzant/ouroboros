@@ -230,7 +230,7 @@ def _skill_mcp_card_facts(skills: list) -> Any:
 
 def _build_extensions_index(drive_root, repo_path):
     """Threaded, request-scope-free body for ``GET /api/extensions``."""
-    from ouroboros.extension_liveness import retained_companions_for_directory
+    from ouroboros.extension_liveness import left_running, retained_companions_for_directory
     from ouroboros.extension_loader import extension_name_prefix, runtime_state_for_loaded_skill
     from ouroboros.skill_install_record import activation_directory_revision
 
@@ -386,8 +386,8 @@ def _build_extensions_index(drive_root, repo_path):
         retained = (runtime.get("retained_companions")
                     if runtime and not getattr(s, "identity_collision", False)
                     else retained_companions_for_directory(s.name, str(s.skill_dir)))
-        if retained:
-            entry["retained_companions"] = retained
+        left = {} if getattr(s, "identity_collision", False) else left_running(s.name)
+        entry.update({key: named for key, named in (("retained_companions", retained), ("left_running", left)) if named})
         if bool(getattr(s, "identity_collision", False)):
             stale = True
             gate = skill_review_gate(s.review.status, stale=stale, findings=s.review.findings)

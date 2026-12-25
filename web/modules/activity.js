@@ -4,14 +4,15 @@
 import { fetchJson, isStoreMigrating, readStateJson } from './api_client.js';
 import { setInlineStatus } from './ui_helpers.js';
 import { bindOptionPress } from './ui_interactions.js';
-import { errorWords, escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
+import { failureValue } from './harness_presentation.js';
 import { fmt, tr, translateNow } from './i18n.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { taskCancelPending } from './log_events.js';
 import { waitingModel } from './project_activity.js';
 import {
     confirmedHelperAttemptInQueue, confirmedPausedHelperAttempt, deadlineExpiredState, indexCloseOffers, indexDeadlineExpired,
-    lineReason, memberState, openWorkControls, reasonText, resumeTargets, workCloseOffer, workControls, workLine, workMenuActions,
+    lineReason, memberState, openWorkControls, reasonText, resumeTargets, shownOutcome, workCloseOffer, workControls, workLine, workMenuActions,
     workMenuTargetGuard, workOfEpisode, workRowView,
 } from './work_status.js';
 import { censusTaskFacts, censusTaskPhase, paintTaskPhase } from './task_phase_chip.js';
@@ -29,12 +30,13 @@ import { turnConsciousness } from './consciousness_switch.js';
 import { waitForConsciousnessPosition } from './consciousness_api.js';
 import { continuedRunName as runName, verifiedRunTitle } from './task_episodes.js';
 import { patchMarkupRows } from './kept_rows.js';
-import { elapsedWords, queueClockWords, scheduleInstantHtml } from './activity_clock.js';
+import { elapsedWords, queueClockWords, scheduleInstantHtml, scheduleTiming } from './activity_clock.js';
 import { isWatch, watchRow } from './activity_watch.js';
 
 const esc = escapeHtml;
 const getJson = (url) => fetchJson(url, { cache: 'no-store' });
 const said = (text) => `<span data-i18n-skip>${esc(text)}</span>`;  // words a row already says in the owner's language
+const asWritten = (value) => `<span data-i18n-authored>${esc(value)}</span>`;  // a name, a reason, an address: never words of the page
 
 // Census phases that only say the task is still active.
 const ACTIVE_PHASES = new Set(['working', 'thinking', 'finalizing']);
@@ -122,7 +124,7 @@ export function liveActivityRowHtml(a, nowMs = Date.now(), slot = null, resume =
     const elapsed = spent ? said(` · ${spent}`) : '';
     const truth = work && (tailOnly || PARKED_PHASES.has(a.phase)) ? workRowView(work) : null;
     const late = a.late_work && typeof a.late_work === 'object' ? lateWorkSub(a, a.late_work, truth && work) : null;
-    const own = !late && slot ? ownOutcomePhase(tailOnly ? { status: work.outcome } : a) : null;
+    const own = !late && slot ? ownOutcomePhase(tailOnly ? shownOutcome(work.outcome) : a) : null;
     const outcome = own && truth ? { ...own, secondary: truth.word } : own;
     const presence = a.kind === 'presence';
     // A Presence turn or tail-only row says its work's name, an answered root its own, another census row its producer's
@@ -198,20 +200,20 @@ export function scheduleStatus(s) {
     const once = String((s.trigger || {}).type || 'cron') === 'once';
     if (s.status) return String(s.status);
     if (s.delete_requested_at) return 'delete_pending';
-    if (once && s.completed_at) return 'consumed';
+    if (s.completed_at && (once || s.until)) return 'consumed';
     return s.enabled === false ? 'disabled' : 'active';
 }
 
 // Known work in flight keeps a withdrawn row in the standing list. Other
-// withdrawn rows, fired one-shots and switched-off one-shots whose moment has
-// passed (the server's `time_passed_on`) remain reachable as finished.
+// withdrawn rows, fired one-shots, ended series and switched-off one-shots whose
+// moment has passed (the server's `time_passed_on`) remain reachable as finished.
 export function isRetainedSchedule(s) {
     const status = scheduleStatus(s);
     return status === 'consumed' || (status === 'disabled' && Boolean(s.time_passed_on))
         || (status === 'delete_pending' && Boolean(s.withdrawal) && s.withdrawal.work_in_flight !== true);
 }
 
-/** The retained group's label, by what it holds: finished one-shots, withdrawn rows, or both. */
+/** The retained group's label, by what it holds: finished rows, withdrawn rows, or both. */
 function retainedLabel(rows) {
     const withdrawn = rows.filter((s) => scheduleStatus(s) === 'delete_pending').length;
     const finished = rows.length - withdrawn;
@@ -222,42 +224,34 @@ function retainedLabel(rows) {
 function scheduleRunHtml(s, timeZone, saidReason = '') {
     const outcome = s.outcome;
     const parts = [];
-    if (outcome?.state === 'pending_observation') {
-        parts.push('last run: outcome not observed yet');
-    } else if (outcome?.state) {
-        const quiet = outcome.quiet === true && outcome.notice !== true;
-        const state = quiet && outcome.state === 'completed' ? tr('schedule.outcome.quiet', 'ran · no message') : outcome.state;
+    const part = (html, own = false) => parts.push(`<span class="activity-sub"${own ? ' data-i18n-skip' : ''}>${html}</span>`);  // own: said here whole
+    if (outcome?.state === 'pending_observation') part('last run: outcome not observed yet');
+    else if (outcome?.state) {
+        const quiet = outcome.quiet === true && outcome.notice !== true && outcome.state === 'completed';
+        const last = quiet ? fmt('last run: {state}', { state: tr('schedule.outcome.quiet', 'ran · no message') }) : `last run: ${outcome.state}`;
         // The line is the host's notice, else the run's own words (its sentence, or the end of its answer).
-        const line = outcome.line ? ` · ${outcome.notice ? said(fmt('notice: {text}', { text: outcome.line }))
-            : `<span data-i18n-authored>${esc(outcome.line)}</span>`}` : '';
+        const line = outcome.line ? ` · ${outcome.notice ? said(fmt('notice: {text}', { text: outcome.line })) : asWritten(outcome.line)}` : '';
         // The settled run's room, not the schedule's editable destination, owns its card.
         const reference = outcome.chat_id == null ? '' : taskReferenceHtml(outcome.task_id, outcome.chat_id);
         const door = reference ? ` ${reference}` : '';
-        parts.push(`last run: ${esc(state)}${outcome.ended_at ? ` · ${scheduleInstantHtml(outcome.ended_at, { timeZone, includeYear: true })}` : ''}${line}${door}`);
+        part(`${esc(last)}${outcome.ended_at ? ` · ${scheduleInstantHtml(outcome.ended_at, { timeZone, includeYear: true })}` : ''}${line}${door}`, quiet);
     }
     // Why the row did not do its job, as stored (a note whose chat write was not confirmed is consumed and never
     // retried, so this is the only place it says so) — once: a run's own line, or a watch's check line, that already
     // says it is not repeated.
     const error = String(s.last_error || '').trim();
-    if (error && error !== saidReason && error !== String(outcome?.line || '').trim()) {
-        parts.push(said(fmt('last error: {error}', { error })));
-    }
-    if (s.previous_run_open) {
-        parts.push(`previous run still open${s.previous_run_open.task_id ? `: ${esc(s.previous_run_open.task_id)}` : ''}`);
-    }
-    return parts.map((line) => `<span class="activity-sub">${line}</span>`).join('');
+    if (error && error !== saidReason && error !== String(outcome?.line || '').trim()) part(said(fmt('last error: {error}', { error })));
+    const running = s.previous_run_open?.task_id;
+    if (s.previous_run_open) part(running ? esc(fmt('previous run still open: {task}', { task: running })) : 'previous run still open', Boolean(running));
+    return parts.join('');
 }
 
 export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone()) {
     const trigger = s.trigger || {};
     const once = String(trigger.type || 'cron') === 'once';
-    const zone = String(s.timezone || '').trim();
-    const timeZone = zone || undefined;
-    // Times use the schedule's zone; name it on the row only if it differs from the viewer's.
-    const cadence = once ? `Once on ${scheduleInstantHtml(trigger.run_at, { timeZone })}` : esc(s.cadence || trigger.expr || s.cron || '');
-    const timing = `${cadence}${zone && zone !== viewerZone ? ` (${esc(zone)})` : ''}`;
+    const watched = isWatch(s), recurring = !once && !watched;
+    const { zone, timeZone, timing, next } = scheduleTiming(s, { once, recurring, viewerZone });
     const note = ['note', 'notify'].includes(s.kind);
-    const next = s.next_run_at ? scheduleInstantHtml(s.next_run_at, { timeZone }) : '';
     const status = scheduleStatus(s);
     const runs = ['active', 'waiting'].includes(status);  // a switched-off or withdrawn row has no next run
     const own = s.author === 'own';
@@ -273,14 +267,15 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
     const waitText = wait?.reason === 'own_time_off' && s.occurrence?.task_id ? tr('schedule.assignment.earlier_hold', 'Earlier accepted run is held by its own Consciousness rule')
         : ownWait && wait?.reason === 'own_time_off' ? ''  // said once, by the own-time words below
         : typeof wait === 'string' ? wait : [wait?.reason, wait?.detail].filter(Boolean).join(': ');
-    const waiting = waitText ? ` · <span class="activity-tag">waiting: ${esc(waitText)}</span>` : '';
+    const typed = wait?.reason && waitText.startsWith(wait.reason) ? `waiting: ${wait.reason}${wait.detail ? ': {detail}' : ''}` : '';  // its code is a word here, its detail a value
+    const waiting = waitText ? ` · <span class="activity-tag" data-i18n-skip>${esc(fmt(typed || 'waiting: {reason}', { reason: waitText, detail: wait.detail }))}</span>` : '';
     // A watch has no cron cadence: its own module says what it checks, what the last check said and what comes next.
     // Held, waiting or switched off, it promises no next check. A watch always starts a task.
-    const watch = isWatch(s) ? watchRow(s, { own, running: status === 'active' && !waitText && !followupWait, viewerZone }) : null;
+    const watch = watched ? watchRow(s, { own, running: status === 'active' && !waitText && !followupWait, viewerZone }) : null;
     const relation = String(s.relation || 'unknown');
     const hold = s.followup_hold || {};
     const work = s.billing_group || {};
-    const binding = work.billing_group_id ? ` · work ${esc(work.billing_group_id)} · original cap ${work.billing_group_limit_usd == null ? 'unbounded' : '$' + esc(work.billing_group_limit_usd)}` : '';
+    const binding = work.billing_group_id ? ` · ${said(fmt('work {id}', { id: work.billing_group_id }))} · original cap ${work.billing_group_limit_usd == null ? 'unbounded' : '$' + esc(work.billing_group_limit_usd)}` : '';
     const explanations = {
         origin_stopped: 'Original work stopped or restarted', relationship_unknown: 'Relationship needs a decision',
         origin_owner_paused: 'Original work is paused', owner_restart_in_progress: 'Restart in progress',
@@ -288,44 +283,53 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
         pending_binding_unavailable: 'Fired task awaits verified work binding',
     };
     const withdrawal = s.withdrawal;
-    const statusLabel = watch && consumed ? watch.finished : !pendingDelete ? status : withdrawal?.work_in_flight === true
+    // Ended history may never save an observed restriction, so only a saved hold is offered or called pending there.
+    const ended = recurring && (consumed || withdrawal?.ended === true);
+    const unsaved = ended && !s.hold_persisted;
+    const holdWords = !ended || !hold.hold_id ? '' : s.hold_persisted ? ' · releasing the hold starts no new runs'
+        : unsaved ? ' · checked again if a later end is set' : '';
+    // Say «ended» inline only when an exact hold takes the action slot from «ended · history».
+    const statusLabel = consumed && !once ? (watch ? watch.finished : hold.hold_id && !unsaved ? 'ended' : '') : !pendingDelete ? status : withdrawal?.work_in_flight === true
         ? 'deletion pending · work in flight' : withdrawal?.restorable === true
-            ? 'withdrawn · restorable' : withdrawal ? 'withdrawn' : 'deletion pending';
+            ? `withdrawn · ${withdrawal.ended ? 'ended' : 'restorable'}` : withdrawal ? 'withdrawn' : 'deletion pending';
     const destination = s.destination || s.task || {};
-    const address = `${destination.project_id ? ` · project ${esc(destination.project_id)}` : ''}${destination.chat_id != null ? ` · chat ${esc(destination.chat_id)}` : ''}`;
+    const address = `${destination.project_id ? ` · ${said(fmt('project {id}', { id: destination.project_id }))}` : ''}${destination.chat_id != null ? ` · chat ${esc(destination.chat_id)}` : ''}`;
     // The main line: what kind, when, its next run, its state and what holds it; the codes and ids are its Details.
     const kindLabel = note ? (own ? "Ouroboros's reminder · " : 'Reminder · ') : s.kind === 'task' ? (own ? "Ouroboros's task · " : 'Task · ') : '';
     const due = ownWait && next && new Date(s.next_run_at).getTime() <= Date.now();  // kept due, not a future run
     const ownWaitText = { panic: ' · held by Panic', off: ' · until Consciousness is on',
         unknown: ' · Consciousness state unavailable' }[ownWait] || '';
     const schedule = watch ? watch.summary : `${kindLabel}${timing}${next && runs ? ` · ${due ? 'due' : 'next'} ${next}` : ''}`;
-    const sub = `${schedule} · ${esc(statusLabel)}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? `: ${esc(hold.detail)}` : ''}` : ''}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
+    const sub = `${schedule}${statusLabel ? ` · ${esc(statusLabel)}` : ''}${ownWaitText}${hold.reason ? ` · ${esc(explanations[hold.reason] || hold.reason)}${hold.detail ? asWritten(`: ${hold.detail}`) : ''}` : ''}${holdWords}${followupWait ? ` · ${esc(explanations[followupWait] || followupWait)}` : ''}${waiting}`;
     const withdrawalDetail = withdrawal ? [
         withdrawal.at ? `withdrawn ${scheduleInstantHtml(withdrawal.at, { timeZone, includeYear: true })}` : '',
-        withdrawal.by ? `by ${esc(withdrawal.by)}` : '',
-        withdrawal.reason ? esc(withdrawal.reason) : '',
+        withdrawal.by ? said(fmt('by {who}', { who: withdrawal.by })) : '',
+        withdrawal.reason ? asWritten(withdrawal.reason) : '',
     ].filter(Boolean).join(' · ') : '';
     const facts = [
-        watch ? watch.facts : once ? '' : `cron ${esc(trigger.expr || s.cron || '')}`, zone ? `time zone ${esc(zone)}` : once || watch ? '' : 'server time zone',
+        watch ? watch.facts : once ? '' : `cron ${esc(trigger.expr || s.cron || '')}`, zone ? said(fmt('time zone {zone}', { zone })) : once || watch ? '' : 'server time zone',
         own ? 'Ouroboros’s assignment' : s.author === 'owner' ? 'Your assignment'
             : s.author === 'peer' ? 'Assignment from a linked Ouroboros' : 'Assignment author unknown',
         s.requires_consciousness === true ? 'Runs only while Consciousness is on' : '',
+        status === 'active' && s.keeps_awake === true ? 'Keeps this computer from falling asleep on mains power' : '',
         `relation ${esc(relation)}${binding}${address}`,
         s.deadline_at ? `deadline ${scheduleInstantHtml(s.deadline_at, { timeZone, includeYear: true })}` : '',
-        s.completed_at && !watch ? 'already fired' : '', s.skill ? `from skill ${esc(s.skill)}` : '', withdrawalDetail,
+        s.completed_at && once ? 'already fired' : '', ended ? 'Ask Ouroboros for a later end to run it again' : '',
+        s.skill ? said(fmt('from skill {skill}', { skill: s.skill })) : '', withdrawalDetail,
     ].filter(Boolean).join(' · ');
     // Each lifecycle button carries its own outcome word; Enable sends restore but reports enabled.
-    const toggle = (label, action, done, holdId = '') => `<button type="button" class="btn btn-sm btn-default" data-done="${done}" data-act="schedule-toggle" data-id="${id}" data-action="${action}"${holdId ? ` data-hold-id="${esc(holdId)}"` : ''}>${label}</button>`;
+    const toggle = (label, action, done, holdId = '', historyOnly = false) => `<button type="button" class="btn btn-sm btn-default" data-done="${done}" data-act="schedule-toggle" data-id="${id}" data-action="${action}"${historyOnly ? ' data-history-only="1"' : ''}${holdId ? ` data-hold-id="${esc(holdId)}"` : ''}>${label}</button>`;
     const lifecycle = (() => {
         if (status === 'waiting' && !ownWait && followupWait) return '<span class="activity-tag">waiting for existing control</span>';
         // Exact hold release is separate, even on withdrawn rows: it never enables the schedule.
-        if (hold.hold_id) return relation === 'unknown'
+        if (hold.hold_id && !unsaved) return relation === 'unknown'
             ? '<span class="activity-tag">resolve relationship in conversation</span>'
             : !s.hold_persisted ? '<span class="activity-tag">hold persistence pending</span>'
-                : toggle('Restore hold', 'restore', 'restored', hold.hold_id);
-        // Restore follows the server's withdrawal offer; the legacy fallback excludes fired one-shots.
-        if (pendingDelete) return (withdrawal ? withdrawal.restorable === true : !(once && s.completed_at)) ? toggle('Restore', 'restore', 'restored') : '';
-        if (consumed) return `<span class="activity-tag">${watch ? watch.history : 'consumed once · history'}</span>`;
+                : toggle('Restore hold', 'restore', 'restored', hold.hold_id, ended);
+        // Restore follows the server's withdrawal offer, naming history when the series ended; legacy excludes fired one-shots.
+        if (pendingDelete) return !(withdrawal ? withdrawal.restorable === true : !(once && s.completed_at)) ? ''
+            : withdrawal?.ended ? toggle('Restore to Finished', 'restore', 'restored to Finished', '', true) : toggle('Restore', 'restore', 'restored');
+        if (consumed) return `<span class="activity-tag">${watch ? watch.history : once ? 'consumed once · history' : 'ended · history'}</span>`;
         return enabled ? toggle('Disable', 'disable', 'disabled') : toggle('Enable', 'restore', 'enabled');
     })();
     const text = (note ? s.notification?.text : s.task?.text || s.task?.objective) || s.description || s.objective_preview || '';
@@ -350,19 +354,20 @@ export function scheduleRowHtml(s, expanded = false, viewerZone = viewerTimeZone
 // `restore` and reads "enabled"), so the feedback names what the owner pressed.
 export function scheduleOutcomeToast(action, outcome, { word = action, done: doneWord = '' } = {}) {
     if (!outcome || typeof outcome !== 'object' || typeof outcome.changed !== 'boolean') {
-        return [`Schedule ${word}: the server did not say what happened.`, 'error'];
+        return [fmt('Schedule {action}: the server did not say what happened.', { action: word }), 'error'];
     }
     const detail = String(outcome.detail || outcome.status || 'no status reported');
-    if (outcome.changed === false) return [`Schedule ${word} did not change anything: ${detail}`, 'error'];
+    const reported = (template) => fmt(template, { action: word, detail });
+    if (outcome.changed === false) return [reported('Schedule {action} did not change anything: {detail}'), 'error'];
     // Restriction refresh can change bookkeeping while REFUSING release.
     // Only typed applied outcomes may produce an applied/success message.
     if (!['updated', 'withdrawn', 'deleted', 'delete_deferred',
         'hold_released', 'changed_audit_incomplete'].includes(outcome.status)) {
-        return [`Schedule ${word} refused: ${detail}`, 'error'];
+        return [reported('Schedule {action} refused: {detail}'), 'error'];
     }
-    if (outcome.audit !== 'recorded') return [`Schedule ${word} applied, but its audit record is incomplete: ${detail}`, 'warn'];
-    if (outcome.status === 'delete_deferred') return [`Schedule deletion is pending: ${detail}`, 'info'];
-    if (outcome.ok !== true) return [`Schedule ${word} changed, but did not finish successfully: ${detail}`, 'warn'];
+    if (outcome.audit !== 'recorded') return [reported('Schedule {action} applied, but its audit record is incomplete: {detail}'), 'warn'];
+    if (outcome.status === 'delete_deferred') return [reported('Schedule deletion is pending: {detail}'), 'info'];
+    if (outcome.ok !== true) return [reported('Schedule {action} changed, but did not finish successfully: {detail}'), 'warn'];
     const done = outcome.status === 'withdrawn' ? 'withdrawn' : doneWord || `${action}d`;
     if (action === 'make_owner') return [`Schedule ${done} for future runs. Earlier runs keep their assignment.`, 'info'];
     // Silence could make a future-only lifecycle action read as a stop.
@@ -387,15 +392,15 @@ export function keptServiceRowHtml(service) {
     const facts = [
         `Kept by a task · ${service?.state === 'running' ? 'running' : service?.state === 'capture_owed'
             ? 'ended, output capture unconfirmed' : 'status unknown'}`,
-        origin ? `from ${esc(origin)}` : '',
-        since ? `since ${esc(since)}` : '',
-        service?.address ? esc(service.address) : '',
+        origin ? said(fmt('from {task}', { task: origin })) : '',
+        since ? said(fmt('since {when}', { when: since })) : '',
+        service?.address ? asWritten(service.address) : '',
     ].filter(Boolean).join(' · ');
     return `<div class="ui-row activity-row" data-kept-service="${esc(id)}">
             <span class="ui-row-title activity-name" data-i18n-authored>${esc(name)}</span>
             <span class="ui-row-meta activity-sub">${facts}</span>
             <div class="ui-row-actions activity-row-actions">
-                <button type="button" class="btn btn-default btn-sm" data-act="kept-stop" data-id="${esc(id)}" data-name="${esc(name)}" data-capture-only="${captureOnly ? '1' : '0'}" aria-label="${action} ${esc(name)}">${action}</button>
+                <button type="button" class="btn btn-default btn-sm" data-act="kept-stop" data-id="${esc(id)}" data-name="${esc(name)}" data-capture-only="${captureOnly ? '1' : '0'}" aria-label="${esc(fmt(captureOnly ? 'Save outputs {name}' : 'Stop {name}', { name }))}">${action}</button>
             </div>
         </div>`;
 }
@@ -407,39 +412,38 @@ function keptServiceRows(data) {
     }
     const rows = data.services.map(keptServiceRowHtml);
     if (data.complete === false) {
-        rows.push(`<div class="activity-empty">Kept services may be missing from this list: ${esc(data.note || 'custody could not be read whole')}.</div>`);
+        rows.push(`<div class="activity-empty">${esc(data.note ? fmt('Kept services may be missing from this list: {reason}.', { reason: data.note })
+            : 'Kept services may be missing from this list: custody could not be read whole.')}</div>`);
     }
     return rows;
 }
 
 /** The Stop confirmation: what a stop does, never a promise its outputs will be kept (the receipt says). */
 export function keptStopConfirmBody(name, captureOnly = false) {
-    if (captureOnly) return `Save outputs from ${name}? This service was reported ended. This rechecks it, stops any remaining processes and tries to save its declared outputs for the original task. The result will show what was saved.`;
-    return `Stop ${name}? A task started it and asked to keep it running. Stopping it ends its processes and keeps its log, then tries to capture the outputs it declared for that task; the result will say whether they were kept. Nothing else will be stopped.`;
+    return fmt(captureOnly ? 'Save outputs from {name}? This service was reported ended. This rechecks it, stops any remaining processes and tries to save its declared outputs for the original task. The result will show what was saved.'
+        : 'Stop {name}? A task started it and asked to keep it running. Stopping it ends its processes and keeps its log, then tries to capture the outputs it declared for that task; the result will say whether they were kept. Nothing else will be stopped.', { name });
 }
 
 /** A Stop receipt in owner words, with its toast tone: a stop whose declared outputs were not all kept says so. */
 export function keptStopToast(receipt, name) {
-    const subject = receipt?.name || name || 'The service';
     const outputs = receipt?.outputs || {};
+    const say = (template, detail = '', otherwise = '') => fmt(template, { name: receipt?.name || name || 'The service', detail: detail || fmt(otherwise) });
     if (outputs.state === 'captured' && outputs.receipt === 'unconfirmed' && ['stopped', 'not_found'].includes(receipt?.outcome))
-        return [`${subject} ended and its outputs are saved. Choose Save outputs to finish recording the capture.`, 'warning'];
+        return [say('{name} ended and its outputs are saved. Choose Save outputs to finish recording the capture.'), 'warning'];
     switch (receipt?.outcome) {
     case 'stopped':
-        if (outputs.state === 'captured') return [`Stopped ${subject}. Its log and declared outputs are kept.`, 'success'];
-        if (outputs.state === 'none_declared') return [`Stopped ${subject}. Its log is kept.`, 'success'];
+        if (outputs.state === 'captured') return [say('Stopped {name}. Its log and declared outputs are kept.'), 'success'];
+        if (outputs.state === 'none_declared') return [say('Stopped {name}. Its log is kept.'), 'success'];
         return [outputs.state === 'unavailable'
-            ? `Stopped ${subject}. Its log is kept; no declared outputs were captured: ${outputs.detail || 'none recorded'}.`
-            : `Stopped ${subject}. Its log is kept, but not every declared output was captured: ${
-                outputs.detail || 'the capture did not finish'}.`, 'warning'];
+            ? say('Stopped {name}. Its log is kept; no declared outputs were captured: {detail}.', outputs.detail, 'none recorded')
+            : say('Stopped {name}. Its log is kept, but not every declared output was captured: {detail}.', outputs.detail, 'the capture did not finish'), 'warning'];
     case 'not_found':
-        if (!receipt.outputs) return [`${subject} was no longer running; nothing was stopped.`, 'info'];
-        return receipt.ok ? [`${subject} was no longer running; its declared outputs are now kept.`, 'success']
-            : [`${subject} was no longer running; not every declared output was captured: ${
-                outputs.detail || 'the capture did not finish'}.`, 'warning'];
-    case 'not_confirmed': return [`${subject} is not confirmed stopped: ${receipt.detail || 'some processes may still run'}.`, 'warning'];
-    case 'refused': return [`Action refused for ${subject}: ${receipt.detail || 'the host declined the request'}.`, 'error'];
-    default: return [`Whether ${subject} stopped is unknown: ${receipt?.detail || 'custody could not be read'}.`, 'error'];
+        if (!receipt.outputs) return [say('{name} was no longer running; nothing was stopped.'), 'info'];
+        return receipt.ok ? [say('{name} was no longer running; its declared outputs are now kept.'), 'success']
+            : [say('{name} was no longer running; not every declared output was captured: {detail}.', outputs.detail, 'the capture did not finish'), 'warning'];
+    case 'not_confirmed': return [say('{name} is not confirmed stopped: {detail}.', receipt.detail, 'some processes may still run'), 'warning'];
+    case 'refused': return [say('Action refused for {name}: {detail}.', receipt.detail, 'the host declined the request'), 'error'];
+    default: return [say('Whether {name} stopped is unknown: {detail}.', receipt?.detail, 'custody could not be read'), 'error'];
     }
 }
 
@@ -520,6 +524,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             // For other rows, use only this queue attempt's projected name, else the existing queue name.
             const named = t._presence_turn ? presenceWorkName(census, ownId)
                 : runName(t, ownWork, verifiedRunTitle(censusRow, ownId, q.attempt));
+            const idAlone = !named && !t._presence_turn && !q.type && ownId;
             const label = esc(named || (t._presence_turn ? 'Live turn' : q.type || ownId || 'task'));
             // The queue and census are independent reads. Compare the same task's attempts; a helper's witness
             // comes from its own member state, not its root. If they cannot be joined, keep the known phase by itself.
@@ -579,7 +584,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             const order = t._presence_turn ? '' : String(t.description || t.objective || t.text || '');
             // The held cause is what the owner reads before Resume: it wraps, never ellipsized.
             const html = `<div class="ui-row activity-row${shown?.activity === 'waiting' ? ' activity-held' : ''}"${ownId ? ` data-row-key="${id}"` : ''}>
-                <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named ? ' data-i18n-authored' : ''}>${label}</span>
+                <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named || idAlone ? ' data-i18n-authored' : ''}>${label}</span>
                 <span class="ui-row-meta activity-sub">${meta}${projectWait}${clocks ? said(` · ${clocks}`) : ''}</span>
                 <div class="ui-row-actions activity-row-actions">
                     ${close ? closeButtonHtml(ownId, close, nameId) : ''}${control}
@@ -778,7 +783,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
         const outcome = await fetchJson(`/api/schedules/${encodeURIComponent(id)}/action`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action, reason, expected_hold_id: expectedHoldId, expected_assignment_revision: words.revision }),
+            body: JSON.stringify({ action, reason, expected_hold_id: expectedHoldId, expected_assignment_revision: words.revision, history_only: words.historyOnly }),
         });
         const toast = scheduleOutcomeToast(action, outcome, words);
         if (toast) showToast(...toast);
@@ -811,7 +816,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             try {
                 stored = await getJson(`/api/tasks/${encodeURIComponent(id)}`);
             } catch (exc) {
-                if (exc?.status !== 404) showToast(`Could not refresh task state. ${errorWords(exc).text}`, 'error');
+                if (exc?.status !== 404) showToast(fmt('Could not refresh task state. {reason}', { reason: failureValue(exc) }), 'error');
             }
             if (hasHelperAttempt && !canStopHelper(true)) return;
             // A work's current episode offers that work's controls: Stop reaches every episode root still
@@ -866,7 +871,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                         // A 404 is the documented completion race (the run
                         // finished on its own); the refresh tells that story.
                         if (exc?.status !== 404) {
-                            showToast(`Action failed: ${exc?.message || exc}`, 'error');
+                            showToast(fmt('Action failed: {error}', { error: exc?.message || exc }), 'error');
                         }
                     } finally {
                         busy = false;
@@ -891,7 +896,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             if (act === 'kept-stop') {
                 const name = btn.dataset.name || 'this service', captureOnly = btn.dataset.captureOnly === '1';
                 const label = captureOnly ? 'Save outputs' : 'Stop';
-                shouldRefresh = await ask({ title: `${label} ${name}`, body: keptStopConfirmBody(name, captureOnly),
+                shouldRefresh = await ask({ title: fmt(captureOnly ? 'Save outputs {name}' : 'Stop {name}', { name }), body: keptStopConfirmBody(name, captureOnly),
                     confirmLabel: label, danger: true });
                 if (!shouldRefresh) return;
                 const receipt = await fetchJson(`/api/services/kept/${encodeURIComponent(id)}/stop`, {
@@ -922,7 +927,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
                 // The outcome speaks the pressed word (Enable sends `restore` and says "enabled").
                 const action = btn.dataset.action === 'disable' ? 'disable' : 'restore';
                 await scheduleAction(id, action, `owner chose ${action} from Activity`, btn.dataset.holdId || '',
-                    { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '' });
+                    { word: btn.textContent.trim().toLowerCase() || action, done: btn.dataset.done || '', historyOnly: btn.dataset.historyOnly === '1' || undefined });
             } else if (switching) {
                 // The one switch (consciousness_switch.js): it names what changes, then sends the Dashboard's /bg.
                 const enable = btn.dataset.enabled !== '1';
@@ -947,7 +952,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             }
         } catch (exc) {
             if (act === 'kept-stop') sayKept(id, ...keptStopToast(exc?.body, btn.dataset.name));
-            else if (exc?.status !== 404) showToast(`Action failed: ${exc?.message || exc}`, 'error');
+            else if (exc?.status !== 404) showToast(fmt('Action failed: {error}', { error: exc?.message || exc }), 'error');
             shouldRefresh = true;
         } finally {
             busy = false;

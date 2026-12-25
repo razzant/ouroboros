@@ -44,10 +44,7 @@ from ouroboros.event_bus import VALID_TOPICS as VALID_EVENT_TOPICS, get_global_e
 from ouroboros.deployment_extensions import discloses_failure
 from ouroboros.extension_companion import (CompanionDescriptor, CompanionLaunchDeferred, companion_launch_scope,
                                            companion_spawn_env, get_global_supervisor, is_server_process)
-from ouroboros.extension_isolated_deps import (
-    async_isolated_site_dirs_scope,
-    isolated_site_dirs_scope,
-)
+from ouroboros.extension_isolated_deps import one_async_handler, one_handler
 from ouroboros.extension_registry_state import (
     DISPATCH_SURFACE_KINDS,
     SURFACE_KINDS,
@@ -62,6 +59,7 @@ from ouroboros.extension_registry_state import (
     _load_failures,
     _lock,
     _model_routers,
+    _search_adapters,
     _record_companion_name,
     _routes,
     _realtime_providers,
@@ -81,12 +79,15 @@ from ouroboros.extension_surface_names import (
     extension_surface_name,
 )
 from ouroboros.extension_ui_validation import (
+    SEARCH_ADAPTER,
+    declares_search,
     read_module_sources,
     _assert_ws_message_type,
     validate_runtime_ui_render as _validate_runtime_ui_render,
     validate_settings_schema as _validate_settings_schema,
 )
 from ouroboros.gateway.host_service import AUTH_TOKEN_FILENAME
+from ouroboros.loopback_http import open_url
 from ouroboros.node_runtime import (
     skill_node_argv,
 )
@@ -96,7 +97,7 @@ from ouroboros.skill_loader import (
     compute_content_hash,
     requested_core_setting_keys,
 )
-from ouroboros.skill_token import SkillToken, watch_host_token, watch_settings_scope
+from ouroboros.skill_token import SkillToken, WatchSettings, watch_host_token, watch_settings_scope
 from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -444,7 +445,6 @@ class PluginAPIImpl:
         # Keep runtime_info cheap and tied to the loaded payload.
         self._skill_dir = pathlib.Path(config.skill_dir) if config.skill_dir is not None else None
         self._runtime_skill_dir = pathlib.Path(config.runtime_skill_dir) if config.runtime_skill_dir is not None else self._skill_dir
-        self._dependency_site_dirs_enabled = bool(config.dependency_site_dirs_enabled)
         self._settings_reader = config.settings_reader
         self._registration_closed = False
         self._runtime_closing = False
@@ -536,10 +536,7 @@ class PluginAPIImpl:
                     self._disclose_model_capable_dispatch(*opaque_surface)
                 if self._skill_dir is None:
                     return await handler(*args, **kwargs)
-                async with async_isolated_site_dirs_scope(
-                    self._skill_dir,
-                    enabled=self._dependency_site_dirs_enabled,
-                ):
+                async with one_async_handler(self._skill_dir):
                     return await handler(*args, **kwargs)
 
             _async_wrapped._ouroboros_runtime_wrapper = True
@@ -551,7 +548,7 @@ class PluginAPIImpl:
                 self._disclose_model_capable_dispatch(*opaque_surface)
             if self._skill_dir is None:
                 return handler(*args, **kwargs)
-            with isolated_site_dirs_scope(self._skill_dir, enabled=self._dependency_site_dirs_enabled):
+            with one_handler(self._skill_dir):
                 return handler(*args, **kwargs)
 
         _wrapped._ouroboros_runtime_wrapper = True
@@ -614,9 +611,10 @@ class PluginAPIImpl:
         if len({tool.name for tool in tools}) != len(tools):
             raise ExtensionRegistrationError("call tool names must be unique")
         with _lock:
+            # Unwrapped: a session lasts minutes, and the one-at-a-time rule of the skill's short handlers would hold
+            # its own settings route, the switch that ends the call and a second call until it ended.
             self._stage_surface_locked(_conversation_features, self._staged.conversation_features,
-                f"{self._skill}:{short}", {"skill": self._skill,
-                "handler": self._wrap_runtime_handler(handler), "configure": configure,
+                f"{self._skill}:{short}", {"skill": self._skill, "handler": handler, "configure": configure,
                 "call_tools": tools, "initial_tools": initial}, "conversation feature")
 
     def register_model_router(self, name: str, handler: Callable[[Dict[str, Any]], Any], *, title: str,
@@ -654,8 +652,10 @@ class PluginAPIImpl:
         # keyword-only / zero-arg handlers). Dispatch reads this stored flag.
         from ouroboros.extension_process_runner import _handler_wants_ctx
         wants_ctx = _handler_wants_ctx(handler)
+        adapter = short == SEARCH_ADAPTER and declares_search(getattr(self._loaded_skill, "manifest", None))
         with _lock:
-            self._stage_surface_locked(_tools, self._staged.tools, full, {
+            self._stage_surface_locked(*((_search_adapters, self._staged.search_adapters) if adapter else
+                                         (_tools, self._staged.tools)), full, {
                 "name": full,
                 "handler": self._wrap_runtime_handler(handler),
                 "wants_ctx": wants_ctx,
@@ -976,7 +976,7 @@ class PluginAPIImpl:
             headers={"Content-Type": "application/json", "x-skill-token": token},
         )
         try:
-            with urllib.request.urlopen(request, timeout=2):  # noqa: S310 - loopback Host Service
+            with open_url(request, timeout=2):
                 return
         except urllib.error.HTTPError as exc:
             reason = "rate_limited" if exc.code == 429 else (
@@ -999,9 +999,7 @@ class PluginAPIImpl:
                 raise ExtensionRegistrationError(
                     f"skill {self._skill!r} cannot register unload callbacks after unload has started"
                 )
-            # Wrap so an out-of-process isolated-dep extension's cleanup runs with its
-            # isolated deps on sys.path at child teardown (true OOP on_unload parity);
-            # in-process no-dep extensions get the callback unchanged.
+            # One of the skill's handlers: it never runs beside another of them.
             self._staged.unload_callbacks.append(
                 self._wrap_runtime_handler(callback, opaque_surface=("unload", "on_unload"))
             )
@@ -1535,6 +1533,20 @@ def readable_settings_keys(keys: Sequence[str], settings: Dict[str, Any], *, env
         if settings_key not in readable:
             readable.append(settings_key)
     return readable
+
+
+def readable_settings_pin(manifest: Any, grants: Dict[str, Any], document: Dict[str, Any] | None = None) -> WatchSettings:
+    """Pin exactly what the skill's PluginAPI reads: its readable keys and their values in the effective document
+    (``skill_settings`` unless the caller holds the ``document`` it judges). An isolated child reads that same document
+    through the operator settings its dispatch forwards (``_operator_settings_for_child`` in the filtered private
+    payload), which stand in only where the document leaves a key unset, so a document save during a long call still
+    reaches its next read."""
+    declared, keys = list(manifest.env_from_settings or []), ()
+    if declared and "read_settings" in {str(item).strip() for item in manifest.permissions or []}:
+        document = skill_settings(strict=True) if document is None else document
+        keys = tuple(readable_settings_keys(declared, document, env_allow=declared, granted_upper=[
+            str(key).strip().upper() for key in grants.get("granted_keys") or []]))
+    return WatchSettings(keys, WatchSettings.fingerprint(keys, document or {}))
 
 
 def commit_while_published(api: Any, commit: Callable[[], Any]) -> Any:

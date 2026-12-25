@@ -17,7 +17,8 @@ metadata (``worktree add`` marks a new worktree "initializing" against ``prune``
 The legacy whole-file registry ``state/subagent_worktrees.json`` is imported at startup.
 
 Snapshot blobs live in the source's object database; once a pin goes they are
-ordinary unreachable objects that the repository's own ``git gc`` removes.
+ordinary unreachable objects that the repository's own ``git gc`` removes by its
+term (the app's own checkout has none: ``body_git_store``).
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ from ouroboros.utils import atomic_write_json, fsync_folder, utc_now_iso, write_
 from ouroboros.config import DATA_DIR, get_subagent_worktree_root
 from ouroboros.retention import age_cutoff, get_gc_retention_days
 from ouroboros.unindexed import copy_path  # new checkouts are born where desktop search skips them
-from ouroboros import git_observation, owner_keep, work_domain, worktree_removal
+from ouroboros import git_observation, owner_keep, work_domain, workspace_file_outputs, worktree_removal
 
 log = logging.getLogger(__name__)
 
@@ -307,7 +308,8 @@ def _record_lock(path: Any, data_dir: Optional[Any] = None, *, op: str, task_id:
     never needed to create a different copy. The holder names itself, ``pid=``
     first, so a dead holder is evicted at once and a live one never is; a
     timeout is typed with the holder's facts. Not reentrant."""
-    lock_path = _record_file(path, data_dir).with_suffix(".lock")
+    # Not beside the records: a lock comes and goes at every look, and only a record may move their generation (``workspace_copies``).
+    lock_path = _records_dir(data_dir) / "locks" / _record_file(path, data_dir).with_suffix(".lock").name
     metadata = f"pid={os.getpid()} task={task_id or '-'} op={op} since={utc_now_iso()} target={path}"
     started = time.monotonic()
     fd = acquire_exclusive_file_lock(
@@ -677,8 +679,7 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
         base = parent or head
         unchanged = git_observation.raw_unchanged_paths(git, lambda rel: work_domain.lstat(source / rel), base, stage, whole_tree=True)
         if source_preimages is not None:
-            from ouroboros.workspace_file_outputs import observe_native_preimages
-            source_preimages["native"] = observe_native_preimages(source, git, head, stage, unchanged)
+            source_preimages["removed"] = workspace_file_outputs.staged_removal_sources(source, git, head, stage) if head else {}
         if stage := [rel for rel in stage if rel not in unchanged]:
             git("update-index", "-z", "--add", "--remove", "--stdin", stdin=_nul_input(stage))
         tree = git("write-tree").decode("utf-8").strip()
@@ -728,7 +729,6 @@ def _provision_git_copy(
 
     The pin is the delegated baseline ref or native child branch. Failure unwinds its own claim and checkout.
     """
-    from ouroboros.workspace_file_outputs import finish_native_preimages
     target = work_domain.settle(target_root, identical=True)  # a work repository's copy: Git names folders as here
     if not work_domain.exists(target / ".git"):
         raise ValueError(f"delegated execution snapshot target {target} is not a git working tree")
@@ -763,23 +763,24 @@ def _provision_git_copy(
     if task_copy and target_head and at_head:
         baseline_sha = target_head
 
-    def recorded(provisioning_sec: float) -> Tuple[Any, Dict[str, Any]]:
+    def recorded(provisioning_sec: Optional[float]) -> Tuple[Any, Dict[str, Any]]:
         if task_copy:
             owned = WorktreeHandle(
                 task_id=task, path=str(wt_path), branch=branch, base_sha=baseline_sha,
                 repo_dir=str(target), created_at=time.time(), parent_task_id=parent_task_id,
                 source_is_system_repo=source_is_system_repo, target_head=target_head,
                 source_index_clean=source_index_clean, git_dir=git_dir)
-            return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean, **preimages}
+            return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean,
+                           **({} if provisioning_sec is None else {"provisioning_sec": provisioning_sec}), **preimages}
         handle = ExecutionSnapshotHandle(
             snapshot_id=snap, task_id=task, path=str(wt_path), target_root=str(target),
             baseline_ref=baseline_ref, baseline_sha=baseline_sha, baseline_tree=tree_sha,
             manifest_digest=hashlib.sha256(manifest_raw).hexdigest(), target_head=target_head, created_at=time.time(),
             entry_count=manifest_raw.count(b"\0"), excluded_untracked=tuple(excluded),
-            provisioning_sec=provisioning_sec, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
+            provisioning_sec=provisioning_sec or 0.0, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
         return handle, {**asdict(handle), "kind": _KIND_DELEGATED_EXEC}
 
-    _, row = recorded(0.0)
+    _, row = recorded(None)
     claimed = False
     try:
         _put_record(row, data_dir)  # claim before effect: everything after it is nameable by custody GC
@@ -787,7 +788,8 @@ def _provision_git_copy(
         _git(target, "update-ref", baseline_ref, baseline_sha)
         _check_out(target, wt_path, baseline_sha, branch=branch)
         if observations:
-            preimages = finish_native_preimages(target, wt_path, manifest_raw, observations["native"])
+            preimages = {"received_git_preimages":
+                         workspace_file_outputs.finish_staged_removal_sources(target, wt_path, observations["removed"])}
         handle, row = recorded(round(time.monotonic() - started, 3))
         _put_record(row, data_dir)
     except Exception:

@@ -251,8 +251,8 @@ def _corpus(*roots: Path, extra: tuple = ()) -> str:
     for root in roots:
         for book_id in BOOK_ENTRYPOINTS:
             try:
-                texts += [book_navigation(load_reference_book(Path(root), book_id), instructions=flag)
-                          for flag in (True, False)]
+                texts += [book_navigation(load_reference_book(Path(root), book_id), instructions=flag, lines_of=paths)
+                          for flag, paths in ((True, None), (False, None), (False, ()))]
             except (OSError, ValueError):
                 continue
     for root in (*roots, Path(REPO_ROOT) / "docs", Path(REPO_ROOT) / "BIBLE.md"):
@@ -366,15 +366,15 @@ def test_every_line_a_body_seat_is_handed_is_in_its_contract(tmp_path, monkeypat
     """The body's own staged index (the body layer: constitutional head, its navigation, its books, its diff pulse),
     reviewed twice with other staged changes and data; the commit gate's packet and retrieving seats share these
     builders. The pulse's counts and paths, as the brief received them, are host facts; its judgment question and
-    the books' growth rule are the contract's."""
-    from ouroboros.reference_books import BOOK_GROWTH_RULE, CHAPTER_BAND_RULE
+    the size rule are the contract's."""
+    from ouroboros.reference_books import CHAPTER_BAND_RULE, SIZE_RULE
     from ouroboros.review import DIFF_PULSE_QUESTION
     from ouroboros.tools import git as git_mod
     from ouroboros.tools.review_admission import change_brief_words
 
     # Both rules the pulse can end with are the contract's words on the body, and no other layer's.
-    assert {BOOK_GROWTH_RULE, CHAPTER_BAND_RULE} <= set(change_brief_words("body")[0])
-    assert not {BOOK_GROWTH_RULE, CHAPTER_BAND_RULE} & set(change_brief_words("core")[0])
+    assert {SIZE_RULE, CHAPTER_BAND_RULE} <= set(change_brief_words("body")[0])
+    assert not {SIZE_RULE, CHAPTER_BAND_RULE} & set(change_brief_words("core")[0])
     from ouroboros.tools import review as review_tool
     from ouroboros.tools import review_helpers
     from ouroboros.tools.registry import ToolContext
@@ -422,7 +422,7 @@ def test_every_line_a_body_seat_is_handed_is_in_its_contract(tmp_path, monkeypat
         assert run_review_change(ctx, **ask, review_rebuttal=rebuttal)["aggregate"] == "PASS"
         values = (ask["goal"], ask["scope"], rebuttal, f"notes_{tag}.md", f"# Notes of {tag}", *_roots(tmp_path / tag), tag)
         facts = [_set_aside(line, values) for text in pulses for line in text.splitlines()
-                 if line != DIFF_PULSE_QUESTION and BOOK_GROWTH_RULE not in line]
+                 if line != DIFF_PULSE_QUESTION and SIZE_RULE not in line]
         assert facts and all(DIFF_PULSE_QUESTION in text for text in pulses), pulses
         runs.append((dict(requests), repo, values, facts))
     names = (runs[0][1].name, *_tracked(runs[0][1]), *_guide_paths())

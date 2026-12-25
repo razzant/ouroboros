@@ -250,14 +250,15 @@ def continue_offer_words(offer: Mapping[str, Any]) -> str:
 
 
 def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: bool = False, mask=str) -> str:
-    """One work, card-like: id, its outcome word and when it ended, its title (else its description, else its request),
+    """One work, card-like: id, its outcome word (beside Stopped, who ended it: ``outcome_ending.told_outcome``) and when
+    it ended, its title (else its description, else its request),
     its recorded cause, the Continue offer as ``owner_continue.offer_view`` reads it now, the work it continues when its
     own body records that, its reader; never its summary again (its terminal line carried that once). ``named_above``:
     this observation's interrupted project work line already gives its title, cause, offer and reader, so it stands
     here without a second copy of them (a later wake lists it whole)."""
     from ouroboros.task_finalization import typed_cause
     from ouroboros.owner_continue import offer_view
-    from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, outcome_phase
+    from ouroboros.outcome_ending import told_outcome
     from ouroboros.terminal_time import terminal_time_fact
 
     task_id = str(row.get("task_id") or "")
@@ -268,7 +269,7 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     lineage = ""
     if of.get("predecessor_task_id"):
         lineage = f"; continuation of {of['predecessor_task_id']}" + (f", work {of['work_id']}" if of.get("work_id") else "")
-    outcome = OUTCOME_PHASE_HEADLINE[outcome_phase(row, {})]
+    outcome = told_outcome(row)
     if named_above:
         return (f"- task {task_id} {outcome} in project {project}, {ended}: title, cause, Continue and reader on its "
                 f"interrupted project work line above{lineage}")
@@ -368,7 +369,7 @@ def _clock_section(facts: StandingFacts) -> Optional[StandingSection]:
     clock = facts.clock or {}
     if not has_own_clock_fact(clock):
         return None
-    lines = own_clock_lines(clock, now=facts.now, floor=int(clock["floor"]), ceiling=int(clock["ceiling"]))
+    lines = own_clock_lines(clock, now=facts.now, floor=int(clock["floor"]), ceiling=clock["ceiling"])
     return StandingSection(CLOCK_KIND, CLOCK_TITLE, CLOCK_WORDS, tuple(lines))
 
 

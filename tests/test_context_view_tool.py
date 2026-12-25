@@ -303,6 +303,38 @@ def test_inspect_identifies_capsule_authorship_and_first_line_for_a_named_merge(
     assert helper not in merged and note in merged and legacy in merged
 
 
+@pytest.mark.parametrize("carrier", ["result", "argument", "note"])
+def test_text_that_mentions_an_embedded_image_folds_and_returns_like_any_text(tmp_path, monkeypatch, carrier):
+    """An image is a typed block, never a word: a page a call read, a stylesheet a call wrote and a note of mine that
+    quote ``data:image/`` are counted, listed by an address over their raw rows alone (so every saved one still
+    resolves), taken by a fold that asks for them, and restored as text."""
+    from ouroboros.context_compaction import _capsule_metadata, context_reclaim_transcript_sha256
+    from ouroboros.tools.compact_context import view_count_facts
+    from tests._working_notes import _note
+
+    embedded = ".logo{background:url(data:image/svg+xml;utf8,<svg/>)}"
+    rows = [_note(tmp_path, embedded)] if carrier == "note" else _turn("css", "write_file")
+    if carrier == "result":
+        rows[1]["content"] = embedded
+    elif carrier == "argument":
+        rows[0]["tool_calls"][0]["function"]["arguments"] = json.dumps({"path": "a.css", "content": embedded})
+    ctx = SimpleNamespace(task_id="view-task", drive_root=tmp_path)
+    view = [*_source()[:2], *rows, *_turn("next", "read_file")]
+    notes = int(carrier == "note")
+    assert view_count_facts(view) == [f"own notes in view {notes}", f"foldable tool turns {2 - notes}"]
+    record_context_view(ctx, view, [])
+    unit = json.loads(_compact_context(ctx, inspect=True))["units"][0]
+    assert (unit["kind"], unit["eligible"]) == ("capsule" if notes else "tool", True)
+    assert unit["raw_sha256"] == context_reclaim_transcript_sha256(rows)
+    folded = _fold(tmp_path, monkeypatch, ctx, view, "fold", root=tmp_path, keep_last_n=0,
+                   **({"replace_note_ids": [unit["unit_id"]]} if notes else {}))
+    assert "tool" not in _receipt(folded)[0]["residue"] and not any(row in folded for row in rows)
+    address = next(ref for ref in ctx._context_view_receipt["source_refs"] if ref.get("unit_id") == unit["unit_id"])
+    restored = _fold(tmp_path, monkeypatch, ctx, folded, "restore", root=tmp_path, restore_unit_refs=[address])
+    [block] = next(row["content"] for row in restored if (_capsule_metadata(row)[1] or {}).get("retention") == "source_view")
+    assert block["type"] == "text" and embedded in block["text"]
+
+
 def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_read(tmp_path, monkeypatch):
     """Page one's two facts about a fold's ground. ``notes``: every note standing in the view, by the id
     ``replace_note_ids`` takes, with its size and write time and their total, on page one whichever page its unit row
@@ -405,6 +437,43 @@ def test_keeping_and_replacing_one_note_or_naming_a_non_note_is_an_argument_erro
     assert "requested" in _compact_context(ctx, working_note="Merged.", replace_note_ids=[note_id])
     result = _run_round_compaction(copy.deepcopy(messages), _context(tmp_path, ctx, [], monkeypatch))
     assert ctx._context_view_receipt["status"] == "applied" and note not in result
+
+
+def test_a_note_is_replaced_by_the_id_its_own_receipt_gave(tmp_path, monkeypatch):
+    """The receipt names the note a fold wrote (``view:...``) and inspect the unit it is now (``unit:...``): the argument
+    takes either, as one note. Named both ways it is still kept or replaced, never both; an id no note has is refused."""
+    ctx = SimpleNamespace(active_context_mode="low", _active_builtin_tool_result=None)
+    folded = _fold(tmp_path, monkeypatch, ctx, _source(), "fold-1", keep_last_n=0)
+    receipt_id = _receipt(folded)[0]["note"]
+    view = [*folded, *_turn("later", "read_file")]
+    record_context_view(ctx, view, [])
+    unit_id, = _inspected(ctx, "capsule")
+    assert receipt_id.startswith("view:") and unit_id.startswith("unit:")
+    for arguments, said in (({"expected_view_revision": receipt_id}, "a receipt's view:... id names a note, for replace_note_ids"),
+                            ({"keep_unit_ids": [unit_id], "replace_note_ids": [receipt_id]}, "either kept or replaced"),
+                            ({"keep_unit_ids": [receipt_id], "replace_note_ids": [unit_id]}, "either kept or replaced"),
+                            ({"replace_note_ids": ["view:unseen"]}, "these are not: ['view:unseen']")):
+        assert said in _compact_context(ctx, working_note="Merged.", **arguments)
+        assert ctx._active_builtin_tool_result.code == "TOOL_ARG_ERROR" and not ctx._pending_compaction
+    merged = _fold(tmp_path, monkeypatch, ctx, view, "fold-2", keep_last_n=1, replace_note_ids=[receipt_id, unit_id])
+    assert [row["unit_id"] for row in ctx._context_view_receipt["replaced_notes"]["notes"]] == [unit_id]
+    assert "Note written by fold-1." not in json.dumps(merged[:-3]) and "Note written by fold-2." in json.dumps(merged)
+
+
+def test_a_unit_id_names_the_note_and_never_the_copy_restored_beside_it(tmp_path, monkeypatch):
+    """A copy of a still visible note keeps that note's unit id in its own record; replacing the id replaces the note."""
+    ctx = SimpleNamespace(task_id="view-task", drive_root=tmp_path, budget_drive_root=tmp_path, active_context_mode="low",
+                          _active_builtin_tool_result=None)
+    view = _fold(tmp_path, monkeypatch, ctx, _source(), "fold-1", root=tmp_path, keep_last_n=0)
+    record_context_view(ctx, view, [])
+    seen = json.loads(_compact_context(ctx, inspect=True))
+    note, = [row for row in seen["units"] if row["kind"] == "capsule"]
+    ref = {"checkpoint_ref": seen["restore_checkpoint"], "unit_id": note["unit_id"], "raw_sha256": note["raw_sha256"]}
+    view = _fold(tmp_path, monkeypatch, ctx, view, "fold-2", root=tmp_path, working_note="", restore_unit_refs=[ref])
+    record_context_view(ctx, view, [])
+    assert len(_inspected(ctx, "capsule")) == 2 and _inspected(ctx, "capsule")[0] == note["unit_id"]
+    assert "requested" in _compact_context(ctx, working_note="Merged.", keep_last_n=9, replace_note_ids=[note["unit_id"]])
+    assert ctx._pending_compaction["replace_note_ids"] == (note["unit_id"],)
 
 
 @pytest.mark.parametrize("saved", ["before_replace_note_ids", "naming_the_note"])

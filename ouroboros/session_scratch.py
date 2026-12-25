@@ -67,30 +67,33 @@ def _overlaps(path: pathlib.Path, execution: pathlib.Path) -> bool:
     return path == execution or path in execution.parents or execution in path.parents
 
 
+class ScratchPlaceRefused(ValueError):
+    """The place itself is unfit: a Git working tree, the execution tree, a link. The words name it and nothing else."""
+
+
 def _owned_directory(base: Any, parts: Tuple[str, ...], execution: pathlib.Path) -> pathlib.Path:
-    """``base``/``parts`` as real directories, each made empty when missing and never reached through
-    a link, outside every Git working tree and apart from the execution tree, or ``ValueError``."""
+    """``base``/``parts`` as real directories, each made empty when missing and never reached through a link, outside
+    every Git working tree and apart from the execution tree, or ``ValueError`` before anything is made in an unfit place."""
     from ouroboros.test_environment import git_ancestor
 
     if not str(base or "").strip():
         raise ValueError("no host root to hold it")
     path = pathlib.Path(base).resolve()  # the host's own root is trusted; nothing below it may be a link
-    path.mkdir(parents=True, exist_ok=True)
     for part in parts:
         if pathlib.Path(part).name != part or part in ("", ".", ".."):
             raise ValueError(f"unsafe folder name {part!r}")
+    place = path.joinpath(*parts)
+    if (ancestor := git_ancestor(place)) is not None:
+        raise ScratchPlaceRefused(f"{place} is inside the Git working tree {ancestor}")
+    if _overlaps(place, execution):
+        raise ScratchPlaceRefused(f"{place} overlaps the execution tree {execution}")
+    path.mkdir(parents=True, exist_ok=True)
+    for part in parts:
         path = path / part
-        try:
+        with contextlib.suppress(FileExistsError):
             os.mkdir(path)
-        except FileExistsError:
-            pass
         if not stat.S_ISDIR(os.lstat(path).st_mode):  # a link, even to a folder, is never granted
-            raise ValueError(f"{path} is not a real directory")
-    ancestor = git_ancestor(path)
-    if ancestor is not None:
-        raise ValueError(f"{path} is inside the Git working tree {ancestor}")
-    if _overlaps(path, execution):
-        raise ValueError(f"{path} overlaps the execution tree {execution}")
+            raise ScratchPlaceRefused(f"{path} is not a real directory")
     return path
 
 
@@ -735,9 +738,8 @@ def _accept_child_release(root: Any, task: str, record: pathlib.Path, live: Any,
     Once confirmed, the acceptance is irreversible; sync its record before off-lock deletion.
     Root and seat handoffs otherwise keep their own retirement contracts.
     """
-    from ouroboros.owner_keep import is_kept
+    from ouroboros.owner_keep import hold_ended, is_kept
     from ouroboros.store import acquisition_budget
-    from ouroboros.task_custody import task_custody_lock
     from ouroboros.utils import atomic_write_json, utc_now_iso
     from ouroboros.workspace_preflight import handoff_owner_unproven
 
@@ -758,7 +760,7 @@ def _accept_child_release(root: Any, task: str, record: pathlib.Path, live: Any,
             return PARENT_UNREADABLE
         with acquisition_budget(0), contextlib.ExitStack() as held:
             for member in sorted({task, basis[-1]}):
-                if not held.enter_context(task_custody_lock(root, member, timeout_sec=0)):
+                if not hold_ended(held, root, member):
                     return "busy"
             if is_kept(root, task):
                 return "owner_keep"

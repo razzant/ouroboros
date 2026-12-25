@@ -633,7 +633,7 @@ class RunPackages:
         self.ready, self.agent_python, self.temp_root, self.ctx = ready, agent_python, temp_root, ctx
         self.max_output = max_output
         self.evidence, self.repo, self.lock, self.proof = evidence, repo, f"{baseline}:{LOCK}", proof
-        self.held, self.confirmed, self.installed = tested(proof.workload) if proof is not None else "", False, ""
+        self.held, self.confirmed = tested(proof.workload) if proof is not None else "", False
         self.made = {"identity": self.held} if self.held else {}
 
     @property
@@ -679,24 +679,23 @@ class RunPackages:
     def drift(self, during: str = "during the passes") -> str:
         """The block when a result over the run's packages, after its passes in any tier or where a reused one would be
         accepted, is no longer over the installed ones, which a mandatory gate would otherwise accept as a green
-        without proof; "" when they are still installed (``installed``: their identity, read once) or a held proof
-        was confirmed on them already (``settle``)."""
+        without proof; "" when they are still installed or a held proof was confirmed on them already (``settle``)."""
         if self.confirmed:
             return ""
-        reason, self.installed = drift(self.agent_python, self.temp_root, self.made, self._data_root(), self.repo,
-                                       self.lock, during)
+        reason, _identity = drift(self.agent_python, self.temp_root, self.made, self._data_root(), self.repo,
+                                  self.lock, during)
         if not reason:
             return ""
         self.evidence["block_cause"] = "managed_packages"
         return drift_diagnosis(reason, self.max_output)
 
     def unchanged(self, subject, worktree, *, timeout, pytest_args, selection) -> bool:
-        """Whether the tested subject still describes its inputs, with the identity ``drift`` just confirmed standing
-        for the packages (read once, not twice)."""
+        """Whether the tested subject still describes its inputs, with the run's own identity standing for the packages:
+        whether they are still the installed ones is ``drift``'s to say, where the result is accepted."""
         from ouroboros.commit_admission import preflight_test_workload_unchanged, selected_workload_unchanged
 
         if selection:
             return selected_workload_unchanged(subject, worktree, timeout=timeout, selection=selection,
-                                               data_root=self._data_root(), packages=self.installed)
+                                               data_root=self._data_root(), packages=self.identity)
         return preflight_test_workload_unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
-                                                 data_root=self._data_root(), packages=self.installed)
+                                                 data_root=self._data_root(), packages=self.identity)

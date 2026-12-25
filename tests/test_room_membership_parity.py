@@ -200,7 +200,7 @@ def test_room_stamps_follow_full_readers_across_tail_metadata_refill(tmp_path, m
     monkeypatch.setattr(mi, "_FILL_ROWS", batch)
     assert mi.fill_tail(tmp_path, lambda: True) == {"state": "pending", "items": batch}
     partial = store.tail_state()
-    assert partial["source"]["meta"] == 16 and not partial["complete"] and mi.tail_owed(tmp_path)
+    assert partial["source"]["meta"] == mi._META_VERSION and not partial["complete"] and mi.tail_owed(tmp_path)
     check(filling=True)
     assert store.tail_state() == partial
     assert mi.fill_tail(tmp_path, lambda: False) == {"state": "done", "items": 1}

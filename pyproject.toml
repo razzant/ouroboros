@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ouroboros"
-version = "7.14.7a0"
+version = "7.14.9a0"
 description = "Self-creating AI agent with constitution, background consciousness, and persistent identity"
 readme = "README.md"
 license = {text = "MIT"}
@@ -28,7 +28,7 @@ classifiers = [
 dependencies = [
     "openai>=1.66.0",
     "gigachat>=0.2.1,<0.3",
-    "requests",
+    "requests[socks]",  # the direct Anthropic lane goes through a SOCKS proxy as httpx does
     "urllib3>=2.8.1",
     # Runtime self-update and install paths execute ``sys.executable -m pip``.
     # uv-created source/tool environments do not seed pip unless it is declared.

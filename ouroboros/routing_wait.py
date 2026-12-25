@@ -1,11 +1,11 @@
-"""Durable routing-receipt waits (SSOT for the tool layer AND the gateway).
+"""Durable routing receipts: the reads and the bounded waits (SSOT for the tool layer AND the gateway).
 
-Extracted verbatim from ``ouroboros/tools/control.py`` (#198): the routing
-picker's HTTP dispatcher must poll the SAME durable receipts the LLM routing
-tools poll — the task-result ``promotion_admission`` record and the exact
-chat-annotation receipt — without importing the whole tool registry into the
-gateway process. Root-parameterized; ``tools/control.py`` keeps thin wrappers
-that resolve the root from the tool context.
+One reading of a routed act's recorded outcome serves everyone (#198): the task-result
+``promotion_admission`` record of a start and the exact chat-annotation receipt of any
+other act. The routing picker's HTTP dispatcher and a move wait on it for a short bound,
+custody reads it with no wait, and the model's own queued notes and starts are read at
+its next boundaries until each is told once (``append_sent_acts``). Root-parameterized:
+the gateway process never imports the tool registry for it.
 """
 
 from __future__ import annotations
@@ -77,16 +77,17 @@ _FILE_ROW_FIELDS = ("ordinal", "status", "reason", "label")
 
 def admitted_files(result: Dict[str, Any]) -> Dict[str, Any]:
     """The files an admitted start recorded, from the task result already read: the inline rows its admission wrote
-    (a long list is cut to a preview), how many files it declared, and the descriptor of the complete list when it
-    saved one. Only each row's outcome (ordinal, status, reason, label) is kept, never a path."""
+    (a long list is cut to a preview), how many files it declared (its intent's own list counts, whether or not any
+    outcome was recorded), and the descriptor of the complete list when it saved one. Only each row's outcome (ordinal, status, reason, label) is kept, never a path."""
     contract = result.get("task_contract") if isinstance(result.get("task_contract"), dict) else {}
     listed = result.get("attachment_manifest") or contract.get("attachment_manifest")
     rows = [{key: row[key] for key in _FILE_ROW_FIELDS if key in row}
             for row in (listed if isinstance(listed, list) else []) if isinstance(row, dict)]
     ref = contract.get("attachment_manifest_ref")
     ref = ref if isinstance(ref, dict) else {}
-    count = ref.get("count")
-    return {"attachment_manifest": rows, "attachment_declared": max(len(rows), count if type(count) is int else 0),
+    count, asked = ref.get("count"), (result.get("promotion_intent") or {}).get("attachment_uploads")
+    return {"attachment_manifest": rows, "attachment_declared": max(
+                len(rows), count if type(count) is int else 0, len(asked) if isinstance(asked, list) else 0),
             **({"attachment_manifest_ref": ref} if ref else {})}
 
 
@@ -123,7 +124,7 @@ def wait_for_promotion_admission(
 ) -> Dict[str, Any]:
     """Wait for matching-token admission in the canonical task-result SSOT. A timeout carries
     the wait it measured (``waited_sec``, monotonic): reads can overrun the configured bound.
-    A ``scheduled`` outcome also carries the files that admission recorded (``admitted_files``).
+    A start that is queued, whatever its receipt line did, also carries the files admission recorded (``admitted_files``).
 
     ``after`` (a picker's claim fields, on the claim's source): the negative fallback reads only a
     receipt in order after that claim (``_receipt_after``), since a refusal of the same derived token
@@ -152,8 +153,10 @@ def wait_for_promotion_admission(
                 return {
                     **admission,
                     "task_status": str(result.get("status") or ""),
-                    "effective_project_id": str(result.get("project_id") or ""),
-                    **(admitted_files(result) if status == "scheduled" else {}),
+                    "effective_project_id": str(admission.get("project_id", result.get("project_id")) or ""),
+                    "asked_project_id": str((result.get("promotion_intent") or {}).get("project_id") or ""),
+                    **(admitted_files(result) if status == "scheduled"
+                       or admission.get("queue_snapshot_persisted") is True else {}),
                 }
         # A duplicate id must never overwrite the existing task_result merely
         # to report the loser.  The exact-token chat annotation is therefore a
@@ -177,6 +180,24 @@ def wait_for_promotion_admission(
             return {"status": "unconfirmed", "reason": "confirmation_timeout",
                     "waited_sec": round(time.monotonic() - started, 1)}
         time.sleep(poll_sec)
+
+
+def started_work(ctx: Any, handoff: Any) -> str:
+    """The separate work a turn's saved start names; ``""`` for none, and for a queued one whose own record already
+    shows its refusal, by one read (a record not read refuses nothing)."""
+    handoff = handoff if isinstance(handoff, dict) else {}
+    task_id, status = str(handoff.get("task_id") or ""), str(handoff.get("status") or "")
+    if status != "queued":
+        return task_id if status == "scheduled" else ""  # a turn saved before starts were answered at once
+    from ouroboros.tool_access_paths import canonical_data_root
+
+    try:
+        seen = wait_for_promotion_admission(canonical_data_root(ctx), task_id, str(handoff.get("routing_token") or ""),
+                                            timeout_sec=0)
+    except Exception:
+        log.debug("the queued start %s was not read", task_id, exc_info=True)
+        return task_id
+    return "" if seen.get("status") in {"rejected", "needs_manual_target", "not_started"} else task_id
 
 
 def relay_receipt_scope(event: Dict[str, Any]) -> dict:
@@ -275,26 +296,27 @@ def wait_for_routing_annotation(
 ADMISSION_ROUTING_ACTIONS = frozenset({"promote_chat_to_task", "route_to_project"})
 
 
-def routing_act_fields(root: Path, client_message_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
-    """One recorded routing act as every reader shows it: the decision turn's startup
-    receipts and the live observer (``append_routing_receipts``).
-
-    A promote or route reads ``scheduled`` only from its admission, read exactly as
-    its own waiter reads it (one pass, no wait; the annotation is the negative-only
-    fallback), so no reader states an admission the waiter cannot confirm. Any other
-    act's receipt is its annotation. A refusal keeps its code; a manifest says how
-    many files were not attached.
-    """
-    action, target = str(row.get("action") or ""), str(row.get("target") or "")
-    settled = wait_for_promotion_admission(
-        root, target, str(row.get("routing_token") or ""),
+def _settled_act(root: Path, client_message_id: str, row: Dict[str, Any]) -> Dict[str, Any]:
+    """The recorded outcome behind one act's row: a promote or route reads ``scheduled`` only from its admission,
+    read exactly as its own waiter reads it (one pass, no wait; the annotation is the negative-only fallback), so no
+    reader states an admission the waiter cannot confirm. Any other act's receipt is its annotation."""
+    return wait_for_promotion_admission(
+        root, str(row.get("target") or ""), str(row.get("routing_token") or ""),
         client_message_id=client_message_id, timeout_sec=0,
-    ) if action in ADMISSION_ROUTING_ACTIONS else row
+    ) if str(row.get("action") or "") in ADMISSION_ROUTING_ACTIONS else row
+
+
+def routing_act_fields(row: Dict[str, Any], settled: Dict[str, Any]) -> Dict[str, Any]:
+    """One recorded routing act as every reader shows it: the decision turn's startup
+    receipts and the live observer (``append_routing_receipts``). ``settled``: its outcome (``_settled_act``).
+    A refusal keeps its code; a manifest says how many files were not attached.
+    """
     status, reason = str(settled.get("status") or "unconfirmed"), str(settled.get("reason") or "")
     manifest = row.get("attachment_manifest") if isinstance(row.get("attachment_manifest"), list) else []
     rejected = sum(1 for item in manifest if isinstance(item, dict) and item.get("status") == "rejected")
     return {
-        "action": action, "target": target, "target_label": str(row.get("target_label") or ""),
+        "action": str(row.get("action") or ""), "target": str(row.get("target") or ""),
+        "target_label": str(row.get("target_label") or ""),
         "status": status, "ts": str(row.get("ts") or settled.get("confirmed_at") or ""),
         "project_id": str(row.get("project_id") or ""),
         **({"retry_available": True} if settled.get("retry_available") is True else {}),
@@ -303,22 +325,33 @@ def routing_act_fields(root: Path, client_message_id: str, row: Dict[str, Any]) 
     }
 
 
-def message_routing_acts(root: Path, sources: list, *, placement_gaps=None) -> list:
-    """Confirmed message identities -> their latest receipt per act, in journal order.
+def _landed_start_facts(root: Path, task_id: str, settled: Dict[str, Any]) -> Dict[str, Any]:
+    """What the answer of a start could not know while it was queued: the Project it landed in when that is not the
+    one it asked for, every file admission did not stage with its reason, how many have no outcome that could be read,
+    and how its source was attached."""
+    facts: Dict[str, Any] = {}
+    project = str(settled.get("effective_project_id") or "")
+    if project and project != settled.get("asked_project_id"):
+        from ouroboros.projects_registry import get_project
+
+        name = str((get_project(root, project) or {}).get("name") or "").strip()
+        facts["landed_in"] = f"'{name}' ({project})" if name and name != project else f"'{project}'"
+    rows = complete_admitted_files(root, task_id, settled)
+    missing = [f"{row.get('label') or 'attachment'} ({row.get('reason') or 'staging_failed'})"
+               for row in rows if row.get("status") != "staged"]
+    unread = int(settled.get("attachment_declared") or 0) - len(rows)
+    return {**facts, **({"files_not_staged": missing} if missing else {}), **({"files_unread": unread} if unread > 0 else {}),
+            **({"source_note": settled["source_note"]} if settled.get("source_note") else {})}
+
+
+def message_routing_acts(root: Path, sources: list, *, placement_gaps=None, skip=frozenset()) -> list:
+    """Confirmed message identities -> their latest receipt per act, in journal order; ``skip``: tokens another row tells.
     A legacy delivery with no room can name a row only when the chat history identifies it uniquely.
     """
     from ouroboros.chat_annotations import message_receipts
     receipts = message_receipts(root, sources, placement_gaps=placement_gaps)
-    return [routing_act_fields(root, message, row) for message, row in receipts]
-
-
-def confirmed_reply_work(own_ref: dict, act: dict) -> str:
-    """A positive late receipt qualifies only an explicitly replyable act of this turn."""
-    work, action = own_ref.get("about_work"), own_ref.get("action")
-    if not work or act["target"] != work or act["action"] != action:
-        return ""
-    statuses = {"delivered", "read"} if action == "steer_task" else {"scheduled"}
-    return work if act["status"] in statuses else ""
+    return [routing_act_fields(row, _settled_act(root, message, row)) for message, row in receipts
+            if str(row.get("routing_token") or "") not in skip]
 
 
 def routing_act_lines(acts: Any) -> list:
@@ -330,35 +363,62 @@ def routing_act_lines(acts: Any) -> list:
 
     def note(act: Dict[str, Any]) -> str:
         return "".join((f" ({act['reason']})" if act.get("reason") else "",
+                        f" in project {act['landed_in']}" if act.get("landed_in") else "",
+                        f" ({act['source_note']})" if act.get("source_note") else "",
                         ", explicit retry via start_task available" if act.get("retry_available") else "",
-                        f", {act['files_not_attached']} file(s) not attached" if act.get("files_not_attached") else ""))
+                        f", files not staged: {'; '.join(act['files_not_staged'])}" if act.get("files_not_staged") else
+                        f", {act['files_not_attached']} file(s) not attached" if act.get("files_not_attached") else "",
+                        f", no outcome read for {act['files_unread']} file(s): see the new work's own input manifest"
+                        if act.get("files_unread") else ""))
 
     return [f"- {act.get('action') or '?'} → {where(act)}: {act.get('status') or 'unknown'}{note(act)}, "
             f"recorded {act.get('ts') or '?'}" for act in sorted(acts, key=lambda row: str(row.get("ts") or ""))]
 
-def append_own_routing_acts(root: Path, own: list[dict], acts: list[dict]) -> set[str]:
-    """Collect late receipts by their own act and return confirmed Reply targets."""
-    replyable = set()
-    for ref in own:  # the exact token answers even when no owner row carries the act
+
+SENT_ACTS_HEADER = "[SENT_ACTS]"
+
+
+def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
+    """Tell this work once what became of each act it queued (``control_events.send_act``, read by its exact token even
+    where no owner message carries it), then read that act no more. A refused or unknown note or start is told by its
+    letter (``supervisor.steering``), so it only leaves this list. An act without one tells its refusal here: a move, or
+    an act in a wait saved before there were letters, unless a boot wrote one with its verdict on that start."""
+    told = []
+    for ref in getattr(ctx, "unconfirmed_routing_acts", None) or []:
+        if not isinstance(ref, dict) or ref.get("told"):
+            continue
         message = str(ref.get("client_message_id") or "")
-        row = recorded_act_receipt(root, ref) if message else {}  # in the room a note's relay named for it
-        act = routing_act_fields(root, message, row or ref)
-        if act and (work := confirmed_reply_work(ref, act)):
-            replyable.add(work)
-        if act and act["status"] != "unconfirmed" and act not in acts:
-            acts.append(act)
-    return replyable
+        try:
+            row = {**ref, **(recorded_act_receipt(root, ref) if message else {})}  # a note's, in the room it named
+            settled = _settled_act(root, message, row)
+            if not settled.get("status") or settled.get("reason") == "confirmation_timeout":
+                continue  # nothing recorded yet: it is still queued
+            act = routing_act_fields(row, settled)
+            queued = settled.get("queue_snapshot_persisted") is True  # admitted, whatever its receipt line did
+            if act["status"] == "scheduled" or queued:
+                act.update(_landed_start_facts(root, act["target"], settled), status="scheduled")
+            elif act["action"] == "ensure_project_scope" and row.get("project_chat_id"):  # as its placement recorded it
+                act["landed_in"] = f"room:{row['project_chat_id']}"
+        except Exception:
+            log.debug("a sent act's receipt was not read at this boundary", exc_info=True)
+            continue
+        ref["told"] = True
+        if act["status"] in {"scheduled", "delivered", "read"} or not (ref.get("letter") or settled.get("letter")):
+            told.append(act)
+    if told:
+        messages.append({"role": "user", "content": "\n".join([
+            f"{SENT_ACTS_HEADER} What became of acts this work queued, from the routing rail's receipts, each told once:",
+            *routing_act_lines(told)])})
+    return bool(told)
 
 
 ROUTING_RECEIPTS_HEADER = "[ROUTING_RECEIPTS]"
 
 
 def append_routing_receipts(ctx: Any) -> bool:
-    """Show the model, at this boundary, the routing acts recorded for the owner message(s) it
-    answers and the recorded outcome of its own acts whose tool result was unconfirmed
-    (``ToolContext.unconfirmed_routing_acts``, read by exact ids even where no owner message
-    carries them): one append-only host row in the projection every reader shares
-    (``routing_wait.routing_act_fields``), only when it changed what the model already read.
+    """Show the model, at this boundary, what it has not read yet of the routing rail, in the projection every reader
+    shares (``routing_act_fields``): the landings of its own acts, once each (``append_sent_acts``), and for a root the
+    acts recorded for the owner message(s) it answers, one append-only host row only when it changed.
     """
     tool_ctx = ctx.tools._ctx
     meta = getattr(tool_ctx, "task_metadata", None)
@@ -377,23 +437,21 @@ def append_routing_receipts(ctx: Any) -> bool:
                and (address or not meta.get(TURN_ADDRESS)) else [])
     if isinstance(delivery, dict) and delivery.get("client_message_id") and not delivery.get("origin_suppressed"):
         sources.append((delivery.get("chat_id"), delivery["client_message_id"], delivery.get("source_row_address", "")))
-    own = [ref for ref in getattr(tool_ctx, "unconfirmed_routing_acts", None) or [] if isinstance(ref, dict)]
+    sent = [ref for ref in getattr(tool_ctx, "unconfirmed_routing_acts", None) or [] if isinstance(ref, dict)]
     root = (getattr(tool_ctx, "budget_drive_root", "") or meta.get("budget_drive_root") or ctx.drive_root
             or getattr(tool_ctx, "drive_root", None))
-    if not (sources or own) or not root or str(meta.get("delegation_role") or "") == "subagent":
+    if not root:
         return False
+    root = Path(str(root))
+    told = append_sent_acts(root, ctx.messages, tool_ctx)
+    if not sources or str(meta.get("delegation_role") or "") == "subagent":
+        return told  # a helper answers no owner message
     try:
-        lines = routing_act_lines
-
-        root = Path(str(root))
-        acts = message_routing_acts(root, sources)
-        replyable = append_own_routing_acts(root, own, acts)
-        if replyable:
-            tool_ctx._confirmed_reply_works = {*getattr(tool_ctx, "_confirmed_reply_works", ()), *replyable}
+        acts = message_routing_acts(root, sources, skip={str(ref.get("routing_token") or "") for ref in sent} - {""})
     except Exception:
         log.debug("routing receipts unreadable at the model boundary", exc_info=True)
-        return False
-    current = lines(acts)
+        return told
+    current = routing_act_lines(acts)
     shown = None
     for message in reversed(ctx.messages):
         text = message.get("content") if isinstance(message, dict) and message.get("role") == "user" else None
@@ -403,15 +461,13 @@ def append_routing_receipts(ctx: Any) -> bool:
     if shown is None:  # what the turn's own metadata already showed it at start
         startup = contract.get("message_routing_acts") or (
             [contract["message_routing_receipt"]] if isinstance(contract.get("message_routing_receipt"), dict) else [])
-        shown = lines([act for act in startup if isinstance(act, dict)])
+        shown = routing_act_lines([act for act in startup if isinstance(act, dict)])
     if not current or current == shown:
-        return False
+        return told
     ctx.messages.append({"role": "user", "content": "\n".join([
-        f"{ROUTING_RECEIPTS_HEADER} Routing acts recorded so far for the owner message(s) this turn answers "
-        "and late outcomes of its own unconfirmed acts, oldest first — receipts from the routing rail; "
-        "each row identifies the work and its recorded outcome.",
+        f"{ROUTING_RECEIPTS_HEADER} Routing acts recorded so far for the owner message(s) this turn answers, oldest "
+        "first — receipts from the routing rail; each row identifies the work and its recorded outcome.",
         *current,
-        *(f"To confirm your handoff to {work}, use finish_task(about_work={work!r}, …)." for work in sorted(replyable)),
         "Not listed: another turn's act under its own agent-steer id, or an act keyed only to a task id; "
         "neither links to this message."])})
     return True

@@ -215,7 +215,7 @@ def test_pinned_main_and_origin_notices_keep_their_authoritative_home(tmp_path, 
 
 
 def test_a_project_works_main_notice_is_found_in_main_and_its_project_and_homes_there(tmp_path):
-    """One row in two rooms (ARCHITECTURE §3 "Room contract"): found where asked in either; from an
+    """One row in two rooms (ARCHITECTURE §3.1 "Room contract"): found where asked in either; from an
     unrelated room its home is its work's Project, never ambiguous."""
     project, other = create_project(tmp_path, "bound"), create_project(tmp_path, "other")
     bind_task_to_project(tmp_path, "bound-task", project["id"], origin={"absent": "system"})
@@ -845,6 +845,23 @@ def _asked(root, quiz_id, *, chat_id=1, named=True, files=None, at=0, text=None)
                                      **({"attachments": files} if files else {}),
                                      **({"client_message_id": f"quiz_publication:asker:{quiz_id}"} if named else {})})
     return format_address(row_address(asked.row))
+
+
+def test_a_question_quoted_through_a_project_origin_reads_origins_once_per_page(tmp_path, monkeypatch, healthy_main):
+    from ouroboros import project_dialogue
+    from ouroboros.chat_references import question_quote
+
+    linked, other = [create_project(tmp_path, name) for name in ("linked", "other")]
+    _asked(tmp_path, "qz-late")
+    row, _ = _late(tmp_path, 5, "qz-late", LATE_WORDS)
+    bind_task_to_project(tmp_path, "worker", linked["id"], origin={"ref": _origin(row), "text": row["text"]})
+    scans, read = [], project_dialogue.source_refs_for_project
+    monkeypatch.setattr(project_dialogue, "source_refs_for_project",
+                        lambda root, chat, **kw: scans.append(chat) or read(root, chat, **kw))
+    page = {}
+    assert [question_quote(tmp_path, linked["chat_id"], row, page)["room_label"] for _ in range(2)] == ["Main", "Main"]
+    assert scans == [linked["chat_id"]]
+    assert question_quote(tmp_path, other["chat_id"], row) == {}, "an unrelated Project has no quote"
 
 
 @pytest.mark.parametrize("opening", ["late_answer", "recorded_answer", "retained_copy"])

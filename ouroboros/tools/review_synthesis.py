@@ -94,17 +94,13 @@ def build_coupling_part(
     reviewer's role frame (the former scope reviewer's), the coupling
     questions, the required-source manifest the seat is OWED, the repository
     index it navigates with, and the coupling history of this subject. No
-    preamble, calibration, anti-pattern guard, intent, diff or answer format
+    preamble, anti-pattern guard, intent, diff or answer format
     here — Part 1 carries each exactly once, and ``## Answer format`` closes the
     brief. ``layer`` is the checklist layer (``review_body_fact.layer_for``).
     """
     questions = "\n".join(f"{i}. {item}" for i, item in enumerate(COUPLING_QUESTION_IDS, start=1))
-    body_note = (
-        "Apply the `Critical surface whitelist` in `docs/CHECKLISTS.md` for prose-vs-code\n"
-        "mismatches." if layer == "body" else
-        "The subject is not the Ouroboros body: judge prose-vs-code mismatches against the\n"
-        "subject's own documents, which the index below names."
-    )
+    subject_note = "" if layer == "body" else (
+        " The subject is not the\n  Ouroboros body: judge it against its own documents, which the index below names.")
     return f"""\
 ## Part 2 — Coupling questions
 
@@ -115,8 +111,7 @@ tools, using the assigned checking copy if your seat can write. Part 1 covers th
 what the change is COUPLED to: cross-module contracts, forgotten touchpoints,
 hidden regressions, prompt/doc sync, architecture fit, and end-to-end intent
 completeness. For each finding name the exact file, symbol, test, prompt, doc,
-config, or sibling flow that proves it. Vague concerns without a concrete artifact
-reference are advisory, not critical.
+config, or sibling flow that proves it.
 
 ### The coupling questions
 
@@ -126,15 +121,15 @@ A missing entry means the question was not reviewed.
 
 {questions}
 
-- For FAIL: file:line (or the exact artifact) + the invariant it violates + how to fix;
+- For FAIL: file:line (or the exact artifact) + the invariant it violates + who is left
+  with what + what would resolve it;
   one FAIL entry per distinct root cause, never a compressed summary.
 - For PASS: one line — a pointer to what you checked, `see Part 1 <item>` for a defect
   you already report there (one root defect is one FAIL across both parts), or
   `N/A — <reason>` when the change does not reach the question.
 - Do not return duplicate PASS entries, and never PASS a question that also has a
   FAIL — the concrete FAIL is authoritative.
-- Severity: critical requires a concrete current artifact and a required change to
-  this diff; otherwise advisory. {body_note}
+- Severity: the checklist's one rule, `Critical or advisory`, as in Part 1.{subject_note}
 
 {coupling_checklist}
 

@@ -70,7 +70,7 @@ a clean source tree or preserve this provenance beside the Harbor output.
 
 ## Runtime State In The Container
 
-Each trial uses:
+Example trial environment (`--task-review-mode required` shown; the default is `auto`):
 
 ```text
 OUROBOROS_REPO_DIR=/opt/ouroboros-src
@@ -251,12 +251,14 @@ so a multi-org dataset such as FrontierHarness and launcher-chosen trial names r
 too. Without a record, the name from the trial directory is looked up under the dataset's
 org (`dataset` agent-kwarg) and REFUSES a same-named task of another org or an ambiguous
 name — the run is deadline-blind instead. The trial's agent metadata records
-`task_timeout_sec`, `task_timeout_source` and the forwarded `forwarded_settings`
-(`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MAX`, `OUROBOROS_REVIEW_MAX_CYCLES`; empty = the
-container's shipped default) as soon as each is known (the deadline before the instruction upload,
-the forwarded settings right after it), so a timed-out or failed trial keeps them.
-They are what the adapter forwarded: a Harbor `--agent-env` value for the same key overrides it
-inside the container (the run manifest lists such keys in `agent_env_keys`).
+`task_timeout_sec`, `task_timeout_source`, `review_max_cycles`, and
+`review_max_cycles_source` before the instruction upload. After the upload it adds
+`forwarded_settings` (`OUROBOROS_EFFORT_TASK`, `OUROBOROS_EFFORT_MIN`, and
+`OUROBOROS_EFFORT_MAX`; empty = not forwarded) and `review_pool` (each forwarded
+reviewer seat's model, effort and delivery). A Harbor `--agent-env` value takes
+precedence over a forwarded value for the same key (the run manifest lists those
+keys in `agent_env_keys`). The cap and its source are recorded separately from
+`forwarded_settings` and reflect that override.
 The cap handed to the agent is the task's own `[agent].timeout_sec`: a job's
 `override_timeout_sec`, `max_timeout_sec` or agent timeout multiplier changes Harbor's kill but
 not that deadline (leaderboard-valid runs set none of them). See `METHODOLOGY.md` § "Dataset identity". Therefore
@@ -477,8 +479,15 @@ note deleted/retried trial dirs drop their cost record, so the on-disk sum is a 
   `run_tb.py` may need explicit `--force-build` so the config matches `config.json`; for robust
   campaign continuation use **`harbor job resume -p <jobdir> [-f <ErrorType>]`**, which reads the
   saved `config.json` directly (keeps completed trials, re-runs pending + `-f`-removed
-  errored-artifact trials) — wrap it in a retry loop so a transient SSL/DNS blip just re-resumes
-  instead of restarting.
+  errored-artifact trials). New `--all-model` jobs persist the generated panel's delivery,
+  seat count and effort pin in the agent kwargs. For plain `--model`, restore the original
+  settings and any shell roster override: a changed container roster fails before the model
+  call. Harbor stores its digest (`container_roster_sha256`), not the operator's catalog.
+  With no declared `reasoning_effort`, restore the original `OUROBOROS_EFFORT_TASK`,
+  `OUROBOROS_EFFORT_MIN` and `OUROBOROS_EFFORT_MAX` settings and shell overrides too:
+  an Auto reviewer's effort follows the ceiling, which the roster digest does not cover.
+  Compare `forwarded_settings` across trials. Resume older jobs lacking either binding
+  with their original code and environment.
 - **install-timeout on slow mirrors** (`RuntimeError: Command timed out after 1200s`) and
   AgentSetupTimeout are infra, not capability. Published task images do not prevent them,
   because the agent installs in every container whatever its image; the opt-in
@@ -553,9 +562,12 @@ passes an invocation-unique `--job-name`, reads authoritative `task_name` outcom
 from `<run_root>/<job_name>/<trial>/result.json` cross-checked against
 `<run_root>/<job_name>/result.json` (never scanning a shared directory for another
 job or splitting trial-name suffixes), and links each index row to that invocation's
-manifest. Its manifest derives Main/Light/fallback and the one API actor from the exact
-`--model` CLI value (plus an explicit Light override), never from ambient Heavy
-or a settings-template model:
+manifest. The wrapper derives Main, fallback and the API actor from `--model`;
+Light follows that model unless explicitly overridden. It generates one Auto
+reviewer on the solve model rather than forwarding the host panel. The generated
+seat uses packet delivery only if the host roster (environment first, then the
+settings file) has a nonempty enabled API review panel that unanimously declares
+`"delivery": "packet"`. The wrapper leaves task delegation off:
 
 ```bash
 PYTHONPATH=/Users/anton/Ouroboros/repo \
@@ -651,39 +663,31 @@ Examples:
 --agent-kwarg ouroboros_model=anthropic/claude-opus-4-7
 ```
 
-The adapter sets:
-
-```text
-OUROBOROS_MODEL
-OUROBOROS_SUBAGENTS = one api_model row on OUROBOROS_MODEL
-```
-
-inside the container. The explicit actor row prevents Available-subagent defaults
-from introducing a Light scout, second family, or session-backed delegate into a
-fixed-model trial. `OUROBOROS_MODEL_LIGHT` defaults to
-`google/gemini-3.5-flash` and can be overridden with
-`--agent-kwarg ouroboros_light_model=<provider/model>` or `run_tb.py
---light-model ...`. This avoids accidentally running safety checks and
-lightweight JSON decisions on the expensive measured model.
+The container sets `OUROBOROS_MODEL` and builds `OUROBOROS_SUBAGENTS` with one
+unmarked API actor on that model plus the marked review seats. With plain
+`--model`, `run_tb.py` forwards enabled host API seats, including other models, with their
+effort and delivery; if there are none, it generates one reviewer on the solve
+model. With `--allow-subagents` (also enabled by the FrontierHarness preset),
+those seats are selectable for delegation too. With delegation off, they can
+still review results.
+`run_tb.py --light-model` defaults to `google/gemini-3.5-flash`; a direct adapter
+invocation uses the solve model unless `ouroboros_light_model` is supplied.
 
 ### Why `--all-model` pins the review slots too
 
-`run_tb.py --all-model` pins the review pool (ONE packet review seat on the solve model,
-written as a catalog row of `OUROBOROS_SUBAGENTS`, with no effort pin, so it reviews at the
-top of the container's effort range: the declared `OUROBOROS_EFFORT_TASK`, or with none declared
-the forwarded `OUROBOROS_EFFORT_MAX` (else the shipped `high`), widened to a forwarded
-`OUROBOROS_EFFORT_TASK` above it; `--review-effort` pins one) and the Light lane to the solve
-model. This is
-intentional and must stay:
-a TB run claims a SINGLE-MODEL measurement, so the result-review findings —
-which re-enter the measured agent's context before the answer is delivered —
-must come from the same model. Substituting a stronger/different reviewer would smuggle a second
-reasoning model into the scaffold and invalidate the single-model claim; the
-lone reviewer slot keeps review ON (part of the measured harness)
-without reviewer diversity. `single_reviewer_no_diversity` stays loud in logs
-by design. The Light pin also covers post-task synthesis and memory
-consolidation, so late model work cannot silently introduce another model into
-the physical trial.
+`run_tb.py --all-model` pins Light and every reviewer to the solve model, so
+delegation, when enabled, offers only that model.
+Review findings return to the solver before delivery. A second model here, or
+in Light's post-task synthesis, would invalidate a single-model measurement.
+`--review-slots` sets the seat count (default 1); identical seats add no model
+diversity. Without `--review-effort`, reviewers use the top of the container's
+effort range. The forwarded `OUROBOROS_EFFORT_TASK` can raise that ceiling.
+
+The generated reviewer can open files. To repeat an excerpt-only series with
+`--all-model`, declare `"delivery": "packet"` on every enabled API reviewer in
+a nonempty host panel. See [METHODOLOGY.md](METHODOLOGY.md) for precedence and
+the per-trial `review_pool` record. Relative settings paths bind to the launcher's
+working directory, even though Harbor runs from the checkout.
 
 ### Scaffold defaults (v6.55.0)
 
@@ -692,15 +696,14 @@ The adapter template pins, and the methodology discloses:
 - `OUROBOROS_RUNTIME_MODE=pro` — the container is a disposable jail with a
   fresh repo copy; pro unlocks the file/self-modification surface the bench
   legitimately measures.
-- `OUROBOROS_MAX_WORKERS=4` (was 2) — same-model subagent slots for
-  decomposition within one trial; the root agent occupies one lane. Higher
+- `OUROBOROS_MAX_WORKERS=4` (was 2) — worker capacity for decomposition
+  within one trial; the root agent occupies one lane. Higher
   values blow container memory (each worker is a full Python process).
 - `OUROBOROS_SAFETY_MODE=light` — the jail is isolated; the LLM safety pass
   was 34% of all LLM calls in the k=5 run while the deterministic guards do
   the actual protecting. Light keeps the LLM check for integration tools only.
-- `claude_code_edit` disabled in every trial — benches measure the
-  single-model Ouroboros harness; an external agent-session delegate is a
-  separate experiment.
+- `claude_code_edit` disabled in every trial — external agent-session
+  delegates are a separate experiment.
 - `schedule_subagent` disabled by default on `tb2.1` unless `--allow-subagents`
   is passed; enabled under `--methodology frontier-harness-v1.1` (together with
   `k=4`, default `reasoning_effort="max"` when unset, `websearch_backend="ddgs"`,

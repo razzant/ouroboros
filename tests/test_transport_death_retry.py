@@ -272,15 +272,26 @@ def _presence_turn(kwargs):
     return kwargs
 
 
+def _deadline_passes(kwargs, death):
+    """The owner deadline passes while the request is out: its loss leaves no window to wait in."""
+    kwargs["tools"]._ctx.task_metadata = metadata = {}
+
+    def lost():
+        metadata["deadline_at"] = "2020-01-01T00:00:00+00:00"
+        return death()
+
+    kwargs["llm"].script[0] = lost
+    return kwargs
+
+
 def test_presence_unknown_wait_exhaustion_never_forces_another_generation(tmp_path, monkeypatch, no_sleep):
-    """A spent interactive wait keeps the original unknown attempt and dispatches no summary."""
+    """A spent wait keeps the original unknown attempt and dispatches no summary."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL_FALLBACKS="")  # a saved blank: no chain
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 0)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_k: pytest.fail("spent wait"))
     llm = _ScriptedLLM(_death, _death)
-    result, usage, trace = run_llm_loop(**_presence_turn(_loop_kwargs(tmp_path, llm, [])))
+    result, usage, trace = run_llm_loop(**_deadline_passes(_presence_turn(_loop_kwargs(tmp_path, llm, [])), _death))
     assert llm.calls == 1 and no_sleep == [] and RESTORED_UNKNOWN_ROUND_KEY not in usage
     assert usage["execution_status"] == "infra_failed" and usage["reason_code"] == "provider_unavailable"
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
@@ -561,9 +572,8 @@ def test_proxy_tunnel_failure_keeps_the_base_unknown_terminal(data_root, tmp_pat
         exc.physical_attempt_capture = _capture(provider="anthropic")
         return exc
 
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 0)
     loop_llm = _ScriptedLLM(scripted, scripted)
-    kwargs = _presence_turn(_loop_kwargs(tmp_path, loop_llm, []))
+    kwargs = _deadline_passes(_presence_turn(_loop_kwargs(tmp_path, loop_llm, [])), scripted)
     _result, loop_usage, trace = run_llm_loop(**kwargs)
     assert loop_llm.calls == 1
     assert [row["phase"] for row in _events(tmp_path, "network_wait")] == ["entered", "ended"]

@@ -300,10 +300,8 @@ class Ask(Protocol):
 async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say: Callable[[str], None], *,
                              name_first: bool) -> Room | None:
     from ouroboros.cli import CLIError
-    from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import PROJECT_NAME_MAX
 
-    conflict_id = None
     while True:
         if name_first:
             replacement = ((await ask(f"New Project name for {safe_text(folder)} (Esc goes back): ")) or "").strip()
@@ -312,9 +310,7 @@ async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say:
             if len(replacement) > PROJECT_NAME_MAX:
                 say(f"Use a name of at most {PROJECT_NAME_MAX} characters.")
                 continue
-            if conflict_id is not None and project_id_from_display_name(replacement) == conflict_id:
-                say("That name gives the same Project ID. Choose another name.")
-                continue
+            # Only the server knows whether a room still carries this name.
             name = replacement
         try:
             return await detachable_write(lambda check: attach(client, name, folder, check),
@@ -325,7 +321,6 @@ async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say:
                     or payload.get("error_code") != "project_exists"):
                 raise
             say(reason(exc))
-            conflict_id = project_id_from_display_name(name)
             name_first = True
 
 

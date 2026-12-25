@@ -192,7 +192,7 @@ export function noteEpisodeFacts(previous = {}, row = {}) {
     if (terminal && (row?.outcome_axes || row?.task_terminal_status || row?.status)) {
         next.phase = taskTerminalPhase(row);
         // A code no sentence describes yet rides beside its neutral cause, for the expanded card (owner 2A).
-        const cause = taskReasonDetail(row);
+        const cause = taskReasonDetail(row, [], { includeDetails: false });
         if (cause || row.reason_code || row.outcome_axes?.execution) Object.assign(next, { cause, codes: taskReasonCodes(row) });
         else next.cause ||= '';
     }
@@ -314,9 +314,11 @@ export function renderEpisodes(el, episodes = [], portal = false) {
  * A released card's work keeps what this chat still holds (`release`): `show(record, options)` places a card again,
  * `expanded(record, open)` restores the Details its reader left, `forget(id)` lets an unheld one go,
  * and `protect(node)` checks whether the reader still holds a source-less successor.
+ * `joined(successorId)` hears each edge this chat learns (Main's words of one work, earlier_words.js).
  */
 export function createTaskEpisodes({ records, isMain = true, reanchor = () => false, activity = () => null, portals = {}, follow = portals.follow,
-    expand = () => {}, renamed = () => {}, meta = () => {}, show = () => {}, expanded = () => {}, forget = () => {}, protect = () => false }) {
+    expand = () => {}, renamed = () => {}, meta = () => {}, show = () => {}, expanded = () => {}, forget = () => {}, protect = () => false,
+    joined = () => {} }) {
     // A host-admitted link never changes. Index it in both directions so a frame looks up its own work only.
     const predecessors = new Map(), successors = new Map();
     /** What still holds a card in its chat: its own rows, its live census row (`activity`), its children, or a run not settled. */
@@ -513,6 +515,7 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
             predecessors.set(successor, record.groupId);
             successors.set(record.groupId, successor);
         }
+        if (fresh) joined(successor);
         const changed = sync(record);
         // A card drawn before the link (a failed successor shows alone) becomes the work's card now: its chrome follows.
         const owner = fresh ? foldedInto(record) : null;
@@ -543,6 +546,7 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
     }
 
     return {
+        chainOf,
         predecessorOf: id => predecessors.get(id),
         successorOf: id => successors.get(id),
         /** Naming belongs with the chain: physical names and the work heading differ. */

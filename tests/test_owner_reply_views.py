@@ -21,6 +21,7 @@ from ouroboros.owner_words import (FIELD, REPLY_TARGET, ROOM_FIELD, _chat_words,
 from ouroboros.subagent_work_order import (START_TAIL_FACT, TYPED_STAMPS_FACT, _owner_words_section, start_words_tail,
                                           work_order_owner_rows, work_order_versions)
 from tests._delegate_start_shared import _start
+from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
 from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transport fixture
     _owned_gateway_uses_each_test_transport, _select_transport_access)
 
@@ -323,6 +324,44 @@ def test_a_first_request_without_each_views_proof_or_its_whole_order_prints_the_
     else:  # nothing proves the order in this request: the tail holds both Replies, the words once by its two views
         assert [prompt.count(WORDS), instructions.count(WORDS)] == [int(control == "partial_coverage"), 1], instructions
         assert "About the whole answer." in instructions and "Only this part." in instructions
+
+
+@pytest.mark.parametrize("other_part", [False, True], ids=["same-source", "equal-words-different-part"])
+def test_first_request_shares_only_the_exact_peer_letter_source(tmp_path, monkeypatch, healthy_main, other_part):
+    from ouroboros.peer_letter_reply import source_header
+    from tests._peer_letter_reply import _row as letter_row, _selection
+
+    words = "An exact letter part.\nThis middle belongs to this part."
+    quoted = "> An exact letter part.\n> This middle belongs to this part."
+    card = letter_row(tmp_path, state="done", reply="given", text=words, answer=words)
+    original = reply_target(tmp_path, ingress_reply(tmp_path, _selection(card, "answer"), web_chat_id=1))
+    next_part = reply_target(tmp_path, ingress_reply(
+        tmp_path, _selection(card, "letter" if other_part else "answer"), web_chat_id=1))
+    request, _ = _first_request(tmp_path, monkeypatch, ("First follow-up.", original), ("Later follow-up.", next_part))
+    prompt, tail = request["prompt"], request["instructions"]
+    assert f"{source_header(original)}\n{quoted}" in prompt and "Later follow-up." in tail
+    if other_part:
+        assert f"{source_header(next_part)}\n{quoted}" in tail
+    else:
+        assert quoted not in tail
+        assert f"{source_header(next_part)}\n(Host: full text under this same stamp in this request's message.)" in tail
+
+
+def test_unavailable_peer_reply_source_can_neither_supply_words_nor_earn_a_pointer(tmp_path, monkeypatch, healthy_main):
+    from tests._peer_letter_reply import _row as letter_row, _selection
+
+    card = letter_row(tmp_path)
+    public = stored_reply(ingress_reply(tmp_path, _selection(card, "letter"), web_chat_id=1))
+    unavailable = {**public, "text": "Unproved preview.", "source_available": True}
+    section, tail = _order_then_tail(monkeypatch, ("First follow-up.", unavailable), ("Later follow-up.", unavailable))
+    assert "Unproved preview." not in section + tail
+    # The earlier owner input in the tail has a legitimate pointer. The unavailable target must have none.
+    for rendered in (section, tail):
+        sources = [block for block in rendered.split("\n\n") if block.startswith("[Reply source from ")]
+        assert sources, rendered
+        for source in sources:
+            assert "MultiBrain original letter" in source and "source unavailable" in source, rendered
+            assert "full text under this same stamp" not in source, rendered
 
 
 def _said(text, client, carrier, minute):

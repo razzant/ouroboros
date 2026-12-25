@@ -1076,3 +1076,157 @@ def test_e1v2_auto_run_records_the_typed_seed_shape_refusal(tmp_path, monkeypatc
     assert extra["refusal"] == {"stage": "seed_shape", "exit_code": 2,
                                 "reason": "seed_is_not_a_git_directory"}
     assert extra["task_count"] == 0
+
+
+def test_e1v2_run_pro_freezes_the_admitted_roster_and_recalculates_each_budget(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from devtools.benchmarks.common.model_slots import single_model_subagents_setting
+    from devtools.benchmarks.swe_bench_pro.e1v2 import run_pro
+
+    template = tmp_path / "settings.json"
+    out = tmp_path / "solve"
+    launches, discovery = [], []
+    roster = single_model_subagents_setting("openai/gpt-5.5", review_slots=2, review_delivery="packet")
+    admitted = {"OUROBOROS_SUBAGENTS": roster, "OPENROUTER_API_KEY": "synthetic"}
+    template.write_text(json.dumps({"OUROBOROS_SUBAGENTS": "malformed"}), encoding="utf-8")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", "unrelated host setting")
+    argv = ["run_pro.py", "--full-set", "--out-dir", str(out), "--settings", str(template),
+            "--review-slots", "2", "--allow-dirty-seed", "--per-task-cost", "5"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--solve-model", ""])
+    monkeypatch.setattr(run_pro, "read_full_order", lambda: discovery.append(True) or ["a", "b"])
+    monkeypatch.setattr(run_pro, "load_pro_rows", lambda ids: {i: {"dockerhub_tag": "test"} for i in ids})
+    monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda _: None)
+    monkeypatch.setattr(run_pro, "ensure_util_image", lambda: None)
+    monkeypatch.setattr(run_pro, "docker_pull_if_missing", lambda _: None)
+    monkeypatch.setattr(run_pro, "dump_state", lambda *_: None)
+    spends = iter((0.0, 0.25, 1.25, 1.5))
+    monkeypatch.setattr(run_pro, "read_spent_usd", lambda _: next(spends))
+    monkeypatch.setattr(run_pro.subprocess, "run",
+                        lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    def solve(cid, row, args, api_key, seed, cap):
+        settings = json.loads(seed.read_text(encoding="utf-8"))
+        launches.append((cid, cap, settings))
+        template.write_text(json.dumps({"OUROBOROS_SUBAGENTS": "edited during solve"}), encoding="utf-8")
+        return {"model_patch": f"fresh-{cid}"}
+
+    monkeypatch.setattr(run_pro, "run_instance", solve)
+    assert run_pro.main() == 78
+    assert discovery == launches == []
+    manifest_path = out / "run_manifest.json"
+    refusal = json.loads(manifest_path.read_text(encoding="utf-8"))["extra"]
+    assert refusal["outcome"] == "refused"
+    assert refusal["refusal"] == {"stage": "settings_template", "reason": "invalid_subagents", "exit_code": 78}
+
+    template.write_text(json.dumps(admitted), encoding="utf-8")
+    # A missing fixed-model pin used to crash after discovery. Refuse instead,
+    # then check that correcting the pin admits the same task sequence.
+    assert run_pro.main() == 78
+    assert discovery == launches == []
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["extra"]["refusal"]["reason"] == "invalid_settings"
+    monkeypatch.setattr(sys, "argv", [*argv, "--solve-model", "openai/gpt-5.5"])
+    assert run_pro.main() == 0
+    assert [(cid, cap, settings["TOTAL_BUDGET"]) for cid, cap, settings in launches] == [
+        ("a", 5.0, 5.0), ("b", 6.25, 6.25)]
+    for _, _, settings in launches:
+        assert settings["OUROBOROS_SUBAGENTS"] == roster
+        assert settings["OUROBOROS_PER_TASK_COST_USD"] == 5.0
+        assert settings["OPENROUTER_API_KEY"] == ""
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["extra"]["outcome"] == "completed"
+
+
+@pytest.mark.parametrize("driver", ["auto_run", "orchestrate_probe"])
+def test_e1v2_parent_does_not_consume_a_refused_run_and_can_resume(tmp_path, monkeypatch, driver):
+    from types import SimpleNamespace
+
+    from devtools.benchmarks.swe_bench_pro.e1v2 import auto_run, orchestrate_probe, run_pro
+
+    out = tmp_path / "campaign"
+    is_auto = driver == "auto_run"
+    task_dir = out if is_auto else out / "w0" / "t01"
+    task_dir.mkdir(parents=True)
+    timeline, predictions = task_dir / "timeline.jsonl", task_dir / "predictions.jsonl"
+    timeline.write_text('{"patch_bytes": 9, "instance_id": "old"}\n', encoding="utf-8")
+    predictions.write_text('{"model_patch": "stale"}\n', encoding="utf-8")
+    corrected = False
+    launches, grades, stale_reads = [], [], []
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS", "1")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    class Runner:
+        def __init__(self, cmd, **kwargs):
+            launches.append(cmd[cmd.index("--start") + 1])
+            self.written = False
+
+        def wait(self, timeout=None):
+            if not corrected:
+                return 78
+            if self.written:
+                return -9  # Reaped after teardown stalled; task's fresh results are already durable.
+            self.written = True
+            timeline.write_text('{"patch_bytes": 3, "instance_id": "a"}\n', encoding="utf-8")
+            predictions.write_text('{"model_patch": "new"}\n', encoding="utf-8")
+            raise subprocess.TimeoutExpired(cmd="synthetic", timeout=timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", Runner)
+    read_text = Path.read_text
+
+    def track_read(path, *a, **kw):
+        if not corrected and path in (timeline, predictions):
+            stale_reads.append(path)
+        return read_text(path, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", track_read)
+    if is_auto:
+        monkeypatch.setattr(run_pro, "assert_seed_is_git_directory", lambda _: None)
+        monkeypatch.setattr(run_pro, "ensure_util_image", lambda: None)
+        monkeypatch.setattr(auto_run, "knowledge_revisions", lambda _: 0)
+        monkeypatch.setattr(auto_run, "seed_stamp", lambda _: "")
+        monkeypatch.setattr(auto_run, "snapshot", lambda *_: True)
+        monkeypatch.setattr(auto_run, "restore", lambda *_: pytest.fail("refusal or a fresh patch must not retry"))
+        monkeypatch.setattr(auto_run, "kill_process_tree", lambda _: None)
+        monkeypatch.setattr(auto_run, "_rm_obopro_containers", lambda _: None)
+        main = auto_run.main
+        marker = out / "done_idx" / "1.json"
+        manifest_path = out / "auto_run_manifest.json"
+        argv = [driver, "--start", "1", "--end", "2", "--allow-dirty-seed"]
+    else:
+        monkeypatch.setattr(orchestrate_probe, "read_run_csv", lambda _: [
+            {"idx": 1, "instance_id": "a", "verdict": "FAIL"},
+            {"idx": 2, "instance_id": "b", "verdict": "FAIL"}])
+        monkeypatch.setattr(orchestrate_probe, "resolve_tags", lambda *_: {})
+        monkeypatch.setattr(orchestrate_probe, "kill_process_tree", lambda _: None)
+        monkeypatch.setattr(orchestrate_probe, "grade_one", lambda _, p, *__args, **__kw: (
+            grades.append(json.loads(p.read_text(encoding="utf-8"))["model_patch"]) or "PASS", "ok"))
+        main = orchestrate_probe.main
+        manifest_path = out / "manifest.json"
+        argv = [driver, "--run-csv", "unused.csv", "--workers", "1"]
+        (out / "predictions.jsonl").write_text("previous campaign\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*argv, "--out-dir", str(out)])
+
+    assert main() == 78
+    assert launches == ["1"]
+    assert stale_reads == grades == []
+    refused = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if is_auto:
+        refused = refused["extra"]
+        assert refused["task_count"] == 0
+        assert not marker.exists()
+        assert not (out / "timeline_all.jsonl").exists()
+    else:
+        assert refused["n_tasks"] == 0 and not refused["stopped_on_budget"]
+        assert (out / "predictions.jsonl").read_text(encoding="utf-8") == "previous campaign\n"
+    assert refused["outcome"] == "refused" and refused["refusal"]["reason"] == "invalid_settings"
+
+    corrected = True
+    one_task = ["--end", "1"] if is_auto else ["--limit", "1"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--out-dir", str(out), *one_task])
+    assert main() == 0
+    assert launches == ["1", "1"]
+    if is_auto:
+        assert json.loads(marker.read_text(encoding="utf-8"))["instance_id"] == "a"
+    else:
+        assert grades == ["new"]

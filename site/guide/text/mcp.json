@@ -1,0 +1,112 @@
+{
+  "id": "mcp",
+  "name": ["MCP-серверы", "MCP servers"],
+  "sub": [
+    "Подключение готовых внешних инструментов и сервисов к Ouroboros.",
+    "Connect ready-made external tool servers and services to Ouroboros."
+  ],
+  "min": 4,
+  "what": [
+    "MCP-серверы — это внешние программы и онлайн-сервисы, которые дают Ouroboros готовые инструменты по единому стандарту: например, доступ к заметкам, таблицам или базам данных. Удалённые серверы, где нужен вход, открывают авторизацию в браузере прямо из настроек.",
+    "MCP servers are external programs or web services that give Ouroboros ready-made tools over one standard protocol, such as notes, spreadsheets, or databases. Remote servers that require login support browser sign-in right from Settings."
+  ],
+  "need": [
+    [
+      "Включённый переключатель `Use MCP servers` в настройках.",
+      "`Use MCP servers` switched on in settings."
+    ],
+    [
+      "Для локальных серверов на компьютере должна быть установлена нужная команда.",
+      "For local servers, the target command must be installed on your computer."
+    ]
+  ],
+  "when": [
+    [
+      "Нужно дать Ouroboros инструменты внешнего сервиса или локальной программы.",
+      "You want Ouroboros to use tools from a web service or local MCP server."
+    ],
+    [
+      "У вас есть файл `mcp.json` из Claude Code или Cursor для импорта.",
+      "You have an `mcp.json` file from Claude Code or Cursor to import."
+    ],
+    [
+      "Удалённый сервер требует входа, или навык просит подключить инструменты.",
+      "A remote server needs sign-in, or an installed skill asks to connect tools."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Включите MCP и добавьте сервер", "Enable MCP and add a server"],
+      "p": [
+        "Откройте `Settings` → `Extensions` и перейдите во вкладку `MCP servers`. Включите общий переключатель и нажмите `Add server`.",
+        "Open `Settings` → `Extensions` and choose `MCP servers`. Turn on the global switch and click `Add server`."
+      ]
+    },
+    {
+      "t": ["Заполните форму или импортируйте `mcp.json`", "Fill the form or import `mcp.json`"],
+      "p": [
+        "Укажите имя, идентификатор, тип подключения `Transport` и адрес или команду. Готовый файл `mcp.json` загружают не в форме, а на странице `MCP servers`: раскройте внизу `More: timeout, import, refresh` и нажмите `Import`.",
+        "Fill in the name, ID, `Transport` type, and address or command. An existing `mcp.json` file is loaded not in the form but on the `MCP servers` page: open `More: timeout, import, refresh` at the bottom and click `Import`."
+      ]
+    },
+    {
+      "t": ["Проверьте, сохраните и войдите", "Test, save, and sign in"],
+      "p": [
+        "Нажмите `Test`, чтобы проверить связь без запуска инструментов, затем нажмите `Save` и включите сервер. Для серверов с входом нажмите `Sign in` и завершите вход в браузере.",
+        "Click `Test` to check the connection without running tools, then click `Save` and turn the server on. For remote login, click `Sign in` and finish in your browser."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Новые и импортированные серверы создаются выключенными, чтобы вы сначала проверили список инструментов.",
+      "New and imported servers start switched off so you can test and inspect their tools before turning them on."
+    ],
+    [
+      "Кнопки `Test` и `Refresh` только проверяют связь и запрашивают список инструментов, но не запускают сами инструменты.",
+      "`Test` and `Refresh` only check the connection and list available tools without running any tool."
+    ],
+    [
+      "По умолчанию описания инструментов загружаются только при вызове, чтобы не перегружать запрос. Настройка `Schemas from task start` включает их сразу в `Low` и `Max`.",
+      "By default, tool descriptions load only when called to keep requests small. `Schemas from task start` sends full descriptions from the start in `Low` and `Max`."
+    ],
+    [
+      "В поле `Allowed tools, comma-separated` можно оставить только нужные инструменты. Каждый вызов ждёт ответа до 60 секунд по умолчанию.",
+      "You can limit allowed tools under `Allowed tools, comma-separated`. Each call waits up to 60 seconds by default."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Удалённый сервер просит войти снова или не завершает вход",
+        "A remote server asks to sign in again or never completes login"
+      ],
+      "a": [
+        "Вход устарел или браузер не вернул ответ программе. Нажмите `Sign in` и войдите в браузере. Если возврат не сработал, вставьте адрес, на котором остановился браузер, в поле над кнопкой `Finish sign-in` и нажмите её.",
+        "Sign-in expired or the browser did not redirect back. Click `Sign in` and log in in the browser. If it did not return, paste the address the browser stopped on into the field above `Finish sign-in` and click that button."
+      ]
+    },
+    {
+      "q": ["Автоматический вход у сервиса не проходит", "Automatic sign-in is rejected by the provider"],
+      "a": [
+        "Сервис не поддерживает автоматическую регистрацию входа. Зарегистрируйте приложение у сервиса, впишите его идентификатор в поле `Client ID` и нажмите `Sign in`.",
+        "The provider does not support automatic client registration. Register an app there, enter its ID in the `Client ID` field and click `Sign in`."
+      ]
+    },
+    {
+      "q": [
+        "Кнопка `Save` не сохраняет сервер после смены типа подключения",
+        "`Save` fails after switching the connection transport"
+      ],
+      "a": [
+        "В форме остались поля от прошлого типа подключения, например адрес у локальной команды. Нажмите `Remove unsupported fields` и снова `Save`.",
+        "Fields from the previous transport type remained filled in. Click `Remove unsupported fields` and click `Save` again."
+      ]
+    }
+  ],
+  "rel": ["skills", "connectors", "computer", "help"],
+  "keys": [
+    "внешние инструменты, интеграции, плагин, локальная программа, шлюз",
+    "tool server, external tools, json import, plugin server, remote tools"
+  ]
+}

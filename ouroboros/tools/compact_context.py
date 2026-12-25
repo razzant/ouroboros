@@ -10,6 +10,7 @@ import math
 import threading
 from collections import Counter
 from dataclasses import asdict
+from itertools import accumulate
 from pathlib import Path
 from typing import List
 
@@ -593,11 +594,14 @@ def publish_context_observation(ctx, observation, connection_ctx=None):
 
 
 def _ordinary_memory(ctx, observed, *, continuation_page):
-    """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs."""
+    """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs. It opens with my
+    memory by room at the gate's level, a room a line, before the map of the ordinary view."""
     from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
+    from ouroboros.context_view_facts import ROOMS_BASIS, gate_ledger, heaviest_rooms
     from ouroboros.memory_view_job import view_sha256
     from ouroboros.memory_form_facts import ordinary_composition
     from ouroboros.memory_floor import FORMS_VERSION
+    from ouroboros.tool_capabilities import tool_result_limit
 
     plan = getattr(ctx, "context_fit_plan", None)
     snapshot = getattr(getattr(plan, "core", None), "memory_view", None)
@@ -637,7 +641,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
     snapshot_sha = (saved["identity"]["snapshot_sha256"] if saved and
                     saved["identity"]["core_sha256"] == plan.core_sha256 else
                     view_sha256(snapshot))
-    identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 2}
+    identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 3}
     if saved and all(saved["identity"].get(key) == value for key, value in identity.items()):
         if not continuation_page:
             try:
@@ -663,16 +667,24 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
                       "allowance": max_room.get("allowance") if isinstance(max_room, dict) else None,
                       "basis": "Raw story/room and room identity only; calibrated need is not compared."}
         identity.update(role=snapshot.spec.role, room_id=snapshot.spec.room_id)
-        document = {"schema_version": identity["map_version"], "identity": identity, "captured_max_room": max_room,
-                    "max_room_comparison": comparison, **composition}
-        data = (json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        rooms = (gate_ledger(plan.core, snapshot) or ((), (), None))[2]  # None: not measured, never an empty table
+        document = {"rooms_basis": ROOMS_BASIS, "schema_version": identity["map_version"], "identity": identity,
+                    "captured_max_room": max_room, "max_room_comparison": comparison, **composition}
+        table, rest = ([json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in rooms or ()],
+                       json.dumps(document, ensure_ascii=False, separators=(",", ":")))
+        data = (('{"rooms":[\n' + ",\n".join(table) + "\n]," + rest[1:] if table else rest) + "\n").encode("utf-8")
         roots = dict.fromkeys((Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root).resolve(),
                                Path(ctx.drive_root).resolve()))
         for root in roots:
             source = store_actor_source_bytes(root, ctx.task_id, category="context_checkpoints",
                                              source_id="ordinary-memory", data=data, extension="json")
         read_actor_source_bytes(Path(ctx.drive_root), ctx.task_id, source)
-        result = {"identity": identity, "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
+        page = sum(size <= tool_result_limit("compact_context") for size in accumulate(map(len, table)))  # rows one page holds
+        read = {"tool": "read_file", "arguments": {**source["read"]["arguments"], "start_line": 2, "max_lines": max(1, page)}}
+        by_room = {"count": sum(row["room_id"] is not None for row in rooms), "table_lines": [2, 1 + len(table)],
+                   "heaviest": heaviest_rooms(rooms), "basis": ROOMS_BASIS, "read": read} if table else {"status": "unavailable"}
+        result = {"identity": identity, "rooms": by_room,
+                  "blocks": totals, "largest": largest, "estimated_tokens": composition["estimated_tokens"],
                   "max_room_comparison": comparison, "source": source,
                   "basis": "ordinary; additive escaped chars, two block roundings, no floor note or savings estimate"}
         publish(result)
@@ -818,7 +830,7 @@ def max_return_refusal(plan, mode: str) -> str:
     if mode == "low":
         return ""
     return {"max": "this view already runs in Max",
-            "nano": "this view runs in Nano; only a Low the window took returns"}.get(
+            "nano": "this view runs in Nano, for the window; the host returns it to Low itself, and that Low can ask"}.get(
                 mode, "this view does not run in a temporary Low")
 
 
@@ -1154,7 +1166,8 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
             observed = last
     if not isinstance(observed, dict) or expected_view_revision and observed.get("revision") != expected_view_revision:
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
-            text="Context view mismatch: call compact_context(inspect=true) and use its view_revision. Current context is unchanged."))
+            text="Context view mismatch: call compact_context(inspect=true) and use its view_revision (a receipt's view:... id "
+                 "names a note, for replace_note_ids). Current context is unchanged."))
     if (not isinstance(working_note, str)
             or any(values is not None and (not isinstance(values, list)
                    or not all(isinstance(v, str) and v for v in values))
@@ -1173,16 +1186,26 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     from ouroboros.review_history_view import resolve_observed_review_notes
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
     named = list(replace_note_ids or ())
-    if named:
-        notes = {unit.unit_id for unit in context_units(observed["messages"], scope="dialogue")
-                 if unit_kind(observed["messages"], unit) == "capsule"}
-        conflict = sorted(set(named) & set(keep_unit_ids or ()))
+    if named or any(unit_id.startswith("view:") for unit_id in keep_unit_ids or ()):
+        # Each note by inspect's unit id and by the view:... id its own fold's receipt gave, which no later fold moves (a
+        # restored note keeps its source's unit id there: that name stays the source's).
+        own = {unit.unit_id: str((_note_meta(observed["messages"][unit.start]) or {}).get("unit_id") or "")
+               for unit in context_units(observed["messages"], scope="dialogue")
+               if unit_kind(observed["messages"], unit) == "capsule"}
+        notes = {**{given: unit_id for unit_id, given in own.items() if given.startswith("view:")}, **{key: key for key in own}}
         unknown = [unit_id for unit_id in named if unit_id not in notes]
+        named = list(dict.fromkeys(notes.get(unit_id, unit_id) for unit_id in named))
+        keep_unit_ids = None if keep_unit_ids is None else [notes.get(unit_id, unit_id) for unit_id in keep_unit_ids]
+        conflict = sorted(set(named) & set(keep_unit_ids or ()))
         if conflict or unknown:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 f"keep_unit_ids and replace_note_ids both name {conflict}: a note is either kept or replaced."
                 if conflict else f"replace_note_ids names earlier notes of the observed view (inspect kind capsule); "
                 f"these are not: {unknown}.") + " Current context is unchanged."))
+    if keep_last_n is not None and keep_unit_ids is not None and fold_last_n is None:
+        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
+            "keep_last_n and keep_unit_ids both say what stays raw (keep_unit_ids=[] names no step); use one. "
+            "Current context is unchanged.")))
     if fold_last_n is not None and (isinstance(fold_last_n, bool) or not isinstance(fold_last_n, int)
                                     or fold_last_n < 1 or keep_unit_ids is not None or keep_last_n is not None):
         return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
@@ -1287,49 +1310,65 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "compact_context",
                 "description": (
-                    'Fold older units via compact_context(working_note=..., keep_last_n=N); no selector, no fold. '
-                    'Inspect needs no note; native restore takes an empty note. No helper summarizes for you. '
-                    'Core, assignment, owner words and their Reply sources, typed owner-directed dialogue and kept tail stay whole. '
-                    'Atomic call/result pairs go to CAS before replacement; raw evidence remains retrievable. Notes stay '
-                    'unless replace_note_ids names them; restored sources and emergency records follow keep selection. '
-                    'A rewrite loses signed reasoning '
-                    "from the earliest change. Through Main folds stand first-request host rows and each clean fold's call, "
-                    'result, receipt, facts and clock unless a handed-over account or roster note arrived. A typed mark-change '
-                    'ends standing where it lands; later clean folds still stand. Replaced notes release their rows. '
-                    'Native review keeps no fold rows, ignores schema_names/review_notes/review_transfers and reports window '
-                    'evidence, serialized chars and prior input, never free tokens.'
+                    "Puts a note of mine in place of finished steps to make room: compact_context(working_note=..., "
+                    "keep_last_n=N) keeps my newest N tool turns and folds what can fold before them. Without "
+                    "keep_last_n, fold_last_n or keep_unit_ids no step folds and the note just stays. No helper "
+                    "summarizes for me. The assignment, my human's words with what they cite and messages I sent them "
+                    "stay whole; so do my earlier notes until replace_note_ids names them. Raw evidence remains "
+                    "retrievable: it is saved first. My next request is read without cache from the earliest change "
+                    "on and loses my signed reasoning after it."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "view_address": {"type": "array", "items": {"type": "string"}, "description": "Exact inspected memory forms (none in native review); restore_view_address: whole note; next boundary. mode:max asks Max back from a window's Low. Main: no note with selectors except fold_last_n/untold owner duties. Receipt estimates reread; later uncached input."},
-                        "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
-                        "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
-                        "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
-                        "working_note": {"type": "string", "description": "Comes back into your window, signed as your note; no card or chat shows it as your words. For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
-                        "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},
-                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs this working_note replaces; new note keeps their source addresses, receipt names their first lines; an ID in keep_unit_ids is refused."},
+                        "working_note": {"type": "string", "description": (
+                            "My account of what leaves the view, kept there as my own note; no card or chat shows it "
+                            "as my words. A future reader, my later self, has it without its sources: situation and "
+                            "purpose, who decided what and its status within those sources, scope, changes, "
+                            "corrections, open work, inference and gaps labelled; I invent no detail. Within its "
+                            "scope a later grant or cancellation replaces the earlier word, an old ban included; "
+                            "unaffected branches stay as they were; a proposal is no approval.")},
+                        "keep_last_n": {"type": "integer", "description": (
+                            "My newest N tool turns stay, 0 to 20; 0 folds all that can fold. A turn is one reply of "
+                            "mine with all its calls and results. Notes and restored sources stay.")},
+                        "fold_last_n": {"type": "integer", "minimum": 1, "description": (
+                            "The reverse: my newest N foldable tool turns fold with all after the first; the older "
+                            "part and its cache stay, replaced notes aside. Not with keep_last_n or keep_unit_ids.")},
+                        "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Besides my notes only these parts stay, by unit_id from inspect; every other that can "
+                            "fold does, restored sources too.")},
+                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Earlier notes (their fold calls may go too) or restored sources this note now covers and "
+                            "replaces, keeping their addresses; by receipt id (view:...) or inspect unit_id.")},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
-                            "required": ["checkpoint_ref", "unit_id", "raw_sha256"]},
-                            "description": "Restore sources, no protocol replay; checkpoint_ref is restore_checkpoint (emergency records list members). Main: no note alone; native: explicit working_note (empty ok); selectors need note."},
-                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": "Select resident schemas in Nano; grants no permissions."},
+                            "required": ["checkpoint_ref", "unit_id", "raw_sha256"]}, "description": (
+                            "Folded parts to show again as text; nothing runs again. checkpoint_ref: "
+                            "restore_checkpoint from an earlier inspect, or in the file receipt_source names. "
+                            "Alone it needs no note.")},
+                        "inspect": {"type": "boolean", "description": (
+                            "Only list my view: its parts with unit_id, size and whether they can fold, my notes, my "
+                            "memory by room and its forms.")},
+                        "offset": {"type": "integer", "minimum": 0, "description": (
+                            "With inspect: the first row to list.")},
+                        "expected_view_revision": {"type": "string", "description": (
+                            "The view_revision this choice is about; omitted: this call's own view.")},
+                        "view_address": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Forms of my resident memory that inspect lists: a part in its short form, a note whole "
+                            "again, or mode:max, my human's Max after the window chose Low.")},
+                        "schema_names": {"type": "array", "items": {"type": "string"}, "description": (
+                            "Nano: tools whose schemas stay beside the standing ones; grants nothing.")},
                         "review_notes": {"type": "array", "items": {"type": "object", "properties": {
                             "bound_decision": {"anyOf": [{"type": "object"}, {"type": "string"}]},
                             "bound_decisions": {"type": "array", "items": {"anyOf": [{"type": "object"}, {"type": "string"}]}},
                             "remark": {"type": "string"}, "reason": {"type": "string"}},
-                            "required": ["remark", "reason"], "additionalProperties": False},
-                            "description": "With working_note, observed decision_refs note a decision, a finding (decision_ref#n), closed history or ended answers as one; empty words withdraw; verdicts, contracts, open facts, gaps, stale refs stay whole."},
+                            "required": ["remark", "reason"], "additionalProperties": False}, "description": (
+                            "With working_note: short accounts of review decisions inspect lists, by its rule.")},
                         "review_transfers": {"type": "array", "items": {"type": "object", "properties": {
                             "source": {"type": "object"}, "operative_spec_sha256": {"type": "string"},
                             "decision_ids": {"type": "array", "items": {"type": "string"}}},
-                            "required": ["source", "operative_spec_sha256", "decision_ids"]},
-                            "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
-                        "keep_last_n": {
-                            "type": "integer",
-                            "description": "With working_note, no keep_unit_ids: recent tool turns kept raw (0-20; 0 folds all eligible).",
-                        },
-                        "fold_last_n": {"type": "integer", "minimum": 1, "description": "Nonblank working_note, alone: fold from Nth newest eligible tool turn (one model turn with all calls and results) on."},
+                            "required": ["source", "operative_spec_sha256", "decision_ids"]}, "description": (
+                            "With working_note: an earlier plan's attachments, by the rule inspect gives.")},
                     },
                     "required": [],
                 },

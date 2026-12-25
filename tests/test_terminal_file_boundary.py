@@ -45,9 +45,8 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_process, "_prepare_worker_task_runtime", lambda: None)
     monkeypatch.setattr(utils, "set_log_sink", lambda _sink: None)
     monkeypatch.setattr(utils, "get_git_info", lambda _root: ("fixture", "test-sha"))
-    for method in ("chat", "chat_async"):
-        monkeypatch.setattr("ouroboros.llm.LLMClient." + method,
-                            lambda *_a, **_kw: pytest.fail("provider call in boundary fixture"))
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat",
+                        lambda *_a, **_kw: pytest.fail("provider call in boundary fixture"))
     crashes, calls, reads = [], [], []
     task = {"id": "file-root", "type": "task", "_attempt": 3,
             "drive_root": str(root), "chat_id": 1}
@@ -403,7 +402,7 @@ def test_missing_terminal_returns_to_existing_lifecycle_fault(file_recovery, ear
     from ouroboros.task_status import _terminal_failure_from_outcome
 
     assert stored["status"] == ("completed" if early_canonical else "failed")
-    assert outcome_phase(stored, pushed[-1]) == "error" and _terminal_failure_from_outcome(stored)
+    assert outcome_phase(stored, pushed[-1]) == "cancelled" and _terminal_failure_from_outcome(stored)
     assert stored["reason_code"] == "task_done_lifecycle_fault"
     if early_canonical:
         assert stored["result"] == "Previously authored answer"

@@ -39,7 +39,7 @@ def _provision(target, snaps, data, snapshot_id="snap1", task_id="t1"):
 
 
 def _record_lock_path(path, data) -> pathlib.Path:
-    return wt._record_file(path, data).with_suffix(".lock")
+    return wt._records_dir(data) / "locks" / wt._record_file(path, data).with_suffix(".lock").name
 
 
 def _lock_held(path, data) -> bool:
@@ -484,11 +484,13 @@ def test_snapshot_facts_ride_the_start_receipt_as_disclosure_only(tmp_path):
     # tracked.txt, staged.txt and the untracked untracked.txt, .env and blob.bin
     assert facts["entries"] == handle.entry_count == 5 and facts["provisioning_sec"] == handle.provisioning_sec
     assert _snapshot_facts(None) == {}
-    # Facts, not a threshold: no runtime module consumes them to refuse or truncate.
+    # Facts, not a threshold: no runtime module consumes them to refuse or truncate (``workspace_copies`` carries a
+    # helper copy's time into its task row as it stands).
     consumers = sorted(
         path.relative_to(REPO).as_posix() for path in (REPO / "ouroboros").rglob("*.py")
         if "provisioning_sec" in path.read_text(encoding="utf-8"))
-    assert consumers == ["ouroboros/subagent_worktrees.py", "ouroboros/tools/delegate_integration.py"]
+    assert consumers == ["ouroboros/subagent_worktrees.py", "ouroboros/tools/delegate_integration.py",
+                         "ouroboros/workspace_copies.py"]
 
 
 def test_an_empty_snapshot_names_the_nested_repository_it_left_out(tmp_path):

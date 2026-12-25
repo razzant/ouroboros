@@ -758,7 +758,7 @@ def test_artifact_finalization_holds_project_and_main(project_root, artifact_sta
            artifact_bundle={'status': 'failed'}, outcome_axes={'artifacts': {'status': 'failed'}})
     assert settle_terminal_projection(project_root.root, 'root-1', task=task) == SETTLEMENT_SETTLED
     assert len(_project_rows(project_root.root, 'root-1')) == 1
-    assert _project_rows(project_root.root, 'root-1')[0]['outcome'] == 'Failed'
+    assert _project_rows(project_root.root, 'root-1')[0]['outcome'] == 'Done with warnings'
     assert len(project_root.queued) == 1
     assert settle_terminal_projection(project_root.root, 'root-1', task=task) == SETTLEMENT_NONE
 

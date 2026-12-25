@@ -14,7 +14,9 @@ import { clock } from '../modules/work_status.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room as serverRoom, SERVER_CASES, SERVER_NAMING_REFUSALS, work as fixtureWork } from './work_fixture.js';
-import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { CODE_PREFIX, applyPayload, flushMisses, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
+import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
+import { taskReasonDetail } from '../modules/log_events.js';
 
 const originalQuery = ElementStub.prototype.querySelector;
 after(() => { ElementStub.prototype.querySelector = originalQuery; });
@@ -251,6 +253,25 @@ test('a naming refusal shows the server\'s one sentence and leaves the card and 
     }
 });
 
+test('a conversion\'s notices ask for their words, never for the project\'s name or the server\'s reason', async () => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    const replies = [{ ok: false, status: 500, json: async () => ({ error: 'Quill 7 holds the lock' }) },
+        { ok: true, status: 200, json: async () => ({ project: { id: 'quill-7', name: 'Quill 3', chat_id: 77 }, binding: { project_id: 'quill-7' } }) }];
+    const f = fixture({ conversion: async () => replies.shift() });
+    const restore = quietToasts();
+    try {
+        f.narrate('w-1', 'Reading the harbor map.');
+        for (let press = 0; press < 2; press += 1) { clickControl(f.card('w-1').querySelector('[data-turn-into-project]')); await settle(); }
+        const said = [];
+        const walk = (node) => { for (const child of node.children || []) { if (/^toast-words/.test(child.className)) said.push(child.textContent); walk(child); } };
+        walk(document.body);
+        assert.deepEqual(said.filter((words) => /Quill/.test(words)), ['Project conversion not confirmed: Quill 7 holds the lock', 'Project created: Quill 3']);
+        said.forEach((words) => tx(words));  // the overlay's own question about a toast
+        assert.deepEqual(pendingMisses().filter((key) => /quill|^project c/i.test(key)), ['Project conversion not confirmed: {reason}', 'Project created: {name}']);
+    } finally { restore(); f.close(); flushMisses(); applyPayload({ language: '', english: true, revision: 0, entries: {} }); }
+});
+
 test('R2: a projected finalizing outcome never inherits a running row’s axes', () => {
     const f = fixture();
     const running = { ...audit, task_attempt: 1, status: 'running', outcome_axes: { lifecycle: { status: 'running' } } };
@@ -261,6 +282,127 @@ test('R2: a projected finalizing outcome never inherits a running row’s axes',
         assert.deepEqual(status(f), ['Stopped', 'dot', 'Finalizing…', []]);
         assert.equal(f.card('w-1').dataset.finished, '0');
     } finally { f.close(); }
+});
+
+test('a portal says why its work was cut off while the wrap-up runs; an answered one keeps its last line', () => {
+    const f = fixture(), step = 'Comparing the source notes.';
+    const said = () => [...status(f).slice(0, 3), f.part('w-1', 'live-activity').textContent];
+    const census = (word, row) => f.state(partial([work(audit, { transition: 'finalizing', outcome: word })],
+        [{ ...audit, task_attempt: 1, phase: 'finalizing', last_line: step, ...row }]));
+    const cut = { status: 'failed', reason_code: 'provider_unavailable',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed' } } };
+    try {
+        f.frame(startedAudit);
+        census('cancelled', cut);
+        assert.deepEqual(said(), ['Stopped', 'dot', 'Finalizing…', TASK_CAUSE_PHRASES.provider_unavailable]);
+        census('completed', { status: 'completed', outcome_axes: { lifecycle: { status: 'completed' } } });
+        assert.deepEqual(said(), ['Done', 'dot', 'Finalizing…', step], 'the cause left with its outcome');
+        census('completed', cut);
+        assert.deepEqual(said(), ['Done', 'dot', 'Finalizing…', step], 'a row that says another ending does not speak for the word');
+        census('cancelled', { ...cut, status: 'running', outcome_axes: { lifecycle: { status: 'running' } } });
+        assert.equal(said()[3], step, 'a row still running says nothing of an ending');
+        // Two endings of a completed run: its author stopped it, and its reviewers did not accept it.
+        const ended = (axes) => ({ status: 'completed', reason_code: 'final_message', outcome_axes: { lifecycle: { status: 'completed' }, ...axes } });
+        const stopped = ended({ execution: { status: 'ok', task_completion: { action: 'stop', rationale: 'Two checks remain.' } },
+            objective: { status: 'fail', source: 'task_completion', reason: 'author_stop' } });
+        const rejected = ended({ review: { status: 'fail', acceptance_decision: { status: 'finalized_unaccepted', reason: 'review_failed' } } });
+        for (const [word, row, heading, why] of [['cancelled', stopped, 'Stopped', /Two checks remain/], ['failed', rejected, 'Failed', /\w/]]) {
+            census(word, row);
+            assert.deepEqual(said(), [heading, 'dot', 'Finalizing…', taskReasonDetail(row)]);
+            assert.match(taskReasonDetail(row), why);
+        }
+    } finally { f.close(); }
+});
+
+// An answer still owed to its room when the app stopped: the census lists the work no more, and its own record, read
+// after every census, keeps its wrap-up open. The word never stands alone, not even while that record is being read.
+test('a portal no census lists any more says why from its own record, and keeps it between the reads', async () => {
+    const details = { 'w-1': { task_id: 'w-1', status: 'failed', task_attempt: 1, task_phase: 'finalizing', terminal_origin: 'model_final',
+        reason_code: 'finalization_incomplete', finalization_recovery: { cause: 'app_stop', answer: 'owed', attempt: 1, delivery_bound: false },
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'finalization_incomplete' } } } };
+    const f = fixture({ details }), why = TASK_CAUSE_PHRASES.finalization_incomplete;
+    const said = () => [status(f)[0], f.part('w-1', 'live-activity').textContent];
+    try {
+        f.frame(startedAudit);
+        f.state({});
+        await settle();
+        assert.deepEqual([...said(), status(f)[2]], ['Stopped', why, 'Finalizing…']);
+        for (let poll = 0; poll < 2; poll += 1) {
+            f.state({});
+            assert.deepEqual(said(), ['Stopped', why], 'the next census names it no more, and blanks nothing');
+            await settle();
+            assert.deepEqual(said(), ['Stopped', why]);
+        }
+        // It is listed again and runs: the line is its own, not an ending's.
+        f.state(partial([work(audit)], [{ ...audit, task_attempt: 2, last_line: 'Comparing the source notes.' }]));
+        assert.equal(said()[1], 'Comparing the source notes.');
+    } finally { f.close(); }
+});
+
+// The copy of a delivered answer whose packaging was cut off (a stop of the app) names no recovery: read alone, its axes
+// would say that nothing came. The host's own reading travels on it (tests/test_project_completion_mirror.py builds it).
+for (const [phase, heading, artifacts, cause] of [
+    ['warn', 'Done with warnings', 'missing', 'The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored · Some result files are missing or could not be preserved.'],
+    ['done', 'Done', 'not_applicable', 'The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.'],
+]) test(`a portal takes the host's reading of a delivered answer whose packaging was cut off: ${heading}`, () => {
+    const f = fixture();
+    try {
+        f.frame(startedAudit);
+        f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
+        f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
+            task_attempt: 1, status: 'failed', completion_answer: 'The audit is complete.', ts: '2026-10-10T12:00:20Z',
+            outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'finalization_incomplete' }, artifacts: { status: artifacts } },
+            completion_notice: { neutral: false, detail: cause, phase, salvage: '', cause, undescribed: [] } });
+        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], [heading, cause]);
+    } finally { f.close(); }
+});
+
+// Main's copy carries the outcome axes, not the delivery to the Project's room or who stopped the work: only the host can say
+// those. A copy saved before 23 Dec 2026 stores a fact for Details as its cause, marked `neutral`; a later one stores none.
+// One saved before 12 Nov read Done with warnings over that very fact, so there it is still the reason.
+const undelivered = 'Sending the final answer was not confirmed after the delivery attempts ran out; no copy of the answer could be saved.';
+const byApp = 'Stopped from the app (Stop now).', noReceipt = 'No host verification receipt was recorded; other checks may have run.';
+const leftFiles = { mutation_attribution: { uncommitted_remainder: { state: 'known', count: 2 } } };
+for (const [name, notice, line, { status: ended = 'completed', heading = 'Done', execution = {} } = {}] of [
+    ['an older copy stores it as the cause', { neutral: true, cause: TASK_CAUSE_PHRASES.receipt_absent }, 'Forty sources agree.'],
+    ['a later copy stores no cause', { neutral: true, cause: '' }, 'Forty sources agree.'],
+    ['the page itself reads a count of left files beside it', { neutral: true, cause: '' }, '2 uncommitted files remain in the saved candidate.', { execution: leftFiles }],
+    ['the host names a lost delivery beside it', { neutral: false, detail: undelivered, cause: `Source Project: ${undelivered}` }, `Source Project: ${undelivered}`],
+    ['the host names who stopped the work beside it', { neutral: false, phase: 'cancelled', detail: byApp, cause: byApp }, byApp, { status: 'cancelled', heading: 'Stopped' }],
+    ['it was the whole reason of an older warning', { neutral: true, phase: 'warn', cause: noReceipt }, noReceipt, { heading: 'Done with warnings' }],
+]) test(`a portal keeps a fact for Details off its line and any other cause on it: ${name}`, () => {
+    const f = fixture();
+    try {
+        f.frame(startedAudit);
+        f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
+        f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
+            task_attempt: 1, status: ended, completion_answer: 'The audit is complete.', wake_summary: 'Forty sources agree.', ts: '2026-10-10T12:00:20Z',
+            outcome_axes: { lifecycle: { status: ended }, execution: { status: 'ok', ...execution }, objective: { status: 'pass', warnings: ['receipt_absent'] } },
+            completion_notice: { detail: '', phase: 'done', salvage: '', undescribed: [], ...notice } });
+        assert.deepEqual([status(f)[0], f.part('w-1', 'live-activity').textContent], [heading, line]);
+    } finally { f.close(); }
+});
+
+test('a portal keeps its own words for an ending it reads as the host does, and takes the host\'s where it has none', () => {
+    const said = 'Модель не дала ответа.', byAgent = 'Stopped by Ouroboros · no longer needed.';
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { [`${CODE_PREFIX}task.cause.provider_unavailable`]: { text: said } } });
+    const stopped = { status: 'cancelled', outcome_axes: { lifecycle: { status: 'cancelled' }, execution: { status: 'cancelled', reason_code: 'cancelled' } },
+        completion_notice: { neutral: false, detail: byAgent, phase: 'cancelled', cause: byAgent, undescribed: [], salvage: '' } };
+    const wrapUp = 'Stopped from the app (Wrap up).', unanswered = { status: 'failed', reason_code: '',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'owner_requested_finalization' } },
+        completion_notice: { neutral: false, detail: wrapUp, phase: 'cancelled', cause: wrapUp, undescribed: [], salvage: '' } };
+    // The copy's axes name a silent provider, so the page says it in the reader's language; who stopped a work they do not
+    // name, nor that a Wrap up went unanswered: "no description yet" is no words of its own.
+    for (const [extra, line] of [[{}, said], [stopped, byAgent], [unanswered, wrapUp]]) {
+        const f = fixture();
+        try {
+            f.frame(startedAudit);
+            f.state(partial([work(audit)], [{ ...audit, task_attempt: 1, last_line: 'Comparing the source notes.' }]));
+            f.frame(cutRow('w-1', null, { task_attempt: 1, ...extra }));
+            assert.equal(f.part('w-1', 'live-activity').textContent, line);
+        } finally { f.close(); }
+    }
+    flushMisses(); applyPayload({ language: '', english: true, revision: 0, entries: {} });
 });
 
 for (const [axis, observed, heading] of [['execution', 'degraded', 'Done with warnings'],
@@ -378,7 +520,7 @@ test('R2: delayed detail can file reviews without concluding an again-live Main 
 });
 
 for (const [reader, missing, rootOnly] of [['census', false, true], ['census', true, false],
-    ['review reference', false, false]]) test(`late ${reader} detail (${missing ? '404' : 'Failed'}) cannot settle after a positive return`, async () => {
+    ['review reference', false, false]]) test(`late ${reader} detail (${missing ? '404' : 'Stopped'}) cannot settle after a positive return`, async () => {
     let release;
     const id = 'w-1';
     const details = { [id]: missing ? null : { task_id: id, status: 'failed', plan_review_state: { waves_omitted: 0,
@@ -418,7 +560,7 @@ for (const [reader, missing, rootOnly] of [['census', false, true], ['census', t
     } finally { release(); f.close(); }
 });
 
-test('fresh detail with failed open synthesis says Failed; fresh absence cannot hide the outcome', async () => {
+test('fresh detail with failed open synthesis says Stopped; fresh absence cannot hide the outcome', async () => {
     const id = 'w-1';
     const details = { [id]: null };
     const f = fixture({ details });
@@ -433,15 +575,15 @@ test('fresh detail with failed open synthesis says Failed; fresh absence cannot 
         details[id] = { task_id: id, status: 'failed', root_phase_checkpoint: { post_task_synthesis: 'running' } };
         f.state({ active_chat_activities: [] });
         await settle();
-        assert.equal(status(f)[0], 'Failed');
+        assert.equal(status(f)[0], 'Stopped');
         assert.equal(f.card(id).dataset.finished, '0');
         f.state(partial([]));
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []]);
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []]);
         details[id] = null;
         f.state({ active_chat_activities: [] });
         await settle();
         assert.deepEqual(f.reads, [id, id, id]);
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []]);
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []]);
         assert.equal(f.card(id).dataset.finished, '0');
         details[id] = { task_id: id, status: 'failed' };
         f.state({ active_chat_activities: [] });
@@ -525,14 +667,14 @@ test('a new finalizing result replaces a bare hold; only a known outcome survive
         f.state(partial([]));
         assert.deepEqual(status(f), unconfirmed, 'a bare prior hold cannot attest current activity');
         f.state(open(undefined));
-        f.state(open('failed'));
-        assert.deepEqual(status(f), ['Failed', 'dot', 'Finalizing…', []], 'fresh answer through the existing hold');
+        f.state(open('cancelled'));
+        assert.deepEqual(status(f), ['Stopped', 'dot', 'Finalizing…', []], 'fresh answer through the existing hold');
         f.state(partial([]));
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []], 'observed outcome stays without current Finalizing evidence');
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []], 'observed outcome stays without current Finalizing evidence');
         assert.equal(f.card('w-1').dataset.finished, '0');
         f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1',
             outcome_axes: { lifecycle: { status: 'failed' } }, status: 'failed', content: 'Export failed.' });
-        assert.deepEqual(status(f), ['Failed', 'dot', '', []]);
+        assert.deepEqual(status(f), ['Stopped', 'dot', '', []]);
     } finally { f.close(); }
 });
 
@@ -1423,7 +1565,7 @@ function assertFollowed(f, node) {
     assert.deepEqual(controls(f, 'w-1-c1'), ['Stop…'], 'its own controls: Stop… while the room runs it');
     const episodes = f.part('w-1-c1', 'live-episodes');
     assert.equal(episodes.hidden, false);
-    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="failed">Failed<\/span>/,
+    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="neutral">Stopped<\/span>/,
         'the ended episode is one meta line on the same card');
     assert.match(episodes.innerHTML, /data-episode="2" data-current="1"/);
 }
@@ -1469,7 +1611,7 @@ test('a Continue made in the room: the successor\'s census row takes the work\'s
         await settle();
         assert.ok(!f.card('w-1-c1'), 'without the successor\'s own facts Main mints nothing');
         assert.equal(node.hidden, false, 'and the card stays as it was');
-        assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+        assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
         // The census that lists it arrives while Main is open.
         f.state({ task_bindings: bindings, active_chat_activities: [successorRow()] });
         await settle();
@@ -1813,7 +1955,7 @@ async function failedInRoom(f, details, here = room) {
         outcome_axes: { lifecycle: { status: 'failed' } }, content: 'The model provider failed.', ts: '2026-10-10T12:00:20Z' });
     f.state({ active_chat_activities: [] });
     await settle();
-    assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+    assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
     assert.ok(controls(f, 'w-1').includes('Continue'), 'the interrupted work offers Continue on its own card');
     return f.card('w-1');
 }
@@ -1863,7 +2005,7 @@ function assertRoomFollowed(f, node, chatId = 7, startedAt = '2026-10-10T12:00:4
     assert.ok(!controls(f, 'w-1-c1').includes('Continued'));
     const episodes = f.part('w-1-c1', 'live-episodes');
     assert.equal(episodes.hidden, false);
-    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="failed">Failed<\/span>/,
+    assert.match(episodes.innerHTML, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="neutral">Stopped<\/span>/,
         'the ended episode is one meta line on the same card');
     assert.match(episodes.innerHTML, /data-episode="2" data-current="1"/);
 }
@@ -2238,7 +2380,7 @@ function assertSettledFollow(f, folded, { id = 'w-1-c1', episodes = 2, settledOu
     assert.ok(!controls(f, id).includes('Stop…') && !controls(f, id).includes('Continued'), 'a settled work offers no Stop');
     const lines = f.part(id, 'live-episodes').innerHTML;
     assert.equal((lines.match(/data-episode="/g) || []).length, episodes);
-    assert.match(lines, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="failed">Failed<\/span>/);
+    assert.match(lines, /Episode 1<\/span> · <span class="chat-live-episode-name">Audit the projects<\/span> · <span class="chat-live-episode-span">[^<]+<\/span> · <span class="chat-live-episode-outcome" data-tone="neutral">Stopped<\/span>/);
     assert.match(lines, new RegExp(`data-episode="${episodes}" data-current="1"><span class="chat-live-episode-label">Episode ${episodes}</span> · (?:<span class="chat-live-episode-name">[^<]+</span> · )?<span class="chat-live-episode-span">[^<]+–[^<]+</span></div>`),
         'the finished current episode carries its own span; the chip is its outcome');
 }
@@ -2251,7 +2393,7 @@ test('a successor that finished before Main\'s census is the work\'s current epi
             const node = await runningPortal(f);
             details['w-1'] = failedDetail({ ...continuedBy(claim), wake_summary: 'The first attempt stopped here.' });
             details['w-1-c1'] = successor;
-            // Failed, continued in its room, and the successor already finished: the census lists neither.
+            // Stopped, continued in its room, and the successor already finished: the census lists neither.
             f.state({ task_bindings: { ...bindings, 'w-1-c1': { project_id: 'p-1', chat_id: 7 } }, active_chat_activities: [] });
             await settle();
             f.frame({ role: 'system', system_type: 'project_completion_summary', task_id: 'w-1-c1', project_id: 'p-1',
@@ -2260,7 +2402,7 @@ test('a successor that finished before Main\'s census is the work\'s current epi
             if (claim === 'bound' || successor === null) {
                 assert.ok(!f.card('w-1-c1'), `${claim}/${successor ? 'record' : 'no record'}: no successor card`);
                 assert.equal(node.hidden, false, 'the old card stays as it was');
-                assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+                assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
                 assert.equal(f.reads.includes('w-1-c1'), claim !== 'bound', `${claim}: only an admitted claim reads its successor`);
                 continue;
             }
@@ -2307,7 +2449,7 @@ test('a chain of successors that each ended unseen follows its proven links to o
     } finally { f.close(); }
 });
 
-// Main already read the moved work's Failed record (no link yet) and offers Continue; the owner continues in the room and
+// Main already read the moved work's Stopped record (no link yet) and offers Continue; the owner continues in the room and
 // the successor finishes before any census lists it (astra W3). What Main still receives about it: its new Project
 // binding and its mirrored final. Either is a reason for the settled portals of that Project to read their own record
 // once; only the record's admitted link joins the cards. Project membership alone never does.
@@ -2346,7 +2488,7 @@ test('a Project receipt revises only its existing Main portal and only at its st
         await settle();
         const node = f.card('w-1'), link = reference(node), rows = f.messages.children.length;
         assert.equal(node.dataset.portal, '1');
-        assert.equal(outcome(), 'Failed');
+        assert.equal(outcome(), 'Stopped');
         const readsBefore = f.reads.slice();
         for (const [bad, room] of [
             [{ ...receipt, task_id: 'unshown', current_outcome: { ...receipt.current_outcome, task_id: 'unshown' } }],
@@ -2362,7 +2504,7 @@ test('a Project receipt revises only its existing Main portal and only at its st
                 finalization_recovery: { attempt: 2, answer: 'delivered', chat_id: 7 } } }],
         ]) {
             emit(bad, room);
-            assert.equal(outcome(), 'Failed');
+            assert.equal(outcome(), 'Stopped');
         }
         assert.ok(!f.card('unshown'));
         emit(receipt);
@@ -2393,7 +2535,7 @@ const deliveredReceipt = (attempt = 2) => ({ type: 'task_outcome_updated', task_
     ts: '2026-10-10T12:42:30Z', current_outcome: { task_id: 'w-1', task_attempt: attempt, revision: deliveredAt,
         status: 'failed', outcome_phase: 'done', reason_code: 'finalization_incomplete', terminal_origin: 'model_final',
         finalization_recovery: { attempt, delivery_bound: true, chat_id: 7 } } });
-// The record after the binding, and the attempt's own Failed publication and Main summary from before it.
+// The record after the binding, and the attempt's own Stopped publication and Main summary from before it.
 const deliveredRecord = { ...storedFailure, finalization_recovery: { attempt: 2, answer: 'exhausted', delivery_bound: true, chat_id: 7 },
     continuation_offer: { eligible: false, cause: 'finalization_incomplete_delivered', refusal: 'final_answer_delivered' } };
 const lateFailedDone = { type: 'task_done', task_id: 'w-1', chat_id: 1, ts: failedAt, revision: failedAt, status: 'failed',
@@ -2403,7 +2545,7 @@ const lateFailedSummary = { role: 'system', system_type: 'project_completion_sum
     reason_code: 'finalization_incomplete', outcome_axes: { lifecycle: { status: 'failed' } } };
 const logFrame = (f, data) => f.emit('log', { type: 'log', chat_id: data.chat_id, project_thread: data.chat_id > 1, data });
 
-test('a delivered-answer receipt ends a still-open Main portal at its census attempt; a late Failed summary, publication, census or earlier read cannot undo it', async () => {
+test('a delivered-answer receipt ends a still-open Main portal at its census attempt; a late Stopped summary, publication, census or earlier read cannot undo it', async () => {
     let release;
     const f = fixture({ hold: { 'w-1': new Promise((resolve) => { release = resolve; }) }, details: { 'w-1': storedFailure } });
     const outcome = () => f.part('w-1', 'live-phase').textContent;
@@ -2425,7 +2567,7 @@ test('a delivered-answer receipt ends a still-open Main portal at its census att
         assert.equal(outcome(), 'Done');
         assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
         assert.equal(f.messages.children.length, rows, 'the receipt draws no row');
-        release();  // the read sent before the receipt answers with the stored Failed
+        release();  // the read sent before the receipt answers with the stored Stopped
         await settle();
         logFrame(f, lateFailedDone);
         f.frame(lateFailedSummary);
@@ -2463,11 +2605,11 @@ for (const [holds, record, ended] of [
         assert.equal(node.dataset.finished, '0', 'the receipt alone does not name this portal\'s attempt');
         await settle();
         assert.deepEqual(f.reads, ['w-1', 'w-1'], 'its record is read again');
-        release();  // the read sent before the receipt answers with the stored Failed
+        release();  // the read sent before the receipt answers with the stored Stopped
         await settle();
         assert.equal(node.dataset.finished, ended ? '1' : '0');
-        assert.notEqual(outcome(), 'Failed');
-        if (ended) {  // proven Done: the attempt's late Failed publication and summary, and a lagging census, undo nothing
+        assert.notEqual(outcome(), 'Stopped');
+        if (ended) {  // proven Done: the attempt's late Stopped publication and summary, and a lagging census, undo nothing
             assert.equal(outcome(), 'Done');
             logFrame(f, lateFailedDone);
             f.frame(lateFailedSummary);
@@ -2480,11 +2622,11 @@ for (const [holds, record, ended] of [
     } finally { release(); f.close(); }
 });
 
-// The opposite order: the attempt's own Failed publication lands between the receipt and the answer of the record read
-// after it, and the Continue control's read of the now Failed card can answer first. Only a record that holds the
-// receipt's delivery ends the portal Done; one that does not keeps its Failed.
-for (const [holds, record, shown] of [['the delivered answer', deliveredRecord, 'Done'], ['no delivery', storedFailure, 'Failed']]) {
-    test(`a late Failed publication before an unnumbered Main portal's record answers: the record holds ${holds}`, async () => {
+// The opposite order: the attempt's own Stopped publication lands between the receipt and the answer of the record read
+// after it, and the Continue control's read of the now Stopped card can answer first. Only a record that holds the
+// receipt's delivery ends the portal Done; one that does not keeps its Stopped.
+for (const [holds, record, shown] of [['the delivered answer', deliveredRecord, 'Done'], ['no delivery', storedFailure, 'Stopped']]) {
+    test(`a late Stopped publication before an unnumbered Main portal's record answers: the record holds ${holds}`, async () => {
         const gates = [];
         const held = [0, 1].map(() => new Promise((resolve) => { gates.push(resolve); }));
         const answer = (body) => ({ ok: true, json: async () => body });
@@ -2544,7 +2686,7 @@ for (const [started, reads] of [[2, 0], [1, 1]]) {
             await settle();
             assert.equal(outcome(), 'Done');
             assert.equal(f.reads.length - before, reads, 'a card that started an older attempt reads its record once');
-            logFrame(f, lateFailedDone);  // the attempt's own Failed publication and summary, and a lagging census
+            logFrame(f, lateFailedDone);  // the attempt's own Stopped publication and summary, and a lagging census
             f.frame(lateFailedSummary);
             f.state(partial([], [{ ...audit, task_attempt: 2 }]));
             await settle();
@@ -2616,10 +2758,10 @@ for (const [intervening, shown] of [
 });
 
 // The record read for the receipt speaks for the attempt it holds: a newer attempt keeps the portal open, and the counted
-// attempt without the receipt's delivery keeps its own Failed.
+// attempt without the receipt's delivery keeps its own Stopped.
 for (const [holds, record, finished, phase] of [
     ['a newer running attempt', { task_id: 'w-1', task_attempt: 3, status: 'running' }, '0', 'Working'],
-    ['no delivery', storedFailure, '1', 'Failed'],
+    ['no delivery', storedFailure, '1', 'Stopped'],
 ]) test(`a receipt reaching a portal whose card started an older attempt: its record holds ${holds}`, async () => {
     const f = fixture({ details: { 'w-1': record } });
     try {
@@ -2634,7 +2776,7 @@ for (const [holds, record, finished, phase] of [
     } finally { f.close(); }
 });
 
-test('W3: a portal already showing Failed follows a later Continue that finished between censuses', async () => {
+test('W3: a portal already showing Stopped follows a later Continue that finished between censuses', async () => {
     for (const via of ['binding and final', 'binding', 'final']) {
         const details = {};
         const f = fixture({ details });
@@ -2652,7 +2794,7 @@ test('W3: a portal already showing Failed follows a later Continue that finished
     }
 });
 
-test('W3: an unrelated work in the same Project, or a claim still bound, leaves the Failed card as it was', async () => {
+test('W3: an unrelated work in the same Project, or a claim still bound, leaves the Stopped card as it was', async () => {
     for (const [claim, other] of [['none', 'w-7'], ['bound', 'w-1-c1']]) {
         const details = {};
         const f = fixture({ details });
@@ -2667,7 +2809,7 @@ test('W3: an unrelated work in the same Project, or a claim still bound, leaves 
             for (let pass = 0; pass < 3; pass += 1) { f.state(after); await settle(); }
             assert.ok(!f.card(other), `${claim}: no second card for ${other}`);
             assert.equal(node.hidden, false, 'the old card stays');
-            assert.equal(f.part('w-1', 'live-phase').textContent, 'Failed');
+            assert.equal(f.part('w-1', 'live-phase').textContent, 'Stopped');
             assert.ok(reads() > read, 'the observation made the settled portal read its own record');
             assert.ok(reads() <= read + 2, 'once per observation, never a poll');
             assert.deepEqual(controls(f, 'w-1'), [claim === 'bound' ? 'Retry Continue' : 'Continue']);
@@ -3045,7 +3187,7 @@ for (const order of ['worker before eviction', 'worker after eviction', 'termina
     const expectOrder = (time) => {
         const card = f.card(id), other = f.messages.children.find((row) => row.dataset.historyId === 'middle');
         assert.ok(card && !card.hidden && other, 'the actual card and intervening owner row are visible');
-        assert.equal(f.part(id, 'live-phase').textContent, 'Failed');
+        assert.equal(f.part(id, 'live-phase').textContent, 'Stopped');
         assert.equal(card.dataset.ts, String(at(time) * 1000));
         assert.equal(f.messages.children.indexOf(card) < f.messages.children.indexOf(other), time < '11:15:00', 'feed order');
     };
@@ -3147,7 +3289,7 @@ for (const order of ['both shells leave', 'retry worker first', 'retry terminal 
             if (retry) snapshot(worker(1, '11:04:00')); // a late old attempt cannot take the card back
             const time = retry ? '11:19:00' : '11:05:00';
             placedAt(time);
-            assert.equal(f.part(b, 'live-phase').textContent, 'Failed');
+            assert.equal(f.part(b, 'live-phase').textContent, 'Stopped');
             assert.ok(!f.card(a), 'neither a census nor settlement resurrects A');
 
             // Re-open A's page to make the episode line visible again. Its date and placement must agree.
@@ -3206,7 +3348,7 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
             const initial = cardView();
             assert.equal(initial.at, at('11:28:00') * 1000);
             assert.equal(initial.before, false);
-            assert.equal(initial.phase, 'Failed');
+            assert.equal(initial.phase, 'Stopped');
             assert.match(initial.time, new RegExp(`^End time not recorded · added .*${clockAt('11:28:00')}$`));
 
             const oldTime = '2026-10-10T11:08:00Z';
@@ -3216,7 +3358,7 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
                 // orders outcome updates; the result carries no publication ts or unobserved terminal_time.
                 ? { ...old, role: 'assistant', text: 'Reading the logs.', is_progress: true, narration: true,
                     current_outcome: { task_id: b, task_attempt: 2, status: 'failed', task_terminal_status: 'failed',
-                        outcome_phase: 'error', outcome_axes: ended.outcome_axes, _result_text_present: false,
+                        outcome_phase: 'cancelled', outcome_axes: ended.outcome_axes, _result_text_present: false,
                         quiet_effective: false, continuation_offer: null, revision: '2026-10-10T11:29:00Z' } }
                 : { ...old, role: 'system', system_type: 'task_evidence', text: '', is_progress: false, narration: false,
                     tool_evidence: { observations: [{ key: 'older-call', tool: 'read_file', fact: 'settled', status: 'ok', ts: oldTime }] } };
@@ -3247,7 +3389,196 @@ for (const scenario of ['worker mints retry', 'older history after retry ends', 
                 await settle();
             }
             assert.deepEqual(cardView(), { at: at('11:18:00') * 1000, before: false,
-                time: `${clockAt('11:18:00')}–${clockAt('11:28:00')}`, phase: 'Failed' });
+                time: `${clockAt('11:18:00')}–${clockAt('11:28:00')}`, phase: 'Stopped' });
         } finally { f.close(); }
     });
 }
+
+// The System row of a Project work that ended before its result (ending_continue.js; DESIGN "Project completion mirror"):
+// it offers the Continue its card offers and, once the work went on, says so with the continuation's present state, live
+// and after a reload alike, while its own outcome, cause and time stay what they were.
+const PROVIDER = 'The task could not get a usable model answer, so it could not finish.';
+const cutRow = (id = 'w-1', offer = { eligible: true, cause: 'provider_unavailable', refusal: '' }, extra = {}) => ({
+    role: 'system', system_type: 'project_completion_summary', task_id: id, project_id: 'p-1', project_name: 'Audit',
+    task_name: 'Compare notes', delivery_id: `project-completion:${id}`, status: 'failed', ts: '2026-10-10T12:00:20Z',
+    content: `Audit › Compare notes · Stopped\n${PROVIDER}`, text: `Audit › Compare notes · Stopped\n${PROVIDER}`,
+    outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'infra_failed', reason_code: 'provider_unavailable' } },
+    completion_notice: { neutral: false, detail: PROVIDER, phase: 'cancelled', cause: PROVIDER, undescribed: [], salvage: '' },
+    ...(offer ? { continuation_offer: offer } : {}), ...extra });
+const endedRow = (id, phase, extra = {}) => cutRow(id, null, { completion_notice: { neutral: false, detail: '', phase, cause: '', undescribed: [], salvage: '' }, ...extra });
+const goesOn = { eligible: false, refusal: 'already_continued', successor_task_id: 'w-1-c1', state: 'admitted' };
+const rowFor = (f, id = 'w-1') => messages(f).find((node) => node.dataset.deliveryId === `project-completion:${id}`);
+// What the row says at its end: its Continue control, or `Continued` and the chip beside it.
+const rowEnd = (f, id) => (rowFor(f, id)?.querySelector('.project-ending-next')?.children || []).map((node) => node.textContent);
+const rowHead = (f, id) => rowFor(f, id).querySelector('.project-ending-head').children.map((node) => node.textContent).join('');
+const HEAD = `Compare notes Stopped · ${PROVIDER}`;
+const admitted = (before = 'w-1', next = 'w-1-c1') => ({ data: { type: 'owner_continue_admitted', task_id: next, predecessor_task_id: before } });
+const liveSuccessor = (extra = {}, id = 'w-1-c1') => partial([work({ ...audit, activity_id: id }, extra)]);
+
+test('a cut-off work\'s ending row offers Continue only while the server does; card and row send one request', async () => {
+    const details = { 'w-1': failedDetail({ continuation_offer: { eligible: true, cause: 'provider_unavailable' } }) };
+    const sent = [];
+    const continues = new Proxy({}, { get: (_all, id) => { sent.push(id);
+        return { ok: true, task_id: id, successor_task_id: 'w-1-c1', state: 'admitted' }; } });
+    const f = fixture({ details, continues });
+    try {
+        f.frame(startedAudit);
+        f.state({});
+        f.frame(cutRow());
+        await settle();
+        assert.equal(rowHead(f), HEAD, 'the word and the cause on one line');
+        assert.equal(rowFor(f).querySelector('.ui-status').dataset.tone, 'neutral', 'calm, never the failure\'s red');
+        assert.deepEqual(rowEnd(f), ['Continue']);
+        assert.deepEqual(controls(f, 'w-1'), ['Continue'], 'the card offers the same');
+        for (const [id, offer, extra] of [['w-2', { eligible: false, cause: 'deadline', refusal: 'hard_limit_reached' }], ['w-3', null],
+            ['w-4', { eligible: true, cause: 'author_stop', refusal: '' }, { completion_answer: 'Two checks remain.' }]]) {
+            f.frame(cutRow(id, offer, extra));
+            assert.deepEqual(rowEnd(f, id), [], 'no button without an offer, nor on the row of an answer');
+        }
+        details['w-1'] = failedDetail({ continuation_offer: goesOn, continued_by: { successor_task_id: 'w-1-c1', state: 'admitted' } });
+        const press = (button) => button.onclick({ stopPropagation() {} });
+        const [row, card] = [rowFor(f).querySelector('[data-continue-task]'), f.card('w-1').querySelector('[data-continue-task]')];
+        await Promise.all([press(row), press(card)]);
+        await settle();
+        assert.deepEqual(sent, ['w-1'], 'one request, wherever it was pressed');
+        assert.deepEqual(rowEnd(f), ['Continued'], 'an admission, never a claim that the continuation started');
+        assert.deepEqual(controls(f, 'w-1'), ['Continued'], 'the card follows the row\'s press');
+        assert.equal(rowHead(f), HEAD, 'the attempt keeps its outcome and cause');
+    } finally { f.close(); }
+});
+
+test('a Continue from another tab turns the row live; a reload says the same from the page\'s own facts', async () => {
+    const f = fixture();
+    try {
+        f.frame(cutRow());
+        const row = rowFor(f), reference = row.querySelector('[data-intent="open-project"]');
+        assert.deepEqual(rowEnd(f), ['Continue']);
+        f.emit('log', admitted());
+        assert.deepEqual(rowEnd(f), ['Continued'], 'the socket\'s word needs no card and no request');
+        assert.deepEqual([f.posts, f.reads], [[], []]);
+        f.state(liveSuccessor());
+        assert.deepEqual(rowEnd(f), ['Continued', 'Working'], 'the census says what the continuation does now');
+        f.state(liveSuccessor({ activity: 'paused' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Paused']);
+        for (const code of ['earlier_attempt_finishing', 'earlier_runs_finishing']) {
+            f.state(liveSuccessor({ because: [{ code, count: 3, text: 'Continue starts when 3 subagents of the earlier attempt finish' }] }));
+            assert.deepEqual(rowEnd(f), ['Continued'], 'admitted, not begun: what works is the earlier attempt\'s');
+        }
+        f.state(liveSuccessor({ confirmed: false, activity: 'unknown' }));
+        assert.deepEqual(rowEnd(f), ['Continued'], 'an unconfirmed state is not told');
+        f.state(partial([]));
+        assert.deepEqual(rowEnd(f), ['Continued'], 'nor is one the census dropped');
+        f.frame(endedRow('w-1-c1', 'done', { completion_answer: 'The audit is complete.' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Done'], 'its own ending in this feed is');
+        assert.ok(rowFor(f) === row && row.querySelector('[data-intent="open-project"]') === reference, 'the row and its reference stay mounted');
+        assert.equal(rowHead(f), HEAD);
+    } finally { f.close(); }
+    const saved = (row, n) => ({ ...row, history_id: `chat:${n}`, history_position: { source: 'chat', offset: n } });
+    for (const [rows, state, expected] of [
+        [[cutRow('w-1', goesOn)], partial([]), ['Continued']],
+        [[cutRow('w-1', goesOn)], liveSuccessor(), ['Continued', 'Working']],
+        [[cutRow('w-1', goesOn), endedRow('w-1-c1', 'done', { completion_answer: 'The audit is complete.' })], partial([]), ['Continued', 'Done']],
+        // Cancelled before it started: the row still says it went on, and what became of that.
+        [[cutRow('w-1', goesOn), endedRow('w-1-c1', 'cancelled')], partial([]), ['Continued', 'Stopped']],
+        // The continuation was cut off and went on in its turn: the last one admitted is the present.
+        [[cutRow('w-1', goesOn), cutRow('w-1-c1', { ...goesOn, successor_task_id: 'w-1-c2' })],
+            partial([work({ ...audit, activity_id: 'w-1-c2' })]), ['Continued', 'Working']],
+        // It stopped itself with an answer and went on: its own row is that answer and has no button, only the link.
+        [[cutRow('w-1', goesOn), endedRow('w-1-c1', 'cancelled', { completion_answer: 'Two checks remain.',
+            continuation_offer: { ...goesOn, successor_task_id: 'w-1-c2' } }), endedRow('w-1-c2', 'done')], partial([]), ['Continued', 'Done']],
+    ]) {
+        const g = fixture({ history: rows.map((row, n) => saved(row, n + 1)) });
+        try {
+            await g.instance.refreshHistory({ revision: 1 });
+            g.state(state);
+            assert.deepEqual(rowEnd(g), expected, JSON.stringify([rows.length, expected]));
+            assert.equal(rowHead(g), HEAD, 'a reload changes neither the word nor the cause');
+        } finally { g.close(); }
+    }
+});
+
+// The chip's look: [word, tone, shape, hue], the same as on the continuation's own card.
+const rowChip = (f) => { const chip = rowFor(f).querySelector('.chat-live-phase');
+    return [chip.textContent, chip.dataset.chipTone, chip.firstElementChild.dataset.shape, chip.firstElementChild.dataset.hue]; };
+
+test('the continuation\'s chip looks as on its card: a live word keeps its colour beside the owner\'s mark, an ending its own', () => {
+    const f = fixture();
+    try {
+        f.frame(cutRow('w-1', goesOn));
+        const waits = { turn: [{ kind: 'question', task_id: 'w-1-h1', quiz_id: 'q-1' }] };
+        for (const [extra, look] of [[{}, ['Working', 'live', 'moving', 'ink']], [waits, ['Working', 'live', 'moving', 'owner']],
+            [{ activity: 'paused', mark: 'pause' }, ['Paused', 'neutral', 'pause', 'ink']],
+            [{ activity: 'waiting', mark: 'still', ...waits }, ['Waiting for your answer', 'owner', 'dot', 'owner']]]) {
+            f.state(liveSuccessor(extra));
+            assert.deepEqual(rowChip(f), look, JSON.stringify(extra));
+        }
+        f.state(partial([]));
+        for (const [phase, look] of [['error', ['Failed', 'failed', 'dot', 'failed']], ['cancelled', ['Stopped', 'neutral', 'dot', 'neutral']]]) {
+            f.frame(endedRow('w-1-c1', phase, { delivery_id: `project-completion:w-1-c1:${phase}` }));
+            assert.deepEqual(rowChip(f), look, phase);
+        }
+    } finally { f.close(); }
+});
+
+test('a row the page unloaded is let go: a later census paints it no more', () => {
+    const f = fixture();
+    try {
+        f.frame(cutRow('w-1', goesOn));
+        f.state(liveSuccessor());
+        const row = rowFor(f), said = () => row.querySelector('.project-ending-next').children.map((node) => node.textContent);
+        row.remove();
+        f.state(liveSuccessor({ activity: 'paused' }));
+        assert.deepEqual(said(), ['Continued', 'Working']);
+    } finally { f.close(); }
+});
+
+for (const arrives of ['before Main is covered', 'while Main is covered']) {
+    test(`a Continue admitted while a Project covers Main reaches the ending row that has no card (row ${arrives})`, async () => {
+        const f = fixture({ held: true });
+        try {
+            f.state({});
+            if (arrives.startsWith('before')) f.frame(cutRow());
+            f.visible(false);
+            if (arrives.startsWith('while')) f.frame(cutRow());
+            f.emit('log', { chat_id: 0, data: admitted().data });
+            f.emit('log', { chat_id: 0, data: admitted('foreign', 'next').data });
+            f.visible(true);
+            await settle();
+            assert.equal(f.card('w-1'), null);
+            assert.deepEqual(rowEnd(f), ['Continued']);
+        } finally { globalThis.document.hidden = false; f.close(); }
+    });
+}
+
+test('a Continue of an answered link reaches the chain\'s first row while a Project covers Main', async () => {
+    const f = fixture({ held: true });
+    try {
+        f.state({});
+        f.frame(cutRow('w-1', goesOn));
+        // The first continuation answered: its row in Main is the answer itself, with no end of its own to write on.
+        f.frame(endedRow('w-1-c1', 'done', { role: 'assistant', status: 'completed', content: 'The notes agree.', text: 'The notes agree.',
+            completion_answer: 'The notes agree.', delivery_id: 'project-completion:w-1-c1', ts: '2026-10-10T12:30:00Z' }));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Done']);
+        f.visible(false);
+        f.emit('log', { chat_id: 0, data: admitted('w-1-c1', 'w-1-c2').data });
+        f.visible(true);
+        await settle();
+        f.state(liveSuccessor({}, 'w-1-c2'));
+        assert.deepEqual(rowEnd(f), ['Continued', 'Working'], 'the last work of the chain, never the link that answered');
+    } finally { globalThis.document.hidden = false; f.close(); }
+});
+
+test('a mounted ending row takes what a later history read says of it: the return of a hidden window reads one', async () => {
+    const saved = (offer) => ({ ...cutRow('w-1', offer), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } });
+    const history = [saved()];
+    const f = fixture({ history });
+    try {
+        await f.instance.refreshHistory({ revision: 1 });
+        const row = rowFor(f);
+        assert.deepEqual(rowEnd(f), ['Continue']);
+        history[0] = saved(goesOn);
+        await f.instance.refreshHistory({ revision: 2 });
+        assert.ok(rowFor(f) === row, 'the same mounted row');
+        assert.deepEqual(rowEnd(f), ['Continued']);
+    } finally { f.close(); }
+});

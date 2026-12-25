@@ -477,8 +477,8 @@ def place_delegated(ctx: Any, snapshot: Any, continue_from: Any = None, *, compu
 def computer_request_parameters() -> dict:
     """Both ordinary doors publish the same owner-confirmation contract."""
     return {
-        "computer": {"type": "string", "description": "Use only for a new job my human wants on another computer ('local' or a trusted engine). Omit to use Agents or Settings; no card is needed then."},
-        "computer_confirmation": {"type": "string", "description": "After Run once, repeat the same call with this exact host-returned quiz ID. Never omit the computer to retry a refusal. Neither selector applies to an existing session or retry."},
+        "computer": {"type": "string", "description": "Only when my human wants this new work on another computer: 'local' or the name of a trusted engine. They confirm it on a card. Omitted: the computer set in Agents or Settings, without a card."},
+        "computer_confirmation": {"type": "string", "description": "The id the refusal named, once my human has pressed Run once on that card; the rest of the call stays the same. Without computer the work would start on another machine than they chose. Neither field goes with a run that exists already."},
     }
 
 

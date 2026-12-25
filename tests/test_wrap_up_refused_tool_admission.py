@@ -3,17 +3,21 @@
 ``finalize_then_cancel`` owes exactly one tool-less final turn (ARCHITECTURE §5 Cancellation). When the
 Wrap up lands while a model call is on the wire, the call completes and the next tool's admission
 (``owner_pause.run_tool_handler``) refuses to start it with ``PhysicalDispatchInterrupted`` — positive
-evidence that nothing was sent. The loop's outer exit hands that refusal to the model-wait rails, which
-denied the final turn because the interruption had a cause; a pre-send refusal interrupts no provider
-wait, so the bounded finalizer runs. A hard Stop at the same admission keeps its own no-call rail
-(``tests/test_loop_tool_control.py``), and a refusal carrying a sent capture keeps the no-resend rail.
+evidence that nothing was sent. The batch is closed, each call with its answer, and the loop's outer
+exit hands the request to the model-wait rails, whose bounded finalizer runs: no answer of the author's
+was lost, whatever the tool itself had sent. A hard Stop at the same admission keeps its own no-call rail
+(``tests/test_loop_tool_control.py``), and a refusal of the author's own send that carries a sent capture
+keeps the no-resend rail.
 """
 
 import queue
+from types import SimpleNamespace
 
+import pytest
 
 from ouroboros import cancel_intents, loop, owner_mailbox, owner_pause
 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
 from supervisor.owner_stop import owner_stop_control_id
 from tests.test_llm_claudexor import result
@@ -28,13 +32,32 @@ live_wait = wait_fixture
 main_call = main_fixture
 
 
-def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_call, monkeypatch):
+@pytest.mark.parametrize("asked", ["wrap-up", "wrap-up-during-the-tools-own-call", "limit-of-the-host"])
+def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_call, monkeypatch, asked):
     ctx, gateway, owner, events, _decide, _observations = main_call
     tools = _loop_tools(ctx, owner)
     tools._ctx.task_metadata = {"root_task_id": "task-one"}
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     effects, refusals = [], []
-    tools.override_handler("knowledge_read", lambda *_a, **_k: effects.append(True) or "read once")
+
+    def ask():  # recorded while the round's answer was on its way: the tool is the first boundary to read it
+        if asked.startswith("wrap-up"):
+            intent = cancel_intents.request_cancel(ctx.drive_root, "task-one",
+                requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+            words, msg_id = REASON_OWNER_REQUESTED_FINALIZATION, owner_stop_control_id(intent)
+        else:
+            words, msg_id = "absolute_ceiling", "grace"  # a lifetime limit lowered while the work runs: only the host knows
+        assert owner_mailbox.write_owner_message(ctx.drive_root, words, "task-one", msg_id=msg_id,
+                                                 kind=owner_mailbox.KIND_FINALIZE_NOW)
+
+    def handler(*_args, **_kwargs):
+        effects.append(True)
+        ask()
+        error = ModelWaitInterrupted("finalize_requested")  # what the tool itself had sent stays unknown, and its own
+        error.physical_attempt_capture = SimpleNamespace(attempt_id="of-the-tool", state="unresolved")
+        raise error
+
+    tools.override_handler("knowledge_read", handler)
     tool_round = result()
     tool_round["message"] = {"role": "assistant", "content": "still working", "tool_calls": [
         {"id": "kr-1", "type": "function", "function": {"name": "knowledge_read", "arguments": '{"topic": "fixture"}'}}]}
@@ -44,31 +67,30 @@ def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_cal
     gateway.dispatch = ["response_received", "response_received"]
     actual = owner_pause.run_tool_handler
 
-    def wrap_up_at_admission(*args, **kwargs):
-        # The owner's Wrap up, recorded while the round's answer was on its way: the tool's
-        # admission is the first boundary to read it.
-        intent = cancel_intents.request_cancel(ctx.drive_root, "task-one",
-            requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
-        assert owner_mailbox.write_owner_message(ctx.drive_root, REASON_OWNER_REQUESTED_FINALIZATION, "task-one",
-            msg_id=owner_stop_control_id(intent), kind=owner_mailbox.KIND_FINALIZE_NOW)
+    def at_admission(*args, **kwargs):
+        if asked != "wrap-up-during-the-tools-own-call":
+            ask()
         try:
             return actual(*args, **kwargs)
         except PhysicalDispatchInterrupted as error:
-            refusals.append(error)
+            refusals.append(error.control_reason)
             raise
 
-    monkeypatch.setattr(owner_pause, "run_tool_handler", wrap_up_at_admission)
+    monkeypatch.setattr(owner_pause, "run_tool_handler", at_admission)
     text, usage, trace = loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs,
         lambda *_args, **_kwargs: None, queue.Queue(), task_id="task-one",
         drive_root=ctx.drive_root, event_queue=events)
 
-    # The premise: the Wrap up refused the tool's start; nothing of it ran.
-    assert [error.control_reason for error in refusals] == ["finalize_requested"] and effects == []
-    # The contract: the round's call, then exactly ONE final turn, answered by the model.
+    # The premise: the request refused the tool's start and nothing of it ran, or it cut the tool's own call.
+    assert (refusals, effects) == (([], [True]) if asked == "wrap-up-during-the-tools-own-call" else (["finalize_requested"], []))
+    # The contract: the round's call, then exactly ONE further turn, answered by the model. Its request answers the
+    # refused call too: a provider rejects one that leaves a call open, and the person would get the host's line.
+    assert [row["tool_call_id"] for row in ctx.messages if row.get("role") == "tool"][-1] == "kr-1"
     assert text == final["message"]["content"] and len(gateway.creates) == 2
-    assert usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    assert usage["reason_code"] == (REASON_OWNER_REQUESTED_FINALIZATION if asked.startswith("wrap-up") else "finalization_grace")
     assert usage["terminal_origin"] == "model_final"
     assert trace["forced_finalization"]["source"] == "model"
+    assert usage.get("ledger_attempt_ids", []).count("of-the-tool") == (asked == "wrap-up-during-the-tools-own-call")
 
 
 def test_a_pre_send_refusal_carrying_a_sent_capture_keeps_the_no_call_rail(tmp_path, monkeypatch):

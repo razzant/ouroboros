@@ -5,15 +5,9 @@ assignment, absence, retry and verdict policy; a report alone grants none of the
 """
 from __future__ import annotations
 
-import hashlib
 import json
 
 PHASES = frozenset({"setup", "call", "teardown"})
-
-
-def case_key(nodeid: str, salt: bytes) -> str:
-    """A pass-local identity survives redaction without revealing raw parameters."""
-    return hashlib.blake2b(nodeid.encode("utf-8"), key=salt, digest_size=16).hexdigest()
 
 
 def valid(row) -> bool:
@@ -30,7 +24,7 @@ def valid(row) -> bool:
 CRASH_FACTS = ("worker", "timeout_callback_seconds")
 
 
-def observed_outcomes(rows, *, identity=None) -> dict[str, dict]:
+def observed_outcomes(rows) -> dict[str, dict]:
     """Each executed node's outcome in one session: its first failure, else a skip, else a pass.
 
     Executed is the lane guard's rule (tests/browser_lane.py LaneReconciliation, as
@@ -40,7 +34,7 @@ def observed_outcomes(rows, *, identity=None) -> dict[str, dict]:
     for row in rows:
         if row["phase"] not in ("call", "crash") and row["outcome"] == "passed":
             continue
-        node = identity(row) if identity else row["nodeid"]
+        node = row["nodeid"]
         held = outcomes.get(node)
         if row["outcome"] == "failed":
             if held is None or held["outcome"] != "failed":

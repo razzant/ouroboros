@@ -137,6 +137,7 @@ def _subagent_and_update_guard_result(
     acting_subagent: bool,
     acting_tool_grants: Any,
     repo_mutation: bool,
+    *, bound_search: bool = False,
 ) -> ToolResult | None:
     """Early dispatch gates (native denial, or ``None`` to allow): the read-only and
     acting subagent tool-name allowlists, and the managed-update merge
@@ -149,9 +150,7 @@ def _subagent_and_update_guard_result(
             "external tools and may write knowledge notes, memory marks and "
             "chronicle page drafts in its own name, but may not call first-party "
             f"local tool {name!r}. Parent tasks must perform other writes, commits, "
-            "review gates, tool grants, runtime control, shell, and skills. "
-            "Nested readonly delegation is allowed only through schedule_subagent "
-            "within configured depth/cap limits."
+            "review gates, tool grants, runtime control, shell, and skills."
         ))
     from ouroboros.tool_capabilities import acting_tool_names_for_context
 
@@ -166,7 +165,8 @@ def _subagent_and_update_guard_result(
             "as its own drafts); the parent applies isolated patches "
             "or verifies shared external files and is the sole live-body committer."
         ))
-    if acting_subagent and entry is None and (ext_tool or is_mcp) and acting_tool_grants is not None and name not in acting_tool_grants:
+    if (acting_subagent and entry is None and (ext_tool or is_mcp) and not bound_search
+            and acting_tool_grants is not None and name not in acting_tool_grants):
         return ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
             "⚠️ ACTING_SUBAGENT_TOOL_NOT_GRANTED: extension/MCP tool "
             f"{miss_label(name)} is not in this acting subagent's external_tool_grants. "

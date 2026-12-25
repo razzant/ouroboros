@@ -1421,8 +1421,11 @@ test('Logs repaints its empty state and the overlay never observes the already r
     const producer = empty.querySelector('[data-log-empty-words]') || empty;
     overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: producer });
     assert.ok(!pendingMisses().includes(rendered));
+    // Outside the mark too: a phrase `fmt` finished is no label; the same words nobody composed would be asked for.
     overlay.applyTo({ nodeType: 3, nodeValue: rendered, parentElement: new NodeStub('span') });
-    assert.ok(pendingMisses().includes(rendered), 'the same translated text with an inserted clock is a miss outside the guard');
+    assert.ok(!pendingMisses().some((key) => key.startsWith('Gelöscht')));
+    overlay.applyTo({ nodeType: 3, nodeValue: 'Gelöscht, sagt niemand', parentElement: new NodeStub('span') });
+    assert.ok(pendingMisses().includes('Gelöscht, sagt niemand'));
     load(en);
     assert.equal(empty.textContent, template.replace('{time}', rendered.match(/\d\d:\d\d/)[0]));
 });
@@ -1979,8 +1982,8 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     await initActivity({ mount, ws }).refresh();
     const queue = section(mount, 'queue');
     assert.equal(queue.querySelectorAll('.activity-row').length, 10, 'every occupied row stays listed');
-    assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Failed', phase: 'error',
-        label: 'Task status: Failed, Finalizing…', secondary: 'Finalizing…' });
+    assert.deepEqual(chip(rowOf(mount, 'failed-root')), { text: 'Stopped', phase: 'cancelled',
+        label: 'Task status: Stopped, Finalizing…', secondary: 'Finalizing…' });
     assert.doesNotMatch(rowOf(mount, 'failed-root').textContent, /running/, 'the outcome replaces the occupancy word');
     assert.match(rowOf(mount, 'failed-root').textContent, / · 9s/);
     assert.deepEqual(chip(rowOf(mount, 'done-root')).text + chip(rowOf(mount, 'done-root')).secondary, 'DoneFinalizing…');
@@ -1992,10 +1995,10 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
         assert.equal(chip(rowOf(mount, id)), null, id);
         assert.match(rowOf(mount, id).textContent, word);
     }
-    // A child never borrows its root's result, even while that root's census row is Failed.
+    // A child never borrows its root's result, even while that root's census row is Stopped.
     assert.equal(chip(rowOf(mount, 'child-1')), null);
     assert.match(rowOf(mount, 'child-1').textContent, /Child of the failed root[\s\S]*Working/);
-    assert.doesNotMatch(rowOf(mount, 'child-1').textContent, /Failed/);
+    assert.doesNotMatch(rowOf(mount, 'child-1').textContent, /Stopped/);
     // Census-only rows: a known answer with late work, a late Pause beside its Done, a plain turn.
     assert.deepEqual(chip(rowOf(mount, 'answered-direct')).text + '|' + chip(rowOf(mount, 'answered-direct')).secondary,
         'Done|Finalizing…');
@@ -2006,13 +2009,13 @@ test('Activity shows a row\'s own known outcome first and its unfinished finaliz
     assert.equal(chip(rowOf(mount, 'thinking-direct')), null);
     assert.equal(rowOf(mount, 'thinking-direct').querySelector('[data-i18n-skip]').textContent, 'Thinking');
     assert.match(rowOf(mount, 'thinking-direct').textContent, /· 5s/);
-    // Known outcomes keep the shared chip in the cards' tones: Done with warnings green, Stopped neutral, Failed red.
+    // Known outcomes keep the shared chip in the cards' tones: Done with warnings green, Stopped neutral, whatever ended it.
     const look = (id) => {
         const status = rowOf(mount, id).querySelector('[data-activity-phase]');
         const mark = status.firstElementChild;
         return [status.dataset.chipTone, `${mark.dataset.shape}/${mark.dataset.hue}`];
     };
-    assert.deepEqual(look('failed-root'), ['failed', 'dot/failed']);
+    assert.deepEqual(look('failed-root'), ['neutral', 'dot/neutral']);
     assert.deepEqual(look('warn-root'), ['ok', 'dot/ok']);
     assert.deepEqual(look('cancelled-root'), ['neutral', 'dot/neutral']);
     // Controls follow occupancy and the existing pause facts, never the outcome.
@@ -2125,13 +2128,13 @@ test('Activity keeps a queue row\'s own wait beside its known outcome and shows 
     // A queue wait outranks the census's merely active phase; the outcome still leads.
     assert.deepEqual(pair('sleep-root'), ['Done', 'Waiting']);
     assert.deepEqual(pair('restart-root'), ['Done', 'Paused']);
-    assert.deepEqual(pair('pending-root'), ['Failed', 'Queued']);
+    assert.deepEqual(pair('pending-root'), ['Stopped', 'Queued']);
     assert.equal(chip(rowOf(mount, 'sleep-root')).label, 'Task status: Done, Waiting');
     // Activity carries no model-call telemetry: finalization stays a generic fact.
     assert.deepEqual(pair('live-model'), ['Done', 'Finalizing…']);
     assert.doesNotMatch(section(mount, 'queue').textContent, /request|response/i);
     // The queue line names its own hold once; the chip does not repeat it.
-    assert.deepEqual(pair('held-queue'), ['Failed', 'Finalizing…']);
+    assert.deepEqual(pair('held-queue'), ['Stopped', 'Finalizing…']);
     assert.equal(rowOf(mount, 'held-queue').textContent.split(hold.label).length, 2);
     // Resume stays exactly where the queue facts put it.
     const paused = Object.fromEntries(section(mount, 'queue').querySelectorAll('[data-act="task-control"]')

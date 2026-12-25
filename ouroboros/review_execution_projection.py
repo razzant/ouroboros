@@ -352,6 +352,26 @@ def ledger_seat_for_read(seat: Dict[str, Any]) -> Dict[str, Any]:
                 "verdict_method": "", "source": "requested"}}
 
 
+def seat_marks(seat: Dict[str, Any]) -> Dict[str, bool]:
+    """What a reader of a seat's verdict is told beside it, only when true. ``read_by_light``: it answered, and the verdict is
+    the Light model's reading of the reviewer's story, not the reviewer's own form. ``author_wrote_to_it``: the work it
+    checks wrote to the reviewer while it worked (``delegate_message_store.author_wrote_to``)."""
+    marks = {"read_by_light": (seat.get("effective") or {}).get("verdict_method") == "light_model_extraction"
+             and seat.get("status") in {"responded", "partial"},
+             "author_wrote_to_it": any(isinstance(delta, dict) and delta.get("author_wrote_to_it")
+                                       for delta in seat.get("capability_delta") or [])}
+    return {mark: True for mark, holds in marks.items() if holds}
+
+
+def seat_marks_said(seats: Any) -> List[str]:
+    """One line an author reads for each mark that seats carry, from a record's rows or their projection."""
+    seats = [{**seat, **seat_marks(seat)} for seat in seats]
+    return [f"{said}: {names}." for mark, said in (
+        ("read_by_light", "Verdict read by the Light model from the reviewer's own story, kept in the review record"),
+        ("author_wrote_to_it", "The work under review wrote to this reviewer while it was checking, so its answer may not be independent of those words"),
+    ) if (names := ", ".join(str(seat.get("seat_id") or seat.get("slot_id") or "?") for seat in seats if seat.get(mark)))]
+
+
 def ledger_seat_executions(seat: Dict[str, Any]) -> List[Dict[str, str]]:
     """What actually ran for one seat, when the reviewer row's own last execution proved it
     (``review_ledger._apply_execution``); a requested route alone proves nothing, and an

@@ -601,3 +601,18 @@ test('a hidden Ultrafast is never a keyboard stop: End and arrows stop at Fast',
     s.seg('fast').emit('keydown', { key: 'ArrowRight' });
     assert.equal(s.doc.activeElement, s.seg('fast'), 'Fast is the last shown tier');
 });
+
+// Claudexor's Claude Code source submits no processing preference and says so with an empty list (#859): no tier past
+// Standard is offered on it, whatever its accounts list. Another source's empty list still says nothing (above).
+test('a source that sends no tier offers none past Standard; the same empty list from another source stays unknown', () => {
+    const claude = (id) => ({ provider_id: 'claudexor', provider: 'Claude', source_id: 'claude', id, name: id,
+        value: `claudexor::claude=${id}`, credential_profile_id: 'personal' });
+    const OPUS = route('claudexor::claude=claude-opus-5-6');
+    const catalog = (preferences) => ({ model_sources: [{ id: 'claude', label: 'Claude', credentialHarness: 'claude',
+        processingPreferences: preferences }, { id: 'codex', label: 'Codex', credentialHarness: 'codex', processingPreferences: [] }],
+        items: [claude('claude-opus-5-6'), codex('gpt-6-astra')] });
+    const index = buildModelIndex({ catalog: catalog([]) });
+    assert.deepEqual(support(index, OPUS), ['unlisted', 'listed', 'unlisted', 'unlisted'], 'Standard alone, as the engine sends it');
+    assert.deepEqual(support(index, ASTRA), ['unknown', 'listed', 'unknown', 'unknown'], 'Codex\'s empty list proves nothing');
+    assert.equal(tierSupport(buildModelIndex({ catalog: catalog(undefined) }), OPUS, 'fast'), 'unknown', 'no list read: unknown');
+});

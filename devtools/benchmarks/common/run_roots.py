@@ -147,6 +147,14 @@ def default_settings_path() -> pathlib.Path:
     return pathlib.Path(os.environ.get("OUROBOROS_SETTINGS_PATH") or _WORKSPACE_ROOT / "data" / "settings.json")
 
 
+def caller_settings_path(argument: str) -> pathlib.Path:
+    """The launcher and its child in another cwd must read the same operator profile."""
+    from ouroboros.launch_roots import bind_caller_path
+
+    path = pathlib.Path(argument) if argument else default_settings_path()
+    return bind_caller_path(path.expanduser())
+
+
 def live_repo_roots() -> list[pathlib.Path]:
     """The LIVE Ouroboros checkout(s) a benchmark must never point itself at.
 

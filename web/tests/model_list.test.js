@@ -14,6 +14,7 @@ import { SHELL_ICONS } from '../modules/page_icons.js';
 import { apiConnections } from '../modules/route_editor_primitives.js';
 import { modelSheetOutline, modelSheetRows } from './composer_controls_fixture.js';
 import { domDouble } from './dom_double.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 const route = (model, local = false) => ({ model, use_local: local });
 const item = (id, provider = 'openai', extra = {}) => ({ id, name: id, provider_id: provider,
@@ -140,6 +141,17 @@ test('without a query a room\'s list is Main to follow, the pinned models, the r
     // Without pins and recents there is no heading for them.
     assert.deepEqual(mountList().outline(), ['main *', '§ OpenAI', `${key(MAIN)} -pin`, `${key(OTHER)} -pin`,
         `${key(PINNED)} -pin`, `${key(RECENT)} -pin`]);
+});
+
+test('Main shows an unavailable source only when the latest source list proves its omission, and remains selectable', () => {
+    const main = { model: 'claudexor::claude=fixture', use_local: false };
+    for (const complete of [true, false]) {
+        const catalog = { items: [], model_sources: [], model_sources_complete: complete };
+        const list = mountList({ main, follows: false, store: storeOf({ catalog }) });
+        assert.deepEqual(list.entry('main').tags, complete ? ['Unavailable'] : []);
+        list.press('main');
+        assert.deepEqual(list.said.routes, [null]);
+    }
 });
 
 test('a room\'s composer says its one line between Main\'s row and the models; while it follows Main only that row is marked', () => {
@@ -589,4 +601,13 @@ test('a connected computer\'s source leads a work in the sheet: its models, its 
     const html = followed.grid.innerHTML;
     const main = html.slice(html.indexOf('data-row="main"'), html.indexOf('role="row"', html.indexOf('data-row="main"')));
     assert.match(main, /Follows Settings › Models · gpt-6-remote · <span class="computer-mark" data-computer="vps">[\s\S]*build-box/);
+});
+
+test('a catalog read\'s own error stands in the list as written; the list\'s own notes are asked for', () => {
+    const view = mountList({ store: storeOf({ catalog: { ...ONE_SOURCE, errors: [{ provider_id: 'extra_ca_bundle', error: 'Cannot read /Users/quill/ca.pem' }] } }) });
+    const { page, asked } = overlaid(() => view.grid.innerHTML);
+    assert.deepEqual(page.querySelectorAll('.chat-model-note').map((note) => note.textContent), ['Cannot read /Users/quill/ca.pem']);
+    view.type('nothing like it');
+    const typed = overlaid(() => mountList({ store: storeOf({ catalog: SOURCES }), main: ASTRA }).grid.innerHTML);
+    assert.deepEqual([...asked, ...typed.asked].filter((key) => /quill/i.test(key)), []);
 });

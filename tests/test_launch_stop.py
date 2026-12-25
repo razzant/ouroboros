@@ -93,14 +93,13 @@ def _quiet_other_panic_owners(monkeypatch) -> None:
     monkeypatch.setattr(audit, "stop", lambda: None)
     monkeypatch.setattr(packer, "stop", lambda: None)
     monkeypatch.setattr(storage_free, "stop", lambda: None)
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: [])
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: [])
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: [])
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: SimpleNamespace(
         panic_stop=lambda **kw: [], stop_server=lambda: None))
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **kw: SimpleNamespace(
         panic_stop=lambda *, request_only: [], stop_outcome=lambda: None))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server_control, "_persist_panic_controls", lambda _root: None)
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -716,8 +715,7 @@ def test_emergency_stop_through_its_caller_signals_every_service_before_any_tabl
     try:
         with pytest.raises(_Exited):
             server_control.execute_panic_stop(
-                consciousness=SimpleNamespace(stop=lambda: None), kill_workers_fn=lambda **_k: None,
-                data_dir=tmp_path / "data", panic_exit_code=99, log=SimpleNamespace(critical=lambda *a, **k: None))
+                consciousness=SimpleNamespace(stop=lambda: None), data_dir=tmp_path / "data", panic_exit_code=99, log=SimpleNamespace(critical=lambda *a, **k: None))
         for thread in set(threading.enumerate()) - before:
             if thread.name.startswith("panic-"):
                 thread.join(timeout=30)

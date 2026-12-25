@@ -11,7 +11,7 @@ still rejected by the unchanged ``safe_relpath`` + ``relative_to`` confinement.
 
 from __future__ import annotations
 
-from ouroboros.tool_access import normalize_root_relative
+from ouroboros.tool_access import build_resolved_resource_binding, normalize_root_relative
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 
 
@@ -81,41 +81,40 @@ def test_read_file_accepts_absolute_and_redundant(tmp_path):
     assert "hello_world" in out_red
 
 
-def test_resolve_resource_path_normalizes_like_repo_path(tmp_path):
-    """v6.35.0 security: resolve_resource_path (used by the protected-artifact
-    guards) must normalize absolute/redundant-root-prefix paths the SAME way the
-    write path (repo_path) does, so a guard resolving through it sees the same
-    target the handler touches — no desync bypass for a protected_artifacts path."""
-    from ouroboros.tool_access import resolve_resource_path
+def _target(ctx, root, path):
+    return build_resolved_resource_binding(ctx, root=root, operation="read", path=path).target_path
 
+
+def test_a_resource_binding_normalizes_like_repo_path(tmp_path):
+    """v6.35.0 security: the binding the guards and the handlers share must
+    normalize absolute/redundant-root-prefix paths the SAME way repo_path does,
+    so a guard sees the same target the handler touches — no desync bypass for a
+    protected_artifacts path."""
     base = tmp_path / "repo"
     base.mkdir()
     ctx = ToolContext(repo_dir=base, drive_root=tmp_path / "d")
     (tmp_path / "d").mkdir()
-    # redundant root-basename prefix -> real target (matches repo_path resolution)
-    assert resolve_resource_path(ctx, root="active_workspace", path="repo/secret.bin") == (base / "secret.bin").resolve()
-    # absolute-inside-root -> real target
-    assert resolve_resource_path(ctx, root="active_workspace", path=str(base / "secret.bin")) == (base / "secret.bin").resolve()
-    # plain relative unchanged
-    assert resolve_resource_path(ctx, root="active_workspace", path="sub/x.txt") == (base / "sub" / "x.txt").resolve()
+    for path, target in (
+        ("repo/secret.bin", base / "secret.bin"),  # redundant root-basename prefix -> real target
+        (str(base / "secret.bin"), base / "secret.bin"),  # absolute-inside-root -> real target
+        ("sub/x.txt", base / "sub" / "x.txt"),  # plain relative unchanged
+    ):
+        assert _target(ctx, "active_workspace", path) == ctx.repo_path(path) == target.resolve(), path
 
 
-def test_resolve_resource_path_keeps_non_repo_roots_raw(tmp_path):
-    """v6.35.0 security: resolve_resource_path must NOT strip a redundant
-    drive-basename prefix for NON-repo roots (runtime_data, ...). Their operations
-    (_data_read via _normalize_data_read_path) resolve the RAW path, so normalizing
-    only the guard side here would desync the guard from the operation."""
-    from ouroboros.tool_access import resolve_resource_path
-
+def test_a_resource_binding_keeps_non_repo_roots_raw(tmp_path):
+    """v6.35.0 security: the binding must NOT strip a redundant drive-basename prefix
+    for NON-repo roots (runtime_data, ...): the guard and the operation both read the
+    RAW path, so normalizing one of them would desync the two."""
     data = tmp_path / "data"
     system = tmp_path / "system"
     for p in (data, system):
         p.mkdir()
     ctx = ToolContext(repo_dir=system, drive_root=data)
     # runtime_data root resolves to drive_root; a redundant 'data/' is kept RAW.
-    assert resolve_resource_path(ctx, root="runtime_data", path="data/x") == (data / "data" / "x").resolve()
+    assert _target(ctx, "runtime_data", "data/x") == (data / "data" / "x").resolve()
     # repo roots still normalize (consistent with the dispatch boundary).
-    assert resolve_resource_path(ctx, root="system_repo", path=f"{system.name}/y") == (system / "y").resolve()
+    assert _target(ctx, "system_repo", f"{system.name}/y") == (system / "y").resolve()
 
 
 def test_search_code_runtime_data_redundant_prefix_cannot_reach_project_store(tmp_path):

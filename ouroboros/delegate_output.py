@@ -635,6 +635,57 @@ def _delivered_source_ranges(read_view: Dict[str, Any], original: str,
     return None if ranges is None else [[lo, hi] for lo, hi in ranges]
 
 
+def _opened_source(read_view: Any, sources: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any], pathlib.Path]]:
+    """``(key, ref, target)`` of the one of ``sources`` whose exact bytes and address the file a read opened carries,
+    else None. A comparison in memory: that the file lies where that source does is ``_source_bytes``'s to prove."""
+    named = [(key, ref) for key, ref in sources.items() if (
+        isinstance(read_view, dict) and isinstance(ref, dict) and ref.get("sha256")
+        and ref["sha256"] == read_view.get("source_revision"))]
+    if not named:
+        return None
+    target = pathlib.Path(str(read_view.get("target") or "")).resolve(strict=False)
+    return next(((key, ref, target) for key, ref in named if target.as_posix().endswith(f"/{ref.get('path')}")), None)
+
+
+def _source_bytes(ctx: Any, ref: Dict[str, Any], target: Optional[pathlib.Path]) -> bytes:
+    """One exact retained source's verified bytes: on the drive this task runs on, or where
+    ``read_retained_task_source`` proves a source of its own: the canonical store (a slept wait's result), its
+    earlier execution drive, the attempt it retries. ``target``, the file a read opened, must be that very file: an
+    equal copy elsewhere or another task's file raises ``FileNotFoundError``, as a source that is gone does."""
+    from ouroboros.artifacts import read_actor_source_bytes, task_id_for_artifacts
+    from ouroboros.source_retention import read_retained_task_source
+
+    def opened(_store: pathlib.Path, placed: pathlib.Path) -> None:
+        if target is not None and placed != target:
+            raise FileNotFoundError(f"the read opened {target}, not {placed}")
+
+    owner = task_id_for_artifacts(ctx)
+    try:
+        return read_actor_source_bytes(pathlib.Path(ctx.drive_root), owner, ref, retained=False, admit_target=opened)
+    except FileNotFoundError:
+        return read_retained_task_source(custody.custody_root(ctx), owner, ref, admit_target=opened)
+
+
+def reads_awaited_source(ctx: Any, read_view: Any) -> bool:
+    """Whether a read opened an exact source that a shortened hold view or a wake still waits to be read whole, so
+    what is delivered of it may be credited before any send. The credit's own proof decides, whatever root opened
+    the file (``credit_exact_source``): an equal copy elsewhere is no such source, and a proof that fails for any
+    other cause leaves the read one. Unrelated tool results never walk the source maps."""
+    try:
+        if not isinstance(read_view, dict) or not read_view.get("source_revision") or not read_view.get("target"):
+            return False
+        found = _opened_source(read_view, {**(getattr(ctx, "_held_dependency_sources", None) or {}),
+                                           **(getattr(ctx, "_wake_sources", None) or {})})
+        if found is None:
+            return False
+        _source_bytes(ctx, *found[1:])
+    except FileNotFoundError:
+        return False
+    except Exception:
+        log.debug("A read of %s may have opened an awaited source; it counts as one", ctx.task_id, exc_info=True)
+    return True
+
+
 def credit_exact_source(ctx: Any, row: Dict[str, Any], view: Dict[str, Any], sources: Dict[str, Any],
                         ledger: str, key: Optional[str] = None) -> Optional[Tuple[str, Dict[str, Any], str]]:
     """``(key, ref, content)`` once what was delivered of one exact retained source covers all of it, else None.
@@ -643,30 +694,19 @@ def credit_exact_source(ctx: Any, row: Dict[str, Any], view: Dict[str, Any], sou
     ``model_sleep``, a shortened or spilled wake's in ``delegate_supervision``); that consumer keeps the
     consequence and its map. ``key`` names the source a delivered view just added: a shortened ``view``'s own head
     and tail count, a summary that is no window of it counts nothing new. Otherwise ``row`` is a ``read_file``
-    whose ``read_view`` opened that very file at its exact bytes (target path and ``source_revision``), credited
+    whose ``read_view`` opened that very file at its exact bytes (``_opened_source``, ``_source_bytes``), credited
     by its actually delivered ranges, a window the delivery cut included. The same bytes under another name,
-    another file or a skipped middle credit nothing. Coverage merges in this process's reading ledger under
+    another task's file or a skipped middle credit nothing. Coverage merges in this process's reading ledger under
     ``ledger`` and rides the actor's continuation (``read_coverage``). Crediting never breaks delivery."""
-    from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path, task_id_for_artifacts
     from ouroboros.tool_result_delivery import RESULT_VIEW_BASIS, reader_text
 
     read_view = None if key else ((row.get("result_meta") or {}).get("tool_result_meta") or {}).get("read_view")
-    named = [(key, sources.get(key))] if key else [(name, ref) for name, ref in sources.items() if (
-        isinstance(read_view, dict) and isinstance(ref, dict) and ref.get("sha256")
-        and ref["sha256"] == read_view.get("source_revision"))]
-    if not named or not isinstance(named[0][1], dict):
-        return None
-    drive, owner = pathlib.Path(ctx.drive_root), task_id_for_artifacts(ctx)
     try:
-        key, ref = named[0]
-        if read_view is not None:
-            store = task_artifact_dir_path(drive, owner)
-            target = pathlib.Path(str(read_view.get("target") or "")).resolve(strict=False)
-            key, ref = next(((name, ref) for name, ref in named if store.joinpath(
-                *pathlib.PurePosixPath(str(ref.get("path"))).parts).resolve(strict=False) == target), (None, None))
-            if ref is None:
-                return None  # the same bytes under another name are not this source
-        content = reader_text(read_actor_source_bytes(drive, owner, ref).decode("utf-8"))
+        named = (key, sources.get(key), None) if key else _opened_source(read_view, sources)
+        if named is None or not isinstance(named[1], dict):
+            return None  # the same bytes under another name are not this source
+        key, ref, target = named
+        content = reader_text(_source_bytes(ctx, ref, target).decode("utf-8"))
         if read_view is not None:
             ranges = _delivered_source_ranges(read_view, str(row.get("result") or ""), view, content)
         elif not view.get("result_partial"):
@@ -742,7 +782,7 @@ def _acknowledge_inline_terminal(ctx: ToolContext, projected: Dict[str, Any]) ->
 
         root, reader = custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or "")
         entry = run(root, str(payload.get("run_id") or ""))
-        if entry is None or not entry.output_complete or not entry.output_source:
+        if entry is None or not entry.output_complete or not entry.output_source or output_consumed_by_reader(entry, reader):
             return
         if reader != entry.task_id and retry_result_status(ctx, root, entry.run_id)[0] != custody.OWNED:
             return

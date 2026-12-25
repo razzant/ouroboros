@@ -1,0 +1,290 @@
+[
+  {
+    "t": ["Main Chat (главный чат)", "Main Chat"],
+    "d": [
+      "Основная переписка с Ouroboros для разовых задач, вопросов из проектов и итоговых ответов.",
+      "Your primary ongoing chat with Ouroboros for one-off tasks, project questions and final summaries."
+    ],
+    "to": "main"
+  },
+  {
+    "t": ["Project (проект)", "Project"],
+    "d": [
+      "Отдельный чат для одной темы или задачи со своей историей, настройками и рабочей папкой.",
+      "A separate chat for one topic or large task, with its own history, settings and working folder."
+    ],
+    "to": "project"
+  },
+  {
+    "t": ["Task (задача)", "Task"],
+    "d": [
+      "Поручение в чате, которое выполняется отдельно и отображается карточкой задачи с шагами и кнопками управления.",
+      "A piece of work started from a message, tracked on a task card with steps and controls."
+    ],
+    "to": "work"
+  },
+  {
+    "t": ["Subagent (субагент)", "Subagent"],
+    "d": [
+      "Отдельная модель или сессия агента, которой Ouroboros поручает часть большой задачи.",
+      "Another model or agent session that handles part of a larger task for Ouroboros."
+    ],
+    "to": "swarm"
+  },
+  {
+    "t": ["Swarm (режим Swarm)", "Swarm"],
+    "d": [
+      "Режим, в котором Ouroboros делит большую задачу и запускает субагентов и проверяющие модели параллельно.",
+      "A subagent mode where Ouroboros splits large work and runs subagents and reviewers in parallel."
+    ],
+    "to": "swarm"
+  },
+  {
+    "t": ["Context (контекст запроса)", "Context"],
+    "d": [
+      "Настройка над полем ввода, которая задаёт объём истории переписки и памяти в каждом запросе.",
+      "Control above the message field that sets how much chat history and memory goes into each request."
+    ],
+    "to": "composer"
+  },
+  {
+    "t": ["Effort (глубина размышлений)", "Effort"],
+    "d": [
+      "Настройка над полем ввода: задаёт, как долго думает модель и какие ограничения действуют для субагентов.",
+      "Control above the message field that sets how long the model thinks and sets bounds for subagents."
+    ],
+    "to": "composer"
+  },
+  {
+    "t": ["Circle (круг)", "Circle"],
+    "d": [
+      "Группа внешних чатов или почтовых ящиков с общими правилами для всех мест внутри.",
+      "A group of external chats or inboxes whose shared rules apply to every place inside."
+    ],
+    "to": "circles"
+  },
+  {
+    "t": ["Place (место)", "Place"],
+    "d": [
+      "Подключённый внешний чат, почтовый ящик или репозиторий, где Ouroboros слушает события и может отвечать.",
+      "A connected external chat, inbox or repository where Ouroboros listens and can reply."
+    ],
+    "to": "circles"
+  },
+  {
+    "t": ["Active / Silent / Paused (режимы места)", "Active / Silent / Paused"],
+    "d": [
+      "Три режима места: отвечает и действует, только слушает или временно не просыпается.",
+      "Three modes for a place: replies and acts, listens without sending anything or stays paused."
+    ],
+    "to": "circles"
+  },
+  {
+    "t": ["Skill (навык)", "Skill"],
+    "d": [
+      "Дополнение с инструкцией, скриптом или программой, которое даёт Ouroboros новые возможности.",
+      "An instruction, script or add-on that gives Ouroboros new tools and integrations."
+    ],
+    "to": "skills"
+  },
+  {
+    "t": ["Extensions (расширения)", "Extensions"],
+    "d": [
+      "Страница в `Settings` для управления навыками, каталогом, источниками и внешними инструментами.",
+      "The `Settings` page for managing skills, the skill catalog, sources and external tools."
+    ],
+    "to": "skills"
+  },
+  {
+    "t": ["MCP server (MCP-сервер)", "MCP server"],
+    "d": [
+      "Внешний сервис с инструментами для Ouroboros, который подключается по сети или локально.",
+      "An external tool service connected to Ouroboros over the network or locally."
+    ],
+    "to": "mcp"
+  },
+  {
+    "t": ["Widget (виджет)", "Widget"],
+    "d": [
+      "Карточка с данными из чата или интерфейс навыка, закреплённые на странице `Widgets`.",
+      "A chart or table card pinned from chat, or a skill interface kept on the `Widgets` page."
+    ],
+    "to": "widgets"
+  },
+  {
+    "t": ["Consciousness (фоновая работа)", "Consciousness"],
+    "d": [
+      "Режим, в котором Ouroboros сам просыпается между вашими сообщениями и отвечает в подключённых местах.",
+      "Background work where Ouroboros wakes on its own between your messages and replies in places."
+    ],
+    "to": "consciousness"
+  },
+  {
+    "t": ["Evolution (изменение собственного кода)", "Evolution"],
+    "d": [
+      "Режим, в котором Ouroboros улучшает свой код через отдельные ветки Git, тесты и проверки.",
+      "Mode where Ouroboros improves its own code through separate Git branches, tests and reviews."
+    ],
+    "to": "evolution"
+  },
+  {
+    "t": ["Access (уровень доступа)", "Access"],
+    "d": [
+      "Уровень прав (`Light`, `Advanced`, `Pro`, `Cyber Pro`), который определяет, может ли Ouroboros менять свой код.",
+      "Permission tier (`Light`, `Advanced`, `Pro`, `Cyber Pro`) that sets whether Ouroboros may edit its code."
+    ],
+    "to": "access"
+  },
+  {
+    "t": ["Safety Supervisor (проверка действий)", "Safety Supervisor"],
+    "d": [
+      "Проверка до запуска: отдельная модель проверяет исходящие сообщения, публикации и выбранные команды.",
+      "A check before the action runs: a separate model reads outgoing messages, posts and selected commands."
+    ],
+    "to": "access"
+  },
+  {
+    "t": ["Your rules (ваши правила)", "Your rules"],
+    "d": [
+      "Постоянные запреты и правила, которые вы задаёте обычным текстом в `Settings` → `Your rules`.",
+      "Standing rules you write in plain words under `Settings` → `Your rules` for Ouroboros to follow."
+    ],
+    "to": "access"
+  },
+  {
+    "t": ["Budget (лимит расходов)", "Budget"],
+    "d": [
+      "Потолок расходов по API-ключам: общий, на одну задачу и на фоновую работу за 24 часа.",
+      "A spending ceiling on paid API-key calls: in total, per task and for background work per 24 hours."
+    ],
+    "to": "costs"
+  },
+  {
+    "t": ["Wrap up (завершить аккуратно)", "Wrap up"],
+    "d": [
+      "Команда в меню `Stop…`: задача подводит итог, сохраняет сделанное и останавливается.",
+      "A command in the `Stop…` menu: the task sums up, keeps what is done and stops."
+    ],
+    "to": "stop"
+  },
+  {
+    "t": ["Pause (пауза задачи)", "Pause"],
+    "d": [
+      "Приостановка всей задачи вместе с её субагентами до нажатия `Resume`.",
+      "Pauses a running task and its subagents until you click `Resume`."
+    ],
+    "to": "stop"
+  },
+  {
+    "t": ["Panic (экстренная остановка)", "Panic"],
+    "d": [
+      "Экстренная остановка без подтверждения: мгновенно останавливает все задачи, запущенные процессы и фоновую работу.",
+      "Immediate emergency halt with no confirmation: stops all tasks, processes and background work."
+    ],
+    "to": "stop"
+  },
+  {
+    "t": ["Restart (перезапуск)", "Restart"],
+    "d": [
+      "Перезапуск программы с сохранением задач. Нужен после смены уровня доступа или обновления.",
+      "Restarts the program and keeps your tasks. Needed after an access level change or an update."
+    ],
+    "to": "stop"
+  },
+  {
+    "t": ["Talk (голосовой звонок)", "Talk"],
+    "d": [
+      "Кнопка запуска живого голосового звонка, которая появляется в пустом поле ввода.",
+      "Button that starts a live voice call whenever the message box is empty."
+    ],
+    "to": "voice"
+  },
+  {
+    "t": ["Mini App (мини-приложение)", "Mini App"],
+    "d": [
+      "Полный интерфейс Ouroboros с проектами, расходами и настройками внутри приложения Telegram.",
+      "The full Ouroboros interface with projects, costs and settings running inside Telegram."
+    ],
+    "to": "phone"
+  },
+  {
+    "t": ["Memory (память)", "Memory"],
+    "d": [
+      "Долговременные заметки о вас, знания и прошлые беседы, которые сохраняются между чатами.",
+      "Persistent notes on you, knowledge and past chats that Ouroboros keeps across sessions."
+    ],
+    "to": "memory"
+  },
+  {
+    "t": ["Reviewer (проверяющая модель)", "Reviewer"],
+    "d": [
+      "Роль модели в настройках, которая проверяет итоги задач, навыки и правки кода.",
+      "An agent role in settings that inspects task results, skills and code changes."
+    ],
+    "to": "swarm"
+  },
+  {
+    "t": ["API key (API-ключ)", "API key"],
+    "d": [
+      "Секретный код с сайта провайдера для платного доступа к языковым моделям напрямую.",
+      "A secret code from a provider’s website for direct pay-per-use access to models."
+    ],
+    "to": "models"
+  },
+  {
+    "t": ["Quota (квота)", "Quota"],
+    "d": [
+      "Объём работы модели, который разрешает ваша подписка за час, день или неделю.",
+      "The amount of model work your subscription allows per time window before resetting."
+    ],
+    "to": "models"
+  },
+  {
+    "t": ["Token (токен)", "Token"],
+    "d": [
+      "Мера объёма текста для модели (примерно слово) или секретный пароль бота и сервиса.",
+      "A unit of text a model counts (roughly a word) or a secret password for a bot or service."
+    ],
+    "to": "composer"
+  },
+  {
+    "t": ["Git repository (репозиторий Git)", "Git repository"],
+    "d": [
+      "Папка с проектом, где хранится вся история изменений файлов по версиям и веткам.",
+      "A project folder that stores the full history of file changes across versions and branches."
+    ],
+    "to": "project"
+  },
+  {
+    "t": ["Provider (провайдер)", "Provider"],
+    "d": [
+      "Компания или сервис (OpenAI, OpenRouter и другие), дающие доступ к моделям.",
+      "A company or service (such as OpenAI or OpenRouter) that runs and bills for models."
+    ],
+    "to": "models"
+  },
+  {
+    "t": ["Host computer (компьютер с Ouroboros)", "Host computer"],
+    "d": [
+      "Компьютер или сервер, на котором запущен Ouroboros и хранятся его файлы.",
+      "The computer or server where Ouroboros runs and keeps its files."
+    ],
+    "to": "remote"
+  },
+  {
+    "t": ["Chat command (команда чата)", "Chat command"],
+    "d": [
+      "Команда в поле ввода, которая начинается с косой черты, например `/status` или `/panic`.",
+      "A command typed in the message field that starts with a slash, such as `/status` or `/panic`."
+    ],
+    "to": "messages"
+  },
+  {
+    "t": ["Council (совет моделей)", "Council"],
+    "d": [
+      "Встроенный навык: Ouroboros спрашивает несколько моделей и собирает для вас варианты решения.",
+      "A built-in skill: Ouroboros asks several models and brings you the options."
+    ],
+    "to": "swarm"
+  }
+]

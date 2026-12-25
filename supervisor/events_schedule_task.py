@@ -4,7 +4,7 @@ One owner for the facts the dispatch parent's schedule handler needs: the
 chat-target gate, the depth and worker-pool gates, the active-child cap, the
 composed queue payload, and every refusal path including worktree cleanup for
 a rejected subagent. An acting child's workspace preparation runs these same
-gates on the preparation FIFO (``supervisor/workspace_preparation.py``).
+gates on a preparation lane (``supervisor/workspace_preparation.py``).
 """
 
 from __future__ import annotations
@@ -246,7 +246,7 @@ def _remove_refused_child_drive(ctx: Any, tid: str) -> None:
 def _gate_view(ctx: Any, preparation: Any) -> Any:
     """The live maps on the event loop; off it, one copy taken under Q.
 
-    A preparation runs this owner on its FIFO thread while the loop and HTTP
+    A preparation runs this owner on its lane's thread while the loop and HTTP
     handlers mutate PENDING/RUNNING, so its gate reads never iterate the live
     maps; the final enqueue still revalidates under the same lock.
     """

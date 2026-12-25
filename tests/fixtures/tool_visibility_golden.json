@@ -4916,14 +4916,10 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
-"fold_read",
 "rationale",
-"silent",
-"summary",
 "swarm_comparison"
 ]
 },
@@ -5102,14 +5098,10 @@
 "narrowed_against_main": {
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
-"fold_read",
 "rationale",
-"silent",
-"summary",
 "swarm_comparison"
 ]
 }
@@ -5607,14 +5599,10 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
-"fold_read",
 "rationale",
-"silent",
-"summary",
 "swarm_comparison"
 ]
 },
@@ -6107,14 +6095,10 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
-"fold_read",
 "rationale",
-"silent",
-"summary",
 "swarm_comparison"
 ]
 },
@@ -6291,14 +6275,10 @@
 },
 "finish_task": {
 "params": [
-"acceptance_subject",
 "action",
 "answer",
 "answer_sha256",
-"fold_read",
 "rationale",
-"silent",
-"summary",
 "swarm_comparison"
 ]
 },

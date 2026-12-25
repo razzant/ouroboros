@@ -193,8 +193,8 @@ def test_explicit_lead_and_reviewer_do_not_move_on_main_edit_but_wake_on_connect
                 holder["result"] = w.wait(
                     _StubLLM(),
                     ConnectionUnavailable("openrouter@work", "disabled"),
-                    {"model": "openrouter@work::anthropic/claude-opus-5.5", "model_role": r, "use_local": False},
-                    caller_cancel=c,
+                    {"model": "openrouter@work::anthropic/claude-opus-5.5", "model_role": r, "use_local": False,
+                     "model_poll_control": lambda: "cancelled" if c.is_set() else None},
                 )
             except model_wait.ModelWaitInterrupted as exc:
                 holder["interrupted"] = exc.reason

@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { composerMarkup, createPlusMenu, NEW_WORK_CHANGED, SETTINGS_NOT_SAVED } from '../modules/composer.js';
-import { applyPayload } from '../modules/i18n.js';
+import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey, toastMessages } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
+import { ENGLISH, RUSSIAN, speak } from './helpers/overlay_page.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const SUFFIXES = ['input-area', 'attachment-preview', 'model-mode', 'subagents-mode', 'context-mode', 'plus', 'file-input',
@@ -530,6 +531,10 @@ const WORK_CARD = { address: 'task:work-a', chat_id: 7, role: 'assistant', kind:
     snippet: 'reading', ts: '2026-01-02T03:04:05+00:00', task_id: 'work-a' };
 const PLAIN_ROW = { address: 'row:7@2026-01-02T03:00:00+00:00#bbbbbbbbbbbb', chat_id: 7, role: 'user', kind: 'message',
     author_label: 'You', snippet: 'my earlier words', ts: '2026-01-02T03:00:00+00:00', task_id: '' };
+// A letter's part (`peer_letter_card.js` `letterRef`): its `task_id` is the work that wrote the letter, ended or not.
+const LETTER_PART = { address: 'letter:letter:row:7@2026-01-02T03:05:00+00:00#cccccccccccc', chat_id: 7, role: 'assistant',
+    kind: 'peer_letter', row_address: 'row:7@2026-01-02T03:05:00+00:00#cccccccccccc', letter_part: 'letter',
+    letter_id: 'letter-a', author_label: 'Ouroboros', snippet: 'count the chairs', ts: '2026-01-02T03:05:00+00:00', task_id: 'turn-a' };
 
 test('a Reply to a work\'s card is its work\'s like a Reply to a row inside it', async () => {
     const r = modelRoom({ staged: WORK_CARD });
@@ -628,6 +633,66 @@ test('a Reply to an ordinary bubble names the choice and is the host\'s to place
             [['do this instead', PLAIN_ROW.address, 'token-sol']]);
         assert.deepEqual([changed.input.value, changed.toasts()], ['', []], 'nothing held it back on the page');
     } finally { changed.close(); }
+});
+
+test('a Reply to a letter\'s part names the choice: the work that wrote it is not the one that must take it', async () => {
+    const r = modelRoom({ staged: LETTER_PART });
+    try {
+        await r.pick(SOL);
+        r.saved(0, SOL, 'token-sol');
+        await tick(); await tick();
+        assert.deepEqual([r.send.textContent, r.input.placeholder], ['Send', 'Reply or new task...']);
+        r.press('and the south hall?');
+        await tick();
+        assert.deepEqual(r.frames.map((frame) => [frame.content, frame.reply_to, frame.new_work]),
+            [['and the south hall?', { row_address: LETTER_PART.row_address, letter_part: 'letter' }, 'token-sol']]);
+        // A running work took it as its Reply: the pick still waits for a message of its own.
+        r.echo(1);
+        assert.deepEqual([r.send.textContent, r.input.placeholder], ['New task', 'New task...']);
+    } finally { r.close(); }
+});
+
+test('a path is words: it names the choice alone, replying to a letter\'s part and quoting a plain bubble', async () => {
+    const path = '/tmp/report.txt', wire = { row_address: LETTER_PART.row_address, letter_part: 'letter' };
+    for (const [staged, reply_to, token, face, after] of [
+        [null, undefined, 'token-sol', ['New task', 'New task...'], ['Send', 'Message Ouroboros...']],
+        [LETTER_PART, wire, 'token-sol', ['Send', 'Reply or new task...'], ['Send', 'Message Ouroboros...']],
+        [PLAIN_ROW, PLAIN_ROW.address, 'token-sol', ['Send', 'Reply or new task...'], ['Send', 'Message Ouroboros...']],
+    ]) {
+        const r = modelRoom({ staged });
+        try {
+            await r.pick(SOL);
+            r.saved(0, SOL, 'token-sol');
+            await tick(); await tick();
+            const said = () => [r.send.textContent, r.input.placeholder];
+            r.type(path);
+            assert.deepEqual(said(), face);
+            r.press(path);
+            await tick();
+            assert.deepEqual(r.frames.map((frame) => [frame.content, frame.reply_to, frame.new_work]), [[path, reply_to, token]]);
+            assert.deepEqual(said(), after, 'the pick went with the message that named it, and otherwise still waits');
+        } finally { r.close(); }
+    }
+});
+
+test('a command refused before saving a letter Reply leaves the model pick for the next message', async () => {
+    const r = modelRoom({ staged: LETTER_PART });
+    try {
+        await r.pick(SOL);
+        r.saved(0, SOL, 'token-sol');
+        await tick(); await tick();
+        r.press('/status');
+        await tick();
+        assert.deepEqual([r.frames[0].new_work, r.send.textContent], [undefined, 'New task'], 'a command names no pick');
+        r.fire('chat', { type: 'chat', role: 'system', system_type: 'initialization_notice',
+            chat_id: 7, client_message_id: 'cm-1', reason_code: 'peer_letter_reply_command',
+            content: 'Commands cannot reply to a letter part. Clear the quote to send the command.' });
+        await tick();  // The mock transport returns the id in its receipt, separately from the sent frame.
+        assert.deepEqual(r.actions(1), ['Send again', 'Send as new', 'Discard']);
+        r.press('Make the report.');
+        await tick();
+        assert.equal(r.frames[1].new_work, 'token-sol');
+    } finally { r.close(); }
 });
 
 test('refused because the model changed elsewhere, the words return to the field and the next Send is an ordinary one', async () => {
@@ -1033,4 +1098,39 @@ test('storage refusal leaves the new words in the field and does not replace the
         instance = mount(env, PROJECT);
         assert.equal(instance.composer.getDraft(), 'kept');
     } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('a refused upload is said around the server\'s own words, which the translator is never asked for; the page\'s own reason translates', async (t) => {
+    let refusal = async () => ({ ok: false, status: 413, json: async () => ({ error: 'quill plan.pdf is too large' }) });
+    const fallback = fetchStub();
+    const env = installDom(async (url) => (String(url) === '/api/chat/upload' ? refusal() : fallback(url)));
+    setMissTransport(() => Promise.resolve(null));
+    speak({ ...RUSSIAN, entries: { 'Upload error: {reason}': { text: 'Файл не отправлен: {reason}' }, 'The line dropped.': { text: 'Связь прервалась.' } } });
+    t.after(() => speak(ENGLISH));
+    const instance = mount(env, { ...PROJECT, transport: { ws: { readyState: WebSocket.OPEN }, send: () => ({ status: 'sent' }) } });
+    try {
+        const file = node(instance, 'pchat-p7-file-input'), line = node(instance, 'pchat-p7-send-failure');
+        file.files = [new File(['note'], 'quill plan.pdf', { type: 'application/pdf' })];
+        for (const fn of file.listeners.get('change')) fn({ target: file });
+        const send = async () => { node(instance, 'pchat-p7-send').click(); await tick(); await tick(); };
+        await send();
+        assert.equal(line.textContent, 'Файл не отправлен: quill plan.pdf is too large');
+        refusal = async () => { throw new Error('The line dropped.'); };
+        await send();
+        assert.equal(line.textContent, 'Файл не отправлен: Связь прервалась.');
+        assert.deepEqual(pendingMisses().filter((said) => /quill/i.test(said)), []);
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('in "+" a skill\'s name over its items and a chip\'s description are left as written; what the items do translates', () => {
+    const f = plusFixture();
+    try {
+        f.menu.setSections([{ key: 'skill:quill', label: 'Settings', items: [{ key: 'chip:quill:mail', label: 'Mail 3', title: 'Letter from Quill' },
+            { key: 'quill:note', label: 'Make a note', title: 'Writes it down' }] }, { key: 'host', label: 'Add to composer', items: [{ key: 'make-button', label: 'Make a button…' }] }]);
+        f.button.click();
+        const [skill, host] = f.sheet().querySelectorAll('[role="group"]'), named = (node) => node.hasAttribute('data-i18n-skip-attrs');
+        assert.deepEqual([named(skill), skill.children[0].hasAttribute('data-i18n-authored'), named(host), host.children[0].hasAttribute('data-i18n-authored')],
+            [true, true, false, false]);
+        assert.deepEqual(f.items().map(named), [false, true, false, false], 'only the chip is described by its skill\'s answer');
+    } finally { f.close(); }
 });

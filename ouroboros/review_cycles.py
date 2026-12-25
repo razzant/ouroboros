@@ -18,7 +18,8 @@ never sent again):
 
 * plan asks are OUTSIDE this cap (owner batch 2, Q3=A): the planning organ
   (``tools/plan_ask``) dispatches an ask whenever the mind asks, and only its
-  budget gate and deadline bound it; nothing here counts plan asks;
+  budget gate and deadline bound it; nothing here counts plan asks. The system
+  review (``/review``) is outside it as well: it leaves before any allowance is read;
 * result review (``review_change(subject="result")``) — paid result waves per
   ROOT task, counted apart from the task's code-review waves (its own
   ``tool_name`` on the attempt rows), so code reviews never spend it; the same

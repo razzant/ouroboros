@@ -1,5 +1,4 @@
 """Response maxima reach planning and native/API consumers."""
-import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -146,23 +145,23 @@ def test_a_real_reviewer_send_and_the_forced_candidate_share_the_physical_ceilin
 
 
 @pytest.mark.parametrize("role", ["main", "reviewer:triad_1", "consciousness"])
-def test_async_initial_continuation_and_rebinding_use_route_cap_before_capture(transport, monkeypatch, role):
+def test_initial_continuation_and_rebinding_use_route_cap_before_capture(transport, monkeypatch, role):
     root, client, sent = transport
     model = "openai-compatible::new-model"
     monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://one.invalid/v1")
     target = client._resolve_remote_target(model)
     record_response_ack(root, provider=target["provider"], model=model, base_url=target["base_url"], max_output_tokens=4096)
     messages = [{"role": "user", "content": "initial"}]
-    async def send():
-        message, _ = await client.chat_async(messages, model, max_tokens=65536, model_role=role)
-        assert ua.last_physical_attempt_capture().max_completion_tokens == 4096
+    def send():
+        message, _ = client.chat(messages=messages, model=model, max_tokens=65536, model_role=role)
+        assert ua.last_physical_attempt_capture().max_completion_tokens == sent[-1]["max_tokens"]
         return message
     for index in range(2):
-        message = asyncio.run(send())
+        message = send()
         assert sent[-1]["max_tokens"] == 4096
         messages.extend([message, {"role": "user", "content": "continue"}])
     monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "https://two.invalid/v1")
-    asyncio.run(client.chat_async(messages, model, max_tokens=65536, model_role=role))
+    send()
     assert sent[-1]["max_tokens"] == 65536
 
 

@@ -7,6 +7,7 @@ test_launcher_sync.py / test_packaged_runtime_and_lifecycle.py which import
 ``monkeypatch`` so the tests are parallel-safe and leave no residue.
 """
 
+import itertools
 import json
 from pathlib import Path
 import shlex
@@ -14,6 +15,8 @@ import sys
 import types
 
 import pytest
+
+from tests._fake_webview import _install_fake_webview
 
 
 @pytest.fixture
@@ -37,10 +40,87 @@ def external_launcher(monkeypatch, tmp_path):
 def test_external_ui_reopen_attaches_without_browser(external_launcher, monkeypatch):
     launcher = external_launcher
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
-    monkeypatch.setattr(launcher, "_read_port_file", lambda: 9876)
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: 9876)
     monkeypatch.setattr(launcher, "_wait_for_server", lambda *args, **kwargs: True)
     launcher.main(["--no-ui"])
     assert launcher._headless
+
+
+@pytest.mark.parametrize("ends", [2, 20, 0])
+def test_a_start_beside_a_launcher_that_a_stop_is_ending_goes_on_once_it_has_ended(external_launcher, monkeypatch, ends, capsys):
+    """That launcher keeps the lock until its stop is over, up to a dozen seconds. A Start pressed meanwhile is the owner's
+    newer word: it asks for the lock about every second, and only beside one that lives on does it say so and leave."""
+    launcher, tries, clock = external_launcher, [], itertools.count(0, 4)
+
+    class ReachedBootstrap(Exception):
+        pass
+
+    def bootstrap():
+        raise ReachedBootstrap()
+
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or len(tries) == ends)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_kw: False)
+    monkeypatch.setattr("ouroboros.launcher_readiness.time", types.SimpleNamespace(time=lambda: next(clock), sleep=lambda _seconds: None))
+    monkeypatch.setattr(launcher, "check_git", lambda: True)
+    monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
+    if ends:
+        with pytest.raises(ReachedBootstrap):
+            launcher.main(["--no-ui"])
+    else:
+        launcher.main(["--no-ui"])
+    assert len(tries) == (ends or 21) and ("already running" in capsys.readouterr().err) is (not ends)
+
+
+@pytest.mark.parametrize("took,asks", [(1.2, 2), (1.0, 2), (0.2, 1)])
+def test_a_late_answer_beside_a_launcher_that_a_stop_is_ending_does_not_end_a_new_start(external_launcher, monkeypatch, took, asks, capsys):
+    """Its server can still answer while the last requests drain. An answer after the second asks for the lock again;
+    a prompt one is a launcher that lives on."""
+    launcher, tries, now = external_launcher, [], [0.0]
+
+    class ReachedBootstrap(Exception):
+        pass
+
+    def bootstrap():
+        raise ReachedBootstrap()
+
+    def passes(seconds):
+        now[0] += seconds
+        return True
+
+    clock = types.SimpleNamespace(time=lambda: now[0], sleep=passes)
+    monkeypatch.setattr(launcher, "time", clock)
+    monkeypatch.setattr("ouroboros.launcher_readiness.time", clock)
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: tries.append(1) or len(tries) == 2)
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: 9876)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda *_a, **_kw: passes(took))
+    monkeypatch.setattr(launcher, "check_git", lambda: True)
+    monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
+    if asks == 2:
+        with pytest.raises(ReachedBootstrap):
+            launcher.main(["--no-ui"])
+    else:
+        launcher.main(["--no-ui"])
+    assert len(tries) == asks and ("already running at" in capsys.readouterr().err) is (asks == 1)
+
+
+@pytest.mark.parametrize("presentation,watches", [("android_app", True), ("web", False), ("", False)])
+def test_a_saved_stop_is_watched_for_on_android_alone(external_launcher, monkeypatch, presentation, watches):
+    """By every launcher there: one that an update re-executed keeps an environment naming no Stop its Start answered."""
+    launcher, armed = external_launcher, []
+
+    class ReachedBootstrap(Exception):
+        pass
+
+    def bootstrap():
+        raise ReachedBootstrap()
+
+    monkeypatch.setenv("OUROBOROS_PRESENTATION", presentation)
+    monkeypatch.setattr(launcher, "watch_saved_panic", lambda *args: armed.append(args))
+    monkeypatch.setattr(launcher, "check_git", lambda: True)
+    monkeypatch.setattr(launcher, "bootstrap_repo", bootstrap)
+    with pytest.raises(ReachedBootstrap):
+        launcher.main(["--no-ui"])
+    assert bool(armed) is watches
 
 
 @pytest.mark.parametrize("intent,marker,launches", [
@@ -150,36 +230,6 @@ class _FakeEvent:
         assert timeout is not None, "keep-alive wait() must carry a timeout"
         self.waits.append(timeout)
         return self._set
-
-
-def _install_fake_webview(monkeypatch, *, init_raises,
-                          backend_module="webview.platforms.gtk",
-                          renderer="webkit2"):
-    """Install a fake ``webview`` + ``webview.guilib`` into sys.modules.
-
-    The real ``guilib.initialize()`` RETURNS the chosen backend MODULE — the
-    module's ``__name__`` identifies the toolkit (webview.platforms.gtk),
-    while ``renderer`` names the web ENGINE and is version-drifting (round
-    c11: pinned 5.4 says 'gtkwebkit2', other versions say 'webkit2'), so the
-    probe keys on module identity and the fake models the representative
-    engine-only renderer value."""
-    fake_webview = types.ModuleType("webview")
-    fake_guilib = types.ModuleType("webview.guilib")
-    fake_backend = types.ModuleType(backend_module)
-    fake_backend.renderer = renderer
-    calls = []
-
-    def initialize(*args, **kwargs):
-        calls.append((args, kwargs))
-        if init_raises is not None:
-            raise init_raises
-        return fake_backend
-
-    fake_guilib.initialize = initialize
-    fake_webview.guilib = fake_guilib
-    monkeypatch.setitem(sys.modules, "webview", fake_webview)
-    monkeypatch.setitem(sys.modules, "webview.guilib", fake_guilib)
-    return calls
 
 
 def _stub_headless_teardown(monkeypatch, launcher, order):
@@ -492,8 +542,6 @@ def test_headless_teardown_sweeps_no_port_and_names_the_published_one():
     for section_start, reason in ((abort_at, "startup_abort"), (fail_at, "startup_failure")):
         assert f'_startup_teardown("{reason}"' in src[section_start:section_start + 700]
     assert "_cleanup_recorded_server_process(reason)" in inspect.getsource(launcher._startup_teardown)
-    assert "kill_process_on_port(" not in inspect.getsource(launcher._kill_orphaned_children).split(
-        "for companion_port")[0], "only the disclosed companion ports remain"
 
 
 def test_headless_signal_handler_only_sets_event(monkeypatch):
@@ -537,7 +585,7 @@ def test_headless_first_run_onboarding_opens_no_window(monkeypatch, capsys):
     assert "browser" in capsys.readouterr().out
 
 
-def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch):
+def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch, tmp_path):
     from ouroboros import launcher_onboarding
 
     monkeypatch.setitem(sys.modules, "webview", None)
@@ -554,6 +602,14 @@ def test_first_run_preparation_reports_whether_onboarding_is_due(monkeypatch):
 
     monkeypatch.setattr(launcher_onboarding, "has_startup_ready_provider", lambda settings: False)
     assert launcher_onboarding.prepare_first_run_settings()[1] is True
+
+    # Set up long ago, only not read now: "set up Ouroboros" would say that everything is gone, and could not be saved.
+    from ouroboros import config
+
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text('{"TOTAL_BUDGET": 5,', encoding="utf-8")
+    monkeypatch.setattr(launcher_onboarding, "load_settings", config.load_settings)
+    assert launcher_onboarding.prepare_first_run_settings()[1] is False
 
 
 # ---------------------------------------------------------------------------
@@ -625,8 +681,8 @@ def test_headless_already_running_opens_browser_at_existing_url(monkeypatch, cap
     monkeypatch.setattr(launcher, "_detect_headless", lambda: None)
     monkeypatch.setattr(launcher, "_headless", True)
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
-    monkeypatch.setattr(launcher, "_read_port_file", lambda: 8123)
-    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, timeout=1.0: True)
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: 8123)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, **kw: True)
     monkeypatch.setattr(
         launcher,
         "_open_browser_detached",
@@ -664,9 +720,9 @@ def test_headless_already_running_rereads_stale_port_file(monkeypatch):
     monkeypatch.setattr(launcher, "_detect_headless", lambda: None)
     monkeypatch.setattr(launcher, "_headless", True)
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
-    monkeypatch.setattr(launcher, "_read_port_file", lambda: next(ports))
+    monkeypatch.setattr(launcher, "_read_port_file", lambda default=None: next(ports))
     monkeypatch.setattr(
-        launcher, "_wait_for_server", lambda port, timeout=1.0: health[port]
+        launcher, "_wait_for_server", lambda port, **kw: health[port]
     )
     monkeypatch.setattr(launcher.time, "sleep", lambda s: None)
     monkeypatch.setattr(
@@ -700,7 +756,7 @@ def test_kill_orphaned_children_records_the_real_reason(monkeypatch, tmp_path):
     import launcher
 
     seen = []
-    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", seen.append)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process", lambda reason, bounded: seen.append(reason))
     monkeypatch.setattr(launcher, "DATA_DIR", tmp_path)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
 

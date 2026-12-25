@@ -3,8 +3,10 @@
 Sealing closes the root's admission — no new subtask under it, and an owner message
 that arrived between "decided" and "delivered" is caught by generation instead of
 being answered by an earlier decision (#406). The supervisor owns the record under
-its queue lock; this module is the worker's client: begin, inspect, end, and the
-release when an owner follow-up reopens a sealed root.
+its queue lock; this module is the worker's side: its requests (begin, inspect, end),
+the release when an owner follow-up reopens a sealed root, and the decision they serve,
+whether an author stop may be delivered (``seal_author_stop``). It works on the task's
+own context and trace; holding the answer back is the caller's act.
 
 The mechanism was born as the task-acceptance fence. Its persisted names stay as
 they were stored — ``acceptance_fences`` in the queue snapshot, the
@@ -21,14 +23,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict
 
+from ouroboros.conversation_lease import follow_loop_admission
+from ouroboros.task_carrier import execution_kind
+
 log = logging.getLogger("ouroboros.loop")
-
-
-def _loop():
-    """The parent loop module, read at call time (tests rebind members there)."""
-    from ouroboros import loop
-
-    return loop
 
 
 @dataclass(frozen=True)
@@ -146,7 +144,7 @@ def _end_task_acceptance_fence(ctx: Any, *, outcome: str, admission_locked: bool
 
         def owner_mail_pending() -> bool:
             return _owner_signal_pending(
-                getattr(ctx, "_acceptance_observation_incoming", None), getattr(ctx, "drive_root", None),
+                getattr(ctx, "_loop_incoming_messages", None), getattr(ctx, "drive_root", None),
                 str(getattr(ctx, "task_id", "") or ""), getattr(ctx, "_loop_mailbox_seen_ids", None),
                 getattr(ctx, "task_attempt", None) or 1, owner_authority_only=True,
             )
@@ -190,42 +188,78 @@ def _end_task_acceptance_fence(ctx: Any, *, outcome: str, admission_locked: bool
 def _release_for_owner_followup(ctx: Any, llm_trace: Dict[str, Any], *, admission_locked: bool = False) -> FenceOutcome:
     """Reopen a sealed root for Main to consume new owner input; the selected completion is void."""
     llm_trace.pop("task_completion", None)
-    released = _loop()._end_task_acceptance_fence(ctx, outcome="revision", admission_locked=admission_locked)
+    released = _end_task_acceptance_fence(ctx, outcome="revision", admission_locked=admission_locked)
     ctx._task_acceptance_fence_generation_mismatch = False
     return released
 
 
+def acknowledge_shown_words(ctx: Any, observation: Any) -> None:
+    """An answer accepted now has read my human's words up to the version its own request carried: ``observation``, frozen
+    before that request was sent (``loop_delivery.completion_observation``). The corpus as it stands at acceptance could
+    count words no request has carried yet. The host knows this; the model is never asked to repeat it. The kept answer
+    takes the mark too, for when it is the one chosen again; an answer that replaces it takes its own."""
+    shown = observation.get("owner_source_sha256") if isinstance(observation, dict) else ""
+    if shown:
+        ctx._acceptance_ack_source_sha256 = str(shown)
+        if (kept := getattr(ctx, "_delivery_candidate", None)) is not None:
+            kept.owner_source_sha256, kept.overtaken = str(shown), False
+
+
 def _owner_generation_changed(ctx: Any) -> bool:
-    """Whether the owner wrote since the retained answer's source: direct and queue-owned
-    generations, read without closing the seal."""
-    from ouroboros.loop_messages import owner_source_sha256, queue_inspection_unknown
+    """Whether my human's words moved since the version the retained answer has read. Words still unread are the drains'
+    and the seal's to find: the queue's fence is open only inside one ``seal_author_stop``."""
+    from ouroboros.loop_messages import owner_source_sha256
 
     known_source = (getattr(ctx, "_acceptance_ack_source_sha256", "")
                     or getattr(getattr(ctx, "_delivery_candidate", None), "owner_source_sha256", ""))
-    if known_source and known_source != owner_source_sha256(ctx):
-        return True
-    expected_owner = getattr(ctx, "_task_acceptance_owner_generation", None)
-    admission_agent = getattr(ctx, "owner_message_admission_agent", None)
-    if (
-        expected_owner is not None
-        and admission_agent is not None
-        and int(getattr(admission_agent, "_owner_message_generation", 0) or 0)
-        != int(expected_owner)
-    ):
-        return True
-    expected_queue = getattr(ctx, "_task_acceptance_fence_generation", None)
-    token = getattr(ctx, "_task_acceptance_fence_token", None)
-    inspect = getattr(ctx, "inspect_acceptance_fence", None)
-    if expected_queue is None or token is None or not callable(inspect):
+    return bool(known_source) and known_source != owner_source_sha256(ctx)
+
+
+def words_overtook(ctx: Any, answer: Any) -> bool:
+    """Whether words for this work arrived that its kept ``answer`` has not read. My human's own move the hash; a row
+    carried to a helper and files decided move none, so the drain that showed them marks the answer."""
+    return answer.overtaken or _owner_generation_changed(ctx)
+
+
+def seal_author_stop(ctx: Any, task_id: str, llm_trace: Dict[str, Any]) -> bool:
+    """Close the root's admission at an explicit author stop; True when its answer may be delivered.
+
+    Asked once per ordinary delivery attempt of a root's stop; a forced stop never asks. Only owner
+    facts revise: a generation mismatch (also one seen locally while the transport was silent) or
+    pending owner mail. The selected completion is then void, the seal's release is requested and
+    local intake reopens.
+
+    A begin ``refused`` because the root is already ``sealed`` goes on to ``end``. That reaches the
+    queue only with a retained token; without one it is ``ok`` locally, where owner facts can still
+    revise. An ``end`` that lost both acknowledgements retains no new token, so a later release may
+    have nothing to send and the root can stay ``sealed`` until ``task_done``.
+
+    ``stale_attempt`` blocks delivery for ``pooled`` work: it lost queue ownership. The test is
+    the recorded origin, regardless of which process carries the turn. For ``direct`` and ``presence``
+    this refusal counts as a gap, like ``unknown``: absent owner changes, deliver with
+    ``admission_released=False`` (``supervisor_ack_unavailable`` keeps the cause)."""
+    from ouroboros.task_results import resolve_ctx_lineage
+
+    if not resolve_ctx_lineage(ctx, task_id)["is_root_task"]:
+        return True  # Local child completion has no authority to seal its parent's root.
+    answer, _token = _begin_task_acceptance_fence(ctx, task_id)
+    if answer or (answer.status, answer.reason) == ("refused", "sealed"):
+        answer = _end_task_acceptance_fence(ctx, outcome="author_stop")
+    from ouroboros.loop_messages import _pending_owner_input_kinds
+
+    # The wait for a silent supervisor is long enough for the owner to write: their mail is durable
+    # before any generation moves, so the local mailbox is read once more before a gap delivers.
+    superseded = answer.reason == "stale_attempt" and execution_kind(ctx) == "pooled"
+    gap = not answer and not superseded and not _pending_owner_input_kinds(ctx)
+    if getattr(ctx, "_task_acceptance_fence_generation_mismatch", False) or not (answer or gap):
+        _release_for_owner_followup(ctx, llm_trace)  # takes and frees the admission lock, which is not recursive
+        admission_lock = getattr(ctx, "owner_message_admission_lock", None)
+        admission_agent = getattr(ctx, "owner_message_admission_agent", None)
+        if admission_lock is not None and admission_agent is not None:
+            with admission_lock:
+                admission_agent._accepting_owner_messages = True
+                follow_loop_admission(ctx, True)
         return False
-    try:
-        state = inspect(token=str(token))
-        return bool(
-            isinstance(state, dict)
-            and int(state.get("owner_message_generation") or 0) != int(expected_queue)
-        )
-    except Exception as exc:
-        # Unknown queue state is not evidence that a new message arrived; the
-        # inspection failure is disclosed by the shared stamp.
-        queue_inspection_unknown(ctx, exc)
-        return False
+    if gap:
+        llm_trace.setdefault("review_decision", {})["admission_released"] = False
+    return True

@@ -25,8 +25,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable, operation_query_s
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
 
-# Effort clamp/projection disclosure slot: a ContextVar isolates threads AND
-# concurrent asyncio tasks (same isolation contract as the reasoning pin note).
+# Effort clamp/projection disclosure slot: a ContextVar isolates concurrent calls
+# (same isolation contract as the reasoning pin note).
 _EFFORT_CLAMP_CVAR = contextvars.ContextVar("ouroboros_effort_clamp_note", default=None)
 
 
@@ -98,7 +98,8 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
     evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
     the remote engine whose catalog answers (``remote_engines``), "" the owned one. An operation catalog
     the engine answered unreadably (``malformed_response``) declares no ``includeAdmission``: the exact
-    model is read by membership as from an engine without it; every other negotiation failure propagates."""
+    model is read by membership as from an engine without it; every other negotiation failure propagates.
+    ``includeModelLimits``, declared apart from it, lets the rows state the limits an earlier answer gave."""
     started = time.monotonic()
     if engine:
         from ouroboros import remote_engines
@@ -129,7 +130,15 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
                         operations=operations, require_eligible=True, timeout_sec=budget().get("timeout_sec", 3.0))
                     if approval is not None:
                         hint["credit_client"] = approval["client"]
-        return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+            if operation_query_supported(operations, method="GET", path="/v2/model-sources/:id/models",
+                                         name="includeModelLimits", value="true"):
+                hint["include_model_limits"] = True
+        from ouroboros import claudexor_model_source as claude
+
+        def read_catalog():
+            return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+
+        return claude.catalog_with_cache_options(engine, read_catalog) if source == claude.SOURCE_ID else read_catalog()
     finally:
         gateway.close()
 
@@ -350,7 +359,7 @@ class _CapabilityPolicyMixin:
         return pending if isinstance(pending, dict) else None
 
     def _pop_effort_clamp_disclosure(self) -> Optional[Dict[str, Any]]:
-        """The pending clamp record for THIS call's context (thread or asyncio task)."""
+        """The pending clamp record for THIS call's context."""
         pending = _EFFORT_CLAMP_CVAR.get()
         _EFFORT_CLAMP_CVAR.set(None)
         return pending if isinstance(pending, dict) else None

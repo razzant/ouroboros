@@ -160,7 +160,8 @@ def test_shade_outcomes_are_dots_in_their_own_hue_beside_their_words(room_ui):
         "o-warn": {"task_id": "o-warn", "status": "completed", "outcome_axes": {"execution": {"status": "degraded"}},
                    "suggested_name": names["o-warn"]},
         "o-stop": {"task_id": "o-stop", "status": "cancelled", "suggested_name": names["o-stop"]},
-        "o-fail": {"task_id": "o-fail", "status": "failed", "suggested_name": names["o-fail"]},
+        "o-fail": {"task_id": "o-fail", "status": "completed", "outcome_axes": {"review": {"status": "fail"}},
+                   "suggested_name": names["o-fail"]},
     })
     transport.activities = []
     transport.refresh()
@@ -171,7 +172,7 @@ def test_shade_outcomes_are_dots_in_their_own_hue_beside_their_words(room_ui):
     rw.evidence("status-marks-shade-outcomes", rows)
     rw.capture(page, "status-marks-shade-outcomes")
     tokens = rows["o-warn"]["tokens"]
-    # Done with warnings succeeded (its word says the warnings); Stopped was someone's decision; Failed failed.
+    # Done with warnings succeeded (its word says the warnings); Stopped ended before a result; Failed was rejected.
     for key, hue, dot, word in (("o-warn", "ok", "--green", "--status-ok-fg"), ("o-stop", "neutral", "--text-meta", "--status-neutral-fg"),
                                 ("o-fail", "failed", "--red", "--status-error-fg")):
         row = rows[key]

@@ -68,7 +68,7 @@ def test_queued_follow_keeps_a_reference_and_an_unlisted_model_is_accepted(host)
     assert act(host, model="vendor/new-unlisted-model").status_code == 200
     followed = act(host, "follow", request_id="follow")
     assert followed.status_code == 200
-    assert task["metadata"]["lead"] == {"source": "main"}
+    assert task["metadata"]["lead"] == {"source": "main", "chosen": True}
     from ouroboros.lead_fact import project_lead
     save_owner({"OUROBOROS_MODEL": C})
     assert project_lead(task=task, queued=True) == {"model": C, "use_local": False, "basis": "main"}
@@ -144,8 +144,8 @@ def test_unknown_finished_and_non_durable_turns_are_refused(host):
     assert act(host, task_id="direct", model=B).json()["reason_code"] == "model_control_unavailable"
 
 
-def running(host):
-    task = queued(host)
+def running(host, **fields):
+    task = queued(host, **fields)
     host[2].PENDING.remove(task)
     host[2].RUNNING["work"] = {"task": task, "attempt": 1, "lead": {"model": A, "use_local": False, "basis": "main"}}
     write_task_result(host[0], "work", "running")
@@ -340,7 +340,7 @@ def test_stale_worker_results_keep_the_host_primary_and_follow_choice(host):
     assert act(host, "follow", request_id="follow").status_code == 200
     write_task_result(host[0], "work", "completed", metadata=stale["metadata"])
     saved = load_task_result(host[0], "work")
-    assert saved["metadata"]["lead"] == {"source": "main"} and saved["metadata"]["model_role"] == "consciousness"
+    assert saved["metadata"]["lead"] == {"source": "main", "chosen": True} and saved["metadata"]["model_role"] == "consciousness"
     assert task_model_binding({"task_metadata": saved["metadata"]})[0] == "main"
     assert saved["owner_model"]["request_id"] == "follow"
 
@@ -363,7 +363,7 @@ def test_follow_then_retry_keeps_the_manual_primary_over_rules_on_restore_and_co
     # The old worker can still finish from the input it held before Follow. It cannot restore the earlier rule.
     write_task_result(host[0], "work", "running", metadata=old, **{route_rules.LOCAL_KEY: True})
     saved = load_task_result(host[0], "work")
-    assert saved["metadata"]["lead"] == {"source": "main"}
+    assert saved["metadata"]["lead"] == {"source": "main", "chosen": True}
     assert saved[route_rules.RESULT_KEY] == history
     assert route_rules.LOCAL_KEY not in saved and route_rules.APPROVAL_KEY not in saved["metadata"]
     assert owner_model.primary_choice_id(saved["owner_model"]) == "explicit-follow"
@@ -1088,7 +1088,7 @@ def test_presence_text_turn_supports_card_acts_mirrors_narrowly_and_blocks_wait(
     resp_follow = act(host, "follow", task_id="place-1", request_id="p-follow")
     assert resp_follow.status_code == 200
     saved = load_task_result(host[0], "place-1")
-    assert saved["metadata"]["lead"] == {"source": "main"}
+    assert saved["metadata"]["lead"] == {"source": "main", "chosen": True}
     assert saved["metadata"]["model_role"] == "consciousness"
     assert task_model_binding({"task_metadata": saved["metadata"]})[0] == "main"
     # Wait is refused with dedicated wait_model_unsupported on Presence fallback (including resumed pooled owner).
@@ -1381,3 +1381,157 @@ def test_wait_refusal_precedence_live_call_preview_guard_and_keep_route_race(hos
     q.RUNNING.clear()
     ended_resp = client.post("/api/tasks/work/model", json={"request_id": "keep-r3", "action": "keep"})
     assert ended_resp.status_code == 404 and ended_resp.json()["reason_code"] == "task_not_live"
+
+
+def _supervised(host, ctx):
+    """The worker's control event reaches the supervisor's own writer at once, as the live bus carries it."""
+    from supervisor.events_mind_controls import handle_mind_task_control
+
+    ctx.event_queue = SimpleNamespace(put_nowait=lambda event: handle_mind_task_control(
+        event, SimpleNamespace(DRIVE_ROOT=host[0], bridge=SimpleNamespace(push_log=lambda row: None))))
+
+
+def test_in_cyber_pro_a_running_work_takes_a_model_of_my_own_choice_and_its_card_says_so(host, monkeypatch):
+    """The owner's decision of 21 December 2026: in Cyber Pro alone, without a cite and marked as mine. It is the work's
+    own primary, not a passing switch, so a restart keeps it; a bare model still switches only between the known routes."""
+    from ouroboros.owner_model import restore_current
+    from ouroboros.tools.control_runtime import _switch_model
+
+    running(host)
+    _tools, ctx = turn(host, monkeypatch)
+    _supervised(host, ctx)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    assert "only Cyber Pro allows it" in _switch_model(ctx, B, primary="set")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    assert "Unknown model" in _switch_model(ctx, "vendor/unlisted-model")
+    for wrong in ({"primary": "set"}, {"primary": "set", "model": "  "}, {"primary": "return", "model": B}):
+        assert "'set' with one" in _switch_model(ctx, **wrong)
+    assert "omit owner_words" in _switch_model(ctx, B, primary="set", owner_words="Use it.")  # a cite and a choice of mine never mix
+    assert load_task_result(host[0], "work")["metadata"]["lead"] == {"source": "main"}  # nothing refused has moved it
+
+    assert '"ok": true' in _switch_model(ctx, B, primary="set", effort="high")
+    assert load_task_result(host[0], "work")["metadata"]["lead"] == {"source": "mind", "model": B, "use_local": False}
+    assert ctx.primary_route == {"model": B, "use_local": False, "role": "lead"} and ctx.active_model_override == B
+    assert "[ROUTE FACTS] I set this work's primary" in ctx._route_facts_pending
+    ctx.active_model, ctx.active_use_local, ctx.active_role_override = B, False, "lead"
+    shown = lead_fact.lead_fact(ctx)
+    assert (shown["basis"], shown["own"]) == ("mind", True) and "primary" not in shown
+    assert lead_fact.chooser_words("mind", ctx.task_metadata["lead"]) == "chosen by me in Cyber Pro"
+    assert lead_fact._lead_primary_role(shown) == "lead" and not lead_fact._lead_primary_role({**shown, "own": False})
+    recents = host[0] / "state/ui_preferences.json"  # their picker lists their own choices alone
+    assert not recents.exists() or B not in recents.read_text(encoding="utf-8")
+    _tools, resumed = turn(host, monkeypatch)
+    restore_current(resumed)
+    assert resumed.primary_route["model"] == B and lead_fact.primary_basis(resumed) == "mind"
+
+
+@pytest.mark.parametrize("theirs", ["owner", "owner_words", "owner_press"])
+def test_my_own_choice_never_replaces_the_model_my_human_chose_for_this_work(host, monkeypatch, theirs):
+    from ouroboros.tools.control_runtime import _switch_model
+
+    held = {"source": theirs, "model": A, "use_local": False, **({} if theirs == "owner" else {"cited": "Use A."})}
+    running(host, metadata={"lead": held})
+    _tools, ctx = turn(host, monkeypatch, {"lead": held})
+    _supervised(host, ctx)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    assert "model choice for this work binds" in _switch_model(ctx, B, primary="set")
+    ctx.task_metadata["lead"] = {"source": "main"}  # their choice landed while this call was on its way
+    assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
+    assert load_task_result(host[0], "work")["metadata"]["lead"] == held
+
+
+def test_their_return_or_wait_after_a_fallback_chooses_no_model_for_the_work(host, monkeypatch):
+    """The press asks for the work's own primary back; on a work that follows Main it names nothing for it."""
+    from ouroboros.tools.control_runtime import _switch_model
+
+    for action in ("return", "wait"):
+        host[2].PENDING.clear()
+        host[2].RUNNING.clear()
+        running(host)
+        host[2].RUNNING["work"]["lead"] = {"model": C, "use_local": False, "basis": "fallback", "role": "fallback:0"}
+        _tools, ctx = turn(host, monkeypatch)
+        _supervised(host, ctx)
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+        assert act(host, action, request_id=action).status_code == 200, action
+        assert '"ok": true' in _switch_model(ctx, B, primary="set"), action
+
+
+@pytest.mark.parametrize("theirs", ["follow", "wait card", "wait card of the fallback"])
+def test_their_follow_of_main_and_their_pick_on_the_wait_card_hold_my_own_choice_too(host, monkeypatch, theirs):
+    """A Follow is told apart from Main inherited; a pick stands beside the lead, for the role that waited."""
+    from ouroboros.tools.control_runtime import _switch_model
+
+    running(host, metadata={"lead": {"source": "room", "model": C, "use_local": False}})
+    _tools, ctx = turn(host, monkeypatch, {"lead": {"source": "room", "model": C, "use_local": False}})
+    _supervised(host, ctx)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    if theirs == "follow":
+        from ouroboros.route_choice import lead_snapshot
+        from ouroboros.task_store import patch_document
+
+        assert act(host, "follow").status_code == 200
+        assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
+        held = load_task_result(host[0], "work")["metadata"]["lead"]
+        assert held == lead_snapshot(held) == {"source": "main", "chosen": True}  # as a Continue carries it to the next work
+        _tools, resumed = turn(host, monkeypatch, {"lead": lead_snapshot(held)})
+        assert "model choice for this work binds" in _switch_model(resumed, B, primary="set")
+        write = load_task_result(host[0], "work")["owner_model"]  # a Follow recorded before the lead kept the mark
+        patch_document(host[0], "work", lambda row: {**row, "metadata": {**row["metadata"], "lead": {"source": "main"}}, "owner_model": write})
+        assert '"error": "owner_choice_binds"' in _switch_model(ctx, B, primary="set")
+        return
+    if theirs == "wait card":
+        ctx.model_wait_context = SimpleNamespace(overrides={ctx.primary_route["role"]: {"model": A, "use_local": False}})
+    else:
+        ctx.model_wait_context, ctx.route_choice = SimpleNamespace(overrides={"fallback:0": {"model": A}}), {"source": "wait_card"}
+    assert "model choice for this work binds" in _switch_model(ctx, B, primary="set")
+    ctx.model_wait_context.overrides.clear()
+    ctx.route_choice = {"source": "room"}
+    assert '"ok": true' in _switch_model(ctx, B, primary="set")  # a room's model alone never holds a work it opened
+
+
+def test_the_card_names_whose_choice_the_work_runs_on_and_whose_comes_next():
+    """His words for the model I chose make it his at once; for another model mine stays named while it still answers."""
+    def shown(fact, lead):
+        return lead_fact.project_lead({"use_local": False, **fact}, {
+            "metadata": {"lead": {"use_local": False, **lead}}, "owner_model": {"request_id": "r2", "action": "set"}})
+
+    mine, his = {"model": B, "basis": "mind", "own": True}, {"source": "owner_words", "cited": "Use it."}
+    same, other = shown(mine, {**his, "model": B}), shown(mine, {**his, "model": C})
+    assert same["basis"] == "owner_words" and "own" not in same and "pending" not in same
+    assert (other["basis"], other["own"], other["pending"]["model"]) == ("mind", True, C) and "own" not in other["pending"]
+    following = shown({"model": A, "basis": "main"}, {"source": "mind", "model": B})
+    assert following["pending"] == {"model": B, "use_local": False, "basis": "mind", "own": True} and "own" not in following
+    assert lead_fact._lead_primary_role(following["pending"]) == "lead"
+
+
+def test_the_supervisor_judges_cyber_pro_again_and_local_only_rules_outlive_my_choice(host, monkeypatch):
+    from ouroboros.route_rules import INTENT_KEY, LOCAL_KEY
+    from ouroboros.tools.control_runtime import _switch_model
+    from supervisor.events_mind_controls import handle_mind_task_control
+
+    rules = {INTENT_KEY: {"revision": "r1", "decided": "selected", "local_only": True}, "lead": {"source": "rules", "model": A, "use_local": True}}
+    running(host, metadata=rules, **{LOCAL_KEY: True})
+    _tools, ctx = turn(host, monkeypatch, rules)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+
+    def narrowed(event):  # the owner left Cyber Pro between the call and the supervisor's turn
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+        handle_mind_task_control(event, SimpleNamespace(DRIVE_ROOT=host[0], bridge=SimpleNamespace(push_log=lambda row: None)))
+
+    assert "keep it on this computer" in _switch_model(ctx, B, primary="set")
+    ctx.event_queue = SimpleNamespace(put_nowait=narrowed)
+    local = f"{B} (local)"
+    assert '"error": "own_model_choice_needs_cyber_pro"' in _switch_model(ctx, local, primary="set", model_as_typed=True)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    _supervised(host, ctx)
+    assert '"ok": true' in _switch_model(ctx, local, primary="set", model_as_typed=True)
+    stored = load_task_result(host[0], "work")
+    assert stored["metadata"]["lead"] == {"source": "mind", "model": B, "use_local": True}
+    assert stored[LOCAL_KEY] is True and stored["metadata"][INTENT_KEY]["local_only"] is True
+    write_task_result(host[0], "work", "running", metadata=copy.deepcopy(rules), **{LOCAL_KEY: True})  # a worker's older copy
+    stored = load_task_result(host[0], "work")
+    assert stored["metadata"]["lead"]["source"] == "mind" and stored[LOCAL_KEY] is True
+    assert stored["metadata"][INTENT_KEY]["local_only"] is True
+    ctx.task_metadata.pop(INTENT_KEY)  # a carrier that lost the rules: the document still holds them
+    assert '"error": "routing_rules_keep_local"' in _switch_model(ctx, C, primary="set")
+    assert load_task_result(host[0], "work")["metadata"]["lead"]["model"] == B

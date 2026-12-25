@@ -57,6 +57,7 @@ WORDS = ('the', 'reply', 'reads', 'history', 'passage', 'owner', 'room', 'feed',
          'message', 'older', 'page', 'lands', 'while', 'reading', 'scrolls', 'wheel', 'photo', 'below', 'above', 'line')
 TOLERANCE = 2  # px: a passage that stays may move by subpixel rounding, never by a line
 READER_MOVES = ('open', 'wheel', 'swipe', 'key', 'quote', 'latest')  # what the reader moves to reads anew
+WHEEL_REST_FRAMES = 6  # frames: a feed still this long is past its wheel (the page itself waits for twelve)
 LIVE_EDGE = 48  # px: a gesture toward the end that stops this close to it follows (chat_reading_position.js nearBottom)
 PHOTO_HOLD = 120  # s: a held photo's bytes wait at most this long for its event (its picture is checked to wait)
 RECEIPT_VIEW_HEADER = 'X-Feed-Receipt-View'
@@ -902,6 +903,11 @@ class Reader:
                     self.note('wheel: a picture arriving above moves the text by the wheel, exactly',
                               abs(travelled - delta) <= TOLERANCE, after,
                               f'the row read travelled {travelled:+.1f}px for a wheel of {delta}')
+                    # Held while the wheel turns, the take-back is written once the feed rests (twelve still frames).
+                    writes = (extra or {}).get('writes') or []
+                    self.note('wheel: the app writes the feed\'s scroll only once the wheel rests, by one write, to a place',
+                              len(writes) == 1 and writes[0][0] != 'scrollBy' and writes[0][1] >= WHEEL_REST_FRAMES, after,
+                              f'each write and the frames the feed had stood still before it: {writes}')
             elif kind == 'wheel' and 'image' in event:
                 self.note('wheel: a picture arriving above moves the text by the wheel, exactly', False, after,
                           f'no row read to follow ({place and place["id"]} is now {now})')

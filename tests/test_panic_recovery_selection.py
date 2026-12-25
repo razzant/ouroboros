@@ -335,7 +335,7 @@ def test_aborted_update_keeps_checkpoint_cause_and_observed_panic_door(gateway, 
     monkeypatch.setattr(queue, "ACCEPTANCE_FENCES", {})
     monkeypatch.setattr(queue, "publish_queue_snapshot", lambda *, reason: reason == "update_abort_handoff")
 
-    def checkpoint(root, task, attempt, cause):
+    def checkpoint(root, task, attempt, cause, *, read):
         assert (root, attempt, cause) == (gateway.root, 1, "update_aborted")
         if readable:
             task["_working_recovery"] = {"source_task_id": tid, "from_attempt": attempt,

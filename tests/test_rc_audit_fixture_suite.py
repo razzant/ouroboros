@@ -494,11 +494,11 @@ def test_truly_absent_optional_sources_still_audit_clean(tmp_path):
 
 
 def test_symlink_loop_in_a_declared_entry_is_a_blocking_finding_not_a_crash(tmp_path):
-    """Adversarial fix-round 4, finding 3: compute_content_hash resolves the
-    manifest-DECLARED entry unguarded (skill_loader._add_if_confined) — a
-    symlink loop there raises RuntimeError on supported 3.10, which passed the
-    OSError-only handlers and crashed as Python's bare exit 1 (no report).
-    Now: blocking unauditable-source finding, report still written."""
+    """Adversarial fix-round 4, finding 3: a symlink loop in the
+    manifest-DECLARED entry once raised pathlib's RuntimeError (supported 3.10)
+    past the OSError-only handlers and crashed as Python's bare exit 1 (no
+    report). The digest names it now (``SkillPayloadUnreadable``): a blocking
+    unauditable-source finding, report still written."""
     data = _build_nminus1_install(tmp_path / "install")
     skill_dir = data / "skills" / "external" / "telegram"
     _write_review_pass(data, "telegram", _real_content_hash(skill_dir))
@@ -512,8 +512,8 @@ def test_symlink_loop_in_a_declared_entry_is_a_blocking_finding_not_a_crash(tmp_
     report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     unauditable = [f for f in report["findings"]
                    if f["check_id"] == "unauditable-source"]
-    assert any("telegram" in f["subject"] and "hash failed" in f["detail"]
-               for f in unauditable)
+    assert any("telegram" in f["subject"] and "payload unreadable" in f["detail"]
+               and "plugin.py" in f["detail"] for f in unauditable)
     assert not any("GRANDFATHERED" in f["detail"] for f in report["findings"])
 
 

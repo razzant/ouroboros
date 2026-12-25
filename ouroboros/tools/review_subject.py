@@ -32,9 +32,8 @@ module only changes what the reviewers read, never what the gate fingerprints.
 byte-identical to ``capture_staged_diff`` for non-managed callers, the
 resolution-delta artifact for the authorized managed resolver.
 
-This module also renders the triad SESSION task (``build_triad_session_task``):
-the session delivery of the same subject, where the managed artifact is inlined
-instead of asking the session to retrieve ``git diff --cached`` itself.
+This module also renders Part 1 of a retrieving seat's brief
+(``build_triad_session_task``) around the subject slot its caller filled.
 
 The second half of the module is the review subject AS AN OBJECT
 (ARCHITECTURE §6 "Subject operation"): ``ReviewSubjectSpec`` states WHAT is
@@ -578,130 +577,19 @@ def capture_review_diff(ctx: Any, repo_dir, *, unified: int = 3) -> str:
     return subject.render_prompt_diff(unified=unified)
 
 
-_SESSION_SUBJECT_RETRIEVE = (
-    "## Subject (session delivery)\n"
-    "The review subject is the STAGED diff of the repository you are running "
-    "in. Retrieve it yourself with whatever your tools allow: if you "
-    "can run commands, `git diff --cached` (and `git diff --cached --name-only` "
-    "for the file list); if command execution is withheld — a read-only session "
-    "commonly withholds it — read the touched files directly and compare them against "
-    "`.git`. Read the touched files as needed either way."
-)
+def build_triad_session_task(*, goal_section: str, scope_section: str, checklist_section: str, rebuttal_section: str,
+                             review_history_section: str, governance: Any, subject_section: str,
+                             layer: str = "body") -> str:
+    """Part 1 of a retrieving seat's brief: the SAME preamble, countercheck, checklist and goal, scope, rebuttal and
+    history sections the packet carries, the shared governance tiers (``governance_context``), and the change in the
+    slot its caller rendered, inline or paged. ``layer`` is the checklist layer (`review_body_fact.layer_for`)."""
+    from ouroboros.tools.review_prompt_text import REPO_ANTI_PATTERN_LOCK_GUARD, review_preamble
 
-
-def _session_subject_section(subject: Optional[ManagedReviewSubject]) -> str:
-    """The session task's Subject block: retrieval instructions for an ordinary
-    commit, the INLINED authoritative artifact for a managed resolution. When
-    the M0 baseline is missing the delta does not exist, so the session keeps
-    retrieving itself — with the disclosure header prepended."""
-    if subject is None:
-        return _SESSION_SUBJECT_RETRIEVE
-    if subject.fallback_full_diff:
-        # No body follows in session delivery: the header must say "retrieve",
-        # never "rendered below".
-        return f"{subject.header(body_rendered=False)}\n\n{_SESSION_SUBJECT_RETRIEVE}"
-    return (
-        "## Subject (session delivery — inlined managed resolution delta)\n"
-        "The inlined artifact below is the AUTHORITATIVE review subject for this "
-        "managed-update resolution commit. Judge it as rendered; do NOT "
-        "substitute your own `git diff --cached` — the staged diff is the whole "
-        "two-parent merge candidate and re-renders already-released code. Read "
-        "the touched files with your own tools as needed.\n\n"
-        + subject.render_prompt_diff()
-    )
-
-
-def build_triad_session_task(*, goal_section: str, scope_section: str,
-                             checklist_section: str, rebuttal_section: str,
-                             review_history_section: str, dev_guide_text: str = "",
-                             architecture_text: str = "",
-                             governance_repo_dir: Optional[Any] = None,
-                             governance: Optional[Any] = None,
-                             subject: Optional[ManagedReviewSubject] = None,
-                             layer: str = "body",
-                             subject_root: Optional[Any] = None,
-                             subject_section: Optional[str] = None) -> str:
-    """The commit-triad task in SESSION delivery (5.2/5.3): the SAME preamble,
-    calibration, checklist and goal/scope/history the api pack carries — but no
-    assembled evidence. The subject is a pointer (the session takes the staged
-    diff itself) — except for a managed resolution, whose authoritative delta
-    artifact is inlined — unless the caller renders the subject slot itself
-    (``subject_section``: the two-part brief inlines or pages the change there).
-    Governance uses the same inline rules and navigation tiers as the other
-    review deliveries. ``layer`` is the checklist layer
-    (`review_body_fact.layer_for`): the core layer carries no Ouroboros
-    constitution, handbook or book maps — the subject (``subject_root``) is
-    not the body."""
-    from ouroboros.context_layout import book_navigation, generate_doc_nav_map
-    from ouroboros.reference_books import BOOK_ENTRYPOINTS, load_reference_book
-    from ouroboros.tools.review_helpers import (
-        CRITICAL_FINDING_CALIBRATION,
-        anti_pattern_lock_guard,
-        review_preamble,
-    )
-
-    body_layer = layer == "body"
-    if governance is None and governance_repo_dir is not None:
-        from ouroboros.tools.governance_context import governance_context
-
-        governance = governance_context(
-            governance_repo_dir, surface="triad", delivery="retrieving",
-            checklist_section_text=checklist_section, layer=layer, subject_root=subject_root)
-    # Historical callers without a repository can supply standalone book texts.
-    # Live callers hand in the shared governance context, including tier 1.
-    # The supplied texts are the COMPOSED books, so mapping them against the
-    # entrypoint path would hand the session offsets into a file that holds a
-    # membership list. With a governance root the map is built from the book and
-    # addresses each physical chapter; without one (a synthetic or historical
-    # input) the supplied text is mapped as the single source it is.
-    nav_maps: list[str] = []
-    for book_id, rel, title, text in (
-        ("development", BOOK_ENTRYPOINTS["development"], "DEVELOPMENT.md", dev_guide_text),
-        ("architecture", BOOK_ENTRYPOINTS["architecture"], "ARCHITECTURE.md", architecture_text),
-    ):
-        if governance is not None or not body_layer:  # the books are the body's
-            break
-        if not str(text or "").strip():
-            continue
-        if governance_repo_dir is not None:
-            try:
-                nav_maps.append(book_navigation(load_reference_book(governance_repo_dir, book_id)))
-                continue
-            except (OSError, ValueError):
-                pass  # Fall back to the supplied text rather than drop the doc.
-        nav_maps.append(generate_doc_nav_map(text, title=title, rel_path=rel))
-    if governance is not None:
-        governance_fallback = ""
-    elif body_layer:
-        governance_fallback = (
-            "## Governance context (navigation maps)\n"
-            "Read BIBLE.md and docs/DESIGN.md in full from the repository root. "
-            "The maps below index "
-            "the other governance docs by line range; the paths are relative to the "
-            "repository root — read the sections you need with your own tools.")
-    else:
-        governance_fallback = (
-            "## Governance context (core layer)\n"
-            "The Change Review Checklist above is the whole rule set: this subject is "
-            "not the Ouroboros body, so no constitution, handbook or architecture map "
-            "of another project applies to it. The subject's own documents are "
-            "evidence of what it promises — read them with your own tools.")
-    return "\n\n".join(part for part in [
-        review_preamble(layer),
-        CRITICAL_FINDING_CALIBRATION,
-        anti_pattern_lock_guard(layer),
-        checklist_section,
-        governance.stable_inline if governance is not None else "",
-        governance.selected_inline if governance is not None else "",
-        governance.navigation if governance is not None else "",
-        goal_section,
-        scope_section,
-        rebuttal_section,
-        review_history_section,
-        _session_subject_section(subject) if subject_section is None else subject_section,
-        governance_fallback,
-        *nav_maps,
-    ] if str(part or "").strip())
+    return "\n\n".join(part for part in (
+        review_preamble(layer), REPO_ANTI_PATTERN_LOCK_GUARD, checklist_section,
+        governance.stable_inline, governance.selected_inline, governance.navigation,
+        goal_section, scope_section, rebuttal_section, review_history_section, subject_section,
+    ) if str(part or "").strip())
 
 
 # ---------------------------------------------------------------------------
@@ -1409,13 +1297,6 @@ def checkout_retention(retain: Optional[Callable[[], Mapping[str, Any]]]) -> Dic
     except Exception as exc:
         log.warning("review checkout custody is unreadable; retaining", exc_info=True)
         return {"custody_unreadable": f"{type(exc).__name__}: {exc}"}
-
-
-def assigned_seats(triad_seat_ids: Any, scope_seat_ids: Any) -> Tuple[Tuple[str, str], ...]:
-    """The planned composition in the form the reuse identity hashes: one
-    ``(seat_id, part)`` row per seat, triad seats answering ``change``, scope
-    seats ``coupling`` — the same rows a settled record's ``rows[]`` yield."""
-    return tuple([(str(s), "change") for s in triad_seat_ids] + [(str(s), "coupling") for s in scope_seat_ids])
 
 
 def review_round_sha(frozen: FrozenSubject, *, rebuttal_sha: str = "", questions: Sequence[str] = (),

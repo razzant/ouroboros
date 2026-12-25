@@ -4,13 +4,14 @@
 // lists stays a route of its own source, never dropped or rewritten. A route's identity is its whole string, source
 // included, so one model through two sources is two rows.
 import {
-    API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, parseModelSource,
-    modelPriceWords, unavailableConnectionState,
+    API_PROVIDER_ORDER, apiBareLabel, apiProviderLabel, cacheWriteWords, composeModelSource, connectionParts, leavesOut, parseModelSource,
+    modelPriceWords, sourceCeiling, unavailableConnectionState,
 } from './route_editor_primitives.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
 import { KIMI_CODE_PAY, kimiPayment } from './kimi_code_preset.js';
+import { HOPSCOTCH, isHopscotchRow } from './hopscotch_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 /** The owner's model rules as a chat's choice (model_routing.js): no model of its own until a task starts. Saved, it
@@ -100,7 +101,8 @@ const tokenWords = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? 
  *  projection's record. */
 export function modelContextNote(preview) {
     const window = preview?.window;
-    if (!window?.tokens) return 'Context limit not known for this route.';
+    // A read that named no window (Claude Code's source publishes none): the role's own number is the one way to say it.
+    if (!window?.tokens) return `Context limit not known for this route.${preview ? ' Enter it here and this role sizes its requests by it.' : ''}`;
     const usable = Number.isFinite(window.usable) ? window.usable : window.tokens - (window.reserve || 0);
     const other = window.contradiction;
     const retired = Number(window.retired_ack?.window_tokens) || 0;
@@ -138,7 +140,7 @@ const TOOL_SOURCES = {
 export function routeNoteInto(element, preview) {
     const said = (preview?.route_notes || []).map((note) => {
         const date = new Date(note.seen);
-        const seen = Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+        const seen = Number.isNaN(date.getTime()) ? '' : tx(date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }));
         const fact = note.fact === 'turns' ? REBUILT : note.fact === 'tools' && TOOL_SOURCES[note.source];
         const step = note.fact === 'tools' && TOOL_STEPS[note.path];
         return fact && seen ? [fmt(fact, { seen }), step ? fmt(step) : ''].filter(Boolean).join(' ') : '';
@@ -154,7 +156,8 @@ const shortModel = (model) => String(model || '').slice(String(model || '').last
  *  (harness_presentation.sourcePresentation): the held descriptor's when one exists, else the source's own known
  *  name — and `label` is that name alone, so a caller can mark it authored (`data-i18n-authored`) while the
  *  interface words around it stay translatable. A route on a named engine names that engine by its saved label
- *  (`engines`: the OUROBOROS_ENGINE_CONNECTIONS rows). No read starts here. */
+ *  (`engines`: the OUROBOROS_ENGINE_CONNECTIONS rows). What names a key, an account or a computer is one phrase
+ *  (`fmt`). No read starts here. */
 export function routeWords(value, { local = false, account = '', follows = 'Main', modelSources = [], engines = [], connections = [] } = {}) {
     if (local) return { name: 'Local model', source: 'On this computer', mark: '', label: '' };
     const { source, model } = parseModelSource(value);
@@ -162,19 +165,24 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     if (source.startsWith('remote:')) {
         const [, engine, harness] = source.split(':');
         const where = (engines || []).find((row) => row?.name === engine)?.label || engine;
-        return { name: shortModel(model), mark: harness, label: '', source: `On ${where} · ${sourcePresentation(harness, []).label} subscription · `
-            + `${account ? `account ${account}` : 'its accounts in turn'}` };
+        return { name: shortModel(model), mark: harness, label: '', source: fmt(`On {computer} · {source} subscription · ${account ? 'account {account}' : 'its accounts in turn'}`,
+            { computer: where, source: sourcePresentation(harness, []).label, account }) };
     }
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
-    const kind = source.split('@')[0];
-    if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: kimiPayment(source, connections) ? apiProviderLabel(source, {}, connections)  // its label says what pays
-            : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
+    const [kind, added] = source.split('@'), own = kimiPayment(source, connections) && apiBareLabel(source, {}, connections);
+    if (!harness) {
+        const choice = connections?.find((entry) => entry?.id === source)?.choiceLabel, provider = API_PROVIDER_LABELS[kind] || kind;
+        return { name: shortModel(model), mark: '', label: '',
+            // A Kimi key's label says what pays after its name.
+            source: own ? fmt(`{key}${apiProviderLabel(source, {}, connections).slice(own.length)}`, { key: own })
+                : choice ? fmt('{key} · by API key', { key: choice })
+                    : added === undefined ? `${provider} · by API key` : fmt('{provider} ({key}) · by API key', { provider, key: added }) };
+    }
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
     const label = sourcePresentation(harness, modelSources).label;
     return { name: shortModel(model), mark: harness, label,
-        source: `${label} subscription · ${account ? `account ${account}` : 'your accounts in turn'}` };
+        source: `${label} ${account ? fmt('subscription · account {account}', { account }) : 'subscription · your accounts in turn'}` };
 }
 
 // The mark of the source a route goes through: a subscription's program's (harness_presentation.sourcePresentation:
@@ -248,7 +256,9 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
     const items = Array.isArray(catalog.items) ? catalog.items : [];
     const errors = Array.isArray(catalog.errors) ? catalog.errors : [];
     const problems = [];
-    const evidence = tierEvidence('current' in catalog ? catalog.current : catalog);
+    const current = 'current' in catalog ? catalog.current : catalog;
+    const evidence = tierEvidence(current);
+    const hopscotchLabels = new Map((connections || []).filter(isHopscotchRow).map(({ id, choiceLabel }) => [id, choiceLabel]));
 
     // A connected computer's own sources, by their ids there (`remote:<engine>:<id>`): its descriptor names and brands
     // one; a source this computer happens to hold under the same id says nothing of it.
@@ -283,7 +293,8 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
                 computerLabel: lane === 'remote' ? String(remote.get(id)?.engine?.label || remoteParts(id).engine) : '',
             });
         }
-        return Object.assign(sources.get(id), extra);
+        const choiceLabel = hopscotchLabels.get(id);
+        return Object.assign(sources.get(id), extra, choiceLabel ? { label: choiceLabel, profile: HOPSCOTCH.profile } : {});
     }
     for (const entry of descriptors) if (entry?.id) source(`${SUBSCRIPTION}${entry.id}`, { leads: true });
     for (const id of remote.keys()) source(id, { leads: true });
@@ -301,7 +312,7 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
         const route = { model, use_local: local };
         const key = routeKey(route);
         const own = source(routeSource(route), { leads: true });
-        if (own.named && item?.provider_label && !evidence.apiSources.get(own.id)?.label) own.label = String(item.provider_label);
+        if (own.named && !own.profile && item?.provider_label && !evidence.apiSources.get(own.id)?.label) own.label = String(item.provider_label);
         if (!rows.has(key)) {
             rows.set(key, { key, route, id: modelPart(route), name: String(item?.name || '') || modelPart(route),
                 source: own.id, lane: own.lane, window: 0, available: null, states: new Set(), prices: new Map(),
@@ -310,7 +321,9 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
         }
         const row = rows.get(key);
         row.window = Math.max(row.window, Number(item?.max_context_window) || Number(item?.context_window) || 0);
-        if (typeof item?.availability === 'string') row.states.add(item.availability);
+        if (typeof item?.availability === 'string' && (own.lane !== 'subscription'
+            || (!(catalog.sources_read_state && catalog.sources_read_state !== 'ok') && current?.model_sources_complete !== false)
+            || current?.model_sources?.some((entry) => `${SUBSCRIPTION}${entry?.id}` === own.id))) row.states.add(item.availability);
         row.prices.set(JSON.stringify(item?.price ?? null), item?.price ?? null);
         row.conditions.add(String(item?.price_condition || ''));
     }
@@ -357,15 +370,6 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
     const place = new Map(sorted.map((entry, at) => [entry.id, at]));
     const ordered = [...rows.values()].sort((a, b) => place.get(a.source) - place.get(b.source)
         || compareNewerFirst(a.id, b.id) || a.key.localeCompare(b.key));
-    // Across sources one model reads once per provider: a key added under Accounts repeats its provider's list, so
-    // its rows stand under its own source only, unless no earlier key of that provider lists the model.
-    const firstOfKind = new Set();
-    for (const row of ordered) {
-        const own = sources.get(row.source);
-        const kindKey = `${own.lane === 'api' ? own.kind : own.id}|${row.id}`;
-        row.repeat = firstOfKind.has(kindKey);
-        firstOfKind.add(kindKey);
-    }
     return {
         problems, connections, connectionPlansKnown, priced, cacheFigures, cacheTier,
         modelSources: descriptors,
@@ -374,6 +378,18 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
         rows: ordered,
         row: (route) => rows.get(routeKey(route)) || null,
         sourceRows: (id) => ordered.filter((entry) => entry.source === id),
+        /** Whether the engine behind source `id` answered this very read without it: this computer's by the merged
+         *  catalog's own last answer (`current`, never the rows a gap keeps nor setup's list by account), a connected
+         *  computer's by its list. A failed read and an engine nobody has asked leave it unknown. */
+        omits(id) {
+            const lane = laneOf(id);
+            if (lane === 'subscription') return (current?.model_sources_complete === true || catalog.sources_read_state === 'ok')
+                && leavesOut(current?.model_sources, id.slice(SUBSCRIPTION.length), current?.model_sources_complete);
+            if (lane !== 'remote') return false;
+            const { engine, sub } = remoteParts(id);
+            return leavesOut((Array.isArray(remoteEngines) ? remoteEngines : [])
+                .find((entry) => entry?.name === engine && entry.state === 'connected')?.sources, sub);
+        },
         storeId: evidence.storeId,
         /** What this read says of `route`'s tiers: `{ lane, ceiling, complete, accounts: [{ id, fingerprint, modes,
          *  absent }] }`. `modes` is an account's own list for the model (a Set), null when nothing of it can be told;
@@ -390,7 +406,7 @@ export function buildModelIndex({ catalog = {}, connections = null, connectionPl
                 const source = storeId ? own.entry : null;
                 const model = modelPart(route);
                 const accounts = Array.isArray(source?.account_tiers) ? source.account_tiers : [];
-                return { lane, storeId, complete: false, ceiling: tierList(source?.processingPreferences),
+                return { lane, storeId, complete: false, ceiling: sourceCeiling(source),
                     accounts: accounts.filter((account) => account?.profile_id && account?.fingerprint)
                         .map((account) => ({ id: account.profile_id, fingerprint: account.fingerprint,
                             modes: new Set(tierList(account.modes?.[model]) || []), absent: false })) };
@@ -436,7 +452,7 @@ function tierEvidence(answer) {
             { label: typeof entry.label === 'string' ? entry.label : '', ceiling: tierList(entry.processing_transport) });
     }
     for (const entry of Array.isArray(answer.model_sources) ? answer.model_sources : []) {
-        const ceiling = tierList(entry?.processingPreferences);
+        const ceiling = sourceCeiling(entry);
         if (entry?.id && ceiling) found.ceilings.set(`${SUBSCRIPTION}${entry.id}`, ceiling);
     }
     const modesOf = (model, shipped) => {
@@ -490,7 +506,8 @@ function tierEvidence(answer) {
  * source is paid, the catalog's price in words when it states one and the context pays it (`price`: `tier` is the
  * processing tier this context's work would run on; a catalog price is Standard's, so Fast and Flex name none), its
  * window when the catalog knows one. A source that leads nothing keeps Settings' own words:
- * "(no key)", "(off)" or "(removed)" for an API key that cannot send.
+ * "(no key)", "(off)" or "(removed)" for an API key that cannot send, "(not offered)" for a subscription source its
+ * engine leaves out, whose models are then unavailable whatever an earlier read listed.
  */
 export function describeRoute(index, raw, { tier } = {}) {
     const route = normalizeRoute(raw);
@@ -514,12 +531,15 @@ export function describeRoute(index, raw, { tier } = {}) {
     // document tells nothing; the warning describes the last observation, without deciding current availability.
     const lastOff = !keysKnown && namedCompatible
         && index?.connections?.some((entry) => entry.id === id && entry.enabled === false);
+    const hopscotch = !own && index?.connections?.find((entry) => entry.id === id && isHopscotchRow(entry));
     const base = lane === 'local' ? 'Local' : presented ? presented.label
-        : own?.label || apiBareLabel(id, {}, index?.connections || []);
+        : own?.label || hopscotch?.choiceLabel || apiBareLabel(id, {}, index?.connections || []);
     // An engine's source is its own source's word (`Codex`) with the engine beside it, never a key that cannot send.
     const remote = lane === 'remote' ? remoteParts(id) : null;
+    const leftOut = Boolean(index?.omits?.(id));
     // Details and the capsule use sourceLabel alone. The list translates the plan separately. Both keep key status.
     const bareLabel = cannotSend ? `${base} (${unavailableConnectionState(id, index.connections)})`
+        : leftOut ? fmt('{source} (not offered)', { source: base })
         : lastOff ? fmt('{source} (last seen off)', { source: base }) : base;
     const sourceLabel = payment ? `${bareLabel} · ${payment}` : bareLabel;
     const window = windowWords(listed?.window);
@@ -540,7 +560,7 @@ export function describeRoute(index, raw, { tier } = {}) {
         sourceLabel, bareLabel, cannotSend, pay, payKind, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
-        available: listed?.available ?? null,
+        available: leftOut ? false : listed?.available ?? null,
         // The program whose mark presents it, from the index's descriptors and the source's own mark entry.
         // An engine's source is branded only by that engine's own descriptor (its catalog), never by this Mac's.
         harness: lane === 'remote' ? own?.harness || '' : presented ? presented.harnessId : own?.harness || '',
@@ -562,7 +582,7 @@ export function shortSourceLabel(said, index = null) {
         const parts = connectionParts(said.source);
         if (parts.name) {
             const conn = Array.isArray(index?.connections) ? index.connections.find((entry) => entry?.id === said.source) : null;
-            return String(conn?.label || parts.name).trim() || said.sourceLabel;
+            return (isHopscotchRow(conn) && conn.choiceLabel) || String(conn?.label || parts.name).trim() || said.sourceLabel;
         }
     }
     return said.sourceLabel || '';
@@ -627,11 +647,18 @@ export function searchModels(index, query, only = '') {
     const words = String(query || '').trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
     const last = words.at(-1) || '';
     const found = [];
+    const matched = new Set();
     index.rows.forEach((row, order) => {
-        if (only ? row.source !== only : row.repeat) return;
+        if (only && row.source !== only) return;
         const own = index.source(row.source);
         const text = `${own.label} ${row.id} ${row.name}`.toLocaleLowerCase();
-        if (words.every((word) => text.includes(word))) found.push({ row, rank: matchRank(row, last), order });
+        if (!words.every((word) => text.includes(word))) return;
+        // Collapse repeated listings only after matching: the query can name a particular key.
+        const provider = own.profile || (own.lane === 'api' ? own.kind : own.id);
+        const listing = `${provider}|${row.id}`;
+        if (matched.has(listing)) return;
+        matched.add(listing);
+        found.push({ row, rank: matchRank(row, last), order });
     });
     return found.sort((a, b) => a.rank - b.rank || a.order - b.order).map((entry) => entry.row);
 }

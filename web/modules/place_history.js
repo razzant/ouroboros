@@ -5,7 +5,7 @@ import { failureText } from './consciousness_api.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { bindRenderedMarkdown, mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
 import { fmt, tr } from './i18n.js';
-import { sendsAsHtml, signalLabels, heardFactWord, noKindChecked } from './consciousness_words.js';
+import { WAKE_FACT_WORDS, sendsAsHtml, signalLabels, heardFactWord, noKindChecked } from './consciousness_words.js';
 import { saysStandardRetry } from './standard_retry.js';
 
 export const INDEX_NOTE = 'The list finds conversations with saved incoming Place events. Older records and conversations where it only wrote may not be listed.';
@@ -73,7 +73,7 @@ export function historyFactWords(row) {
     return [row.role === 'user' && saysStandardRetry(row.model_execution) ? tr('places.history.retried_standard', 'Ouroboros retried on Standard') : '',
         facts.actor_origin === 'machine' ? tr('places.history.actor_program', 'Program') : '',
         attention?.decision === 'focus_started' ? 'Focus started' : attention?.decision === 'heard'
-        ? (attention.reason === 'conversation_work' && attention.recipient ? `Passed to work ${attention.recipient}` : HEARD_WORDS[attention.reason] || 'Heard') : '',
+        ? (attention.reason === 'conversation_work' && attention.recipient ? fmt('Passed to work {id}', { id: attention.recipient }) : HEARD_WORDS[attention.reason] || 'Heard') : '',
     { authored: 'Delivery not confirmed', accepted: 'Accepted by service; delivery not confirmed',
         delivered: 'Delivered', failed: 'Delivery failed', uncertain: 'Delivery outcome unknown' }[facts.delivery_state] || ''].filter(Boolean);
 }
@@ -81,7 +81,7 @@ export function historyFactWords(row) {
 export function placeRoomsHtml({ rooms = null, coverage = null, error = '' } = {}) {
     const state = error ? `<p role="alert" data-i18n-authored>${escapeHtml(error)}</p>` : rooms === null
         ? '<p class="place-sheet-note" role="status">Reading captured conversations…</p>' : rooms.length
-            ? `<ul class="consciousness-place-rows place-rooms">${rooms.map((room) => `<li><button type="button" class="consciousness-place-row place-room-row" data-place-room="${room.room_chat_id}"${room.thread_id ? ` title="${escapeHtml(`Thread ${room.thread_id}`)}"` : ''}>
+            ? `<ul class="consciousness-place-rows place-rooms">${rooms.map((room) => `<li><button type="button" class="consciousness-place-row place-room-row" data-place-room="${room.room_chat_id}"${room.thread_id ? ` title="${escapeHtml(fmt('Thread {id}', { id: room.thread_id }))}"` : ''}>
                 <span class="consciousness-place-name" data-i18n-authored>${escapeHtml(room.label || room.address)}</span>
                 <span class="consciousness-place-facts">${!room.label ? '<span>Name not recorded</span> · ' : ''}${room.thread_id ? 'thread · ' : ''}<time data-i18n-authored>${escapeHtml(timeText(room.last_at))}</time>${room.unanswered_count === null ? ' · Focus count unavailable' : room.unanswered_count > 0 ? ` · ${room.unanswered_count} open ${room.unanswered_count === 1 ? 'focus' : 'focuses'}` : ''}</span>
             </button></li>`).join('')}</ul>`
@@ -115,7 +115,7 @@ export function shownTime(row) {
 function updateHeardLabels(host, place) {
     const labels = { ...signalLabels(place.facts), ...place.labels };
     for (const node of host.querySelectorAll('[data-heard-fact]')) {
-        const fact = node.dataset.heardFact, declared = labels[fact];
+        const fact = node.dataset.heardFact, declared = labels[fact] || !Object.hasOwn(WAKE_FACT_WORDS, fact);
         const word = heardFactWord(fact, labels);
         if (node.textContent !== word) node.textContent = word;
         if (declared) node.setAttribute('data-i18n-authored', ''); else node.removeAttribute('data-i18n-authored');
@@ -292,7 +292,8 @@ export function mountPlaceHistory(host, place, room, { onBack, readHistory = api
         if (anchor) {
             const [id, offset] = anchor, after = viewport();
             const shift = (nodes.get(id).getBoundingClientRect().top - after.top) / after.scale - offset;
-            if (shift) scroller.scrollBy(0, shift);
+            // Never `scrollBy`: under a page zoom WebKit moves the screen by the unzoomed way (chat_reading_position.js).
+            if (shift) scroller.scrollTo({ top: scroller.scrollTop + shift });
         }
     };
     // `replacing`: a loaded range's index, or a newest page that replaces every range once it arrives:

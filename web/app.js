@@ -54,6 +54,7 @@ import { initPagePlaces } from './modules/page_places.js';
 import { capturePagePlace, createPageNavigation, canLeavePage, openInitialPage } from './modules/page_navigation.js';
 import { setupResizablePanels } from './modules/panel_widths.js';
 import { createTelegramHost } from './modules/host_telegram.js';
+import { bindTelegramReopen } from './modules/telegram_reopen.js';
 import { DRAWER_DRAG, bindDrawerDrag } from './modules/drawer_drag.js';
 import { haptic } from './modules/haptics.js';
 
@@ -327,16 +328,15 @@ function observeMainRevision(revision, reconcile = true) {
 // the app's start, Main pressed again while shown) lands an unread Main on its newest arrival; a notification leads to
 // the present, unread on that arrival. A return (from another page, a Project closed over it, a window shown again) is
 // chat.js `resume`: left following, that same landing; left in older history, its place, ↓ marked and unread.
-function enterMain(how = 'return', offerRead = true) {
+function enterMain(how = 'return') {
     const shown = mainOnScreen(), unread = shown && mainUnreadCount() > 0;
     // A return keeps its place (owner, 7 Nov 2026): `|| (how === 'return' && unread)` appended here would land every
     // unread return instead, as #2911 alone did; a window shown again keeps its place either way.
     const lands = how === 'land' || how === 'notification';
     if (!lands) void mainChat?.resume?.(unread);
     else if (unread || how === 'notification') void mainChat?.showLatest?.({ arrive: unread, automatic: true });
-    // Its read is offered only while Main is the room on screen. Back from away, its return read is still out: a paint
-    // now would decide before what came is drawn, so the read waits for its reader at the newest message (chat.js).
-    if (shown && offerRead) void acknowledgeMainAfterPaint();
+    // Its read is offered only while Main is the room on screen.
+    if (shown) void acknowledgeMainAfterPaint();
 }
 
 // The shared cursor only moves forward here (a stale answer never revives a read number). Only an answer that
@@ -657,9 +657,9 @@ const ctx = {
     },
 };
 
-// Notifications: ONE notifier and ONE subscription per client. Rooms are
-// destroyed as the owner navigates (closing a Project panel destroys its chat
-// instance), so the subscription cannot live inside a room — it would go silent
+// Notifications: ONE notifier and ONE subscription per client. A room that the
+// owner left is hidden and quiet, and some are destroyed, so the subscription
+// cannot live inside a room — it would go silent
 // in exactly the case notifications exist for. app.js owns only the click
 // destination, the in-app fallback surface and which chats are the owner's;
 // every rule lives in modules/notifications.js.
@@ -739,12 +739,12 @@ function cancelProjectPaint(pid, inst) {
 const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestSnapshot: stateSnapshots.latestSnapshot });
 
 // Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
-// changes neither: Main shown in it stays live (chat.js reconciles it quietly once shown), Main away waits to be shown.
+// changes neither: Main shown in it stays live (chat.js draws what it kept once shown), Main away waits to be shown.
 function syncMainLifetime(how = 'return', showEvent) {
     if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
     else if (!document.hidden && mainChat.ws.paused) {
         rooms.restore(mainChat, showEvent);
-        enterMain(how, false);
+        enterMain(how);
     }
 }
 document.addEventListener('visibilitychange', (event) => {
@@ -772,9 +772,8 @@ function closeProjectPanel({ sync = true, reveal = false } = {}) {
     // Leaving a Project for Main is a return (enterMain), made here beside it; covered, it is Main's coming back
     // (syncMainLifetime, in the sync above or here). A reveal keeps its anchor.
     if (!activeId || state.activePage !== 'chat' || reveal) return;
-    if (beside) { enterMain(); return; }
-    if (!sync) syncMainLifetime();
-    void acknowledgeMainAfterPaint();  // Main is the room on screen again: what came while it was covered is read now
+    if (beside) enterMain();
+    else if (!sync) syncMainLifetime();
 }
 
 async function openProjectPanel(project, { closeDrawer = true, openOnly = false, taskId = '', quizId = '', sourceReveal = null, answer = null, pointer = false, latest = false, map = false } = {}) {
@@ -801,6 +800,7 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
     // A registry row opens directly; resolve a reference by id before changing rooms. Only jumps need a return.
     if (!(Number.isSafeInteger(project.chat_id) && project.chat_id > 1)) project = await resolveProjectRoom(project, navigation);
     if (!project) return;
+    state.projectChatIds.add(project.chat_id);  // known from here: a refused send's notice carries no stamp (gateway/ws.py)
     projectReveals.clear();
     // perf2 P4.2: signal chat.js that a panel open is in flight so Main's
     // deferred first hydration yields the CPU to this build/paint.
@@ -985,6 +985,11 @@ async function revealQuotedSource(address, chatId, isCurrent, locate = null, con
         const matches = address.startsWith('task:') ? page.anchor.task_id === address.slice(5)
             : page.anchor.row_address === address && page.anchor.chat_id === chatId;
         if (!matches) return { state: 'unknown' };
+        // A letter's words too long for its card are read before the room changes too (peer_letter_card.js `letterLocator`).
+        if (locate?.ready) {
+            await locate.ready(page, (project ? projectInstances.get(project.id) : mainChat)?.page);
+            if (!current()) return null;
+        }
         if (project) return openProjectPanel(project, { openOnly: true, sourceReveal: { address, page, current: isCurrent, locate, continues } });
     }
     if (await showPage('chat', { reveal: true, origin, continues }) === false) return null;
@@ -1302,7 +1307,7 @@ function openProjectMenu(item, { anchor = null, point = null } = {}) {
     // and its words, and what its time stands for.
     const said = (row) => {
         const summary = projectActivityIndex.byChat.get(String(row.chat_id)) || IDLE_SUMMARY;
-        return { name: String(row.name || ''), status: { view: markView({ mark: summary.mark, owner: summary.owner,
+        return { name: String(row.name || ''), name_is_fallback: row.name_is_fallback, status: { view: markView({ mark: summary.mark, owner: summary.owner,
             unread: row._unread }), word: summary.word, text: markWords(summary, row._unread) }, when: whenWords(row) };
     };
     const kebab = item.querySelector('.nav-project-kebab');
@@ -1389,9 +1394,8 @@ document.getElementById('nav-projects-add')?.addEventListener('click', async (ev
 });
 
 // Callers that must observe a read taken AFTER their own change (or after a
-// socket open) force one, coalesced behind an in-flight read; the boot prefetch
-// and the periodic poll join whatever page-wide read is in flight. Every read
-// settles within its lifetime, so the boot's socket connect never waits forever.
+// socket open) force one, coalesced behind an in-flight read; the boot read
+// and the periodic poll join whatever page-wide read is in flight.
 async function refreshProjectsNav(force = true, showEvent) {
     const request = await stateSnapshots.gate(force, undefined, showEvent);
     if (request) await readStateSnapshot(stateSnapshots, request);
@@ -1451,7 +1455,7 @@ readInitialPreferences()
 // answers the chosen tag and the memory the overlay paints from at /api/ui/i18n. Other
 // clients learn about a change from the frames below; the settings save path broadcasts
 // nothing, so these are the only cross-client signals.
-markBootRead(apiClient.uiI18n()
+markBootRead(apiClient.uiI18n(storedLanguage())
     .then((i18n) => setLanguage(i18n.language, i18n).then(() => i18n))
     .catch(() => setLanguage(storedLanguage()).then(() => null)));
 ws.on('ui_language_changed', () => { refreshDictionary(); });
@@ -1476,7 +1480,8 @@ ws.on('open', ({ offerStateRead } = {}) => {
 });
 ws.on('close', () => {
     activitySocketDisconnected = true;
-    stateSnapshots.retire();
+    // A first connection that fails ended nothing: over HTTP the page still learns its Projects and budget.
+    if (ws.previouslyConnected()) stateSnapshots.retire();
     markProjectActivityUnknown();
 });
 // A backend-created project (e.g. the agent's promote_chat_to_task tool) pushes
@@ -1527,6 +1532,7 @@ const fadedScrollers = Array.from(document.querySelectorAll('.scroll-fade-y'), (
 // Inside Telegram the host's chrome follows the shell (host_telegram.js); a no-op elsewhere.
 const telegramHost = createTelegramHost({ layers });
 telegramHost.bind();
+const telegramReopen = bindTelegramReopen({ ws });
 window.addEventListener('pagehide', (event) => {
     if (event.persisted) return;
     evolution.dispose();
@@ -1536,6 +1542,7 @@ window.addEventListener('pagehide', (event) => {
     disposeFiles?.();
     fadedScrollers.forEach((el) => replaceScrollFade(el));  // what is live on each, not the binding made at start (Files swaps its preview's)
     telegramHost.dispose();
+    telegramReopen.dispose();
     releaseMobileKeyboardForDrawer.dispose?.();
     disposeDrawerDrag();
     disposeProjectRowGesture();
@@ -1563,8 +1570,7 @@ bindDocumentSelectionDismissal(document, { onPress: () => rooms.forgetShownSelec
 // Every strip (.ui-segment-group) on every page gets the one travelling fill, wherever its markup came from.
 watchSegmentFills(document.body);
 
-// Populate the project-thread isolation set BEFORE opening the socket so the live
-// fan-out never misclassifies an early project frame as main-chat traffic during
-// startup (chat.js::isMyThread relies on state.projectChatIds). Connect even if
-// the prefetch fails, then ws.on('open') keeps it fresh.
-refreshProjectsNav(false).finally(() => ws.connect());
+// The socket waits for no state read. Until a body names the Projects, the server's own stamp (`project_thread`) keeps
+// their rows out of Main (chat_activity.js mainThreadAccepts); the boot read serves a page whose socket cannot open.
+refreshProjectsNav(false);
+ws.connect();

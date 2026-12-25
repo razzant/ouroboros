@@ -259,6 +259,8 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     _write(root / "memory/identity.md", b"invented previous memory")
     note = root / "projects/example/knowledge/note.md"
     _write(note, b"invented project note")
+    opened = root / "opened_files/report.docx-0123456789ab/report.docx"
+    _write(opened, b"edited after Open")
     identity = state_initialization.request_runtime_reset(root, launch_protection=lambda: "local")
     assert _hand_off(root) == "reset_requested"
 
@@ -277,6 +279,7 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     receipt_data = witness[state_initialization._CLEANUP_DONE_KEY]
     assert receipt_data["initialization_id"] == identity and "memory" in receipt_data["deleted"]
     assert not (root / "memory/identity.md").exists()
+    assert opened.read_bytes() == b"edited after Open", "the dialog says that files opened from chat are not touched"
     assert registry.registry_path(root).exists() == published
     if published:
         prior = registry.registry_path(root).stat()
@@ -1116,7 +1119,7 @@ def test_reset_keeps_what_belongs_to_the_installation_and_to_processes_that_outl
                  "owned_processes.pending"):
         kept[f"{name}/invented.bin"] = _write(root / "state" / name / "invented.bin", f"invented {name}".encode())
     for name in ("installation_scope.json", "process_ledger.jsonl", "owned_processes.json",
-                 "extension_companions.json", "server_process.json", SERVER_LOCK_NAME):
+                 "server_process.json", SERVER_LOCK_NAME):
         kept[name] = _write(root / "state" / name, f"invented {name}".encode())
     cleared = ("queue_snapshot.json", "migrations.json", "auth_secret.key", "skills/demo/enabled.json",
                "headless_tasks/invented/data/note.txt", "delegate_recovery/invented.json")
@@ -1588,9 +1591,6 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
         order.append("flag"), control_write(data_dir)))
     control_write = lambda data_dir: (data_dir / "state" / "panic_stop.flag").write_text("panic")  # noqa: E731
     monkeypatch.setattr(control.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
-    import ouroboros.platform_layer as platform_layer
-
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: order.append(("port", port)))
     # The real panic kills every multiprocessing child of THIS process; in a test that
     # would include another test's process-global event bus manager, leaving a dead
     # proxy that breaks every later emission. Like the other in-process panic tests.
@@ -1599,12 +1599,10 @@ def test_panic_requests_every_physical_stop_before_any_persistence_and_never_wai
     with pytest.raises(SystemExit):
         control.execute_panic_stop(  # a stalled log handler and a held clock lock block nothing either
             SimpleNamespace(stop=lambda: release.wait(30)),
-            lambda **kw: order.append("workers"), data_dir=root, panic_exit_code=99,
+            data_dir=root, panic_exit_code=99,
             log=SimpleNamespace(critical=lambda *a, **k: release.wait(30)))
     release.set()
     assert time.monotonic() - started < 15  # every write bounded, never awaited
-    assert "workers" not in order  # lifelines own pooled child requests
-    assert not [step for step in order if isinstance(step, tuple) and step[0] == "port"]  # no port sweep
     assert order.index("flag") < order.index("state")
     assert (root / "state" / "panic_stop.flag").read_text() == "panic"
 
@@ -2031,7 +2029,7 @@ def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root
     assert attempts[:3] == ["campaign", "state", "cancel"]
     assert evolution_lifecycle._STOP_LATCH["stopped"] is True
     # The owner command's reply: what did not persist stays in it, and it is settled (``completed``) as it always was.
-    assert status == "completed" and text.startswith("🧬 Evolution campaign: OFF — post-task auto-evolution also paused until /evolve start")
+    assert status == "completed" and text.startswith("🧬 Evolution campaign: stopped. Ouroboros starts no new one by itself until you start a campaign. The Stop holds")
     assert "campaign stop intent (OSError) and runtime state (OSError) did not persist" in text
     assert said["notice"]["code"] == "evolution_campaign_off" and said["notice"]["values"] == {
         "campaign_error": "OSError", "reason": "OSError"}

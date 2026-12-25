@@ -1,0 +1,106 @@
+{
+  "talk": {
+    "Morning. What did I miss? (2)": {"you": {"ru": "Доброе утро. Что я пропустил?", "en": "Morning. What did I miss?"}, "at": "8:02", "row_address": "row:1"},
+    "Three things while you were away. The… (2)": {
+      "ouroboros": {
+        "ru": "Три вещи, пока тебя не было. Тесты биллинга прошли. Дайджест уйдёт в пятницу в 9:00. И я ответил Майе в Slack про дату запуска. Один вопрос ждёт тебя.",
+        "en": "Three things while you were away. The billing tests pass. The digest goes out Friday at 9:00. And I answered Maya in Slack about the launch date. One question is waiting for you."
+      },
+      "at": "8:02:20",
+      "row_address": "row:2"
+    }
+  },
+  "answers": {
+    "/api/ui/contributions": {
+      "contributions": [
+        {
+          "key": "device_voice:tts",
+          "skill": "device_voice",
+          "skill_label": "Device voice",
+          "label": "This device",
+          "provides": "tts",
+          "runtime": "client",
+          "destination": "device",
+          "revision": "1"
+        },
+        {
+          "key": "templates:explain_simpler",
+          "id": "explain_simpler",
+          "skill": "templates",
+          "skill_label": "Composer buttons",
+          "label": "Explain simpler",
+          "placement": "composer.plus",
+          "order": 1,
+          "revision": "1",
+          "action": {"verb": "draft.insert", "text": "Explain your last answer more simply, with an example."}
+        },
+        {
+          "key": "templates:summarize_chat",
+          "id": "summarize_chat",
+          "skill": "templates",
+          "skill_label": "Composer buttons",
+          "label": "Summarize this chat",
+          "placement": "composer.plus",
+          "order": 2,
+          "revision": "1",
+          "action": {"verb": "draft.insert", "text": "Summarize what we decided in this chat and what is still open."}
+        },
+        {
+          "key": "templates:check_text",
+          "id": "check_text",
+          "skill": "templates",
+          "skill_label": "Composer buttons",
+          "label": "Check my text",
+          "placement": "composer.plus",
+          "order": 3,
+          "revision": "1",
+          "action": {"verb": "draft.insert", "text": "Check the text below for mistakes and unclear places, then show a corrected version:"}
+        }
+      ],
+      "offers": {},
+      "preferences": {"voice": {"tts": "device_voice:tts"}},
+      "voice": {},
+      "icons": [],
+      "problems": {}
+    }
+  },
+  "screens": {
+    "card": {
+      "rooms": {"1": ["Morning. What did I miss? (2)", "Three things while you were away. The… (2)"]},
+      "do": [
+        ["end"],
+        ["hover", "#chat-messages .chat-bubble.assistant:not(.typing-bubble)"],
+        ["tap", "#chat-messages .chat-bubble.assistant:not(.typing-bubble) [aria-label*=\"hare\"]"],
+        ["tap", "dialog[open] [data-share-format=\"card\"]"],
+        ["wait", 1.5]
+      ]
+    },
+    "menu": {
+      "rooms": {"1": ["Morning. What did I miss? (2)", "Three things while you were away. The… (2)"]},
+      "do": [["end"], ["menu", "#chat-messages .chat-bubble.assistant:not(.typing-bubble)"]]
+    },
+    "plus": {"rooms": {"1": ["Morning. What did I miss? (2)", "Three things while you were away. The… (2)"]}, "do": [["end"], ["tap", "#chat-plus"]]},
+    "quote": {
+      "rooms": {"1": ["Morning. What did I miss? (2)", "Three things while you were away. The… (2)"]},
+      "do": [["end"], ["select", {"ru": "Тесты биллинга прошли.", "en": "The billing tests pass."}]]
+    },
+    "quoted": {
+      "rooms": {"1": ["Morning. What did I miss? (2)", "Three things while you were away. The… (2)"]},
+      "do": [
+        ["end"],
+        ["select", {"ru": "Тесты биллинга прошли.", "en": "The billing tests pass."}],
+        ["tap", ".chat-reply-selection-action"],
+        ["fill", "#chat-input", {"ru": "Сколько тестов и что проверяли?", "en": "How many tests, and what did they check?"}],
+        ["end"]
+      ]
+    },
+    "share": {
+      "rooms": {"1": ["Morning. What did I miss? (2)", "Three things while you were away. The… (2)"]},
+      "do": [
+        ["end"],
+        ["hover", "#chat-messages .chat-bubble.assistant:not(.typing-bubble)"],
+        ["tap", "#chat-messages .chat-bubble.assistant:not(.typing-bubble) [aria-label*=\"hare\"]"]
+      ]
+    }
+  }
+}

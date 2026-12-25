@@ -1,12 +1,16 @@
-"""The scalar and body reads of dated and paged chat history, in its public reading order."""
+"""The scalar and body reads of filtered and paged chat history, in its public reading order."""
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import re
+import sqlite3
+import threading
 
 import pytest
 
-from ouroboros import chat_chain as cc, dialogue_store as ds, place_arrivals
+from ouroboros import chat_chain as cc, dialogue_store as ds, place_arrivals, store
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time
 from ouroboros.memory import Memory
@@ -226,7 +230,7 @@ def _dated_store(root, *, past_range=False):
         *(_PAST_RANGE if past_range else ())))
 
 
-_DATED_CALLS = {
+_FILTERED_CALLS = {
     "narrow": {"count": 7, "date_from": _NARROW},
     "both ends": {"count": 100, "date_from": _NARROW, "date_to": "2026-11-29T01:00:50+00:00"},
     "to the first instant": {"count": 100, "date_to": "2026-11-29T00:00:00Z"},
@@ -240,6 +244,13 @@ _DATED_CALLS = {
     "past the end": {"count": 5, "offset": 1000, "date_from": _NARROW},
     "actor": {"count": 5, "date_from": _NARROW, "actor_id": "user-1"},
     "unknown key": {"count": 5, "date_from": _NARROW, "unknown": "x"},
+    "recipe, no date": {"count": 100, **_SLACK},
+    "provider, no date, offset": {"count": 2, "offset": 1, "provider": "telegram"},
+    "actor, no date": {"count": 5, "actor_id": "user-1"},
+    "absent, no date": {"count": 5, "conversation_id": "C404"},
+    "UTF-8 substring, no date": {"count": 5, "search": "ПРИВЕТ"},
+    "substring of a recipe, no date": {"count": 5, "search": "THREAD", **_SLACK},
+    "substring past the end, no date": {"count": 5, "offset": 1000, "search": "row"},
     "bad bound": {"count": 5, "date_from": "not a date"},
     "bound past year 1": {"count": 5, "date_to": "0001-01-01T00:00:00+01:00"},
 }
@@ -253,33 +264,65 @@ _PAST_RANGE_CALLS = {
 
 
 def _every_row(monkeypatch):
-    """The read of every row in stored order in place of the dated read: ``predicate`` alone decides, as before it."""
-    monkeypatch.setattr(cc, "dated_rows", lambda root, *, upper, matches: ds.iter_rows(root, "chat", upper=upper))
+    """One reader of every row in stored order in place of the dated and the overlapped read: ``predicate`` alone decides."""
+    for name in ("dated_rows", "whole_stream"):
+        monkeypatch.setattr(cc, name, lambda root, *, upper, matches=None: ds.iter_rows(root, "chat", upper=upper))
 
 
-def test_dated_pages_are_the_read_of_every_rows_pages(tmp_path, monkeypatch):
-    """A date bound, alone or with a transport filter (the Presence recipe, narrow and wide), an actor, a substring or an
-    unknown key, at any page and continued by its snapshot, answers byte for byte as the read of every row in stored
-    order, over a fully imported store and one still importing. The filter's own parse judges the stamps, so a zone, a
-    naive time or a number keeps its row. The legacy substring and transport filters decide whether an overflowing
-    time is reached. A bad bound of the caller's is refused before any read."""
+def _narrow_windows(monkeypatch, coordinates=64):
+    """``whole_stream`` reads a small store as a history longer than one window, whichever SQLite runs the test."""
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "WAL")
+    monkeypatch.setattr(cc, "_WINDOW", coordinates)
+
+
+def _limit_threads(monkeypatch, allowed):
+    """From here the system starts ``allowed`` of ``whole_stream``'s threads and refuses the next: the ones it was asked for."""
+    start, tried = threading.Thread.start, []
+
+    def limited(thread):
+        if thread.name.startswith("chat-stream"):
+            tried.append(thread)
+            if len(tried) > allowed:
+                raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", limited)
+    return tried
+
+
+def _importing_store(root):
+    _dialogue.seed(root, archives={"chat_20261128T000000.jsonl": [
+        {"ts": "2026-11-28T00:00:00Z", "chat_id": 1, "direction": "out", "text": "archived"}]})
+    ds.ensure(root)
+    ds.append(root, "chat", {"ts": "2026-11-29T01:00:41Z", "chat_id": 1, "direction": "out", "text": "live"})
+    return Memory(drive_root=root)
+
+
+def test_filtered_pages_are_the_read_of_every_rows_pages(tmp_path, monkeypatch):
+    """A date bound, a transport filter (the Presence recipe, narrow and wide), an actor, a substring or an unknown key,
+    alone or together, at any page and continued by its snapshot, answers byte for byte as one reader of every row in
+    stored order, over a fully imported store and one still importing. The filter's own parse judges the stamps, so a
+    zone, a naive time or a number keeps its row. The legacy substring and transport filters decide whether an
+    overflowing time is reached. A bad bound of the caller's is refused before any read."""
+    _narrow_windows(monkeypatch, 4096)
     _dated_store(tmp_path / "imported")
     (tmp_path / "past").mkdir()
     _append_dated(tmp_path / "past", (("2026-11-29T01:00:41Z", 1, "in range", {"provider": "telegram"}), *_PAST_RANGE))
-    importing = tmp_path / "importing"
-    _dialogue.seed(importing, archives={"chat_20261128T000000.jsonl": [
-        {"ts": "2026-11-28T00:00:00Z", "chat_id": 1, "direction": "out", "text": "archived"}]})
-    ds.ensure(importing)
-    ds.append(importing, "chat", {"ts": "2026-11-29T01:00:41Z", "chat_id": 1, "direction": "out", "text": "live"})
-    memory, past, pending = (Memory(drive_root=tmp_path / name) for name in ("imported", "past", "importing"))
-    dated = {name: memory.chat_history(**call) for name, call in _DATED_CALLS.items()}
+    memory, past = (Memory(drive_root=tmp_path / name) for name in ("imported", "past"))
+    pending = _importing_store(tmp_path / "importing")
+    dated = {name: memory.chat_history(**call) for name, call in _FILTERED_CALLS.items()}
     token = re.search(r"snapshot=([0-9a-f]{64})", dated["narrow"]).group(1)
     dated_next = memory.chat_history(count=7, offset=7, date_from=_NARROW, snapshot=token)
+    found = memory.chat_history(count=7, search="ROW")
+    token_found = re.search(r"snapshot=([0-9a-f]{64})", found).group(1)
+    found_next = memory.chat_history(count=7, offset=7, search="row", snapshot=token_found)
     dated_past = {name: past.chat_history(**call) for name, call in _PAST_RANGE_CALLS.items()}
     unknown = pending.chat_history(date_from=_WIDE)
     _every_row(monkeypatch)
-    assert {name: memory.chat_history(**call) for name, call in _DATED_CALLS.items()} == dated
+    assert {name: memory.chat_history(**call) for name, call in _FILTERED_CALLS.items()} == dated
     assert memory.chat_history(count=7, offset=7, date_from=_NARROW, snapshot=token) == dated_next
+    assert memory.chat_history(count=7, search="ROW") == found
+    assert memory.chat_history(count=7, offset=7, search="row", snapshot=token_found) == found_next
     assert {name: past.chat_history(**call) for name, call in _PAST_RANGE_CALLS.items()} == dated_past
     assert pending.chat_history(date_from=_WIDE) == unknown
     assert unknown.startswith("Showing 1 of 1 observed messages") and "completeness unknown" in unknown
@@ -289,6 +332,9 @@ def test_dated_pages_are_the_read_of_every_rows_pages(tmp_path, monkeypatch):
     assert dated["recipe wide"].startswith("Showing 3 of 3 messages"), dated["recipe wide"]
     assert "zone ahead" in dated["both ends"] and "zone behind" in dated["both ends"], "each at its time, not its text"
     assert "Привет" in dated["UTF-8 substring"], dated["UTF-8 substring"]
+    assert "Привет" in dated["UTF-8 substring, no date"], dated["UTF-8 substring, no date"]
+    assert dated["recipe, no date"].splitlines()[2:] == dated["recipe wide"].splitlines()[2:]
+    assert found_next.startswith("Showing 7 of ") and found_next != found, found_next
     assert dated["bad bound"] == "⚠️ TOOL_ERROR (chat_history): date_from must be an ISO-8601 timestamp"
     assert dated["bound past year 1"].startswith("⚠️ TOOL_ERROR (chat_history): "), dated["bound past year 1"]
     assert dated_past["refused by provider first"].startswith("Showing 1 of 1 messages")
@@ -360,6 +406,321 @@ def test_a_dated_read_decodes_only_the_rows_its_stamps_can_keep(tmp_path, monkey
     tally = {}
     assert list(dated_rows(tmp_path, upper=upper, matches=lambda stamp: stamp.endswith("41.123456Z"))) == []
     assert not tally
+
+
+def test_an_exact_filter_judges_the_decoded_id_however_its_line_spells_it(tmp_path, monkeypatch):
+    """The asked id is compared with ``str`` of the decoded value, which the stored line can spell otherwise (``\\u``
+    escapes, an escaped slash, NUL, a number, a truth value, a list): the bytes of a line prove no row's absence."""
+    _narrow_windows(monkeypatch, 1024)
+    spellings = {"C7": ('"C7"', r'"\u00437"'), "a/b": ('"a/b"', r'"a\/b"'), "7": ("7", '"7"', r'"\u0037"'),
+                 "1000.0": ("1e3", "1000.0", '"1000.0"'), "True": ("true", '"True"'), "x\0y": (r'"x\u0000y"',),
+                 "['a']": ('["a"]',), "0": ('"0"',), "None": ('"None"',), "C404": ()}
+    others = ('" C7 "', "0", "false", "null", '""')  # values no asked id equals: a falsy one reads as absent
+    lines = [f'{{"ts":"{_stamp(0)}","chat_id":1,"direction":"in","text":"t","transport":{{"conversation_id":{spelling}}}}}\n'
+             for spelled in (*spellings.values(), others) for spelling in spelled]
+    _dialogue.seed(tmp_path, live={"chat": [*lines, f'{{"ts":"{_stamp(0)}","chat_id":1,"text":"no transport"}}\n']})
+    _dialogue.import_all(tmp_path)
+    memory = Memory(drive_root=tmp_path)
+    for value, spelled in spellings.items():
+        kept, page = len(spelled), memory.chat_history(count=9, conversation_id=value)
+        assert page.startswith(f"Showing {kept} of {kept} messages" if kept else "(no messages matching query)."), (value, page)
+
+
+def test_a_row_that_cannot_be_read_fails_every_query(tmp_path, monkeypatch):
+    """A filter or search that no row answers is refused when a row cannot be decoded, although the row spells neither the
+    id nor the words and SQLite may still read it as JSON. An arrival whose record names no source is a row like any other."""
+    _narrow_windows(monkeypatch)
+    for text in ("one", "two", "three"):
+        ds.append(tmp_path, "chat", {"ts": _stamp(0), "chat_id": 1, "direction": "out", "text": text})
+    monkeypatch.setattr(cc, "_WINDOW", ds.stream_end(tmp_path, "chat") - 1)  # all rows in one window, as in one page
+    memory, calls = Memory(drive_root=tmp_path), ({"conversation_id": "C404"}, {"search": "absent"}, {"search": "arrival"})
+    arrival, damaged = b'{"type":"place_arrival","text":"arrival"}', list(ds.iter_rows(tmp_path, "chat"))[1].seq
+    refused = [("body", b"{", "TEXT"), ("body", b'{"text":"C4\xff4"}', "TEXT"), ("body", b'{"text":"x"}\0{', "TEXT"),
+               ("body", arrival, "BLOB"), ("dispatch_input", b"{", "TEXT"), ("dispatch_input", b"{}", "BLOB")]
+    read = [("dispatch_input", value, "TEXT") for value in (None, b"{}", b"[]", b'{"place_context_source_ref":null}')]
+    for column, value, kind in refused + read:
+        with ds.transaction(tmp_path, write=True) as conn:
+            conn.execute("UPDATE dialogue SET body=CAST(? AS TEXT),dispatch_input=NULL WHERE stream='chat' AND seq=?", (arrival, damaged))
+            conn.execute(f"UPDATE dialogue SET {column}=CAST(? AS {kind}) WHERE stream='chat' AND seq=?", (value, damaged))
+        answers = [memory.chat_history(**call) for call in calls]
+        starts = (["⚠️ TOOL_ERROR (chat_history): "] * 3 if (column, value, kind) in refused else
+                  ["(no messages matching query)."] * 2 + ["Showing 1 of 1 messages"])
+        assert all(map(str.startswith, answers, starts)), (column, value, answers)
+        with monkeypatch.context() as alone:
+            _every_row(alone)
+            assert [memory.chat_history(**call) for call in calls] == answers, (column, value)
+
+
+def test_overlapped_windows_answer_as_one_reader(tmp_path, monkeypatch):
+    """``whole_stream`` gives one reader's rows in its order wherever a window ends, in windows narrower than a row and
+    although a later window is read first. Every window is captured once, within its caller's wait budget, and at most
+    ``_AHEAD`` run ahead of the consumer; a failed one raises after the rows before it and no thread outlives the read."""
+    _narrow_windows(monkeypatch)
+    _dated_store(tmp_path)
+    upper, real, asked, later = list(ds.iter_rows(tmp_path, "chat"))[-1].seq, ds._page, [], threading.Event()
+    alone = list(ds.iter_rows(tmp_path, "chat", upper=upper))
+    for coordinates in (alone[1].seq, alone[1].seq + 1, 64):  # a row first in its window, last in it, over several
+        monkeypatch.setattr(cc, "_WINDOW", coordinates)
+        assert list(cc.whole_stream(tmp_path, upper=upper)) == alone, coordinates
+    assert min(row.length for row in alone) > cc._WINDOW
+
+    def windows(conn, where, bounds):
+        asked.append(bounds[0])
+        assert store.bounded_wait(60) == 5, "a window waits no longer than its caller may"
+        if bounds[0] == 0:
+            assert later.wait(60), "the second window waits for the first"
+        page = real(conn, where, bounds)
+        if bounds[0] == cc._WINDOW:
+            later.set()
+        return page
+
+    monkeypatch.setattr(ds, "_page", windows)
+    with store.acquisition_budget(5):
+        assert list(cc.whole_stream(tmp_path, upper=upper)) == alone
+        assert sorted(asked) == list(range(0, upper, cc._WINDOW))
+        asked.clear()
+        rows = cc.whole_stream(tmp_path, upper=upper)
+        assert next(rows) == alone[0]
+        rows.close()
+    assert sorted(asked) == [cc._WINDOW * index for index in range(cc._AHEAD + 1)]
+    broken, taken = alone[len(alone) // 2].seq, []
+
+    def fail(conn, where, bounds):
+        if bounds[0] <= broken < bounds[1]:
+            raise ds.StoreLost("database disk image is malformed")
+        return real(conn, where, bounds)
+
+    monkeypatch.setattr(ds, "_page", fail)
+    with pytest.raises(ds.StoreLost, match="malformed"):
+        for row in cc.whole_stream(tmp_path, upper=upper):
+            taken.append(row)
+    assert taken == [row for row in alone if row.seq < broken]
+    assert not [thread.name for thread in threading.enumerate() if thread.name.startswith("chat-stream")]
+
+
+def _on_opening(monkeypatch, before):
+    """``before(n)`` runs as the ``n``-th read of ``whole_stream``'s threads is opened, ahead of its snapshot; the list
+    returned grows by one with each snapshot they take."""
+    real, numbers, opened = ds.transaction, itertools.count(), []
+
+    @contextlib.contextmanager
+    def opening(*args, **kwargs):
+        windowed = threading.current_thread().name.startswith("chat-stream")
+        if windowed:
+            before(next(numbers))
+        with real(*args, **kwargs) as conn:
+            if windowed:
+                opened.append(True)
+            yield conn
+
+    monkeypatch.setattr(ds, "transaction", opening)
+    return opened
+
+
+def test_no_window_shows_an_older_state_than_a_lower_one(tmp_path, monkeypatch):
+    """Every row is edited, the last one first, while a slow window is still being opened. One reader that finds a row
+    edited finds all later ones edited; so do windows read at once, for none opens before a lower one has its snapshot."""
+    _narrow_windows(monkeypatch)
+    seqs = [ds.append(tmp_path, "chat", {"ts": _stamp(n), "chat_id": 1, "direction": "out", "text": "as sent"}).seq
+            for n in range(cc._AHEAD + 2)]
+    upper = ds.stream_end(tmp_path, "chat")
+    assert len({seq // cc._WINDOW for seq in seqs}) == len(seqs), "a window holds one row at most"
+
+    def edit():
+        for seq in reversed(seqs):
+            ds.revise_text(tmp_path, "chat", seq, "edited")
+
+    def slow_first(number):
+        if number == 0:
+            threading.Event().wait(0.3)  # the others may open meanwhile, if they do not wait for this one
+            editor = threading.Thread(target=edit)
+            editor.start()
+            editor.join()
+
+    _on_opening(monkeypatch, slow_first)
+    assert [row.row["text"] for row in cc.whole_stream(tmp_path, upper=upper)] == ["edited"] * len(seqs)
+
+
+@pytest.mark.parametrize("refused", [0, 2, 7], ids=["the first", "one of the first", "a later one"])
+def test_a_window_refused_before_its_snapshot_ends_the_read_in_its_turn(tmp_path, monkeypatch, refused):
+    """The store stays busy from one window on. The rows before it are given, its refusal is raised, no window past it is
+    asked for (each would wait out the same budget) and none waits for the snapshot it never had."""
+    _narrow_windows(monkeypatch)
+    _dated_store(tmp_path)
+    upper, alone = ds.stream_end(tmp_path, "chat"), list(ds.iter_rows(tmp_path, "chat"))
+    assert upper > (refused + cc._AHEAD) * cc._WINDOW
+    numbers, taken = [], []
+
+    def busy(number):
+        numbers.append(number)
+        if number >= refused:
+            raise ds.StoreBusy("the store stays busy")
+
+    opened = _on_opening(monkeypatch, busy)
+    with pytest.raises(ds.StoreBusy, match="stays busy"):
+        for row in cc.whole_stream(tmp_path, upper=upper):
+            taken.append(row)
+    assert taken == [row for row in alone if row.seq < refused * cc._WINDOW]
+    assert numbers == list(range(refused + 1)) and len(opened) == refused
+    assert not [thread.name for thread in threading.enumerate() if thread.name.startswith("chat-stream")]
+
+
+def test_without_all_its_threads_the_caller_captures_each_window_once(tmp_path, monkeypatch):
+    """A history of one window, a store without WAL and a container that refuses a thread, whichever one it is, are read
+    by the caller alone: every window is captured once, in its order, and none by a thread that did start. The first two
+    ask for no pool, and the last one's has ended before the caller reads. Without WAL, where each read waits for a commit,
+    a window is as wide as the threads' together."""
+    def read_alone(root, allowed, tried, width=1):
+        upper, rows, real, captured = ds.stream_end(root, "chat"), list(ds.iter_rows(root, "chat")), ds._page, []
+        pool, pools = cc.ThreadPoolExecutor, []
+
+        def page(conn, where, bounds):
+            captured.append((threading.current_thread(), bounds[0]))
+            assert not any(thread.is_alive() for thread in asked)
+            return real(conn, where, bounds)
+
+        with monkeypatch.context() as limits:
+            limits.setattr(ds, "_page", page)
+            limits.setattr(cc, "ThreadPoolExecutor", lambda *args, **kwargs: pools.append(args) or pool(*args, **kwargs))
+            asked = _limit_threads(limits, allowed)
+            assert list(cc.whole_stream(root, upper=upper)) == rows
+        assert captured == [(threading.current_thread(), lower) for lower in range(0, upper, width * cc._WINDOW)], allowed
+        assert len(asked) == tried and len(pools) == bool(tried)
+        return len(captured)
+
+    _narrow_windows(monkeypatch, 1 << 20)
+    _dated_store(tmp_path / "wal")
+    assert read_alone(tmp_path / "wal", 0, 0) == 1
+    monkeypatch.setattr(cc, "_WINDOW", 1024)
+    for allowed in range(cc._AHEAD):
+        assert read_alone(tmp_path / "wal", allowed, allowed + 1) > cc._AHEAD + 1
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    monkeypatch.setattr(cc, "_WINDOW", 16)
+    for tier in (ds.TIER_ENFORCED, ds.TIER_NAME):
+        (tmp_path / tier).mkdir()
+        monkeypatch.setattr(ds, "probed_tier", lambda _root, tier=tier: tier)
+        _append_dated(tmp_path / tier, ((_NARROW, 1, "one", {}), (_NARROW, 1, "two", {})))
+        assert ds.header_tier(tmp_path / tier) == tier
+        assert read_alone(tmp_path / tier, 0, 0, cc._AHEAD) > 1
+
+
+@pytest.mark.parametrize("journal, coordinates, threads", [
+    ("WAL", 512, True), ("WAL", 1 << 20, True), ("WAL", 512, False), ("PERSIST", 512, True),
+], ids=["threads", "one window", "no thread", "no WAL"])
+def test_a_window_past_the_length_limit_is_split_in_its_own_snapshot(tmp_path, monkeypatch, journal, coordinates, threads):
+    """Whoever captures the windows, a row revised to more bytes than several of them span is read once, at its unchanged
+    coordinate. Rows of a window that only together pass SQLite's length limit are all read, from the snapshot that was
+    refused; a row past it alone fails the read after the rows of the windows before. ``coordinates``: what one read spans."""
+    _narrow_windows(monkeypatch, coordinates if journal == "WAL" else coordinates // cc._AHEAD)
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: journal)
+    seqs = [ds.append(tmp_path, "chat", {"ts": _stamp(n), "chat_id": 1, "direction": "out", "text": f"row {n}"}).seq
+            for n in range(20)]
+    long, beside = seqs[10], seqs[11]
+    ds.revise_text(tmp_path, "chat", long, "a longer text " * 300)
+    upper, real, alone = ds.stream_end(tmp_path, "chat"), ds._page, list(ds.iter_rows(tmp_path, "chat"))
+    assert [row.seq for row in alone] == seqs and long // coordinates == beside // coordinates
+    if not threads:
+        _limit_threads(monkeypatch, 0)
+    assert list(cc.whole_stream(tmp_path, upper=upper)) == alone
+    with ds.transaction(tmp_path, write=False) as conn:
+        limit = len(real(conn, "WHERE stream='chat' AND seq=?", (long,)))
+    refused, revised = [], threading.Thread(target=ds.revise_text, args=(tmp_path, "chat", beside, "revised meanwhile"))
+
+    def limited(conn, where, params):
+        page = real(conn, where, params)
+        if len(page) > limit:
+            if not refused and journal == "WAL":  # another writer, between the refused page and the smaller ones
+                revised.start()
+                revised.join()
+            refused.append(params)
+            raise sqlite3.DataError("string or blob too big")
+        return page
+
+    monkeypatch.setattr(ds, "_page", limited)
+    assert list(cc.whole_stream(tmp_path, upper=upper)) == alone and refused
+    assert (ds.row_at(tmp_path, "chat", beside).row["text"] == "revised meanwhile") == (journal == "WAL")
+    limit, taken = limit - 1, []
+    with pytest.raises(ds.StoreLost, match="too big"):
+        for row in cc.whole_stream(tmp_path, upper=upper):
+            taken.append(row)
+    assert taken == [row for row in alone if row.seq < long // coordinates * coordinates]
+    assert bool(taken) == (upper > coordinates)
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setlimit"), reason="Connection.setlimit needs Python 3.11+")
+def test_many_short_rows_are_read_where_the_list_of_their_coordinates_passes_the_length_limit(tmp_path, monkeypatch):
+    """SQLite's own limit stands one byte below the JSON list of one page's coordinates, so below a window's too. A
+    refused page is cut by its bounds, in the same read, and every row is read once, in order."""
+    _dialogue.seed(tmp_path, live={"chat": [
+        {"ts": _stamp(0), "chat_id": 1, "direction": "out", "text": f"row {n}"} for n in range(3_000)]})
+    _dialogue.import_all(tmp_path)
+    rows, upper, transaction = list(ds.iter_rows(tmp_path, "chat")), ds.stream_end(tmp_path, "chat"), ds.transaction
+    assert len(rows) == 3_000 and upper <= cc._WINDOW, "one window holds them all"
+    limit, reads = len(json.dumps([row.seq for row in rows[:cc._WINDOW_PAGE]], separators=(",", ":"))) - 1, []
+
+    @contextlib.contextmanager
+    def limited(*args, **kwargs):
+        with transaction(*args, **kwargs) as conn:
+            reads.append(conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, limit))
+            try:
+                yield conn
+            finally:
+                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, reads[-1])
+
+    monkeypatch.setattr(ds, "transaction", limited)
+    assert list(cc.whole_stream(tmp_path, upper=upper)) == rows and len(reads) == 1
+
+
+def test_a_window_of_many_short_rows_is_decoded_a_bounded_page_at_a_time(tmp_path, monkeypatch):
+    """A window may hold more short rows than are to be decoded at once: its one read captures them ``_WINDOW_PAGE`` to
+    a page, each row once, in order, and finds a page's end by the key its rows are read by."""
+    _append_dated(tmp_path, [(_stamp(n), 1, f"row {n}", {}) for n in range(50)])
+    rows, upper, transaction = list(ds.iter_rows(tmp_path, "chat")), ds.stream_end(tmp_path, "chat"), ds.transaction
+    with transaction(tmp_path, write=False) as conn:
+        plan = " | ".join(str(r[-1]) for r in conn.execute("EXPLAIN QUERY PLAN " + cc._PAGE_END, (0, upper, 1)))
+    assert "PRIMARY KEY (stream=? AND seq>? AND seq<?)" in plan and "TEMP B-TREE" not in plan, plan
+    decoded, reads, sizes = ds._decoded, [], []
+
+    def counted(*pages):
+        records = decoded(*pages)
+        sizes.append(len(records))
+        return records
+
+    monkeypatch.setattr(cc, "_WINDOW_PAGE", 20)
+    monkeypatch.setattr(ds, "_decoded", counted)
+    monkeypatch.setattr(ds, "transaction", lambda *args, **kwargs: reads.append(kwargs) or transaction(*args, **kwargs))
+    assert list(cc.whole_stream(tmp_path, upper=upper)) == rows and len(reads) == 1 and sizes == [20, 20, 10]
+
+
+def test_only_an_undated_query_over_a_finished_import_reads_in_windows(tmp_path, monkeypatch):
+    """A filter or a search of ``chat_history`` reads a finished import in windows, and a row that lands while it reads
+    stays outside its frozen end. A page without a query, a date bound, another consumer's read of the whole stream and a
+    history still importing keep their own readers."""
+    root, real, landed, gate = tmp_path / "finished", ds.transaction, [], threading.RLock()
+    _narrow_windows(monkeypatch)
+    _append_dated(root, ((_NARROW, 1, "first row", {"provider": "telegram"}),))
+    monkeypatch.setattr(cc, "_WINDOW", ds.stream_end(root, "chat") - 1)  # the second window could reach past the end
+    memory, pending = Memory(drive_root=root), _importing_store(tmp_path / "importing")
+
+    def landing(*args, **kwargs):
+        if threading.current_thread().name.startswith("chat-stream"):
+            with gate:  # no window is read before the row lands
+                if not landed:
+                    landed.append(True)
+                    _append_dated(root, ((_NARROW, 1, "a row that landed", {"provider": "telegram"}),))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ds, "transaction", landing)
+    page = memory.chat_history(search="ROW")
+    assert landed and page.startswith("Showing 1 of 1 messages") and "landed" not in page, page
+    assert memory.chat_history(search="ROW").startswith("Showing 2 of 2 messages")
+    taken, windows = [], cc.whole_stream
+    monkeypatch.setattr(cc, "whole_stream", lambda root, *, upper: taken.append(root) or windows(root, upper=upper))
+    assert memory.chat_history(provider="telegram").startswith("Showing 2 of 2 messages") and taken == [root]
+    memory.chat_history(), memory.chat_history(date_from=_WIDE), pending.chat_history(search="live")
+    everything = memory.read_chat_generations()[0]
+    assert memory.read_chat_generations(predicate=lambda row: True)[0] == everything and len(everything) == 2
+    assert memory.read_chat_generations(exclude_a2a=True)[0] == everything and taken == [root]
 
 
 def test_a_timed_store_without_its_reading_index_reads_every_row(tmp_path):
@@ -457,50 +818,6 @@ def test_a_run_of_timed_rows_behind_the_untimed_rooms_is_not_walked(tmp_path):
     assert 0 < work[256] <= work[32] + 50, work
 
 
-def test_update_focus_retains_the_direct_page_and_refuses_one_past_its_bound(tmp_path, monkeypatch):
-    """The ordinary ``update_focus`` fixture (``test_cross_focus_awareness``: a running root under the real admission):
-    the retained source is the very bytes ``chat_history`` answers the same caller directly, both by the bounded read;
-    a page whose answer passes the focus bound, counted on that answer, is refused and nothing is retained."""
-    import types
-
-    from ouroboros.task_results import STATUS_RUNNING, write_task_result
-    from ouroboros.tools import project_journal as pj
-    from ouroboros.tools.control_runtime import _chat_history
-    from tests._store_shared import read_result
-
-    served, real = [], cc.reading_tail
-    monkeypatch.setattr(cc, "reading_tail", lambda *args, **kwargs: served.append(1) or real(*args, **kwargs))
-
-    def running_root(name):
-        data = tmp_path / name
-        monkeypatch.setattr("ouroboros.config.DATA_DIR", data)
-        write_task_result(data, "root", STATUS_RUNNING, project_id="alpha")
-        return data, types.SimpleNamespace(task_id="root", drive_root=data, project_id="alpha", is_direct_chat=False,
-                                           event_queue=None,
-                                           task_metadata={"root_task_id": "root", "budget_drive_root": str(data)})
-
-    normal, ctx = running_root("normal")
-    _reading_store(normal, "timed")
-    direct = _chat_history(ctx)
-    assert type(direct) is str and direct.startswith("Showing 100 of ")
-    assert pj._update_focus(ctx, "Reading the newest conversation", {"reader": "chat_history"}).startswith("OK: focus[root]")
-    from tests._source_store_helpers import read_retained_source_bytes
-
-    handle = read_result(normal, "root")["focus"]["source_handle"]
-    assert read_retained_source_bytes(normal, "root", handle) == direct.encode("utf-8")
-
-    large, ctx = running_root("large")
-    _dialogue.seed(large, live={"chat": [{"ts": _stamp(index), "chat_id": 1, "direction": "out",
-                                           "text": f"long answer {index} " + "x" * 3000} for index in range(100)]})
-    _dialogue.import_all(large)
-    direct = _chat_history(ctx)
-    size = len(direct.encode("utf-8"))
-    assert size > pj._FOCUS_SOURCE_MAX_BYTES
-    refused = pj._update_focus(ctx, "Reading a page too large to retain", {"reader": "chat_history"})
-    assert "FOCUS_SOURCE_UNRESOLVED" in refused and f"answered {size} bytes" in refused
-    assert "focus" not in read_result(large, "root") and len(served) == 4
-
-
 def test_project_source_checksum_keeps_legacy_utf8_and_distinguishes_posix_name_bytes():
     import hashlib
 
@@ -522,19 +839,12 @@ def test_project_source_checksum_keeps_legacy_utf8_and_distinguishes_posix_name_
     assert not entry_matches_source_ref(byte, [literal_ref])
 
 
-def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_it(tmp_path, monkeypatch):
-    """The same failure is an error at dispatch and no evidence for focus. A page quoting an error marker is a page;
-    a workpad starting with the old diagnostic prose is its own bytes."""
+def test_a_failed_history_read_is_a_typed_error_and_a_page_may_quote_one(tmp_path, monkeypatch):
     import sqlite3
 
-    from ouroboros.project_facts import project_workpad_path
-    from ouroboros.task_results import STATUS_RUNNING, write_task_result
-    from ouroboros.tools import project_journal as pj
     from ouroboros.tools.registry import ToolContext, ToolRegistry
-    from tests._store_shared import read_result
 
     monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
-    write_task_result(tmp_path, "root", STATUS_RUNNING, project_id="alpha")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", project_id="alpha",
                       task_metadata={"root_task_id": "root", "budget_drive_root": str(tmp_path)})
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
@@ -546,21 +856,14 @@ def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_
         for index, text in enumerate((quoted, byte_text), 1)
     ]})
     _dialogue.import_all(tmp_path)
-    retained, retain = [], pj._retain_focus_source
-    monkeypatch.setattr(pj, "_retain_focus_source", lambda *args: retained.append(args[3]) or retain(*args))
     good = registry.execute_result("chat_history", {})
     assert good.status == "ok" and quoted in good.text
     label = "[JSON literal] "
     [encoded] = [line[len(label):] for line in good.text.split("\n") if line.startswith(label)]
     assert json.loads(encoded).endswith(byte_text)
-    assert pj._update_focus(ctx, "Reading a page that quotes the words",
-                            {"reader": "chat_history"}).startswith("OK: focus[")
-    kept = read_result(tmp_path, "root")["focus"]
-    assert retained == [good.text] and good.text.startswith("Showing 2 of 2 messages")
-    reads = []
+    assert good.text.startswith("Showing 2 of 2 messages")
 
     def broken(*_args, **_kwargs):
-        reads.append(1)
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(Memory, "read_chat_generations", broken)
@@ -568,19 +871,3 @@ def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_
     assert (failed.status, failed.code) == ("error", "TOOL_ERROR")
     assert failed.meta["operation_outcome"] == "completed_no_effect"
     assert "disk I/O error" in failed.text
-    refused = pj._update_focus(ctx, "Reading what failed", {"reader": "chat_history"})
-    assert refused == "⚠️ FOCUS_SOURCE_UNRESOLVED (update_focus): chat_history refused: " + failed.text.splitlines()[0]
-    assert read_result(tmp_path, "root")["focus"] == kept and len(retained) == 1 and len(reads) == 2
-    page = project_workpad_path("alpha")
-    page.parent.mkdir(parents=True, exist_ok=True)
-    # Workpad focus keeps the page's own line endings, independent of the host writing the fixture.
-    previous = kept["source_handle"]
-    pages = ["(error reading history: quoted by my human)" + ending for ending in ("\n", "\r\n")]
-    for prose in pages:
-        page.write_bytes(prose.encode("utf-8"))
-        assert pj._update_focus(ctx, "A page that starts with the words",
-                                {"reader": "workpad_read"}).startswith("OK: focus[")
-        current = read_result(tmp_path, "root")["focus"]["source_handle"]
-        assert current != previous
-        previous = current
-    assert retained[1:] == pages
