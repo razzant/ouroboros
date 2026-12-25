@@ -1229,7 +1229,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
-    from ouroboros.delegate_invocation import QUEUED_WITHOUT_RUN_ID, start_is_unsent
+    from ouroboros.delegate_invocation import NOTHING_RAN, QUEUED_WITHOUT_RUN_ID, start_is_unsent
     from ouroboros.review_session_custody import with_transport_status
     from ouroboros.review_session_usage import bound_run_pending, join_pending_source_delivery
     from ouroboros.review_state_custody import lookup_recorded_continuation_start, pending_claim_observation
@@ -1297,7 +1297,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
         actor = _row_actor(slot, operation_id, row, state="not_dispatched",
-                           reason="The daemon definitively refused this reviewer's start.")
+                           reason=NOTHING_RAN)
         # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
         from ouroboros.review_session_usage import prompt_page_delivery
 

@@ -809,13 +809,13 @@ def _matched_attempt(state: Any, attempt: Any) -> Any:
 
 def _allows_unsent_close(inv: "Dict[str, Any] | None", task_id: str, sid: str, op_id: str, *,
                          allow_no_handoff: bool = False) -> bool:
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT, RECEIPT
+    from ouroboros.delegate_invocation import RECEIPT, never_entered
 
     if inv is None:
         return allow_no_handoff
     return RECEIPT not in inv and (
         (allow_no_handoff and inv.get("state") == "failed_definite")
-        or (inv.get("state") == "pending" and inv.get("handoff") == HANDOFF_UNSENT
+        or (never_entered(inv)
             and inv.get("task_id") == task_id and inv.get("slot_id") == sid and inv.get("operation_id") == op_id))
 
 
@@ -1101,7 +1101,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_accepted import NO_REPLAY
     from ouroboros.delegate_engine_claims import opted_in, resolution, review_cost_gap, settle_saved, words
-    from ouroboros.delegate_invocation import CLAIM_FAILURE, PENDING_PROJECTION, RECEIPT
+    from ouroboros.delegate_invocation import CLAIM_FAILURE, NOTHING_RAN, PENDING_PROJECTION, RECEIPT
     from ouroboros.execution_domain import seat_gateway
     from ouroboros.gateways.claudexor_observation import is_observation_hole, unanswered_code
     from ouroboros.review_continuation import PREFIX
@@ -1153,8 +1153,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
         if claimed:
             facts = resolution(current.get(RECEIPT))
         elif current.get("state") == "failed_definite" and not current.get(RECEIPT):  # as ``_observe_delegated_review`` says it
-            return "", claim_closure_actor(slot, operation_id, row, "The daemon definitively refused this reviewer's start.",
-                                           None, code="")
+            return "", claim_closure_actor(slot, operation_id, row, NOTHING_RAN, None, code="")
         record, run_id, _started = recover_review_start(
             custody, root, token, str(request.task_id or ""), str(request.surface or ""),
             slot_id=str(slot.slot_id or ""), operation_id=operation_id, record=current)

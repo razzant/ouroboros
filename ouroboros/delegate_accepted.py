@@ -396,12 +396,13 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
     from its own body and key, which starts nothing, and settled at once. Refused, this store holds no work of the start
     and refuses that request too, should it still arrive (it keeps a refusal for weeks). That closes the start, and nobody
     here sends it again; its cost stays unknown, for the store may have forgotten a run that ended. Accepted after all, the
-    claim names the run. Only the store the start was recorded for can say so, and only of a thread's turn or a run in a
-    scope of its own: a registered folder is looked up by its path, which another project may have taken since, and the
-    run would then be sought in the wrong one. A request over ``ENGINE_POST_BODY_BYTES``
-    that the engine refuses to read was never accepted: each release has had that one bound, for a create and a lookup
-    alike. Neither holds for a remote engine, which was sent a staged copy, not this body. The controls, and STILL, the
-    caller's own proof, are asked right before the decision, which cannot be taken back."""
+    claim names the run. The controls, and STILL, the caller's own proof, are asked right before the decision, which cannot
+    be taken back. Only the store the start was recorded for can say so, and only of a thread's turn or a run in a scope of
+    its own: a registered folder is looked up by its path, which another project may have taken since.
+
+    A request over ``ENGINE_POST_BODY_BYTES`` that the engine refuses to read was never accepted: each release has had that
+    one bound, for a create and a lookup alike. Neither rule holds for a remote engine, which was sent a staged copy, not
+    this body."""
     from ouroboros import delegate_engine_claims as claims
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.review_session_preparation import ENGINE_POST_BODY_BYTES, _post_body
@@ -440,17 +441,17 @@ def decide_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], read
 
 
 def close_unclaimed(drive_root: Any, gateway: Any, record: Dict[str, Any], reason: str, receipt: Optional[Dict[str, Any]] = None,
-                    *, unsent: bool = False, **proof: Any) -> Dict[str, Any]:
-    """Write the end of a start that has no claim, only while it is pending (``delegate_engine_claims.admits``) and, with
-    UNSENT, only while no sender entered it; one still unsent is never closed on an engine's decision, which would say
-    less than its own record does."""
+                    *, unsent: bool = False, wait: bool = True, **proof: Any) -> Dict[str, Any]:
+    """Write the end of a start that has no claim, only while it is pending and no run names it (``delegate_engine_claims.
+    admits`` asks both again for a RECEIPT) and, with UNSENT, only while no sender entered it; one still unsent is never
+    closed on an engine's decision, which would say less than its own record does."""
     from ouroboros import delegate_custody as custody
     from ouroboros import delegate_engine_claims as claims
     from ouroboros.delegate_invocation import snapshot, start_is_unsent
 
     key, task = str(record["invocation_id"]), str(record["task_id"])
     try:
-        with custody.actor_decision_lock(drive_root, task):
+        with custody.actor_decision_lock(drive_root, task, wait=wait):
             held, bound = snapshot(drive_root, [key])[key]
             written = (not bound and (held or {}).get("state") == "pending" and start_is_unsent(held) is unsent
                        and custody.emit(drive_root, custody.START_FAILED, {

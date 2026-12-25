@@ -1713,6 +1713,50 @@ def test_a_start_only_reserved_for_a_continuation_is_given_up_without_asking(tmp
     assert "closed_unpriced" not in current.task_snapshot(tmp_path, "t-ended", include_closed_cost=True)
 
 
+@pytest.mark.parametrize("somebody", ["continues_meanwhile", "holds_the_lock"])
+def test_a_reservation_somebody_may_still_use_is_neither_given_up_nor_asked_about(tmp_path, monkeypatch, somebody):
+    """A Continue that starts while the pass asks about another start of the task may take this one over: the end of the
+    review is proven anew for each start, and a lock its sender may hold is not waited for."""
+    from ouroboros import delegate_invocation as inv
+
+    engine, live = _claims_engine(tmp_path), set()
+    if somebody == "continues_meanwhile":
+        _left_start(tmp_path, "plain")
+        engine.after_issue = lambda _key: live.add("t-ended")
+    _left_start(tmp_path, "reserved", handoff=inv.HANDOFF_UNSENT)
+    if somebody == "holds_the_lock":
+        lock, waits = c.actor_decision_lock, []
+        with monkeypatch.context() as watched, lock(tmp_path, "t-ended"):
+            watched.setattr(c, "actor_decision_lock", lambda root, task, *, wait=True: (
+                waits.append(wait), lock(root, task, wait=wait))[1])
+            assert _look(tmp_path, monkeypatch, engine) == [] and waits == [False]
+    else:
+        assert _look(tmp_path, monkeypatch, engine, live=live) == []
+    assert "reserved" not in [key for _where, key, _body in engine.lookups] and "reserved" not in engine.pending
+    record, = (row for row in c.pending_invocations(tmp_path) if row["invocation_id"] == "reserved")
+    assert "start_lookup" not in record and inv.start_is_unsent(c.invocation_record(tmp_path, "reserved"))
+    live.clear()
+    assert "reserved" in [row["invocation_id"] for row in _look(tmp_path, monkeypatch, engine, live=live)]
+
+
+def test_a_claimed_reservation_entered_while_its_sender_was_judged_is_kept(tmp_path, monkeypatch):
+    """A Continue in another process may enter it between the first read and the lock: its first send stands."""
+    from ouroboros import delegate_invocation as inv, review_operation
+    from ouroboros.delegate_engine_claims import retire_reserved_start
+
+    _left_start(tmp_path, handoff=inv.HANDOFF_UNSENT, **{inv.MODE: True, inv.CLAIM_SENDER: {"pid": 1, "started": "then"}})
+
+    def entered_meanwhile(_sender):
+        assert c.emit(tmp_path, c.START_HANDOFF, {
+            "invocation_id": "left", "task_id": "t-ended", inv.CLAIM_SENDER: {"pid": 2, "started": "now"}})
+        return "dead"
+
+    monkeypatch.setattr(review_operation, "controller_state", entered_meanwhile)
+    record, = c.pending_invocations(tmp_path)
+    assert retire_reserved_start(tmp_path, record, wait=False) is False
+    assert c.invocation_record(tmp_path, "left")["state"] == "pending" and _rows(tmp_path, c.START_UNSENT, "left") == []
+
+
 def test_a_reserved_start_a_sender_entered_is_decided_by_the_engine(tmp_path, monkeypatch):
     from ouroboros import delegate_invocation as inv
 

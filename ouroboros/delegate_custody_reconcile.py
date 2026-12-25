@@ -13,6 +13,7 @@ import logging
 import pathlib
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
@@ -385,7 +386,8 @@ def observe_review_pending_starts(drive_root: Any) -> List[Dict[str, Any]]:
     (``review_session_custody.rejoin_recorded_review``); the Reset's profile-work check runs once this
     generation's own stops are confirmed, so no seat ever recovers and the start would stay pending
     forever — holding the Reset as ``delegated_starts_unknown`` with nobody left to resolve it. This pass
-    is attach-only, grouped by engine and scoped to those review rows. A claim-mode start is decided by the
+    is attach-only, grouped by engine and scoped to those review rows. A reservation no sender entered is given
+    up first, whatever engine answers (``retire_reserved_start``). A claim-mode start is decided by the
     engine for its exact claim (#5147), a legacy one it does not know for a claim issued now
     (``delegate_accepted.decide_unclaimed``). Binding an acceptance
     leaves Stop to the caller (``stop_tree_runs``); a valid refusal receipt closes the start without creating
@@ -447,7 +449,6 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
     lost = sorted((record for record in _custody().pending_invocations(drive_root)
                    if _custody().review_owned_source(record.get("source")) and not owed(record)),
                   key=lambda record: int((record.get("request_ref") or {}).get("size") or 0))
-    over: Dict[str, bool] = {}
     outcomes: List[Dict[str, Any]] = []
     for ref, (starts,) in engine_groups(lost):
         if not starts or not admitted():
@@ -463,12 +464,10 @@ def look_up_ended_review_starts(drive_root: Any, live: Callable[[str], Any], adm
                     if serving.items() <= (record.get("start_lookup") or {}).items():
                         continue
                     task_id = record["task_id"]
-                    if task_id not in over:
-                        over[task_id] = review_over(drive_root, task_id, live)
-                    if not over[task_id]:
+                    still = partial(review_over, drive_root, task_id, live)  # asked again before each step no one can undo
+                    if not still():
                         continue
-                    read = _observe_pending_invocation(drive_root, gateway, record, settle=True,
-                                                       still=lambda task=task_id: review_over(drive_root, task, live))
+                    read = _observe_pending_invocation(drive_root, gateway, record, settle=True, still=still)
                     if read["action"] != "invocation_retained":
                         outcomes.append(read)
                     elif gateway.store_identity == serving["store_id"] and _engine_cannot_say(read, serving["store_id"]):
@@ -738,27 +737,30 @@ def _observe_pending_invocation(drive_root: Any, gateway: Any, record: Dict[str,
     A watcher only reads; it can record an engine decision already made, never seal a new one. Only the lanes that
     know its owner gone, Reset's after the stop and ``look_up_ended_review_starts``, pass ``settle`` to permit a
     decision: for a saved claim, or for a start that has none (``delegate_accepted.decide_unclaimed``, which asks STILL,
-    the lane's proof, once more). A start they find reserved and never sent needs none and is given up. A miss keeps
-    the owner, retry token and Pause intact. No lane re-sends or cancels;
+    the lane's proof, once more). About a start that was only reserved they ask nothing: it is given up, or kept for whoever
+    may use it. A miss keeps the owner, retry token and Pause intact. No lane re-sends or cancels;
     the existing owners of an open run still own its fate.
     """
     from ouroboros.delegate_accepted import decide_unclaimed, recover
     from ouroboros.delegate_engine_claims import opted_in, retire_reserved_start, settle_saved
+    from ouroboros.delegate_invocation import snapshot, start_is_unsent
     from ouroboros.delegate_pending import request_body
     from ouroboros.review_session_custody import _recover_recorded_review_start
 
-    if settle and retire_reserved_start(drive_root, record):
-        return {"invocation_id": str(record["invocation_id"]), "task_id": str(record["task_id"]),
-                "action": "invocation_closed_unsent"}
+    key = str(record["invocation_id"])
+    named = {"invocation_id": key, "task_id": str(record["task_id"])}
+    if settle and start_is_unsent(snapshot(drive_root, [key])[key][0] or {}):
+        if retire_reserved_start(drive_root, record, wait=still is None):
+            return {**named, "action": "invocation_closed_unsent"}
+        return {**named, "action": "invocation_retained", "reason": "engine_claim_first_handoff_reserved"}
     if opted_in(record):
         held, receipt = settle_saved(drive_root, gateway, record, decide=settle)
     else:
         body = request_body(drive_root, record)
         if not isinstance(body, dict) or not body:
-            return {"invocation_id": str(record["invocation_id"]), "task_id": str(record["task_id"]),
-                    "action": "invocation_retained", "reason": "invocation_request_unrecorded"}
+            return {**named, "action": "invocation_retained", "reason": "invocation_request_unrecorded"}
         asked = {**record, "request": body}
-        held, receipt = (_recover_recorded_review_start(drive_root, gateway, asked, str(record["invocation_id"]))
+        held, receipt = (_recover_recorded_review_start(drive_root, gateway, asked, key)
                          if _custody().review_owned_source(record.get("source")) else recover(drive_root, gateway, asked))
         if held is None and settle:
             held, receipt = decide_unclaimed(drive_root, gateway, asked, receipt, still)

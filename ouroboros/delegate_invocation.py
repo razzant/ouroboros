@@ -47,9 +47,19 @@ def start_is_unsent(record: Mapping[str, Any]) -> bool:
             and record.get(CLAIM) is None and not record.get("run_id"))
 
 
+NOTHING_RAN = "This reviewer's start was refused or never sent; nothing of it ran."  # any definite end without a receipt
+
+
+def never_entered(record: Mapping[str, Any]) -> bool:
+    """A reserved START no sender entered, whether it still waits or was given up since: nothing of it was ever sent."""
+    return (record.get("handoff") == HANDOFF_UNSENT and record.get("state") in {"pending", "failed_definite"}
+            and RECEIPT not in record and not record.get("run_id"))
+
+
 def sealed_later(record: Mapping[str, Any]) -> bool:
     """The engine refused a claim issued only after this start's plain create (``delegate_accepted.decide_unclaimed``):
-    nothing of the start is alive or can still arrive, but that it never ran is not proven."""
+    nothing of the start was alive then, and a request of it still on its way is refused, but that it never ran is not
+    proven."""
     return (record.get(RECEIPT) or {}).get("status") == "refused" and MODE not in record and CLAIM not in record
 
 

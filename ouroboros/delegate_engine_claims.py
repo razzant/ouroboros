@@ -562,11 +562,11 @@ def _close_local_unsent(root, key, raw, error, history):
 
 
 def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failure=None, reset=False,
-           sender_returned=False) -> bool:
+           sender_returned=False, wait=True) -> bool:
     from ouroboros import delegate_custody as custody, store
 
     try:
-        with custody.actor_decision_lock(root, raw["request"]["task_id"]):
+        with custody.actor_decision_lock(root, raw["request"]["task_id"], wait=wait):
             facts = custody.invocation_record(root, key) or {}
             with store.open_store(root, write=False) as txn:
                 prior = (txn.get_row("custody_refused", key) or {}).get("failure") or {}
@@ -574,7 +574,7 @@ def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failu
             same = (receipt is not None and prior.get(RECEIPT) == receipt
                     and facts.get("state") == "failed_definite")
             ours = intact and current["request"] == raw["request"]
-            safe = receipt is not None or (current.get(CLAIM, ...) is None and (reset or not first_handoff(current))
+            safe = receipt is not None or (current.get(CLAIM, ...) is None and first_handoff(current) is reset
                                            and not current.get("resume_decisions") and not current.get("containment_fault")
                                            and (not sender_returned or current.get("remote_start_phase") != "posting"))
             written = ours and safe and custody.emit(root, custody.START_UNSENT if receipt is None else custody.START_FAILED, {
@@ -587,10 +587,11 @@ def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failu
     return bool(written or same)
 
 
-def retire_reserved_start(root, record):
-    """Retire a reservation no sender entered, for a caller that proved nobody is left to use it (Reset's after the stops,
-    an ended review's): a claimed one once its recorded controller died, one from before claims at once, because its sender
-    reads it again under the lock this closing takes."""
+def retire_reserved_start(root, record, wait=True):
+    """Retire a reservation no sender entered, for a caller that proved nobody is left to use it: Reset's after the stops,
+    or an ended review's. A claimed one stays until its recorded controller died; one from before claims goes at once, for
+    its sender reads it again under the lock this closing takes. Without WAIT a lock that somebody holds keeps it: the
+    holder may be a Continue that uses the reservation after all."""
     from ouroboros.remote_stops import owed
     from ouroboros.review_operation import controller_state
 
@@ -600,7 +601,7 @@ def retire_reserved_start(root, record):
     if not opted_in(record):
         from ouroboros.delegate_accepted import close_unclaimed
 
-        return close_unclaimed(root, None, record, "continuation_start_unsent", unsent=True,
+        return close_unclaimed(root, None, record, "continuation_start_unsent", unsent=True, wait=wait,
                                basis="its handoff was never entered")["action"] == "invocation_closed"
     key = record["invocation_id"]
     with _send_lease(root, key) as held:
@@ -611,7 +612,8 @@ def retire_reserved_start(root, record):
         if held or not intact or not first_handoff(raw) or raw["request"]["task_id"] != record.get("task_id"):
             return False
         sender = raw.get(CLAIM_SENDER) or raw["request"].get(CLAIM_SENDER)
-        return controller_state(sender) == "dead" and _close(root, None, key, raw, "engine_claim_not_issued", reset=True)
+        return (controller_state(sender) == "dead"
+                and _close(root, None, key, raw, "engine_claim_not_issued", reset=True, wait=wait))
 
 
 def close_stopped_empty(root, record, *, reset=False):

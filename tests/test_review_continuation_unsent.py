@@ -204,8 +204,8 @@ def _start_recorded_then_crashed(a, monkeypatch, first):
     (False, "refused", False),
     (False, "turn_sealed", False),
     (True, "absent", False),
-    (True, "local_refusal", False),
-    (True, "given_up", False),
+    (True, "local_refusal", True),
+    (True, "given_up", True),
     (True, "unsent", True),
     (True, "entered", False),
     (True, "task_id", False),
@@ -264,6 +264,9 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
     def current_row():
         return load_state(tmp_path).latest_attempt_for(task_id=attempt.task_id, attempt=1).triad_raw_results[0]
 
+    if carried and fact in {"local_refusal", "given_up"}:  # the checkout's own repair says the same of that row
+        [seat] = custody_closed_seats(tmp_path, attempt, {})
+        assert (seat["operation_state"], seat["status"]) == ("not_dispatched", "not_dispatched")
     before = current_row()
     key = ("seat", decision["operation_id"])
     preview = state_custody.plan_unsent_continuation_rows(tmp_path, tmp_path, attempt, {"seat": decision},
@@ -278,11 +281,33 @@ def test_ended_review_continuation_closes_only_with_local_unsent_proof(tmp_path,
             assert delegate_custody.invocation_record(tmp_path, "start")["state"] == "failed_definite"
     else:
         assert result is None and current_row() == before
-        if fact in {"local_refusal", "given_up"}:  # a row that names its start settles by that start's own end
-            [seat] = custody_closed_seats(tmp_path, attempt, {})
-            assert (seat["operation_state"], seat["status"]) == ("not_dispatched", "not_dispatched")
         if receipt is not None:
             assert delegate_custody.invocation_record(tmp_path, "start")[inv.RECEIPT] == receipt
+
+
+@pytest.mark.parametrize("fact, proof", [("reserved", "unsent"), ("given_up", "unsent"), ("entered", "")])
+def test_a_reserved_reader_leaves_its_checkout_free_whether_it_waits_or_was_given_up(tmp_path, fact, proof):
+    from ouroboros.delegate_engine_claims import retire_reserved_start
+    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+    from ouroboros.task_results import write_task_result
+
+    checkout, prior = str(tmp_path / "checkout"), "original"
+    operation = review_continuation.successor_operation_id("record", "seat", prior)
+    token = delegate_custody.idempotency_key("review_continue_decision", "record", "seat", operation)
+    event = {"invocation_id": token, "task_id": "author", "slot_id": "seat", "operation_id": operation}
+    write_task_result(tmp_path, "author", "completed", root_task_id="author")
+    assert delegate_custody.record_start_requested(
+        tmp_path, **event, surface="multi_model_review", idempotency_key=token, daemon_store_id="fixture-store",
+        handoff=HANDOFF_UNSENT, request={"prompt": "check", "access": "readonly", "scope": {"kind": "project", "root": checkout}})
+    if fact == "given_up":
+        assert retire_reserved_start(tmp_path, event)
+    elif fact == "entered":
+        assert delegate_custody.emit(tmp_path, delegate_custody.START_HANDOFF, event)
+    seat = {"seat_id": "seat", "operation_id": operation, "status": "pending", "operation_state": "in_flight",
+            "superseded_operation_ids": [prior], "continuations": [{
+                "operation_id": operation, "supersedes": prior, "surface": "multi_model_review", "invocation_id": token}]}
+    record = {"record_id": "record", "task_id": "author"}
+    assert review_continuation.checkout_reader_before_handoff(tmp_path, record, seat, checkout) == proof
 
 
 def test_a_recorded_start_its_roster_never_carried_is_not_first_sent_after_its_window(stopped_wave, monkeypatch):

@@ -653,7 +653,7 @@ def checkout_reader_before_handoff(custody, record, seat, checkout) -> str:
     To replace files, the caller holds the checkout's custody locks, shared with the successor's handoff write.
     """
     from ouroboros.delegate_custody import idempotency_key, invocation_record
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+    from ouroboros.delegate_invocation import never_entered
     from ouroboros.review_dispatch import invocation_mismatch
     from ouroboros.tools.review_subject import readonly_scope_root
 
@@ -673,7 +673,7 @@ def checkout_reader_before_handoff(custody, record, seat, checkout) -> str:
     if start is None:  # the recorded decision exists; a readable modern store has not projected its START
         return "decided"
     expected = {"task_id": task, "slot_id": sid, "operation_id": op, "surface": surface}
-    if ((start.get("state"), start.get("handoff")) == ("pending", HANDOFF_UNSENT) and not start.get("run_id")
+    if (never_entered(start)
             and not invocation_mismatch(start, expected, set()) and readonly_scope_root(start.get("request") or {}) == checkout):
         return "unsent"
     return ""
