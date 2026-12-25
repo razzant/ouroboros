@@ -311,6 +311,36 @@ def test_a_post_of_mine_from_their_account_is_no_word_of_theirs(desk):  # noqa: 
     assert "a post of my own" in refused, refused
 
 
+def test_a_work_opened_from_a_late_message_says_both_times_too(desk):  # noqa: F811
+    """Main got the message quoted and starts a work that answers it: that work, its helper, its Continue and its closing
+    record say when it was written, not only when it came."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.owner_words import safety_sources, work_words_text
+    from ouroboros.post_task_synthesis import capture_task_inputs
+
+    def opened(ctx):
+        held_owner_messages(ctx)
+        _initialize_owner_directives(ctx, [{"role": "user", "content": "Do the long work."}])
+        return ctx
+
+    door.place(desk.root)
+    main = door.owner_turn(desk)
+    held_owner_messages(main)
+    turn = door.place_turn(desk, MINE, text="Publish it", sent_at=None, sent_at_epoch=1766600000)
+    [address] = opening_address(turn)
+    assert "Queued for" in _tell_task(turn, main.task_id, "", quote=[address])
+    _heard(desk, main)
+    work = opened(door.started(desk, main, "Build", owner_source=address))
+    helper = door.helper(desk, work)
+    record = capture_task_inputs(work, desk.running[work.task_id]["task"], desk.root, [])["owner_requirements_and_decisions"]
+    for rows, text in ((safety_sources(work), work_words_text(work)), (safety_sources(helper), work_words_text(helper)),
+                       (record, None), (safety_sources(again := opened(door.continued(desk, work))), work_words_text(again))):
+        [word] = [row for row in rows if row.get("content") == "Publish it"]
+        assert word["sent_at"] == "2025-12-24T18:13:20+00:00" < word["received"]
+        assert text is None or f"[2025-12-24T18:13:20+00:00 (received {word['received']}) · owner · " in text
+
+
 def test_a_late_message_shows_when_it_was_written_and_when_it_came(desk):  # noqa: F811
     """"Publish it", written before "not yet" and heard after it: neither the work nor its Safety check may take it for the
     later word. An edit's words are as old as the edit."""

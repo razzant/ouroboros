@@ -1063,7 +1063,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     exact.update(mailed)
     peers += mail_peers
     base_relays = result["open_relays"] if "open_relays" in result else chained.get("open_relays", {})
-    from ouroboros.owner_held_state import merge_rows
+    from ouroboros.owner_held_state import merge_rows, place_clock
     from ouroboros.work_reply import unread_work_replies
     unread_relays, unread_held_rows = unread_work_replies(
         root, task_id, live_by_drive, unread_held, owner_rows=owner_held,
@@ -1092,7 +1092,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     readable = (*(drive / "task_drives" / task_id for drive in drives), *task_artifact_stores(root, task_id))
     held = merge_rows(container(chained, "held_owner_messages", dict, "chained_owner_source_malformed"), unread_held_rows)
     held = merge_rows(held, container(result, "held_owner_messages", dict, "retained_owner_corpus_malformed"))
-    return {"original": original, "schedule": schedule, **openings, "later": later,
+    return {"original": {**original, **place_clock(opening_row or {})}, "schedule": schedule, **openings, "later": later,
             "peer_context": peers, "confirmed_place": confirmed, "schedule_text": schedule_text, "schedule_place": schedule_place,
             **({SCOPED_EXCERPT_REFS: scope} if scope else {}),
             "gaps": list(dict.fromkeys(gaps)), "drives": drives, "memory_export": export,

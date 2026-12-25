@@ -623,6 +623,7 @@ def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str
                    source: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """The selected physical opening first, then the other words under their own identities (unnamed doors: context)."""
     from ouroboros.chat_chain import _row_chat_id
+    from ouroboros.owner_held_state import place_clock
     from ouroboros.owner_relay import origin_files, owner_row_address, owner_row_identity, owner_text
     from ouroboros.safety_evidence import trusted_mail_kind, verified_chat_mail_kind
 
@@ -657,7 +658,7 @@ def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str
     if (recorded_files := item.pop("attachments", None)) and not files:
         files = origin_files({**source, "attachments": recorded_files}, root)
     reply = item.get("reply_to") or selected_reply_target(source_root, source, (row.get("reply_to") for row in prior if selected(row)))
-    rows = [{**item, **ids, **({"reply_to": dict(reply)} if reply else {}), **({"attachments": files} if files else {})}]
+    rows = [{**item, **ids, **place_clock(source), **({"reply_to": dict(reply)} if reply else {}), **({"attachments": files} if files else {})}]
     origin, record = _mapping(metadata.get("origin_message_ref")), metadata.get("origin_message_text")
     own = _opening_identity(ctx)
     if door is not None and not own and metadata.get("client_message_id"):  # a suppressed origin's turn id
