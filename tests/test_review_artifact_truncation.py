@@ -11,12 +11,12 @@ import json
 
 
 class _ExplodingClient:
-    """Minimal async-chat-compatible stub that raises a long exception."""
+    """Minimal chat client that raises a long exception."""
 
     def __init__(self, error_body: str) -> None:
         self._error_body = error_body
 
-    async def chat_async(self, *args, **kwargs):  # noqa: ARG002 — stub signature
+    def chat(self, *args, **kwargs):  # noqa: ARG002 — stub signature
         raise RuntimeError(self._error_body)
 
 
