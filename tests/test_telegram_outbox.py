@@ -113,6 +113,55 @@ def test_a_long_reply_resumes_at_its_first_unsent_part(tmp_path):
     _run(scenario)
 
 
+# What the bridge before 1.6.19 saved for a photo with 1500 characters of caption that never left (its own record, e210776aa).
+_FORMER_PHOTO = {"n": 0, "method": "sendPhoto", "state": "retry_wait", "attempts": 1,
+                 "fingerprint": "5af87c7265af65418f0d946aabb7aa0eb119e43021858a47e5d338bc9e92cf7e"}
+
+
+@pytest.mark.parametrize("saved", ["nothing left", "refused, its other form waits", "the text left",
+                                   "the owner's chat changed"])
+def test_a_photo_the_former_bridge_saved_with_its_caption_still_arrives_whole(tmp_path, saved):
+    """Telegram refuses a caption over 1024, so it goes as a message of its own first. A send saved in the former
+    form starts over while nothing of it has left, also once Telegram refused it and its document form waits; one whose
+    text already left goes on with its photo alone; one waiting for another chat than today's stays stopped, as any
+    changed send does."""
+    photo = {"image_base64": base64.b64encode(b"photo").decode(), "mime": "image/png", "transport": {}}
+    caption = "short, but measured longer before" if saved == "the text left" else "x" * 1500
+
+    async def always_text_first(client, chat_id, words):
+        await client.send_message(chat_id, words)
+        return ""
+
+    async def scenario():
+        async with _Origin(["ok", "429:1"]) as first, _Origin() as second:
+            former = _Bridge(tmp_path / "state", first.base if saved == "the text left" else _closed_base())
+            if saved == "the text left":
+                former.telegram_api.TelegramClient.media_caption = always_text_first
+            await former.publish("chat.photo", {**photo, "caption": caption})
+            [record] = former.records()
+            await former.stop()
+            if saved != "the text left":
+                path = tmp_path / "state" / "outbox" / f"{record['id']}.json"
+                parts = [_FORMER_PHOTO] if saved != "refused, its other form waits" else [
+                    {**_FORMER_PHOTO, "state": "refused"}, {**_FORMER_PHOTO, "n": 1, "method": "sendDocument"}]
+                path.write_text(json.dumps({**record, "parts": parts}), encoding="utf-8")
+            bridge = _Bridge(tmp_path / "state", second.base,
+                             **({"TELEGRAM_CHAT_ID": "43"} if saved == "the owner's chat changed" else {}))
+            await bridge.drain()
+            await bridge.stop()
+        if saved == "the owner's chat changed":
+            [stopped] = bridge.records()
+            assert stopped["reason"] == "changed" and not any(name.startswith("send") for name in second.methods())
+            return
+        assert bridge.records() == []
+        sent = [name for name in (*first.methods(), *second.methods()) if name.startswith("send")]
+        assert sent == ["sendMessage", *(["sendPhoto"] if saved == "the text left" else []), "sendPhoto"]
+        assert [form["text"] for form in (*first.sent(), *second.sent())] == [caption], "the words arrive once"
+        [picture] = [body for name, _path, _form, body in second.requests if name == "sendPhoto"]
+        assert b"photo" in picture and caption.encode() not in picture
+    _run(scenario)
+
+
 def test_a_links_row_with_only_a_sign_in_place_reaches_the_phone_as_its_line(tmp_path):
     """A conversation's sign-in button alone (no address beside it) is admitted and sent as the line saying where to
     finish it (lib/telegram_places.py), through the real subscription and outbox."""

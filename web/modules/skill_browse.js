@@ -341,8 +341,8 @@ export function createSkillBrowse({ pane, chrome, host, api = skillSourcesApi })
     let drawnById = new Map();
     let drawnHtml = null;  // the board's markup as render() last drew it; null once a card was written into since
     function sourcePresent(item) {
-        const { rows, error, problem } = host.sourceSnapshot();
-        return Array.isArray(rows) && !error && !problem ? rows.some((row) => row.id === item.source_id) : null;
+        const { rows, error } = host.sourceSnapshot();
+        return Array.isArray(rows) && !error ? rows.some((row) => row.id === item.source_id) : null;
     }
     function staleSource(item, fromSheet = false) {
         const shown = fromSheet && state.sheet?.item === item ? state.sheet : null;

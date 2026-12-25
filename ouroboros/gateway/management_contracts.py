@@ -1378,6 +1378,7 @@ class CostBreakdownResponse(TypedDict, total=False):
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
     route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
+    route_preferences_error: str  # they exist and cannot be read, so nothing is sent through OpenRouter: what to do
 
 
 class CostProjectDaysResponse(TypedDict):
@@ -1401,6 +1402,7 @@ class CostBreakdownUnavailableResponse(TypedDict):
     error: str  # "Physical-attempt accounting unavailable"
     accounting: CostAccountingUnavailable
     route_preferences: NotRequired[List[Dict[str, Any]]]
+    route_preferences_error: NotRequired[str]
     project_days: NotRequired[ProjectDaysUnavailable]
 
 

@@ -33,6 +33,7 @@ from .lib.telegram_api import (
     _LOCALIZED_TEXTS,
     _MAX_TELEGRAM_UPLOAD_BYTES,
     _u16len,
+    UNSENT_FAILURES,
 )
 from .lib.telegram_state import (
     _state_file, _load_settings, _is_silent_mode_enabled,
@@ -52,8 +53,8 @@ from .lib import telegram_group_wiring as group_wiring
 from .lib.telegram_share import make_prepare_share
 from .lib.telegram_typing import TypingCue, host_reply_preparation
 from .lib.telegram_poll_binding import (
-    InjectNotAccepted, PollCursor, bot_id, handle_poll_batch, park_until_settings_change,
-    saved_server as _saved_server, server_fingerprint, update_key,
+    HostAnswered, HostStopping, InjectNotAccepted, PollCursor, bot_id, handle_poll_batch, panic_here, panic_peek, park_until_settings_change,
+    rest, saved_server as _saved_server, server_fingerprint, taken, update_key, with_panic_watch,
 )
 from .lib.miniapp_registration import _read_status, register as register_miniapp
 from .lib.telegram_token import _report_failure, _wait_for_bot_token, binding_for, make_token_observer
@@ -145,15 +146,6 @@ def _owner_words(message: dict) -> tuple[str, str]:
 
 def _forwarded_words(text: str, caption: str, mode: str) -> tuple[str | None, str | None]:
     return _translate_command(text, mode), _translate_command(caption, mode) if caption else caption
-
-
-def _starts_owner_work(update: dict, mode: str) -> bool:
-    message = update.get("message")
-    if update.get("callback_query") or not isinstance(message, dict):
-        return False
-    text, caption = _forwarded_words(*_owner_words(message), mode)
-    command = read_command(text)
-    return caption is not None and (command.name in ("/restart", "/review") or command.action == "on")
 
 
 def _build_menu_keyboard(command_mode: str, lang: str = "en") -> tuple[str, list[list[dict]]]:
@@ -262,7 +254,9 @@ async def _choose_language(api, requested: str, lang: str, notify) -> str:
             api.log("info", "Telegram language reply not sent: the bot token changed; the choice stands.")
 
     try:
-        status, body = await _host_post(api, "/ui/language", {"language": requested})
+        status, body = taken(await _host_post(api, "/ui/language", {"language": requested}))
+    except InjectNotAccepted:
+        raise
     except Exception as exc:
         await tell(t.format("lang_failed", reason=type(exc).__name__))
         return ""
@@ -344,14 +338,13 @@ async def _host_post(api, path: str, payload: Dict[str, Any] | None,
         raise RuntimeError("Host Service port is invalid.") from None
     if not 1 <= port <= 65535:
         raise RuntimeError("Host Service port is invalid.")
-    async with httpx.AsyncClient(
-        timeout=60,
-        trust_env=False,
-        follow_redirects=False,
-    ) as client:
+    async with httpx.AsyncClient(timeout=60, trust_env=False, follow_redirects=False) as client:
         url = f"http://127.0.0.1:{port}{path}"
-        response = await (client.get(url, headers=_host_headers(api)) if method == "GET" else
-                          client.post(url, headers=_host_headers(api), json=payload))
+        try:
+            response = await (client.get(url, headers=_host_headers(api)) if method == "GET" else
+                              client.post(url, headers=_host_headers(api), json=payload))
+        except UNSENT_FAILURES as exc:  # the host is starting or restarting: nothing reached it
+            raise InjectNotAccepted(f"The host is not answering on port {port}") from exc
     try:
         body = response.json()
     except Exception:
@@ -367,16 +360,18 @@ def _panic_update(update: Dict[str, Any]) -> bool:
 
 
 def _panic_is_current(update: Dict[str, Any]) -> bool:
-    """Use the same generation boundary in intake and when a Mind preview might wait."""
-    message = update.get("message") or {}
+    """Whether a Panic was sent to this generation; its start answered what stood before it. Compares Telegram's
+    whole-second date with the host clock at import: with a host ahead, a fresh command waits for that second; the
+    boundary second is indistinguishable from fresh input; accept it."""
     try:
-        return int(message.get("date") or 0) >= int(_POLL_GENERATION_STARTED)
+        return int((update.get("message") or {}).get("date") or 0) >= int(_POLL_GENERATION_STARTED)
     except (TypeError, ValueError, OverflowError):
         return False
 
 
-# The pause before an update the host did not accept is asked again; any other failure is never retried.
-_NOT_ACCEPTED_RETRY_SEC = 2.0
+# The pause before an update the host did not accept is asked again, and the wait the phone hears of; any other failure
+# is never retried.
+_NOT_ACCEPTED_RETRY_SEC, _NOT_ACCEPTED_TOLD_SEC = 2.0, 15.0
 
 
 async def _accepted_after_unknown(api, payload: Dict[str, Any]) -> bool:
@@ -394,22 +389,21 @@ async def _inject(api, payload: Dict[str, Any]) -> None:
     settings = _load_settings(api)
     pinned_chat = str(settings.get("TELEGRAM_CHAT_ID") or "").strip()
     if not pinned_chat:
-        api.log("warning", "Host inject refused: TELEGRAM_CHAT_ID is not configured or bound.")
-        return
+        raise InjectNotAccepted("The owner chat was unbound meanwhile")  # its next delivery meets the binding as it is
     # An unknown outcome of an owner message (never Panic's door, never a press) is read back by its receipt.
     reconcile = bool(payload.get("client_message_id")) and payload.get("text") != "/panic"
     try:
-        status, body = await _host_post(api, "/chat/inject", payload)
+        status, body = taken(await _host_post(api, "/chat/inject", payload))
+    except InjectNotAccepted:
+        raise
     except Exception:
         if not (reconcile and await _accepted_after_unknown(api, payload)):
             raise
         status, body = 202, {}
-    if status == 503 and body.get("code") == "not_accepted":
-        raise InjectNotAccepted("Host inject did not record this attempt")
     if status >= 500 and reconcile and await _accepted_after_unknown(api, payload):
         status = 202  # its words are in the host's history: one ordinary answer follows, no failure notice
     if status >= 400:
-        raise RuntimeError(f"Host inject returned HTTP {status}")
+        raise HostAnswered(status, body.get("code"))
     # A new user turn starts here — break the silent-mode chain so the next
     # outbound message begins a fresh bubble rather than overwriting the last.
     try:
@@ -592,7 +586,7 @@ async def _start_poller(api):
         raise
 
 
-async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, lang, confirm, *, panels, panic_ahead=None):
+async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, lang, confirm, *, panels):
     """Handle an authorized inline panel press and return the language for this poll."""
     callback_query = update["callback_query"]
     cb_id = str(callback_query.get("id") or "")
@@ -682,7 +676,7 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
 
             await telegram_mind.handle(panels, api, client, action, callback_id=cb_id, chat_id=cb_chat_id,
                                        message_id=cb_message_id, command_mode=command_mode, lang=lang,
-                                       inject_turn=inject_turn, confirm=confirm, panic_ahead=panic_ahead)
+                                       inject_turn=inject_turn, confirm=confirm)
             return lang
 
     # --- Handle language selection buttons ---
@@ -690,10 +684,10 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
         requested = cb_data.split(":", 1)[1]
 
         async def _toast(text: str, _cb_id: str = cb_id) -> None:
+            confirm()  # the host settled the choice: it is not asked again
             await client.answer_callback_query(_cb_id, text=text)
 
         new_lang = await _choose_language(api, requested, lang, _toast)
-        confirm()  # the host settled the choice: it is not asked again
         if new_lang or requested == "en":
             lang = new_lang
         # Smoothly return to menu panel in the language now in effect
@@ -793,15 +787,19 @@ async def _poll_bound(api, panels) -> None:
             retry_delay = TELEGRAM_RETRY_INITIAL_SEC
             if updates:
                 local_settings, pinned_chat, max_updates, command_mode, lang = _poller_preferences(api)
-            deferred, lang = await handle_poll_batch(
-                api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode, lang,
-                authorize=_authorized_owner, is_panic=_panic_update, panic_is_current=_panic_is_current,
-                on_message=partial(_handle_owner_message, panels=panels),
+            owner = dict(authorize=_authorized_owner, is_panic=_panic_update, panic_is_current=_panic_is_current,
+                         on_message=partial(_handle_owner_message, panels=panels))
+            peek = panic_peek(api, client, cursor, command_mode, lang, **owner,
+                              receive=lambda: group_wiring.get_updates(feed, client, cursor.offset, poll_timeout=0))
+            deferred, lang = await with_panic_watch(handle_poll_batch(
+                api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode, lang, **owner,
                 on_callback=partial(_handle_poll_callback, panels=panels), group_period=period,
                 on_group=group_wiring.on_group(api, feed, client, period, cursor=cursor),
-                is_mind_switch=telegram_mind.is_switch_press, starts_work=_starts_owner_work,
-            )
-            await asyncio.sleep(_NOT_ACCEPTED_RETRY_SEC if deferred else 0.1)
+            ), peek, cut=lambda: (cursor.panic, lang))
+            await with_panic_watch(rest(cursor, client, deferred, lang, idle=0.1, again=_NOT_ACCEPTED_RETRY_SEC,
+                                        told_after=_NOT_ACCEPTED_TOLD_SEC), peek, cut=lambda: None)
+        except HostStopping:
+            await asyncio.sleep(3600)  # what this reader took now would end with the app, as it does itself
         except (TelegramBindingChanged, TelegramTokenMissing):
             continue  # the next cycle builds the client of the accepted token, or waits for one
         except (TelegramRequestRejected, TelegramTransportError) as exc:
@@ -835,19 +833,46 @@ async def _poll_bound(api, panels) -> None:
 
 async def _handle_owner_message(
     api, client, update: Dict[str, Any], update_id: int, command_mode: str, lang: str, *, reply_target=None, panels=None,
-) -> None:
+) -> bool | None:
     """One authorized owner message: local /menu /language /help, command-mode
     translation, a reply to a quiz card (#472), then text/photo/file relay (#668).
     Owner binding is already enforced by the caller (TOFU for every command mode).
+    True only for a Panic whose stop runs: the app is ending.
     """
     message = update.get("message") or {}
     chat = message.get("chat") or {}
     sender = message.get("from") or {}
-    chat_id = int(chat.get("id") or 0)
+    chat_id = int(chat.get("id") or 0)  # the pinned owner chat
+    if _panic_update(update):  # before anything this message writes here
+        if not _panic_is_current(update):
+            await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_earlier"])
+            return
+        if panels is not None:
+            panels.pending = None  # An old switch offer cannot outlive this owner's stop.
+        user_id = int(sender.get("id") or chat_id)
+        try:
+            sender_label = f"Telegram ({_extract_sender_label(sender, chat_id)})"
+            await asyncio.wait_for(_inject(api, {
+                "client_message_id": telegram_inbound.owner_client_id(client.bot_id, chat_id, int(message.get("message_id") or update_id)),
+                "text": "/panic", "chat_id": chat_id,
+                "sender_label": sender_label, "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label},
+                "user_id": user_id, "source": "telegram"}), timeout=2)
+            return True
+        except Exception as exc:
+            # A closed or silent service asked nobody. Its own answer stands: a refusal, or a stop that runs unsaved.
+            stops = (None if exc.code == "panic_unconfirmed" else False) if isinstance(exc, HostAnswered) else await panic_here(user_id, chat_id)
+            if stops:
+                return True
+            if stops is False and isinstance(exc, InjectNotAccepted):
+                raise
+            api.log("warning", "Immediate Telegram Panic was not confirmed; it will not be retried.")
+            try:
+                await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_unconfirmed"])
+            except TelegramBindingChanged:
+                pass  # the notice lost its client; the unknown Panic is still not retried
+            return stops is None
+
     _owner_message_seen(api, client.bot_id, chat_id, int(message.get("message_id") or 0))
-    # Owner binding + filtering is already enforced at the top of
-    # the update loop (TOFU for all command modes), so chat_id is
-    # guaranteed to equal the pinned owner chat here.
     text, caption = _owner_words(message)
     # Handle /menu command locally — always allowed
     cleaned_text = text.lower().strip()
@@ -872,32 +897,6 @@ async def _handle_owner_message(
         return
     if telegram_pairing.start_payload(text) is not None:  # Start is the bridge's own in every mode, never a command
         await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["connected"])
-        return
-
-    if _panic_update(update):
-        # Compare Telegram's whole-second date with the host clock at import.
-        # This assumes aligned clocks: a host ahead rejects fresh commands until
-        # Telegram reaches that second; a host behind may admit retained ones.
-        # The boundary second is indistinguishable from fresh input; accept it.
-        if not _panic_is_current(update):
-            await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_earlier"])
-            return
-        if panels is not None:
-            panels.pending = None  # An old switch offer cannot outlive this owner's stop.
-        try:
-            sender_label = f"Telegram ({_extract_sender_label(sender, chat_id)})"
-            await asyncio.wait_for(_inject(api, {**_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id),
-                "text": "/panic", "chat_id": chat_id,
-                "sender_label": sender_label, "transport": {"kind": "telegram", "conversation_id": str(chat_id), "sender_label": sender_label},
-                "user_id": int(sender.get("id") or chat_id), "source": "telegram"}), timeout=2)
-        except InjectNotAccepted:
-            raise
-        except Exception:
-            api.log("warning", "Immediate Telegram Panic was not confirmed; it will not be retried.")
-            try:
-                await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_unconfirmed"])
-            except TelegramBindingChanged:
-                pass  # the notice lost its client; the unknown Panic is still not retried
         return
 
     # Local commands are done. Look up the replied-to card once, before any payload forwarding;
@@ -983,7 +982,7 @@ async def _handle_owner_message(
     # A photo rides inline; other files are parked for the host's shared attachment path (#668); media that
     # did not arrive is a pathless fact beside the caption on the same accepted row (lib/telegram_inbound.py).
     media_fields, parked = await telegram_inbound.receive_media(api, client, media) if media else ({}, None)
-    try:
+    with telegram_inbound.handed_over(parked):
         if has_reply and media:
             client.check_binding()  # the download may have yielded to a token change after target resolution
         await _inject(api, {
@@ -998,9 +997,6 @@ async def _handle_owner_message(
             "image_base64": "", "image_mime": "", "image_caption": safe_caption,
             **media_fields,
         })
-    finally:
-        if parked is not None:
-            parked.cleanup()
     if target.get("unlinked"):
         try:
             await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["reply_not_linked"])

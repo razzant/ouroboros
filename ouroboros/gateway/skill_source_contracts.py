@@ -37,6 +37,19 @@ class SkillSourceRow(TypedDict, total=False):
     managed: bool
 
 
+class SkillSourceUnusable(TypedDict):
+    """A saved source this version cannot use, and why. It is used for nothing and can be removed by its ``id``, which
+    names exactly what is saved: once that changed, the removal answers 400. ``saved_id`` is the id it states, ``""`` for
+    none. A saved value that is no list is one such row; removing it clears whatever such value is saved then and brings
+    the default sources back."""
+
+    id: str
+    saved_id: str
+    name: str
+    kind: str
+    error: str
+
+
 class SkillSourceSuggestion(TypedDict, total=False):
     """A repository the build suggests (``OUROBOROS_SKILL_SOURCE_SUGGESTIONS``): Add source can check it;
     nothing is connected and no trust is chosen until the owner adds it. ``connected``: a row reads it."""
@@ -52,12 +65,14 @@ class SkillSourceSuggestion(TypedDict, total=False):
 
 class SkillSourcesResponse(TypedDict):
     """``GET /api/skill-sources``. ``materialized`` is false while the list is derived from the older
-    settings; ``problem`` explains a saved list that does not validate (the derived one is in use);
+    settings; ``problem`` is a sentence when part of a saved list is not in use, and ``unusable`` that part (nothing
+    stands in for it);
     ``suggestions`` is empty unless the build offers some."""
 
     sources: List[SkillSourceRow]
     materialized: bool
     problem: str
+    unusable: NotRequired[List[SkillSourceUnusable]]
     suggestions: List[SkillSourceSuggestion]
 
 
