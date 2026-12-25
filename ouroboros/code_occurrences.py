@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ouroboros import code_intelligence as ci
-from ouroboros.code_import_candidates import import_specs, is_import_node
+from ouroboros.code_import_candidates import import_specs, is_import_node, literal_branches
 from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, search_skip_reason
 
 MAX_EVIDENCE_ROWS = 20000
@@ -102,12 +102,13 @@ def _source(lines: list[str], line: int, column: int) -> str:
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
-def _tree_rows(tree: Any, file: Any, text: str, query: str | None, mode: str,
+def _tree_rows(tree: Any, file: Any, raw: bytes, text: str, query: str | None, mode: str,
                deadline: float) -> tuple[list[EvidenceRow], set[tuple[int, int]], bool]:
     rows: list[EvidenceRow] = []
     covered: set[tuple[int, int]] = set()
     lines = _source_lines(text)
     callees: set[tuple[int, int]] = set()
+    branches = literal_branches(raw, query)
     stack = [(tree.root_node, (), False)]
     visited = 0
     while stack:
@@ -145,8 +146,7 @@ def _tree_rows(tree: Any, file: Any, text: str, query: str | None, mode: str,
             name = node.child_by_field_name("name")
             if name is not None:
                 child_ancestors = (*ancestors, name.text.decode("utf-8", "replace"))
-        stack.extend((child, child_ancestors, importing or import_node)
-                     for child in reversed(node.children))
+        stack.extend((child, child_ancestors, importing or import_node) for child in branches(node))
     return rows, covered, False
 
 
@@ -166,8 +166,10 @@ def scan_occurrences(inventory: ci.CodeInventory, query: str | None, *, mode: st
     legacy, overflowed or changed facts require a fresh parse.
     Inventory call facts and definition ranges also apply only to the bytes the
     inventory hashed: a changed file is disclosed without them; others still scan.
-    A path-only (``not_parsed`` or ``name_absent``) entry is admitted like an indexed
+    A path-only (``not_parsed`` or ``NAME_MISSES``) entry is admitted like an indexed
     one; a ``not_parsed`` Python call fallback parses the current source read here.
+    A ``name_absent`` file is not read again when the inventory was prepared for this
+    very ``query``: the same call has just searched those bytes for it.
     A view may select/summarize each file's rows before the selected-result cap.
     """
     scan = EvidenceScan()
@@ -185,14 +187,18 @@ def scan_occurrences(inventory: ci.CodeInventory, query: str | None, *, mode: st
             scan.incomplete = True
             break
         path = root / file.path
-        if path_allowed is not None and not path_allowed(path):
+        absent = file.disposition == "name_absent" and query == inventory.name
+        if path_allowed is not None and not absent and not path_allowed(path):
             scan.limits["policy excluded"] += 1
             continue
         reason = search_skip_reason(path)
-        if not reason and file.disposition not in {"indexed", "not_parsed", "name_absent"} and not file.disposition.startswith("structural_unavailable"):
+        if not reason and file.disposition not in {"indexed", "not_parsed", *ci.NAME_MISSES} and not file.disposition.startswith("structural_unavailable"):
             reason = file.disposition
         if reason:
             scan.limits[reason] += 1
+            continue
+        if absent:
+            scan.files_scanned += 1
             continue
         try:
             from ouroboros import work_domain
@@ -252,7 +258,7 @@ def scan_occurrences(inventory: ci.CodeInventory, query: str | None, *, mode: st
             scan.methods.add(f"tree-sitter/{grammar}")
             if tree.root_node.has_error:
                 scan.limits["syntax error (partial tree)"] += 1
-            rows, covered, stopped = _tree_rows(tree, file, text, query, mode, deadline)
+            rows, covered, stopped = _tree_rows(tree, file, raw, text, query, mode, deadline)
             if stopped:
                 scan.limits["wall budget hit within syntax tree"] += 1
                 scan.incomplete = True

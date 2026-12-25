@@ -12,7 +12,7 @@ import re
 import sqlite3
 import time
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import task_source_store as tss
 from ouroboros.task_results import validate_task_id
@@ -76,6 +76,16 @@ def logical_virtual_path(ctx: Any, binding: Any, path: Any) -> pathlib.Path:
         (drive, pathlib.Path(canonical_data_root(ctx)))) for task_id in lineage_task_ids(ctx))
     base = next((folder for folder in lineage if folder.resolve(strict=False) == binding.base_path), None)
     return path if base is None else base.joinpath(*rel.parts)
+
+
+def archive_index_drives(ctx: Any, binding: Any) -> frozenset:
+    """Drives where a search under ``binding`` may consult the shared XZ index. That lookup takes a lock file and can
+    mark the index for repair. Use it only on the task's drive, the canonical one and the admitted ``runtime_data``
+    drive. In other trees with this layout (projects or nested drives), search the XZ sidecars alone."""
+    if binding.root not in ("artifact_store", "runtime_data"):
+        return frozenset()
+    drives = [ctx.drive_root, binding.state_drive_root] + ([binding.base_path] if binding.root == "runtime_data" else [])
+    return frozenset(pathlib.Path(drive).resolve(strict=False) for drive in drives)
 
 
 def _physical_matches(matches: List[Any], logical_root: Optional[pathlib.Path], search_root: pathlib.Path) -> List[Any]:
@@ -416,8 +426,10 @@ def _holds_artifacts(drive: pathlib.Path) -> bool:
         return False
 
 
-def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
-    """Return admitted ``<drive>`` roots holding ``task_results/artifacts/`` beneath or enclosing ``search_root``."""
+def _admitted_artifact_roots(search_root: pathlib.Path, unread: set, *,
+                             deadline: Optional[float] = None) -> List[pathlib.Path]:
+    """Return admitted ``<drive>`` roots holding ``task_results/artifacts/`` beneath or enclosing ``search_root``.
+    ``unread`` gains each folder of child drives that refuses its listing; the drives already met stay."""
     roots: List[pathlib.Path] = []
     if (parsed := _artifact_path_parts(search_root)) is not None:
         return [parsed[0]]
@@ -439,21 +451,26 @@ def _admitted_artifact_roots(search_root: pathlib.Path, *, deadline: Optional[fl
     elif sr.name == "state":
         layouts.append((sr / "headless_tasks", ("data",)))
     for base, tail in layouts:
-        if not base.is_dir() or base.is_symlink():
+        if os.path.islink(base):
             continue
-        with contextlib.suppress(OSError), os.scandir(base) as listing:
-            for entry in listing:
-                if deadline is not None and time.monotonic() > deadline:
-                    return roots
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                cand = pathlib.Path(entry.path).joinpath(*tail) if tail else pathlib.Path(entry.path)
-                if _holds_artifacts(cand):
-                    roots.append(cand)
+        try:
+            with os.scandir(base) as listing:
+                for entry in listing:
+                    if deadline is not None and time.monotonic() > deadline:
+                        return roots
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    cand = pathlib.Path(entry.path).joinpath(*tail) if tail else pathlib.Path(entry.path)
+                    if _holds_artifacts(cand):
+                        roots.append(cand)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # no such folder: no child drives here
+        except OSError:
+            unread.add(base)
     return roots
 
 
-def _container_targets(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
+def _container_targets(search_root: pathlib.Path, unread: set, *, deadline: Optional[float] = None) -> List[pathlib.Path]:
     from ouroboros.task_source_export import _iter_task_containers
 
     root = pathlib.Path(search_root)
@@ -461,7 +478,8 @@ def _container_targets(search_root: pathlib.Path, *, deadline: Optional[float] =
         cand = tss.container_path_for_task(parsed[0], parsed[1])
         return [cand] if cand.is_file() and not cand.is_symlink() else []
     targets: List[pathlib.Path] = []
-    for _drive, _tid, db_path in _iter_task_containers(_admitted_artifact_roots(root, deadline=deadline), deadline=deadline):
+    drives = _admitted_artifact_roots(root, unread, deadline=deadline)
+    for _drive, _tid, db_path in _iter_task_containers(drives, deadline=deadline, unread=unread):
         targets.append(db_path)
     return sorted(set(targets))
 
@@ -505,13 +523,13 @@ def _busy_at_deadline(exc: BaseException, deadline: Optional[float], wait_end: O
 def search_container_sources(
     search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
     path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
-    skip_existing: bool = False, seen_handles: Optional[set] = None,
+    skip_existing: bool = False, seen_handles: Optional[set] = None, unread: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
     """Streamingly search admitted ``sources.sqlite`` containers without disk extraction: one read connection per
     container, one short transaction per row. The scan holds the container's in-process lock throughout (and its file
     lock on a volume without SQLite locks or for a container still in WAL mode, ``tss._ro_conn``): a writer in this
     process, or any writer there, waits for the scan of that container; a writer in another process otherwise waits at
-    most one row's read."""
+    most one row's read. ``unread``: as in ``_admitted_artifact_roots``."""
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
 
     try:
@@ -522,7 +540,7 @@ def search_container_sources(
     files_searched = 0
     truncated = file_capped = deadline_hit = False
     root = pathlib.Path(search_root)
-    targets = _container_targets(root, deadline=deadline)
+    targets = _container_targets(root, set() if unread is None else unread, deadline=deadline)
     # Discovery itself may have exhausted the budget without finding a target.
     if deadline is not None and time.monotonic() > deadline:
         return matches, truncated, file_capped, True, files_searched
@@ -615,162 +633,170 @@ def search_container_sources(
     return matches, truncated, file_capped, deadline_hit, files_searched
 
 
-def _pack_search_targets(search_root: pathlib.Path, *, deadline: Optional[float] = None) -> List[Tuple[pathlib.Path, str, Optional[str]]]:
-    parsed = _artifact_path_parts(search_root)
-    if parsed is not None:
-        root, task_id, rest = parsed
-        if len(rest) == 3 and rest[:2] == ("source_handles", "context_checkpoints"):
-            return [(root, task_id, rest[2])]
-        if len(rest) <= 2 and rest == ("source_handles", "context_checkpoints")[: len(rest)]:
-            return [(root, task_id, None)]
-        return []
-    targets: List[Tuple[pathlib.Path, str, Optional[str]]] = []
-    for drive in _admitted_artifact_roots(search_root, deadline=deadline):
-        from ouroboros import evidence_packs as packs
-        if not packs.packs_dir(drive).is_dir():
-            continue
-        seen_tids = set()
-        for _path, sidecar in packs.list_sidecars(drive):
-            if deadline is not None and time.monotonic() > deadline:
-                return targets
-            tid = str(sidecar.get("task_id") or "")
-            if tid and tid not in seen_tids:
-                seen_tids.add(tid)
-                targets.append((drive, tid, None))
-    return targets
+def _packed_under(search_root: pathlib.Path, unread: set, index_drives: Any = (), *,
+                  deadline: Optional[float] = None) -> Iterator[Tuple[pathlib.Path, pathlib.Path, Dict[str, Any]]]:
+    """``(address, pack, member)`` of each packed checkpoint at or under ``search_root``. ``unread`` gains what hides an
+    unknown number of them: a sidecar that does not read, or a folder, of archives or of child drives, that refuses the
+    look. The shared index is asked about such a sidecar only in ``index_drives`` (``archive_index_drives``); elsewhere
+    the walk only reads."""
+    from ouroboros import evidence_packs as packs
+
+    if (place := packs._checkpoint_path(search_root)) is not None:
+        places, exact = [place[:2]], "/".join(place[2]) if len(place[2]) == 3 else ""
+    elif _artifact_path_parts(search_root) is not None:
+        return  # elsewhere in a task's folder: packs hold checkpoints alone
+    else:
+        places, exact = [(drive, "") for drive in _admitted_artifact_roots(search_root, unread, deadline=deadline)], ""
+    for drive, task_id in places:
+        if deadline is not None and time.monotonic() > deadline:
+            return
+        try:
+            for pack, owner, member in packs.packed_checkpoints(
+                    drive, unread, task_id, indexed=drive.resolve(strict=False) in index_drives, deadline=deadline):
+                if exact:
+                    if member["path"] != exact:
+                        continue
+                    unread.clear()  # found: damage to another generation hides nothing from this search
+                yield drive / "task_results" / "artifacts" / owner / member["path"], pack, member
+                if exact:
+                    return
+        except NotADirectoryError:
+            continue  # a file of that name: no archive folder here
+        except OSError:
+            unread.add(packs.packs_dir(drive))
 
 
 def _search_pack_archives(
     search_root: pathlib.Path, pattern: "re.Pattern[str]", *, include: str, max_results: int, path_allowed: Any,
     deadline: Optional[float], dropped: Optional[Dict[str, int]], matches: List[Any], files_searched: int, seen_handles: set,
+    unread: set, index_drives: Any,
 ) -> Tuple[bool, bool, bool, int]:
     from ouroboros import evidence_packs as packs
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, matches_include
 
-    targets = _pack_search_targets(search_root, deadline=deadline)
-    if deadline is not None and time.monotonic() > deadline:
-        return False, False, True, files_searched
-    for root, task_id, exact_name in targets:
+    if str(search_root) in seen_handles or os.path.isfile(search_root):
+        return False, False, False, files_searched  # its container or loose copy is the one searched
+    found = _packed_under(search_root, unread, index_drives, deadline=deadline)
+    if _artifact_path_parts(search_root) is not None:
+        # One task: a limit cuts its names in their order, wherever each was found; the index's own are listed last.
+        found = sorted(found, key=lambda hit: (hit[2]["path"], hit[2]["generation"]))
+    for vpath, pack, member in found:
         if deadline is not None and time.monotonic() > deadline:
-            return False, False, True, files_searched
-        pack_map = _packed_checkpoint_names(root, task_id)
-        if deadline is not None and time.monotonic() > deadline:
-            return False, False, True, files_searched
-        names = [exact_name] if exact_name and exact_name in pack_map else (sorted(pack_map) if exact_name is None else [])
-        for name in names:
-            if deadline is not None and time.monotonic() > deadline:
-                return False, False, True, files_searched
-            if files_searched >= MAX_SEARCH_FILES_SCANNED:
-                return False, True, False, files_searched
-            if len(matches) >= max_results:
-                return True, False, False, files_searched
-            rel = (packs.CHECKPOINTS_REL / name).as_posix()
-            vpath = root / "task_results" / "artifacts" / task_id / rel
-            if str(vpath) in seen_handles or vpath.exists() or not matches_include(vpath.name, include):
+            break
+        if files_searched >= MAX_SEARCH_FILES_SCANNED:
+            return False, True, False, files_searched
+        if str(vpath) in seen_handles or os.path.exists(vpath) or not matches_include(vpath.name, include):
+            continue
+        seen_handles.add(str(vpath))
+        try:
+            size = int(member["size"])
+            if not _call_path_allowed(path_allowed, vpath, size):
                 continue
-            seen_handles.add(str(vpath))
-            try:
-                info = packs.handle_info(root, task_id, rel)
-                if not info or info.get("loose"):
-                    continue
-                size = int(info.get("size") or 0)
-                if not _call_path_allowed(path_allowed, vpath, size):
-                    continue
-                if size > MAX_FILE_SIZE_BYTES:
-                    if dropped is not None:
-                        dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
-                    continue
-                raw = packs.handle_bytes(root, task_id, rel)
-            except Exception:
+            if size > MAX_FILE_SIZE_BYTES:
                 if dropped is not None:
-                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
                 continue
-            files_searched += 1
-            if _scan_virtual_bytes(vpath, raw, pattern, max_results, matches):
-                return True, False, False, files_searched
-    return False, False, False, files_searched
+            raw = packs.member_bytes(pack, member)
+        except Exception:
+            if dropped is not None:
+                dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+            continue
+        files_searched += 1
+        if _scan_virtual_bytes(vpath, raw, pattern, max_results, matches):
+            return True, False, False, files_searched
+    return False, False, deadline is not None and time.monotonic() > deadline, files_searched
 
 
 def search_virtual_sources(
     search_root: pathlib.Path, query: str,
     *, regex: bool, include: str = "", max_results: int = 200,
     path_allowed: Any = None, deadline: Optional[float] = None,
-    dropped: Optional[Dict[str, int]] = None, skip_existing: bool = False,
+    dropped: Optional[Dict[str, int]] = None, skip_existing: bool = False, index_drives: Any = (), unlisted: Any = (),
 ) -> Tuple[List[Any], bool, bool, bool, int]:
-    """Search virtual sources (``sources.sqlite`` + packed checkpoints) without extracting files to disk."""
+    """Search virtual sources (``sources.sqlite`` + packed checkpoints) without extracting files to disk.
+    ``skip_existing``: the files under ``search_root`` are walked beside this search. ``unlisted``: the folders that
+    walk could not list and has counted. ``index_drives``: as in ``_packed_under``."""
+    from ouroboros.store_access import acquisition_until
+
     seen_handles: set = set()
+    unread: set = set()  # each, met by one look or by both, hides what lies beneath it, never a match already held
     matches, truncated, file_capped, deadline_hit, files_searched = search_container_sources(
         search_root, query, regex=regex, include=include, max_results=max_results, path_allowed=path_allowed,
-        deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles,
+        deadline=deadline, dropped=dropped, skip_existing=skip_existing, seen_handles=seen_handles, unread=unread,
     )
-    if truncated or file_capped or deadline_hit or len(matches) >= max_results:
-        return matches, truncated, file_capped, deadline_hit, files_searched
-    pattern = re.compile(query if regex else re.escape(query))
-    truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(
-        search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed, deadline=deadline,
-        dropped=dropped, matches=matches, files_searched=files_searched, seen_handles=seen_handles,
-    )
+    if not (truncated or file_capped or deadline_hit or len(matches) >= max_results):
+        pattern = re.compile(query if regex else re.escape(query))
+        # No index wait outlasts the deadline.
+        with acquisition_until(deadline) if deadline is not None else contextlib.nullcontext():
+            truncated, file_capped, deadline_hit, files_searched = _search_pack_archives(
+                search_root, pattern, include=include, max_results=max_results, path_allowed=path_allowed,
+                deadline=deadline, dropped=dropped, matches=matches, files_searched=files_searched,
+                seen_handles=seen_handles, unread=unread, index_drives=index_drives,
+            )
+    counted = {pathlib.Path(os.path.realpath(folder)) for folder in unlisted} if unread else set()
+    for path in unread if dropped is not None else ():
+        if path.name.endswith(".members.json"):
+            reason = "unlisted_archives"  # archives, not files: how many checkpoints each one holds is unknown
+        elif counted & {(real := pathlib.Path(os.path.realpath(path))), *real.parents}:
+            continue  # the walk of the files on disk was refused this very folder or one above it
+        else:
+            reason = "unlisted_directories"
+        dropped[reason] = int(dropped.get(reason) or 0) + 1
     return matches, truncated, file_capped, deadline_hit, files_searched
 
 
-def has_virtual_source(path: pathlib.Path) -> bool:
-    """True if ``path`` names a virtual directory or file inside ``sources.sqlite`` or XZ packs."""
+def has_virtual_source(path: pathlib.Path, *, index_drives: Any = (), deadline: Optional[float] = None) -> bool:
+    """Whether ``path`` names a directory or file inside ``sources.sqlite`` or the packs, or may name one: what this look
+    could not read, or had no time for, is for the search to tell, never an absence. ``index_drives``: as in ``_packed_under``."""
+    from ouroboros.store_access import acquisition_until
+
     parsed = _artifact_path_parts(path)
     if not parsed:
         return False
-    root, task_id, rest = parsed
-    if not rest:
+    unread: set = set()
+    with acquisition_until(deadline) if deadline is not None else contextlib.nullcontext():
         try:
-            return bool(virtual_entries_at(path))
+            held = dict(virtual_entries_at(path.parent if parsed[2] else path, include_packs=False))
+            if (path.name in held if parsed[2] else held) or any(
+                    True for _ in _packed_under(path, unread, index_drives, deadline=deadline)):
+                return True
         except (OSError, ValueError):
             return True
-    rel = pathlib.PurePosixPath(*rest).as_posix()
-    c_info, c_err = try_container_lookup(container_handle_info, root, task_id, rel)
-    if c_info is not None:
-        return True
-    if rest[:2] == ("source_handles", "context_checkpoints") and len(rest) == 3:
-        with contextlib.suppress(OSError, ValueError):
-            if rest[2] in _packed_checkpoint_names(root, task_id):
-                return True
-        return c_err is not None  # an unreadable container may hold it: let the reader report what it could not read
-    try:
-        return bool(virtual_entries_at(path))
-    except (OSError, ValueError):
-        return True
+    return bool(unread) or deadline is not None and time.monotonic() > deadline
 
 
 def merge_virtual_search(
     rg_result: Any, search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
     path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
-    logical_root: Optional[pathlib.Path] = None,
+    logical_root: Optional[pathlib.Path] = None, index_drives: Any = (),
 ) -> Any:
     """Append virtual source search hits into an ``RgSearchResult`` without disk extraction (the containers are
     found at ``logical_root`` when given, the hits reported under ``search_root``)."""
-    from ouroboros.code_search_rg import RgSearchResult
-
     if rg_result.truncated or len(rg_result.matches) >= max_results:
         return rg_result._replace(truncated=True)  # no result budget remains for virtual sources
     remaining = max(0, max_results - len(rg_result.matches))
     v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
         logical_root or search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed,
-        deadline=deadline, dropped=dropped, skip_existing=True,
+        deadline=deadline, dropped=dropped, skip_existing=True, index_drives=index_drives, unlisted=rg_result.unlisted,
     )
     v_matches = _physical_matches(v_matches, logical_root, search_root)
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
-    return RgSearchResult([*rg_result.matches, *v_matches], v_trunc, rg_result.file_capped,
-                          rg_result.deadline_hit or v_dead, selected, python_regex_files=v_files if regex else 0,
-                          virtual_file_capped=v_capped)
+    return rg_result._replace(  # what cut or failed the ripgrep part stays said
+        matches=[*rg_result.matches, *v_matches], truncated=v_trunc, deadline_hit=rg_result.deadline_hit or v_dead,
+        files_selected=selected, python_regex_files=v_files if regex else 0, virtual_file_capped=v_capped)
 
 
 def append_fallback_virtual_matches(
     matches: List[str], search_root: pathlib.Path, root_path: pathlib.Path, display_fn: Callable[[str], str], query: str,
     *, regex: bool, include: str, max_results: int, path_allowed: Any, deadline: Optional[float],
-    dropped: Optional[Dict[str, int]], logical_root: Optional[pathlib.Path] = None,
+    dropped: Optional[Dict[str, int]], logical_root: Optional[pathlib.Path] = None, index_drives: Any = (),
+    unlisted: Any = (),
 ) -> Tuple[int, bool, bool, bool]:
     """Append formatted virtual hits to fallback ``search_code`` output; return ``(files, trunc, capped, dead)``."""
     v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
         logical_root or search_root, query, regex=regex, include=include, max_results=max(0, max_results - len(matches)),
-        path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True,
+        path_allowed=path_allowed, deadline=deadline, dropped=dropped, skip_existing=True, index_drives=index_drives,
+        unlisted=unlisted,
     )
     for m in _physical_matches(v_matches, logical_root, search_root):
         matches.append(f"{display_fn(m.path.relative_to(root_path).as_posix())}:{m.line}: {m.text}")
