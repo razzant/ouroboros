@@ -185,11 +185,9 @@ jobs:
   quick-test:
     if: (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && inputs.scope != 'tests'
     needs: shard-plan
-    # The growth-mode step reads the pull request's label events; the accepted-failure
-    # check reads issue label events.
+    # The accepted-failure check reads issue label events.
     permissions:
       contents: read
-      pull-requests: read
       issues: read
     strategy:
       fail-fast: false
@@ -271,38 +269,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/3
-      # Whom the reference-book rule binds (scripts/book_growth_mode.py): the size
-      # lane below blocks, warns or passes a grown book by this mode.
-      - name: Decide the reference-book growth mode
-        id: book_mode
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
-          EVENT: ${{ github.event_name }}
-          ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-        run: python scripts/book_growth_mode.py
       # OFFICIAL-CI-ONLY enforcement of the repository size gates: manifest
       # exactness against this tree plus the pairwise base-vs-tip shrink-only
       # transition. Local runs exclude the `size_ratchet` marker and surface
       # the same validator findings as warnings (docs/DEVELOPMENT.md "Pytest
       # marker lanes"). Deliberately NOT the `-m "..."` double-quoted form:
       # tests/test_preflight_runner.py pins that form to the two-pass split
-      # above. The base env: PR -> the PR base SHA; push -> the previous
-      # branch tip. An all-zeros (new-branch/tag) or unresolvable base
-      # degrades to the tip's tree-verified parent manifest — never a skip;
-      # a resolvable base without the manifest fails closed.
+      # above. The base env is the commit a replaced tag stood on; a new tag's
+      # is all zeros and a manual run has none. Without a base this clone can
+      # resolve the lane compares with the tip's tree-verified parent manifest —
+      # never a skip; a resolvable base without the manifest fails closed.
       - name: Run tests (size-ratchet lane — blocking here, warning-only locally)
         id: tests_size
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
         env:
-          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          OURO_BOOK_GROWTH_MODE: ${{ steps.book_mode.outputs.mode }}
+          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event.before }}
         run: python -m pytest tests/ -m size_ratchet -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/size"
       - name: Guard extracted transport imports stay out of core
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
@@ -381,11 +363,9 @@ jobs:
   full-test-runs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     needs: shard-plan
-    # The growth-mode step reads the pull request's label events; the accepted-failure
-    # check reads issue label events.
+    # The accepted-failure check reads issue label events.
     permissions:
       contents: read
-      pull-requests: read
       issues: read
     strategy:
       fail-fast: false
@@ -509,33 +489,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/ci_retry.py --evidence-dir "${{ runner.temp }}/ci-evidence/serial" --accepted tests/accepted_failures.json -- python scripts/run_tests.py --lane-pass exclusive tests/ -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/serial" --default-suite-shard=${{ matrix.shard }}/${{ matrix.shards }}
-      # Whom the reference-book rule binds (scripts/book_growth_mode.py): the size
-      # lane below blocks, warns or passes a grown book by this mode.
-      - name: Decide the reference-book growth mode
-        id: book_mode
-        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && matrix.shard == 1 }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
-          EVENT: ${{ github.event_name }}
-          ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-        run: python scripts/book_growth_mode.py
-      # Same size-ratchet enforcement contract as quick-test (see its comment).
-      # PRs carry their base SHA; branch pushes carry event.before; dispatch runs leave
-      # the env empty and tag pushes carry an all-zeros before — both degrade to
-      # the tip's parent manifest (never a skip: a skip would let a recreated
-      # branch grandfather debt in one green run).
+      # Same size-ratchet enforcement contract and base env as quick-test (see its comment).
       - name: Run tests (size-ratchet lane — blocking here, warning-only locally)
         id: tests_size
         timeout-minutes: 20
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) && matrix.shard == 1 }}
         env:
-          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          OURO_BOOK_GROWTH_MODE: ${{ steps.book_mode.outputs.mode }}
+          OURO_SIZE_RATCHET_BASE_REF: ${{ github.event.before }}
         run: python -m pytest tests/ -m size_ratchet -q --tb=short --ci-evidence-dir="${{ runner.temp }}/ci-evidence/size"
       - name: Guard extracted transport imports stay out of core
         if: ${{ !cancelled() && steps.setup_python.outcome == 'success' && (runner.os != 'Windows' || (steps.posix_tools.outcome == 'success' && steps.select_posix_tools.outcome == 'success')) && matrix.shard == 1 }}
