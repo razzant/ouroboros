@@ -12,6 +12,7 @@ import {
     openViaHostBridge,
     openExternalViaHostBridge,
     openListedFile,
+    showOpenedFiles,
 } from '../modules/ui_helpers.js';
 import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { createLoginCardController } from '../modules/harness_login_cards.js';
@@ -462,6 +463,20 @@ test('the notice of earlier changes starts its time when the person is back at t
             t.mock.timers.tick(6000);
             assert.equal(closed, 1);
         }
+    } finally {
+        globalThis.window = prior;
+    }
+});
+
+test('a folder the app could not show is said in the app\'s own words, as they came; the page\'s own sentence translates', async () => {
+    const prior = globalThis.window, said = [];
+    try {
+        for (const answer of [{ ok: false, error: 'No such file: /Users/quill/opened' }, null]) {
+            globalThis.window = { pywebview: { api: { show_file: async () => answer } } };
+            await showOpenedFiles('', (...args) => said.push(args));
+        }
+        assert.deepEqual(said, [['No such file: /Users/quill/opened', 'error', { translate: false }],
+            ['The folder could not be opened.', 'error', { translate: true }]]);
     } finally {
         globalThis.window = prior;
     }

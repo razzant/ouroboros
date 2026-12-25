@@ -73,7 +73,7 @@ async function bridgeRefusalFallback(url, error, browserUrl = '', toast = showTo
 export const canShowOpenedFiles = () => Boolean(globalThis.window && shellBridgeApi(window)?.show_file);
 export async function showOpenedFiles(path = '', toast = showToast) {
     const shown = await shellBridgeApi(window).show_file(path);
-    if (!shown?.ok) toast(shown?.error || 'The folder could not be opened.', 'error');
+    if (!shown?.ok) toast(shown?.error || 'The folder could not be opened.', 'error', { translate: !shown?.error });  // the app's own words, paths included
 }
 
 /** Open a file of the Files page itself in the system's own program: the desktop app stands on the machine that lists it.
