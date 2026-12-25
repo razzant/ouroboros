@@ -6,10 +6,13 @@ that is never made, the host shows its answer to the model, keeps that input and
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import copy
 import hashlib
 import json
+import os
+import subprocess
 import threading
 from types import SimpleNamespace
 
@@ -200,9 +203,9 @@ def _untouched(sender, rows, **sweep):
 def test_an_old_writer_that_never_connected_closes_from_its_receipt_and_frees_the_held_continue(tmp_path, monkeypatch):
     """The reported wait: a helper with write access, its private copy and its registration made, never reached the
     engine, and its interrupted tree's Continue waits for a writer nobody can find. The words are an installed build's.
-    Once the start is closed, the ordinary recheck releases that same Continue. Its row names no effort of its own: the
-    receipt says so still, beside the level its session was asked for."""
-    from ouroboros.subagent_history import subagent_last_delegation
+    Once the start is closed, the ordinary recheck releases that same Continue. Its row names no effort of its own, and
+    the receipt says so again, although an older build's retry had put there the level its session was asked for."""
+    from ouroboros.subagent_history import record_last_delegation, subagent_last_delegation
     from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
 
     _install_queue(tmp_path, monkeypatch)
@@ -215,6 +218,12 @@ def test_an_old_writer_that_never_connected_closes_from_its_receipt_and_frees_th
     assert ack["ok"] and ack["held"] and [row["invocation_id"] for row in ack["blockers"]] == [sender.key], ack
     assert recheck_held_continuations() == []
     unknown = subagent_last_delegation(tmp_path)["latest_by_subagent"]["saved-session"]
+    record_last_delegation(
+        route=unknown["route"], requested_model=unknown["requested_model"], applied_model="", run_id=sender.key,
+        selected_subagent_id="saved-session", drive_root=tmp_path, occurred_at=unknown["occurred_at"], failure_code="retried",
+        invocation_id=sender.key, identity={**unknown["identity"], "effort": start["request"]["effort"]})
+    retried = subagent_last_delegation(tmp_path)["latest_by_subagent"]["saved-session"]
+    assert retried["failure_code"] == "retried" and retried["identity"]["effort"] == start["request"]["effort"]
     closing = _closed_once(sender, unsent.STARTUP)
     assert recheck_held_continuations() == [ack["successor_task_id"]]
     assert recheck_held_continuations() == [] and not custody.open_runs(tmp_path)
@@ -222,6 +231,87 @@ def test_an_old_writer_that_never_connected_closes_from_its_receipt_and_frees_th
     assert (last["invocation_id"], last["outcome"], last["failure_code"]) == (sender.key, "not_started", "daemon_unreachable")
     assert last["identity"] == unknown["identity"] and last["identity"]["effort"] == ""
     assert closing["effort"] == start["request"]["effort"] and last["occurred_at"] == closing["occurred_at"]
+
+
+@contextlib.contextmanager
+def _outlived(sender, monkeypatch, *, service=False, **fields):
+    """The sender ends and a process it started lives on: this test's own child, as a command's background process whose
+    signal the system denies, or as a service its task keeps, launched the way ``tools/services`` launches one."""
+    from ouroboros import platform_layer, process_custody, process_scope
+    from ouroboros.process_census import LAUNCH_SCOPE_PREFIX, SCOPE_VALUE, mint_marker
+
+    argv, marker = ["/bin/sleep", "120"], mint_marker(LAUNCH_SCOPE_PREFIX)
+    child = (process_custody.spawn_supervised(argv, drive_root=sender.root, purpose="service:web", scope="session",
+                                              owner_task_id=CHILD, scope_marker=marker, env={marker: SCOPE_VALUE})
+             if service else subprocess.Popen(argv, start_new_session=True))
+    try:
+        if not service:
+            process_scope.record_task_group(sender.root, CHILD, child.pid)
+        with monkeypatch.context() as denied:
+            denied.setattr(platform_layer, "deliver_signal", lambda *_a, **_kw: platform_layer.SIGNAL_DENIED)
+            _ended(sender, **fields)
+            process_scope.wait_for_cleanups()
+        yield child
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no scope settles on Windows, so such a start stays pending there")
+@pytest.mark.parametrize("exits", [True, False], ids=["it exits", "its number is another's"])
+def test_a_process_whose_signal_was_denied_holds_the_start_and_the_continue_until_it_is_gone(tmp_path, monkeypatch, exits):
+    """The sender's scope is settled over a process the system did not let it end, and no later pass changes that. It
+    may still write into the helper's folder, so its own end alone, read afresh by each pass, lets the start close."""
+    from ouroboros import process_census
+    from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
+
+    def read_as(state, birth=""):
+        return lambda pids, **_kw: {pid: process_census._Identity(state, birth, pid) for pid in pids}
+
+    _install_queue(tmp_path, monkeypatch)
+    sender = _sender(tmp_path, monkeypatch, engine_class=_Registering, access="workspace_write")
+    with _outlived(sender, monkeypatch) as child:
+        scope, rows = read_result(tmp_path, CHILD)["process_scope"], custody.custody_rows(tmp_path)
+        assert scope["settled"] is True and not scope["survivors"], scope
+        assert [fact["pid"] for fact in scope["unverified"]] == [child.pid], scope
+        ack = admit_continuation(ROOT, action_nonce=NONCE)
+        assert ack["held"] and [row["invocation_id"] for row in ack["blockers"]] == [sender.key], ack
+        _untouched(sender, rows)
+        assert child.poll() is None and recheck_held_continuations() == []
+        with monkeypatch.context() as unreadable:
+            unreadable.setattr(process_census, "read_identities", read_as(process_census.IDENTITY_UNREADABLE))
+            _untouched(sender, rows)
+            assert recheck_held_continuations() == []
+        if exits:
+            child.kill()
+            child.wait()
+        else:
+            monkeypatch.setattr(process_census, "read_identities",
+                                read_as(process_census.IDENTITY_ALIVE, "Mon Jan  1 00:00:00 2001"))
+        _closed_once(sender, unsent.STARTUP)
+        assert recheck_held_continuations() == [ack["successor_task_id"]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no scope settles on Windows, so such a start stays pending there")
+@pytest.mark.parametrize("service", [False, True], ids=["a command's process", "a service"])
+def test_what_its_task_was_told_to_keep_holds_the_continue_only_as_it_does_without_this_start(tmp_path, monkeypatch, service):
+    """``service_teardown=keep`` leaves a process on purpose. The start closes beside it, and since its scope names no
+    process, none is read. The Continue then waits for a service, which its tree's census counts, and for nothing else."""
+    from ouroboros import process_census
+    from supervisor.continuation_admission import admit_continuation, recheck_held_continuations
+
+    _install_queue(tmp_path, monkeypatch)
+    sender = _sender(tmp_path, monkeypatch, engine_class=_Registering, access="workspace_write")
+    with _outlived(sender, monkeypatch, service=service, metadata={"service_teardown": "keep"}) as child:
+        kept = read_result(tmp_path, CHILD).get("process_scope")
+        assert kept is None if service else kept["kept_by_service_teardown"] is True, kept
+        ack = admit_continuation(ROOT, action_nonce=NONCE)
+        assert ack["held"] and [row["kind"] for row in ack["blockers"]] == ["delegated_run"] + ["owned_process"] * service, ack
+        with monkeypatch.context() as clean:
+            clean.setattr(process_census, "read_identities", lambda *_a, **_kw: pytest.fail("a process was read"))
+            _closed_once(sender, unsent.STARTUP)
+        assert child.poll() is None and recheck_held_continuations() == ([] if service else [ack["successor_task_id"]])
+    assert recheck_held_continuations() == ([ack["successor_task_id"]] if service else [])
 
 
 def test_the_same_start_closes_itself_on_this_build_and_nothing_waits_for_it(tmp_path, monkeypatch):
@@ -553,7 +643,7 @@ def test_what_commits_between_the_proof_and_its_row_wins(tmp_path, monkeypatch, 
     sender = _ended(_sender(tmp_path, monkeypatch))
     prove, proofs = unsent._proof, []
 
-    def commit(proof):
+    def commit(proven):
         if between == "a run":
             return custody.record_started(tmp_path, custody.RunCustody(
                 run_id="run-first", task_id=CHILD, root_task_id=ROOT, invocation_id=sender.key, route_id="some-route"))
@@ -561,8 +651,7 @@ def test_what_commits_between_the_proof_and_its_row_wins(tmp_path, monkeypatch, 
             return _requested_again(sender)
         if between == "another closing":
             return custody.emit(tmp_path, custody.START_FAILED, {
-                "invocation_id": sender.key, "task_id": CHILD, "run_id": "", "reason": "first", "definite": True,
-                "unsent_proof": proof})
+                "invocation_id": sender.key, "task_id": CHILD, "run_id": "", "reason": "first", "definite": True, **proven})
         choice = f"delegate_start:{ROOT}/{CHILD}/{sender.key}"
         paused = {"status": "paused", "root_task_id": ROOT, "budget_pause": {"pause_id": "p-1", "state": "paused"}}
         seed_result(tmp_path, ROOT, {**paused, "owner_pause": {"fence_id": "f-1"}})

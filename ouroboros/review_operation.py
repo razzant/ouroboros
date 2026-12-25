@@ -1295,7 +1295,7 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
             "nothing was sent, so its outcome stays unknown and it is never re-sent.")), UNAVAILABLE
     if record.get("state") == "failed_definite":
         actor = _row_actor(slot, operation_id, row, state="not_dispatched",
-                           reason="The daemon definitively refused this reviewer's start.")
+                           reason="This reviewer's start closed without a run.")
         # Refusal changes delivery state, not what was prepared on this operation (legacy Plan checkpoints).
         from ouroboros.review_session_usage import prompt_page_delivery
 

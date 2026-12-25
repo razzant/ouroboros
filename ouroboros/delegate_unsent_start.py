@@ -187,34 +187,45 @@ def unsent_admits(txn: Any, event: Dict[str, Any]) -> bool:
     return not (record.get(REPLAYED) and record.get("state") == "pending" and not {CLAIM, "handoff"} & record.keys())
 
 
-def _sender_ended(drive_root: Any, request: Dict[str, Any], row: Dict[str, Any]) -> bool:
-    """The request's own task ended itself, and no process it launched outlived it (no scope at all: it launched none)."""
-    from ouroboros.process_scope import task_scope_path, task_scope_terminal_evidence
+def _sender_ended(request: Dict[str, Any], row: Dict[str, Any], launched: bool) -> bool:
+    """The request's own task ended itself, and so did what it launched: its scope's settled outcome says so, or it
+    launched nothing.
+
+    Two kinds of process may outlive a settled scope. One whose signal the system denied was never meant to go on, and
+    no later pass changes that outcome: it is read anew on each pass, and holds the start while it lives or cannot be
+    read. One the task was told to keep (``service_teardown=keep``) is accepted: the outcome names none, and an ordinary
+    Continue starts beside it too. A kept service (``start_service``) is in no task's scope: while it runs, its tree's
+    census itself holds the Continue."""
+    from ouroboros.drive_use import denied_hold, denied_members
+    from ouroboros.process_scope import task_scope_terminal_evidence
     from ouroboros.terminal_time import terminal_time_fact
 
     task_id, scope = request["task_id"], row.get("process_scope")
     return (row.get("task_id") == task_id
             and (row.get("root_task_id") or task_id) == (request.get("root_task_id") or task_id)
             and task_scope_terminal_evidence(row) and terminal_time_fact(row)["source"] == "executor_terminal"
-            and (scope.get("settled") is True and not scope.get("survivors") if isinstance(scope, dict)
-                 else scope is None and not task_scope_path(drive_root, task_id).exists()))
+            and (scope.get("settled") is True and not scope.get("survivors") and not denied_hold(denied_members(scope))
+                 if isinstance(scope, dict) else scope is None and not launched))
 
 
 def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[Dict[str, Any]]:
-    """The typed proof that this request's own create never connected, or None. The work order's first start is answered
-    by the startup receipt in the task's first retained input, any start its model made by the call's result in the last
-    one. Exactly one answer may speak of it, given in the attempt that ended. A start of the work order must be the
-    session frozen on the task's row, which its answer names at the access its call asked for; any other start must have
-    brought its own prompt."""
+    """What its proof adds to this request's closing row, or None: the typed proof that its own create never connected
+    and, for a start of the work order, the effort of its frozen row. The work order's first start is answered by the
+    startup receipt in the task's first retained input, any start its model made by the call's result in the last one.
+    Exactly one answer may speak of it, given in the attempt that ended. A start of the work order must be the session
+    frozen on the task's row, which its answer names at the access its call asked for; any other start must have brought
+    its own prompt."""
     from ouroboros.delegate_bootstrap_identity import assigned, read_identity
-    from ouroboros.subagent_history import snapshot_handle
+    from ouroboros.process_scope import task_scope_path
+    from ouroboros.subagent_history import execution_identity, snapshot_handle
     from ouroboros.subagent_runtime import validate_subagent_snapshot
     from ouroboros.task_results import load_task_result
 
     task_id, key = request["task_id"], request["invocation_id"]
+    launched = task_scope_path(drive_root, task_id).exists()  # read first: the outcome is on the row before this goes
     row = load_task_result(drive_root, task_id, strict=True) or {}
     attempt = row.get("task_attempt")
-    if type(attempt) is not int or not _sender_ended(drive_root, request, row):
+    if type(attempt) is not int or not _sender_ended(request, row, launched):
         return None
     identity, frozen = read_identity(drive_root, task_id), None
     first = identity.get("invocation_id") == key
@@ -243,8 +254,9 @@ def _proof(drive_root: Any, request: Dict[str, Any], ordinal: int) -> Optional[D
                 or (told.ordered if frozen is None else told.session != snapshot_handle(
                     validate_subagent_snapshot(frozen, access=told.access)))):
             return None
-        return {"transport": told.transport, "basis": basis, "source_ref": kept[0],
-                "request_event_id": request["event_id"], "request_ordinal": ordinal}
+        return {"unsent_proof": {"transport": told.transport, "basis": basis, "source_ref": kept[0],
+                                 "request_event_id": request["event_id"], "request_ordinal": ordinal},
+                **({"row_effort": execution_identity(frozen)["effort"]} if frozen is not None else {})}
     return None
 
 
@@ -268,20 +280,20 @@ def settle_answered_start(drive_root: Any, gateway: Any, record: Dict[str, Any],
         with store.open_store(drive_root, write=False) as txn:
             found = _original(txn, key)
         if (found is None or found[0]["request_ref"] != record.get("request_ref")
-                or (proof := _proof(drive_root, *found)) is None):
+                or (proven := _proof(drive_root, *found)) is None):
             return None
         task_id = found[0]["task_id"]
         with custody.actor_decision_lock(drive_root, task_id):
             facts = custody.invocation_record(drive_root, key) or {}
             if not custody.emit(drive_root, custody.START_FAILED, {
-                    **closing_facts(gateway, key, _ANSWER["reason"], facts),
-                    "occurred_at": facts.get("requested_at"), "unsent_proof": proof}):
+                    **closing_facts(gateway, key, _ANSWER["reason"], facts), **proven,
+                    "occurred_at": facts.get("requested_at")}):
                 return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         log.debug("The pending start %s keeps its unknown outcome: its answer could not be read", key, exc_info=True)
         return None
     return {"invocation_id": key, "task_id": task_id, "action": "invocation_closed", "reason": _ANSWER["reason"],
-            "lookup": looked["lookup"], "store_id": looked["store_id"], "unsent_proof": proof}
+            "lookup": looked["lookup"], "store_id": looked["store_id"], "unsent_proof": proven["unsent_proof"]}
 
 
 __all__ = ["settle_answered_start", "unsent_admits"]

@@ -113,7 +113,7 @@ def _load(root, task):
     artifact = row.get("artifact_status")
     scope = row.get("process_scope")
     return _TaskUse(fields, stamp, terminal, post_work, bool(artifact and artifact not in ARTIFACT_TERMINAL_STATUSES),
-                    _ended_at(row) if terminal else 0.0, _denied_members(scope), _scope_pending(scope),
+                    _ended_at(row) if terminal else 0.0, denied_members(scope), _scope_pending(scope),
                     tuple(child_drive_candidates(row)))
 
 
@@ -160,7 +160,8 @@ def _scope_hold(root, task, stamps):
     return PROCESS_LIVE if state == "kept" else PROCESS_PENDING
 
 
-def _denied_members(outcome):
+def denied_members(outcome):
+    """The ``(pid, birth)`` of each process whose signal the system denied: final for its task's scope, no proof of its end."""
     from ouroboros.process_scope import UNVERIFIED_DENIED
 
     if not outcome or outcome.get("marker_role") != "task":
@@ -176,7 +177,8 @@ def _scope_pending(outcome):
                 and outcome.get("coverage") != COVERAGE_UNSUPPORTED)
 
 
-def _denied_hold(members):
+def denied_hold(members):
+    """What such processes hold, read now: "" once each is gone or its pid is another's. Without any, nothing is read."""
     from ouroboros.process_census import IDENTITY_ABSENT, IDENTITY_ALIVE, IDENTITY_ZOMBIE, canonical_birth, read_identities
 
     if not members:
@@ -206,7 +208,7 @@ def execution_scope_witness(drive, occupants):
 
     original = identity()
     revision, rows = process_scope_outcomes(drive, occupants)
-    denied = frozenset(pair for row in rows for pair in _denied_members(row))
+    denied = frozenset(pair for row in rows for pair in denied_members(row))
     return (original, revision, denied, any(map(_scope_pending, rows))) if identity() == original else None
 
 
@@ -669,7 +671,7 @@ class DriveUse:
                 return reason, None
             self._scope_reads[key] = cached = stamps, witness
         witness = cached[1]
-        return _strongest((_denied_hold(witness[2]), PROCESS_PENDING if witness[3] else "")), witness
+        return _strongest((denied_hold(witness[2]), PROCESS_PENDING if witness[3] else "")), witness
 
     def _processes(self, use):
         # A scope is retired only AFTER its result records the outcome. Row stamps are
@@ -695,7 +697,7 @@ class DriveUse:
                     owner = (child_layout_owner(drive.relative_to(self.root).parts) if self.root in drive.parents else "")
                     if owner in use.stamps:
                         addresses[drive].update((owner, task))  # physical retries can share their predecessor's store
-            holds.append(_denied_hold(denied))
+            holds.append(denied_hold(denied))
             launches, overtaken = self._launch_sample(use)
             holds.extend(launches.holds.get(task, "") for task in use.stamps)
             if overtaken:  # no off-Q read stood; what the last one says this family holds is still said

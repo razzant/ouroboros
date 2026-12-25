@@ -367,8 +367,8 @@ def record_session_execution(drive_root, custody, detail: Mapping[str, Any], obs
 
 
 def record_session_start_failure(drive_root, event: Mapping[str, Any]) -> None:
-    """A start's failure, dated by its own row unless that row, written by a later pass, names when it occurred. Such a
-    pass knows only the level its leaf was given; the configured one stays as this start's earlier reading had it."""
+    """A start's failure, dated by its own row unless that row, written by a later pass, names when it occurred. A pass
+    that knows only the level its leaf was given leaves the configured one as this start's earlier reading had it."""
     actor = str(event.get("selected_subagent_id") or "")
     if not actor:
         return
