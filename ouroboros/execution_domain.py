@@ -912,7 +912,8 @@ def panic_scope() -> Tuple[Tuple[str, ...], str]:
 def say_what_panic_leaves() -> None:
     """Said at every start, before any Panic: the container the work runs in is not on the policy's list."""
     if left := panic_scope()[1]:
-        log.warning("Panic will not stop the work container %s: execution.dedicated_containers does not list it", left)
+        log.warning("Panic will not stop the work container by its name %s: execution.dedicated_containers does not list "
+                    "that name", left)
 
 
 def _named(name: str) -> Tuple[str, bool]:

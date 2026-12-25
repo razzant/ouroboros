@@ -788,7 +788,7 @@ def test_a_work_container_the_policy_leaves_out_is_named_before_and_by_panic(env
     env.manage(section(env, containers=("ouro-engine",)))
     with caplog.at_level("WARNING"):
         domain.say_what_panic_leaves()
-    assert "Panic will not stop the work container ouro-work" in caplog.text
+    assert "Panic will not stop the work container by its name ouro-work" in caplog.text
     monkeypatch.setattr(domain, "_docker", lambda *args, **_kw: asked.append(args) or answered.wait(30) and None)
     caplog.clear()
     code, _elapsed = _panic(tmp_path, monkeypatch)

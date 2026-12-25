@@ -833,7 +833,8 @@ service on a trusted Linux host and the work in containers of its own:
   its main process (systemd's default, a server in a container of its own), Docker has only the
   moment before that exit to take the request. Never give such a name to a container of anyone
   else's, nor a name made of fewer than twelve of the characters 0-9 and a-f (`db`): Docker also reads
-  it as the start of an id, so Panic has to look it up first and may come too late. Nothing restarts
+  it as the start of an id, so Panic has to look it up first and may come too late. An id works here
+  too, whole or in the twelve characters Docker prints, a shorter piece of one does not. Nothing restarts
   these containers, so give them no restart policy that would. The work container itself may be shared
   with others: leave it out of the list then. Panic does not stop it, a command Ouroboros was running
   in it may go on, and both the start and Panic's line in the server's log name it.
