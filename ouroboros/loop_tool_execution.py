@@ -1124,15 +1124,26 @@ def handle_tool_calls(
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
     if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
             and not isinstance(control, BudgetExceeded)
-            and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a spent limit, or a refusal before its call's effect, leaves below, after the results
-    errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
-                                  fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
-    from ouroboros.loop_nudges import observe_handover_work
-    batch = llm_trace.get("tool_calls", [])[initial_count:]
-    observe_handover_work(tools._ctx, llm_trace, batch)
-    if substantive_tool_calls(batch):
-        tools._ctx._skill_finalization_injected = False
+            and (getattr(control, "control_reason", "") != "finalize_requested" if isinstance(control, ModelWaitInterrupted)
+                 else not getattr(control, "effect_not_started", False))):
+        raise control  # a raw one leaves typed; a spent limit, a Wrap up (its summary reads the batch) and a refusal before
+        # its call's effect leave below, after the results
+    errors = 0
+    try:
+        errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
+                                      fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
+        from ouroboros.loop_nudges import observe_handover_work
+        batch = llm_trace.get("tool_calls", [])[initial_count:]
+        observe_handover_work(tools._ctx, llm_trace, batch)
+        if substantive_tool_calls(batch):
+            tools._ctx._skill_finalization_injected = False
+    except Exception:
+        if control is None:
+            raise
+        from ouroboros.working_checkpoint import close_unanswered_calls
+
+        log.warning("A batch was not fully recorded; what ended it still does", exc_info=True)
+        close_unanswered_calls(messages, "interruption")
     if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
         raise control
     return errors

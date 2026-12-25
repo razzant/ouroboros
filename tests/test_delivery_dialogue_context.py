@@ -129,10 +129,11 @@ def test_post_batch_cold_checkpoint_keeps_words_without_resending(main_loop):
     assert f.events.qsize() == events_before
 
 
-@pytest.mark.parametrize("live", [True, False])
-def test_words_sent_before_a_spent_limit_survive_its_pause_once(main_loop, monkeypatch, live):
+@pytest.mark.parametrize("live,recorded", [(True, True), (False, True), (True, False)])
+def test_words_sent_before_a_spent_limit_survive_its_pause_once(main_loop, monkeypatch, live, recorded):
     """A limit met by one call pauses the work after the results of its batch, so what was said is in the history at once.
-    Words of a send that landed after its batch wait beside the history, and the saved pause keeps them as well."""
+    Where the results could not be recorded, the words wait beside the history, as those of a send that landed after its
+    batch do; the saved pause keeps them, and they stand once, behind the closed batch."""
     from ouroboros.loop_tool_execution import handle_tool_calls, StatefulToolExecutor
     from ouroboros.usage_accounting import BudgetExceeded
 
@@ -148,6 +149,9 @@ def test_words_sent_before_a_spent_limit_survive_its_pause_once(main_loop, monke
             raise BudgetExceeded("test: budget admission refused")
         return execute(name, args)
 
+    def unmeasured(*_a):
+        raise RuntimeError("test: measurement interrupted")
+
     monkeypatch.setattr(f.registry, "execute_result", execute_or_refuse)
     batch = _batch()
     f.messages.append(batch)
@@ -155,13 +159,14 @@ def test_words_sent_before_a_spent_limit_survive_its_pause_once(main_loop, monke
     try:
         with pytest.raises(BudgetExceeded):
             handle_tool_calls(batch["tool_calls"], f.registry, f.ctx.drive_root / "logs", f.ctx.task_id,
-                              executor, f.messages, {"tool_calls": []}, lambda *_a, **_kw: None)
+                              executor, f.messages, {"tool_calls": []}, lambda *_a, **_kw: None,
+                              **({} if recorded else {"fit_candidate": unmeasured}))
     finally:
         executor.shutdown()
-    [said] = _dialogue(f.messages)
-    assert not pending_owner_dialogue(f.ctx)
+    [said] = _dialogue(f.messages) if recorded else pending_owner_dialogue(f.ctx)
+    assert len([*_dialogue(f.messages), *pending_owner_dialogue(f.ctx)]) == 1
     deliver_owner_event(f.ctx, {"type": "send_message", "chat_id": 1, "text": "Sent by a call whose batch had ended."})
-    [late] = pending_owner_dialogue(f.ctx)
+    late = pending_owner_dialogue(f.ctx)[-1]
     state = continuation_state(f.ctx, f.messages, {}, {}, 1, [], set())
     ref = store_continuation_source(f.ctx, state, "after-budget-abort")
     saved = json.loads(read_actor_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref))

@@ -64,7 +64,9 @@ def test_wrap_up_refusing_the_next_tool_start_still_runs_one_final_turn(main_cal
 
     # The premise: the Wrap up refused the tool's start; nothing of it ran.
     assert [error.control_reason for error in refusals] == ["finalize_requested"] and effects == []
-    # The contract: the round's call, then exactly ONE final turn, answered by the model.
+    # The contract: the round's call, then exactly ONE final turn, answered by the model. Its request answers the refused
+    # call too: a provider rejects one that leaves a call open, and the person would get the host's line for a summary.
+    assert [row["tool_call_id"] for row in ctx.messages if row.get("role") == "tool"][-1] == "kr-1"
     assert text == final["message"]["content"] and len(gateway.creates) == 2
     assert usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
     assert usage["terminal_origin"] == "model_final"
