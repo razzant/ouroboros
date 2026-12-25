@@ -151,15 +151,16 @@ def peer_state_refusal(ctx: ToolContext, roots: list[pathlib.Path] | None = None
     ``check(*paths, root=None)`` judges each spelling it is given (and ``is_secret_file`` its resolution) on ``root``
     or on every runtime root (``roots``, else ``runtime_data_roots``) and answers the read or the write refusal, or
     "". Below Cyber Pro generic file tools never read, list, search, write, edit or append to peer state; Cyber Pro
-    keeps the exemption the skill owner-state and ``settings.json`` guards have. Only a candidate is judged whole: what
+    keeps the exemption the skill owner-state and ``settings.json`` guards have (for a write: in the running work's mode). Only a candidate is judged whole: what
     ``may_be_secret_file`` names (a peer state name or folder, a link) or a file with a second hard link (the
     registry, the bindings record or the hosting state under another name), so a walk pays a name check per entry.
     """
     from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import task_runtime_mode
     from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
-    exempt = mode_has_unrestricted_agency(get_runtime_mode())
+    exempt = mode_has_unrestricted_agency(task_runtime_mode(ctx) if write else get_runtime_mode())
     roots = [] if exempt else runtime_data_roots(ctx) if roots is None else roots
     refusal = (f"⚠️ DATA_WRITE_BLOCKED: {_PEER_STATE_WRITE_REASON}" if write else
                "⚠️ DATA_READ_BLOCKED: peer link and Windows hosting state is not readable through generic data tools.")
@@ -275,10 +276,12 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
 
     The one rule ``write_file``, ``edit_text``, ``edit_batch`` and ``apply_patch`` ask about every target of a call
     before its first write (``operation="delete"`` for a patch's deletion). It judges the physical target the write
-    will use, never a different spelling of it. Cyber Pro keeps only the caller's own protected artifacts and the task store's
+    will use, never a different spelling of it, under the running work's own mode (a consciousness wake at Acts is
+    capped to Light on every install). Cyber Pro keeps only the caller's own protected artifacts and the task store's
     returned files."""
     from ouroboros.artifacts import artifact_store_path_block_reason
-    from ouroboros.config import SETTINGS_PATH, get_runtime_mode
+    from ouroboros.config import SETTINGS_PATH
+    from ouroboros.consciousness_authority import task_mode_capped_light, task_runtime_mode
     from ouroboros.project_facts import project_store_access_block
     from ouroboros.protected_artifacts import block_reason_for_path
     from ouroboros.runtime_mode_policy import (
@@ -291,7 +294,7 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
 
     target, root = binding.target_path, binding.root
     data_root = pathlib.Path(binding.state_drive_root).resolve(strict=False)
-    mode = get_runtime_mode()
+    mode = task_runtime_mode(ctx)
     cyber = mode_has_unrestricted_agency(mode)
     if reason := block_reason_for_path(ctx, target, operation, binding):
         return f"protected artifact path blocked: {reason}"
@@ -306,15 +309,15 @@ def write_block_reason(ctx: ToolContext, binding: Any, path: str, *, operation: 
     if reason := peer_state_edit_block(ctx, binding, path):
         return reason
     if not cyber and (owner_path := settings_control_path(target, SETTINGS_PATH)) is not None:
-        if owner_path != pathlib.Path(SETTINGS_PATH).expanduser():
-            return f"{owner_path.name} is owner-edited control-plane state"
+        if owner_path != pathlib.Path(SETTINGS_PATH).expanduser() or task_mode_capped_light(getattr(ctx, "task_metadata", None)):
+            return f"{owner_path.name} is owner-edited control-plane state"  # a capped work is shown no other way in
         return (f"{owner_path.name} is owner-edited control-plane state. Save a setting through /api/settings, declaring "
                 "headers X-Ouroboros-Actor: ouroboros and X-Ouroboros-Task-Id: <your task id>; its answer names what "
                 "changed and what stays the owner's own choice in Settings")
     if root in {"active_workspace", "system_repo"} and not binding.skill_name:
         return ""
-    # The shared reservation applies its own mode rule.
-    if root == "artifact_store" and (reason := artifact_store_path_block_reason(target, base_path=binding.base_path)):
+    if root == "artifact_store" and (
+            reason := artifact_store_path_block_reason(target, base_path=binding.base_path, runtime_mode=mode)):
         return f"artifact_store path blocked: {reason}"
     if not cyber:
         if reason := _native_payload_block_reason(target, data_root):
@@ -349,7 +352,7 @@ def missing_payload_answer(ctx: ToolContext, bindings: Iterable[Any]) -> tuple[s
 
     Asked once per call, before its first write. A misspelled name would quietly become a new folder, so the call is
     asked for the right one; on Cyber Pro the work decides for itself, and its result says what the call began."""
-    from ouroboros.config import get_runtime_mode
+    from ouroboros.consciousness_authority import task_runtime_mode
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 
     bindings = list(bindings)
@@ -359,7 +362,7 @@ def missing_payload_answer(ctx: ToolContext, bindings: Iterable[Any]) -> tuple[s
     if missing is None:
         return "", ""
     name = f"skills/{missing.source}/{missing.skill_name}"
-    if mode_has_unrestricted_agency(get_runtime_mode()):
+    if mode_has_unrestricted_agency(task_runtime_mode(ctx)):
         return "", (f"⚠️ {name} did not exist: this call began a folder there. A new skill is a folder of skills/external "
                     "with its manifest (SKILL.md/skill.json) at the root")
     return (f"skill payload not found: {name}. Use an existing skill, or begin a new one with its manifest alone "
