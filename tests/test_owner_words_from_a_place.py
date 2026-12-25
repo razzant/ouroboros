@@ -176,7 +176,7 @@ def test_two_answers_to_one_message_keep_the_passage_each_was_given_to(desk):  #
 
 def test_where_a_passage_stands_is_told_or_unknown_never_guessed(desk):  # noqa: F811
     """The same words can stand twice in a message. The chat's own account of the place is kept where the words do stand
-    there; else the place is unknown. Without the message they came from, they are not passed off as the whole message."""
+    there; else the place is unknown."""
     from ouroboros.owner_words import safety_sources
 
     door.place(desk.root)
@@ -186,16 +186,42 @@ def test_where_a_passage_stands_is_told_or_unknown_never_guessed(desk):  # noqa:
     said = {"e-2": ("Sure", {"text": "send?"}), "e-3": ("Fine", {"text": "send?", "position": 4}), "e-4": ("Good", {"text": "Preview"})}
     for sid, (text, quote) in said.items():
         door.heard(desk.root, MINE, sid=sid, text=text, reply_to_message=twice, quote=quote)
-    door.heard(desk.root, MINE, sid="e-5", text="This one", reply_to_message_id=8, quote={"text": "the blue logo", "position": 12})
-    picked = [_address(desk.root), *(_address(desk.root, sid) for sid in (*said, "e-5"))]
+    picked = [_address(desk.root), *(_address(desk.root, sid) for sid in said)]
     assert "Queued for" in _tell_task(turn, site.task_id, "", quote=picked)
     _heard(desk, site)
     words = {row["content"]: row for row in safety_sources(site)}
-    stands = {text: words[text]["reply_citation"].partition("UTF-16 offset ")[2] for text in ("Yes", "Sure", "Fine", "Good", "This one")}
+    stands = {text: words[text]["reply_citation"].partition("UTF-16 offset ")[2] for text in ("Yes", "Sure", "Fine", "Good")}
     assert stands == {"Yes": '25, citation only] "send?"', "Sure": 'unknown, citation only] "send?"',
-                      "Fine": 'unknown, citation only] "send?"', "Good": '16, citation only] "Preview"',
-                      "This one": '12, citation only] "the blue logo"'}
-    assert words["Yes"]["reply_to"]["text"] == twice["text"] and not words["This one"]["reply_to"]["text"]
+                      "Fine": 'unknown, citation only] "send?"', "Good": '16, citation only] "Preview"'}
+    assert words["Yes"]["reply_to"]["text"] == twice["text"]
+
+
+def test_each_answer_stays_with_the_words_it_was_given_to(desk):  # noqa: F811
+    """Kate edits her message between two answers to it, her chat gives no ids, or a passage without its message: one
+    number, several questions. The work, a helper that reads its words later and a reviewer of either find each answer
+    beside its own; one question answered twice is carried once."""
+    from ouroboros.owner_words import safety_sources, work_words_text
+
+    door.place(desk.root)
+    site = door.started(desk, door.owner_turn(desk), "Site")
+    kate, tonight, blue = {"first_name": "Kate"}, {"message_id": 7, "text": "Deploy tonight?"}, {"text": "the blue logo"}
+    said = {"No": {"reply_to_message": {"from": kate, **tonight}}, "Not now": {"reply_to_message": {"from": kate, **tonight}},
+            "Yes": {"reply_to_message": {"from": kate, "message_id": 7, "text": "Deploy tomorrow?"}},
+            "Fine": {"reply_to_message": {"from": kate, "text": "Draft: send?"}, "quote": {"text": "send?"}},
+            "Sure": {"reply_to_message": {"from": kate, "text": "Preview: **send**?"}, "quote": {"text": "send?"}},
+            "This one": {"reply_to_message_id": 8, "quote": blue}, "That one": {"reply_to_message_id": 8, "quote": {"text": "the red one"}}}
+    turn = door.place_turn(desk, MINE, text="No", **said["No"])
+    for n, text in enumerate([*said][1:], 2):
+        door.heard(desk.root, MINE, sid=f"e-{n}", text=text, **said[text])
+    named = [_address(desk.root, f"e-{n}") for n in range(1, len(said) + 1)]
+    assert "Queued for" in _tell_task(turn, site.task_id, "", quote=named)
+    _heard(desk, site)
+    asked = {text: facts.get("reply_to_message", facts.get("quote"))["text"] for text, facts in said.items()}
+    for reader in (site, door.helper(desk, site)):
+        given = {row["content"]: row["reply_to"] for row in safety_sources(reader) if row.get("content") in said}
+        assert {text: target["text"] for text, target in given.items()} == asked
+        assert given["This one"]["author"] == "author not recorded (quoted excerpt)", "a passage is not passed off as the whole message"
+        assert [work_words_text(reader).count(question) for question in dict.fromkeys(asked.values())] == [1] * 6
 
 
 def test_a_long_description_is_cut_with_a_reader_that_opens_it(desk):  # noqa: F811
