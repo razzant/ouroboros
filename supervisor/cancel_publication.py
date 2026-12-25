@@ -237,26 +237,19 @@ def _cancel_result_fields(
             if existing_artifact_status == ARTIFACT_STATUS_FAILED:
                 payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
             return payload
-        if str(artifact_capture or "") == "attempted":
+        if artifact_capture != "never_started":
+            payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
+        if artifact_capture in {"attempted", "owed_no_result"}:
+            # A4: also when the kill caught a RUNNING workspace task before its durable row existed and
+            # nothing could be captured safely: a FAILURE (the tree may hold uncaptured work), never ``missing``.
             capture_status = ARTIFACT_STATUS_FAILED
             capture_error = "The changes in the task's folder could not be saved when it was stopped."
-            payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
-        elif str(artifact_capture or "") == "owed_no_result":
-            # A4: the kill caught a RUNNING workspace task before its durable row
-            # existed, so the owed capture could not run safely — a capture
-            # FAILURE (the tree may hold uncaptured work), never ``missing``.
-            capture_status = ARTIFACT_STATUS_FAILED
-            capture_error = (
-                "Workspace artifact capture was owed but could not run: the task was "
-                "killed before its durable result row existed."
-            )
         else:
             capture_status = ARTIFACT_STATUS_MISSING
             capture_error = "Task cancelled before workspace patch finalization."
             if artifact_capture == "session_at_work":
                 capture_error = ("The task was stopped while a session could still be writing in its folder, so the changes "
                                  "are not in the result. They are still in the folder.")
-                payload["workspace_capture_gap"] = CAPTURE_GAP_NOT_SAVED_AT_STOP
         base: Dict[str, Any] = {}
         if isinstance(existing, dict):
             base.update(existing)

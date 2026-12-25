@@ -418,6 +418,7 @@ _BESIDE = {**_POST, "plugin_api": "2.5", "tool": {**_POST["tool"], "conversation
     {"conversation": "body.to", "thread": "body.thread", "effect": "message"}]}}
 _PUSH = {**_POST, "tool": {**_POST["tool"], "target": "token"}}
 _ODD_NAME = {**_SAVE_OR_SEND, "tool": {**_SAVE_OR_SEND["tool"], "target": "effect", "sends": {"when": {"context": "send"}, "target": "effect"}}}
+_CUT_INSIDE = {"mentions": [*range(50), {"_truncated": "... 1 more items"}]}
 _TO_MANY = [*(f"C{number}" for number in range(50)), {"_truncated": "... 1 more items"}]
 _LOOK = {"skill": "slack", "extension_generation": "g", "tool": {"name": "post", "effect": "read"}}
 _WROTE_A = {"changed_paths": ["a.py"], "resolved_root": "/work"}
@@ -486,6 +487,8 @@ _MAKE = {"cmd": ["make"], "cwd": "app"}
                  [_call("ext_7_r_slack_post", declared=_BESIDE, channel="C1", body={"to": "a", "text": "y"})], "recovered", id="skill-the-same-beside"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_PUSH, token="*** REDACTED ***", text="x"),
                  [_call("ext_7_r_slack_post", declared=_PUSH, token="*** REDACTED ***", text="x")], "details", id="skill-recipient-the-log-masked"),
+    pytest.param(_call("ext_7_r_slack_post", "error", declared=_POST, channel="C1", options=_CUT_INSIDE),
+                 [_call("ext_7_r_slack_post", declared=_POST, channel="C1", options=_CUT_INSIDE)], "details", id="skill-a-list-cut-inside"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_ODD_NAME, effect="C1", context="send"),
                  [_call("ext_7_r_slack_post", declared=_ODD_NAME, effect="C1", context="save")], "loud", id="skill-target-called-effect"),
     pytest.param(_call("ext_7_r_slack_post", "error", declared=_SAVE_OR_SEND, channel="C1", context="send"),

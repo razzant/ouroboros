@@ -346,15 +346,11 @@ _RETRY_TERMS = frozenset({"expect", "expected_revision", "expected_head_sha", "t
 
 
 def _same_act(call: Dict[str, Any], later: Dict[str, Any]) -> bool:
-    """Whether two calls of one tool to one address differ in nothing a retry may not change. Lists the log cut may
-    differ in what it no longer shows, fifty recipients of more for instance."""
+    """Whether two calls of one tool to one address differ in nothing a retry may not change. What the log cut or
+    masked may differ in the part it no longer shows, the fifty-first recipient for instance."""
     one, two = (row["args"] if isinstance(row.get("args"), dict) else {} for row in (call, later))
-
-    def same(key: str) -> bool:
-        value = one.get(key)
-        return value == two.get(key) and (not isinstance(value, list) or _listed(value) is not None)
-
-    return all(same(key) or key in _RETRY_WORDS and key in one and key in two for key in {*one, *two} - _RETRY_TERMS)
+    return all(one.get(key) == two.get(key) and _whole(one.get(key)) is not None
+               or key in _RETRY_WORDS and key in one and key in two for key in {*one, *two} - _RETRY_TERMS)
 
 
 def _call_address(call: Dict[str, Any]) -> Dict[str, Any]:
@@ -435,15 +431,18 @@ def _landed_files(call: Dict[str, Any], named: set, written: set, *, registered:
     return named | written if ok and call.get("artifact_registered") else set()
 
 
-def _whole_args(call: Dict[str, Any]) -> str | None:
-    """The call's recorded arguments, or None where the log cut or masked one: two such records may be two calls."""
+def _whole(value: Any) -> str | None:
+    """A recorded value as text, or None where the log cut or masked something in it: two such may have differed."""
     from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
 
-    if not isinstance(call.get("args"), dict):
-        return None
-    recorded = json.dumps(call["args"], ensure_ascii=False, sort_keys=True, default=str)
+    recorded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
     return None if any(marker in recorded for marker in (
         *SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")) else recorded
+
+
+def _whole_args(call: Dict[str, Any]) -> str | None:
+    """The call's recorded arguments, whole."""
+    return _whole(call["args"]) if isinstance(call.get("args"), dict) else None
 
 
 def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
