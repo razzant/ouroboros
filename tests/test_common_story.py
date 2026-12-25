@@ -461,26 +461,15 @@ def test_rejecting_a_cited_draft_follows_local_authority_and_the_account_shows_i
     assert rejections[h1]["target_navigation"]["arguments"] == {"node_id": h1}
     assert "TOOL_ARG_ERROR" not in _memory_read(_ctx(tmp_path), **rejections[h1]["read"]["arguments"])
     assert "not what happened in Beta" not in json.dumps(rejections)
-    # An accepted draft is said so too, and an account over a draft the mind accepts stays as written.
+    # An acceptance changes no word: an account over a draft I accept since stays as written and counts it, beside the
+    # reader that names it; the map of what is printed names none.
     h2 = _page(tmp_path, beta, 14, 14, author=HELPER, text="A better draft about Beta.")
     later = store.publish_account(room_id="1", text="Over the better draft.", sources=[h2], author=shared.MIND).record["id"]
-    accepted = store.decide(h2, True, shared.MIND, "right")
-    assert accepted.ok
+    assert store.decide(h2, True, shared.MIND, "right").ok
     assert store.select_account(later, replaces=[], author=shared.MIND, reason="shown").ok
-    assert f"- its source {h2}, a draft then, I have since accepted" in _block(_story(tmp_path), later)
-    acceptances = {c["target"]: c for c in _mapped_changes(_snapshot(tmp_path), later) if c["kind"] == "acceptance"}
-    assert set(acceptances) == {h2} and acceptances[h2]["id"] == accepted.record["id"]
-    assert acceptances[h2]["read"]["arguments"] == {"node_id": accepted.record["id"], "revision": accepted.record["id"]}
-    assert acceptances[h2]["target_navigation"]["arguments"] == {"node_id": h2}
-    assert "right" not in json.dumps(acceptances)  # the decision's reader, never its reason
-    stale = json.loads(mv.snapshot_json(_snapshot(tmp_path)))
-    for entry in stale["story"]:
-        if entry.get("id") == later:
-            for src in entry.get("sources") or ():
-                src.pop("acceptance_id", None)  # a capture from before the id was recorded
-    gaps = {c["target"]: c for c in _mapped_changes(mv.snapshot_from_json(json.dumps(stale)), later)
-            if c["kind"] == "acceptance"}
-    assert not gaps[h2].get("id") and gaps[h2]["read_gap"] and gaps[h2]["target_navigation"]
+    count = f"- 1 later acceptance of drafts under it, original account text unchanged; memory_read(node_id='{later}') names each"
+    assert count in _block(_story(tmp_path), later).split("\n") and _mapped_changes(_snapshot(tmp_path), later) == []
+    assert f"revision {h2} used, draft then; now accepted" in _memory_read(_ctx(tmp_path), node_id=later)
 
 
 # --- E. new records after the account stay new; a later account replaces explicitly ------------------
