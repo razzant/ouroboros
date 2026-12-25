@@ -1902,13 +1902,14 @@ def test_reader_relays_only_fixed_translation_and_cost_custody_diagnostics(caplo
     import logging
 
     relay = history_reader._ReaderDiagnostics()
-    for logger, func in [("ouroboros.i18n_memory", "cached_memory"),
+    for logger, func in [("ouroboros.gateway.history_paging", "show_rows"), ("ouroboros.i18n_memory", "cached_memory"),
                          ("ouroboros.delegate_custody_usage", "cost_snapshot"),
                          ("ouroboros.unrelated", "cached_memory")]:
         relay.handle(logging.LogRecord(logger, logging.WARNING, "synthetic-private-path", 1,
                                       "synthetic-private-text: %s", ("synthetic-private-id",), None, func))
     stderr = capsys.readouterr().err
-    assert stderr == "Malformed translation memory ignored\nCost custody unavailable\n"
+    assert stderr == ("A history row could not be shown\nMalformed translation memory ignored\n"
+                      "Cost custody unavailable\n")
     history_reader._log_stderr(io.BytesIO(b"synthetic-private-output\n" + stderr.encode()))
     assert "Malformed translation memory ignored" in caplog.text and "Cost custody unavailable" in caplog.text
     assert "synthetic-private" not in caplog.text

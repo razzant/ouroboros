@@ -87,7 +87,7 @@ def test_every_reader_keeps_the_producers_task_status_reason_finality_and_author
         assert "objective=not_evaluated" in words[task_id] and "policy" not in words[task_id]
     assert len(set(words.values())) == 3
     history = Memory(drive_root=tmp_path).chat_history(count=10)
-    assert all(f"[task_summary] {text}" in history for text in words.values())
+    assert history.count(" · host (task_summary)") == len(words) and all(f"\n  {text}" in history for text in words.values())
     found = Memory(drive_root=tmp_path).chat_history(count=10, search="provider_unavailable")
     assert words["t-fail"] in found and "host facts for t-ok" not in found
     lane = _lane_two(tmp_path)

@@ -291,6 +291,39 @@ def test_latch_final_answer_marker_goes_stale_once_its_rounds_tool_calls_complet
     assert selected_final_answer("", trace) == ""
 
 
+@pytest.mark.parametrize("arrival, stands", [
+    ("my_human", False), ("carried", False), ("parent", False), ("carried_context", True), ("peer", True), ("nothing", True)])
+def test_new_words_for_the_work_void_the_latched_final_answer(tmp_path, arrival, stands):
+    """An explicit FINAL ANSWER line stays the machine-readable result while its question stands. My human's or the
+    parent's new words change the question without any tool call, so the drain that delivers them voids the latch for
+    every reader, marks the kept answer as overtaken and drops a choice to finish it over a running review; what only
+    informs this work (a row that went elsewhere, a peer's note) leaves all three."""
+    from ouroboros.outcomes import selected_final_answer
+    from ouroboros.owner_mailbox import write_owner_message, write_task_message
+    from tests.test_helper_owner_words_flow import _carried_mail, _late_row
+    from tests.test_owner_relay import _helper
+
+    helper = _helper(tmp_path)
+    helper._final_marker_nudged = True  # the one reminder of the line was spent on the older question
+    helper._delivery_candidate, helper._acceptance_pending_review_choice = SimpleNamespace(overtaken=False), "finish"
+    helper._execution_trace = trace = {"tool_calls": []}
+    _latch_final_answer_marker(trace, "The total is 42.\nFINAL ANSWER: 42")
+    if arrival == "my_human":
+        assert write_owner_message(tmp_path, "Without the tax, please.", "helper")
+    elif arrival.startswith("carried"):
+        row, address = _late_row(tmp_path)
+        _carried_mail(tmp_path, "helper", row, address, went_to="sibling" if arrival == "carried_context" else "")
+    elif arrival != "nothing":
+        assert write_task_message(tmp_path, "Without the tax, please.", "helper", source_task_id="root",
+                                  provenance="ancestor_task" if arrival == "parent" else "peer_task")
+    messages = []
+    _drain_incoming_messages(messages, queue.Queue(), tmp_path, "helper", None, set(), owner_ctx=helper)
+    assert bool(messages) is (arrival != "nothing")
+    assert selected_final_answer("Without the tax it is 40.", trace) == ("42" if stands else "")
+    assert helper._final_marker_nudged is stands and helper._delivery_candidate.overtaken is not stands
+    assert helper._acceptance_pending_review_choice == ("finish" if stands else "")
+
+
 def test_server_web_allowed_respects_task_resource_contract():
     assert _server_web_allowed_by_task(SimpleNamespace(task_contract={})) is True
     assert _server_web_allowed_by_task(SimpleNamespace(task_contract={"allowed_resources": {"web": False}})) is False

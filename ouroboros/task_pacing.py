@@ -100,8 +100,8 @@ resolve_budget_profile = observe_budget_profile
 def acceptance_timing_events_path(ctx: Any) -> pathlib.Path:
     """Return the canonical event stream shared across split task drives.
 
-    The root admission seal and the owner-source acknowledgement write their durable
-    rows here; the name is the one the stream had when task acceptance owned it."""
+    The root admission seal writes its durable rows here; the name is the one the
+    stream had when task acceptance owned it."""
     metadata = getattr(ctx, "task_metadata", {})
     metadata = metadata if isinstance(metadata, dict) else {}
     root = pathlib.Path(str(

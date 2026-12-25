@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -145,7 +147,7 @@ def test_without_an_execution_section_nothing_is_managed_here(env):
 
     assert domain.current() is None and domain.managed_executor_ref() is None  # personal OSS: no policy at all
     env.manage(None, access={"max": "pro"})  # a managed deployment that names no execution domain
-    assert domain.current() is None and not domain.panic_scope()
+    assert domain.current() is None and domain.panic_scope() == ((), "")
     ctx = SimpleNamespace(executor_ref={"type": "docker_exec", "container_name": "task-box",
                                         "workspace_host_path": str(env.work), "workspace_backend_path": "/w"})
     assert executor_ref_from_ctx(ctx).container_name == "task-box"  # a task's own executor stays its own
@@ -158,7 +160,7 @@ def test_an_execution_section_pins_one_domain(env):
     assert found.executor.kind == "docker_exec" and found.executor.managed and found.executor.container_name == "ouro-work"
     assert [(str(m.host_path), m.backend_path) for m in found.executor.mappings] == [(str(env.work), str(env.work))]
     assert found.engine_descriptor == str(env.admin / "work-engine.json")
-    assert found.dedicated_containers == ("ouro-work", "ouro-engine") and domain.panic_scope()
+    assert domain.panic_scope() == (found.dedicated_containers, "") == (("ouro-work", "ouro-engine"), "")
 
 
 @posix_host
@@ -658,53 +660,153 @@ def _panic(tmp_path, monkeypatch):
 
 
 @posix_host
-def test_panic_kills_the_measured_containers_and_never_waits_for_them(env, tmp_path, monkeypatch):
+def test_panic_asks_for_every_dedicated_container_at_once_and_never_waits(env, tmp_path, monkeypatch):
+    """Whatever bears a dedicated name stops, started after the server or recreated during the work. Docker answers a
+    kill only when its container has ended, so no request stands behind another's answer, and Panic's exit behind none.
+    Each is asked about afterwards, and the one that still runs is written down."""
     import threading
 
     env.manage(section(env))
     calls, answered = [], threading.Event()
 
-    def docker(*args):
+    def docker(*args, **_kw):
         calls.append(list(args))
-        if args[:3] == ("inspect", "-f", "{{.Id}}"):
-            return subprocess.CompletedProcess(args, 0, stdout=f"{args[3]}-id\n", stderr="")
         if args[0] == "kill":
-            answered.wait(10)  # a Docker that answers slowly: Panic's exit is not its to wait for
-        return subprocess.CompletedProcess(args, 0, stdout="false\n", stderr="")
+            answered.wait(30)
+        runs = "true" if args[-1] == "ouro-engine" else "false"
+        return subprocess.CompletedProcess(args, 0, stdout=f"{'a' * 64} {runs} /{args[-1]}\n", stderr="")
 
     monkeypatch.setattr(domain, "_docker", docker)
-    monkeypatch.setattr(domain, "_MEASURED", {})
-    assert domain.measure_containers() == {"ouro-work": "ouro-work-id", "ouro-engine": "ouro-engine-id"}
-    calls.clear()
     code, elapsed = _panic(tmp_path, monkeypatch)
-    still_asking = ["kill", "ouro-work-id", "ouro-engine-id"] in calls and not answered.is_set()
-    answered.set()
-    for thread in [t for t in threading.enumerate() if t.name.startswith("panic-")]:
-        thread.join(10)
-    assert code == 99 and elapsed < 4.5, elapsed  # the flag writes are bounded; the unanswered kill is not awaited
-    assert still_asking  # requested by measured identity, never by name, and still unanswered at the exit
+    both = sorted(call for call in calls if call[0] == "kill") == [["kill", "ouro-engine"], ["kill", "ouro-work"]]
+    answered.set()  # only now, after the exit
+    while asking := [t for t in threading.enumerate() if t.name.startswith("panic-")]:  # a step starts one per container
+        asking[0].join(10)
+    assert code == 99 and elapsed < 4.5, elapsed  # the flag writes are bounded; the unanswered kills are not awaited
+    assert both, calls
+    rows = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["container"] for row in rows if row.get("purpose") == "execution_domain"] == ["ouro-engine"]
+
+
+@posix_host
+def test_panics_own_sweep_never_ends_its_request_to_docker(env, tmp_path, monkeypatch):
+    """The sweep ends every process that carries this installation's marker, and the server's children inherit it; a
+    pipe of the server closes with it. The request to Docker has neither: a real slow ``docker`` here is still there to
+    deliver the name, and holds nothing that ends with the server."""
+    import threading
+
+    from ouroboros import process_scope
+
+    env.manage(section(env))
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    cli = tools / "docker"
+    cli.write_text(f"#!{sys.executable}\nimport os, pathlib, stat, sys, time\nhere = pathlib.Path({str(tmp_path)!r})\n"
+                   "(here / 'asked').touch()\nwhile not (here / 'swept').exists(): time.sleep(0.05)\n"
+                   "piped = [str(fd) for fd in (1, 2) if stat.S_ISFIFO(os.fstat(fd).st_mode)]\n"
+                   "(here / 'delivered').write_text(' '.join(sys.argv[1:] + piped))\n", encoding="utf-8")
+    cli.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("ouroboros.platform_layer.bootstrap_process_path", lambda *a, **kw: None)
+    monkeypatch.setattr(domain, "_DOCKER_TIMEOUT_SEC", 60.0)  # a busy machine sweeps slowly
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv(process_scope.plant_installation_scope(data, environ={}), process_scope.SCOPE_VALUE)
+    ordinary = {}
+    monkeypatch.setattr(domain.subprocess, "run", lambda command, _run=subprocess.run, **kw: (
+        ordinary.update(kw) if command[1] == "exec" else _run(command, **kw)))
+    domain._docker("exec", "ouro-work", "true")
+    assert ordinary["env"] is None, "the work's own command keeps the marker: Panic's sweep is what ends it"
+    request = threading.Thread(target=domain.panic_request, args=("ouro-work",))
+    request.start()
+    deadline = time.monotonic() + 30
+    while not (tmp_path / "asked").exists():
+        assert time.monotonic() < deadline, "the stand-in docker never started"
+        time.sleep(0.02)
+    process_scope.panic_scope_census(data, exclude={os.getpid(), os.getppid(), 1})
+    (tmp_path / "swept").touch()
+    request.join(30)
+    assert (tmp_path / "delivered").read_text(encoding="utf-8") == "kill ouro-work"
+
+
+@posix_host
+def test_a_name_docker_could_read_as_an_id_is_looked_up_before_the_kill(env, monkeypatch):
+    """``cafe`` is a container's name and the start of another's id. Docker answers for the other when nobody bears the
+    name: that one is a stranger's, and Panic says so instead of calling it stopped. An id the administrator wrote,
+    whole or as Docker prints it, is their container."""
+    identity, bears, killed = f"cafe{'0' * 60}", ["somebody-elses"], []
+
+    def docker(*args, **_kw):
+        if args[0] == "kill":
+            killed.append(args[1])
+            return subprocess.CompletedProcess(args, 0)
+        if args[-1] == "bad":
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="Error response from daemon: try again")
+        return subprocess.CompletedProcess(args, 0, stdout=f"{identity} true /{bears[0]}\n", stderr="")
+
+    monkeypatch.setattr(domain, "_docker", docker)
+    for unsure, said in (("cafe", "the id of somebody-elses"), ("bad", "try again")):
+        with pytest.raises(RuntimeError, match=said):
+            domain.panic_request(unsure)
+    assert killed == []
+    for own in (identity, identity[:12]):  # asked for at once: no stranger's id starts so
+        assert domain.panic_request(own) == {"requested": True, "returncode": 0}
+    bears[0] = "cafe"
+    assert domain.panic_request("cafe")["requested"] and killed == [identity, identity[:12], identity]
 
 
 @posix_host
 def test_panic_settlement_reports_only_what_docker_answered(env, tmp_path, monkeypatch):
+    env.manage({**section(env), "dedicated_containers": ["/ouro-work", "ouro-engine", "c" * 12, "/db"]})
+    assert domain.panic_scope() == (("ouro-work", "ouro-engine", "c" * 12, "db"), ""), "Docker prints names with a slash"
+    answers = {"ouro-work": (1, "", "Error response from daemon: No such container: ouro-work"),
+               "ouro-engine": (0, f"{'e' * 64} true /ouro-engine\n", ""),
+               "c" * 12: (0, f"{'c' * 64} true /written-by-its-id\n", ""),
+               "db": (0, f"db{'0' * 62} false /somebody-elses\n", "")}
+    monkeypatch.setattr(domain, "_docker", lambda *args, **_kw: subprocess.CompletedProcess(args, *answers[args[-1]]))
+    settled = {name: domain.panic_settle(tmp_path, name) for name in answers}
+    assert settled["ouro-work"] == {"stopped": True}
+    assert settled["ouro-engine"] == {"stopped": False, "unconfirmed": "still running as eeeeeeeeeeee"}
+    assert settled["c" * 12]["unconfirmed"] == "still running as cccccccccccc"
+    assert settled["db"]["unconfirmed"].endswith("the id of somebody-elses")
+    rows = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [row["container"] for row in rows] == ["ouro-engine", "c" * 12, "db"]
+    assert all(row["type"] == "process_stop_unconfirmed" and row["purpose"] == "execution_domain" for row in rows)
+    answers["ouro-engine"] = (0, f"{'e' * 64} false /ouro-engine\n", "")
+    answers["ouro-work"] = (1, "", "Cannot connect to the Docker daemon")
+    assert domain.panic_settle(tmp_path, "ouro-engine") == {"stopped": True}
+    assert "Cannot connect" in domain.panic_settle(tmp_path, "ouro-work")["unconfirmed"]
+
+
+@posix_host
+def test_a_work_container_the_policy_leaves_out_is_named_before_and_by_panic(env, tmp_path, monkeypatch, caplog):
+    """The administrator shares the work container with others and lists only the engine's. A start says that Panic will not
+    stop it. Panic asks for the engine's alone and names the other in its one line before the exit, Docker still silent."""
+    import threading
+
+    answered, asked = threading.Event(), []
+    env.manage(section(env, containers=("ouro-engine",)))
+    with caplog.at_level("WARNING"):
+        domain.say_what_panic_leaves()
+    assert "Panic will not stop the work container by its name ouro-work" in caplog.text
+    monkeypatch.setattr(domain, "_docker", lambda *args, **_kw: asked.append(args) or answered.wait(30) and None)
+    caplog.clear()
+    code, _elapsed = _panic(tmp_path, monkeypatch)
+    [line] = [record.getMessage() for record in caplog.records if record.getMessage().startswith("PANIC STOP: requests=")]
+    asked_at_exit = list(asked)
+    answered.set()
+    for thread in [t for t in threading.enumerate() if t.name.startswith("panic-")]:
+        thread.join(10)
+    assert code == 99 and "'container-ouro-work': 'not asked to stop: the policy does not list this name'" in line
+    assert ("kill", "ouro-engine") in asked_at_exit and not any("ouro-work" in call for call in asked_at_exit)
+    caplog.clear()
     env.manage(section(env))
-    monkeypatch.setattr(domain, "_MEASURED", {"ouro-work": "id-work", "ouro-engine": "id-engine"})
-    answers = {("inspect", "-f", "{{.State.Running}}", "id-work"): (0, "false\n", ""),
-               ("inspect", "-f", "{{.State.Running}}", "id-engine"): (0, "true\n", ""),
-               ("inspect", "-f", "{{.Id}} {{.State.Running}}", "ouro-work"): (1, "", "Error: No such object"),
-               ("inspect", "-f", "{{.Id}} {{.State.Running}}", "ouro-engine"): (0, "id-engine true\n", "")}
-    monkeypatch.setattr(domain, "_docker", lambda *args: subprocess.CompletedProcess(args, *answers[args]))
-    settled = domain.panic_settle(tmp_path)
-    assert settled["stopped"] == ["ouro-work"] and set(settled["unconfirmed"]) == {"ouro-engine"}
-    answers[("inspect", "-f", "{{.Id}} {{.State.Running}}", "ouro-work")] = (0, "id-new true\n", "")
-    settled = domain.panic_settle(tmp_path)
-    assert "recreated" in settled["unconfirmed"]["ouro-work"] and "ouro-work" not in settled["stopped"]
-    row = json.loads((tmp_path / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-    assert row["type"] == "process_stop_unconfirmed" and row["purpose"] == "execution_domain"
+    domain.say_what_panic_leaves()
+    assert "Panic will not" not in caplog.text
 
 
 def test_unmanaged_panic_names_no_execution_domain(env, tmp_path, monkeypatch):
-    monkeypatch.setattr(domain, "_docker", lambda *a: pytest.fail("an unmanaged Panic runs no Docker command"))
+    monkeypatch.setattr(domain, "_docker", lambda *a, **kw: pytest.fail("an unmanaged Panic runs no Docker command"))
     code, _elapsed = _panic(tmp_path, monkeypatch)
     assert code == 99
 

@@ -40,7 +40,7 @@ from ouroboros.chat_annotations import _ANNOTATIONS_NAME, InferredPlacement
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES, owner_message_entries
 from ouroboros.room_archive import ordinary_room
-from ouroboros.store import StoreError, StoreMigrating
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 from ouroboros.subagent_messages import subagent_message_meta
 
 _SOURCES = ("chat", "progress")
@@ -74,8 +74,7 @@ _CURSOR_CHARS = 8192
 _REQUEST_LINE_RESERVE = 8192 - 8190 + 256
 # Bound on a packed cursor's JSON once inflated: a cursor that fits the query bound never needs more.
 _UNPACKED_CURSOR_BYTES = 256 * 1024
-# A projection that failed part-way: the rows after the failing one are missing
-# from the response, so neither its coverage nor its newest arrival is known.
+# A stream with a row that could not be shown, or none at all: neither its coverage nor its newest arrival is known.
 PROJECTION_FAILED = "projection_failed"
 # A stream's page stopped at the archive import's frontier: older rows exist and are not readable yet.
 IMPORTING = "importing"
@@ -94,6 +93,20 @@ QUESTION_HISTORY_KINDS = ("quiz", *QUESTION_EVIDENCE_KINDS)
 _AROUND_OLDER_SHARE = 4
 
 log = logging.getLogger(__name__)
+
+
+def show_rows(entries, show, gaps: set, stream: str) -> None:
+    """``show`` each row by itself: one that fails is left out and named in ``gaps``, the rows after it stay. A store
+    that will answer later fails the whole read, which is asked again."""
+    for entry in entries:
+        try:
+            show(entry)
+        except (StoreBusy, StoreMigrating):
+            raise
+        except Exception:
+            if PROJECTION_FAILED not in gaps:  # one line a page, whatever made its rows fail
+                log.warning("A row of the %s history could not be shown", stream, exc_info=True)
+            gaps.add(PROJECTION_FAILED)
 
 
 def chat_quota_predicate(row_matches_thread, stored_chat_id):
@@ -1163,8 +1176,8 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
     ``task_result`` or this page's progress recovers — the projection's own authority, which shows such a
     row in the child's card; a photo, video, file, link card or question a child
     delivers is shown alone and is a message. ``None``: its arrival is unknown — its
-    projection failed part-way (``projected_gaps`` holds ``PROJECTION_FAILED``: any row
-    after the fault may be the newest) or a line the import could not store lies after
+    projection failed part-way (``projected_gaps`` holds ``PROJECTION_FAILED``: the row
+    it lacks may be the newest) or a line the import could not store lies after
     the newest readable row — and on a replayed recent page, which cannot see what
     arrived after its frozen boundary.
 

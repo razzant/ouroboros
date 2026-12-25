@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections import defaultdict
@@ -746,7 +747,6 @@ class _AnthropicLaneMixin:
         max_tokens: int,
         tool_choice: str,
         temperature: Optional[float] = None,
-        no_proxy: bool = False,
         timeout: Optional[float] = None,
         allow_server_web_search: bool = False,
         stream: bool = False,
@@ -780,6 +780,11 @@ class _AnthropicLaneMixin:
             request = _attempt_request(target, candidate, source="llm.anthropic")
 
             def _post():
+                from urllib.request import getproxies
+
+                from ouroboros.net_transport import reaches_directly, requests_verify_kwargs
+                from ouroboros.utils import transport_no_proxy
+
                 reject_redirects = single_physical_send_active() or target.get("follow_redirects") is False
                 t_dispatch = time.monotonic()
 
@@ -804,7 +809,6 @@ class _AnthropicLaneMixin:
                 def post(sender):
                     nonlocal t_dispatch
                     t_dispatch = time.monotonic()
-                    from ouroboros.net_transport import requests_verify_kwargs
                     try:
                         out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
                                              json=candidate, timeout=physical_dispatch_timeout(request_timeout),
@@ -818,9 +822,13 @@ class _AnthropicLaneMixin:
                         stamp_physical_timing(out, t_dispatch)
                     return out
 
-                if no_proxy:
+                # ``requests`` asks for a proxy by itself; an address reached past one takes a session that does not and
+                # is told the certificates the environment names.
+                if (transport_no_proxy() or getproxies()) and reaches_directly(target):
                     with requests.Session() as session:
                         session.trust_env = False
+                        session.verify = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+                                          or True)
                         return post(session.post)
                 return post(requests.post)
 

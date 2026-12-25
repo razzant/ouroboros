@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
+import pathlib
 
 import pytest
 
 from ouroboros import review_operation
 from ouroboros.observability import call_manifest_path, persist_call, read_call_payload
+from ouroboros.review_custody import _attempt_key
 from ouroboros.review_dispatch import review_operation_binding, review_reconciliation_identity
-from ouroboros.review_records import ReviewRequest, ReviewSlot
+from ouroboros.review_records import ReviewRequest, ReviewRouteKind, ReviewSlot
 from tests.test_review_late_cas_recovery import completed_late  # noqa: F401 - pytest fixture
 from tests.test_review_operation_collection import (
     PASS, TASK, _ctx, _observe, _session_run, _started, forbid_effects,  # noqa: F401
@@ -265,6 +268,19 @@ def test_the_old_empty_processing_reading_needs_its_exact_legacy_binding(paid, d
         review_operation.recorded_review_assignment(root, **_inputs(row))
     _gap(review_operation.collect_recorded_review_actor(root, **_inputs(row)), row)
     assert len(calls) == 1
+
+
+def test_a_review_stored_without_a_retry_key_keeps_the_identity_its_writer_gave_it():
+    """The sample is the prompt record of a review that ouroboros e210776aa4a ran and stored without a retry key, and
+    the key that build bound it to. ``no_proxy`` chooses no way to a provider any more, but it is part of that key: a
+    request loaded without the field, or with another value, would be bought again."""
+    stored = json.loads((pathlib.Path(__file__).parent / "fixtures" / "review_request_without_retry_key.json")
+                        .read_text(encoding="utf-8"))
+    request = ReviewRequest(**stored["request"])
+    slot = ReviewSlot(**{**stored["slot"], "route": ReviewRouteKind(stored["slot"]["route"])})
+    assert request.no_proxy is True and not request.retry_key
+    assert _attempt_key(request, slot) == stored["request_key"]
+    assert _attempt_key(dataclasses.replace(request, no_proxy=False), slot) != stored["request_key"]
 
 
 def _with_prompt_engine(root, row, value):

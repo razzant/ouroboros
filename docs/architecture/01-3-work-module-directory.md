@@ -7,8 +7,8 @@ Files of my tools, review, delegation, skills and Projects.
 ```
 ouroboros/tools/core.py — registers `read_file`, `list_files`, `write_file`, `edit_text`, `search_code`, `send_photo`, `send_video`, `send_file`, `send_links`, `show_card`, `escalate` and `forward_to_worker` (§6.1)
 ouroboros/tools/core_file_tools.py — carries out `read_file` and `list_files`; tells other readers whether a file may be read (`read_admission`)
-ouroboros/tools/core_secret_paths.py — closes peer links and Windows hosting state to file tools below Cyber Pro, credential files to `query_data`; tells which helpers are restricted (§6.1)
-ouroboros/tools/edit_ops.py — registers `apply_patch` and `edit_batch`, which write nothing until every place is found; checks syntax for `write_file`
+ouroboros/tools/core_secret_paths.py — says where a file tool may write (`write_block_reason`), closes peer links and Windows hosting state below Cyber Pro, tells which helpers are restricted (§6.1)
+ouroboros/tools/edit_ops.py — registers `apply_patch` and `edit_batch`, which write nothing until every place is found; `edit_text` uses the same engine for one file
 ouroboros/code_search_rg.py — runs ripgrep for `search_code`; skips binaries and files over 1 MB (code-navigation)
 ouroboros/tools/query_code.py — registers `query_code`, ten read-only questions about source code; answers `structural` itself (code-navigation)
 ouroboros/code_intelligence.py — builds the inventory of a source tree: symbols, imports, routes, calls (`state/code_intel/`, code-navigation "Local cache and consumers")
@@ -32,6 +32,7 @@ ouroboros/tools/verify.py — registers `verify_and_record`: runs a check and wr
 ouroboros/artifacts.py — keeps a task's `artifact_store` (`task_results/artifacts/<task_id>/`): results, attachments, long texts, `.scratch_manifest.json` (§6.1)
 ouroboros/artifact_directories.py — saves a folder as a result of a task: a ZIP and a list of its files with hashes
 ouroboros/artifact_storage.py — copies files as clones where the disk allows, never as hard links; compresses old records in place (PERSISTENCE)
+ouroboros/previous_versions.py — keeps my human's file as it was before a tool changed it, in `source_handles/previous_versions/`, and names the copy (§6.1)
 ouroboros/tools/query_data.py — registers `query_data`: reads runtime records by kind, never by path (§6.1 "Tool capability and execution")
 ouroboros/query_data_sql.py — runs one read-only SQL query on the `current`, `money` or `packs` store
 ouroboros/tools/recent_tasks.py — registers `recent_tasks`, pages of past results, and `live_roots`, the works running now
@@ -44,7 +45,7 @@ ouroboros/chat_uploads.py — stores each chat attachment once in `data/uploads`
 ouroboros/tools/secret_hitl.py — registers `showSecretHitl`: asks my human in a protected form for a key a skill declared; I never see it (§11.1)
 ouroboros/tools/core_task_mail.py — carries out `forward_to_worker`, mail to another task; tells what became of an ended work (`ended_work_facts`, §5 "Admission and addressing")
 ouroboros/tools/control_relay.py — carries out `tell_task`: sends another work my note with quoted words of my human (§6.1 "Owner routing verbs")
-ouroboros/tools/control_ui_translation.py — registers `search_ui_translations` and `pin_ui_translation`: pins my human's wording of an interface text (§3 "Settings and onboarding")
+ouroboros/tools/control_ui_translation.py — registers `search_ui_translations` and `pin_ui_translation`: pins my human's wording of an interface text (§3.2 "Settings and onboarding")
 ouroboros/tools/control_update_description.py — registers `record_update_description`: saves my text about an official update (§3 "Updates")
 ouroboros/tools/search.py — registers `web_search`: asks the sources `search_routes.py` allows, or a skill's (`search_sources.py`, §6.1 "Web access mechanisms")
 ouroboros/tools/browser.py — registers `browse_page` and `browser_action`: opens pages in WebKit or the pinned Chromium, acts on them, takes screenshots (§6.5)
@@ -94,6 +95,7 @@ ouroboros/tools/review_checkout.py — makes the separate copy that reviewers re
 ouroboros/review_body_fact.py — decides from Git and the install manifest, never from a name, whether a repository is my own body
 ouroboros/tools/review_checklist.py — cuts the sections a review needs out of `docs/CHECKLISTS.md` and hashes them (`checklist_fingerprint`)
 ouroboros/tools/governance_context.py — decides which rule books a reviewer gets whole, in part or as a map (§6.4 "Governance delivery")
+ouroboros/tools/book_matches.py — finds the sections of ARCHITECTURE and DEVELOPMENT that speak about given files (§6.4 "Governance delivery")
 ouroboros/tools/review_prompt_text.py — holds the fixed wording of review prompts and the sections on earlier rounds, my answers and my questions
 ouroboros/tools/review_brief_coupling.py — builds the brief of a reviewer that reads files itself: part 1 on the change, part 2 (`coupling`) on its effect elsewhere
 ouroboros/tools/scope_required_sources.py — lists the files a reviewer must read whole; a new `SCOPE_REQUIRED_SOURCES_POLICY` stops the reuse of old answers
@@ -305,7 +307,7 @@ ouroboros/subscription_census.py — counts every 10 minutes during work the sub
 ouroboros/route_inspection.py — answers `inspect_route` and `GET /api/route-observation`: settings, dated prices and measured deliveries of any model route (§6.2)
 ouroboros/claudexor_daemon.py — starts, attaches to and stops (`stop_outcome`) this installation's own engine in `data/claudexor`, never the one in `~/.claudexor` (§9)
 ouroboros/claudexor_startup_failure.py — describes a failed start of the engine: its exit code or signal (`ExitFact`) decides whether a new try must wait
-ouroboros/claudexor_restart.py — carries out Restart Claudexor; first lists the live runs it would end (§3 "Agent accounts")
+ouroboros/claudexor_restart.py — carries out Restart Claudexor; first lists the live runs it would end (§3.2 "Agent accounts")
 ouroboros/claudexor_exit_facts.py — saves engine exits, memory, load and failure shares per route (`state/claudexor_route_health.json`)
 ouroboros/engine_pin_policy.py — holds one rule for every restart and update: a newer pinned version replaces the running engine, a lower one does not
 ouroboros/claudexor_runtime.py — installs the engine pinned in `claudexor_runtime_pin.json` under `data/state/cx`; picks what a start runs (`reviewed_node`, `planned_node`)
@@ -325,7 +327,7 @@ ouroboros/gateways/claudexor_threads.py — carries the engine's conversations: 
 ouroboros/gateways/claudexor_uploads.py — carries documents into the engine's store and releases them, as `delegate_documents.py` decides
 ouroboros/gateways/claudexor_identity.py — reads which model, account and effort a run really had (`--model` for Antigravity and Cursor, §6.4 "Session identity")
 ouroboros/gateways/claudexor_images.py — carries image requests to the engine (`requestKind=image`) and checks each image (IMAGE_GENERATION "Subscription contract")
-ouroboros/gateways/claudexor_live_runs.py — lists the runs an engine holds, whoever started them, for Restart Claudexor (§3 "Agent accounts")
+ouroboros/gateways/claudexor_live_runs.py — lists the runs an engine holds, whoever started them, for Restart Claudexor (§3.2 "Agent accounts")
 ouroboros/gateways/claudexor_route_health.py — reads how many runs of each route failed in the last seven days (§9 "Owned daemon stop and startup failure")
 ouroboros/gateways/claudexor_routing.py — reads what the engine noted about accounts, refused models and overloads, for Accounts and `inspect_route`
 ouroboros/gateways/claudexor_maintenance.py — carries installs and updates of the engine's programs; releases a folder registration (§6.3 "Vendor program maintenance")
@@ -345,8 +347,8 @@ ouroboros/remote_session_policy.py — keeps how long a remote session may go on
 ouroboros/remote_deadline.py — sets and renews the time limit a remote engine enforces (`state/remote_permissions`); renews nothing after a Stop or Panic
 ouroboros/remote_deadline_protocol.py — reads the engine's time limits, clock and answers in the form `run-deadline/1`
 ouroboros/remote_stops.py — records a Panic stop still owed to a remote run and delivers it after the next start (§9 "Panic path")
-ouroboros/tools/peer_delegate.py — registers `delegate_to_ouroboros` and `message_ouroboros`, letters to my human's linked Ouroboros (§12 "Linked Ouroboros")
-ouroboros/gateways/peer.py — carries letters to my human's linked Ouroboros (`/api/letters`) and shows each as a run (§12 "Linked Ouroboros")
+ouroboros/tools/peer_delegate.py — registers `delegate_to_ouroboros` and `message_ouroboros`, letters to my human's linked Ouroboros (§12.1 "Linked Ouroboros")
+ouroboros/gateways/peer.py — carries letters to my human's linked Ouroboros (`/api/letters`) and shows each as a run (§12.1 "Linked Ouroboros")
 ```
 
 **Skills and extensions.** I come in through `ouroboros/tools/skill_exec.py` and `ouroboros/tools/skill_source_tools.py`, my human through the Skills page; switches, grants and deletions of both end in `ouroboros/skill_lifecycle_actions.py`. `ouroboros/skill_loader.py` joins each skill with its state from `state/skills/<name>/`, `ouroboros/extension_loader.py` loads extensions. A change usually starts in `ouroboros/skill_review_status.py` (which files may run), in `ouroboros/extension_plugin_api.py` (what an extension can reach) or in `ouroboros/skill_source_install.py` (how a skill arrives).
@@ -393,7 +395,7 @@ ouroboros/skill_source_search.py — ranks the entries of all sources for `skill
 ouroboros/skill_source_install.py — installs, updates and uninstalls skills from sources, keeps the previous copy (§13 "Sources, installs and dependencies")
 ouroboros/skill_builtin.py — installs the skills the app ships in `skills/` and renews unchanged copies (§13 "Sources, installs and dependencies")
 ouroboros/skill_starter.py — offers skills at the first setup (`OUROBOROS_STARTER_SKILLS`) and installs the chosen ones once (`state/skill_starter.json`, PERSISTENCE)
-ouroboros/onboarding_connections.py — shows and completes in setup the card by which a built-in skill connects to its service (§12)
+ouroboros/onboarding_connections.py — shows and completes in setup the card by which a built-in skill connects to its service (§12.1)
 ouroboros/marketplace/__init__.py — opens the ClawHub package; refuses its client a redirect to a host that is not allowed
 ouroboros/marketplace/clawhub.py — searches ClawHub, an outside registry of skills, and reads archives from it (§13 "Sources, installs and dependencies")
 ouroboros/marketplace/fetcher.py — unpacks or copies a skill for all installers, refuses unsafe paths, links and sizes, swaps the finished folder in
@@ -415,7 +417,7 @@ ouroboros/extension_loader.py — loads and unloads the extensions that may run,
 ouroboros/extension_plugin_api.py — gives an extension its one object for reaching the host, `PluginAPIImpl` (§13 "Extension import and isolation")
 ouroboros/extension_process_runner.py — runs each call of an extension with own packages or compiled code in a child process (§13 "Extension import and isolation")
 ouroboros/extension_child_catalog.py — checks again in the host what the child process of an extension says it registers (§13 "Extension import and isolation")
-ouroboros/extension_registry_state.py — keeps in memory what loaded extensions registered, and leases on files in use (§13 "Live Conversation and provider packages")
+ouroboros/extension_registry_state.py — keeps in memory what loaded extensions registered, and leases on files in use (§13 "Extension import and isolation")
 ouroboros/extension_liveness.py — answers in one place whether an extension should run, whether it does and what is missing (§13 "Skill gates")
 ouroboros/extension_import_staging.py — copies an extension's files before their import into a folder named by their content (§13 "Extension import and isolation")
 ouroboros/extension_isolated_deps.py — puts a skill's own packages on the import path of its one-call child, once, and lets the handlers of a skill run one at a time (§13 "Extension import and isolation")
@@ -444,15 +446,15 @@ ouroboros/project_registry_recovery.py — saves `projects.json` with a certifie
 ouroboros/project_registry_layout.py — lays out `projects.json` so that on macOS a change of one value rewrites only its own bytes
 ouroboros/project_admission.py — decides whether work may start in a Project, and once more when the task enters the queue (§6.5 "Project registry and lease")
 ouroboros/project_closure.py — applies closing and reopening to a Project's row and selects Projects by it for lists
-ouroboros/project_folder.py — shows a Project's working folder; changes it only while the Project has no usable one (`manage_project_folder`, §3 "Project rooms")
+ouroboros/project_folder.py — shows a Project's working folder; changes it only while the Project has no usable one (`manage_project_folder`, §3.1 "Project rooms")
 ouroboros/project_sources.py — attaches a folder to a Project (`init_git` on request) or clones a Git address; `apply_folder` records it, or `no_folder`
 ouroboros/project_volume.py — tells whether a new Project folder would collide with my own folders or one that any Project holds, even a deleted one
 ouroboros/project_lease.py — lets one tree at a time write in a shared folder (§6.5 "Project registry and lease")
 ouroboros/project_placement.py — moves a work into a Project: its room changes at once, its folder only at its next start (§6.5 "Project placement")
 ouroboros/project_naming.py — names works and Projects, at admission without a model, a turn in Main by one Light call (§5 "Admission and addressing")
-ouroboros/project_handoff.py — leaves a receipt in Main when work moved into a Project, sent by `supervisor/terminal_delivery.py` (§3 "Project handoff receipts")
-ouroboros/project_dialogue.py — builds what Main and a Project show of each other's messages, questions and endings (§3 "Main rows and host-stamped card rows")
-ouroboros/project_completion_facts.py — stores the facts of a finished task with its row in Main (§3 "Main rows and host-stamped card rows")
+ouroboros/project_handoff.py — leaves a receipt in Main when work moved into a Project, sent by `supervisor/terminal_delivery.py` (§3.1 "Project handoff receipts")
+ouroboros/project_dialogue.py — builds what Main and a Project show of each other's messages, questions and endings (§3.1 "Main rows and host-stamped card rows")
+ouroboros/project_completion_facts.py — stores the facts of a finished task with its row in Main (§3.1 "Main rows and host-stamped card rows")
 ouroboros/tools/project_journal.py — registers `journal_write`, `journal_read`, `workpad_read`, `workpad_write` and `update_focus` (§6.5 "Durable memory and project focus")
 ouroboros/tools/project_journal_reader.py — cuts `journal_read` into pages that new rows do not shift
 ouroboros/dialogue_store.py — keeps every chat and progress row in `state/dialog.sqlite`; `append` writes a row and its room's facts together (PERSISTENCE)
@@ -463,10 +465,10 @@ ouroboros/dialogue_import.py — moves chats from the old JSONL logs into `state
 ouroboros/dialogue_history_evidence.py — looks for signs of Projects in saved chats when `projects.json` is missing, to tell a first start from a loss
 ouroboros/dialogue_unpack.py — unpacks compressed progress rows in a stopped copy of the data folder for an older version; runs only by hand (PERSISTENCE)
 ouroboros/dialogue_word_index.py — keeps an index of the words in chats for `chat_history(words=…)`; only proposes rows (PERSISTENCE)
-ouroboros/room_membership.py — decides which rooms show a chat row, by its work, where it was written and what it answers (§3 "Main rows and host-stamped card rows")
+ouroboros/room_membership.py — decides which rooms show a chat row, by its work, where it was written and what it answers (§3.1 "Main rows and host-stamped card rows")
 ouroboros/room_appearances.py — indexes the rows a Project shows though they were written elsewhere (PERSISTENCE)
-ouroboros/room_messages.py — keeps the time of each room's newest message, by which the sidebar orders Projects (§3 "Main rows and host-stamped card rows")
-ouroboros/room_archive.py — shows saved rooms, for reading only, while the Project registry cannot be read (§3)
+ouroboros/room_messages.py — keeps the time of each room's newest message, by which the sidebar orders Projects (§3.1 "Main rows and host-stamped card rows")
+ouroboros/room_archive.py — shows saved rooms, for reading only, while the Project registry cannot be read (§3.1)
 ouroboros/chat_annotations.py — records in `logs/chat_annotations.jsonl` where each message was routed; past 800 KB it drops outdated rows (PERSISTENCE)
 ouroboros/routing_wait.py — waits for the receipt of a started work or a sent note; tells me later what became of it (`[SENT_ACTS]`, §6.1 "Owner routing verbs")
 ouroboros/promotion_intent.py — saves the start of a new work before it is sent, so that a restart can tell `not_started` (§6.1 "Owner routing verbs", §10 invariant 27)
@@ -493,9 +495,9 @@ ouroboros/task_store.py — reads and patches task records in the current store,
 ouroboros/task_reads.py — reads the tasks of one history page together, with their retries and the copies in helpers' folders
 ouroboros/task_result_schema.py — stamps task records with `_schema_version`; moves unstamped, future or malformed ones to `task_results/quarantine/` (§11.4)
 ouroboros/task_status.py — works out a task's real status; keeps who runs it (`execution_owner`) apart from being seen alive (`execution_observation`, §5, §10 invariant 14)
-ouroboros/outcome_ending.py — decides once, for every page and for me, how a work ended and by whom (§3 "Main rows and host-stamped card rows")
-ouroboros/tool_error_words.py — puts in plain words which tool call failed or why a check did not pass (§3 "Task cards, errors and reason lines")
-ouroboros/terminal_projection.py — publishes the result of an ended root in its Project and in Main without a model (§3 "Main rows and host-stamped card rows")
+ouroboros/outcome_ending.py — decides once, for every page and for me, how a work ended and by whom (§3.1 "Main rows and host-stamped card rows")
+ouroboros/tool_error_words.py — puts in plain words which tool call failed or why a check did not pass (§3.1 "Task cards, errors and reason lines")
+ouroboros/terminal_projection.py — publishes the result of an ended root in its Project and in Main without a model (§3.1 "Main rows and host-stamped card rows")
 ouroboros/terminal_time.py — keeps when each attempt of a task ended, apart from its publication (§6.5 "Post-task work")
 ouroboros/pause_notices.py — words why a work pauses for a technical reason; keeps the notice owed until the chat has it (§5 "Bridge intake and commands")
 ouroboros/headless.py — prepares a task's own data folder, takes over the results of a helper, publishes the patch and files of an ended task (§6.1)
@@ -514,7 +516,7 @@ ouroboros/workspace_executor.py — runs a task's commands and services on this 
 ouroboros/workspace_executor_paths.py — translates paths between this computer and a container (§6.1 "Resource roots and physical file identity")
 ouroboros/docker_process_observer.py — builds the shell check that tells inside a container whether a process still runs (§9 "Process custody")
 ouroboros/workspace_patch_capture.py — writes what a task changed as `workspace.patch` and `workspace_patch.json`; lists withheld credentials (`sensitive_blocked`, §6.1)
-ouroboros/workspace_patch_rules.py — says what stays out of a workspace patch, such as environments, caches and credential names, and why
+ouroboros/workspace_patch_rules.py — says what stays out of a workspace patch, such as tools' own folders and `.env` files, and why; names it for a terminal (`left_out_line`)
 ouroboros/workspace_file_outputs.py — carries changed files a patch cannot hold, large or binary, beside it (§6.3 "Snapshots, capture and disposition")
 ouroboros/workspace_capture_result.py — reads one published patch or file result and checks it against its manifest
 ouroboros/tools/patch_staging.py — applies a patch and stages it; undoes only what it can prove it did (§6.3 "Snapshots, capture and disposition")

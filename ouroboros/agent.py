@@ -406,7 +406,7 @@ class OuroborosAgent:
             if not ack:
                 if request["action"] == "begin":
                     # An unanswered begin may still apply late. FIFO puts this release of its
-                    # own token after both sends; it never seals, and no review was admitted on it.
+                    # own token after both sends; it never seals.
                     try:
                         self._event_queue.put({**event, "action": "end", "outcome": "revision",
                                                "req": uuid.uuid4().hex, "ts": utc_now_iso()})
@@ -1559,7 +1559,7 @@ def _resolve_intentional_empty(ctx: Any, usage: Dict[str, Any], text: Any) -> tu
         if ctx is not None:
             ctx._presence_completion_accepted = False
         usage.pop("wake_silent", None)
-        return True, False, "⚠️ Model returned an empty response. Try rephrasing your request."
+        return True, False, "⚠️ The model returned an empty response, and why is not known. What this work did before that stays recorded."
     return False, intentional_empty, text
 
 

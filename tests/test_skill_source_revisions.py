@@ -263,7 +263,7 @@ def test_a_name_added_again_for_another_view_does_not_inherit_the_installs_of_th
     installer.install_item(drive, "team/alpha", rows=rows)
     record = read_install_record(drive, "alpha")
     # The owner removes Team and adds the name again for the next branch: the same id now reads another view.
-    rows, again = sources.with_added_source(sources.without_source(rows, "team"), kind="git", url=remote.url,
+    rows, again = sources.with_added_source([], kind="git", url=remote.url,
                                             name="Team", trust="trusted", revision="next")
     assert again["id"] == "team" and not catalog.refresh_source(drive, again).get("error")
     offered = _item(drive, rows, "team/alpha")

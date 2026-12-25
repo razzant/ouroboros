@@ -14,6 +14,7 @@ tool (В12); a Full-level campaign stays inside the consciousness tree.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import types
 
@@ -240,33 +241,89 @@ def test_full_in_a_light_install_is_still_light(tmp_path, monkeypatch):
     assert "LIGHT_MODE_BLOCKED" in reg.execute("write_file", {"path": "README.md", "content": "x"})
 
 
-@pytest.mark.parametrize(("level", "expected"), [("act", "LIGHT_MODE_BLOCKED"),
-                                                 ("observe", "RESOURCE_CONSTRAINT_BLOCKED")])
-def test_a_repo_path_reached_through_user_files_is_still_light_blocked(tmp_path, monkeypatch, level, expected):
-    """The P3 residual: a cyber_pro install resolves ``user_files`` to a base that
-    CONTAINS the repo, so the ROOT NAME alone cannot decide the light gate — the
-    resolved target must. A light-capped wake writing a repository path under
-    that root is refused; Observe never reaches the gate (the tool is withheld)."""
+def _change(tool, path):
+    """One call of a writing tool that turns the line ``held`` of a ``user_files`` target into ``taken``."""
+    return {"write_file": {"path": path, "content": "taken\n"},
+            "edit_text": {"path": path, "old_str": "held", "new_str": "taken"},
+            "edit_batch": {"edits": [{"path": path, "old_str": "held", "new_str": "taken"}]},
+            "apply_patch": {"patch": f"*** Update File: {path}\n-held\n+taken\n"}}[tool]
+
+
+@pytest.mark.parametrize("level", ["act", "full"])
+def test_the_acts_limit_holds_for_every_file_tool(tmp_path, monkeypatch, level):
+    """A cyber_pro install resolves ``user_files`` to a base that CONTAINS the repository and the data drive, so the
+    ROOT NAME alone cannot decide: at Acts settings, memory and state were one ordinary file write away. The resolved
+    target decides, in any letter case and under any name of the settings file. Full writes them all, and a file of
+    the person's stays writable at both."""
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    settings = tmp_path / "elsewhere" / "settings.json"  # outside the data drive: its identity decides, not its folder
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", settings)
     reg = _registry(tmp_path, _wake_task(level)["metadata"])
-    target = tmp_path / "repo" / "x.py"
-    result = reg.execute("write_file", {"root": "user_files", "path": "repo/x.py", "content": "print(1)\n"})
-    assert expected in result, (level, result[:300])
-    assert not target.exists()
-    if level == "act":
-        # The same root still writes a genuine user file outside the repo (an ordinary user_files write skips the check).
-        assert "OK: wrote" in reg.execute(
-            "write_file", {"root": "user_files", "path": "notes.txt", "content": "kept\n"})
+    own = ["repo/x.py", "drive/settings.json", "drive/memory/identity.md", "drive/state/skills/demo/grants.json",
+           "elsewhere/settings.json"]
+    for rel in (*own, "notes.txt"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("held\n", encoding="utf-8")
+    os.link(settings, tmp_path / "linked.json")
+    own.append("linked.json")
+    if (tmp_path / "REPO" / "x.py").exists():  # one file under another letter case
+        own.append("REPO/x.py")
+    for tool in ("write_file", "edit_text", "edit_batch", "apply_patch"):
+        for rel in (*own, "notes.txt"):
+            result = reg.execute(tool, {"root": "user_files", **_change(tool, rel)})
+            taken = (tmp_path / rel).read_text(encoding="utf-8") == "taken\n"
+            assert taken is (level == "full" or rel == "notes.txt"), (tool, rel, result[:300])
+            assert taken or "BLOCKED" in result, (tool, rel, result[:300])
+            (tmp_path / rel).write_text("held\n", encoding="utf-8")
 
 
-def test_full_may_still_write_a_repo_path_through_user_files(tmp_path, monkeypatch):
+def test_the_acts_limit_is_the_light_installs_own_answer(tmp_path, monkeypatch):
+    """The write rule reads one mode, the running work's: at Acts on Cyber Pro it gives, for each of its reasons, the
+    very words a Light install gives, and at Full none of them."""
+    from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tools.core_secret_paths import write_block_reason
+
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    settings = tmp_path / "drive" / "settings.json"
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", settings)
+    ctx = _registry(tmp_path)._ctx
+    for name in ("external/demo", "native/seeded"):
+        (tmp_path / "drive" / "skills" / name).mkdir(parents=True)
+    (tmp_path / "drive" / "skills" / "native" / "seeded" / ".seed-origin").write_text("{}", encoding="utf-8")
+
+    def reason(mode, level, binding, path):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+        ctx.task_metadata = _wake_task(level)["metadata"] if level else {}
+        return write_block_reason(ctx, binding, path)
+
+    for root, path in (("runtime_data", "state/skills/demo/grants.json"),
+                       ("runtime_data", "state/peer_links.json"), ("runtime_data", "projects/p1/facts.json"),
+                       ("runtime_data", "state/workspace_executor_processes/p.json"),
+                       ("runtime_data", "skills/external/demo/.clawhub.json"),
+                       ("runtime_data", "skills/native/seeded/plugin.py"), ("artifact_store", ".artifact_manifest.json"),
+                       ("system_repo", "BIBLE.md")):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+        ctx.task_metadata = {}
+        binding = build_resolved_resource_binding(ctx, root=root, operation="write", path=path)
+        light = reason("light", "", binding, path)
+        assert light and reason("cyber_pro", "act", binding, path) == light, (root, path, light)
+        assert reason("cyber_pro", "full", binding, path) == "" == reason("cyber_pro", "", binding, path), (root, path)
+    binding = build_resolved_resource_binding(ctx, root="runtime_data", operation="write", path="settings.json")
+    assert "/api/settings" in reason("light", "", binding, "settings.json")
+    capped = reason("cyber_pro", "act", binding, "settings.json")
+    assert capped and "/api/settings" not in capped, capped  # that route does not ask this work's limit
+    assert reason("cyber_pro", "full", binding, "settings.json") == ""
+
+
+def test_observe_writes_no_repo_path_through_user_files(tmp_path, monkeypatch):
+    """Observe never reaches the gate: the tool is withheld on this root."""
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
-    reg = _registry(tmp_path, _wake_task("full")["metadata"])
-    assert "LIGHT_MODE_BLOCKED" not in reg.execute(
-        "write_file", {"root": "user_files", "path": "repo/x.py", "content": "print(1)\n"})
-    assert (tmp_path / "repo" / "x.py").read_text(encoding="utf-8") == "print(1)\n"
+    reg = _registry(tmp_path, _wake_task("observe")["metadata"])
+    result = reg.execute("write_file", {"root": "user_files", "path": "repo/x.py", "content": "print(1)\n"})
+    assert "RESOURCE_CONSTRAINT_BLOCKED" in result and not (tmp_path / "repo" / "x.py").exists(), result[:300]
 
 
 def test_act_keeps_the_light_positive_paths(tmp_path, monkeypatch):

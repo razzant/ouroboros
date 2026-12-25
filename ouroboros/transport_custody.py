@@ -306,6 +306,22 @@ def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool =
     return False
 
 
+def connection_failed(error: BaseException | None) -> bool:
+    """Whether the explicit chain holds a connection's own failure: its words are the library's (a proxy that refused
+    the tunnel, the host's name), never the provider's."""
+    import httpx
+    import requests
+
+    seen: set[int] = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        if isinstance(error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ProxyError,
+                              requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+            return True
+        seen.add(id(error))
+        error = transport_exception_cause(error)
+    return False
+
+
 def stream_rejected_on_chain(error: BaseException) -> bool:
     """Whether the chain's stream fact is a terminal local rejection (``RejectedProviderStream``, a provider frame
     without a status): complete wire judged unusable, a known unsuccessful end, never an interruption."""
