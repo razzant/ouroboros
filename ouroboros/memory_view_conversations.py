@@ -43,7 +43,7 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, M
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
 from ouroboros.memory_view_rows import row_facts, row_mark, row_time, rows_upto
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields, told_once
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -387,7 +387,7 @@ def _write_lines(shown, event_rooms, rows, root, upto):
     # One batch over every room's whole owner rows (a copy naming another room's row carries no second fact).
     annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
     for item, pairs in by_room.values():
-        item["words"].extend(coalesce_room_host_items(pairs, texts))
+        item["words"].extend(told_once(coalesce_room_host_items(pairs, texts)))
 
 
 def _word(mv, place, texts, root, upto="") -> Dict[str, Any]:

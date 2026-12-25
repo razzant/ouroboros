@@ -55,7 +55,7 @@ from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _
 from ouroboros.memory_view_parts import standing_story, story_block_chars, story_record_form, story_record_lines
 from ouroboros.memory_view_rows import bound_numbers, printed, room_name, row_facts, row_name, row_time, rows_legend, rows_upto, run_ids
 from ouroboros.memory_view_work import stored_row_extents as stored_row_extents
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, sized, stored_row_fields, told_once
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.store import StoreError
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
@@ -747,9 +747,9 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
 
     texts = dict(_row_texts(root, needed))
     notes = _working_notes(root, list(groups))
-    lane1 = annotate_unanswered_words(root, coalesce_room_host_items(
+    lane1 = annotate_unanswered_words(root, told_once(coalesce_room_host_items(
         [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root, room=room, upto=upto))
-         for entry, cls in classed if cls["lane"] == 1], texts))
+         for entry, cls in classed if cls["lane"] == 1], texts)))
     lane2 = []
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]
@@ -1134,7 +1134,7 @@ def _repeat_tag(item: Mapping[str, Any]) -> str:
 def _row_pointer(item: Mapping[str, Any], what: str) -> str:
     if item.get("kind") == "place_fact":  # no words to size
         return f"{item['head']} (reaction — read by address)"
-    return f"{item['head']} ({what}, {item['chars']} chars{_repeat_tag(item)} — read by address)"
+    return f"{item['head']} ({sized(item, what)}{_repeat_tag(item)} — read by address)"
 
 
 def _row_opening(item: Mapping[str, Any], what: str) -> str:

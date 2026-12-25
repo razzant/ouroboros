@@ -1238,12 +1238,13 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
     kind, quiz = row.get("type"), row.get("quiz")
     if kind == "presence_delivery" and (message := _mapping(_mapping(row.get("transport")).get("message"))):
         return _with_reaction(row, str(row.get("text", ""))) + f"\n[Delivery details: {_detail_words(message, '; ')}]"
-    if ((kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict))
-            or (addressed and row.get("late_answer"))):
+    if (kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict)) or row.get("late_answer"):
         from ouroboros.tools.plan_dialogue import _quiz_text  # D15->D06 is allowed only as a lazy import
 
         if text := _quiz_text(row, addressed=addressed):
-            return text + private_contact_text(row)
+            if not row.get("late_answer"):
+                return text + private_contact_text(row)
+            row = {**row, "text": text}  # what stands beside any message, its files' delivery too, follows the act
     if kind == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
     return dialogue_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
@@ -1254,13 +1255,13 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     """The words an exact quote may take from one chat row as its speaker's (``row_author``), one source per field,
     for ``chronicle_quotes`` (``tools.chronicle._quote_resolver``) and ``memory_mark`` (by address or by task).
 
-    A program's note or Project notice: its literal body (``agent_note_text``). My human's card input: only words
-    they typed (a form's fields, a quiz answer's comment); a press without words, a retired submission and a secret
-    request give ``()``: a pressed label is never the presser's words. A published quiz card: the asking task's
-    question and each label apart, ``()`` when host-written or unattributed (``answer_facts.question_parts``). A Reply, a
-    relay, an inbound Place row or a reaction: its own ``text``, not the words it references or relays. Otherwise
-    the ordinary rendering (``render_row_text``). Connector facts and delivery details around words are host labels."""
+    A program's note or Project notice: its literal body. My human's card input: only words they typed (a form's fields,
+    an answer's comment, why they closed a card); a press without words, a retired submission and a secret request give
+    ``()``: a pressed label is never the presser's words. A published quiz card: its question and each label apart, ``()``
+    when host-written or unattributed. A Reply, a relay, an inbound Place row or a reaction: its own ``text``, not what it
+    references or relays. Otherwise ``render_row_text``, whose facts and details around words are host labels."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, question_parts, word_spans
+    from ouroboros.quiz_input_facts import closing_words
 
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
@@ -1273,8 +1274,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     if row.get("type") == "quiz_answer" or row.get("late_answer"):
         from ouroboros.owner_words import answered_card_source
 
-        quiz, _ = answered_card_source(row, row.get("_owner_source_root") or root)
-        quiz = _mapping(quiz)
+        quiz = _mapping(answered_card_source(row, row.get("_owner_source_root") or root)[0])
         return () if quiz.get("secret_request") else (str(quiz.get("comment") or ""),)
     if row.get("type") == "quiz" and isinstance(row.get("quiz"), dict):
         return question_parts(row, root) or ()
@@ -1288,7 +1288,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
             or row.get("direction") == "in" and row_provenance(row) == "place"
             or reaction_fact(_mapping(row.get("transport")).get("message"))):
         return (str(row.get("text") or ""),)
-    return (render_row_text(row),)
+    return (render_row_text(row),) if (closed := closing_words(row)) is None else (closed,) * bool(closed.strip())
 
 
 def quote_words(row: Mapping[str, Any], root: Any = None) -> str:

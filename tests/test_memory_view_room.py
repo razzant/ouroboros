@@ -1071,7 +1071,7 @@ def test_private_contact_reads_as_private_with_its_exact_source_in_main_and_its_
             sent, ["Ouroboros (task bound), privately to the owner"] * 2 + ["Owner", "Ouroboros (task bound)"])]
         assert heads[0] in words, task
         assert heads[1] in words and "[question qp]" in words
-        assert heads[2] in words and "[answer qp] chose (1) Research only" in words
+        assert heads[2] in words and "»] chose (1) Research only" in words
         assert words.count(source) == 3 and "f" * 64 not in words  # exact source facts, no fingerprints
         assert heads[3] in words  # an ordinary notice stays ordinary
     read = _memory_read(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="bound", current_chat_id=1), rows=True)

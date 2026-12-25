@@ -675,16 +675,17 @@ def test_memory_shows_my_humans_part_of_an_answer_and_keeps_the_card_behind_its_
     snapshot, text = _view(tmp_path, MAIN_TASK)
     drawn = {item["address"]: item for item in snapshot.room["lane1"]}
     shown = {name: drawn[_addr(row)] for name, row in rows.items()}
+    asked = "my question «How should the archive hall be counted?»"
     assert {name: item["line"].removeprefix(item["head"] + " ") for name, item in shown.items()} == {
-        "pressed": "[answer pressed] chose (1) Publish it",
-        "worded": f'[answer worded] chose (1) Publish it — "{COMMENT}"',
-        "free": '[answer free] own answer: "Neither, ask Mira."',
-        "files": "[answer files] answered with files only, no words and no offered option: plan.pdf"}
-    assert "archive hall be counted" not in text and all(item["owner_side"] for item in shown.values())
+        "pressed": f"[answer to {asked}] chose (1) Publish it",
+        "worded": f'[answer to {asked}] chose (1) Publish it — "{COMMENT}"',
+        "free": f'[answer to {asked}] own answer: "Neither, ask Mira."',
+        "files": f"[answer to {asked}] answered with files only, no words and no offered option: plan.pdf"}
+    assert all(item["owner_side"] for item in shown.values())
     sizes = {name: mv._row_pointer(item, "words").removeprefix(item["head"]) for name, item in shown.items()}
     assert sizes["worded"] == f" (words, {len(COMMENT)} chars — read by address)"
     assert sizes["free"] == " (words, 18 chars — read by address)"
-    assert sizes["pressed"] == sizes["files"] == " (words, 0 chars — read by address)"  # a label is not their words
+    assert sizes["pressed"] == sizes["files"] == " (a card, no words — read by address)"  # a label is not their words
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
     address = _addr(rows["files"])
     assert question.strip() in _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})

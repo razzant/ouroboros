@@ -50,6 +50,7 @@ import datetime
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from ouroboros.quiz_input_facts import (
+    OWNER_CLOSE_REASON as OWNER_CLOSE_REASON,
     PUBLICATION_WITNESSES as _PUBLICATION_WITNESSES,
     STATE_ANSWERED as STATE_ANSWERED,
     late_answer_message_id as late_answer_message_id,
@@ -72,8 +73,6 @@ _QUIZ_CAP = 16
 CLOSURE_FIELDS = ("closed_reason", "closed_at", "closed_by_task_id", "closed_actor", "closed_request_id")
 # A secret request's typed metadata, copied by every card view beside its lifecycle (``secret_requests.py``).
 SECRET_FIELDS = ("secret_request", "secret_outcome", "secret_save")
-# The owner closes in one tap; a closure without the owner's words records this sentence.
-OWNER_CLOSE_REASON = "Closed by the owner without an answer."
 # A closure note no room can show: its card left no row in readable, stable history.
 DELIVERY_NO_TARGET = "no_target"
 # The host's own act when it delivers a late answer; a Project room's other live roots hear the words as the room's context.
