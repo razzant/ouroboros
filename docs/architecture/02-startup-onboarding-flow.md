@@ -12,7 +12,7 @@ I read my boot path before I change launch, onboarding or first settings, becaus
 - An **update** is Smart, which joins the official version with my own commits, or Replace, which puts it in their place. A Smart update with conflicts is **assisted**: a task of mine, the **resolver**, solves them. **Restore** goes back to an earlier version (§8).
 - **Reset** empties the profile of an installation (PERSISTENCE §2), but to reset the tree is to put the files of my checkout back to a commit.
 - The task store is **published** when it is whole and every part of the server may use it.
-- In **Evolution** I change my own code in repeated cycles (§6). A **body candidate** is a separate copy of my code in which I prepare a change, and its **adoption** puts it in place of the running code.
+- In **Evolution** I change my own code in repeated cycles (§6.1). A **body candidate** is a separate copy of my code in which I prepare a change, and its **adoption** puts it in place of the running code.
 
 **A start belongs to my human** unless it says otherwise: `--launch-intent automatic` for the launcher, `OUROBOROS_LAUNCH_INTENT=automatic` for a server without one; a launcher ignores the variable. Whatever starts me at sign-in or as a service has to say that it is automatic, or it counts as my human and may wake me after a Panic.
 
@@ -182,7 +182,7 @@ File names from Git stay bytes until they become names of the file system. Other
 
 If Windows has marked the libraries of pywebview 5.4 as downloaded, Edge does not load them. Then, for Edge only, the two pinned copies from the seed are used, both or neither, while marks and ordinary search stay as they are (`launcher_windows_runtime.py`). If the handover finds another copy busy, a system notice says so.
 
-The bootstrap creates `memory/WORLD.md`, my picture of the computer, when it is missing; `verify_system_state` refreshes only its measured part (§6).
+The bootstrap creates `memory/WORLD.md`, my picture of the computer, when it is missing; `verify_system_state` refreshes only its measured part (§6.5).
 
 ### Built-in skills at boot
 

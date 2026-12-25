@@ -94,7 +94,7 @@ The server begins to stop at once on `quit`, SIGTERM, SIGINT and the end of the 
 
 **Two flags of the stop.** `_exit_signalled` stays set for the life of the process, so that a late settings save cannot start the supervisor again. `_supervisor_stop` belongs to one run of the web application: entering it again in the same process clears the flag, unless an exit was signalled, and until that run has started, the server counts as not ready. After a lost event bus only a new process can be ready (§5). When `server.py` runs as a program (`executable_main`), a signal only sets these flags, and the teardown still runs to its end. A capture of a delegated run's files that is still copying then is left to the next start.
 
-**Exit codes.** A fault never ends with 42 or 99. An accepted Panic wins over the codes of a Restart and of a fault; only the timer above can still end the server with 1.
+**Exit codes.** A fault never ends with 42 or 99. An accepted Panic wins over the codes of a Restart and of a fault, and the timer above does nothing once a Panic is accepted.
 
 | Code | The server ended | What the launcher does |
 |---|---|---|
@@ -104,6 +104,7 @@ The server begins to stop at once on `quit`, SIGTERM, SIGINT and the end of the 
 | 3 | before it loaded its code, because a body candidate is only half in place (§2) | the same |
 | 42 | for a planned or manual Restart, also after a Restore or a Reset | starts the next server and offers it the receipt |
 | 99 | by Panic | starts nothing and finishes the search (**Finishing the search**) |
+| 120 | cleanly, when it runs as a program and its last output could not be written | as after 0 |
 | 128 plus its number | by a signal, when it runs as a program | as after 0 |
 
 ### Restart and retention
