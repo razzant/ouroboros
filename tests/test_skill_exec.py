@@ -1820,6 +1820,24 @@ def test_skill_exec_kills_runaway_stdout_output(tmp_path, monkeypatch):
     assert payload["output_overflow"] is True
 
 
+def test_output_cut_after_the_script_had_ended_is_called_cut(tmp_path, monkeypatch):
+    """What passes the cap can lie in the pipe when the script exits, and the reader drops it only then."""
+    ended, drain, start = threading.Event(), skill_exec_mod._drain_pipe_with_cap, skill_exec_mod.contained_popen
+
+    def started(*args, **kwargs):
+        proc = start(*args, **kwargs)
+        wait = proc.wait
+        proc.wait = lambda **kw: (wait(**kw), ended.set())[0]  # the watch over the script is over
+        return proc
+
+    monkeypatch.setattr(skill_exec_mod, "contained_popen", started)
+    monkeypatch.setattr(skill_exec_mod, "_drain_pipe_with_cap", lambda *args: ended.wait(60) and drain(*args))
+    code, out, _err, cut = skill_exec_mod._run_skill_subprocess(
+        [sys.executable, "-c", "print('x' * 100, end='')"], cwd=str(tmp_path), env=dict(os.environ), timeout_sec=60,
+        stdout_cap=64, stderr_cap=64)
+    assert (code, out, cut) == (0, b"x" * 64, True)
+
+
 def test_skill_exec_surfaces_wall_clock_timeout(tmp_path, monkeypatch):
     """Phase 3 round 23 regression: wall-clock timeout surfaces as
     ``SKILL_EXEC_TIMEOUT`` with captured partial output instead of

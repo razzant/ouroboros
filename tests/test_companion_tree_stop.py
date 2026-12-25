@@ -6,9 +6,11 @@ there lives through every door and is named to the person instead.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -20,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import extension_companion, platform_layer, process_custody
-from ouroboros.extension_companion import CompanionDescriptor, CompanionPortRefused, CompanionSupervisor
+from ouroboros.extension_companion import CompanionDescriptor, CompanionRefused, CompanionSupervisor
 from tests._extension_dispatch_harness import _restore_server_pid  # noqa: F401 (autouse fixture)
 
 _NAMES_LISTENERS = sys.platform == "win32" or shutil.which("lsof")  # a slim Linux may have nothing that tells
@@ -204,13 +206,29 @@ def test_the_servers_end_gives_every_helper_its_grace_at_once(helper, tmp_path):
     assert all(_gone(root.pid) and _gone(child) for root, child in roots) and supervisor.snapshot() == {}
 
 
-def test_a_child_that_is_still_finishing_is_not_cut_at_its_roots_exit(helper):
+def _failing_looks(monkeypatch, count=1):
+    """The next ``count`` looks at the helper's group cannot tell; the list returned is empty once they have failed."""
+    read, left = extension_companion._tree_remains, [None] * count
+
+    def look(proc, **kw):
+        try:
+            return left.pop()
+        except IndexError:  # none left to fail; a watch and a start may both have asked for the last one
+            return read(proc, **kw)
+
+    monkeypatch.setattr(extension_companion, "_tree_remains", look)
+    return left
+
+
+@pytest.mark.parametrize("first_look_failed", [False, True])
+def test_a_child_that_is_still_finishing_is_not_cut_at_its_roots_exit(helper, monkeypatch, first_look_failed):
     if sys.platform == "win32":
         pytest.skip("a Windows Job has no gentler request than its end")
     supervisor = helper.supervisor()
     _root, child = helper.start(supervisor, "slow")
+    failing = _failing_looks(monkeypatch) if first_look_failed else []
     supervisor.stop("skill", "bridge", timeout_sec=20)
-    assert _gone(child) and (helper.path / "finished").read_text() == "saved"
+    assert _gone(child) and (helper.path / "finished").read_text() == "saved" and not failing
 
 
 @pytest.mark.parametrize(("root", "door"), [("runs", "off"), ("left_its_work_to_a_child", "off"), ("runs", "forced_exit"),
@@ -304,15 +322,22 @@ def test_a_crash_ends_the_leftover_child_before_the_helper_starts_again(helper):
     assert _gone(successor)
 
 
-@pytest.mark.parametrize("end", ["turned_off", "turned_off_and_on", "by_itself"])
-def test_a_helper_that_left_its_work_to_a_child_runs_while_that_child_does(helper, end):
+@pytest.mark.parametrize("end", ["turned_off", "turned_off_and_on", "by_itself", "failed_looks"])
+def test_a_helper_that_left_its_work_to_a_child_runs_while_that_child_does(helper, monkeypatch, end):
     """A command that starts a daemon and exits cleanly: its daemon goes on, turning the skill off ends it, and one that
-    ended by itself is not called running."""
+    ended by itself is not called running. Looks at the group that could not tell end nobody."""
     supervisor = helper.supervisor()
-    _root, child = helper.start(supervisor)
+    first, child = helper.start(supervisor)
+    failing = _failing_looks(monkeypatch) if end == "failed_looks" else []
     helper.end_root(0)
     _until(lambda: supervisor._runtimes["skill:bridge"].lingers, "the child's work was not seen to go on")
     assert not _gone(child) and supervisor.companion_ownership("skill", ["bridge"]) == ([], {})
+    if end == "failed_looks":  # the watch over it and a start beside it meet them too
+        for _ in range(2):
+            failing.extend([None] * 3)
+            assert supervisor.start(helper.descriptor())
+            _until(lambda: not failing, "nobody looked")
+        assert supervisor._runtimes["skill:bridge"].process is first and not _gone(child)
     if end == "turned_off":
         supervisor.stop("skill", "bridge", timeout_sec=2)
         assert _gone(child) and supervisor.snapshot() == {}
@@ -340,7 +365,9 @@ def test_the_work_a_clean_exit_left_is_not_cut_by_a_start_and_takes_new_settings
     root, child = helper.start(supervisor)
     helper.end_root(0)
     _until(lambda: root.poll() == 0, "the root never exited")
+    failing = _failing_looks(monkeypatch)
     assert supervisor.start(helper.descriptor()) and supervisor._runtimes["skill:bridge"].process is root and not _gone(child)
+    assert not failing
     refresh = lambda word: supervisor.refresh("skill", "bridge", lambda: {"WORD": word}, compare_keys=["WORD"],  # noqa: E731
                                               still_valid=lambda: True, timeout_sec=2)
     assert refresh(None) == "unchanged" == supervisor.refresh_blocker("skill", "bridge", {}) and not _gone(child)
@@ -372,7 +399,7 @@ def test_the_next_server_replaces_its_own_proven_leftover_and_names_an_unproven_
         assert root.pid != left.pid and successor != child and _gone(left.pid) and _gone(child)
         return
     monkeypatch.setattr(extension_companion, "port_listeners", _told)
-    with pytest.raises(CompanionPortRefused) as refused:
+    with pytest.raises(CompanionRefused) as refused:
         supervisor.start(helper.descriptor())
     assert f"left running, not proven this installation's own: companion:skill:bridge pid={left.pid}" in caplog.text
     said = str(refused.value)
@@ -408,7 +435,16 @@ def test_a_first_start_waits_for_the_end_of_what_an_earlier_server_left(helper, 
     helper.child()
 
 
-def test_the_port_sentence_is_whole_without_the_programs_name_and_fits_its_card(tmp_path, monkeypatch):
+def card_says(refusal: str) -> bool:
+    """Whether the skill's card knows this sentence of a refused start: it then says it whole, in the page's language, and
+    keeps the switch (``START_REFUSALS``, web/modules/skill_card_renderer.js)."""
+    source = (pathlib.Path(__file__).parents[1] / "web/modules/skill_card_renderer.js").read_text(encoding="utf-8")
+    phrases = re.findall(r"^    '(.+)',$", source.split("const START_REFUSALS = [")[1].split("].map(")[0], re.M)
+    assert len(phrases) == 5
+    return any(re.fullmatch(re.sub(r"\\{\w+\\}", ".+", re.escape(phrase.replace("’", "'"))), refusal) for phrase in phrases)
+
+
+def test_the_port_sentence_is_whole_without_the_programs_name_and_is_one_its_card_knows(tmp_path, monkeypatch):
     refusal = CompanionSupervisor(tmp_path)._port_refusal
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
@@ -420,8 +456,11 @@ def test_the_port_sentence_is_whole_without_the_programs_name_and_fits_its_card(
         monkeypatch.setattr(extension_companion, "port_listeners", lambda _port: {4194304: "a-rather-long-program-name"})
         named = refusal(port)
     assert unnamed.startswith(f"Port {port} is in use by another program. Ouroboros can't tell whether it started that")
-    assert "by a-rather-long-program-name (process 4194304). " in named and len(named) <= 240  # the card's one line
+    assert "by a-rather-long-program-name (process 4194304). " in named and card_says(named) and card_says(unnamed)
     assert refusal(port) == ""
+    monkeypatch.setattr(extension_companion, "port_listeners", lambda _port: {})
+    monkeypatch.setattr(extension_companion, "_port_error", lambda _port: PermissionError(errno.EACCES, "Permission denied"))
+    assert refusal(port) == f"Port {port} can't be opened: Permission denied." and card_says(refusal(port))
 
 
 def test_a_helper_that_died_beside_a_listener_on_its_port_names_that_listener(helper, tmp_path, monkeypatch):
@@ -480,8 +519,12 @@ def test_a_port_another_skill_of_this_server_uses_is_said_to_be_that_skills(help
     helper.start(supervisor)
     other = helper.descriptor()
     other.skill_name = "other"
-    with pytest.raises(CompanionPortRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one"):
+    with pytest.raises(CompanionRefused, match=f"^Port {helper.port} is in use by the skill skill. Turn one") as taken:
         supervisor.start(other)
+    monkeypatch.setattr(supervisor, "_port_refusal", lambda _port: "")  # free again by the time its holder is looked up
+    with pytest.raises(CompanionRefused, match="was in use") as freed:
+        supervisor.start(other)
+    assert card_says(str(taken.value)) and card_says(str(freed.value))
 
 
 def test_a_new_server_leaves_an_older_launcher_no_numbers_to_kill_by(helper, tmp_path, caplog):

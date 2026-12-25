@@ -43,8 +43,9 @@ def test_tree_ledger_scope_and_attention(monkeypatch, tmp_path):
     att = L.tree_ledger_attention_after("rootA", "")
     assert len(att) == 1 and att[0]["kind"] == "question"
     # bad kind rejected; empty text rejected
-    assert "TOOL_ARG_ERROR" in L.tree_ledger_append("rootA", "bogus", "x")
-    assert "TOOL_ARG_ERROR" in L.tree_ledger_append("rootA", "note", "")
+    assert "TOOL_ARG_ERROR (tree_note): kind='bogus' is not one of contract, " in L.tree_ledger_append("rootA", "bogus", "x")
+    assert "TOOL_ARG_ERROR (tree_note): text is empty. Nothing was recorded." in L.tree_ledger_append("rootA", "note", "")
+    assert "payload object whose directive is one of halt_fanout, " in L.tree_ledger_append("rootA", "delegation_constraint", "x")
     # scope isolation: a different tree has its own ledger
     assert L.tree_ledger_rows("rootB") == []
     # interface_contract is a beacon that ALSO flags parent attention (the shared seam must change)
@@ -188,6 +189,27 @@ def test_constraint_release_addresses_the_emitter_even_when_display_label_and_id
                               payload={"constraint_id": "hold", "decision": "overridden", "reason": "legacy"},
                               allow_constraint_override=True)
     assert ledger.open_delegation_constraints("root") == []
+
+
+def test_a_payload_with_no_place_in_a_note_names_its_keys_and_the_note_that_passes(tmp_path, monkeypatch):
+    """36 of a week's 57 refused notes carried a payload that nobody asked for or a child decision without its type;
+    the refusal named neither."""
+    from ouroboros import task_tree_ledger as ledger
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.task_tree import _tree_note
+
+    monkeypatch.setattr(ledger, "DATA_DIR", str(tmp_path))
+    root = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root", task_metadata={"root_task_id": "root"})
+    refused = _tree_note(root, "partial_finding", "Half done", payload={"created_by": "scout"})
+    assert "payload (created_by) does not go with kind=partial_finding: that note is text alone, which can hold" in refused, refused
+    assert refused.endswith("Nothing was recorded.") and ledger.tree_ledger_rows("root") == []
+    assert _tree_note(root, "partial_finding", "Half done").startswith("OK:")
+    untyped = _tree_note(root, "decision", "Used it", payload={"child_task_id": "c", "disposition": "integrated"})
+    assert "payload (child_task_id, disposition) has no type='child_result_disposition'" in untyped, untyped
+    assert "with child_task_id, disposition and child_result_sha256, or with children, and no other key" in untyped, untyped
+    typed = _tree_note(root, "decision", "Used it", payload={
+        "type": "child_result_disposition", "child_task_id": "c", "disposition": "integrated"})
+    assert "has no type" not in typed and "child_result_sha256" in typed, typed  # the next gap is its own checker's
 
 
 def test_a_new_hold_on_a_lane_is_refused_and_a_saved_one_holds_and_is_released(tmp_path, monkeypatch):

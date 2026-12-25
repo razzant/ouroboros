@@ -294,6 +294,7 @@ def test_unsupported_expect_is_typed_and_never_sent(gh, args, value):
 def test_unknown_expect_key_is_never_ignored(gh, method, value):
     gh.write(method=method, target=7, body="x", title="T", expect={"expected_head_sha": value})
     assert gh.result.code == "TOOL_ARG_ERROR" and "unknown expect key" in gh.result.text and not gh.calls
+    assert "; this call checks " in gh.result.text and "head_sha" in gh.result.text.partition("; this call checks ")[2]
 
 
 @pytest.mark.parametrize("blank", ["", None])

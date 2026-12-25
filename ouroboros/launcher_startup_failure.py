@@ -3,7 +3,8 @@
 ``launcher.main`` opens it when its server never became ready. By then the failure has latched the launcher's
 shutdown and stopped that server, so the page offers no retry of its own: opening Ouroboros again is the retry, and
 closing the window keeps the launcher's pre-main close. A server that served and then crashed until the lifecycle's
-crash fuse stopped restarting it gets the same page, worded so, during Setup or in Main (``CrashFuse``, #5185). A window
+crash fuse stopped restarting it gets the same page, worded so, during Setup or in Main (``CrashFuse``, #5185). A healthy
+server the window cannot open gets the same layout in Main with its address (``Elsewhere``, #5995). A window
 that cannot render shows the same facts natively (``desktop_renderer``). A headless launcher prints the details to
 stderr, and the Windows box shown when pywebview cannot start names the same launcher log (``log_hint``). Nothing
 here starts or stops a server: it words the facts the launcher hands over, after a bounded wait for the copy of the
@@ -35,6 +36,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
 
 from ouroboros.desktop_renderer import MAIN_FACE, Face
+from ouroboros.launcher_readiness import DESKTOP_HOST, server_url
 from ouroboros.platform_layer import git_install_hint, open_path_external
 from ouroboros.standalone_page import window_page
 
@@ -64,6 +66,7 @@ _PAGE_CSS = """
 # clipboard where the engine offers one; a refusal leaves the details selected for the person's own copy.
 _PAGE_SCRIPT = """(() => {
   const details = document.getElementById('details');
+  const name = details.getAttribute('aria-label');
   const status = document.getElementById('status');
   details.scrollTop = details.scrollHeight;
   document.getElementById('open-logs').addEventListener('click', async () => {
@@ -80,8 +83,8 @@ _PAGE_SCRIPT = """(() => {
       try { await navigator.clipboard.writeText(details.value); copied = true; } catch (error) { copied = false; }
     }
     if (!copied) { details.focus(); details.select(); }
-    status.textContent = copied ? 'Details copied.'
-      : 'Select and copy: this window could not copy the details, so they are selected.';
+    status.textContent = copied ? `${name} copied.`
+      : `Select and copy: this window could not copy the ${name.toLowerCase()}, so the text is selected.`;
   });
   const panic = document.getElementById('panic');
   if (!panic) return;
@@ -133,6 +136,31 @@ def show_git_required(unverified, *, webview=None, background=None, attach=None,
             attach(window)
             watch(window, Face(heading, f"{message} {hint}"))
             webview.start(private_mode=False)
+
+
+def _page(heading: str, text: str, name: str, value: str, log_dir: pathlib.Path, last: str, *, panic: bool) -> str:
+    """A window's body for ``standalone_page.window_page`` with ``_PAGE_CSS``: what happened, where the logs are, the
+    named text to copy (its end in view), the commands and the next step; Panic only where the window's bridge has it."""
+    logs = " and ".join(html.escape(str(log_dir / file)) for file in ("launcher.log", "agent_stdout.log"))
+    button = ""
+    if panic:
+        door = {"win32": "tray", "darwin": "menu bar"}.get(sys.platform)
+        next_step = (f"Use Panic in the {door} if its icon is visible. " if door else "")
+        unconfirmed = f"Panic was not confirmed. {next_step}Check Ouroboros on the host computer."
+        button = ('<button type="button" class="btn btn-danger" id="panic" hidden '
+                  f'data-unconfirmed="{html.escape(unconfirmed)}">Panic</button>')
+    return (
+        f"<h2>{heading}</h2><p>{html.escape(text)}</p>"
+        f'<p class="muted">Logs: {logs}</p>'
+        f'<textarea id="details" class="failure-details" rows="{value.count(chr(10)) + 1}" readonly '
+        f'spellcheck="false" aria-label="{name}">{html.escape(value)}</textarea>'
+        '<div class="failure-actions">'
+        '<button type="button" class="btn btn-default" id="open-logs">Open logs folder</button>'
+        f'<button type="button" class="btn btn-default" id="copy-details">Copy {name.lower()}</button>{button}</div>'
+        '<p class="muted failure-status" id="status" role="status"></p>'
+        f'<p class="muted">{html.escape(last)}</p>'
+        f"<script>{_PAGE_SCRIPT}</script>"
+    )
 
 
 def _child_stream_encoding(environ: Any) -> str:
@@ -239,30 +267,8 @@ class StartupFailure:
 
     @property
     def page(self) -> str:
-        """The window's body for ``standalone_page.window_page`` with ``css``: what failed, where the logs are, the
-        details (the output's end in view) and the two commands; after the crash fuse also Panic, shown where the
-        window's bridge has it."""
-        details = self.details
-        logs = " and ".join(html.escape(str(self.log_dir / name)) for name in ("launcher.log", "agent_stdout.log"))
-        panic = ""
-        if self.crashes:
-            door = {"win32": "tray", "darwin": "menu bar"}.get(sys.platform)
-            next_step = (f"Use Panic in the {door} if its icon is visible. " if door else "")
-            unconfirmed = f"Panic was not confirmed. {next_step}Check Ouroboros on the host computer."
-            panic = ('<button type="button" class="btn btn-danger" id="panic" hidden '
-                     f'data-unconfirmed="{html.escape(unconfirmed)}">Panic</button>')
-        return (
-            f"<h2>{self.heading}</h2><p>{html.escape(self.what_failed)}</p>"
-            f'<p class="muted">Logs: {logs}</p>'
-            f'<textarea id="details" class="failure-details" rows="{details.count(chr(10)) + 1}" readonly '
-            f'spellcheck="false" aria-label="Details">{html.escape(details)}</textarea>'
-            '<div class="failure-actions">'
-            '<button type="button" class="btn btn-default" id="open-logs">Open logs folder</button>'
-            f'<button type="button" class="btn btn-default" id="copy-details">Copy details</button>{panic}</div>'
-            '<p class="muted failure-status" id="status" role="status"></p>'
-            f'<p class="muted">{RETRY}</p>'
-            f"<script>{_PAGE_SCRIPT}</script>"
-        )
+        """The window's body; after the crash fuse also with Panic."""
+        return _page(self.heading, self.what_failed, "Details", self.details, self.log_dir, RETRY, panic=bool(self.crashes))
 
     def document(self) -> str:
         return window_page(self.title, self.page, self.css)
@@ -307,14 +313,68 @@ class FailurePageApi:
             return {"ok": True}
         except Exception as exc:
             log.warning("The logs folder %s did not open: %s", self._log_dir, exc)
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": str(exc), "path": str(self._log_dir)}
+
+
+class ElsewhereApi(FailurePageApi):
+    """The whole bridge of a main window created with ``Elsewhere``'s page: Open logs folder and Panic."""
+
+    def __init__(self, log_dir: Any, background: Any) -> None:
+        super().__init__(log_dir)
+        self._background = background
+
+    def panic_stop(self) -> dict:
+        from ouroboros.launcher_background import DesktopApi
+
+        return DesktopApi.panic_stop(self)
+
+
+@dataclass(frozen=True)
+class Elsewhere:
+    """What the main window says of a healthy server it does not open (#5995): one that listens only at another
+    address, or (``back``) one the desktop can open that restarted on another port, or returned from such an address:
+    this window's bridge follows it nowhere. The server stays supervised and the window keeps Main's ordinary close;
+    the address is there to copy, and nothing opens it."""
+
+    url: str
+    log_dir: pathlib.Path
+    back: bool = False
+
+    @property
+    def _words(self) -> tuple[str, str, str]:
+        return (_BACK, _BACK_WHY, _BACK_NEXT) if self.back else (_ELSEWHERE, _ELSEWHERE_WHY, _ELSEWHERE_NEXT)
+
+    def document(self) -> str:
+        heading, why, next_step = self._words
+        return window_page("Ouroboros", _page(heading, why, "Address", self.url, self.log_dir, next_step, panic=True),
+                           _PAGE_CSS)
+
+    def face(self) -> Face:
+        """The same facts in native widgets, for a window that cannot render the page."""
+        heading, why, next_step = self._words
+        return Face(heading, f"{why} {next_step}", details=self.url, logs=FailurePageApi(self.log_dir).open_logs_folder,
+                    panic=True)
+
+
+_BACK = "Open Ouroboros again"
+_BACK_WHY = ("Ouroboros restarted at the address below, which this app can show only in a new window. Until then, copy it "
+             "into a browser on this computer.")
+_BACK_NEXT = "To use this app's window, quit and open Ouroboros again."
+_ELSEWHERE = "Open Ouroboros in your browser"
+_ELSEWHERE_WHY = ("Ouroboros is running, but only at the address below, which this window cannot open. Copy it into a "
+                  "browser on this computer. If you set a network password, it asks for it.")
+_ELSEWHERE_NEXT = ("Ouroboros runs while this app does. To use this window, choose Only here in Settings › Host computer › "
+                   "Open Ouroboros from, or, where your environment sets OUROBOROS_SERVER_HOST, change it there to "
+                   "127.0.0.1; then quit and open Ouroboros again.")
 
 
 class CrashFuse:
-    """An installation that served, then exhausted the lifecycle's crash fuse (#5185).
+    """The launcher's own page in the main window: an installation that served, then exhausted the lifecycle's crash
+    fuse (#5185), or a server the window does not open (``Elsewhere``, #5995).
 
-    Setup yields its window to the stopped page without gaining a bridge method. Main shows it in place (even
-    hidden). The indicator and Close policy follow ``Background.stopped``; Quit and Panic keep their own exit."""
+    Setup yields its window to the stopped page without gaining a bridge method. Main shows either in place (even
+    hidden), never another address: its bridge stays the interface's. The stopped page is the last one. The indicator
+    and Close policy follow ``Background.stopped``; Quit and Panic keep their own exit."""
 
     status = "Ouroboros: stopped after repeated exits"
 
@@ -322,7 +382,10 @@ class CrashFuse:
         self.failure: Optional[StartupFailure] = None
         self._version, self.log_dir, self._window_sec = version, log_dir, window_sec
         self._lock = threading.Lock()
-        self._html = None
+        self._html = None  # the page to show in place of the interface
+        self.elsewhere: Optional[Elsewhere] = None  # what that page says while the server lives
+        self._at: Optional[tuple] = None  # the latest proven generation's (host, port)
+        self._opened: Optional[tuple] = None  # the one the main window was created for: its interface's origin
         self._notify = None  # current window only
 
     def trip(self, start: Optional[StartOutput], crashes: int, served: bool) -> None:
@@ -337,16 +400,38 @@ class CrashFuse:
             self._html, self.failure = page, failure
             notify = self._notify
         if notify is not None:
-            notify(page)
+            notify()
+
+    def serving(self, at: tuple) -> None:
+        """The lifecycle proved a generation at ``at``: an open main window follows it, a later one starts from it."""
+        with self._lock:
+            self._at, notify = at, self._notify
+        if notify is not None:
+            notify()
+
+    def place(self, at: tuple) -> bool:
+        """Judge where the main window finds the server; True when its words changed. The first call names the origin
+        that window opens: the desktop's own address needs no page until a restart leaves that origin."""
+        with self._lock:
+            host, port = at
+            here, self._opened = host == DESKTOP_HOST, self._opened or at
+            said = (None if here and at == self._opened and self.elsewhere is None
+                    else Elsewhere(server_url(host, port), pathlib.Path(self.log_dir), here))
+            if self.failure is not None or said == self.elsewhere:
+                return False
+            self.elsewhere, self._html = said, said.document()
+            return True
 
     def document(self, url: str) -> dict:
-        """The main window's content: the interface's address, or this page once tripped (no dead address loads)."""
+        """The main window's content: the interface's address, or the page in its place (no dead address loads)."""
         page = self._html
         return {"url": url} if page is None else {"html": page}
 
     def attach(self, window: Any, background: Any, renderer: Any = None, *, face: Face = MAIN_FACE,
                handoff=None) -> Any:
         """Bind the window; ``handoff`` closes active Setup so that the launcher can show the stopped page."""
+        shown, turn = [getattr(window, "html", None)], threading.Lock()  # presenters take turns: the latest page stays
+
         def current_face() -> Face:
             return face if handoff is not None else self.face(face)
 
@@ -361,12 +446,15 @@ class CrashFuse:
                 if self._notify is notify:
                     self._notify = None
 
-        def notify(page: str) -> None:
+        def notify() -> None:
             if not active():
                 return
-            background.stopped = self.status
-            if getattr(window, "html", None) != page:
-                threading.Thread(target=present, args=(page,), name="ouroboros-crash-fuse-page", daemon=True).start()
+            if self.failure is not None:
+                background.stopped = self.status
+            elif handoff is not None or self._at is None or not self.place(self._at):
+                return  # Setup keeps its window, and Main reads the address after it
+            if shown[0] != self._html:
+                threading.Thread(target=present, name="ouroboros-crash-fuse-page", daemon=True).start()
 
         def before_show() -> None:
             # Cover a trip between create_window(url=...) and attachment before the pending renderer consumes it.
@@ -374,21 +462,25 @@ class CrashFuse:
             if (page is not None and active() and _is_webview2(window)
                     and window.native.webview.CoreWebView2 is None):
                 _seed_stopped_document(window, page)
+                shown[0] = page
 
-        def present(page: str) -> None:
+        def present() -> None:
             window.events.before_show.wait()
             # GTK sets shown on *the web view's* visibility, which an early renderer failure can preempt.
             if getattr(getattr(window, "gui", None), "__name__", "") != "webview.platforms.gtk":
                 window.events.shown.wait()
-            if not active() or getattr(window, "html", None) == page:
-                return
-            try:
-                if handoff is not None:
-                    handoff(active)
-                else:
-                    _show_stopped_document(window, page, active, renderer)
-            except Exception:
-                log.warning("The window could not show the crash fuse's page", exc_info=True)
+            with turn:
+                page = self._html
+                if not active() or page == shown[0]:
+                    return
+                try:
+                    if handoff is not None:
+                        handoff(active)
+                    else:
+                        _show_stopped_document(window, page, active, renderer)
+                    shown[0] = page
+                except Exception:
+                    log.warning("The window could not show the launcher's own page", exc_info=True)
 
         window.events.closed += retire
         if handoff is not None:  # Setup's close is not cancellable by the background hide policy
@@ -396,15 +488,16 @@ class CrashFuse:
         else:
             window.events.before_show += before_show
         with self._lock:
-            self._notify, page = notify, self._html
-        if page is not None:
-            notify(page)
+            self._notify = notify
+        notify()  # what changed since the window's content was chosen
         return window
 
     def face(self, normal: Face = MAIN_FACE) -> Face:
-        """The native face of a window that can present the stopped document."""
-        failure = self.failure
-        return normal if failure is None else failure.face(panic=True)
+        """The native face of a window that can present the launcher's own page. Main's own face already follows a
+        server on the desktop's address, whatever its port, and opens it in the browser."""
+        failure, elsewhere = self.failure, self.elsewhere
+        return (failure.face(panic=True) if failure is not None
+                else elsewhere.face() if elsewhere is not None and not elsewhere.back else normal)
 
 
 def _is_webview2(window: Any) -> bool:

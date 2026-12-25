@@ -386,8 +386,8 @@ export function bindLanguageSettings(page, {
             toast(fmt('Imported {added} new and replaced {replaced} translations.', { added: result?.result?.added ?? 0, replaced: result?.result?.replaced ?? 0 }), 'success');
             await reload();
         } catch (error) {
-            const said = error?.body?.error || error?.message;  // it may quote the file
-            toast(said || 'The file is not a valid translation memory.', 'error', { translate: !said });
+            const said = error?.body?.error || error?.message;  // it may quote the file: the server tells its own sentence from that
+            toast(said || 'The file is not a valid translation memory.', 'error', { translate: !said || 'server' });
         } finally {
             if (importFile) importFile.value = '';
         }

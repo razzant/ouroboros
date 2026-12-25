@@ -360,7 +360,7 @@ def test_observe_refused_out_of_scope_is_not_failure(tmp_path, monkeypatch):
 
 
 def test_observe_allows_deliverables_root(tmp_path, monkeypatch):
-    """A parent CAN observe a child's deliverable under the read-only deliverables
+    """A parent, and a helper too, CAN observe a child's deliverable under the read-only deliverables
     root (existence only) — an artifact_observation there is OBSERVED, not refused."""
     from ouroboros.tools.verify import _observe_artifacts
 
@@ -370,9 +370,11 @@ def test_observe_allows_deliverables_root(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_DELIVERABLES_ROOT", str(deliverables))
 
     ctx, _work = _ctx(tmp_path)
-    status, detail = _observe_artifacts(ctx, [str(deliverables / "site.html")])
-    assert status == "observed"
-    assert "1 artifact" in detail
+    for constraint in ({"mode": "acting_subagent", "surface": "genesis", "root_task_id": "r"}, None):
+        ctx.task_constraint = constraint
+        status, detail = _observe_artifacts(ctx, [str(deliverables / "site.html")])
+        assert status == "observed", constraint
+        assert "1 artifact" in detail
 
     missing_status, _ = _observe_artifacts(ctx, [str(deliverables / "nope.html")])
     assert missing_status == "fail"  # inside an observable root but genuinely missing
@@ -466,7 +468,7 @@ def test_verify_description_names_the_task_and_the_human_not_a_benchmark():
     from ouroboros.tools.verify import get_tools
 
     description = next(entry.schema for entry in get_tools() if entry.name == "verify_and_record")["description"]
-    assert "the task's own statement and materials, your human's words" in description
+    assert "the task's own statement and materials, my human's words" in description
     assert "A passing receipt attests only this check, not an outcome the check could have passed without." in description
     for benchmark_word in ("solution.sh", "hidden /tests/", "look up the answer online"):
         assert benchmark_word not in description, benchmark_word

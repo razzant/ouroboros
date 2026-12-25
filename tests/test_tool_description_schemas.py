@@ -281,8 +281,7 @@ def test_prose_edits_keep_structure_and_deliver_conditions_in_every_profile(tmp_
         "db": "current", "query": None, "max_rows": 100, "snapshot": False, "timeout_sec": 1, "tail": 100}
     for field in ("db", "max_rows"):
         assert query["parameters"]["properties"][field]["description"].startswith("op=sql only")
-    assert "accepts only the default current, as if omitted" in query["parameters"]["properties"]["db"]["description"]
-    assert "accepts only the default 100" in query["parameters"]["properties"]["max_rows"]["description"]
+    assert "another op refuses any snapshot and other non-default values" in query["description"]
 
 
 _EVERY = frozenset(_PROFILES)

@@ -939,6 +939,14 @@ def _read_story(root: Path, store: ChronicleStore, start: int, limit: int) -> st
     return _window(head, '\n'.join(lines), start, limit, lambda n: f'memory_read(story=true, start={n})')
 
 
+_UNRESOLVED_ROW = {  # why an address names no stored row; never which rows stand there, they may be another room's
+    "row_missing": "no row is stored under that chat id and time",
+    "row_mismatch": "the row stored under that chat id and time has another hash",
+    "row_ambiguous": "it fits more than one stored row",
+    "row_unreadable": "part of the stored conversation cannot be read, so whether the row exists is unknown",
+}
+
+
 @completed_local_read
 def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: int = 0, rows: bool = False,
                  task_id: str = "", period: Any = None, source_ref: Any = None, start: int = 0, revision: str = "",
@@ -1013,7 +1021,11 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
     except _NotActivated as exc:
         return _not_activated(ctx, exc)
     except chat_chain.RowAddressError as exc:
-        return _arg_error(ctx, f"a row bound does not resolve: {exc.resolution.get('status')}")
+        status = str(exc.resolution.get("status"))
+        why = _UNRESOLVED_ROW.get(status, "no stored row answers it")
+        return _arg_error(ctx, f"a row address does not resolve ({status}): {why}. An address is copied whole as memory_read "
+                               "or owner_quote_handles prints it; rows=true with period={from, to} reads a room by time "
+                               "without one")
     except RetainedFocusForbidden as exc:
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=str(exc)))
     except ValueError as exc:
@@ -1185,7 +1197,7 @@ def chronicle_tools() -> List[ToolEntry]:
     room = {"type": "string", "description": "Room address: its chat id as text (1 is Main). Default: this task's own room."}
     address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>, as memory_read or owner_quote_handles prints it."}
     source = {"type": "object", "description": "A retained source reference exactly as a record or reader returned it."}
-    quotes = {"type": "array", "description": "Optional decisive words you cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself. My human's message quoted whole (line breaks and indent aside) is told by that quote, which then stays in view beside whatever takes this record.",
+    quotes = {"type": "array", "description": "Optional decisive words I cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself. My human's message quoted whole (line breaks and indent aside) is told by that quote, which then stays in view beside whatever takes this record.",
               "items": {"type": "object", "additionalProperties": False, "required": ["address", "text", "speaker"],
                         "properties": {"address": address, "text": string,
                                        "speaker": {"type": "string", "enum": sorted(SPEAKERS)}}}}
@@ -1216,23 +1228,24 @@ def chronicle_tools() -> List[ToolEntry]:
         "replaces": {"type": "array", "items": string, "description": "selection: the records of my story the account tells in its place. Their words leave my story and their room's page (a replaced part's members too); their count and period stay, their room's page names the account, whose memory_read lists their ids, each one read away. My later corrections and rejections of them and my human's whole quotes on them stay beside the account. Citing a record in sources does not replace it. An earlier account is superseded by its id here, or withdrawn. Empty shows the account beside everything."},
         "shown": {"type": "boolean", "description": "selection: true (default) shows the account, false withdraws it."},
         "expected_revision": {"type": "string", "description": "correction: the target's current revision when it already has a correction (memory_read node_id shows it)."},
-        "expected_sequence": {"type": "integer", "minimum": 0, "description": "The room head your text is based on (memory_read room's first line). Required for a part; optional for a page or correction. A newer head is refused with the current head and the newer record ids."},
+        "expected_sequence": {"type": "integer", "minimum": 0, "description": "The room head my text is based on (memory_read room's first line). Required for a part; optional for a page or correction. A newer head is refused with the current head and the newer record ids."},
         "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft or offer (true), or withdraw a draft, my own telling, page or part, or a draft I accepted (false), with my reason and its acting part first; the original stays readable, its rows reopen, what it held is released."},
         "reason": {"type": "string", "description": "decision, selection, or a telling's accept: why."},
     }
     read = {
         "members": {"type": "boolean"},
-        "words": {"type": "array", "items": string, "description": "With members; matches any item (word prefixes, any order; quotes exact)."},
+        "words": {"type": "array", "items": string, "description": "Only with members=true; matches any item (word prefixes, any order; quotes exact)."},
         "story": {"type": "boolean", "description": "true: each current telling, page, part and selected account by id and reader."},
         "owner_words": {"type": "boolean", "description": "true: my human's words for this work, verbatim and dated (rows that marks in force target among them); an unreadable store is named as a gap, else the host's marker when none are recorded. No objective, plan, brief or schedule text."},
-        "fingerprint": {"type": "string", "description": "rows=true, start>0: use the fingerprint after start= on the previous long-row page. If changed, restart at start=0 without a fingerprint. For source versions use the read header's fingerprint. A changed list refuses position_mismatch."},
+        "fingerprint": {"type": "string", "description": "rows=true, start>0: the fingerprint after start= on the previous long-row page. Source versions: the read header's fingerprint."},
         "source": {"type": "string", "description": "identity, world, workpad (this task's project) or workpad:<project id>."},
         "version": {"type": "string", "description": "Revision of the source, not a chronicle record's."},
         "node_id": {"type": "string", "description": "One record, as it acts now: coverage as counts, decisions under it, the stamp one line per task, and its sources."},
         "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and marks after it (e.g. the previous page's next_after_seq)."},
         "rows": {"type": "boolean", "description": 'true: verbatim room chat, one header per row; from/to, task_id and period filter stored order. Imported earlier rows appear by send time in the room view and chat_history but retain stored positions here.'},
-        "from": address, "to": {"type": "string", "description": "The last row's address, in the same form."},
+        "from": {"type": "string", "description": "rows: the first row's address, copied whole as memory_read or owner_quote_handles prints it; a time goes into period."},
+        "to": {"type": "string", "description": "rows: the last row's address."},
         "task_id": {"type": "string", "description": "rows: only rows of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},
@@ -1271,7 +1284,7 @@ def chronicle_tools() -> List[ToolEntry]:
             write, ["kind"]), _chronicle_write),
         ToolEntry("memory_read", schema(
             "memory_read",
-            "Read memory by address, as text: a room's records and the marks placed in it (first line: room, head and how many global marks are in force — they are in my view, not repeated), one record: what identifies it, its text, then its corrections, quotes and stamp (node_id; an account also names each source's version, what changed in it since, and the accounts a record informs), a room's chat rows verbatim (rows=true), a retained source (source_ref), or my human's words section for this work which its reviewers and plan council render (owner_words=true; their packets append the run's schedule text). members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its opening and readers. words keeps records whose own text or one correction matches; runs of rows are not filtered. A memory text's versions (source=identity, world, workpad or workpad:<project id>; version=<revision> reads one exactly, the current one too; without it, the list newest first, each line naming the version its write replaced) need no chronicle. Every page fits one tool result and its second line names the continuation (next_after_seq, next: from=…, or next_start): records older to newer. Choose the depth yourself.",
+            "Read memory by address, as text: a room's records and the marks placed in it (first line: room, head and how many global marks are in force — they are in my view, not repeated), one record: what identifies it, its text, then its corrections, quotes and stamp (node_id; an account also names each source's version, what changed in it since, and the accounts a record informs), a room's chat rows verbatim (rows=true), a retained source (source_ref), or my human's words section for this work which its reviewers and plan council render (owner_words=true; their packets append the run's schedule text). members=true with room_id lists the room's tellings in publication order, then its untold rows as runs; with node_id, what that record seals, folds, cites, replaces or retells. Each record line shows its opening and readers. With members=true, words keeps the records whose own text or one correction matches; runs of rows are not filtered, and chat_history finds words in messages. A memory text's versions (source=identity, world, workpad or workpad:<project id>; version=<revision> reads one exactly, the current one too; without it, the list newest first, each line naming the version its write replaced) need no chronicle. Every page fits one tool result and its second line names the continuation (next_after_seq, next: from=…, or next_start): records older to newer. I choose the depth myself.",
             read, []), _memory_read),
         ToolEntry("memory_mark", schema(
             "memory_mark",

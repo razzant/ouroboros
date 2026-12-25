@@ -887,7 +887,7 @@ def test_actual_profile_catalogs_carry_every_tool_lead_whole(tmp_path, profile):
 #: joins unnoticed, and one whose texts were rewritten to fit leaves it.
 _FIELD_TEXTS_LEFT_OUT = frozenset({
     "chronicle_write", "commit_reviewed", "delegate_start", "escalate", "get_task_result",
-    "github_read", "github_write", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
+    "github_read", "knowledge_write", "manage_schedules", "memory_read", "plan_task", "query_data",
     "review_change", "schedule_followup", "schedule_subagent", "start_task", "verify_and_record",
 })
 
