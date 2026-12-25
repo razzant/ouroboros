@@ -1087,7 +1087,7 @@ and hue painted by `status_mark.js` and standing at rest too, §5).
 
 - **The shape says what the work does.** For projected work the server names it
   (`mark`, `ouroboros/gateway/work_status.py` `mark_of`); the client adds only the
-  four facts it alone knows (Room work status).
+  facts it alone knows (Room work status).
   - *moving* — three 4 px dots 3 px apart in the 1.15 s typing wave (each lifts 4 px and a little larger,
     150 ms after the one before, rising and falling without a shared resting beat): work runs;
   - *still* — the same dots at 40 %: queued, or a wait that ends by itself;
@@ -2767,8 +2767,9 @@ device without one (new, or its storage blocked) shows Send until that read. Tex
 a file restores equal-width Send; empty Enter never calls. The dictation mic hides
 during the call and returns with the draft intact. The glass keeps the composer's
 fixed corner as it becomes a card; End remains visible in phone and keyboard
-views. A model without vision hides Show and says, “This voice engine does not
-accept images.” A hidden room's mark names and reopens it; docked, it clears the version's touch targets.
+views. Show is hidden where nothing can be captured (the Telegram mini app, the Linux desktop app, a
+browser with neither screen nor camera capture); a model without vision keeps it and has `vlm_query`
+describe the saved pictures. A hidden room's mark names and reopens it; docked, it clears the version's touch targets.
 
 Calls (beta) settings default to Gemini, with calls off independently of keys.
 Engine, model and voice choices come from loaded catalogs; an unavailable choice

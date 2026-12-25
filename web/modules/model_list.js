@@ -156,7 +156,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             const leading = lead?.();
             // Its own class: `chat-model-note` is the list's passing word (a read in flight, nothing to offer).
             if (leading) parts.push(`<p class="chat-model-lead" role="presentation" data-i18n-skip>${esc(leading)}</p>`);
-            // A section heads only rows it adds: a pin already shown above (Main's own model) adds none.
+            // A section heads only rows it adds. Main's row above is no model row, so a pin of Main's own model stands here too.
             const pins = store.pins().filter((route) => !shown.has(routeKey(route)));
             if (pins.length) { section(tr('model.section.pinned', 'Pinned')); pins.forEach((route) => add(route)); }
             const recent = recents().filter((route) => !shown.has(routeKey(route)));
