@@ -26,7 +26,7 @@ import { renderLiveCardMeta } from './chat_activity.js';
 import { clampWithToggle, releaseClampFade } from './chat_reply_quote.js';
 import { observeLayout } from './capsule.js';
 import { computerMarkHtml } from './computers.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { fmt, tr, translateString, tx } from './i18n.js';
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { RULES_MARK } from './model_list.js';
@@ -126,13 +126,13 @@ export function sendAct(act, target, requestId, body, { ask = (preview) => confi
 
 /**
  * A refused act in the owner's words: `{ words, authored, retry }`. `retry` is true for a 503, whose decision the server
- * saved: the same request id may be sent again. A code this page does not know keeps the server's own words (`authored`).
+ * saved: the same request id may be sent again. A code this page does not know keeps the server's sentence (`authored`).
  */
 export function refusalWords(error) {
     const code = String(error?.body?.reason_code || '');
     const known = REFUSAL_WORDS[code];
     const key = code === 'model_wake_failed' ? 'model.wake.unconfirmed' : `model.refused.${code}`;
-    return { words: known ? tr(key, known) : String(error?.message || error || ''), authored: !known,
+    return { words: known ? tr(key, known) : tx(error?.message || error, '', { said: 'server' }), authored: !known,
         retry: Number(error?.status) === 503 };
 }
 const nodeOf = (doc, tag, className, text) => {
@@ -598,8 +598,6 @@ export function openCardModel(record) {
     // (`origin`) so a replayed historical receipt never overwrites newer published server state (`adoptAnswer`).
     let transientRefusal = null;  // `refusalWords` of an act that is not offered again
     function paintRefusal() {
-        const said = state.pendingRetry || transientRefusal;
-        refusalText.toggleAttribute('data-i18n-server', Boolean(said?.authored));
         if (state.pendingRetry && state.pendingRetry.target !== state.view?.target) state.pendingRetry = null;
         if (state.pendingRetry) {
             write(refusalText, state.pendingRetry.words);
@@ -844,7 +842,7 @@ export function openCardModel(record) {
             onPin: (route, pinned) => {
                 const pinSay = modalNotice(sheet?.el, deps.toast);
                 return store.setPinned(route, pinned).catch((error) => pinSay(error?.message || 'Could not change the pinned models.', 'error',
-                    { translate: error?.status === undefined || 'server' }));  // a server's answer stays as it said it
+                    { translate: error?.status === undefined || 'server' }));
             },
         },
         tier: { onChoose: (tier) => run('processing', null, undefined, tier), view: tierView,

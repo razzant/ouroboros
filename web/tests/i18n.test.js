@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import * as acorn from './vendor/acorn.mjs';
-import { overlayPage } from './helpers/overlay_page.js';
+import { overlayPage, RUSSIAN } from './helpers/overlay_page.js';
 import { EXTERNAL_LINK_MARK } from '../modules/page_icons.js';
 import { externalLinkHtml } from '../modules/skill_presentation.js';
 import { mountSkillSignIn, signInEditorHtml } from '../modules/skill_sign_in.js';
@@ -1509,9 +1509,20 @@ test('an answer of the server is asked for as the server\'s, and is translated w
     assert.equal(refused.querySelector('span').textContent, 'Quill 7 is in this folder.', 'until then it stays as it came');
     assert.deepEqual(pendingMisses('server'), ['Quill {n} is in this folder.']);
     assert.ok(pendingMisses().every((key) => !/Quill|folder/.test(key)), 'its words are in no label of the page');
+    page.draw('<p data-i18n-server>Quill keeps <strong>notes</strong></p>');
+    assert.ok(pendingMisses('server').includes('Quill keeps <1>notes</1>'), 'a word in bold type loses no mark');
     // A person's words beside it are asked for by nobody.
     page.draw('<p data-i18n-authored>Quill 7 wrote this.</p>');
     assert.deepEqual([...pendingMisses(), ...pendingMisses('server')].filter((key) => /wrote/.test(key)), []);
+});
+
+test('a phrase said again with a newer memory still asks for the server\'s sentence in it as the server\'s', (t) => {
+    const page = overlayPage(t);
+    const root = page.draw(`<p>${fmt('Not checked: {error}', { error: { own: 'Quill is already here.', said: 'server' } })}</p>`);
+    flushMisses();
+    applyPayload({ ...RUSSIAN, revision: 2, entries: { 'Not checked: {error}': { text: 'Не проверено: {error}' } } });
+    assert.equal(page.read(root).textContent, 'Не проверено: Quill is already here.');
+    assert.deepEqual([pendingMisses(), pendingMisses('server')], [[], ['Quill is already here.']]);
 });
 
 test('every string a module or page can paint is English source text: no Cyrillic literal', () => {

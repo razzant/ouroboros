@@ -261,7 +261,7 @@ function sayAgain(text) {
     const again = ([name, value]) => {
         const words = value?.own ?? value;
         if (typeof words !== 'string' || keyText(words) === keyText(core)) return [name, value];
-        return [name, value === words ? sayAgain(words) : { own: sayAgain(words) }];
+        return [name, value === words ? sayAgain(words) : { ...value, own: sayAgain(words) }];
     };
     return text.replace(core, () => fmt(key, Object.fromEntries(Object.entries(params).map(again)), template).trim());
 }
@@ -705,7 +705,7 @@ export function createTranslator({
                 el.replaceChildren(...stash.nodes);
                 delete el.__ouroInline;
             } else if (!found && source) {
-                noteUnknown(earlier || source, { role: 'inline', tags: slots.length });
+                noteUnknown(earlier || source, { role: 'inline', tags: slots.length }, el);
             }
             return;
         }

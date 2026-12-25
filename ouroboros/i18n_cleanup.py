@@ -113,15 +113,18 @@ def _spelled(text: str, tokens: re.Pattern, joint: re.Pattern) -> set:
     return out
 
 
+_Readers = Dict[str, Callable[[str], Iterable[str]]]
+_HOST: _Readers = dict.fromkeys(("ouroboros/**/*.py", "supervisor/**/*.py", "server.py"), lambda text: _spelled(text, *_PYTHON))
 # The files that hold the interface's English: the page, the bundled skills, and the host, whose sentences the page shows.
-_READERS: Dict[str, Callable[[str], Iterable[str]]] = {
+_READERS: _Readers = {
+    **_HOST,
     **dict.fromkeys(("web/*.html", "skills/**/*.html"), lambda text: {text} | _spelled(text, *_SCRIPT)),
     **dict.fromkeys(("web/*.js", "web/modules/**/*.js", "skills/**/*.js"), lambda text: _spelled(text, *_SCRIPT)),
-    **dict.fromkeys(("skills/builtin.json", "skills/**/*.py", "ouroboros/**/*.py", "supervisor/**/*.py", "server.py"), lambda text: _spelled(text, *_PYTHON)),
+    **dict.fromkeys(("skills/builtin.json", "skills/**/*.py"), lambda text: _spelled(text, *_PYTHON)),
     "skills/*/SKILL.md": _MANIFEST.findall}
 
 
-def _words_in(readers: Dict[str, Callable[[str], Iterable[str]]]) -> set:
+def _words_in(readers: _Readers) -> set:
     words: set = set()
     for path, read in ((path, read) for pattern, read in readers.items() for path in _REPO.glob(pattern)):
         if not {"tests", "vendor", "node_modules"} & set(path.relative_to(_REPO).parts) and not path.name.endswith(".min.js"):
@@ -140,22 +143,22 @@ def _interface_words() -> set:
 
 
 @functools.lru_cache(maxsize=1)
-def server_words() -> Callable[[str, Dict[str, Any]], bool]:
-    """``own_words`` for a sentence the server said: a refusal the gateway spells whole is the program's, one with a name in it
-    is not. A page may open it with a capital. Read once for the process: the gateway is a fifteenth of the program."""
-    words = _words_in({"ouroboros/gateway/*.py": lambda text: _spelled(text, *_PYTHON)})
-    return _judge(words | {word[0].upper() + word[1:] for word in words})
+def _host_words() -> set:
+    return _words_in(_HOST)
+
+
+def host_spells(sentence: str) -> bool:
+    """Whether the host's own files spell the whole of a sentence the server said: a refusal with a person's name, path or
+    address in it they do not. A page may open it with a capital. The files are read once for the process."""
+    said, words = _pieces([sentence]), _host_words()
+    return bool(said) and all(piece in words or piece[0].lower() + piece[1:] in words for piece in said)
 
 
 def own_words() -> Callable[[str, Dict[str, Any]], bool]:
     """``(key, entry or queued row) -> whether its English is the program's own``. Reads the files once."""
-    return _judge(_interface_words())
-
-
-def _judge(words: set) -> Callable[[str, Dict[str, Any]], bool]:
     from ouroboros.ui_translation import catalog_entries
 
-    catalog = catalog_entries()
+    catalog, words = catalog_entries(), _interface_words()
 
     def ours(key: str, entry: Dict[str, Any]) -> bool:
         if key in catalog or entry.get("context") == memory.HOST_TEMPLATE_CONTEXT or entry.get("host_template"):

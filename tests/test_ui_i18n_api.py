@@ -13,7 +13,7 @@ from starlette.applications import Starlette
 from ouroboros import i18n_memory as memory
 from ouroboros.gateway import ui_i18n
 from ouroboros.gateway.router import collect_routes
-from ouroboros.i18n_cleanup import server_words
+from ouroboros.i18n_cleanup import host_spells
 
 
 @pytest.fixture(autouse=True)
@@ -122,30 +122,36 @@ def test_missing_filters_and_queues_only_for_the_current_language(tmp_path, monk
         assert english == {"accepted": 0, "dropped": 1, "pending": 0}
 
 
-def test_the_door_buys_a_refusal_of_the_server_only_when_the_gateway_spells_it_whole(tmp_path, monkeypatch):
+def test_the_door_buys_an_answer_of_the_server_only_when_the_host_spells_it_whole(tmp_path, monkeypatch):
     """A page marks an answer of the server as such: a sentence of the program is translated, one with a name in it is let go."""
     monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
     memory.update_memory(tmp_path, "ru", lambda d: None, create=True)
     server = {"role": "p", "said": "server"}
-    offered = ["language is not the install's current language", "Items must be a list.", "Alice Quill is not in this room.",
-               "Could not read /Users/alice/plan.md.", "Next up: alice@private.test"]
+    offered = ["language is not the install's current language", "Items must be a list.", "The selected folder changed. Open it and select it again.",
+               "Alice Quill is not in this room.", "Could not read /Users/alice/plan.md.", "Next up: alice@private.test", "code:alice.secret"]
     with _client(tmp_path) as client:
         result = client.post("/api/ui/i18n/missing", json={"language": "ru", "items": [
             *({"key": key, "context": server} for key in offered), {"key": "Kanban of a hub skill", "context": {"role": "button"}}]}).json()
-    assert (result["accepted"], result["dropped"]) == (3, 3)
-    assert set(json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]) == {*offered[:2], "Kanban of a hub skill"}
+    assert (result["accepted"], result["dropped"]) == (4, 4)
+    assert set(json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]) == {*offered[:3], "Kanban of a hub skill"}
 
 
-def test_every_constant_refusal_of_the_gateway_is_known_as_the_programs():
-    """The whole list, as the answer carries it and as a result line shows it (``serverSentence`` in ui_primitives.js)."""
-    ours, refusals = server_words(), set()
-    for path in pathlib.Path(ui_i18n.__file__).parent.glob("*.py"):
+def test_a_fixed_refusal_is_the_programs_own_and_one_with_a_name_in_it_is_not():
+    """The gateway whole and three modules whose refusals it passes on, as an answer carries them and as a result line shows
+    them (``serverSentence`` in ui_primitives.js)."""
+    gateway, fixed, named = pathlib.Path(ui_i18n.__file__).parent, set(), set()
+    below = [gateway.parent / name for name in ("project_folder.py", "skill_sources.py", "workspace_admission.py")]
+    for path in (*gateway.glob("*.py"), *below):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", "") in {"json_error", "unsaved_error"} and node.args:
-                text = getattr(node.args[0], "value", None)
-                if isinstance(text, str) and '{"' not in text:  # a request's shape is said to a developer
-                    refusals |= {text, text[0].upper() + text[1:].rstrip(".") + "."}
-    assert len(refusals) > 400 and [text for text in refusals if not ours(memory.key_text(text), {})] == []
+            answers = isinstance(node, ast.Call) and getattr(node.func, "id", "") in {"json_error", "unsaved_error"}
+            call = node if answers else getattr(node, "exc", None)
+            said = call.args[0] if isinstance(call, ast.Call) and call.args else None
+            if isinstance(said, ast.JoinedStr):
+                named.add("".join(part.value if isinstance(part, ast.Constant) else "Alice Quill" for part in said.values))
+            elif isinstance(text := getattr(said, "value", None), str) and '{"' not in text:  # a request's shape is said to a developer
+                fixed |= {text, text[0].upper() + text[1:].rstrip(".") + "."}
+    assert len(fixed) > 500 and [text for text in fixed if not host_spells(memory.key_text(text))] == []
+    assert len(named) > 100 and [text for text in named if host_spells(memory.key_text(text))] == []
 
 
 def test_import_export_and_regenerate_keep_owner_pins(tmp_path, monkeypatch):

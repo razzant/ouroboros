@@ -159,7 +159,7 @@ export function joinMetaParts(parts) {
     return parts.filter(Boolean).join(META_PART_SEPARATOR);
 }
 
-/** Why something failed, as a value of a phrase (`fmt`): the server's sentence as it said it, the page's own as its words.
+/** Why something failed, as a value of a phrase (`fmt`): the server's sentence, marked as its, or the page's own words.
  *  A line that holds nothing else is `errorWords` with its `authored` mark. */
 export const failureValue = (error) => {
     const { text, authored } = errorWords(error, { authored: 'server' });

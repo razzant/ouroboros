@@ -385,7 +385,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (error) {
             const said = state.error || (['accounts', 'models'].includes(state.currentStep) ? validateCurrentStep() : ''), text = said.raw ?? said;
             if (error.firstElementChild.textContent !== text) error.firstElementChild.textContent = text;
-            error.firstElementChild.toggleAttribute('data-i18n-authored', Boolean(said.raw));
+            error.firstElementChild.toggleAttribute('data-i18n-server', Boolean(said.raw));
             error.toggleAttribute('data-empty', !text);
         }
         const access = accessRowState({ connected: state.agentsConnected, models: state.modelsConnected, sources: sourceRead.model_sources || [],
@@ -1085,7 +1085,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
                     ${renderStepContent()}
                     ${state.completedRestartMode ? '' : `
                     <div class="wizard-footer">
-                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error?.raw ? ' data-i18n-authored' : ''}>${escapeHtml(state.error?.raw ?? state.error)}</div></div>
+                        <div class="wizard-error scroll-fade-y"${state.error ? '' : ' data-empty'}><div role="status"${state.error?.raw ? ' data-i18n-server' : ''}>${escapeHtml(state.error?.raw ?? state.error)}</div></div>
                         <div class="footer-copy${saveUnknown ? ' footer-warning' : ''}">${escapeHtml(saveUnknown ? 'The last save did not return a confirmed result.' : meta.footer)}</div>
                         <div class="footer-actions">
                             <button class="btn btn-default" id="back-btn" type="button" ${index === 0 || state.saving || state.preparingRecovery ? 'disabled' : ''}>Back</button>
