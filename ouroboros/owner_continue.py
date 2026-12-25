@@ -1299,19 +1299,10 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
     lines = [
         f"[CONTINUE] Continue was requested for task {predecessor_task_id}, which {ended} "
         f"(recorded cause: {cause or 'technical interruption'}). This is a NEW task in the same "
-        "conversation and folder; the old task is not resumed and its helpers are not yours to steer; with "
-        "integrate_subagent_patch(task_id=...) a helper's FINISHED native result can be applied or verified (the "
-        "default), accepted as it stands when it is a shared result (decision='accept' with your reason, never a "
-        "verification) or rejected (a cancelled helper stays cancelled, but its ready retained capture is decided "
-        "the same ways with your reason), "
-        "and the old task's stopped delegated runs are yours to continue with delegate_start(subagent_id=..., "
-        "continue_from=<run_id>, prompt=...) instead of redoing them.",
-        *([tree_note] if tree_note else []), result_line, *([stop_note] if stop_note else []),
+        "conversation and folder; the old task is not resumed.",
+        result_line, *([stop_note] if stop_note else []),
         "Decide whether and how to continue; if whether the work is still wanted is unclear, ask the "
         "owner in this conversation.",
-        "Use manage_schedules(action='list') to inspect related or unknown future follow-ups. "
-        "Continue does not release their holds. Resolve unknown relationships explicitly; restore "
-        "only an observed hold_id. Original money and hard deadlines still apply to related work.",
     ]
     if deadline_at:
         lines.append(f"An explicit hard deadline still applies to this work: {deadline_at}.")
@@ -1467,6 +1458,16 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
                          f"Program message from {author_words(signature['author'])}; source {address or 'not recorded'}.")
             if reply := signature.get("reply_address"):
                 lines.append(f"Its recorded Reply source: {reply}.")
+    # After the words it worked for; how a helper's result is decided is told only where it had helpers.
+    lines += ["", "What that task may have left (host facts, not owner words):", *([
+        f"{tree_note} They are not yours to steer. With integrate_subagent_patch(task_id=...) a FINISHED native result can be "
+        "applied or verified (the default), accepted as it stands when it is a shared result (decision='accept' with your "
+        "reason, never a verification) or rejected; a cancelled helper stays cancelled, but its ready retained capture is "
+        "decided the same ways with your reason."] if tree_note else []),
+        "Its stopped delegated runs, if any, are yours to continue with delegate_start(subagent_id=..., continue_from=<run_id>, "
+        "prompt=...) instead of redoing them.",
+        "Follow-ups it scheduled are unchanged: Continue cancels none and releases no hold (manage_schedules(action='list') shows "
+        "them). Original money and hard deadlines still apply to related work."]
     if work_name_open:
         lines += ["", "This work has no subject name of its own yet. With your first update_focus, also pass work_name: "
                       "a short name for what the work is about that stays as it continues, not its status; the "
