@@ -7,10 +7,11 @@ receipt and proof compares, and beside it the row's number (``row_facts``), whic
 number prints its full address, which holds its time and its chat: one imported from the old files, or in a view saved
 before this.
 
-A row's time is UTC ``month-day hour:minute``. The year stands once, in the opening of the block that shows the row
-(``rows_legend``); a row of another year, or whose stamp names no zone, prints its whole minute. A short id does not say
-which chat its row was written in: the room's line above it does. Where none stands above, and where the row was written
-in another chat than the room that shows it, the chat is named beside the id.
+A row's time is UTC ``month-day hour:minute``: the latest such date up to the block's newest row, whose day its opening
+names (``rows_legend``). A row a year older, or whose stamp names no zone, prints its whole minute. So a line changes once,
+when its row turns a year old, and never for the turn of a year. A short id does not say which chat its row was written in:
+the room's line above it does. Where the row was written in another chat than the room that shows it, the chat is named
+beside the id.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from ouroboros.chat_chain import format_address, short_address
 from ouroboros.dialogue_provenance import AGENT_AUTHOR
 from ouroboros.memory_inventory import minute
 
-_DATED = re.compile(r"(\d{4})-(\d\d-\d\d \d\d:\d\d)Z")  # a zoned stamp's ``minute``
+_DATED = re.compile(r"\d{4}-(\d\d-\d\d \d\d:\d\d)Z")  # a zoned stamp's ``minute``
 
 
 def row_facts(address, room=None):
@@ -38,26 +39,25 @@ def bound_numbers(*ends):
     return {"stored_seqs": seqs} if any(seq is not None for seq in seqs) else {}
 
 
-def rows_year(entries):
-    """The year a block states for its rows: the newest dated one's; "" when none is dated."""
-    dated = (_DATED.fullmatch(minute(meta.get("ts"))) for _address, meta, _pos in entries)
-    return max((match[1] for match in dated if match), default="")
+def rows_upto(entries):
+    """The day of a block's newest dated row, which its times without a year count back from; "" when none is dated."""
+    return max((shown[:10] for _address, meta, _pos in entries if _DATED.fullmatch(shown := minute(meta.get("ts")))), default="")
 
 
-def row_time(ts, year=""):
-    """A row's time as a block that states ``year`` prints it."""
+def row_time(ts, upto=""):
+    """A row's time as a block whose newest row is of the day ``upto`` prints it."""
     shown = minute(ts or "time not recorded")
-    dated = _DATED.fullmatch(shown)
-    return dated[2] if dated and dated[1] == year else shown
+    dated = _DATED.fullmatch(shown) if upto else None
+    return dated[1] if dated and f"{int(upto[:4]) - 1:04}{upto[4:]}" < shown[:10] <= upto else shown
 
 
-def row_name(entry, author, room=None, year=""):
+def row_name(entry, author, room=None, upto=""):
     """The time and short id a row's head names it by (``dialogue_provenance.memory_row_header``); () for a row without a
     number, whose head keeps the full address. A program's row always names its chat: a send carries it as data, away
     from its room (``memory_view_work.model_room``)."""
     facts = row_facts(entry[0], room)
     chat = _in_chat(format_address(entry[0])) if "away" in facts or author.get("kind") == AGENT_AUTHOR else ""
-    return (row_time(entry[1].get("ts"), year), short_address(entry[0]) + chat) if facts else ()
+    return (row_time(entry[1].get("ts"), upto), short_address(entry[0]) + chat) if facts else ()
 
 
 def _in_chat(address):
@@ -103,18 +103,17 @@ def row_mark(first, last=None, *, chat=False):
     return run_mark((first, last), (first.get("ts"), first["address"]), (last.get("ts"), last["address"]), chat=chat)
 
 
-def apart(word, line):
-    """The captured ``word``'s ``line`` where no line of its room stands above it: its head names the chat too."""
-    [shown] = printed([word], word["address"])
-    named = shown == word["address"] or word.get("away")
-    return line if named else line.replace(shown, shown + _in_chat(word["address"]), 1)
+def room_name(room):
+    """``<label> [chat_id=<id>]``, the id once: every label but Main's ends with it (``RoomLabelResolver``)."""
+    own = f"[chat_id={room['room_id']}]"
+    return room["label"] if own in room["label"] else f"{room['label']} {own}"
 
 
 def rows_legend(block):
     """The line a block of rows opens with, once for all of them; none for a view saved before it named rows so (no
-    ``year``)."""
-    year = block.get("year")
-    return [] if year is None else [
-        f"Row times are UTC{f', of {year} unless they name a year' if year else ''}. r<number>#<hex> is a row's short "
-        "address: every tool argument for a row address takes it. A link, and a text of mine that is to last, name a row "
-        "by its full address, which memory_read prints for any short id. get_task_result(task_id=<task>) reads a task's result."]
+    ``rows_upto``)."""
+    upto = block.get("rows_upto")
+    return [] if upto is None else [
+        f"Row times are UTC{f'; one without a year is the latest such date up to {upto}' if upto else ''}. r<number>#<hex> is "
+        "a row's short address: every tool takes it, and the host puts the full address in its place in what I write. "
+        "get_task_result(task_id=<task>) reads a task's result."]

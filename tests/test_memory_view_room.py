@@ -128,13 +128,13 @@ def test_this_room_heading_names_its_chat_id_once_and_an_empty_room_keeps_its_ca
     alpha = str(rooms["alpha"])
     store = ChronicleStore(tmp_path)
     _snap, text = _view(tmp_path, MAIN_TASK)
-    [legend] = rows_legend({"year": "2026"})
+    [legend] = rows_legend(_snap.room)
     assert text.startswith(f"## This room (Main [chat_id=1]) — head {store.room_head('1')}\n{legend}\n\n### ")
     reader = next(entry.schema for entry in chronicle_tools() if entry.name == "memory_read")
     assert "(1 is Main)" in reader["parameters"]["properties"]["room_id"]["description"]
     _snap, alpha_text = _view(tmp_path, {"id": "ra1", "chat_id": rooms["alpha"]})
     assert alpha_text.startswith(
-        f"## This room (Project Alpha [chat_id={alpha}]) — head {store.room_head(alpha)}\n{legend}\n\n### ")
+        f"## This room (Project Alpha [chat_id={alpha}]) — head {store.room_head(alpha)}\n{rows_legend(_snap.room)[0]}\n\n### ")
     assert "This room is " not in text + alpha_text and alpha_text.split("\n", 1)[0].count("[chat_id=") == 1
     gamma = str(create_project(tmp_path, "gamma", name="Gamma")["chat_id"])
     for spec in (mv.view_spec_for_task({"id": "rg1", "chat_id": int(gamma)}, tmp_path),
@@ -481,7 +481,7 @@ def test_one_head_and_short_reactions_through_capture_render_and_memory_read(tmp
                                          "conversation=-100; thread=t1]") + " Posted from the other account."
     assert line["no thread"] == head(rows["no thread"], "Fay [provider=telegram; account=bot-1; "
                                      "conversation=-100]") + " Which notes?"
-    assert line["my human"].startswith(f"{head(rows['my human'], f'my human: Anton [{via}t1]')} Ship it.")
+    assert line["my human"].startswith(f"{head(rows['my human'], 'my human: Anton')} Ship it.")
     short = "on this account's message m42 (excerpt by address)]"
     assert line["added"] == f"{head(rows['added'], 'Bo')} [Reaction, not speech: added 👍 {short}"
     assert line["removed"] == f"{head(rows['removed'], 'Bo')} [Reaction, not speech: removed 👍 {short}"
@@ -1496,9 +1496,8 @@ def test_my_humans_words_of_other_rooms_as_addresses_state_their_reader_once(tmp
     assert block.count(forms.OWNER_ADDRESSES) == 1 and "Read row addresses with memory_read(" in block
     for ident, word in owners.items():
         line = forms.owner_pointer(word)
-        before = mv._row_pointer(word, "words")  # the per-line form: the same date, size and address, and the instruction
-        assert before == line[:-1] + " — read by address)" and line.startswith(word["head"])
-        assert block.count(line + "\n") + block.endswith(line) == 1 and before not in block
+        assert line == f"[{word['address']}] ({word['chars']} chars)" and "read by address" not in block  # it has no number
+        assert block.count(line + "\n") + block.endswith(line) == 1
         room = ident.split(":", 1)[0]  # the room that shows it: the instruction's room, a single row its both endpoints
         found, text = _returned(registry, room, word["address"], word["address"])
         own = next(words for words in said if words in word["line"])
@@ -1525,7 +1524,7 @@ def test_the_floors_estimate_of_my_humans_addressed_words_is_the_line_it_draws(t
     assert len(owners) == 4
     for level in (mv.FloorLevel((("F7", tuple(owners)),)), mv.FULL_VIEW):
         drawn = mv.render_room(snapshot, level)
-        lines = [line for line in drawn.splitlines() if any(line.startswith(word["head"]) for word in owners.values())]
+        lines = [line for line in drawn.splitlines() if any(line.startswith((word["head"], f"[{word['mark']}]")) for word in owners.values())]
         assert len(lines) == 4
         if level is not mv.FULL_VIEW:
             assert lines == [forms.owner_pointer(word) for word in owners.values()]

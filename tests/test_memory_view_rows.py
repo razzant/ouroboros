@@ -22,9 +22,9 @@ from tests import _memory_inventory_shared as shared, _memory_view_synthetic as 
 from tests._chronicle_pages import read_everything
 from tests._owner_relay_shared import context
 
-LEGEND = ("Row times are UTC, of 2026 unless they name a year. r<number>#<hex> is a row's short address: every tool "
-          "argument for a row address takes it. A link, and a text of mine that is to last, name a row by its full "
-          "address, which memory_read prints for any short id. get_task_result(task_id=<task>) reads a task's result.")
+LEGEND = ("Row times are UTC; one without a year is the latest such date up to 2026-10-27. r<number>#<hex> is a row's short "
+          "address: every tool takes it, and the host puts the full address in its place in what I write. "
+          "get_task_result(task_id=<task>) reads a task's result.")
 MAIN_TASK = {"id": "turn0001", "type": "task", "chat_id": 1, "_is_direct_chat": True}
 
 
@@ -91,8 +91,8 @@ def world(tmp_path):
 # --- what the view prints ------------------------------------------------------------------------------------------
 
 def test_this_room_prints_each_rows_time_once_and_its_short_id(world):
-    """The year stands once in the block's opening, a row of another year names its own; a finished work's line has one
-    time and its first and last row; the words beside them are exactly the stored ones."""
+    """How a time without a year reads stands once in the block's opening; a finished work's line has one time and its first
+    and last row; the words beside them are exactly the stored ones."""
     snapshot = world.view()
     text = mv.render_room(snapshot)
     block = text[:text.index("\n### This room now")]
@@ -100,7 +100,7 @@ def test_this_room_prints_each_rows_time_once_and_its_short_id(world):
     assert block == "\n".join([
         f"## This room (Main [chat_id=1]) — head {head}", LEGEND, "",
         "### Open conversation since 2025-12-31 23:50Z (verbatim: people and my replies)",
-        f"[2025-12-31 23:50Z; User; {world.id('last year')}] Before my memory began.",
+        f"[12-31 23:50; User; {world.id('last year')}] Before my memory began.",
         f"[10-27 12:12; User; {world.id('question')}] Could you check the release notes?",
         f"[10-27 12:14; Ouroboros (task work0001); {world.id('answer')}] Checked: they name the fix.\n  Nothing is left.",
         "",
@@ -151,10 +151,29 @@ def test_a_row_written_in_another_chat_than_the_room_that_shows_it_names_that_ch
         f"2026-10-27 12:22Z; memory_read(room_id='{alpha}', rows=true, from='{end}', to='{end}')")
 
 
-def test_a_block_of_undated_rows_still_says_what_a_short_id_is(world):
-    rows = {"year": ""}
-    assert rows_legend(rows) == [LEGEND.replace("Row times are UTC, of 2026 unless they name a year.", "Row times are UTC.")]
-    assert rows_legend({}) == []  # a view saved before short ids has nothing to explain
+def test_a_block_of_undated_rows_still_says_what_a_short_id_is():
+    undated = LEGEND.replace("; one without a year is the latest such date up to 2026-10-27", "")
+    assert rows_legend({"rows_upto": ""}) == [undated] and rows_legend({}) == []  # a view saved before has nothing to explain
+
+
+def test_the_turn_of_a_year_changes_no_line_and_a_row_a_year_old_names_its_year(world):
+    """New Year must not rewrite the memory of the year before: a time stands without its year while it is the latest such
+    date up to the block's newest row, so each line changes once, when its row turns a year old."""
+    def heads():
+        return {item["address"]: item["head"].split(";")[0] for item in world.view().room["lane1"]}
+
+    world.say("midyear", "2026-12-31T23:55:00+00:00", "Almost midnight.")
+    before = heads()
+    world.say("new year", "2027-01-01T00:05:00+00:00", "Happy New Year.")
+    after = heads()
+    old = world.full("last year")
+    assert (before.pop(old), after.pop(old)) == ("[2025-12-31 23:50Z", "[2025-12-31 23:50Z")  # a year old already
+    assert after.pop(world.full("new year")) == "[01-01 00:05" and after == before
+    assert before[world.full("midyear")] == "[12-31 23:55" and before[world.full("question")] == "[10-27 12:12"
+    world.say("a year on", "2027-10-27T09:00:00+00:00", "Another autumn.")
+    later = heads()
+    assert later[world.full("question")] == "[2026-10-27 12:12Z" and later[world.full("midyear")] == "[12-31 23:55"
+    assert "up to 2027-10-27" in mv.render_room(world.view())
 
 
 def test_every_row_a_view_names_opens_by_the_id_it_prints(world):
@@ -174,23 +193,34 @@ def test_every_row_a_view_names_opens_by_the_id_it_prints(world):
     assert "this reading of room 1 did not return that row" in moved.text
 
 
-def test_a_line_that_stands_away_from_its_room_names_the_chat_beside_the_id():
-    """The full address said which chat a row was written in. In a conversation of several rooms the shorter forms draw
-    no room line above a row, so there the short id says it; under the room's own line it does not repeat it."""
+def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it():
+    """The full address said which chat a row was written in; now one line above a room's messages does, once for them all.
+    The rooms stand by their newest message, the freshest last, however their messages came between each other."""
     group = syn.conversation(1, words=2, owner=True)
     [room] = group["rooms"]
     other = json.loads(json.dumps(syn.conversation(2, words=1, owner=True)["rooms"][0]))
     group["rooms"].append(other)
-    for number, word in enumerate([*room["words"], *other["words"]]):
-        head = f"[10-27 12:0{number}; Owner; r{number}#{word['address'].rpartition('#')[2][:4]}]"
-        word.update(seq=number, line=word["line"].replace(word["head"], head), head=head)
-    whole = forms.render_group(group, set(), set(), 0)
-    assert " in chat " not in whole and all(word["line"] in whole for word in [*room["words"], *other["words"]])
-    for form in (1, 2, 3):
-        lines = forms.render_group(group, set(), set(), form).splitlines()
-        for held in (room, other):
-            for word in held["words"]:
-                assert word["line"].replace("]", f" in chat {held['room_id']}]", 1) in lines
+    [first, last], [between] = room["words"], other["words"]
+    for number, word in enumerate((first, between, last)):  # room, the other, room again
+        mark = f"10-27 12:0{number}; r{number}#{word['address'].rpartition('#')[2][:4]}"
+        head = f"[{mark.replace('; ', '; Owner; ')}]"
+        word.update(seq=number, pos=number, mark=mark, line=word["line"].replace(word["head"], head), head=head)
+    assert " in chat " not in forms.render_group(group, set(), set(), 0)
+    for gone, drawn in ((set(), lambda word: word["line"]), ({word["id"] for word in (first, between, last)}, forms.owner_pointer)):
+        want = "\n".join([f"#### {other['label']} [chat_id={other['room_id']}]", drawn(between),
+                          f"#### {room['label']} [chat_id={room['room_id']}]", drawn(first), drawn(last)])
+        assert all(forms.render_group(group, set(), gone, form).endswith("\n" + want) for form in (1, 2, 3))
+        assert forms._counted_text([group], gone, True).endswith("\n" + want)
+    assert forms.owner_pointer(last) == f"[{last['mark']}] ({last['chars']} chars)"
+
+
+def test_a_message_no_longer_than_its_address_never_stands_as_one():
+    group = syn.conversation(1, words=2, owner=True)
+    short, long = group["rooms"][0]["words"]
+    for word, text in ((short, "Yes, do it."), (long, "Please keep every one of my requirements whole.")):
+        word.update(mark="10-27 12:01; r12#0a0a", head="[10-27 12:01; Owner; r12#0a0a]", chars=len(text), text=text)
+        word["line"] = f"{word['head']} {text}"
+    assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == [long["id"]]
 
 
 def test_a_view_saved_before_short_ids_renders_and_prices_as_it_did():
@@ -250,7 +280,7 @@ def test_records_quotes_and_marks_written_by_short_ids_store_the_full_address(wo
     assert page["covers"]["request"] == {"from": world.full("question"), "to": world.full("answer")}
     assert page["quotes"] == [{"address": world.full("question"), "text": "check the release", "speaker": "human"}]
     alpha = str(world.rooms["alpha"])
-    telling = world.record(world.call("chronicle_write", kind="telling", text="The project began.", over=[
+    telling = world.record(world.call("chronicle_write", kind="telling", text="The project began.", told=[project], over=[
         page["id"], {"room_id": alpha, "from": project, "to": project}]))
     assert telling["over"]["request"] == [page["id"], {"room_id": alpha, "from": world.full("project"), "to": world.full("project")}]
     assert telling["over"]["rooms"] == {alpha: [chat_chain.row_address(world.rows["project"])["row_sha256"]]}
@@ -263,11 +293,11 @@ def test_records_quotes_and_marks_written_by_short_ids_store_the_full_address(wo
 def test_a_held_owner_row_named_by_its_short_id_reaches_the_event_and_the_fact_whole(world, monkeypatch):
     from ouroboros.owner_relay import retain_owner_message
     from ouroboros.task_results import load_task_result, write_task_result
-    from ouroboros.tools import control_routing
+    from ouroboros.tools import control_events
 
     sent, question = [], world.id("question")
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_args, **_kwargs: (True, ""))
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", lambda _ctx, event, **_kwargs: (sent.append(event), (
+    monkeypatch.setattr(control_events, "_emit_and_wait_for_routing", lambda _ctx, event, **_kwargs: (sent.append(event), (
         "direct", {"status": "delivered" if event["type"] == "steer_task" else "scheduled"}))[1])
     assert "QUOTE_NOT_HELD" in str(world.call("tell_task", task_id="other001", quote=[question]).meta)  # a row, but not held
     retain_owner_message(world.ctx, world.rows["question"])
@@ -297,8 +327,7 @@ CALLS = [("memory_read", {"rows": True, "from": ROW, "to": ROW}), ("chronicle_wr
 
 @pytest.mark.parametrize("name, arguments", CALLS, ids=[f"{name}-{'-'.join(a)}" for name, a in CALLS])
 def test_a_wrong_digest_or_number_is_refused_before_the_tool_runs(world, monkeypatch, name, arguments):
-    """The refusal names the id it was given and the full form, and says nothing was done; the tool never starts. The
-    same id in a call's other values (a quote's words, a text) is only text."""
+    """The refusal names the id it was given and the full form, and says nothing was done; the tool never starts."""
     from ouroboros.tools import control_mind
     from ouroboros.tools.tool_resolution import BindingRefused
     from ouroboros.tools.tool_result import ToolResult
@@ -323,33 +352,43 @@ def test_a_wrong_digest_or_number_is_refused_before_the_tool_runs(world, monkeyp
         assert "Nothing was done." in result.text and not seen
     assert world.call(name, **given(world.id("question"))).status == "ok"
     [called] = seen
-    assert called == {**given(world.full("question")), **({"text": world.id("question")} if arguments.get("text") == ROW else {})}
+    assert called == given(world.full("question"))
 
 
-@pytest.mark.parametrize("near", ["R{0}", "`r{0}`", "r{0};", "r{0} in chat 1"])
+@pytest.mark.parametrize("near", ["R{0}", "`r{0}`", "r{0};"])
 def test_a_near_miss_is_told_both_forms(world, near):
     ident = near.format(world.id("question")[1:])
     for name, arguments in (("memory_read", {"rows": True, "from": ident}), ("memory_mark", {"text": "x", "address": ident})):
         text = world.call(name, **arguments).text
-        assert "row:<chat_id>@<ts>#<first 12 hex of row_sha256>, or r<number>#<4 hex> alone" in text, text
+        assert "row:<chat_id>@<ts>#<first 12 hex of row_sha256>," in text and "or r<number>#<4 hex> alone" in text, text
 
 
-def test_every_tool_argument_that_names_a_chat_row_takes_a_short_id(tmp_path):
-    """The table holds every argument that asks for a row's address or a held owner message's handle in its own words,
-    and every argument that bears one of the table's names, described or not: ``set_task_cost_cap`` says what its
-    ``owner_source`` is only in the tool's text. An argument with neither the words nor a known name is not found."""
-    from ouroboros.tools.arg_feedback import ROW_ARGUMENTS
+def test_every_door_writes_a_short_id_out_and_leaves_what_is_taken_letter_by_letter(world):
+    """No tool lists its arguments that may name a row: wherever a call keeps, compares or sends words, an id that names a
+    row leaves as its full address. Quoted words, and what a file, a search or a command takes, stay as written."""
+    from ouroboros.tools.arg_feedback import full_row_arguments
 
-    asks, names = re.compile(r"Chat row address|owner_quote_handle|Owner row addresses"), {
-        key for keys in ROW_ARGUMENTS.values() for key in keys}
+    ident, full, gone = world.id("question"), world.full("question"), "r1#4a4a"
+    away = f"{world.id('moved')} in chat 1"  # as a room prints a row it holds from another chat
+    quoted = {"address": ident, "text": f"see {ident}", "speaker": "human"}
+    for name, given, taken in (
+            ("chronicle_write", {"told": [ident, away], "quotes": [quoted], "text": f"Settled in {ident}; not {gone}."},
+             {"told": [full, world.full("moved")], "quotes": [{**quoted, "address": full}], "text": f"Settled in {full}; not {gone}."}),
+            ("start_task", {"owner_words": ident, "persistent": [{"owner_words": ident}], "objective": f"Read [it]({ident})."},
+             {"owner_words": full, "persistent": [{"owner_words": full}], "objective": f"Read [it]({full})."}),
+            ("start_task", {"owner_words": f"He wrote: see {ident}"}, {"owner_words": f"He wrote: see {ident}"}),
+            ("memory_mark", {"address": ident, "quote": f"see {ident}", "text": f"({ident})"},
+             {"address": full, "quote": f"see {ident}", "text": f"({full})"}),
+            ("knowledge_write", {"content": f"r12, #4a4a, x{ident}, {ident}f0g and {ident}."},
+             {"content": f"r12, #4a4a, x{ident}, {ident}f0g and {full}."}),
+            *((name, given, given) for name, given in (
+                ("write_file", {"path": "a.md", "content": ident}), ("edit_text", {"path": "a.md", "old_str": ident, "new_str": gone}),
+                ("search_code", {"pattern": ident}), ("run_command", {"command": f"grep {ident} a.md"}), ("web_search", {"query": ident})))):
+        call = json.loads(json.dumps(given))
+        assert full_row_arguments(world.ctx, name, call) is None and call == taken, name
 
-    def mentions(node):
-        children = [*(node.get("properties") or {}).values(), *([node["items"]] if node.get("items") else [])]
-        return bool(asks.search(str(node.get("description") or ""))) or any(map(mentions, children))
 
-    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
-    found = {(name, key) for name, entry in registry._entries.items()
-             for key, node in (entry.schema["parameters"].get("properties") or {}).items()
-             if mentions(node) or key in names and node.get("type") != "object"}  # the skill tools' source is an object
-    assert found - {("memory_mark", "quote")} == {(name, key) for name, keys in ROW_ARGUMENTS.items() for key in keys}
-    assert "exact" in registry._entries["memory_mark"].schema["parameters"]["properties"]["quote"]["description"]  # words
+def test_a_link_in_an_answer_leaves_with_the_full_address(world):
+    """A short id opens only where my view printed it: a person's click, another install and a later import need the row's own."""
+    text = f"I said so [here]({world.id('answer')}), not in r1#4a4a."
+    assert chat_chain.full_addresses(world.root, text) == f"I said so [here]({world.full('answer')}), not in r1#4a4a."

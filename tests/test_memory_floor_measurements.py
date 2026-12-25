@@ -1039,7 +1039,7 @@ def test_holding_receipt_reuses_whole_host_and_owner_lengths_but_prices_f7_point
               mv.FloorLevel((shortened, ("F7", (words[2]["id"],)))))
     before = mv.snapshot_json(snapshot)
     full = [word["line"] for word in words]
-    pointer = f'{words[2]["head"]} (words, {words[2]["chars"]} chars)'
+    pointer = f'{words[2]["head"]} ({words[2]["chars"]} chars)'
     host_kind, owner_kind = "host notices in other conversations", "owner words in other rooms"
     oracle = []
     for level, lines in zip(levels, (full, full, [*full[:2], pointer, full[3]])):

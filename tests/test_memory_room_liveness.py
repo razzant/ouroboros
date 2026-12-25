@@ -604,4 +604,4 @@ def test_one_row_several_rooms_hold_is_whole_once_and_my_humans_copy_keeps_its_f
         assert shown.count(f"{words}") == 1 + len(second), gone  # once, besides the other row's own copies
     folded = conversations_text(snapshot.conversations, {"F7": [f"1:{address}"]})
     assert folded.count(words) == len(second)  # F7 alone turns it into its address
-    assert f"{copies['1']['head']} (words, {len(words)} chars)" in folded
+    assert f"[{copies['1']['mark']}] ({len(words)} chars)" in folded
