@@ -211,6 +211,14 @@ def test_a_note_leaves_once_later_ones_state_all_it_said_and_none_is_said_again(
     assert peer_roster.superseded_note_rows(messages) == {0, 1, 2, 3, 4}, "the last word on completeness stays"
     messages[:] = [row for at, row in enumerate(messages) if at not in peer_roster.superseded_note_rows(messages)]
     assert len(messages) == 2 and not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
+    # A root that came and went leaves nothing behind; one the list or a note that stays names is said to be gone.
+    says(lambda roots: roots.append({**roots[0], "task_id": "peer-08", "title": "Brief"}))
+    says(lambda roots: roots.pop())
+    says(lambda roots: roots.pop(2))
+    gone = peer_roster.superseded_note_rows(messages)
+    assert gone == {2, 3} and "peer-08" not in str([row for at, row in enumerate(messages) if at not in gone])
+    messages[:] = [row for at, row in enumerate(messages) if at not in gone]
+    assert len(messages) == 3 and not peer_roster.maybe_append_roster_note(ctx, messages, tmp_path)
 
 
 def _peer_world(root, *, waits=True):

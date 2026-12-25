@@ -923,16 +923,24 @@ def _said(note: str) -> Dict[str, bool]:
 
 
 def superseded_note_rows(messages: List[Dict[str, Any]]) -> set:
-    """Positions of the notes whose every statement a later one makes anew, or that a later whole roster replaces: of
-    each root only the newest statement counts (``_roster_news``), so such a row leaving sends nothing more."""
-    later, whole, superseded = set(), False, set()
-    for position in range(len(messages) - 1, -1, -1):
-        if _is_note(row := messages[position]):
-            said = _said(row["content"]).keys()
-            if whole or said and said <= later:
-                superseded.add(position)
+    """Positions of the notes a request can lose unnoticed (``_roster_news`` says nothing more then): a note whose every
+    statement a later one makes anew, one before a later whole roster, and one that only says of roots that they left,
+    where no list and no note that stays names them."""
+    later, whole, superseded, newest = set(), False, set(), {}
+    for at in range(len(messages) - 1, -1, -1):
+        if _is_note(row := messages[at]):
+            said = _said(row["content"])
+            if whole or said and said.keys() <= later:
+                superseded.add(at)
             else:
-                later, whole = later | said, row[HOST_CONTEXT_KIND_KEY] == ROSTER_SNAPSHOT_NAME
+                newest[at] = said, said.keys() - later
+                later, whole = later | said.keys(), row[HOST_CONTEXT_KIND_KEY] == ROSTER_SNAPSHOT_NAME
+    named = {task_id for says, _gap in works_said(messages, {}).values() for task_id, how in says.items() if how is not None}
+    for at, (said, only) in sorted(newest.items()):
+        if only and not any(said[task_id] or not task_id or task_id in named for task_id in only):
+            superseded.add(at)
+        else:
+            named.update(task_id for task_id, there in said.items() if there)
     return superseded
 
 
