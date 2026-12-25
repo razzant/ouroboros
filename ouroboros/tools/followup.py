@@ -465,10 +465,10 @@ def get_tools() -> List[ToolEntry]:
                 "name": "schedule_followup",
                 "description": (
                     "Schedule a later root task by exactly one of run_at (once), cron (repeatedly) or watch (a "
-                    "changed answer of a read my human asked to follow), or with notify=true a note to my human by run_at "
-                    "or cron. It fires only while "
-                    "Ouroboros runs; after downtime what was missed is caught up once, not per missed cron tick, and not "
-                    "at all once its until has come. A later task can read files of this task's task_drive and "
+                    "changed answer of a read my human asked to follow). With notify=true it is a note instead, by run_at "
+                    "or cron: my human sees the objective word for word in their chat and no model runs. It fires only "
+                    "while Ouroboros runs; after downtime what was missed is caught up once, not per missed cron tick, and "
+                    "not at all once its until has come. A later task can read files of this task's task_drive and "
                     "artifact_store by path, not an earlier task's. From a Presence conversation or work "
                     "acting for a place, independent work needs destination; elsewhere omit it. manage_schedules changes "
                     "or withdraws a schedule."
@@ -510,7 +510,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "notify": {
                             "type": "boolean",
-                            "description": "true = a note: at its time my human sees the objective verbatim as a System row in their chat, with when it was written and due; no model runs and it takes no context. false (default) = a task.",
+                            "description": "true = a note, a System row that also says when it was written and due; it takes no context. false (default) = a task.",
                         },
                         "context": {
                             "type": "string",
@@ -549,13 +549,14 @@ def get_tools() -> List[ToolEntry]:
                 "or hold stays; disable = pause; delete = withdraw, which restore undoes until retention removes the row; "
                 "restore = turn a paused or withdrawn one on, or release a hold. disable and delete stop future starts; "
                 "work already started goes on. A schedule with nothing left to fire starts again only with a new run_at, "
-                "cron or watch, or a later until. An edit of time or state keeps the schedule's author; my human takes one "
-                "over on the Schedules page. Only a root task changes schedules; a place sees and withdraws only its own."
+                "cron or watch, or a later or removed until; a finished watch also needs owner_words. An edit of time or "
+                "state keeps the schedule's author; my human takes one over on the Schedules page. Only a root task "
+                "changes schedules; a place lists, reads and withdraws those related to it."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["list", "get", "update", "disable", "delete", "restore"]},
                 "schedule_id": {"type": "string", "description": "The row's id in list; for get and every change."},
-                "reason": {"type": "string", "description": "Why; every change requires it, and the audit keeps it."},
+                "reason": {"type": "string", "description": "Why; every change requires it and the audit keeps it"},
                 "name": {"type": "string", "description": "Update: your schedule label."},
                 "objective": {"type": "string", "description": f"Update: task objective or exact note text (max {_MAX_OBJECTIVE_CHARS} chars)."},
                 "context": {"type": "string", "description": f"Update: task context (max {_MAX_CONTEXT_CHARS} chars); cannot clear it."},
@@ -565,11 +566,11 @@ def get_tools() -> List[ToolEntry]:
                 "timezone": {"type": "string", "description": "Update: IANA timezone."},
                 "until": {"type": "string", "description": "Update only: exclusive cron end, ISO 8601 with UTC offset. 'never' removes it; omit or leave blank to keep the end."},
                 "keep_awake": {"type": "boolean", "description": "Update: true keeps this computer awake until due, on mains only; omitted keeps the choice."},
-                "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update: the effort future tasks start on, in Cyber Pro only; omitted: unchanged."},
-                "expected_hold_id": {"type": "string", "description": "Exact hold_id from list, required to restore a held row. A stale identity refuses."},
+                "reasoning_effort": {"type": "string", "enum": [*EFFORT_SCALE], "description": "Update: the effort future tasks start on, in Cyber Pro only; omitted, it stays as it is."},
+                "expected_hold_id": {"type": "string", "description": "hold_id from list, required to restore a held row; a stale one refuses."},
                 "relation": {"type": "string", "enum": ["related", "independent"], "description": "Resolve a legacy unknown relationship on restore. Related must bind the existing origin; no fresh budget is inferred."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Zero-based list offset."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20; responses stay bounded)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Rows per list page (max 20)."},
                 "owner_words": {"type": "string", "description": (
                     "Update: my human's request for a new objective, context or watch: their words verbatim, the complete "
                     "label they pressed, or the row address of either. One message can hold two requests; a spent press "

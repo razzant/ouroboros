@@ -381,7 +381,8 @@ def download(read) -> str:
         return read.refuse("⚠️ TOOL_ARG_ERROR: download requires kind=artifact.")
     artifact_id, cap = _whole(read.args.get("target")), _whole(read.args.get("max_bytes"))
     if artifact_id is None or cap is None:
-        return _refuse(ctx, "⚠️ TOOL_ARG_ERROR: target and max_bytes are whole numbers.", no_effect=True)
+        return _refuse(ctx, "⚠️ TOOL_ARG_ERROR: target and max_bytes are whole numbers; max_bytes, the byte cap of this "
+                            f"download, is required: 1..{ARTIFACT_MAX_BYTES_CEILING}.", no_effect=True)
     if artifact_id <= 0:
         return _refuse(ctx, "⚠️ TOOL_ARG_ERROR: target is the id github_read(method='list', kind='artifact', target=run_id) shows.", no_effect=True)
     if not 1 <= cap <= ARTIFACT_MAX_BYTES_CEILING:

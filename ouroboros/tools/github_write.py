@@ -546,7 +546,7 @@ SCHEMA: Dict[str, Any] = {
         "target": {"type": ["integer", "string"], "default": "",
                    "description": "issue/PR/discussion number; for resolve_thread the review thread node id"},
         "body": {"type": "string", "description": "Markdown body; PR update: omitted leaves it, empty clears it"},
-        "title": {"type": "string", "description": "create_issue / create_pr / update"},
+        "title": {"type": "string", "description": "For create_issue, create_pr and update"},
         "head": {"type": "string", "description": "create_pr: existing branch or OWNER:BRANCH; a fork uses the same repository name"},
         "base": {"type": "string", "description": "create_pr / update kind=pr: base branch"},
         "draft": {"type": "boolean", "description": "create_pr: default false; update kind=pr: true makes draft, false makes ready; separate from field edits"},
@@ -570,7 +570,7 @@ SCHEMA: Dict[str, Any] = {
                        "above by create_pr and update kind='pr'; optional on other writes to an issue or PR: head_sha, state, "
                        "updated_at. Checked just before sending, not a server-side compare-and-swap")},
         "http_method": {"type": "string", "enum": list(HTTP_METHODS), "default": "POST", "description": "api: the REST verb"},
-        "route": {"type": "string", "default": "", "description": "api: REST route, e.g. repos/{owner}/{repo}/issues/7/labels"},
+        "route": {"type": "string", "default": "", "description": "api: REST route, e.g. repos/{owner}/{repo}/issues/7/labels; it does not replace repo"},
         "input": {"type": "object", "default": {}, "description": "api: the JSON request body"},
         "graphql": {"type": "string", "default": "", "description": "api: GraphQL mutation document ($owner/$name filled from repo when declared)"},
         "variables": {"type": "object", "default": {}, "description": "api: GraphQL variables"},

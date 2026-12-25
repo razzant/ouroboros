@@ -852,8 +852,8 @@ def run_read(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) ->
 SCHEMA: Dict[str, Any] = {
     "name": "github_read",
     "description": (
-        "Read GitHub: issues, PRs and discussions with their comments and reviews, checks, workflow runs with their logs "
-        "and artifacts, notifications, releases, labels. Writes are github_write; merges are pr_merge. Methods: "
+        "Read GitHub: issues, PRs and discussions with their comments and reviews, checks, workflow runs, "
+        "notifications, releases, labels. Writes are github_write; merges are pr_merge. Methods: "
         "whoami = the acting login, its token kind and scopes; get = one object by kind and target, and more of it by "
         "include; list = one page of a kind: 'comment' is the conversation of issues and PRs and 'review_comment' the "
         "inline code comments, both repo-wide without a target, 'review' the reviews of one PR, 'discussion' the "
@@ -867,13 +867,13 @@ SCHEMA: Dict[str, Any] = {
         "kind": {"type": "string", "enum": list(KINDS),
                  "description": "Required for get, list, search and download"},
         "target": {"type": ["integer", "string"], "default": "",
-                   "description": "issue/PR/discussion number; comment id; release tag; label name; "
+                   "description": "issue/PR/discussion number; comment id (get); release tag; label name; "
                                   "PR number or 40-hex SHA for checks; run id for get run/list artifact, artifact id for download"},
         "include": {"type": "array", "items": {"type": "string", "enum": list(FACETS)}, "default": [],
                     "description": "get: the first page of each. A PR has all but log, an issue has comments, a run has log; threads gives the ids for github_write resolve_thread"},
         "job_id": {"type": "integer", "default": 0, "description": "Run log: a job of that run and attempt; omitted reads all jobs"},
         "attempt": {"type": "integer", "default": 0, "description": "The run's attempt; 0 is the latest"},
-        "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty when none failed"},
+        "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty if none"},
         "max_bytes": {"type": "integer",
                       "description": (
                           "Run log: 4 MiB unless given, at most 32 MiB. A longer log of a completed run is kept up to this "
@@ -881,20 +881,20 @@ SCHEMA: Dict[str, Any] = {
                           "is kept. gh's own cache is not bounded by it. Artifact download: required, at most 64 MiB."
                       )},
         "tail_lines": {"type": "integer", "default": 120, "description": "Run log: the last 1–2000 lines, 400 chars of each"},
-        "since": {"type": "string", "default": "", "description": "ISO-8601 UTC instant; labels cannot be filtered by it"},
+        "since": {"type": "string", "default": "", "description": "ISO-8601 UTC instant for list (not labels or artifacts), search and the facets comments and review_comments"},
         "cursor": {"type": "string", "default": "", "description": "next_cursor of the previous page (list, search, or get with one facet)"},
         "limit": {"type": "integer", "default": _LIMIT_DEFAULT, "minimum": 1, "maximum": _LIMIT_MAX, "description": "Page size, 1–100"},
         "detail": {"type": "string", "enum": ["concise", "full"], "default": "concise",
-                   "description": "concise = short rows and bounded bodies with the cut stated; full = GitHub's whole objects"},
+                   "description": "concise = short rows, long bodies cut and said so; full = GitHub's whole objects"},
         "query": {"type": "string", "default": "", "description": "search: GitHub search syntax (is:open, label:bug, author:x, updated:>=…)"},
         "fields": {"type": "array", "items": {"type": "string"}, "default": [], "description": "Keep only these keys of each item"},
         "state": {"type": "string", "enum": ["open", "closed", "merged", "all"], "default": "open",
                   "description": "list issue|pr state (merged → search); notification: all = read ones too"},
-        "labels": {"type": "string", "default": "", "description": "list filter: comma-separated label names"},
-        "author": {"type": "string", "default": "", "description": "list filter: author login"},
+        "labels": {"type": "string", "default": "", "description": "list: comma-separated label names"},
+        "author": {"type": "string", "default": "", "description": "list: author login"},
         "wait_seconds": {"type": "integer", "default": 0,
-                         "description": "checks: poll until every registered run completes or this many seconds pass (max 240)"},
-        "route": {"type": "string", "default": "", "description": "api: REST GET route, e.g. repos/{owner}/{repo}/issues/7/timeline?per_page=100"},
+                         "description": "checks: wait for every registered run, at most these seconds (max 240)"},
+        "route": {"type": "string", "default": "", "description": "api: REST GET route, e.g. repos/{owner}/{repo}/issues/7/timeline?per_page=100; it does not replace repo"},
         "graphql": {"type": "string", "default": "", "description": "api: GraphQL query document ($owner/$name are filled from repo when declared)"},
         "variables": {"type": "object", "default": {}, "description": "api: GraphQL variables"},
     }, "required": ["method"]},
