@@ -492,8 +492,8 @@ def get_tools() -> List[ToolEntry]:
         *_project_tool_entries(),
         ToolEntry("tell_task", {
             "name": "tell_task",
-            "description": "Send a note to another work, with optional exact owner quotes selected from "
-                           "your held owner_quote_handles. The note is yours; quoted words remain the owner's. "
+            "description": "Send a note to another work, with optional exact owner quotes. "
+                           "The note is yours; quoted words remain the owner's. "
                            "It is queued at once; the work reads it at its next checkpoint, and paused work keeps the mail without "
                            "resuming. No reply is owed. A refusal comes back to you. "
                            "The owner sees it in that work's room as a note card: your summary first, the note on request. "
@@ -505,11 +505,11 @@ def get_tools() -> List[ToolEntry]:
                 "summary": {"type": "string", "default": "",
                             "description": "One plain sentence for the owner, in the owner's language: what this note tells that work."},
                 "quote": {"type": "array", "items": {"type": "string"}, "default": [],
-                          "description": "Owner row addresses held by this turn; exact words and attachments travel together."},
+                          "description": "Owner row addresses: owner_quote_handles, or any you may read (a card answer: held only). Exact words and files go together."},
                 "arrival": {"type": ["boolean", "string"], "default": False,
-                            "description": "Place focus only: forward the exact message as it arrived (your human's own words stay theirs, any other is context). true selects the opening "
-                                           "message; a string, a later source_event_id delivered here from this conversation. One receiving work. "
-                                           "Not with quote; note stays your own, separately."},
+                            "description": "Place focus only: hand one work the exact message as it arrived. Your human's own words stay theirs, for any work; "
+                                           "any other is context, for this conversation's. true: the opening message; a string: a later source_event_id "
+                                           "delivered here. Not with quote; note stays your own."},
             }, "required": ["task_id"]},
         }, _tell_task),
         ToolEntry("schedule_subagent", {
@@ -562,7 +562,7 @@ def get_tools() -> List[ToolEntry]:
                 "reason": {"type": "string", "description": "Why you're reaching out (logged, not sent)"},
                 "request_id": {"type": "string", "description": "Presence Main contact retry key (at most 128 characters). Reuse the same key and words after uncertain delivery; a new key permits a distinct identical report. Omitted: identical words from this work rejoin."},
                 "about_work": {"type": "string", "description": "For a handoff acknowledgment in an owner conversation: exact task this turn started or told. Reply to this message addresses that work, not the speaker. Omit for unrelated prose."},
-                "reply_to_relay": {"type": "string", "description": "Reply to a drained relay in its source room; this work's Project shows the same answer. Empty selects the single open relay; omit for an ordinary room message."},
+                "reply_to_relay": {"type": "string", "description": "Reply to a drained relay in its source room (a place has none); this work's Project shows the same answer. Empty selects the single open relay; omit for an ordinary room message."},
                 "destination": {"type": "string", "enum": ["current", "main"], "default": "current",
                                 "description": _MESSAGE_DESTINATION_DESCRIPTION},
             }, "required": ["text"]},

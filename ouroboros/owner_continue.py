@@ -1029,7 +1029,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
             if not isinstance(identity, tuple):
                 texts[owner].add(words)
             if owner:
-                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
+                ids = {key: row[key] for key in (*ROW_IDS[1:], COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "sent_at", "edited_at", "reply_to", "attachments", "carried", "delivered") if row.get(key)}
                 # An answer to the predecessor's own card reads that card from its own record.
                 card = (answered_card(quizzes.get(ids.get("quiz_id", "")), text)
                         if source in CARD_ANSWER_SOURCES and ids.get("source_task_id") == task_id else None)
@@ -1063,7 +1063,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     exact.update(mailed)
     peers += mail_peers
     base_relays = result["open_relays"] if "open_relays" in result else chained.get("open_relays", {})
-    from ouroboros.owner_held_state import merge_rows
+    from ouroboros.owner_held_state import merge_rows, place_clock
     from ouroboros.work_reply import unread_work_replies
     unread_relays, unread_held_rows = unread_work_replies(
         root, task_id, live_by_drive, unread_held, owner_rows=owner_held,
@@ -1092,7 +1092,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     readable = (*(drive / "task_drives" / task_id for drive in drives), *task_artifact_stores(root, task_id))
     held = merge_rows(container(chained, "held_owner_messages", dict, "chained_owner_source_malformed"), unread_held_rows)
     held = merge_rows(held, container(result, "held_owner_messages", dict, "retained_owner_corpus_malformed"))
-    return {"original": original, "schedule": schedule, **openings, "later": later,
+    return {"original": original and {**original, **place_clock(opening_row or {})}, "schedule": schedule, **openings, "later": later,
             "peer_context": peers, "confirmed_place": confirmed, "schedule_text": schedule_text, "schedule_place": schedule_place,
             **({SCOPED_EXCERPT_REFS: scope} if scope else {}),
             "gaps": list(dict.fromkeys(gaps)), "drives": drives, "memory_export": export,
@@ -1144,9 +1144,9 @@ def _opening_message(root, ref, text, metadata: dict) -> dict:
 def _relay_owner_inputs(root, entry: dict, accounts_by_root):
     """Yield the retained inputs, their uploads and their kind for this render, verified against each source store."""
     from ouroboros.chat_references import corpus_reply_target
-    from ouroboros.owner_relay import origin_files, owner_row_identity, owner_text, row_attachments
+    from ouroboros.owner_held_state import owner_row_identity, place_clock
+    from ouroboros.owner_relay import origin_files, owner_text, row_attachments
     from ouroboros.work_reply import verified_relay_rows
-
     for _index, row, source_root, address in verified_relay_rows(root, entry, accounts_by_root):
         item = (living := card_input(row, source_root)) or carried_form_reading(row)
         if row.get("corpus_answer") and not row.get("card_press") and item.get("reply_to"):
@@ -1159,7 +1159,7 @@ def _relay_owner_inputs(root, entry: dict, accounts_by_root):
                     **{k: carried[k] for k in ("source_task_id", "quiz_id") if carried.get(k)},
                     **({"reply_to": target} if target else {})}
         files = [{**ref, "_owner_source_root": str(source_root)} for ref in row_attachments(row, source_root)]
-        ids = {"msg_id": address, "ts": row.get("ts") or "", "row_sha256": owner_row_identity(row)["row_sha256"],
+        ids = {"msg_id": address, "ts": row.get("ts") or "", **place_clock(row), "row_sha256": owner_row_identity(row)["row_sha256"],
                **({"mail_kind": kind} if (kind := verified_chat_mail_kind(row, item["source"], living)) else {}),
                **({"attachments": refs} if (refs := origin_files({**row, "_owner_source_root": source_root}, root)) else {})}
         yield (with_answer_limits(carded({**item, **ids}, row, source_root), row.get(AFTER_ANSWER)), files,
@@ -1216,7 +1216,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
             source = row.get("source") or "owner_mailbox"
             mail_kind = trusted_mail_kind(row.get("mail_kind"), source=source)
             rows.append({"source": source, "content": row["content"],  # a card wins
-                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "reply_to", "attachments", "carried", "basis", "cited", "delivered", "pressed", AFTER_ANSWER) if row.get(key)},
+                         **{key: row[key] for key in (*ROW_IDS, COPY_EVENT, COPY_WORDS, ANSWER_ACCEPTED_AT, ANSWER_SUBMISSION, "ts", "received", "sent_at", "edited_at", "reply_to", "attachments", "carried", "basis", "cited", "delivered", "pressed", AFTER_ANSWER) if row.get(key)},
                          **({"mail_kind": mail_kind} if mail_kind else {}),
                          **({"reply_to": card, **accepted_answer_stamp(row.get("card"))} if card else {}),
                          **{key: row[key] for key in ("words",) if key in row}})  # exact, even empty
@@ -1233,7 +1233,7 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
 def _later_time(row: Dict[str, Any]) -> str:
     """A later row's delivery stamp, and the separate decision time if verified."""
     delivered = row.get("delivered") if isinstance(row.get("delivered"), dict) else {}
-    received, verified = str(row.get("received") or ""), str(delivered.get("ts") or "")
+    received, verified = str(row.get("received") or ""), str(row.get("edited_at") or row.get("sent_at") or delivered.get("ts") or "")
     delivery = (f"{verified} (received {received})" if verified else f"received {received}") if received else str(row.get("ts") or "")
     accepted = accepted_answer_stamp(row, retained=True).get(ANSWER_ACCEPTED_AT)
     return f"answer accepted {accepted}" + (f" · {delivery}" if delivery else "") if accepted else delivery

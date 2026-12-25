@@ -641,8 +641,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             scheduled_tasks_digest_out.update(schedule_digest)
     # Surface running tasks so a busy-chat turn can steer instead of duplicating it.
     if ctx is not None and _meta.get("delegation_role") != "subagent":  # a helper has no verb that takes a handle
+        from ouroboros.owner_citation import opening_address
         from ouroboros.owner_relay import held_owner_messages
-        runtime_data["owner_quote_handles"] = list(held_owner_messages(ctx))
+        runtime_data["owner_quote_handles"] = list(dict.fromkeys([*held_owner_messages(ctx), *opening_address(ctx)]))
     runtime_data.update(_owner_message_facts(_meta, program_source=target.get("program_source", "")))
     _current_chat = _meta.get("current_chat") if isinstance(_meta.get("current_chat"), dict) else None
     if not declared:
