@@ -432,7 +432,7 @@ def test_promoted_self_body_requirement_reaches_the_contract_and_context_without
     assert parameters["properties"][field]["type"] == "boolean"
     assert field not in parameters["required"]
     description = parameters["properties"][field]["description"]
-    assert "Ouroboros code" in description and "copies elsewhere" in description
+    assert "Ouroboros's code" in description and "a copy or another folder included" in description
     explicit = parameters["properties"]["context_requires_development"]  # absent is not false (6A)
     assert explicit["type"] == "boolean" and "default" not in explicit and "context_requires_development" not in parameters["required"]
     events = []

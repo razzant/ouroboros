@@ -819,7 +819,7 @@ def test_both_schemas_and_the_retry_notice_name_the_destination(tmp_path):
     properties = tool.schema["parameters"]["properties"]
     assert properties["destination"]["enum"] == ["place", "owner"] and "owner_quote" in properties
     assert set(tool.schema["parameters"]["required"]) == {"objective", "title"}  # ordinary callers keep their call
-    assert "without one nothing starts" in tool.schema["description"]
+    assert properties["destination"]["description"].startswith("Presence callers only, and required of them.")
     assert "schedules its own follow-ups" in properties["destination"]["description"]
     [schedule] = [entry for entry in schedule_tools() if entry.name == "schedule_followup"]
     properties = schedule.schema["parameters"]["properties"]

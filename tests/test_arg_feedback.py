@@ -114,6 +114,52 @@ def test_escalate_genuine_argument_mistake_is_one_typed_refusal(tmp_path):
     assert result.text.endswith("The quiz was not sent.") and ctx.event_queue.empty()
 
 
+def test_one_refusal_of_a_question_names_every_fault_of_the_call(tmp_path):
+    """A refusal that names one fault costs a round for each of them: a card came back twice before it was sent."""
+    registry, ctx = _registry(tmp_path)
+    refused = registry.execute_result("escalate", {
+        "question": "Which theme?", "options": [{"label": "L" * 130}, {"detail": "no name"}]})
+    assert refused.code == "TOOL_ARG_ERROR" and refused.text.startswith("⚠️ QUIZ_OPTIONS_INVALID: option 1: ")
+    for fault in ("130 characters", "option 2 has no label", "assumption is empty", "wait_for_answer=true"):
+        assert fault in refused.text
+    assert refused.text.endswith("The quiz was not sent.") and ctx.event_queue.empty()
+
+
+def test_options_sent_as_their_json_text_are_read_and_the_answer_says_so(tmp_path):
+    """The list's own JSON text has one meaning, and so has a detail under the name "description"; prose is no list."""
+    registry, ctx = _registry(tmp_path)
+    ask = {"question": "Which theme?", "assumption": "Light meanwhile"}
+    rows = [{"label": "Light", "description": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
+    for options, told in ((json.dumps(rows), True), (rows, False)):
+        sent = registry.execute_result("escalate", {**ask, "options": options})
+        assert sent.status == "ok" and ("options came as text" in sent.text) is told
+        assert ctx.event_queue.get_nowait()["options"] == [
+            {"label": "Light", "detail": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
+    refused = registry.execute_result("escalate", {**ask, "options": "light or dark"})
+    assert refused.code == "TOOL_ARG_ERROR" and "options is str, not a list" in refused.text
+
+
+def test_the_lead_of_escalate_names_the_fields_a_first_call_needs():
+    """It stands in no request, so a call is often made from its lead alone: without the name of ``assumption`` there,
+    such calls were refused for a field they had not heard of."""
+    from ouroboros.tool_capabilities import STANDARD_STANDING_SEED
+    from ouroboros.tools.core_artifacts import ESCALATE_TOOL_SCHEMA
+
+    assert "escalate" not in STANDARD_STANDING_SEED
+    call = ESCALATE_TOOL_SCHEMA["description"].split("\n\n")[0].partition("A call takes ")[2]
+    for field in ("question", "options", "{label, detail, recommended}", "assumption", "wait_for_answer=true"):
+        assert field in call, field
+
+
+def test_a_refused_closing_says_in_words_what_is_missing(tmp_path):
+    registry, _ctx = _registry(tmp_path)
+    for call, words in (({"quiz_id": "q"}, "reason is empty"),
+                        ({"quiz_id": "gone", "reason": "Settled elsewhere."}, "has no question with this quiz_id")):
+        refused = registry.execute_result("escalate", {"action": "close", **call})
+        assert refused.code == "TOOL_ARG_ERROR" and words in refused.text
+        assert refused.text.endswith("The question remains unchanged.")
+
+
 def test_a_blocked_link_stays_a_policy_denial_and_a_malformed_one_an_argument_fault(tmp_path):
     registry, _ctx = _registry(tmp_path)
     blocked = registry.execute_result("send_links", {"links": [{"label": "x", "url": "javascript:alert(1)"}]})

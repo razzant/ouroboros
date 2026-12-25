@@ -984,8 +984,8 @@ def test_escalate_refusals_are_typed_per_branch_and_a_headless_root_still_asks(t
     headless = _tool_ctx(tmp_path)  # a queued root: not a direct chat, no owner_wait_callback
     assert _escalate(headless, question="?", options=["a", "b"], assumption="a").startswith("OK: quiz ")
     required = _escalate(headless, question="?", options=["a", "b"], assumption="", wait_for_answer=True)
-    assert required == ("⚠️ ESCALATE_UNAVAILABLE: required owner waiting needs a root task with a live "
-                        "continuation owner.")
+    assert required == ("⚠️ ESCALATE_UNAVAILABLE: the quiz was not sent: only a live root task can wait for its answer. "
+                        "Send it without wait_for_answer and say in assumption what you do meanwhile.")
 
 
 def test_two_recommended_options_are_refused_and_one_survives_live_and_replay_alike(tmp_path):
