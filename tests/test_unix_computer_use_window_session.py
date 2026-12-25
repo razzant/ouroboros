@@ -8,39 +8,25 @@ are in ``test_unix_computer_use_window_session_server.py``.
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import os
 import pathlib
 import threading
 import time
-import zlib
+from types import SimpleNamespace
 
 import pytest
 
-REPO = pathlib.Path(__file__).resolve().parents[1]
-SKILL = REPO / "skills" / "unix_computer_use"
-
-
-def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
+from tests._unix_window_fakes import SKILL, _load, png_bytes
 
 @pytest.fixture(scope="module")
 def stream():
     return _load("unix_window_session_stream", SKILL / "macos_stream.py")
 
 
-def png_bytes(width: int, height: int) -> bytes:
-    """A real, whole PNG (stdlib only)."""
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
-    rows = b"".join(b"\x00" + b"\x40\x80\xc0" * width for _ in range(height))
-    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+@pytest.fixture(scope="module")
+def samples(stream):
+    """``window_samples.py`` as the session module loaded it: the frame store, its feed and the sample reader."""
+    return stream.frames
 
 
 class _Clock:
@@ -178,6 +164,7 @@ def desk(stream, monkeypatch):
         bridge = made["bridge"] = FakeBridge(clock, **kwargs)
         sessions = stream.WindowSessions(native=native, bridge_factory=lambda: bridge, clock=clock,
                                          mac_version=lambda: version, platform=platform)
+        sessions._process_identity = SimpleNamespace(process_birth=lambda pid: ("birth", pid))  # no kernel read
         return sessions, bridge, clock
 
     yield build
@@ -258,27 +245,27 @@ def test_a_stream_is_never_larger_than_a_default_screenshot_and_never_enlarged(s
     ((7, 600, 1, 1), None),                        # another timeline than the host clock's
     ((7, 600, 1, -1), None),
 ])
-def test_only_a_numeric_host_time_becomes_seconds(stream, cmtime, seconds):
-    assert stream._seconds(cmtime) == seconds
-    assert (stream.numeric_time(cmtime) is None) == (seconds is None and cmtime[3] == 0)  # the epoch is the host rule
+def test_only_a_numeric_host_time_becomes_seconds(samples, cmtime, seconds):
+    assert samples._seconds(cmtime) == seconds
+    assert (samples.numeric_time(cmtime) is None) == (seconds is None and cmtime[3] == 0)  # the epoch is the host rule
 
 
-def test_a_display_time_that_is_no_host_time_is_not_used(stream):
+def test_a_display_time_that_is_no_host_time_is_not_used(samples):
     """What ``read_sample`` hands on for such a time is None: the report is then timed by its arrival, and says so."""
     clock = _Clock()
-    store = stream.FrameStore(clock)
-    store.accept("complete", display_s=stream._seconds((0, 0, 1 | 16, 0)), buffer="image", width=1, height=1)
+    store = samples.FrameStore(clock)
+    store.accept("complete", display_s=samples._seconds((0, 0, 1 | 16, 0)), buffer="image", width=1, height=1)
     clock.now += 0.5
     _held, facts = store.snapshot()
     assert (facts["frame_time_basis"], facts["frame_age_ms"]) == ("received", 500.0)
 
 
 @pytest.mark.parametrize("status", ["idle", "suspended", "stopped"])
-def test_native_zero_time_on_nonimage_report_is_received_time(stream, status):
-    bridge = object.__new__(stream.StreamBridge)
+def test_native_zero_time_on_nonimage_report_is_received_time(samples, status):
+    bridge = object.__new__(samples.StreamBridge)
     bridge.quartz = object()
     bridge._keys = {key: key for key in ("SCStreamFrameInfoStatus", "SCStreamFrameInfoDisplayTime")}
-    code = next(code for code, name in stream.FRAME_STATUS.items() if name == status)
+    code = next(code for code, name in samples.FRAME_STATUS.items() if name == status)
     bridge._cm = {
         "CMSampleBufferIsValid": lambda sample: True,
         "CMSampleBufferGetSampleAttachmentsArray": lambda sample, create: [
@@ -292,10 +279,11 @@ def test_native_zero_time_on_nonimage_report_is_received_time(stream, status):
 # --- the frame store ---------------------------------------------------------------------------------------------
 
 
-def test_only_an_image_advances_seq_and_idle_is_separate_evidence(stream):
+def test_only_an_image_advances_seq_and_idle_is_separate_evidence(samples):
     clock = _Clock()
-    store = stream.FrameStore(clock)
-    assert store.snapshot() == (None, {"state": "live", "seq": 0, "stream": {"reports": {}}})
+    store = samples.FrameStore(clock)
+    held, facts = store.snapshot()
+    assert held is None and (facts["state"], facts["seq"], facts["stream"]) == ("live", 0, {"reports": {}})
     assert store.accept("complete", display_s=99.5, buffer="first", width=30, height=20)
     clock.now += 2.0
     assert store.accept("idle", display_s=101.9)
@@ -315,8 +303,8 @@ def test_only_an_image_advances_seq_and_idle_is_separate_evidence(stream):
     ("inactive", {}, "inactive"),
     ("complete", {"rejected": "pixel_format:0x20"}, "pixel_format:0x20"), ("complete", {"rejected": "no_image"}, "no_image"),
 ])
-def test_a_report_that_the_image_is_no_longer_the_window_drops_it(stream, status, extra, named):
-    store = stream.FrameStore(_Clock())
+def test_a_report_that_the_image_is_no_longer_the_window_drops_it(samples, status, extra, named):
+    store = samples.FrameStore(_Clock())
     store.accept("complete", buffer="held", width=1, height=1)
     store.accept(status, **extra)
     held, facts = store.snapshot()
@@ -328,8 +316,8 @@ def test_a_report_that_the_image_is_no_longer_the_window_drops_it(stream, status
     assert held["buffer"] == "next" and facts["seq"] == 2 and "withheld" not in facts
 
 
-def test_an_ended_store_takes_nothing_again_and_its_first_end_stands(stream):
-    store = stream.FrameStore(_Clock())
+def test_an_ended_store_takes_nothing_again_and_its_first_end_stands(samples):
+    store = samples.FrameStore(_Clock())
     store.accept("complete", buffer="held", width=1, height=1)
     assert store.end("user_stopped", by="stream", code=-3817, domain="D") is True
     assert store.end("released", by="session") is False
@@ -340,14 +328,14 @@ def test_an_ended_store_takes_nothing_again_and_its_first_end_stands(stream):
     assert facts["stream"]["reports"] == {"complete": 1} and "stream_end" not in facts  # it is the stop itself
 
 
-def test_the_streams_own_end_after_the_sessions_is_kept_and_reopens_nothing(stream):
+def test_the_streams_own_end_after_the_sessions_is_kept_and_reopens_nothing(samples):
     clock = _Clock()
-    store = stream.FrameStore(clock)
+    store = samples.FrameStore(clock)
     store.accept("complete", buffer="held", width=1, height=1)
     assert store.end("window_gone", by="session") is True
     clock.now += 0.5
-    stream._Feed(None, store).ended(_Error(-3817, "stopped by the user"))
-    stream._Feed(None, store).ended(_Error(-3821, "stopped by the system"))  # the first stands
+    samples._Feed(None, store).ended(_Error(-3817, "stopped by the user"))
+    samples._Feed(None, store).ended(_Error(-3821, "stopped by the system"))  # the first stands
     assert store.accept("complete", buffer="late", width=1, height=1) is False
     clock.now += 0.25
     held, facts = store.snapshot()
@@ -357,9 +345,9 @@ def test_the_streams_own_end_after_the_sessions_is_kept_and_reopens_nothing(stre
                                     "domain": "com.apple.ScreenCaptureKit.SCStreamErrorDomain", "age_ms": 250.0}
 
 
-def test_foreign_error_code_does_not_attribute_a_native_stop_to_the_user(stream):
-    store = stream.FrameStore(_Clock())
-    stream._Feed(None, store).ended(_Error(-3817, domain="OtherDomain"))
+def test_foreign_error_code_does_not_attribute_a_native_stop_to_the_user(samples):
+    store = samples.FrameStore(_Clock())
+    samples._Feed(None, store).ended(_Error(-3817, domain="OtherDomain"))
     assert store.stop["by"] == "stream" and store.stop["reason"] == "stream_error"
     assert (store.stop["domain"], store.stop["code"]) == ("OtherDomain", -3817)
 
@@ -380,12 +368,12 @@ class _Reader:
         return answer
 
 
-def test_a_sample_that_cannot_be_read_drops_the_held_frame(stream):
+def test_a_sample_that_cannot_be_read_drops_the_held_frame(samples):
     """An unread callback may have been a new image: the old one is not served as the window any more."""
     clock = _Clock()
-    store = stream.FrameStore(clock)
+    store = samples.FrameStore(clock)
     image = {"status": "complete", "buffer": "image", "width": 1, "height": 1}
-    feed = stream._Feed(_Reader([image, None, ValueError("attachment unreadable"), image, {"status": "invalid_sample"}]), store)
+    feed = samples._Feed(_Reader([image, None, ValueError("attachment unreadable"), image, {"status": "invalid_sample"}]), store)
     feed.sample("sample", 0)
     feed.sample("sample", 1)  # no screen sample: nothing changes
     assert store.snapshot()[0]["buffer"] == "image"
@@ -402,7 +390,7 @@ def test_a_sample_that_cannot_be_read_drops_the_held_frame(stream):
     assert held is None and facts["withheld"]["status"] == "invalid_sample"
 
 
-def test_a_failing_clock_still_drops_the_frame_and_still_ends_the_store(stream):
+def test_a_failing_clock_still_drops_the_frame_and_still_ends_the_store(samples):
     """Neither a failed callback nor an end may raise into the framework, whatever broke."""
     broken = []
 
@@ -410,8 +398,8 @@ def test_a_failing_clock_still_drops_the_frame_and_still_ends_the_store(stream):
         if broken:
             raise RuntimeError("the host-time clock gave no numeric time")
         return 100.0
-    store = stream.FrameStore(clock)
-    feed = stream._Feed(_Reader([{"status": "complete", "buffer": "image", "width": 1, "height": 1}, {"status": "idle"}]), store)
+    store = samples.FrameStore(clock)
+    feed = samples._Feed(_Reader([{"status": "complete", "buffer": "image", "width": 1, "height": 1}, {"status": "idle"}]), store)
     feed.sample("sample", 0)
     broken.append(True)
     feed.sample("sample", 0)  # accept needs the clock for a report without a display time: it fails
@@ -424,8 +412,8 @@ def test_a_failing_clock_still_drops_the_frame_and_still_ends_the_store(stream):
     assert facts["state"] == "stopped" and facts["stop"]["age_ms"] is None and facts["withheld"]["age_ms"] is None
 
 
-def test_a_wait_ends_on_a_newer_frame_from_another_thread_or_on_the_end(stream):
-    store = stream.FrameStore(lambda: 0.0)
+def test_a_wait_ends_on_a_newer_frame_from_another_thread_or_on_the_end(samples):
+    store = samples.FrameStore(lambda: 0.0)
     store.accept("complete", buffer="one", width=1, height=1)
     threading.Timer(0.05, lambda: store.accept("complete", buffer="two", width=1, height=1)).start()
     store.wait(1, time.monotonic() + 10, pump=lambda seconds: None)
@@ -454,13 +442,18 @@ def test_begin_selects_one_window_once_and_starts_one_bounded_stream(desk):
     assert bridge.calls.count("content") == 1  # the second and third begin asked nothing
 
 
-def test_a_held_session_refuses_another_begin(desk):
+def test_a_held_window_refuses_another_begin_and_another_window_gets_its_own_session(desk):
     sessions, bridge, _clock = desk()
-    assert begin(sessions)["ok"] is True
-    again = begin(sessions, window=8)
-    assert again["reason"] == "session_exists"
-    assert again["session"] == {"window": {"window_id": 7, "pid": 11, "title_at_begin": "Editor"}, "app": "Editor"}
-    assert len(bridge.stores) == 1
+    first = begin(sessions)
+    again = begin(sessions)
+    assert first["ok"] is True and again["reason"] == "session_exists"
+    assert again["session"] == {"window": {"window_id": 7, "pid": 11, "title_at_begin": "Editor"}, "app": "Editor",
+                                "app_id": "e", "session_id": first["session_id"]}
+    assert len(bridge.stores) == 1, "the refused begin started no second stream"
+    other = begin(sessions, window=8)
+    assert other["ok"] is True and other["session_id"] != first["session_id"] and len(bridge.stores) == 2
+    assert sessions.frame({})[0]["reason"] == "session_required", "with two held, a call names its window"
+    assert sessions.frame({"session_id": first["session_id"]})[0]["window"]["window_id"] == 7
 
 
 def test_on_screen_is_passed_on_and_decides_nothing(desk):
@@ -486,7 +479,8 @@ def test_other_systems_are_a_typed_refusal_before_anything_native(desk, kwargs, 
 def test_an_unresolved_application_and_a_missing_grant_ask_nothing_of_screencapturekit(desk, stream):
     refusal = {"ok": False, "stage": "resolve", "reason": "ambiguous", "error": "2 applications"}
     sessions, bridge, _clock = desk(native=FakeNative(stream.capture.load_native().window_want, refusal=refusal))
-    assert begin(sessions) == refusal and bridge.calls == []
+    answer = begin(sessions)
+    assert answer.pop("stage_ms") is not None and answer == refusal and bridge.calls == []
     sessions, bridge, _clock = desk(grant="denied")
     answer = begin(sessions)
     assert answer["reason"] == "screen_recording_denied" and bridge.calls == ["preflight"]
@@ -893,7 +887,7 @@ def test_a_stop_that_does_not_answer_keeps_the_native_objects(desk):
     held = sessions._session
     facts, _png = sessions.release()
     assert facts["reason"] == "stop_unconfirmed" and facts["cleanup"]["detail"] == "no answer to the stop request"
-    assert sessions._session is held and held["native"][0] == "sink-1"  # still referenced: a callback may yet come
+    assert sessions._session is held and held["life"].sink == "sink-1"  # still referenced: a callback may yet come
     assert not any(call[0] == "remove_output" for call in bridge.calls if isinstance(call, tuple))
     bridge.stop_answer = "ok"
     assert sessions.release()[0]["ok"] is True and sessions._session is None
@@ -905,7 +899,7 @@ def _stops(bridge):
 
 def _stream_ends(stream, bridge, code, text):
     """The sink's ``stream:didStopWithError:`` for the newest store, through the real ``_Feed``."""
-    return lambda: stream._Feed(bridge, bridge.stores[-1]).ended(_Error(code, text))
+    return lambda: stream.frames._Feed(bridge, bridge.stores[-1]).ended(_Error(code, text))
 
 
 def test_a_gone_window_with_an_unanswered_stop_stays_unconfirmed_until_release(desk):
@@ -933,9 +927,10 @@ def test_a_gone_window_with_an_unanswered_stop_stays_unconfirmed_until_release(d
     assert facts["stop"]["reason"] == "window_gone" and sessions._session is None
 
 
-def test_an_idle_moment_stops_a_stream_whose_window_was_destroyed(desk):
-    """The server's jobless moments end a destroyed window's capture even when no further call ever comes."""
-    sessions, bridge, _clock = desk()
+def test_an_idle_moment_stops_a_stream_whose_window_was_destroyed(desk, stream):
+    """The server's jobless moments end a destroyed window's capture even when no further call ever comes; the
+    window server is asked once per ``IDLE_S``, however often the loop idles."""
+    sessions, bridge, clock = desk()
     sessions.idle_check()  # no session held: nothing runs and nothing native is touched
     assert bridge.calls == []
     begin(sessions)
@@ -943,15 +938,20 @@ def test_an_idle_moment_stops_a_stream_whose_window_was_destroyed(desk):
     sessions.idle_check()  # the window is still listed: the idle look does nothing
     assert _stops(bridge) == [] and sessions.frame({})[1] is not None
     bridge.listed = None
+    clock.now += stream.IDLE_S
     sessions.idle_check()  # a lookup without an answer is unknown, not absence
     assert _stops(bridge) == [] and sessions._session["store"].stop is None
     bridge.listed = False
+    sessions.idle_check()  # before the next look is due nothing is asked
+    assert _stops(bridge) == []
+    clock.now += stream.IDLE_S
     sessions.idle_check()  # proven destruction with no call in flight
     facts, png = sessions.frame({})
     assert png is None and facts["reason"] == "window_gone"
     assert facts["cleanup"] == {"confirmed": True, "detail": "an earlier stop answered"}
     assert _stops(bridge) == [("stop", "stream-1")]
     asked = bridge.calls.count(("listed", 7, 11))
+    clock.now += stream.IDLE_S
     sessions.idle_check()  # an ended session is left alone: no further look, no second stop
     assert _stops(bridge) == [("stop", "stream-1")] and bridge.calls.count(("listed", 7, 11)) == asked
     facts, _png = sessions.release()
