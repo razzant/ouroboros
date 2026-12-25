@@ -143,7 +143,7 @@ class ParsedTriadReview:
 
     @property
     def degraded_reasons(self) -> List[str]:
-        degraded = [r for r in self.actor_records if r.status in {"error", "parse_failure"}]
+        degraded = [r for r in self.actor_records if r.status in {"error", "parse_failure"} and not r.additional]
         if not degraded or not self.quorum_met:
             return []
         reasons = [f"{r.model_id}={r.status}" for r in degraded]

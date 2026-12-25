@@ -268,9 +268,10 @@ def _extracted_position(text: str, shape: str, parts: tuple, output_schema: Any)
 
 def _known_final_blocker(text: str, shape: str, parts: tuple, severity_policy: Any, output_schema: Any) -> dict:
     """The parts B alone proves blocking, read by the gate's own parser under its severity policy: what blocks as a
-    single answer blocks here, however its item or weight is spelled, and a malformed sibling cancels none of it. A row
-    needs an explanation; a coupling matrix stands or falls whole. A change block's findings take precedence over its
-    clean flag, just as in ``parse_two_part_answer``. Never a neighbour's PASS."""
+    single answer blocks here, however its item or weight is spelled, and a malformed sibling cancels none of it. Only a
+    row without an explanation, which counts alone, proves nothing beside an earlier report; a coupling matrix stands or
+    falls whole. A change block's findings take precedence over its clean flag, just as in ``parse_two_part_answer``.
+    Never a neighbour's PASS."""
     payload = _paired_payload(text, shape, parts, output_schema) or {}
     blocking: Dict[str, Any] = {}
     for part in parts:

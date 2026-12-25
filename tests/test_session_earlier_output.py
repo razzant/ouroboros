@@ -460,7 +460,7 @@ def test_cold_change_blocker_uses_native_explanation_before_panel_reduction(expl
     ({"reason": ""}, "critical", "paired_verdict_unavailable"),
 ], ids=["ruled-advisory", "ruled-critical", "no-weight", "a-blank-in-the-item", "foreign-item", "evidence", "unexplained"])
 def test_a_skill_blocker_is_what_the_gate_reads_under_the_checklists_severity(spelled, rule, expected):
-    """Also when Light answers ``[]`` over the pair: a final that blocks alone is never read as clean."""
+    """Also when Light answers ``[]`` over the pair: a final that blocks alone, and says why, is never read as clean."""
     final = json.dumps([{**LATCH, "item": "manifest_schema", **spelled}])
     ask = dict(conformance_passed=False, parts=("skill",), severity_policy={"manifest_schema": rule, "*": "advisory"})
     cold = canonicalize_session_verdict(final, **ask, allow_extraction=False,
