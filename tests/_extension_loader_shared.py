@@ -83,15 +83,15 @@ def extension_tool_answer(drive: pathlib.Path, skill: str, tool: str = "version"
     from unittest import mock
 
     from ouroboros import extension_loader
-    from ouroboros.tools.extension_dispatch import dispatch_extension_tool
+    from ouroboros.tools.extension_dispatch import _dispatch_extension_tool_result
     from ouroboros.tools.registry import ToolContext
 
     published = extension_loader.get_tool(extension_loader.extension_surface_name(skill, tool))
     if published is None:
         return None
     with mock.patch("ouroboros.safety.check_safety", lambda *_args, **_kwargs: (True, "")):
-        return dispatch_extension_tool(ToolContext(repo_dir=drive, drive_root=drive, task_id="caller"),
-                                       published["name"], published, {})
+        return _dispatch_extension_tool_result(ToolContext(repo_dir=drive, drive_root=drive, task_id="caller"),
+                                               published["name"], published, {}).text
 
 
 def _prepare_extension(
