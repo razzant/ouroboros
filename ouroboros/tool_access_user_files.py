@@ -135,20 +135,21 @@ def runtime_owned_roots(ctx: Any) -> list[pathlib.Path]:
     return roots
 
 
-def opened_files_dir(ctx: Any) -> pathlib.Path:
+def opened_files_dir(ctx: Any) -> pathlib.Path | None:
     """Where the documents stand that a person opened from chat in another program (``desktop_files``): the one place in
-    the data folder that is theirs, for there they edit a document and save others beside it."""
+    the data folder that is theirs, for there they edit a document and save others beside it. None where a link stands
+    in its stead: what that leads to is not theirs by it."""
     from ouroboros.desktop_files import OPENED_DIR
 
-    return _tool_access().canonical_data_root(ctx) / OPENED_DIR
+    place = _tool_access().canonical_data_root(ctx) / OPENED_DIR
+    return place if place.resolve(strict=False) == place else None
 
 
 def opened_from_chat(ctx: Any, target: pathlib.Path) -> bool:
-    """Whether ``target`` really lies among the documents a person opened from chat, in any letter case. The place is
-    taken where it stands: a link put there in its stead leads out of it, and what it leads to is not theirs by that."""
-    place = opened_files_dir(ctx).parts
-    return tuple(part.casefold() for part in pathlib.Path(target).resolve(strict=False).parts[:len(place)]) == tuple(
-        part.casefold() for part in place)
+    """Whether a resolved ``target`` lies among the documents a person opened from chat, in any letter case."""
+    access, place = _tool_access(), opened_files_dir(ctx)
+    return place is not None and (access.path_is_relative_to(target, place)
+                                  or access._path_is_relative_to_casefold(target, place))
 
 
 def ouroboros_owns(ctx: Any, target: pathlib.Path) -> bool:

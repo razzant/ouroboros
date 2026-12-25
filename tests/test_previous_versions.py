@@ -202,10 +202,9 @@ def test_a_document_opened_from_chat_is_the_persons_and_the_data_beside_it_is_no
             tool, str(report), "second", "second changed", "").items() if key != "root"})
         assert (result.status, kept, result.meta.get("artifact_registered")) == ("ok", [b"first\nsecond\n"], True), result.text
         assert b"second changed" in report.read_bytes()
-    if mode == "advanced":  # named as a place of the data folder, as a listing of it spells the address
-        result, kept = corrected("spelled", "edit_text", _change(
-            "edit_text", report.relative_to(data).as_posix(), "second", "second changed", "runtime_data"))
-        assert (result.status, kept) == ("ok", [b"first\nsecond\n"]), result.text
+    result, kept = corrected("spelled", "edit_text", _change(  # named as a place of the data folder
+        "edit_text", report.relative_to(data).as_posix(), "second", "second changed", "runtime_data"))
+    assert (result.status, kept) == (("blocked", []) if "light" in (mode, cap) else ("ok", [b"first\nsecond\n"])), result.text
     for name, extra in (("beside", {}), ("inside", {"cwd": str(report.parent), "outputs": [report.name]})):
         result, kept = corrected(name, "run_command", copied_over(report, **extra))
         assert (result.status, kept, report.read_bytes()) == ("ok", [b"first\nsecond\n"], b"finished\n"), result.text

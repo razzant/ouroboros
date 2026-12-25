@@ -446,7 +446,7 @@ def profile_readable_root_paths(ctx: Any, *, operation: Operation = "read") -> l
             continue
         try:
             out.append((root, pathlib.Path(resource_root_path(ctx, root)).resolve(strict=False)))
-            if root == "user_files" and path_is_relative_to(opened := opened_files_dir(ctx), out[-1][1]):
+            if root == "user_files" and (opened := opened_files_dir(ctx)) and path_is_relative_to(opened, out[-1][1]):
                 out.append((root, opened))
         except Exception:
             continue
