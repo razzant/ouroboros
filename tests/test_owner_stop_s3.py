@@ -389,6 +389,25 @@ def test_graceful_cascade_arms_and_drains_the_physical_retry_leaf(
     assert limit_ctx.deadline_ts == deadline
 
 
+def test_a_wrap_up_of_a_queued_task_ends_it_at_once(tmp_path, monkeypatch):
+    """Nothing runs there to be wrapped up. The assignment pass no longer ends such a row under the queue's lock, and
+    without this it would stand as "stopping" until the watchdog's next look, up to half a minute."""
+    from supervisor import workers
+
+    q = _isolate_queue(monkeypatch, tmp_path, pending=[
+        {"id": "queued", "type": "task", "chat_id": 1, "root_task_id": "queued", "admitted_dispatch": "none"}])
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=lambda _event: None))
+    write_task_result(tmp_path, "queued", "scheduled", root_task_id="queued", chat_id=1)
+    _graceful_intent(tmp_path, "queued")
+
+    ostop.begin_graceful_stop("queued")
+
+    assert q.PENDING == [] and not ci.active_intents(tmp_path)
+    ended = load_task_result(tmp_path, "queued")
+    assert ended["status"] == "cancelled" and ended["result"].endswith("It had not started.")
+    assert _finalize_rows(tmp_path, "queued") == [], "no model turn is paid for it"
+
+
 def test_descendant_custody_failure_never_arms_the_root_final_turn(
     tmp_path, monkeypatch,
 ):

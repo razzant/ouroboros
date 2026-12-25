@@ -139,6 +139,9 @@ def deliver_cascade_summary(
                 or load_task_result(pathlib.Path(drive_root), task_id)
                 or root_result
             )
+        if (root_result.get("delegation_role") == "subagent" and intent.get("source") == "agent_tool"
+                and not intent.get("followup_stop")):
+            return True  # a helper its parent stopped: the parent hears of the end itself, my human's chat of none
         root_status = str(root_result.get("status") or "")
         # The same attempt owns both its words and whether they can be previewed.
         completed_result = root_result if root_status == "completed" else None

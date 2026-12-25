@@ -574,7 +574,7 @@ def prepare_stop(q: Any, task_id: str, task: Dict[str, Any], intent: Optional[Di
     from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _restore_custody, _settle_intent
 
     if not _may_have_run(task):
-        return {"note": "", "captured": "never_started", "ran": False}
+        return {"note": " It had not started.", "captured": "never_started", "ran": False}
 
     def settle(status: str) -> bool:
         if settles:

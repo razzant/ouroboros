@@ -76,11 +76,10 @@ def test_a_task_that_never_ran_stops_at_once_and_shows_nobodys_edits_as_its_own(
         write_task_result(env.root, TASK, "scheduled", root_task_id=TASK, chat_id=7, **fields)
         env.workers.PENDING[:] = [] if door == "no_queue_row" else [dict(row)]
         _stop(env)
-        if door == "assignment_pass":
+        if door == "assignment_pass":  # it leaves the row to the same custody as every other door
             with env.q._queue_lock:
-                env.workers._drop_cancelled_pending()
-        else:
-            env.q.drive_cancel_intent_scope(TASK)
+                assert env.workers._drop_cancelled_pending() is True and env.workers.STOP_OWED == {TASK}
+        env.q.drive_cancel_intent_scope(TASK)
         ended = load_task_result(env.root, TASK)
         assert ended["status"] == "cancelled" and ended.get("artifact_status") in (None, "", "missing"), (door, ended)
         assert not env.workers.PENDING and not ci.active_intent(env.root, TASK)
