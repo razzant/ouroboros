@@ -12,7 +12,7 @@ import pytest
 from ouroboros import memory_inventory as mi, memory_reading as reading
 from ouroboros.chat_chain import format_address, row_address
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros.delivery_facts import SETTLED, note_settled, settled
+from ouroboros.delivery_facts import SETTLED, settled
 from tests import test_finish_silent_wake as quiet
 from tests.test_chronicle_telling import CHILD, ctx_for, read_rows, say, sha, tag, tell
 from tests.test_memory_fallback import _Light, _consciousness, _run, light_route
@@ -39,52 +39,38 @@ def finished(wake, **args):
 
 
 @pytest.mark.parametrize("name", ["#" + "1" * 12, ADDRESS.format(1, *"1" * 12)], ids=["code", "address"])
-def test_a_finish_keeps_what_it_named_and_what_it_left(wake, name):
+def test_a_finish_keeps_what_it_named(wake, name):
     stored = finished(wake, summary="Shipped it.", told=[name, "#" + "9" * 12])  # the last names nothing this run held
-    assert (stored["read_spans"]["told"], stored["read_spans"]["left"]) == (["#" + "1" * 12], ["#" + "2" * 12])
-    assert stored["result"] == "Full answer."
+    assert stored["read_spans"]["told"] == ["#" + "1" * 12] and stored["result"] == "Full answer."
 
 
-@pytest.mark.parametrize("args,left", [
-    ({"summary": "Shipped it."}, ["#" + "1" * 12, "#" + "2" * 12]),  # named nothing: an ordinary finish, never held for it
-    ({"summary": "Shipped it.", "told": "everything"}, ["#" + "1" * 12, "#" + "2" * 12]),  # no list names nothing
-    ({"told": ["#" + "1" * 12]}, ["#" + "1" * 12, "#" + "2" * 12]),  # without a gist nothing says what became of it
-])
-def test_an_empty_or_unreadable_name_closes_nothing_and_holds_no_answer(wake, args, left):
+@pytest.mark.parametrize("args", [
+    {"summary": "Shipped it."},  # named nothing: an ordinary finish, never held for it
+    {"summary": "Shipped it.", "told": "everything"},  # no list names nothing
+    {"told": ["#" + "1" * 12]},  # without a gist nothing says what became of it
+    {"action": "stop", "rationale": "The budget ends.", "summary": "Half is done.", "told": ["#" + "1" * 12]},  # it can go on
+], ids=["no name", "no list", "no gist", "a stop"])
+def test_an_ending_that_names_nothing_closes_nothing_and_holds_no_answer(wake, args):
     stored = finished(wake, **args)
-    assert stored["result"] == "Full answer." and not stored["read_spans"].get("told")
-    assert stored["read_spans"].get("left") == left
+    assert stored["result"] == "Full answer." and "told" not in stored["read_spans"]
 
 
 @pytest.mark.parametrize("name,counts", [
     ("#" + "1" * 12, True), (ADDRESS.format(1, *"1" * 12), True), (" #" + "1" * 12 + "\n", True),
     ("leave #" + "1" * 12, False), ("1" * 12, False), ("row:9@2026-11-17T10:01:00+00:00#" + "1" * 12, False), ("", False), (None, False)])
 def test_only_the_exact_code_or_address_of_a_held_message_names_it(name, counts):
-    ctx = SimpleNamespace(_held_owner_messages=held(1, 2))
-    assert settled(ctx, [name])["told"] == (["#" + "1" * 12] if counts else [])
-    assert settled(ctx, None) == {"told": [], "left": ["#" + "1" * 12, "#" + "2" * 12]}
-    assert settled(None, [name]) == {"told": [], "left": []}
+    assert settled(SimpleNamespace(_held_owner_messages=held(1, 2)), [name]) == (["#" + "1" * 12] if counts else [])
+    assert settled(None, None) == []
 
 
-def test_an_ending_in_plain_words_says_what_it_leaves_and_a_helpers_says_nothing(wake):
-    wake.ctx.is_direct_chat, wake.ctx._held_owner_messages = False, held(1)
-    text, usage, trace, bus = wake.run([{"role": "assistant", "content": "Still at it."}])
-    assert quiet.emit(wake, text, usage, trace, bus=bus)[1]["read_spans"]["left"] == ["#" + "1" * 12]
-    for parent, kept in (("", True), ("root0001", False)):
-        ctx, usage = SimpleNamespace(_held_owner_messages=held(1), task_id="kid00001", parent_task_id=parent, task_metadata={}), {}
-        note_settled(ctx, usage)
-        assert (SETTLED in usage) is kept
-
-
-def test_a_forced_ending_keeps_what_it_held_open(tmp_path):
+def test_a_forced_ending_drops_the_names_of_an_earlier_selection(tmp_path):
     from ouroboros import loop_forced_finalization as forced
     from tests.test_delivery_forced_finalization import _forced_test_context
 
-    _loop, registry, ctx, trace = _forced_test_context(tmp_path)
-    registry._ctx._held_owner_messages = held(1)
-    ctx.accumulated_usage[SETTLED] = {"told": ["#" + "1" * 12], "ended": "2026-11-17T10:00:00+00:00"}  # an earlier selection's
+    _loop, _registry, ctx, trace = _forced_test_context(tmp_path)
+    ctx.accumulated_usage[SETTLED] = ["#" + "1" * 12]
     forced._record_forced_finalization(ctx, trace, reason_code="round_limit", source="host_fallback", candidate=None)
-    assert "told" not in ctx.accumulated_usage[SETTLED] and ctx.accumulated_usage[SETTLED]["left"] == ["#" + "1" * 12]
+    assert SETTLED not in ctx.accumulated_usage
 
 
 @pytest.mark.parametrize("fixed", [{"told"}, {"summary"}, set()], ids=["the name", "the gist", "nothing"])
@@ -105,10 +91,8 @@ def test_two_spellings_of_one_name_are_one_finish(wake):
 
 # --- the records that reach a named message ---------------------------------------------------------------------------
 
-def _ended(root, task, minute, *, told=(), left=(), ended=0):
-    """A finish stored at ``minute`` whose work ended then, or at ``ended``."""
-    row = _finish(minute, 1, task, {**reading.NOTHING, "told": tag(*told), "left": tag(*left),
-                                    "ended": f"2026-11-17T10:{ended or minute}:00+00:00"},
+def _ended(root, task, minute, *, told=()):
+    row = _finish(minute, 1, task, {**reading.NOTHING, **({"told": tag(*told)} if told else {})},
                   wake_summary="Two things were asked; the first is done.", wake_summary_own=True)
     _append(root, row)
     return row
@@ -119,7 +103,7 @@ def _ended(root, task, minute, *, told=(), left=(), ended=0):
 def test_whoever_reaches_a_named_message_takes_it(tmp_path, kind, author):
     _install(tmp_path)
     done, asked = say(tmp_path, 30, "ship it"), say(tmp_path, 31, "and paint it blue")
-    finish = _ended(tmp_path, "done0001", 40, told=[done], left=[asked])
+    finish = _ended(tmp_path, "done0001", 40, told=[done])
     ctx = ctx_for(tmp_path, "tell0001", meta=CHILD if author == "helper" else None)
     read_rows(ctx, 1, done, finish)
     saved = write(ctx, kind, **over(kind, done, finish))
@@ -136,31 +120,18 @@ def test_a_named_message_not_shown_to_the_writer_stays_open(tmp_path):
     assert tell(ctx, text="The day.", over=[span(done, mine)])["left"]["unread"] and sha(done) in open_in(tmp_path)
 
 
-def test_the_last_ending_that_held_a_message_decides_wherever_the_telling_stops(tmp_path):
-    """Called done once; the work that went on held it and did not name it. A telling that ends before that second finish
-    leaves it open all the same: what a writer reaches never decides what my human's message is."""
+def test_of_a_work_that_ended_twice_the_last_ending_counts_and_another_works_silence_changes_nothing(tmp_path):
+    """A Retry may leave what the first attempt called done; a work that says nothing of a message says nothing about it."""
     _install(tmp_path)
-    asked = say(tmp_path, 30, "ship it")
-    first = _ended(tmp_path, "done0001", 40, told=[asked])
-    _ended(tmp_path, "more0001", 45, left=[asked])
+    again, done = say(tmp_path, 30, "ship it"), say(tmp_path, 31, "and paint it blue")
+    _ended(tmp_path, "twice001", 40, told=[again])
+    _ended(tmp_path, "done0001", 41, told=[done])
+    _ended(tmp_path, "twice001", 45)
+    last = _ended(tmp_path, "else0001", 50)
     ctx = ctx_for(tmp_path, "tell0001")
-    read_rows(ctx, 1, asked, first)
-    assert tell(ctx, text="The morning.", over=[span(asked, first)])["ok"] and sha(asked) in open_in(tmp_path)
-    last = _ended(tmp_path, "last0001", 50, told=[asked])
-    _ended(tmp_path, "else0001", 55)  # a later work that never held it changes nothing
-    read_rows(ctx, 1, last, last, "last")
-    assert tell(ctx, text="The evening.", over=[span(asked, last)])["ok"] and sha(asked) not in open_in(tmp_path)
-
-
-def test_a_finish_stored_late_does_not_outweigh_a_later_ending(tmp_path):
-    """Its answer was held up on the way: the work that called it done ended first, and its row stands last."""
-    _install(tmp_path)
-    asked = say(tmp_path, 30, "ship it")
-    _ended(tmp_path, "more0001", 45, left=[asked])
-    late = _ended(tmp_path, "done0001", 50, told=[asked], ended=40)
-    ctx = ctx_for(tmp_path, "tell0001")
-    read_rows(ctx, 1, asked, late)
-    assert tell(ctx, text="The day.", over=[span(asked, late)])["ok"] and sha(asked) in open_in(tmp_path)
+    read_rows(ctx, 1, again, last)
+    assert tell(ctx, text="The day.", over=[span(again, last)])["ok"]
+    assert sha(again) in open_in(tmp_path) and sha(done) not in open_in(tmp_path)
 
 
 def test_accepting_a_helpers_offer_keeps_what_my_finish_named_closed(tmp_path):

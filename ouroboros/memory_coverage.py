@@ -253,18 +253,15 @@ def message_code(address: Any) -> str:
 
 
 def settled(root: Any, messages: Iterable[Tuple[Any, Any, int]]) -> set:
-    """Of my human's ``messages``, the ``message_code`` of those that a finish of mine named (``finish_task(told=…)``). The
-    last work to end that held a message decides, by when it ended and not by when its row was stored: one that held it
-    and left it unnamed keeps it open. One read of the endings after the earliest message."""
+    """Of my human's ``messages``, the ``message_code`` of those that a finish of mine named (``finish_task(told=…)``), read
+    from the endings after the earliest message. Only that name closes: a stop, a failure or an ending that says nothing
+    leaves them open, and of a work that ended more than once (a Retry) the last ending counts."""
     from ouroboros.memory_inventory import terminal_rows
 
     wanted = {message_code(address): pos for address, _row, pos in messages}
-    marks = [meta.get("read_spans") for _address, meta, _pos, _status in terminal_rows(root, after_pos=min(wanted.values()) - 1)
-             ] if wanted else []
-    named = {}
-    for mark in sorted((each for each in marks if isinstance(each, Mapping) and each.get("ended")), key=lambda each: each["ended"]):
-        named.update({code: key == "told" for key in ("left", "told") for code in wanted.keys() & set(mark.get(key) or ())})
-    return {code for code, done in named.items() if done}
+    named = {meta.get("task_id"): meta["read_spans"].get("told") or () for _address, meta, _pos, _status in terminal_rows(
+        root, after_pos=min(wanted.values()) - 1) if isinstance(meta.get("read_spans"), Mapping)} if wanted else {}
+    return wanted.keys() & {code for codes in named.values() for code in codes}
 
 
 def knows(record: Mapping[str, Any], author: Mapping[str, Any], found: Mapping[str, Any]) -> bool:

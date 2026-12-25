@@ -205,33 +205,20 @@ def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | Non
     return attempt if type(attempt) is int and attempt >= 0 else None
 
 
-SETTLED = "settled_messages"  # usage key: what a finish says became of my human's messages it held (``settled``)
+SETTLED = "settled_messages"  # usage key: my human's messages that an accepted finish named (``settled``)
 
 
-def settled(ctx: Any, names: Any) -> Dict[str, List[str]]:
-    """My human's messages this run holds (``owner_quote_handles``), by the ``#…`` that ends each address: ``told``, those
-    its author named as settled (``finish_task(told=…)``, by that code or the whole address), and ``left``, the others.
-    Anything else in ``names`` closes nothing, and never holds the finish."""
+def settled(ctx: Any, names: Any) -> List[str]:
+    """Of my human's messages this run holds (``owner_quote_handles``), those a finish names as settled
+    (``finish_task(told=…)``, by the ``#…`` that ends an address or the whole address), each by that code. Anything else
+    in ``names`` closes nothing, and never holds the finish."""
     from ouroboros.owner_citation import opening_address
 
+    if not (said := {str(name).strip() for name in (names if isinstance(names, (list, tuple)) else ())}):
+        return []
     held = getattr(ctx, "_held_owner_messages", None)
-    codes = {address: "#" + address.rpartition("#")[2] for address in (
-        *(held if isinstance(held, dict) else ()), *(opening_address(ctx) if ctx is not None else ()))}
-    said = {str(name).strip() for name in (names if isinstance(names, (list, tuple)) else ())}
-    told = {code for address, code in codes.items() if said & {address, code}}
-    return {"told": sorted(told), "left": sorted(set(codes.values()) - told)}
-
-
-def note_settled(ctx: Any, usage: Dict[str, Any], names: Any = None) -> None:
-    """Every ending of a root that held words of my human says what it left, with or without a gist and forced ones
-    too: a later work that leaves a message open keeps it open, whatever an earlier one named. ``ended`` orders them."""
-    from ouroboros.task_results import resolve_ctx_lineage
-    from ouroboros.utils import utc_now_iso
-
-    usage.pop(SETTLED, None)
-    marks = {key: codes for key, codes in settled(ctx, names).items() if codes}
-    if marks and resolve_ctx_lineage(ctx)["is_root_task"]:
-        usage[SETTLED] = {**marks, "ended": utc_now_iso()}
+    codes = {address: "#" + address.rpartition("#")[2] for address in (*(held if isinstance(held, dict) else ()), *opening_address(ctx))}
+    return sorted({code for address, code in codes.items() if said & {address, code}})
 
 
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
@@ -244,8 +231,9 @@ def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
     for key, value in selected.items():
         if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
             usage[key] = value
-    fixed = fixed_arguments(tool_ctx, str(selected.get("source") or "finish_task"), {"summary", "told"})
-    note_settled(tool_ctx, usage, selected.get("told") if selected.get("wake_summary") and not fixed else None)
+    usage.pop(SETTLED, None)
+    if selected.get("told") and not fixed_arguments(tool_ctx, str(selected.get("source") or "finish_task"), {"summary", "told"}):
+        usage[SETTLED] = selected["told"]  # the mind's own names, never the ceiling's
     if selected.get("wake_summary"):
         usage.pop("wake_summary_own", None)
         if (by := written_by(tool_ctx, selected, "summary")) is not None:

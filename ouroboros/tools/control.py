@@ -325,8 +325,8 @@ def _finish_task_entry() -> ToolEntry:
                 "owes an answer.")},
             "summary": {"type": "string", "default": "", "description": "The gist, as said above."},
             "told": {"type": "array", "items": {"type": "string"}, "description": (
-                "My human's messages (owner_quote_handles, by the #… ending each) that the gist settles: all asked done, or "
-                "dropped and why. Unnamed, one stays open: partly left, unknown, passed on, a rule still binding.")},
+                "With finish: my human's messages (owner_quote_handles, by the #… ending each) that the gist settles: all asked "
+                "done, or dropped and why. Unnamed, one stays open: partly left, unknown, passed on, a standing rule.")},
             "about_work": {"type": "string", "description": (
                 "In my human's own turn: the exact id of the task it started or told that this final is about, so that a "
                 "Reply reaches it.")},

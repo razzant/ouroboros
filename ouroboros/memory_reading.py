@@ -581,12 +581,12 @@ def stamp(record: Mapping[str, Any]) -> Dict[str, Any]:
 
 def finish_stamp(usage: Mapping[str, Any]) -> Dict[str, Any]:
     """The stamp a finish carries: the work's own, else an explicit empty one (a work under this rule that recorded
-    nothing counts nothing; only a finish written before the rule has no stamp), with what its author said became of my
-    human's messages (``delivery_facts.settled``)."""
+    nothing counts nothing; only a finish written before the rule has no stamp), with the messages of my human's that it
+    named as settled (``delivery_facts.settled``)."""
     from ouroboros.delivery_facts import SETTLED
 
     kept = usage.get(STAMP)
-    return {**(kept if isinstance(kept, Mapping) else NOTHING), **(usage.get(SETTLED) or {})}
+    return {**(kept if isinstance(kept, Mapping) else NOTHING), **({"told": usage[SETTLED]} if usage.get(SETTLED) else {})}
 
 
 # --- consideration --------------------------------------------------------------------------------
