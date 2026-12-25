@@ -1,7 +1,7 @@
 # Creating Skills for Ouroboros
 
 Before writing a skill, search connected sources with `skill_search`;
-preview a result with `skill_search(id="<source>/<name>")`.
+preview a result with `skill_search(id=...)`, its id as listed.
 
 This guide covers manifests, PluginAPI, widgets and the lifecycle from
 authoring through publication. See [Architecture](ARCHITECTURE.md) for the
@@ -787,7 +787,7 @@ passed parsing but is wrong in these ways fails from `plugin.py`:
 
 **If you read that last error, check the key for a missing `s` first.** An
 unrecognised frontmatter key is kept as an extra rather than refused —
-`install_specs` and the forward-compatible `presence:` block are both read that
+`install_specs` and the retired `presence:` block are both read that
 way — so `companion_process:` in the singular parses, declares no companions,
 and currently produces no warning from the parser, `validate()`, or
 `skill_preflight`. The eventual error names only the plural key.
@@ -3533,7 +3533,11 @@ each payload file plus the manifest's raw dependency declaration
 different version string. A skill whose files changed here shows as Modified;
 its update offers replace (the previous payload is kept as `.previous`), keep, or **Ask Ouroboros
 to merge**, which merges three-way when the original release can still be
-fetched.
+fetched. The kept payload stays in `skills/<bucket>/.rollback/<name>.previous` until the next update
+replaces it. Until then it can come back as a [local replacement](#review-a-local-replacement-before-switching):
+copy it out of the data folder without the host's files (`.clawhub.json`, `.ouroboroshub.json`,
+`.self_authored.json`, `SKILL.openclaw.md`), caches and environments. That way is closed to built-ins, and
+to a ClawHub skill that installs packages: their list is in `.clawhub.json`, not in the manifest.
 
 A source replacement under review trust lands first and stays off pending its
 review. Keep the old skill serving with [local replacement review](#review-a-local-replacement-before-switching)

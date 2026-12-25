@@ -69,7 +69,7 @@ def test_a_skill_is_asked_for_by_its_author_and_a_shared_name_answers_with_its_a
     assert registry.asked == [("packages weather", "Steipete"), ("download weather", "steipete")]
     assert info("oc-weather").slug == "hillstreet-ph/oc-weather", "a name one author publishes names its author"
 
-    with pytest.raises(clawhub_mod.ClawHubAuthorNeeded, match="on ClawHub: steipete, lfengwa2. Say whose") as asked:
+    with pytest.raises(clawhub_mod.ClawHubAuthorNeeded, match="on ClawHub: steipete/weather, lfengwa2/weather. Name one") as asked:
         info("weather")
     assert asked.value.choices == ["steipete/weather", "lfengwa2/weather"]
     with pytest.raises(clawhub_mod.ClawHubNotFoundError):
