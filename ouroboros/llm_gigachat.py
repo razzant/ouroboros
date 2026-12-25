@@ -103,6 +103,39 @@ def _bind_library_requests(client: Any) -> Any:
     return client
 
 
+def gigachat_client_options(target: Dict[str, Any]) -> Dict[str, Any]:
+    """What every client of the library is built with, the sender's and the model list's: the connection's own address,
+    trust and auth."""
+    kwargs: Dict[str, Any] = {
+        "scope": str(target.get("scope") or "GIGACHAT_API_PERS"),
+        "verify_ssl_certs": bool(target.get("verify_ssl_certs", True)),
+    }
+    from ouroboros.net_transport import extra_ca_bundle
+
+    bundle = extra_ca_bundle()
+    if bundle:
+        kwargs["ca_bundle_file"] = bundle
+    # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
+    # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
+    # an authorization key and an access token before a user and password. An init argument outranks that
+    # environment, ``""`` as well as a value (Provider Test's own form): the token, the key, the user and the
+    # password are the target's own, so a connection never takes another account's field from the environment.
+    for source, destination in (("api_key", "credentials"), ("base_url", "base_url")):
+        if value := str(target.get(source) or ""):
+            kwargs[destination] = value
+    kwargs.setdefault("credentials", "")
+    kwargs["user"] = str(target.get("user") or "")
+    kwargs["password"] = str(target.get("password") or "")
+    # One rule, the one readiness and the cache identity share: the effective token (``gigachat_effective_access_token``)
+    # — an explicit field even when empty, a named connection isolated from the environment, the built-in one pinned
+    # to what readiness checked — is constructed here, so the library never re-infers it from an environment this
+    # caller did not read.
+    from ouroboros.credential_refusal import gigachat_effective_access_token
+
+    kwargs["access_token"] = gigachat_effective_access_token(target)
+    return kwargs
+
+
 class _GigaChatLaneMixin:
     """GigaChat client construction, message conversion and dispatch."""
 
@@ -123,33 +156,7 @@ class _GigaChatLaneMixin:
                 "The 'gigachat' package is required to use gigachat:: models. "
                 "Install it with: pip install gigachat"
             ) from exc
-        kwargs: Dict[str, Any] = {
-            "scope": str(target.get("scope") or "GIGACHAT_API_PERS"),
-            "verify_ssl_certs": bool(target.get("verify_ssl_certs", True)),
-        }
-        from ouroboros.net_transport import extra_ca_bundle
-
-        bundle = extra_ca_bundle()
-        if bundle:
-            kwargs["ca_bundle_file"] = bundle
-        # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
-        # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
-        # an authorization key and an access token before a user and password. An init argument outranks that
-        # environment, ``""`` as well as a value (Provider Test's own form): the token, the key, the user and the
-        # password are the target's own, so a connection never takes another account's field from the environment.
-        for source, destination in (("api_key", "credentials"), ("base_url", "base_url")):
-            if value := str(target.get(source) or ""):
-                kwargs[destination] = value
-        kwargs.setdefault("credentials", "")
-        kwargs["user"] = str(target.get("user") or "")
-        kwargs["password"] = str(target.get("password") or "")
-        # One rule, the one readiness and the cache identity share: the effective token (``gigachat_effective_access_token``)
-        # — an explicit field even when empty, a named connection isolated from the environment, the built-in one pinned
-        # to what readiness checked — is constructed here, so the library never re-infers it from an environment this
-        # caller did not read.
-        from ouroboros.credential_refusal import gigachat_effective_access_token
-
-        kwargs["access_token"] = gigachat_effective_access_token(target)
+        kwargs = gigachat_client_options(target)
         if timeout and timeout > 0:
             kwargs["timeout"] = float(timeout)
         if max_retries is not None:
