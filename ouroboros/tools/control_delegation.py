@@ -270,12 +270,8 @@ def depth_provenance_for_schedule(
             max(0, int(new_depth) - 1) + max(0, remaining),
         )
     inherited_permitted = _bounded_permitted_depth(inherited.get("permitted_depth"))
-    if inherited_permitted is None:
-        permitted = current_permitted
-    else:
-        # A persisted admission fact survives ordinary Settings changes, but
-        # never exceeds the immutable host ceiling.
-        permitted = inherited_permitted
+    # A persisted admission fact has its own rule: it survives ordinary Settings changes, not the global zero.
+    permitted = current_permitted if inherited_permitted is None else admitted_depth_cap(budget, max_depth)
     try:
         attempted = max(0, int(new_depth))
     except (TypeError, ValueError):
@@ -744,6 +740,28 @@ def ensure_cooperative_shared_root(ctx: Any, root_task_id: str, admit: Any = Non
             return refusal
         _COOP_SHARED_ROOTS[key] = path
         return path
+
+
+def writer_folder_refusal(ctx: Any, folder: Any, *, copy: bool) -> str:
+    """The call's own answer for a writing child whose folder lies inside a Git worktree, "" for any other. Admission asks
+    the same check (``workspace_admission.inspect_workspace_root``) again when the child starts and decides everything else,
+    a Git that cannot be asked now included; this one refusal nothing later lifts, and its repair is known here: said by
+    the call, it costs no failed child."""
+    from ouroboros.body_candidate import serving_repo_dir_for
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.tool_access import resource_root_path
+    from ouroboros.workspace_admission import child_source_hint, inspect_workspace_root
+
+    if ctx is None or not folder:
+        return ""
+    try:
+        inspect_workspace_root(folder, system_repo_dir=serving_repo_dir_for(ctx), drive_root=custody_root(ctx),
+                               copy_source_area=resource_root_path(ctx, "task_drive") if copy else None)
+    except Exception as exc:  # noqa: BLE001 -- only the one definite geometry answers here; admission meets the rest
+        if git_root := getattr(exc, "git_root", ""):
+            return (f"⚠️ TOOL_ARG_ERROR (schedule_subagent): {folder} lies inside the Git worktree {git_root}, so no writing "
+                    f"child can take it and none was scheduled{child_source_hint(exc, operation='copy' if copy else 'in_place')}")
+    return ""
 
 
 def resolve_cooperative_write_root(

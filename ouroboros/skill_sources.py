@@ -256,10 +256,10 @@ def source_key(fields: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def standard_skill_dirs(root: pathlib.Path, taken: Any = (), *, listdir: Any) -> List[pathlib.Path]:
+def standard_skill_dirs(root: pathlib.Path, taken: Any = (), *, skills_in: Any) -> List[pathlib.Path]:
     """The skill folders in ``root``'s ``STANDARD_SKILL_FOLDERS``, without the names in ``taken`` (the ordinary
-    walk's finds keep their folders). An absent folder holds none; any other folder is read with ``listdir``, the
-    caller's own walk reader, which decides what an unreadable one means."""
+    walk's finds keep their folders). An absent folder holds none; any other is read with ``skills_in``, the
+    caller's own reader of the skill folders in one, which decides what an unreadable one means."""
     from ouroboros.contracts.skill_manifest import canonical_skill_name
 
     out: List[pathlib.Path] = []
@@ -272,8 +272,7 @@ def standard_skill_dirs(root: pathlib.Path, taken: Any = (), *, listdir: Any) ->
             continue
         except OSError:
             pass  # present but not stat-able: the reader meets that failure
-        out += [p for p in listdir(folder) if ((p / "SKILL.md").is_file() or (p / "skill.json").is_file())
-                and canonical_skill_name(p.name) not in taken]
+        out += [p for p in skills_in(folder) if canonical_skill_name(p.name) not in taken]
     return out
 
 
@@ -350,7 +349,7 @@ def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, An
 
         settings = load_settings()
     raw = settings.get(SOURCES_SETTING)
-    if raw in (None, "", []):
+    if raw in (None, ""):
         return derived_sources(settings)
     try:
         return _with_settings_folder(parse_sources(raw), settings)
@@ -362,7 +361,7 @@ def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, An
 def sources_problem(settings: Dict[str, Any]) -> str:
     """Why the saved list is not in use, or ''."""
     raw = settings.get(SOURCES_SETTING)
-    if raw in (None, "", []):
+    if raw in (None, ""):
         return ""
     try:
         parse_sources(raw)

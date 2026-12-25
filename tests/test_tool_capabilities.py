@@ -599,8 +599,7 @@ def test_enable_tools_distinguishes_policy_hidden_from_missing(tmp_path):
             task_constraint=TaskConstraint(mode="local_readonly_subagent", allow_enable=False),
         )
     )
-    td.set_registry(registry)
-    out = td._enable_tools(registry._ctx, tools="write_file, definitely_not_a_tool")
+    out = td.enable_tools(registry, registry._ctx, "write_file, definitely_not_a_tool", None)
     assert "Hidden by policy" in out
     assert "write_file — hidden by the read-only subagent profile" in out
     assert "❌ Not found: definitely_not_a_tool" in out
@@ -620,8 +619,7 @@ def test_enable_tools_distinguishes_policy_hidden_from_missing(tmp_path):
             workspace_root=workspace, workspace_mode="external",
         )
     )
-    td.set_registry(ws_registry)
-    out = td._enable_tools(ws_registry._ctx, tools="commit_reviewed")
+    out = td.enable_tools(ws_registry, ws_registry._ctx, "commit_reviewed", None)
     assert "hidden by" not in out.lower()
     assert ws_registry.get_schema_by_name("commit_reviewed") is not None
 
@@ -735,10 +733,11 @@ def test_discovery_lists_the_callable_catalog_in_every_mode(mode):
 
     tmp = pathlib.Path(tempfile.mkdtemp())
     registry = ToolRegistry(repo_dir=tmp, drive_root=tmp)
-    td.set_registry(registry)
     ctx = ToolContext(repo_dir=tmp, drive_root=tmp, active_context_mode=mode)
     registry.set_context(ctx)
-    output = td._list_available_tools(ctx, namespace="builtin")
+    unbound = registry.execute_result("list_available_tools", {"namespace": "builtin"})
+    assert (unbound.status, unbound.code) == ("unavailable", "LEGACY_UNAVAILABLE")  # no loop bound this catalog
+    output = td.list_available_tools(registry, ctx, None, "builtin")
 
     names = [s["function"]["name"] for s in registry.schemas()]
     assert names

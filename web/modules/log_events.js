@@ -97,9 +97,8 @@ function describeText(text, maxLen = 180, { markdown = false } = {}) {
 // The timeline keeps the stored row and the slot it speaks in, apart from the displayed words.
 export function noticeCardWords({ row, slot, tail, refusalExecutor, checkpoint, terminalReason }) {
     if (terminalReason) {
-        const activityPreview = renderTaskReason(terminalReason);
-        const body = terminalBody(terminalReason, activityPreview);
-        return { activityPreview, body, fullBody: body };
+        const body = terminalBody(terminalReason, renderTaskReason(terminalReason));
+        return { activityPreview: renderTaskReason(terminalReason.line), body, fullBody: body };
     }
     if (checkpoint) {
         const stop = checkpoint.service_stop && serviceCheckpointFacts(checkpoint);
@@ -463,7 +462,8 @@ export function taskReasonDetail(evt, codes = [], options = {}) {
 const ARTIFACT_FAILURE_CAUSE = 'artifacts_unavailable';
 const severityOf = outcome => ({ cut: 'cancelled', [ARTIFACT_FAILURE_CAUSE]: 'warn' })[outcome] || outcome;
 
-// includeDetails=false keeps the detail-only warnings and an accepted earlier revision out of the line,
+// includeDetails=false keeps the detail-only warnings and an accepted earlier revision out of the line: they ask nothing of a
+// person, so a card says them in Details and its line stays the work's own closing words (owner 24.12, A).
 // leftoverFiles=false the known count of files a work left; ``primary`` (the failure this attempt names) is the same either way.
 function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = true } = {}) {
     const phrase = (code) => describedCause(code, codes);
@@ -1142,10 +1142,11 @@ export function taskTerminalSummary(evt = {}) {
     const tail = reason && { prefix: taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '',
         notes: [reasonCodesNote(codes), heldCallsLine(record?.outcome_axes?.execution), terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean) };
     const body = tail ? terminalBody(tail, reason.detail) : '';
-    const cause = terminal && reason ? reason.detail : '';
-    const materialCause = terminal ? Boolean(taskReasonDetail(evt, [], { includeDetails: false })) : false;
+    const line = taskReasonView(evt, [], { includeDetails: false });
+    const cause = terminal && reason ? line.detail : '';
+    const materialCause = terminal && Boolean(line.detail);
     // An ending known before its wrap-up closes says its cause at once, unless it is a success.
-    const observedCause = !terminal && ['error', 'cancelled'].includes(observedOutcome) ? reason.detail : '';
+    const observedCause = !terminal && ['error', 'cancelled'].includes(observedOutcome) ? line.detail : '';
     return {
         ...chatView({
             phase: presentation.phase, headline: presentation.headline, body,
@@ -1156,7 +1157,7 @@ export function taskTerminalSummary(evt = {}) {
         }),
         ...(terminal || reason?.remainderReason ? { hostProjection: {
             ...(terminal ? { terminalQuiet: toldNobody(evt) } : {}),
-            ...(reason?.remainderReason ? { terminalReason: { ...reason.remainderReason, ...tail } } : {}),
+            ...(reason?.remainderReason ? { terminalReason: { ...reason.remainderReason, line: line.remainderReason, ...tail } } : {}),
         } } : {}),
         ...(terminal ? { materialCause } : {}),
         ...(observedOutcome ? { observedOutcome } : {}),

@@ -196,7 +196,7 @@ def test_task_page_refuses_unavailable_bindings_then_seals_both_rows(tmp_path, m
     head, sealed = store.room_head(str(room)), store.sealed_row_refs(str(room))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=room)
     args = {"kind": "page", "room_id": str(room), "text": "The inventory request and result.",
-            "covers": {"task_ids": [task]}}
+            "covers": {"task_ids": [task]}, "told": [cc.format_address(cc.row_address(opening))]}
 
     def busy(_root, _key):
         raise StoreBusy("test: bindings temporarily unavailable")
@@ -288,8 +288,9 @@ def test_task_reads_and_pages_skip_the_unrelated_prefix_and_keep_sealing_and_the
     written = []
     for covers in ({"from": at, "to": at}, {"task_ids": [task]}, {"task_ids": [task]}):
         decoded.clear()
-        written.append(json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id=str(chat),
-                                                             text="The selected work was completed.", covers=covers)))
+        written.append(json.loads(chronicle._chronicle_write(
+            read_everything(ctx), kind="page", room_id=str(chat), text="The selected work was completed.", covers=covers,
+            told=[cc.format_address(cc.row_address(opening))] if "task_ids" in covers else None)))
         assert not any("unrelated prefix" in body for body in decoded), covers
     monkeypatch.undo()
     ranged, tasked, again = written
@@ -593,7 +594,8 @@ def test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project(tmp_pat
     assert cc.last_room_position(tmp_path, str(room)) == end
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=room)
     page = json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id=str(room),
-                                               text="The work and its visible opening.", covers={"task_ids": ["t-keep"]}))
+                                               text="The work and its visible opening.", covers={"task_ids": ["t-keep"]},
+                                               told=[cc.format_address(whole[-1][0])]))
     assert page["ok"], page
     record = ChronicleStore(tmp_path).get(page["node_id"])
     assert record["covers"]["rows"] == [address["row_sha256"] for address, _row, _pos in whole]

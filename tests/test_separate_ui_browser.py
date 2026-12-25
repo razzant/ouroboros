@@ -408,7 +408,7 @@ def _signed_session(data_dir: Path, age_sec: int) -> str:
     key = bytes.fromhex((data_dir / "state" / "auth_secret.key").read_text(encoding="utf-8").strip())
     previous, server_auth._auth_secret_cache = server_auth._auth_secret_cache, key
     try:
-        return server_auth._session_value(PASSWORD, int(time.time()) - age_sec)
+        return server_auth._session_value(server_auth.password_digest(PASSWORD), int(time.time()) - age_sec)
     finally:
         server_auth._auth_secret_cache = previous
 

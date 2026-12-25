@@ -40,6 +40,7 @@ from tests.test_extension_loader import (
     _mark_isolated_deps_installed,
     _prepare_extension,
 )
+from tests._extension_loader_shared import _add_own_copies_of_host_libraries, _imported_copies
 
 
 @pytest.fixture(autouse=True)
@@ -51,12 +52,14 @@ def _clear_loader_state(monkeypatch):
 
 
 def test_native_risk_extension_registers_and_dispatches_out_of_process(tmp_path):
+    """In the catalog and tool children the skill gets its own ``ddgs``, though the program ships one of that name, and
+    the program keeps its own libraries, though the skill brought copies of them."""
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     plugin = (
-        "import dummy_pkg\n"
+        "import ddgs\n"
         "def _echo(ctx, message='hi'):\n"
-        "    return f'{dummy_pkg.VALUE}:{message}:{ctx.drive_root}:{ctx.budget_drive_root}:{ctx.task_contract.get(\"objective\")}'\n"
+        "    return f'{ddgs.VALUE}:{message}:{ctx.drive_root}:{ctx.budget_drive_root}:{ctx.task_contract.get(\"objective\")}'\n"
         "def register(api):\n"
         "    api.register_tool(\n"
         "        'echo',\n"
@@ -70,9 +73,10 @@ def test_native_risk_extension_registers_and_dispatches_out_of_process(tmp_path)
         "native_tool",
         plugin,
         permissions=["tool"],
-        extra_frontmatter="dependencies:\n  - dummy_pkg\n",
+        extra_frontmatter="dependencies:\n  - ddgs\n",
     )
-    _add_fake_native_dep(loaded)
+    _add_fake_native_dep(loaded, "ddgs")
+    _add_own_copies_of_host_libraries(loaded)
     _mark_isolated_deps_installed(drive_root, loaded)
 
     err = extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root)
@@ -94,7 +98,9 @@ def test_native_risk_extension_registers_and_dispatches_out_of_process(tmp_path)
         task_metadata={"budget_drive_root": str(drive_root), "work_kind": "owner"},  # an owner task's minted kind
         task_contract={"objective": "native-objective"},
     ))
-    assert _payload(registry.execute(tool_name, {"message": "ok"})).endswith(f":ok:{child_drive}:{drive_root}:native-objective")
+    assert _payload(registry.execute(tool_name, {"message": "ok"})).endswith(
+        f"isolated-native-risk:ok:{child_drive}:{drive_root}:native-objective")
+    assert _imported_copies(loaded) == []
 
 
 def test_extension_child_runner_uses_host_python_for_host_dependencies():
@@ -538,13 +544,24 @@ def test_native_risk_extension_gateway_route_rejects_oversized_body_before_child
 
 
 def test_isolated_dependency_extension_dispatches_out_of_process_without_native_marker(tmp_path):
+    """A package lives as long as the child: the handler and the unload callback import the very module the plugin
+    imported at its top, with what ``register`` left in it (some libraries cannot be loaded twice in one process)."""
     from ouroboros.tools.registry import ToolRegistry
 
     plugin = (
+        "import pathlib\n"
         "import dummy_pkg\n"
+        "dummy_pkg.SEEN.append('import')\n"
         "def _value(ctx):\n"
+        "    import dummy_pkg\n"
+        "    dummy_pkg.SEEN.append('handler')\n"
         "    return dummy_pkg.VALUE\n"
         "def register(api):\n"
+        "    dummy_pkg.SEEN.append('register')\n"
+        "    def leave():\n"
+        "        import dummy_pkg\n"
+        "        pathlib.Path(api.get_state_dir(), 'life.txt').write_text(' '.join(dummy_pkg.SEEN), encoding='utf-8')\n"
+        "    api.on_unload(leave)\n"
         "    api.register_tool('value', _value, description='value', schema={})\n"
     )
     loaded, _repo_root, drive_root = _prepare_extension(
@@ -556,7 +573,7 @@ def test_isolated_dependency_extension_dispatches_out_of_process_without_native_
     )
     site_dir = _isolated_site_packages_dir(loaded) / "dummy_pkg"
     site_dir.mkdir(parents=True, exist_ok=True)
-    (site_dir / "__init__.py").write_text("VALUE = 'pure-isolated'\n", encoding="utf-8")
+    (site_dir / "__init__.py").write_text("VALUE = 'pure-isolated'\nSEEN = []\n", encoding="utf-8")
     _mark_isolated_deps_installed(drive_root, loaded)
 
     err = extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root)
@@ -570,6 +587,8 @@ def test_isolated_dependency_extension_dispatches_out_of_process_without_native_
     registry = ToolRegistry(repo_dir=pathlib.Path(__file__).resolve().parents[1], drive_root=drive_root)
     registry._ctx.task_metadata = {'work_kind': 'owner'}  # an owner task's minted kind
     assert _payload(registry.execute(tool_name, {})).endswith("pure-isolated")
+    life = drive_root / "state" / "skills" / loaded.name / "life.txt"
+    assert life.read_text(encoding="utf-8") == "import register handler"
 
 
 @pytest.mark.parametrize("isolated", [False, True], ids=["in_process", "own_process"])
@@ -1023,7 +1042,6 @@ def test_out_of_process_catalog_revalidates_parent_namespace(tmp_path, catalog):
             state_dir=drive_root / "state",
             settings_reader=lambda: {},
             granted_keys=[],
-            dependency_site_dirs_enabled=False,
             current_hash=loaded.content_hash,
         )
 
@@ -1054,7 +1072,6 @@ def test_out_of_process_catalog_revalidates_descriptor_shape(tmp_path, catalog):
             state_dir=drive_root / "state",
             settings_reader=lambda: {},
             granted_keys=[],
-            dependency_site_dirs_enabled=False,
             current_hash=loaded.content_hash,
         )
 
@@ -1122,6 +1139,7 @@ def test_native_risk_extension_ws_dispatches_out_of_process(tmp_path):
         extra_frontmatter="dependencies:\n  - dummy_pkg\n",
     )
     _add_fake_native_dep(loaded)
+    _add_own_copies_of_host_libraries(loaded)
     _mark_isolated_deps_installed(drive_root, loaded)
 
     err = extension_loader.load_extension(loaded, lambda: {}, drive_root=drive_root)
@@ -1137,6 +1155,7 @@ def test_native_risk_extension_ws_dispatches_out_of_process(tmp_path):
         repo_dir=pathlib.Path(__file__).resolve().parents[1],
     )
     assert result == {"value": "isolated-native-risk", "echo": "pong"}
+    assert _imported_copies(loaded) == []
 
 
 def test_native_risk_extension_gateway_ws_child_failure_is_log_message(tmp_path, monkeypatch):

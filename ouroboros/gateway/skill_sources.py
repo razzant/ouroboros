@@ -95,7 +95,7 @@ def _sources_payload(drive_root: pathlib.Path, repo_dir: pathlib.Path) -> Dict[s
     for row in rows:
         _snapshot, status = snapshot_for(drive_root, row, repo_dir=repo_dir)
         out.append({**row, **status})
-    return {"sources": out, "materialized": settings.get(SOURCES_SETTING) not in (None, "", []),
+    return {"sources": out, "materialized": settings.get(SOURCES_SETTING) not in (None, ""),
             "problem": sources_problem(settings), "suggestions": source_suggestions(settings, rows)}
 
 

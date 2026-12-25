@@ -15,6 +15,9 @@ import asyncio
 import contextlib
 import json
 import queue
+import select
+import socket
+import sys
 import threading
 import time
 from functools import partial
@@ -136,6 +139,7 @@ class LoopbackEngine:
         self.journal, self.tail, self.run_id, self.detail, self.attention = journal, tail, run_id, detail, attention
         self.requests, self.silent = [], None  # ``silent``: an event the open stream says nothing more until
         self.refuses = None  # the status an opening is refused with, its body then held back until ``silent``
+        self.answers = False  # whether a client that ended its side ends a silent response, as Node's server does
 
     def stream_reads(self):
         """The ``Last-Event-ID`` of every event stream request, in order."""
@@ -158,6 +162,12 @@ class LoopbackEngine:
                 for name, value in {"Content-Type": content_type, "Connection": "close", **headers}.items():
                     self.send_header(name, value)
                 self.end_headers()
+
+            def _stand_still(self):
+                self.close_connection = True
+                while not engine.silent.wait(0.01):
+                    if engine.answers and select.select([self.connection], [], [], 0)[0]:
+                        return
 
             def _json(self, body):
                 data = json.dumps(body).encode()
@@ -185,7 +195,7 @@ class LoopbackEngine:
                     self.send_response(engine.refuses)
                     self.send_header("Content-Length", "2")
                     self.end_headers()
-                    return engine.silent.wait(30)
+                    return self._stand_still()
                 after = int(self.headers.get("Last-Event-ID") or 0)
                 self._head("text/event-stream", **{"Transfer-Encoding": "chunked"})
                 for frame in [": connected\n\n", *(f"id: {e['seq']}\nevent: {e['type']}\ndata: {json.dumps(e)}\n\n"
@@ -194,8 +204,7 @@ class LoopbackEngine:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(frame.encode()), frame.encode()))
                         self.wfile.flush()
                 if engine.silent is not None:
-                    engine.silent.wait(30)
-                    return
+                    return self._stand_still()
                 self.wfile.write(b"0\r\n\r\n")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -284,11 +293,22 @@ def test_reader_counts_only_whole_frames_under_a_byte_bound_and_refuses_typed(tm
     assert caught.value.code == "run_expired" and caught.value.status_code == 410
 
 
-def test_no_silence_ends_an_open_stream_and_a_cut_from_another_thread_ends_it_at_once():
+@pytest.fixture(params=["woken", "answered"])
+def cut(request, monkeypatch):
+    """What ends a receive whose stream is cut: the shutdown itself, or, where it wakes no receive (Windows), the engine
+    that closes its side once the client's end reached it. Elsewhere the second case sends only that end."""
+    if request.param == "answered" and sys.platform != "win32":
+        monkeypatch.setattr(socket, "SHUT_RDWR", socket.SHUT_WR)
+    elif request.param == "woken" and sys.platform == "win32":
+        pytest.skip("a shutdown wakes no receive there")
+    return request.param == "answered"
+
+
+def test_no_silence_ends_an_open_stream_and_a_cut_from_another_thread_ends_it_at_once(cut):
     """On a real socket: the receive blocked on a silent engine has no bound of its own (a pause of the engine is no
-    end), and a shutdown from another thread wakes it."""
+    end), and a cut from another thread ends it."""
     engine, opened, bounds = LoopbackEngine([_harness(1, "message", text="hello")]), [], []
-    engine.silent = threading.Event()
+    engine.silent, engine.answers = threading.Event(), cut
     read = RunEventsRead()
     with engine.serving() as gateway:
         gateway._client.event_hooks["request"].append(lambda request: bounds.append(request.extensions["timeout"]))
@@ -309,9 +329,9 @@ def test_no_silence_ends_an_open_stream_and_a_cut_from_another_thread_ends_it_at
             engine.silent.set()
 
 
-def test_a_refusal_whose_body_never_comes_is_cut_like_an_open_stream():
+def test_a_refusal_whose_body_never_comes_is_cut_like_an_open_stream(cut):
     engine, opened, raised = LoopbackEngine([]), [], []
-    engine.silent, engine.refuses = threading.Event(), 410
+    engine.silent, engine.answers, engine.refuses = threading.Event(), cut, 410
 
     def receive():
         with pytest.raises(gateway_module.ClaudexorUnavailable):
