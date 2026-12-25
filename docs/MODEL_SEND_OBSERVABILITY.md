@@ -409,8 +409,7 @@ memory is two scopes: its head (identity, the catalogue, the connections map) fo
 memory, the mode and the forms the host gave its sections, while my story after it is one
 text only until a work has it narrowed for its window. On Anthropic routes the block goes
 as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
-changing context's common opening, and the mark other works can use ends the head on a
-work's first request and that opening on later ones
+changing context's common opening, and `departs` below places the mark other works can use
 (`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.12 "Prompt caching"). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
@@ -461,10 +460,10 @@ start with the candidate that waited for it; a send adds its own later rows, as 
 clock line), or an answer the loop did not accept (an empty or output-limited reply was
 still written and charged), counted as the round goes on (`count_processed_send`) or at
 the next measurement; the waiting candidate and the answer ride a continuation
-checkpoint. A candidate never answered moves no base; an
-answer of another route, or a route sent unmeasured, ends its wait. A retry inside one
-call after its own answer extends that answered request (`refresh_attempt_prefix`);
-a retry after a failed send keeps its call's fact. Seams named after the measurement
+checkpoint. Unanswered candidates move no base. Another route's answer or an
+unmeasured send ends the wait. After a reply, an in-call retry extends that request
+(`refresh_attempt_prefix`). Main shows no change beside a same-route `append`,
+even without counts. After failure the retry keeps the call's fact. Later seams
 stay for the next request.
 A context without a measured candidate's fact carries `sent` alone; the forced final takes
 its fact from the input it measured. A route's base also keeps what its sender made of the
@@ -481,12 +480,12 @@ description or parameter rewrites every running task's start once), `system_chan
 row's `prompt_cache_ttl` names, so the previous start was longer ago still:
 arithmetic over recorded facts, said as time, never as "expired", and never derived
 for `default`, an absent lifetime or an undispatched row), `returned_to_model`,
-`append`; a row without a comparison is `not_recorded`. Nothing decides by the class. Two facts
-decide where a send's cache marks stand, and never what it says: `departs`, whether the mark
-other works can use ends the memory's head (`first`, `route`) or the common opening (any later
-request; without the route's record, one with an answer in view), and `bare_retry`, a size-refused
-retry without room for another round: it marks neither a row nor its system part's end, buys no
-entry and keeps its rows in the form marked requests gave them.
+`append`; without comparison, `not_recorded`. Two facts place
+marks without changing content: `departs` puts the shared mark at memory's head (`first`,
+`route`) or the common opening (later; without a route record, with an answer in view).
+`bare_retry` keeps the marked requests' row shape after a size refusal leaves no room for
+another round. It omits the rolling row and system-tail marks; an Anthropic builder can
+use a spare mark to end a narrowed story (ARCHITECTURE §6.12).
 
 The Costs page's period view (`gateway/cost_period.py`,
 `GET /api/cost-breakdown?period=24h|7d|30d`) reads the calls reserved in a period

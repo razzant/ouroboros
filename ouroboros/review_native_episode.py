@@ -455,11 +455,11 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             self._round_source_refs.append(ref)
         self._last_persisted_round = self._rounds_used
 
-    def _observe_sent_view(self, messages: list, schemas: list, *, confirmed: bool = True) -> None:
-        from ouroboros.tools.compact_context import record_context_view
+    def _observe_sent_view(self, messages: list, schemas: list, *, confirmed: bool = True, answer_usage: Any = None) -> None:
+        from ouroboros.tools.compact_context import answer_cache_read, record_context_view
         from ouroboros.transcript_prefix import count_accepted_send
         count_accepted_send(self._inspection_ctx, messages, schemas, round_idx=self._rounds_used, usage=self._episode_usage)
-        record_context_view(self._inspection_ctx, messages, schemas)
+        record_context_view(self._inspection_ctx, messages, schemas, cache_read=answer_cache_read(answer_usage, self._rounds_used))
         self._images.observe(self._rounds_used, confirmed=confirmed)
         for receipt in self._tool_receipts:
             receipt["delivered"] = True
@@ -847,7 +847,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                         raise
                 transcript_chars = _wire_size(self._images.sent_messages, schemas)
                 self._rounds_used, last_send_chars = round_idx, transcript_chars  # a returned send is the last physical send
-                self._observe_sent_view(messages, schemas)
+                self._observe_sent_view(messages, schemas, answer_usage=usage)  # this answer's own, never the episode's total
                 slot = self.assignment.slot
                 raw_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
                 # absent = no calls; a list = calls; ANY other value (falsy too) = one malformed entry

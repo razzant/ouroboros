@@ -348,10 +348,10 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
     units = [row["unit_id"] for seen in pages for row in seen["units"]]
     assert len(units) == page["total"] == 6
 
-    def placed(cached, *, total=sum(sizes), round_id="x:round:7", provider="openai"):
+    def placed(cached, *, total=sum(sizes), round_id="x:round:7", provider="openai", **launch):
         usage = {"_last_llm_call_meta": {"usable_solve_response": True, "round_id": "x:round:7"},
                  "_last_round_cache_usage": {"round": 7, "prompt_tokens": total, "cached_tokens": cached,
-                                             **({"provider": provider} if provider else {})}}
+                                             **({"provider": provider} if provider else {}), **launch}}
         seen = SimpleNamespace(active_context_mode="low", _accumulated_usage=usage)
         record_context_view(seen, messages, [], physical_capture=SimpleNamespace(
             physical_context=SimpleNamespace(round_id=round_id), provider="openai", attempt_id="a"))
@@ -384,6 +384,12 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
                      placed(sum(sizes), total=2 * sum(sizes) + 1)):  # a gateway that added the read on top
         assert (unplaced["first_uncached_unit"], unplaced["uncached_units"]) == ("unknown", "unknown")
         assert unplaced["part_of_input"] is False and whole["part_of_input"] is True
+    # A Claude Code launch reports the sum of its requests: it held one only where its first one's input is that sum.
+    unknown = ("unknown", "unknown")
+    for first, place in ((sizes[0], unknown), (None, unknown), (sum(sizes), (units[-1], 1))):
+        launch = placed(sum(sizes) - sizes[-1] - sizes[-2], provider="claudexor", density_input_tokens=first)
+        assert (launch["first_uncached_unit"], launch["uncached_units"]) == place, first
+        assert (launch["part_of_input"], launch["one_request"]) == (True, place != unknown)
 
 
 def test_keeping_and_replacing_one_note_or_naming_a_non_note_is_an_argument_error(tmp_path, monkeypatch):

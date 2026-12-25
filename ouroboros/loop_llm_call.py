@@ -65,7 +65,7 @@ from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDI
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture, physical_attempt_capture_from_exception
 from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
 from ouroboros.effort_evidence import asked_and_sent_effort
-from ouroboros.transcript_prefix import note_prefix_answer, refresh_attempt_prefix, served_account_fields, settle_rewrite_reread
+from ouroboros.transcript_prefix import note_prefix_answer, own_change_fields, refresh_attempt_prefix, served_account_fields
 from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.utils import (
@@ -1020,6 +1020,7 @@ def _record_round_cache_facts(
     round_id: str = "",
     model: str = "",
     provider: str = "",
+    physical: Any = None,
 ) -> tuple:
     """Cache facts of this round only (no dollar counterfactuals).
 
@@ -1051,8 +1052,8 @@ def _record_round_cache_facts(
         **({"ollama_load_statement": list(pair)} if isinstance(pair := usage.get("ollama_load_statement"), (list, tuple)) and len(pair) == 2 else {}),
         "finished_at": time.time(), **served_account_fields(usage, earlier, provider, model),  # wall clock: survives a restart
         **asked_and_sent_effort(usage),  # this call's own wire record: the aggregate may still hold an earlier call's
+        **own_change_fields(physical),  # its own attempt's receipt, whatever counts the answer reports
         REPORTED_TOKENS_KEY: reported}  # cache routing reads the billing-shaped counters above; route facts these
-    settle_rewrite_reread(accumulated_usage)  # this answer measures the history change it carried
     return prompt_cache_ttl, cache_hit_rate, gap_since_prev_round_sec, duration_ms
 
 
@@ -1531,7 +1532,7 @@ def call_llm_with_retry(
             accumulated_usage["rounds"] = accumulated_usage.get("rounds", 0) + 1
             prompt_cache_ttl, cache_hit_rate, gap_since_prev_round_sec, duration_ms = (
                 _record_round_cache_facts(accumulated_usage, usage, round_idx=round_idx, round_id=round_id,
-                                          model=display_model, provider=provider))
+                                          model=display_model, provider=provider, physical=physical))
             emit_main_round_finished(event_queue, drive_logs, {
                 **{key: accumulated_usage[key] for key in ("first_request_at", "first_answer_at")},
                 **_scope_lineage(), "reasoning_effort": effort, "provider": provider,
