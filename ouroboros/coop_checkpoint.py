@@ -22,12 +22,15 @@ from ouroboros.workspace_patch_capture import pem_capture_refusal
 
 def _run_git(cmd: Sequence[str], cwd: pathlib.Path, *, names: str | None = None) -> "subprocess.CompletedProcess[str]":
     """Bounded git call returning the full CompletedProcess (checkpoint-commit path), with file ``names`` on its input.
+    Bytes on the pipe: a text pipe turns a carriage return in a file's name into a line feed.
     A timeout/spawn failure returns a synthetic rc=124 result — callers treat any
     non-zero rc as a fail-soft skip, so this never raises."""
     from ouroboros.git_observation import host_git_env
     try:
-        return subprocess.run(list(cmd), cwd=str(cwd), input=names, capture_output=True, encoding="utf-8",
-                              errors="surrogateescape", timeout=60, env=host_git_env())
+        done = subprocess.run(list(cmd), cwd=str(cwd), input=None if names is None else names.encode("utf-8", "surrogateescape"),
+                              capture_output=True, timeout=60, env=host_git_env())
+        return subprocess.CompletedProcess(done.args, done.returncode, *(
+            raw.decode("utf-8", "surrogateescape") for raw in (done.stdout, done.stderr)))
     except Exception as exc:  # noqa: BLE001 — includes TimeoutExpired
         return subprocess.CompletedProcess(list(cmd), 124, stdout="", stderr=f"{type(exc).__name__}: {exc}")
 
@@ -158,13 +161,13 @@ def checkpoint_commit_coop_roots(
                 receipts.append(receipt)
                 continue
             # Exact names (``-z``: Git quotes one that is not plain ASCII), and no commit unless every one is out.
-            staged = step = _run_git(["git", "diff", "--cached", "--name-only", "-z"], root)
-            withheld = [{"path": rel, "reason": reason} for rel in staged.stdout.split("\0") if rel and (
+            step = _run_git(["git", "diff", "--cached", "--name-only", "-z"], root)
+            withheld = [] if step.returncode else [{"path": rel, "reason": reason} for rel in step.stdout.split("\0") if rel and (
                 reason := _sensitive_untracked_reason(rel) or pem_capture_refusal(
                     root, rel, warnings=receipt.setdefault("capture_warnings", [])))]
-            if withheld:
-                step = _run_git(["git", "--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-",
-                                 "--pathspec-file-nul", "HEAD"], root, names="\0".join(row["path"] for row in withheld))
+            if withheld:  # no revision named: before a first commit, or beside a file called HEAD, Git refuses the word
+                step = _run_git(["git", "--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                                root, names="\0".join(row["path"] for row in withheld))
             if step.returncode != 0:
                 receipt["error"] = (step.stderr or step.stdout or "credential files could not be left out").strip()[:300]
                 receipts.append(receipt)
@@ -183,9 +186,9 @@ def checkpoint_commit_coop_roots(
                 receipt["committed"] = True
                 receipt["sha"] = (head.stdout or "").strip()[:40]
             else:
-                # "nothing to commit" after sensitive-only unstage is a benign no-op.
+                # "nothing (added) to commit" after sensitive-only unstage is a benign no-op.
                 detail = (commit.stderr or commit.stdout or "").strip()
-                if "nothing to commit" not in detail.lower():
+                if not any(said in detail.lower() for said in ("nothing to commit", "nothing added to commit")):
                     receipt["error"] = detail[:300]
         except Exception as exc:  # noqa: BLE001 — checkpoint is best-effort by design
             receipt["error"] = f"{type(exc).__name__}: {exc}"

@@ -174,7 +174,7 @@ def _git_diff(
                 tree = _object(repo_dir, ref, "tree", field=name)  # an unresolved one is named with Git's answer
                 revisions.append(tree)
                 comparison.update({f"{name}_ref": ref, f"{name}_tree": tree})
-        cmd = ["git", "diff", "--no-ext-diff", "--no-textconv"]
+        cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color"]
         if staged:
             cmd.append("--staged")
         if name_only:
