@@ -177,7 +177,7 @@ The choices behind these routes belong to the installation, so every page and de
 | POST | `/api/skill-sources/{source_id}/refresh` | Starts a fetch in the background and answers at once |
 | GET | `/api/skill-catalog` | What all sources offer, from the local copy. An old copy, or `refresh=1`, starts a fetch in the background. |
 | GET | `/api/skill-catalog/search` | Searches the local copy of what all sources offer and starts a fetch of the sources in the background. ClawHub is asked over the network, and its failure is reported beside the other results. |
-| GET | `/api/skill-catalog/item/{source_id}/{name}` | One offered skill in detail. What the local copy does not hold is fetched first, from the author's repository or from ClawHub. |
+| GET | `/api/skill-catalog/item/{source_id}/{name:path}` | One offered skill in detail. What the local copy does not hold is fetched first, from the author's repository or from ClawHub. |
 | POST | `/api/skill-catalog/install` | Installs one offered skill and answers with the started job. The skill is switched on as soon as it may run, unless `turn_on_when_ready` is false. If its source is not trusted, models review it first, which costs money. |
 | POST | `/api/sign-in` | One step of a skill's sign-in: begin, complete, cancel, forget the account here or also revoke it at the service. It also saves or removes clients my human registered there. A refused step still gets 200, with `ok: false` (§13). |
 | GET | `/api/sign-in/status` | Passive. The accounts that are signed in. If the saved record cannot be read, it answers 503 and never an empty list (§13). |

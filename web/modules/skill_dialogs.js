@@ -140,15 +140,22 @@ export function openSkipReviewDialog({ name, sourceName = '', owner = '', permis
  * Astra A03): merge, replace or keep. `editedByOwner`: the host recorded the
  * owner's edit of these files. Resolves the mode or null.
  */
-export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }) {
+export function openUpdateDialog({ name, sourceName = '', update = {}, installedVersion = '', currentVersion = '', baseKnown = true, editedByOwner = false }, { dialog = openConfirmDialog } = {}) {
     const v = versionText(update.version) || 'the new version';
     const differ = `differ from ${versionText(installedVersion) || 'the version'} you installed${currentVersion && currentVersion !== installedVersion ? ` (your copy says ${versionText(currentVersion)})` : ''}`;
     const lead = !baseKnown
         ? `The original files of ${name} aren’t known, so Ouroboros can’t tell whether this copy was changed here.`
         : editedByOwner ? `You changed ${name} on this computer: its files ${differ}.`
             : `${name} was changed on this computer: its files ${differ}.`;
+    const by = update.author ? ` by ${update.author}` : '';
+    const title = `Update ${name} to ${v}${by}?`;
+    const replaced = `You get ${v} exactly as published${by}${sourceName ? ` in ${sourceName}` : ''}. Your ${baseKnown ? 'changed version' : 'current copy'} is kept as a backup you can restore.`;
+    // A registry's update (it names no digest) is taken whole or not at all: no merge, no release to skip.
+    if (update.digest === '') {
+        return dialog({ title, body: `${lead} ${replaced}`, confirmLabel: baseKnown ? 'Replace my changes' : 'Replace this copy', danger: true }).then((ok) => (ok === true ? 'replace' : null));
+    }
     return openChoiceDialog({
-        title: `Update ${name} to ${v}?`,
+        title,
         lead,
         groupLabel: 'What to keep',
         choices: [
@@ -157,7 +164,7 @@ export function openUpdateDialog({ name, sourceName = '', update = {}, installed
                     ? `Ouroboros installs ${v}, re-applies your changes where they still fit and reviews the result. It tells you in chat what it could not keep.`
                     : `Ouroboros compares your copy with ${v} and carries over what it can, then reviews the result. It tells you in chat what it could not keep.` },
             { value: 'replace', label: 'Update and replace my changes', confirmLabel: 'Replace my changes', tone: 'danger',
-                detail: `You get ${v} exactly as published${sourceName ? ` in ${sourceName}` : ''}. Your changed version is kept as a backup you can restore.` },
+                detail: replaced },
             // The host records the skipped release: this one is not offered again, a newer one is.
             { value: 'keep', label: 'Keep my version', confirmLabel: 'Keep my version', tone: 'default',
                 detail: `Stay on your changed copy. ${versionText(update.version) || 'This version'} isn’t offered again; a newer version will be.` },
@@ -170,7 +177,7 @@ export async function updateWithoutReview(skill, { dialog = openConfirmDialog, u
     const release = skill.install?.update_rejected;
     if (!canUpdateWithoutReview(skill.install)) return null;
     const confirmed = await dialog({
-        title: `Update ${skill.name} to ${release.version} without review?`,
+        title: `Update ${skill.name} to ${release.version}${release.author ? ` by ${release.author}` : ''} without review?`,
         body: `${updateRejectionSentence(release)} This replaces your current copy with that exact version and lets it run without review. Your choice is recorded.`,
         confirmLabel: 'Update without review', cancelLabel: 'Keep the previous version', danger: true,
     });
