@@ -547,8 +547,9 @@ def test_rows_read_attributes_each_row_by_its_source_fields_as_text(tmp_path):
     dated = _memory_read(ctx_for(tmp_path), period={"from": ts(4), "to": ts(5)})
     assert dated == _memory_read(ctx_for(tmp_path), rows=True, period={"from": ts(4), "to": ts(5)}) and "; rows; period" in dated
     records = _memory_read(ctx_for(tmp_path))
-    assert _memory_read(ctx_for(tmp_path), task_id="", period={"from": "", "to": ""}, **{"from": "", "to": ""}) == records
-    for other in ({"rows": False}, {"after_seq": 1}, {"room_id": "*"}):  # an explicit false or another reading stands, said so
+    assert _memory_read(ctx_for(tmp_path), task_id=" ", period={"from": "", "to": " "}, **{"from": "", "to": ""}) == records
+    # An explicit false, another reading or a room that holds no rows stands, and the answer says so.
+    for other in ({"rows": False}, {"after_seq": 1}, {"room_id": "*"}, {"room_id": "legacy"}):
         kept = _memory_read(ctx_for(tmp_path), period={"from": ts(4)}, **other)
         assert kept.endswith("\nperiod ignored: only rows=true takes them") and "; rows" not in kept.split("\n")[0]
 

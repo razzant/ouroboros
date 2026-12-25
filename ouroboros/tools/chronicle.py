@@ -947,6 +947,13 @@ _UNRESOLVED_ROW = {  # why an address names no stored row; never which rows stan
 }
 
 
+def _asks(value: Any) -> bool:
+    """Whether an argument asks for something: a blank text, and a mapping of nothing else, is a filler."""
+    if isinstance(value, dict):
+        return any(map(_asks, value.values()))
+    return bool(value.strip() if isinstance(value, str) else value)
+
+
 @completed_local_read
 def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: int = 0, rows: Optional[bool] = None,
                  task_id: str = "", period: Any = None, source_ref: Any = None, start: int = 0, revision: str = "",
@@ -963,11 +970,10 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
         "owner_words": owner_words or None, "members": members or None, "words": words, **bounds})
     if door is not None:
         return door
-    asked = [name for name, value in {"task_id": task_id, **bounds, "period": any(period.values()) if isinstance(
-        period, dict) else period}.items() if value]  # blank fillers ask for nothing
+    asked = [name for name, value in {"task_id": task_id, **bounds, "period": period}.items() if _asks(value)]
     if asked and not rows:  # only rows take these, so a call that names one and no other reading asks for rows
         if rows is None and not (node_id or source_ref or story or owner_words or members or words is not None or after_seq
-                                 or str(room_id) in {"*", "conversations", "late_reviews", "notes"}):
+                                 or str(room_id) in {"*", "conversations", "late_reviews", "notes", LEGACY_ROOM_ID}):
             rows = True
         else:  # an explicit false stands, a place's grant may bind it, and so does another reading: both are said
             notes = [*notes, f"{', '.join(asked)} ignored: only rows=true takes them"]
