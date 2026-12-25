@@ -93,7 +93,7 @@ def test_a_disk_that_fills_while_a_process_is_recorded_leaves_the_ledger_readabl
         disk.setattr(utils, "_write_fd_fully", full_disk)
         with pytest.raises(OSError, match="custody record could not be written"):
             custody.record_process(tmp_path, pid=os.getpid(), cmd=["probe"], purpose="first", scope="session")
-    assert path.read_bytes() == before
+    assert path.read_bytes().split() == before.split()  # half a row is blanked, and no other byte changes
     custody.record_process(tmp_path, pid=os.getpid(), cmd=["probe"], purpose="second", scope="session")
     assert [row["purpose"] for row in custody._read_ledger(tmp_path)] == ["second"]
     assert custody._read_ledger_strict(tmp_path)[0] is (not before)

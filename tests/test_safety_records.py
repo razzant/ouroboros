@@ -217,7 +217,7 @@ def test_safety_audit_attempts_both_logs_on_unconfirmed_appends(tmp_path, monkey
     for root in (drive, shared):
         raw = (root / "logs" / "events.jsonl").read_bytes()
         if failed in (root.name, "both"):
-            assert raw == b""  # half a record is taken back, never left for the next one to join
+            assert not raw.strip()  # half a record is blanked, never left for the next one to join
         else:
             row, = [json.loads(line) for line in raw.splitlines()]
             assert {key: row[key] for key in event} == event

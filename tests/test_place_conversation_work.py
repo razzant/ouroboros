@@ -1702,7 +1702,7 @@ def _tear_once(monkeypatch, task_id, words):
         return real(fd, data, path)
 
     monkeypatch.setattr(utils, "_write_fd_fully", tear)
-    monkeypatch.setattr(utils, "_take_back_half_row", lambda *_args: None)  # a power cut: nobody is left to take it back
+    monkeypatch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
 
 
 @pytest.mark.parametrize("path,torn", [(PureWindowsPath(r"C:\data\memory\owner_mailbox\work.jsonl"), True),

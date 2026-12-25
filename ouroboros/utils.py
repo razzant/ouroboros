@@ -669,15 +669,16 @@ def _open_jsonl_append(path: pathlib.Path) -> int | io.FileIO:
                 time.sleep(0.01 * (2 ** retry))
 
 
-def _take_back_half_row(path: pathlib.Path, fd: int, start: int, data: bytes) -> None:
-    """Under the journal's lock, cut off the part of ``data`` a failed append left after ``start``: with half a row in it
-    a strict reader refuses the whole file from then on. A row that lacks only its line end is whole and stays, and
-    nothing is cut once another writer's bytes are there too."""
-    with contextlib.suppress(OSError), path.open("rb") as stream:
+def _blank_half_row(path: pathlib.Path, fd: int, start: int, data: bytes) -> None:
+    """Overwrite with spaces the part of ``data`` a failed append left at ``start``: over half a row a strict reader refuses
+    the whole file from then on, a blank line every reader skips. Nothing else changes, not even the file's length: no other
+    writer's row and no reader's place is touched. A row that lacks only its line end is whole, and stays."""
+    with contextlib.suppress(OSError), path.open("r+b", buffering=0) as stream:
+        landed = os.lseek(fd, 0, os.SEEK_CUR) - start  # an append leaves the descriptor behind its own last byte
         stream.seek(start)
-        left = stream.read(len(data))
-        if 0 < len(left) < len(data) - 1 and data.startswith(left):
-            os.ftruncate(fd, start)
+        if 0 < landed < len(data) - 1 and stream.read(landed) == data[:landed]:
+            stream.seek(start)
+            stream.write(_re.sub(rb"[^\n]", b" ", data[:landed]))
 
 
 def append_jsonl(
@@ -757,8 +758,7 @@ def append_jsonl(
                 try:
                     _write_fd_fully(fd, data, path)
                 except OSError:
-                    if lock_held or lock_fd is not None:
-                        _take_back_half_row(path, fd, start, data)
+                    _blank_half_row(path, fd, start, data)
                     raise
                 if record_integrity and os.fstat(fd).st_size != start + len(data):
                     raise OSError("record integrity: this row is not contiguous at the journal end")

@@ -162,7 +162,7 @@ def test_structured_log_round_trips_posix_name_bytes_without_reencoding_normal_u
 
 def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(tmp_path, monkeypatch):
     """A write that dies mid-record reports False and is not retried whole: whether to write again is the caller's
-    word. Only the open is retried, and what landed of the record is taken back."""
+    word. Only the open is retried, and what landed of the record is blanked."""
     target = tmp_path / "logs" / "events.jsonl"
     real_write = os.write
     calls = {"n": 0}
@@ -179,7 +179,7 @@ def test_append_jsonl_reports_a_write_that_dies_mid_record_and_never_replays_it(
         patch.setattr(utils.os, "write", half_then_die)
         assert utils.append_jsonl(target, {"type": "task_done"}) is False
     assert calls["n"] == 2  # one short write, one failure: no whole-record replay
-    assert target.read_bytes() == b""
+    assert target.read_bytes() == b"    "
 
 
 @pytest.mark.parametrize("fault", [None, "close", "release"])
@@ -303,28 +303,32 @@ def test_append_jsonl_fallback_retries_only_opens_and_finishes_short_writes(tmp_
     assert len(warnings) == (fault != "short")
 
     complete_line = fault in {"short", "close_error"}
-    landed = data if complete_line else b""  # a half row of its own goes back under the lock
+    landed = data if complete_line else b" " * (5 * (len(writes) - (fault in {"zero", "would_block"})))  # a half row is blanked
     assert target.read_bytes() == before + landed
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_log_sink", None)
         assert utils.append_jsonl(target, {"event": "next"}, require_lock=True, ensure_record_boundary=True)
-    assert target.read_bytes() == before + landed + b'{"event":"next"}\n'
+    tail = b"\n" if started and not complete_line else b""
+    assert target.read_bytes() == before + landed + tail + b'{"event":"next"}\n'
     assert list(utils.iter_jsonl_objects(target)) == [
         {"event": "older"}, *([row] if complete_line else []), {"event": "next"}]
 
 
-@pytest.mark.parametrize("lane", ["locked", "borrowed", "unlocked", "foreign_behind", "no_line_end"])
-def test_a_failed_append_takes_its_own_half_row_back(tmp_path, monkeypatch, lane):
+@pytest.mark.parametrize("lane", ["locked", "unlocked", "torn_before", "foreign_behind", "foreign_before", "no_line_end"])
+def test_a_failed_append_blanks_its_own_half_row_and_nothing_else(tmp_path, monkeypatch, lane):
     """A full disk in the middle of a row used to leave half of it, and one such half in the process ledger refused every
-    later update and rollback until somebody edited the file. Under the journal's lock the writer knows its own bytes and
-    takes them back. Without the lock, or with another writer's bytes behind them, it leaves everything as it is, and so
-    it does with a row that lacks only its line end: that row can be read."""
+    later update and rollback until somebody edited the file. The writer knows where its own bytes ended and overwrites
+    them with spaces. The file keeps its length, so a row another writer appends meanwhile without the lock survives
+    whole, and a reader's saved offset still stands. A row that lacks only its line end can be read, and stays."""
     target = tmp_path / "logs" / "events.jsonl"
     target.parent.mkdir()
-    target.write_bytes(_OLDER)
+    before = _FOREIGN_PART if lane == "torn_before" else _OLDER
+    target.write_bytes(before)
     write, half = utils._write_fd_fully, b'{"even'
 
     def full_disk(fd, data, path):
+        if lane == "foreign_before":
+            _foreign_append(target, _FOREIGN_ROW)
         write(fd, data[:-1] if lane == "no_line_end" else data[:len(half)], path)
         if lane == "foreign_behind":
             _foreign_append(target, _FOREIGN_ROW)
@@ -334,9 +338,14 @@ def test_a_failed_append_takes_its_own_half_row_back(tmp_path, monkeypatch, lane
         disk.setattr(utils, "_write_fd_fully", full_disk)
         if lane == "unlocked":
             disk.setattr("ouroboros.platform_layer.acquire_exclusive_file_lock", lambda *_a, **_kw: None)
-        assert utils.append_jsonl(target, {"event": "receipt"}, lock_held=lane == "borrowed") is False
-    assert target.read_bytes() == _OLDER + {
-        "unlocked": half, "foreign_behind": half + _FOREIGN_ROW, "no_line_end": _RECEIPT[:-1]}.get(lane, b"")
+        assert utils.append_jsonl(target, {"event": "receipt"}, ensure_record_boundary=lane == "torn_before") is False
+    blank = b" " * len(half)
+    assert target.read_bytes() == before + {
+        "torn_before": b"\n" + blank[1:], "foreign_behind": blank + _FOREIGN_ROW,
+        "foreign_before": _FOREIGN_ROW + half,  # its place is not where it was measured: left as it is
+        "no_line_end": _RECEIPT[:-1]}.get(lane, blank)
+    if lane == "foreign_behind":  # glued to half a row this one was lost to every reader
+        assert list(utils.iter_jsonl_objects(target)) == [{"event": "older"}, {"event": "foreign"}]
 
 
 _REAL_OPEN = os.open
