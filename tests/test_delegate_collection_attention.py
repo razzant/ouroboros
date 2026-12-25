@@ -670,8 +670,14 @@ def test_the_last_detail_begun_after_a_pass_is_in_before_the_next_pass_asks(tmp_
     assert beside == [] and Engine.detail_reads == ids and len(Engine.requests) == 2
 
 
-def test_a_first_read_that_hangs_holds_the_shared_wait_for_a_beat_at_most(tmp_path, runtime, monkeypatch):
-    """The next passes come while it is out, each a beat later; no other run's read overtakes it."""
+@pytest.mark.parametrize("beat", [1.0, 0.5], ids=["whole", "cut-short"])
+def test_a_first_read_that_hangs_holds_the_shared_wait_for_a_beat_at_most(tmp_path, runtime, monkeypatch, beat):
+    """The next passes come while it is out, each a beat later; no other run's read overtakes it, nor when a wait ends
+    before its time, as one may by a step of the Windows clock."""
+    from ouroboros import delegate_containment
+
+    waited = delegate_containment.wait
+    monkeypatch.setattr(delegate_containment, "wait", lambda reads, timeout: waited(reads, timeout * beat))
     monkeypatch.setattr(delegate_feed, "_TICK_SEC", 0.05)
     instance, step = runtime
     step.newborn()

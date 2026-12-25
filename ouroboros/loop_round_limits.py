@@ -1217,15 +1217,14 @@ def local_deadline_remaining(tool_ctx: Any, limit_ctx: Any = None) -> Optional[f
 def _maybe_deadline_local_finalize(
     ctx: _RoundLimitContext, tools: ToolRegistry
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
-    """Loop-local graceful finalization on a REAL task deadline or explicit execution budget.
+    """Loop-local graceful finalization on an explicit task deadline or execution budget.
 
-    Headless runs (benchmarks, harbor) often get no supervisor finalize_now:
-    the process is killed at the bound, discarding any best-effort artifact.
-    With less than the finalization-grace window left on an explicit calendar
-    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939), self-finalize
-    one tool-less best answer — independent of the supervisor — so a bound
-    NEVER returns emptiness. Never fires without one (no synthesized deadline;
-    leaderboard timeouts stay legal); confirmed waits extend only the execution budget."""
+    When a round boundary enters the finalization reserve on an explicit calendar
+    ``deadline_at`` or API/CLI ``execution_timeout_sec`` (#939) — and neither an
+    elapsed bound nor a lost answer bars a fresh send — ask for a final answer
+    without executing ordinary host tools. If a bound interrupts an in-flight model
+    call, this loop skips its host tools and makes no further answer request. Never fires
+    without an explicit bound; confirmed waits extend only the execution budget."""
     remaining = local_deadline_remaining(tools._ctx, ctx)
     if remaining is None or remaining > task_pacing.effective_finalization_reserve_sec(tools._ctx):
         return None

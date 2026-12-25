@@ -349,7 +349,7 @@ def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, An
 
         settings = load_settings()
     raw = settings.get(SOURCES_SETTING)
-    if raw in (None, "", []):
+    if raw in (None, ""):
         return derived_sources(settings)
     try:
         return _with_settings_folder(parse_sources(raw), settings)
@@ -361,7 +361,7 @@ def load_sources(settings: Optional[Dict[str, Any]] = None) -> List[Dict[str, An
 def sources_problem(settings: Dict[str, Any]) -> str:
     """Why the saved list is not in use, or ''."""
     raw = settings.get(SOURCES_SETTING)
-    if raw in (None, "", []):
+    if raw in (None, ""):
         return ""
     try:
         parse_sources(raw)

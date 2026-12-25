@@ -131,6 +131,36 @@ def effective_finalization_reserve_sec(ctx: Any) -> float:
     return float(get_finalization_grace_sec())
 
 
+def _format_reserve_span(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    if sec >= 60.0 and abs(sec - round(sec / 60.0, 1) * 60.0) < 0.05:
+        return f"{sec / 60.0:.1f} min"
+    return f"{round(sec)} s"
+
+
+def finalization_reserve_fact(
+    remaining_sec: float, reserve_sec: float, *, at_iso: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Single-source conditional finalization-reserve fact and one-time gloss."""
+    reserve = max(0.0, float(reserve_sec))
+    if reserve <= 0.0:
+        head = ("at or past nearer task bound (no finalization reserve)"
+                if remaining_sec <= 0.0 else "no finalization reserve (0 s)")
+        return head, ""
+    span = _format_reserve_span(reserve)
+    if remaining_sec <= 0.0:
+        head = f"at or past nearer task bound ({span} finalization reserve elapsed)"
+    elif remaining_sec <= reserve:
+        head = f"in finalization reserve (last {span} before the nearer task bound)"
+    elif at_iso:
+        head = f"finalization reserve starts ~{at_iso} ({span} before the nearer task bound)"
+    else:
+        head = f"finalization reserve is the last {span} before the nearer task bound"
+    gloss = (" (at a round boundary in the reserve the host may ask for a final answer without running "
+             "ordinary host tools, and if a bound interrupts a model call this loop skips its host tools with no further answer)")
+    return head, gloss
+
+
 def build_budget_snapshot(ctx: Any, *, profile: Optional[Dict[str, Any]] = None) -> BudgetSnapshot:
     """Snapshot the task's time budget from its explicit calendar/execution facts."""
     return _budget_snapshot(ctx, profile=profile, latch=True)
@@ -1412,12 +1442,11 @@ def build_time_budget_note(ctx: Any) -> Optional[PacingNote]:
     from ouroboros.config import explicit_execution_timeout_sec
     time_axis = "; ".join(part for part in (f"Deadline: {deadline_text}" if deadline_text else "", (
         "Execution budget: queue and confirmed pauses excluded" if explicit_execution_timeout_sec(meta) else "")) if part)
-    grace = effective_finalization_reserve_sec(ctx)
+    reserve_head, _ = finalization_reserve_fact(remaining, effective_finalization_reserve_sec(ctx))
     text = (
         f"[TIME BUDGET — {selected_label} remaining crossed]\n"
         f"Elapsed: ~{elapsed/60:.1f} min | Remaining: ~{remaining_clamped/60:.1f} min | {time_axis}\n"
-        f"Host finalization: one tool-less final answer is requested when ~{grace/60:.1f} min remain "
-        "on the nearer explicit bound."
+        f"Host: {reserve_head}."
         + (_WORKSPACE_DELIVERY_FACT if selected_label == "10%" and _workspace_delivery(ctx) else "")
     )
     return PacingNote(text=text, checkpoint={
